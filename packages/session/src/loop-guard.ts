@@ -43,6 +43,11 @@ export interface LoopGuardOptions {
    * `'observe'`: allow turns to proceed, keep counting accurately, and emit a `wouldLimit: true` observation.
    */
   mode?: LoopGuardMode;
+  /**
+   * Peer principal IDs exempt from the same-pair turn limit when carrying no agent cause chain
+   * (e.g. a human-backed local runtime bridge where each message is a person typing).
+   */
+  exemptPrincipals?: readonly string[];
 }
 
 export const LOOP_GUARD_DEFAULTS = { maxHops: 8, pair: { maxTurns: 10, windowMs: 15 * 60_000 }, mode: 'enforce' } as const;
@@ -73,6 +78,7 @@ export class LoopGuard {
   private readonly maxHops: number;
   private readonly maxTurns: number;
   private readonly windowMs: number;
+  private readonly exemptPrincipals: ReadonlySet<string>;
   private pairs = new Map<string, PairEntry>();
   private observed = { total: 0, hops: 0, pair: 0 };
 
@@ -84,6 +90,7 @@ export class LoopGuard {
     this.maxHops = Math.max(1, o.maxHops ?? LOOP_GUARD_DEFAULTS.maxHops);
     this.maxTurns = Math.max(1, o.pair?.maxTurns ?? LOOP_GUARD_DEFAULTS.pair.maxTurns);
     this.windowMs = Math.max(1, o.pair?.windowMs ?? LOOP_GUARD_DEFAULTS.pair.windowMs);
+    this.exemptPrincipals = new Set(o.exemptPrincipals ?? []);
   }
 
   /** Current mode and observe-mode counters. */
@@ -102,6 +109,10 @@ export class LoopGuard {
    * may be a bot the platform does not flag, and a loop must not be kept going by interleaving them.
    */
   check(input: InputRecord, o: { delegation?: boolean } = {}): LoopGuardTrip | undefined {
+    const principalId = input.origin.principal?.id;
+    if (principalId && this.exemptPrincipals.has(principalId) && !o.delegation && input.cause === undefined) {
+      return undefined;
+    }
     if (!countsAsAgent(input) && !o.delegation) {
       if (isPersonHere(input)) this.pairs.clear();
       return undefined;

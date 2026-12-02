@@ -15,6 +15,7 @@
     "@sinclair/typebox": "^0.34.0"
   },
   "devDependencies": {
+    "@agents-io/session": "workspace:*",
     "@agents-io/testkit": "workspace:*"
   }
 }

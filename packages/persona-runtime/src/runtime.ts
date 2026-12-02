@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { lightItem, type ItemsPage, type ItemsQueryParams, type RuntimeItem } from './items.js';
 import { Peer, RpcError } from './wire.js';
 
@@ -83,10 +83,13 @@ export interface ModesParams {
   session_id: string;
   permission_mode?: string;
   mode?: string;
+  effort?: string;
+  assistant?: boolean;
   origin?: string;
   origin_token?: string;
   inbox_policy?: InboxPolicy;
   env?: Record<string, string>;
+  restart_worker?: boolean;
 }
 
 export interface InterruptParams {
@@ -108,6 +111,8 @@ export interface InteractionPayload {
   session_id: string;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
+  tool_use_id?: string;
+  cwd?: string;
   summary?: string;
   always_label?: string;
   questions?: Array<{
@@ -150,7 +155,7 @@ export interface RuntimeDriver {
   start?(params: StartParams): Promise<{ session: RuntimeSessionRow }>;
   send?(params: SendParams): Promise<{ queued?: boolean; ok?: boolean } | void>;
   interrupt?(params: InterruptParams): Promise<{ settled?: boolean } | void>;
-  modes?(params: ModesParams): Promise<{ permission_mode?: string } | void>;
+  modes?(params: ModesParams): Promise<{ permission_mode?: string; effort?: string } | void>;
   rename?(params: RenameParams): Promise<void>;
   close?(params: CloseParams): Promise<void>;
   hasLocalClient?(sessionId: string): boolean;
@@ -199,12 +204,42 @@ interface CachedSend {
   unknown: boolean;
 }
 
+function normalizeExplicitRoot(home: string, root: string): string {
+  if (root === '~') return home;
+  if (root.startsWith('~/')) return join(home, root.slice(2));
+  if (!isAbsolute(root)) return join(home, root);
+  return resolve(root);
+}
+
+function defaultPersonaDataDir(home: string): string {
+  const current = join(home, '.persona');
+  const legacy = join(home, '.jarvis');
+  try {
+    lstatSync(legacy);
+    try {
+      const a = statSync(current);
+      const b = statSync(legacy);
+      if (a.dev === b.dev && a.ino === b.ino) return current;
+    } catch {
+      // current missing or unreadable; legacy exists
+    }
+    return legacy;
+  } catch {
+    return current;
+  }
+}
+
 export function defaultSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+  const home = homedir();
   const explicit = env.PERSONA_RUNTIME_SOCKET?.trim();
-  if (explicit) return explicit;
-  const home = env.PERSONA_HOME?.trim();
-  if (home) return join(home, 'runtime.sock');
-  return join(homedir(), '.persona', 'runtime.sock');
+  if (explicit) {
+    if (explicit === '~') return home;
+    if (explicit.startsWith('~/')) return join(home, explicit.slice(2));
+    return explicit;
+  }
+  const envHome = env.PERSONA_HOME?.trim();
+  if (envHome) return join(normalizeExplicitRoot(home, envHome), 'runtime.sock');
+  return join(defaultPersonaDataDir(home), 'runtime.sock');
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -825,7 +860,11 @@ export class PersonaRuntime {
         if (!this.driver.modes) throw new RpcError('modes not supported', 'unsupported');
         const res = await this.driver.modes(params as unknown as ModesParams);
         this.sessionsChanged(0);
-        return res?.permission_mode ? { ok: true, permission_mode: res.permission_mode } : { ok: true };
+        return {
+          ok: true,
+          ...(res?.permission_mode ? { permission_mode: res.permission_mode } : {}),
+          ...(res?.effort ? { effort: res.effort } : {}),
+        };
       }
       case 'session.rename': {
         if (!this.driver.rename) throw new RpcError('rename not supported', 'unsupported');
@@ -882,16 +921,6 @@ export class PersonaRuntime {
       const cur = await this.driver.cursor(sid);
       const curSeq = typeof cur === 'number' ? cur : cur.to_seq;
       const curHistory = typeof cur === 'number' ? undefined : cur.history;
-      const historyChanged = Boolean(curHistory) && knownHistory !== undefined && curHistory !== knownHistory;
-      if (historyChanged) {
-        this.readyPeer?.notify('session.items', {
-          session_id: sid,
-          items: [],
-          history: curHistory,
-          from_seq: 0,
-          to_seq: curSeq,
-        });
-      }
       last = curSeq;
       history = curHistory ?? history;
     }

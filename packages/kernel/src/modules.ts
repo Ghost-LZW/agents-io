@@ -690,11 +690,11 @@ export class ModuleHost {
    * registration order, that gives a resolver; undefined when none does. A hook that throws, or
    * answers something that is no resolver, throws (the policy's error: the lane denies the request).
    */
-  resolver(ctx: TurnContext, req?: BodyOf<'request.opened'>): Resolver | undefined {
+  resolver(ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown): Resolver | undefined {
     for (const m of this.active()) {
       const hook = m.instance!.hooks?.resolver;
       if (!hook) continue;
-      const r: unknown = hook(ctx, req);
+      const r: unknown = hook(ctx, req, native);
       if (r === undefined || r === null) continue;
       if (!Value.Check(ResolverSchema, r)) throw new Error(`module ${m.r.manifest.id}: resolver answered no Resolver`);
       return r as Resolver;
@@ -1020,7 +1020,20 @@ export interface KernelBackend {
   setConversationAgent(conversation: string, agent: string): void;
   record(e: RouteExplanation & { at: number }): void;
   hasLane(sessionKey: string): boolean;
-  openLane(sessionKey: string, agent: string | undefined, opts?: { cwd?: string; env?: Record<string, string> }): Promise<void>;
+  openLane(
+    sessionKey: string,
+    agent: string | undefined,
+    opts?: {
+      cwd?: string;
+      env?: Record<string, string>;
+      disallowedTools?: readonly string[];
+      loopGuardExemptPrincipals?: readonly string[];
+      eager?: boolean;
+      reset?: boolean;
+    },
+  ): Promise<{ workerPid?: number } | void>;
+  laneWorkerPid?(sessionKey: string): number | undefined;
+  closeLane?(sessionKey: string, reason?: string): Promise<void>;
   setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */
@@ -1166,6 +1179,10 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
     lanes: {
       has: (sessionKey) => live().hasLane(sessionKey),
       open: (sessionKey, agent, opts) => live().openLane(sessionKey, agent, opts),
+      workerPid: (sessionKey) => live().laneWorkerPid?.(sessionKey),
+      close: async (sessionKey, reason) => {
+        await live().closeLane?.(text(sessionKey, 'lanes.close: sessionKey'), reason);
+      },
       setInstructions: async (sessionKey, instructions) => {
         const fn = live().setSessionInstructions;
         if (!fn) throw Object.assign(new Error('per-session instructions are not supported by this kernel'), { code: 'unsupported' });

@@ -198,6 +198,7 @@ export function mapSessionEventToItems(
   switch (b.t) {
     case 'input.admitted': {
       if (!opts.includeUserInputs || !b.input) return [];
+      if (b.disposition === 'observe_only') return [];
       const texts = b.input.content
         .filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text')
         .map((c) => stripPersonaContext(c.text))
@@ -223,12 +224,12 @@ export function mapSessionEventToItems(
       ];
     }
     case 'text.snapshot': {
-      if (!b.text) return [];
+      if (!b.final || !b.text) return [];
       const seq = nextSeq();
       return [{ id: `${seq}#0`, seq, ts, role: 'assistant', kind: 'text', text: b.text }];
     }
     case 'item.started': {
-      if (b.item.type === 'reasoning') return [];
+      if (b.item.type === 'reasoning' || b.item.type === 'agent_message' || b.item.type === 'user_message') return [];
       const seq = nextSeq();
       return [
         {
@@ -244,6 +245,7 @@ export function mapSessionEventToItems(
       ];
     }
     case 'item.completed': {
+      if (b.item.type === 'agent_message' || b.item.type === 'user_message') return [];
       if (b.item.type === 'reasoning') {
         const text = b.item.result?.preview ?? b.item.title;
         if (!text) return [];
@@ -260,7 +262,7 @@ export function mapSessionEventToItems(
           kind: 'tool_result',
           tool_use_id: b.item.itemId,
           text: b.item.result?.preview ?? (b.item.status === 'failed' ? 'failed' : ''),
-          is_error: b.item.status === 'failed' || b.item.result?.ok === false,
+          is_error: b.item.status === 'failed' || b.item.result?.isError === true,
         },
       ];
     }
@@ -268,13 +270,17 @@ export function mapSessionEventToItems(
       const seq = nextSeq();
       return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: b.message }];
     }
-    case 'turn.failed': {
-      const seq = nextSeq();
-      return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: `Error: ${b.error.message}` }];
-    }
-    case 'turn.interrupted': {
-      const seq = nextSeq();
-      return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: `Interrupted (${b.reason})` }];
+    case 'turn.completed': {
+      if (b.status === 'failed') {
+        const seq = nextSeq();
+        const detail = b.error?.message || b.error?.code || 'Turn failed';
+        return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: `Error: ${detail}` }];
+      }
+      if (b.status === 'interrupted') {
+        const seq = nextSeq();
+        return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: 'Interrupted' }];
+      }
+      return [];
     }
     default:
       return [];

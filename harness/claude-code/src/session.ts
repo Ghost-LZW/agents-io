@@ -352,6 +352,16 @@ export class ClaudeCodeSession implements HarnessSession {
     return promise;
   };
 
+  private pid: number | undefined;
+
+  setWorkerPid(pid: number | undefined): void {
+    this.pid = pid !== undefined && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  }
+
+  workerPid(): number | undefined {
+    return this.pid;
+  }
+
   nativeId(): string | undefined {
     return this.sessionId;
   }

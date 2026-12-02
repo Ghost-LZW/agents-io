@@ -1,6 +1,7 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import { dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path';
 import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type {
   BodyOf,
@@ -91,79 +92,326 @@ function sessionIdFromKey(sessionKey: string): string | undefined {
   return undefined;
 }
 
-function applyRunMode(kernel: KernelContext, sessionKey: string, mode: string | undefined, origin?: string): void {
+function applyRunMode(
+  kernel: KernelContext,
+  sessionKey: string,
+  mode: string | undefined,
+  origin?: string,
+  effort?: string,
+): void {
+  const effortPatch = effort && effort.trim() ? { effort: effort.trim() } : {};
   if (origin === 'inbox') {
     const clamped = clampInboxMode(mode);
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'restricted' });
+    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'restricted', ...effortPatch });
     void clamped;
     return;
   }
-  if (!mode) return;
+  if (!mode) {
+    if (effort && effort.trim()) kernel.runConfig.set(sessionKey, effortPatch);
+    return;
+  }
   const m = mode.trim().toLowerCase();
   if (m === 'plan') {
-    kernel.runConfig.set(sessionKey, { mode: 'plan', profile: 'restricted' });
+    kernel.runConfig.set(sessionKey, { mode: 'plan', profile: 'restricted', ...effortPatch });
   } else if (m === 'bypass' || m === 'bypasspermissions' || m === 'bypass_permissions') {
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'bypass' });
+    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'bypass', ...effortPatch });
   } else if (m === 'default' || m === 'acceptedits' || m === 'accept_edits' || m === 'auto') {
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: null });
+    kernel.runConfig.set(sessionKey, { mode: 'default', profile: null, ...effortPatch });
+  } else if (effort && effort.trim()) {
+    kernel.runConfig.set(sessionKey, effortPatch);
   }
 }
 
-function expandHome(p: string): string {
-  if (p === '~') return homedir();
-  if (p.startsWith('~/')) return resolvePath(homedir(), p.slice(2));
-  return p;
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function expandEnvAndHome(raw: string): string {
+  const home = homedir();
+  let s = raw.trim();
+  if (s.startsWith('@') && s.length > 1) s = s.slice(1);
+  if (/^file:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      if (!u.hostname || u.hostname.toLowerCase() === 'localhost') {
+        s = decodeURIComponent(u.pathname);
+      }
+    } catch {
+      // keep raw so fail-closed check can still evaluate
+    }
+  }
+  s = s.replace(/^\$\{HOME\}(?=\/|$)/, home).replace(/^\$HOME(?=\/|$)/, home);
+  if (s === '~') return home;
+  if (s.startsWith('~/')) return resolvePath(home, s.slice(2));
+  return s;
+}
+
+/** Resolve symlinks along an existing path or its deepest existing ancestor (mirrors Persona realPath). */
+function resolveRealPath(absPath: string): string | undefined {
+  try {
+    return realpathSync(absPath);
+  } catch {
+    // Walk up until an existing parent can be resolved, then re-attach tail segments.
+    const parts: string[] = [];
+    let cur = absPath;
+    for (let i = 0; i < 64; i++) {
+      const parent = dirname(cur);
+      if (parent === cur) return undefined;
+      parts.unshift(cur.slice(parent.endsWith('/') ? parent.length : parent.length + 1));
+      cur = parent;
+      try {
+        const realParent = realpathSync(cur);
+        return resolvePath(realParent, ...parts);
+      } catch {
+        // continue walking up
+      }
+    }
+    return undefined;
+  }
 }
 
 function globToRegex(pattern: string): RegExp {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${escaped}$`);
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+function normSlash(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+}
+
+function candidateVariants(raw: string, cwd: string): string[] {
+  const cleaned = raw.replace(/^["'`(]+|["'`),:;]+$/g, '').trim();
+  if (!cleaned) return [];
+  const expanded = expandEnvAndHome(cleaned);
+  if (!expanded) return [];
+  const abs = isAbsolute(expanded) ? resolvePath(expanded) : resolvePath(cwd, expanded);
+  const out = new Set<string>([normSlash(abs)]);
+  const real = resolveRealPath(abs);
+  if (real) out.add(normSlash(real));
+  return [...out];
 }
 
 function pathMatchesDenyRule(candidateRaw: string, denyRuleRaw: string, cwd: string): boolean {
-  const rule = expandHome(denyRuleRaw.trim());
-  if (!rule) return false;
-  const cleaned = candidateRaw.replace(/^["'`(]+|["'`),:;]+$/g, '');
-  if (!cleaned) return false;
+  const ruleExpanded = expandEnvAndHome(denyRuleRaw);
+  if (!ruleExpanded) return false;
+  const candidates = candidateVariants(candidateRaw, cwd);
+  if (candidates.length === 0) return false;
 
-  const absCandidate = isAbsolute(expandHome(cleaned)) ? resolvePath(expandHome(cleaned)) : resolvePath(cwd, cleaned);
-  if (rule.includes('*') || rule.includes('?')) {
-    const re = globToRegex(isAbsolute(rule) ? resolvePath(rule) : rule);
-    if (re.test(absCandidate) || re.test(cleaned)) return true;
-    const base = absCandidate.split('/').pop() ?? '';
-    if (!rule.includes('/') && re.test(base)) return true;
+  const ruleSlash = normSlash(ruleExpanded);
+  // Directory glob `/dir/**` must match BOTH `/dir` itself AND anything under `/dir/...`.
+  if (ruleSlash.endsWith('/**')) {
+    const dirBase = ruleSlash.slice(0, -3);
+    const dirRuleVariants = new Set<string>([normSlash(isAbsolute(dirBase) ? resolvePath(dirBase) : resolvePath(cwd, dirBase))]);
+    const realBase = resolveRealPath(isAbsolute(dirBase) ? resolvePath(dirBase) : resolvePath(cwd, dirBase));
+    if (realBase) dirRuleVariants.add(normSlash(realBase));
+    for (const c of candidates) {
+      const cl = c.toLowerCase();
+      for (const r of dirRuleVariants) {
+        const rl = r.toLowerCase();
+        if (cl === rl || cl.startsWith(`${rl}/`)) return true;
+      }
+    }
     return false;
   }
 
-  const absRule = isAbsolute(rule) ? resolvePath(rule) : resolvePath(cwd, rule);
-  const rel = relative(absRule, absCandidate);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  if (ruleSlash.includes('*') || ruleSlash.includes('?')) {
+    const patternVariants = new Set<string>([ruleSlash]);
+    const starIdx = ruleSlash.search(/[*?]/);
+    if (starIdx > 0) {
+      const prefix = ruleSlash.slice(0, starIdx);
+      const lastSlash = prefix.lastIndexOf('/');
+      if (lastSlash > 0) {
+        const dirPart = prefix.slice(0, lastSlash);
+        const realDir = resolveRealPath(dirPart);
+        if (realDir) patternVariants.add(`${normSlash(realDir)}${ruleSlash.slice(lastSlash)}`);
+      }
+    }
+    for (const pat of patternVariants) {
+      const re = globToRegex(pat);
+      for (const c of candidates) {
+        if (re.test(c)) return true;
+        if (!pat.includes('/')) {
+          const base = c.split('/').pop() ?? '';
+          if (re.test(base)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  const absRule = isAbsolute(ruleSlash) ? resolvePath(ruleSlash) : resolvePath(cwd, ruleSlash);
+  const ruleVariants = new Set<string>([normSlash(absRule)]);
+  const realRule = resolveRealPath(absRule);
+  if (realRule) ruleVariants.add(normSlash(realRule));
+
+  for (const c of candidates) {
+    const cl = c.toLowerCase();
+    for (const r of ruleVariants) {
+      const rl = r.toLowerCase();
+      if (cl === rl || cl.startsWith(`${rl}/`)) return true;
+    }
+  }
+  return false;
+}
+
+const PATH_KEYS = new Set([
+  'path',
+  'file_path',
+  'filepath',
+  'file',
+  'directory',
+  'dir',
+  'cwd',
+  'root',
+  'target',
+  'source',
+  'dest',
+  'destination',
+  'old_path',
+  'new_path',
+  'notebook_path',
+  'blockedPath',
+]);
+
+function collectStructuredCandidates(value: unknown, depth: number, out: string[]): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed) out.push(trimmed);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStructuredCandidates(item, depth + 1, out);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (PATH_KEYS.has(k) || k === 'pattern' || k === 'glob') {
+        collectStructuredCandidates(v, depth + 1, out);
+      } else if (k === 'command' && typeof v === 'string') {
+        for (const tok of v.split(/[\s=]+/)) {
+          if (tok) out.push(tok);
+        }
+      } else if (v && typeof v === 'object') {
+        collectStructuredCandidates(v, depth + 1, out);
+      }
+    }
+  }
 }
 
 /**
- * Check whether any path token in `preview` or `title` references a restricted path under
- * `inbox_policy.deny_read_paths`.
+ * Check whether structured native tool input, `blockedPath`, `preview`, or `title` references a
+ * restricted path under `inbox_policy.deny_read_paths`.
  */
 export function matchesDenyReadPaths(
   preview: string | undefined,
   title: string | undefined,
   denyReadPaths: readonly string[] | undefined,
   cwd: string,
+  native?: unknown,
 ): string | undefined {
   if (!denyReadPaths || denyReadPaths.length === 0) return undefined;
+  const candidates: string[] = [];
+  let effectiveCwd = cwd;
+
+  if (isRecord(native)) {
+    if (typeof native.blockedPath === 'string' && native.blockedPath.trim()) {
+      candidates.push(native.blockedPath.trim());
+    }
+    if (isRecord(native.input)) {
+      if (typeof native.input.cwd === 'string' && native.input.cwd.trim()) {
+        const exp = expandEnvAndHome(native.input.cwd);
+        effectiveCwd = isAbsolute(exp) ? resolvePath(exp) : resolvePath(cwd, exp);
+        candidates.push(native.input.cwd.trim());
+      }
+      collectStructuredCandidates(native.input, 0, candidates);
+    }
+  }
+
   const text = [preview ?? '', title ?? ''].join(' ').trim();
-  if (!text) return undefined;
-  const tokens = text.split(/[\s=]+/).filter(Boolean);
+  if (text) {
+    for (const tok of text.split(/[\s=]+/)) {
+      if (tok) candidates.push(tok);
+    }
+  }
+  if (candidates.length === 0) return undefined;
+
   for (const deny of denyReadPaths) {
     const trimmedDeny = deny.trim();
     if (!trimmedDeny) continue;
-    for (const tok of tokens) {
-      if (pathMatchesDenyRule(tok, trimmedDeny, cwd)) {
+    for (const tok of candidates) {
+      if (pathMatchesDenyRule(tok, trimmedDeny, effectiveCwd)) {
         return trimmedDeny;
       }
     }
   }
   return undefined;
+}
+
+/**
+ * Translate `inbox_policy.deny_read_paths` into Claude Code `--disallowedTools` rules
+ * (`Read(//...)`, `Grep(//...)`, `Glob(//...)`, `Edit(//...)`, `Write(//...)`), including both
+ * original and symlink-resolved targets.
+ */
+export function inboxDenyDisallowedTools(denyReadPaths: readonly string[] | undefined): string[] {
+  if (!denyReadPaths || denyReadPaths.length === 0) return [];
+  const rules = new Set<string>();
+  const tools = ['Read', 'Grep', 'Glob', 'Edit', 'Write'];
+  for (const raw of denyReadPaths) {
+    const expanded = expandEnvAndHome(raw);
+    if (!expanded || expanded.includes(',')) continue;
+    const isDirGlob = normSlash(expanded).endsWith('/**');
+    const base = isDirGlob ? normSlash(expanded).slice(0, -3) : normSlash(expanded);
+    const paths = new Set<string>([base]);
+    if (isAbsolute(base)) {
+      const real = resolveRealPath(base);
+      if (real && !real.includes(',')) paths.add(normSlash(real));
+    }
+    for (const p of paths) {
+      if (!p) continue;
+      const prefixed = p.startsWith('/') ? `/${p}` : `/${p}`;
+      const suffix = isDirGlob ? '/**' : '';
+      for (const t of tools) {
+        rules.add(`${t}(${prefixed}${suffix})`);
+        if (isDirGlob) rules.add(`${t}(${prefixed})`);
+      }
+    }
+  }
+  return [...rules];
+}
+
+function isShellRequest(req: BodyOf<'request.opened'>, native?: unknown): boolean {
+  if (isRecord(native)) {
+    const tool = typeof native.toolName === 'string' ? native.toolName.trim() : '';
+    if (tool) return /^(bash|shell|command|run_command)$/i.test(tool);
+    if (isRecord(native.input) && typeof native.input.command === 'string') return true;
+  }
+  return /^(bash|shell|command)\s*:/i.test(req.title);
+}
+
+function extractCommandPreview(req: BodyOf<'request.opened'>, native?: unknown): string | undefined {
+  if (isRecord(native) && isRecord(native.input) && typeof native.input.command === 'string' && native.input.command.trim()) {
+    return native.input.command;
+  }
+  if (req.inputPreview && req.inputPreview.trim()) return req.inputPreview;
+  const colonIdx = req.title.indexOf(':');
+  if (colonIdx >= 0 && /^(bash|shell|command)$/i.test(req.title.slice(0, colonIdx).trim())) {
+    return req.title.slice(colonIdx + 1).trim();
+  }
+  return undefined;
+}
+
+function extractFilePath(req: BodyOf<'request.opened'>, native?: unknown): string | undefined {
+  if (isRecord(native)) {
+    if (isRecord(native.input)) {
+      for (const key of ['file_path', 'path', 'notebook_path', 'target', 'destination']) {
+        const v = native.input[key];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+    }
+    if (typeof native.blockedPath === 'string' && native.blockedPath.trim()) return native.blockedPath.trim();
+  }
+  return req.inputPreview;
 }
 
 function isElicitationToolName(name: string): boolean {
@@ -274,6 +522,12 @@ function saveRecordsMap(kernel: KernelContext, map: Record<string, PersistedSess
   kernel.records.set(SESSIONS_RECORD_KEY, keys.length > 0 ? JSON.stringify(map) : undefined);
 }
 
+function substituteString(ctx: { substitute(v: unknown, where: string): unknown; fail(msg: string): never }, v: unknown, where: string): string {
+  const s = ctx.substitute(v, where);
+  if (typeof s !== 'string') ctx.fail(`${where} must be a string`);
+  return s;
+}
+
 /**
  * Optional feature module exposing agents-io as a Persona runtime (`caps.assistant`, `caps.supervision_policy`).
  * Off unless `personaRuntime` is configured in the daemon config (with `enabled !== false`).
@@ -281,7 +535,7 @@ function saveRecordsMap(kernel: KernelContext, map: Record<string, PersistedSess
 export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
   id: 'persona-runtime',
   kind: 'feature',
-  needs: ['kernel:lanes', 'kernel:events', 'kernel:subscribe', 'kernel:records', 'kernel:blobs', 'kernel:runConfig'],
+  needs: ['kernel:lanes', 'kernel:events', 'kernel:subscribe', 'kernel:records', 'kernel:blobs', 'kernel:runConfig', 'kernel:agents'],
   features: [FEATURE],
   mcpTools: PERSONA_MCP_TOOLS,
   config: {
@@ -291,12 +545,12 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
     resolve: (raw, ctx) => {
       const c = (raw ?? {}) as Omit<PersonaRuntimeSection, 'enabled'>;
       const out: PersonaRuntimeConfig = {};
-      if (c.runtime !== undefined) out.runtime = ctx.substitute(c.runtime);
-      if (c.name !== undefined) out.name = ctx.substitute(c.name);
-      if (c.launcher !== undefined) out.launcher = ctx.substitute(c.launcher);
-      if (c.socketPath !== undefined) out.socketPath = ctx.path(ctx.substitute(c.socketPath));
-      if (c.assistantDir !== undefined) out.assistantDir = ctx.path(ctx.substitute(c.assistantDir));
-      if (c.agent !== undefined) out.agent = ctx.substitute(c.agent);
+      if (c.runtime !== undefined) out.runtime = substituteString(ctx, c.runtime, 'personaRuntime.runtime');
+      if (c.name !== undefined) out.name = substituteString(ctx, c.name, 'personaRuntime.name');
+      if (c.launcher !== undefined) out.launcher = substituteString(ctx, c.launcher, 'personaRuntime.launcher');
+      if (c.socketPath !== undefined) out.socketPath = ctx.path(substituteString(ctx, c.socketPath, 'personaRuntime.socketPath'));
+      if (c.assistantDir !== undefined) out.assistantDir = ctx.path(substituteString(ctx, c.assistantDir, 'personaRuntime.assistantDir'));
+      if (c.agent !== undefined) out.agent = substituteString(ctx, c.agent, 'personaRuntime.agent');
       if (c.answerFirst !== undefined) out.answerFirst = c.answerFirst;
       return out;
     },
@@ -305,44 +559,14 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
     let runtime: PersonaRuntime | undefined;
     let driver: AgentsIoRuntimeDriver | undefined;
     let stopping = false;
+    let warnedMissingTools = false;
     const subs = new Map<string, KernelSubscription>();
     const turnEndWaiters = new Map<string, Set<() => void>>();
-    const inboxWorkers = new Map<string, ChildProcess>();
 
-    const killInboxWorker = (sessionId: string): void => {
-      const child = inboxWorkers.get(sessionId);
-      if (!child) return;
-      inboxWorkers.delete(sessionId);
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // already exited
-      }
-    };
-
-    const spawnInboxWorker = (sessionId: string, restart: boolean): number => {
-      const existing = inboxWorkers.get(sessionId);
-      if (!restart && existing && existing.pid && existing.exitCode === null && !existing.killed) {
-        return existing.pid;
-      }
-      if (existing) killInboxWorker(sessionId);
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], {
-        stdio: 'ignore',
-      });
-      child.unref();
-      if (!child.pid || child.pid === process.pid) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-        throw new RpcError('failed to spawn dedicated inbox worker process', 'invalid_worker_pid', { delivered: 'none' });
-      }
-      inboxWorkers.set(sessionId, child);
-      child.once('exit', () => {
-        if (inboxWorkers.get(sessionId) === child) inboxWorkers.delete(sessionId);
-      });
-      return child.pid;
+    const agentExposesPersonaTools = (): boolean => {
+      if (!kernel.agents?.tools) return true;
+      const list = kernel.agents.tools(cfg.agent);
+      return list.includes(TOOL_CALL_NAME) && list.includes(TOOL_LIST_NAME);
     };
 
     const notifyTurnEnd = (sessionKey: string): void => {
@@ -383,7 +607,7 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           for await (const ev of sub) {
             if (stopping) break;
             driver?.handleSessionEvent(sessionKey, ev);
-            if (ev.body.t === 'turn.completed' || ev.body.t === 'turn.interrupted' || ev.body.t === 'turn.failed') {
+            if (ev.body.t === 'turn.completed') {
               notifyTurnEnd(sessionKey);
             }
           }
@@ -449,7 +673,7 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
       },
       offeredTools: () => (runtime?.hubConnected && runtime.assistantTools.length > 0 ? [TOOL_LIST_NAME, TOOL_CALL_NAME] : []),
       hooks: {
-        resolver: (ctx: TurnContext, req?: BodyOf<'request.opened'>) => {
+        resolver: (ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown) => {
           const sid = sessionIdFromKey(ctx.sessionKey);
           if (!sid) return undefined;
           const session = driver?.getSession(sid);
@@ -458,7 +682,13 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
 
           // 0. Inbox isolation policy (origin: "inbox"): deny_read_paths, forbid_elicitation, force_command_ask.
           if (inboxPolicy && req) {
-            const matchedDeny = matchesDenyReadPaths(req.inputPreview, req.title, inboxPolicy.deny_read_paths, session?.cwd ?? process.cwd());
+            const matchedDeny = matchesDenyReadPaths(
+              req.inputPreview,
+              req.title,
+              inboxPolicy.deny_read_paths,
+              session?.cwd ?? process.cwd(),
+              native,
+            );
             if (matchedDeny) {
               return {
                 kind: 'auto',
@@ -481,7 +711,8 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
 
           // 1. Command-gate shell interception: block gated shell commands/paths and name the Persona tool to use.
           if (isAssistant && runtime && req && (req.kind === 'tool_approval' || req.kind === 'permissions')) {
-            const gated = matchShellGateTool(req.inputPreview, runtime.assistantTools);
+            const cmdPreview = extractCommandPreview(req, native);
+            const gated = matchShellGateTool(cmdPreview, runtime.assistantTools);
             if (gated) {
               return {
                 kind: 'auto',
@@ -499,7 +730,7 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           }
 
           // 2. Plan mode is read-only.
-          const mode = session?.permissionMode?.toLowerCase();
+          const mode = session?.permissionMode?.trim().toLowerCase();
           if (mode === 'plan' && req && (req.kind === 'file_change' || req.risk?.writes || req.risk?.elevated)) {
             return {
               kind: 'auto',
@@ -507,13 +738,31 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
             };
           }
 
-          // 3. Changes inside memory_dir are auto-allowed outside plan mode (when not blocked by deny_read_paths above).
+          // 3. Non-inbox permission modes applied directly to peer turns (bypassPermissions / acceptEdits).
+          // When the node advertises `assistant_command_gate`, Bash cards still route to Persona so the node's
+          // command gate can inspect gated writes and issue gate-proxy grants (and auto-allow non-gated commands in bypass).
+          if (!inboxPolicy && session?.origin !== 'inbox' && req) {
+            const shellNeedsNodeGate =
+              isAssistant && runtime?.nodeHas('assistant_command_gate') === true && isShellRequest(req, native);
+            if (
+              (mode === 'bypasspermissions' || mode === 'bypass' || mode === 'bypass_permissions') &&
+              (req.kind === 'tool_approval' || req.kind === 'permissions' || req.kind === 'file_change') &&
+              !shellNeedsNodeGate
+            ) {
+              return { kind: 'auto', decision: { kind: 'allow_once' } };
+            }
+            if ((mode === 'acceptedits' || mode === 'accept_edits') && req.kind === 'file_change') {
+              return { kind: 'auto', decision: { kind: 'allow_once' } };
+            }
+          }
+
+          // 4. Changes inside memory_dir are auto-allowed outside plan mode (when not blocked by deny_read_paths above).
           if (
             session?.memoryDir &&
             mode !== 'plan' &&
             req &&
             req.kind === 'file_change' &&
-            isInsideDir(req.inputPreview, session.memoryDir, session.cwd)
+            isInsideDir(extractFilePath(req, native), session.memoryDir, session.cwd)
           ) {
             return { kind: 'auto', decision: { kind: 'allow_once' } };
           }
@@ -523,28 +772,60 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
       },
       start: async () => {
         stopping = false;
+        warnedMissingTools = false;
+        if (kernel.agents?.tools) {
+          const configured = kernel.agents.tools(cfg.agent);
+          if (configured.length === 0) {
+            warnedMissingTools = true;
+            kernel.log(
+              'warn',
+              `persona-runtime: agent "${cfg.agent ?? 'default'}" has no tools configured; set agents.${cfg.agent ?? '<name>'}.tools: true (or include ${TOOL_LIST_NAME} and ${TOOL_CALL_NAME}) to expose Persona assistant tools to the model`,
+            );
+          }
+        }
         const backend: AgentsIoRuntimeBackend = {
-          async openSession({ sessionKey, cwd, mode, origin, inboxPolicy, env, supervisionInstructions }) {
-            applyRunMode(kernel, sessionKey, mode, origin);
+          async openSession({ sessionKey, cwd, mode, effort, origin, inboxPolicy, env, supervisionInstructions, eager, reset }) {
+            applyRunMode(kernel, sessionKey, mode, origin, effort);
             if (origin === 'inbox' && inboxPolicy && kernel.lanes.setInstructions) {
               const policyText = formatInboxPolicyInstructions(inboxPolicy);
               const combined = supervisionInstructions ? `${policyText}\n\n${supervisionInstructions}` : policyText;
               await kernel.lanes.setInstructions(sessionKey, combined);
             }
-            const openOpts: { cwd?: string; env?: Record<string, string> } = {};
-            if (cwd) openOpts.cwd = cwd;
-            if (env) openOpts.env = env;
-            await kernel.lanes.open(sessionKey, cfg.agent, Object.keys(openOpts).length > 0 ? openOpts : undefined);
+            const disallowedTools = origin === 'inbox' && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : [];
+            const res = await kernel.lanes.open(sessionKey, cfg.agent, {
+              ...(cwd ? { cwd } : {}),
+              ...(env ? { env } : {}),
+              disallowedTools,
+              loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
+              ...(eager ? { eager: true } : {}),
+              ...(reset ? { reset: true } : {}),
+            });
             ensureSubscription(sessionKey);
+            const workerPid = res?.workerPid ?? kernel.lanes.workerPid?.(sessionKey);
+            return workerPid ? { workerPid } : undefined;
           },
-          async ensureInboxWorker(sessionId, opts) {
-            return spawnInboxWorker(sessionId, opts?.restart === true);
-          },
-          async sendInput({ sessionKey, text, images, context, clientMsgId, assistant, mode, origin, inboxPolicy, env, assistantTools }) {
-            ensureSubscription(sessionKey);
-            applyRunMode(kernel, sessionKey, mode, origin);
+          async updateRunConfig({ sessionKey, mode, effort, origin, env }) {
+            applyRunMode(kernel, sessionKey, mode, origin, effort);
             if (env) {
-              await kernel.lanes.open(sessionKey, cfg.agent, { env });
+              await kernel.lanes.open(sessionKey, cfg.agent, {
+                env,
+                loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
+              });
+            }
+          },
+          getWorkerPid(sessionKey) {
+            return kernel.lanes.workerPid?.(sessionKey);
+          },
+          async sendInput({ sessionId, sessionKey, text, images, context, clientMsgId, assistant, mode, effort, origin, inboxPolicy, env, assistantTools }) {
+            ensureSubscription(sessionKey);
+            applyRunMode(kernel, sessionKey, mode, origin, effort);
+            if (env || !kernel.lanes.has(sessionKey)) {
+              const disallowedTools = origin === 'inbox' && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : undefined;
+              await kernel.lanes.open(sessionKey, cfg.agent, {
+                ...(env ? { env } : {}),
+                ...(disallowedTools !== undefined ? { disallowedTools } : {}),
+                loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
+              });
             }
 
             const content: ContentBlock[] = [];
@@ -555,8 +836,16 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
                 ? assistantTools.filter((t) => !isElicitationToolName(t.name))
                 : assistantTools;
             if (assistant && filteredTools && filteredTools.length > 0) {
-              const hint = formatToolsContextHint(filteredTools);
-              if (hint) contextParts.push(hint);
+              if (agentExposesPersonaTools()) {
+                const hint = formatToolsContextHint(filteredTools);
+                if (hint) contextParts.push(hint);
+              } else if (!warnedMissingTools) {
+                warnedMissingTools = true;
+                kernel.log(
+                  'warn',
+                  `persona-runtime: suppressing Persona assistant tools hint because agents.${cfg.agent ?? '<name>'}.tools does not include ${TOOL_LIST_NAME} and ${TOOL_CALL_NAME}`,
+                );
+              }
             }
             const composed =
               contextParts.length > 0
@@ -573,7 +862,9 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
             }
             if (content.length === 0) content.push({ type: 'text', text: '' });
 
+            const inputId = clientMsgId ? `pr_${sessionId}_${clientMsgId}` : `pr_${randomUUID()}`;
             const res = await kernel.lanes.input(sessionKey, {
+              inputId,
               content,
               origin: peerOrigin(sessionKey),
               replyRoute: null,
@@ -589,7 +880,14 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
             if (res.disposition === 'observe_only') {
               throw new RpcError('input was kept as context only (observe_only)', 'observe_only', { delivered: 'none' });
             }
-            return { queued: res.disposition === 'queued' };
+            if (res.disposition === 'duplicate') {
+              return { duplicate: true };
+            }
+            const workerPid = kernel.lanes.workerPid?.(sessionKey);
+            return {
+              queued: res.disposition === 'queued',
+              ...(workerPid ? { workerPid } : {}),
+            };
           },
           async interrupt(sessionKey) {
             ensureSubscription(sessionKey);
@@ -632,10 +930,9 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           async fallbackResolve() {
             return { kind: 'deny', message: 'Interaction was dismissed on the phone.' };
           },
-          async closeSession(sessionKey, sessionId) {
+          async closeSession(sessionKey) {
             stopSubscription(sessionKey);
-            const sid = sessionId ?? sessionIdFromKey(sessionKey);
-            if (sid) killInboxWorker(sid);
+            await kernel.lanes.close?.(sessionKey, 'session closed');
           },
           loadPersistedSessions() {
             return Object.values(loadRecordsMap(kernel));
@@ -669,7 +966,7 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           ...(cfg.answerFirst ? { answerFirst: cfg.answerFirst } : {}),
           assistant: true,
           supervisionPolicy: typeof kernel.lanes.setInstructions === 'function',
-          inboxPolicy: true,
+          inboxPolicy: typeof kernel.lanes.workerPid === 'function',
           assistantEnvironment: true,
           log: (msg) => kernel.log('info', msg),
         };
@@ -689,7 +986,6 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
               hubConnected: runtime.hubConnected,
               assistantTools: runtime.assistantTools.length,
               subscriptions: subs.size,
-              inboxWorkers: inboxWorkers.size,
             }
           : undefined,
       stop: async () => {
@@ -697,7 +993,6 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
         for (const sk of [...turnEndWaiters.keys()]) notifyTurnEnd(sk);
         for (const sub of subs.values()) sub.close();
         subs.clear();
-        for (const sid of [...inboxWorkers.keys()]) killInboxWorker(sid);
         runtime?.stop();
         runtime = undefined;
         driver = undefined;

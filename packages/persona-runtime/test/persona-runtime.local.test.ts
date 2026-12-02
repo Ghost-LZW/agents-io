@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ClientCommand, Decision, KernelContext, KernelSubscription, Origin, SessionEvent } from '@agents-io/protocol';
+import type { ClientCommand, Decision, InputRecord, KernelContext, KernelSubscription, Origin, SessionEvent } from '@agents-io/protocol';
+import { LoopGuard } from '@agents-io/session';
 import {
   Peer,
   PERSONA_RUNTIME_PRINCIPAL_ID,
@@ -10,6 +12,7 @@ import {
   clampInboxMode,
   createAgentsIoPersonaRuntime,
   defaultSocketPath,
+  inboxDenyDisallowedTools,
   isInsideDir,
   matchShellGateTool,
   matchesDenyReadPaths,
@@ -32,6 +35,7 @@ interface FakeNode {
   mcpToolsCalls: Array<Record<string, unknown>>;
   mcpCalls: Array<Record<string, unknown>>;
   tools: HubTool[];
+  issueOriginToken: (token: string, opts?: { sessionId?: string; fresh?: boolean }) => void;
   resolveInteraction: (ix: InteractionPayload) => InteractionResolution | Promise<InteractionResolution>;
   last(event: string): Record<string, unknown> | undefined;
   all(event: string): Array<Record<string, unknown>>;
@@ -47,6 +51,10 @@ async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub
     markReady = r;
   });
 
+  const issuedTokens = new Map<string, { sessionId?: string; fresh?: boolean }>();
+  const knownSessions = new Set<string>();
+  const attestedPids = new Map<number, string>();
+
   const node: FakeNode = {
     socketPath,
     hello: undefined,
@@ -61,6 +69,9 @@ async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub
       { name: 'ask_user', description: 'Ask user' },
       { name: 'phone_notify', description: 'Notify phone' },
     ],
+    issueOriginToken: (token, o = {}) => {
+      issuedTokens.set(token, o);
+    },
     resolveInteraction: () => ({ allow: true }),
     last: (ev) => node.events.filter((e) => e.event === ev).at(-1)?.params,
     all: (ev) => node.events.filter((e) => e.event === ev).map((e) => e.params),
@@ -102,6 +113,30 @@ async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub
           return node.resolveInteraction(ix);
         }
         if (method === 'session.attest_origin') {
+          const sid = String(params.session_id ?? '');
+          const origin = String(params.origin ?? '');
+          const token = String(params.origin_token ?? '');
+          const workerPid = Number(params.worker_pid ?? 0);
+          if (origin !== 'inbox' || !sid || !Number.isSafeInteger(workerPid) || workerPid <= 0 || workerPid === process.pid) {
+            throw new RpcError('invalid origin attestation parameters', 'invalid_origin');
+          }
+          const spec = issuedTokens.get(token);
+          if (!spec) {
+            throw new RpcError('unknown or already-used origin_token', 'invalid_origin');
+          }
+          if (spec.sessionId && spec.sessionId !== sid) {
+            throw new RpcError('origin_token bound to different session_id', 'invalid_origin');
+          }
+          if (spec.fresh && knownSessions.has(sid)) {
+            throw new RpcError('session is not fresh for start attestation', 'invalid_origin');
+          }
+          const ownerOfPid = attestedPids.get(workerPid);
+          if (ownerOfPid && ownerOfPid !== sid) {
+            throw new RpcError('worker_pid already attested to another session', 'invalid_origin');
+          }
+          issuedTokens.delete(token);
+          knownSessions.add(sid);
+          attestedPids.set(workerPid, sid);
           node.attestCalls.push(params);
           return { ok: true };
         }
@@ -127,6 +162,238 @@ async function until<T>(fn: () => T | undefined | false, timeoutMs = 3000): Prom
   }
 }
 
+interface RealisticFakeKernelOptions {
+  records?: Map<string, string>;
+  eventLogs?: Map<string, SessionEvent[]>;
+  agentTools?: (agent: string | undefined) => string[];
+  busySessions?: Set<string>;
+}
+
+function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
+  const records = opts.records ?? new Map<string, string>();
+  const eventLogs = opts.eventLogs ?? new Map<string, SessionEvent[]>();
+  const busySessions = opts.busySessions ?? new Set<string>();
+  const knownInputIds = new Map<string, Set<string | undefined>>();
+  const openedLanes: Array<{
+    sessionKey: string;
+    agent?: string;
+    opts?: {
+      cwd?: string;
+      env?: Record<string, string>;
+      disallowedTools?: readonly string[];
+      loopGuardExemptPrincipals?: readonly string[];
+      eager?: boolean;
+      reset?: boolean;
+    };
+  }> = [];
+  const lanePids = new Map<string, number>();
+  let nextPid = 500_000;
+  const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
+  const blobs: Array<{ mime: string; size: number }> = [];
+  const runConfigs: Array<{ sessionKey: string; o: unknown }> = [];
+  const instructionsMap = new Map<string, string | null>();
+  const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
+  const logs: Array<{ level: string; msg: string }> = [];
+  const inputRecords: Array<{ sessionKey: string; input: InputRecord }> = [];
+  let nextInputOverride: { ok: true; disposition?: 'new_turn' | 'queued' | 'observe_only' } | { ok: false; reason: string } | undefined;
+
+  // Rebuild known inputIds from persisted log on startup (mirrors Lane.rebuildContext).
+  for (const [sk, evs] of eventLogs) {
+    const set = new Set<string | undefined>();
+    for (const ev of evs) {
+      if (ev.body.t === 'input.admitted') set.add(ev.body.inputId);
+    }
+    if (set.size > 0) knownInputIds.set(sk, set);
+  }
+
+  const kernel = {
+    id: 'persona-runtime',
+    log: (level: string, msg: string) => {
+      logs.push({ level, msg });
+    },
+    events: (sk: string) => [...(eventLogs.get(sk) ?? [])],
+    head: (sk: string) => eventLogs.get(sk)?.length ?? 0,
+    subscribe: (sessionKey: string): KernelSubscription => {
+      const queue: SessionEvent[] = [];
+      let wake: (() => void) | undefined;
+      const ctrl = {
+        closed: false,
+        push(ev: SessionEvent) {
+          const log = eventLogs.get(sessionKey) ?? [];
+          log.push(ev);
+          eventLogs.set(sessionKey, log);
+          if (ev.body.t === 'turn.started') busySessions.add(sessionKey);
+          if (ev.body.t === 'turn.completed') busySessions.delete(sessionKey);
+          queue.push(ev);
+          const w = wake;
+          wake = undefined;
+          w?.();
+        },
+      };
+      subscribers.set(sessionKey, ctrl);
+      return {
+        dropped: 0,
+        close() {
+          ctrl.closed = true;
+          const w = wake;
+          wake = undefined;
+          w?.();
+        },
+        async *[Symbol.asyncIterator]() {
+          while (!ctrl.closed || queue.length > 0) {
+            if (queue.length > 0) {
+              yield queue.shift()!;
+              continue;
+            }
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+          }
+        },
+      };
+    },
+    agents: {
+      names: () => ['brain'],
+      tools: (agent: string | undefined) =>
+        opts.agentTools ? opts.agentTools(agent) : ['persona_assistant_tools', 'persona_assistant_call'],
+    },
+    lanes: {
+      has: (sk: string) => openedLanes.some((l) => l.sessionKey === sk),
+      open: async (
+        sessionKey: string,
+        agent?: string,
+        openOpts?: {
+          cwd?: string;
+          env?: Record<string, string>;
+          disallowedTools?: readonly string[];
+          loopGuardExemptPrincipals?: readonly string[];
+          eager?: boolean;
+          reset?: boolean;
+        },
+      ) => {
+        openedLanes.push({ sessionKey, agent, opts: openOpts });
+        if (openOpts?.reset) lanePids.delete(sessionKey);
+        if (openOpts?.eager && !lanePids.has(sessionKey)) {
+          lanePids.set(sessionKey, ++nextPid);
+        }
+        const pid = lanePids.get(sessionKey);
+        return pid ? { workerPid: pid } : {};
+      },
+      workerPid: (sk: string) => lanePids.get(sk),
+      close: async (sk: string) => {
+        lanePids.delete(sk);
+        busySessions.delete(sk);
+      },
+      setInstructions: async (sk: string, instr: string | null) => {
+        if (busySessions.has(sk)) {
+          throw Object.assign(new Error(`session ${sk} is busy`), { code: 'busy' });
+        }
+        instructionsMap.set(sk, instr);
+      },
+      command: async (cmd: ClientCommand, origin: Origin) => {
+        commands.push({ cmd, origin });
+        if (cmd.type === 'interrupt') {
+          setTimeout(() => {
+            subscribers.get(cmd.sessionKey)?.push({
+              v: 1,
+              sessionKey: cmd.sessionKey,
+              generation: 1,
+              seq: (eventLogs.get(cmd.sessionKey)?.length ?? 0) + 1,
+              ts: Date.now(),
+              body: { t: 'turn.completed', turnId: 't-int', status: 'interrupted' },
+            } as SessionEvent);
+          }, 15);
+          return { ok: true as const, value: {} };
+        }
+        return { ok: true as const, value: {} };
+      },
+      input: async (sk: string, input: InputRecord) => {
+        inputRecords.push({ sessionKey: sk, input });
+        if (nextInputOverride) {
+          const r = nextInputOverride;
+          if (r.ok && r.disposition === 'observe_only') {
+            const log = eventLogs.get(sk) ?? [];
+            log.push({
+              v: 1,
+              sessionKey: sk,
+              generation: 1,
+              seq: log.length + 1,
+              ts: Date.now(),
+              body: { t: 'input.admitted', inputId: input.inputId, disposition: 'observe_only', input },
+            } as unknown as SessionEvent);
+            eventLogs.set(sk, log);
+          }
+          return r;
+        }
+        // Mirror real Lane.input dedupe by inputId (including undefined!).
+        let known = knownInputIds.get(sk);
+        if (!known) {
+          known = new Set();
+          knownInputIds.set(sk, known);
+        }
+        if (known.has(input.inputId)) {
+          return { ok: true as const, disposition: 'duplicate' as const };
+        }
+        known.add(input.inputId);
+        const disposition = busySessions.has(sk) ? ('queued' as const) : ('new_turn' as const);
+        busySessions.add(sk);
+        if (!lanePids.has(sk)) lanePids.set(sk, ++nextPid);
+        const log = eventLogs.get(sk) ?? [];
+        log.push({
+          v: 1,
+          sessionKey: sk,
+          generation: 1,
+          seq: log.length + 1,
+          ts: Date.now(),
+          body: { t: 'input.admitted', inputId: input.inputId, disposition, input },
+        } as unknown as SessionEvent);
+        eventLogs.set(sk, log);
+        return { ok: true as const, disposition };
+      },
+    },
+    records: {
+      get: (k: string) => records.get(k),
+      set: (k: string, v: string | undefined) => {
+        if (v === undefined) records.delete(k);
+        else records.set(k, v);
+      },
+    },
+    blobs: {
+      put: async (bytes: Uint8Array, meta: { mime: string }) => {
+        blobs.push({ mime: meta.mime, size: bytes.byteLength });
+        return `sha256:img-${blobs.length}`;
+      },
+    },
+    runConfig: {
+      get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
+      set: (sessionKey: string, o: unknown) => {
+        runConfigs.push({ sessionKey, o });
+      },
+      presets: () => [],
+      offering: () => [],
+    },
+  } as unknown as KernelContext;
+
+  return {
+    kernel,
+    records,
+    eventLogs,
+    busySessions,
+    openedLanes,
+    lanePids,
+    commands,
+    blobs,
+    runConfigs,
+    instructionsMap,
+    subscribers,
+    logs,
+    inputRecords,
+    setNextInputOverride: (r: typeof nextInputOverride) => {
+      nextInputOverride = r;
+    },
+  };
+}
+
 describe('PersonaRuntime with caps.assistant', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -136,7 +403,7 @@ describe('PersonaRuntime with caps.assistant', () => {
     }
   });
 
-  it('declares caps.assistant, handles session.start/send/interrupt, streaming items, mcp.tools{assistant:true}, phone-first cards, and assistantPid', async () => {
+  it('declares caps.assistant, filters stream/non-final snapshots/Codex messages, formats Bash/file cards, respects allowAlways, and handles mcp.tools', async () => {
     const node = await startFakeNode();
     cleanups.push(() => node.close());
 
@@ -210,8 +477,10 @@ describe('PersonaRuntime with caps.assistant', () => {
     // Refuses reporting main process PID.
     expect(runtime.assistantPid('asst-1', process.pid)).toBe(false);
 
-    // 3. Watch the session and send an assistant message with hidden <persona-context> and client_msg_id.
-    await node.peer!.call('session.watch', { session_id: 'asst-1' });
+    // 3. Watch the session (with since_seq: 0 and stale history -> must NOT emit an empty from_seq: 0 batch!).
+    await node.peer!.call('session.watch', { session_id: 'asst-1', since_seq: 0, history: 'old-stale-history' });
+    expect(node.all('session.items').some((p) => p.from_seq === 0 && (p.items as unknown[]).length === 0)).toBe(false);
+
     await node.peer!.call('session.send', {
       session_id: 'asst-1',
       text: 'Check the build',
@@ -247,36 +516,42 @@ describe('PersonaRuntime with caps.assistant', () => {
       { name: 'phone_notify', args: { text: 'hi' }, session_id: 'asst-1', assistant: true },
     ]);
 
-    // Visible chat items carry user text + client_msg_id, NOT <persona-context>.
-    const page1 = await node.peer!.call<{ items: Array<{ role: string; text?: string; client_msg_id?: string }> }>('session.items', {
-      session_id: 'asst-1',
-    });
-    expect(page1.items).toHaveLength(1);
-    expect(page1.items[0]).toMatchObject({ role: 'user', text: 'Check the build', client_msg_id: 'cmsg-1' });
-    expect(page1.items[0]!.text).not.toContain('Live snapshot');
-
-    // 4. Streaming deltas, tool items, and final snapshot push over session.delta / session.items.
+    // 4. Streaming deltas filter out reasoning / command_output / subagent deltas; non-final snapshots and Codex agent_message items are skipped.
     const sk = driver.getSession('asst-1')!.sessionKey;
-    const mkEv = (seq: number, body: SessionEvent['body']): SessionEvent => ({
-      v: 1,
-      sessionKey: sk,
-      generation: 1,
-      seq,
-      ts: Date.now(),
-      body,
-    });
+    const mkEv = (seq: number, body: SessionEvent['body'], extra: Partial<SessionEvent> = {}): SessionEvent =>
+      ({
+        v: 1,
+        sessionKey: sk,
+        generation: 1,
+        seq,
+        ts: Date.now(),
+        body,
+        ...extra,
+      }) as SessionEvent;
 
-    driver.handleSessionEvent(sk, mkEv(1, { t: 'turn.started', turnId: 't1', inputIds: ['in1'], run: { harness: 'claude', profile: 'default' } }));
-    driver.handleSessionEvent(sk, mkEv(2, { t: 'text.delta', turnId: 't1', delta: 'Working on ' }));
-    driver.handleSessionEvent(sk, mkEv(3, { t: 'item.started', turnId: 't1', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'running', inputSummary: 'pnpm test' } }));
-    driver.handleSessionEvent(sk, mkEv(4, { t: 'item.completed', turnId: 't1', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'completed', result: { ok: true, preview: 'all green' } } }));
-    driver.handleSessionEvent(sk, mkEv(5, { t: 'text.snapshot', turnId: 't1', text: 'Build is green.' }));
-    driver.handleSessionEvent(sk, mkEv(6, { t: 'turn.completed', turnId: 't1', status: 'completed' }));
+    driver.handleSessionEvent(sk, mkEv(1, { t: 'turn.started', turnId: 't1', inputIds: ['in1'], replyRoute: null }));
+    // Reasoning, command_output, and subagent answer deltas MUST NOT leak to session.delta!
+    driver.handleSessionEvent(sk, mkEv(2, { t: 'text.delta', delta: 'secret thinking ', stream: 'reasoning' }));
+    driver.handleSessionEvent(sk, mkEv(3, { t: 'text.delta', delta: 'stdout noise ', stream: 'command_output' }));
+    driver.handleSessionEvent(sk, mkEv(4, { t: 'text.delta', delta: 'subagent text ', stream: 'answer' }, { parentItemId: 'sub-1' }));
+    driver.handleSessionEvent(sk, mkEv(5, { t: 'text.delta', delta: 'Working on ', stream: 'answer' }));
+    // Codex agent_message / user_message item lifecycle must NOT become tool_use/tool_result!
+    driver.handleSessionEvent(sk, mkEv(6, { t: 'item.started', item: { itemId: 'am1', type: 'agent_message', title: 'msg', status: 'running' } }));
+    driver.handleSessionEvent(sk, mkEv(7, { t: 'item.completed', item: { itemId: 'am1', type: 'agent_message', title: 'msg', status: 'completed' } }));
+    // Real command item with ItemSummary.result { preview, truncated, isError }.
+    driver.handleSessionEvent(sk, mkEv(8, { t: 'item.started', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'running', inputSummary: 'pnpm test' } }));
+    driver.handleSessionEvent(sk, mkEv(9, { t: 'item.completed', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'completed', result: { preview: 'all green', truncated: false, isError: false } } }));
+    // Non-final snapshot followed by final:true snapshot -> ONLY ONE assistant reply item!
+    driver.handleSessionEvent(sk, mkEv(10, { t: 'text.snapshot', text: 'Build is green.', final: false }));
+    driver.handleSessionEvent(sk, mkEv(11, { t: 'text.snapshot', text: 'Build is green.', final: true }));
+    driver.handleSessionEvent(sk, mkEv(12, { t: 'turn.completed', turnId: 't1', status: 'completed' }));
 
     await until(() => node.all('session.delta').some((d) => d.text === ''));
-    const deltas = node.all('session.delta').map((d) => d.text);
+    const deltas = node.all('session.delta').map((d) => String(d.text));
     expect(deltas).toContain('Working on ');
-    expect(deltas.at(-1)).toBe('');
+    expect(deltas.some((t) => t.includes('secret thinking'))).toBe(false);
+    expect(deltas.some((t) => t.includes('stdout noise'))).toBe(false);
+    expect(deltas.some((t) => t.includes('subagent text'))).toBe(false);
 
     const fullPage = await node.peer!.call<{ items: Array<{ kind: string; tool_name?: string; text?: string }>; to_seq: number }>('session.items', {
       session_id: 'asst-1',
@@ -285,44 +560,115 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(fullPage.items[1]!.tool_name).toBe('Bash');
     expect(fullPage.items[3]!.text).toBe('Build is green.');
 
-    // 5. Phone-first card: assistant session sends permission card to phone even if local UI is open, and maps resolution to Decision.
+    // Failed turn emits a system notice item.
+    driver.handleSessionEvent(sk, mkEv(13, { t: 'turn.completed', turnId: 't2', status: 'failed', error: { code: 'model_error', retryable: false, message: 'rate limit hit' } }));
+    const afterFail = await node.peer!.call<{ items: Array<{ kind: string; text?: string }> }>('session.items', { session_id: 'asst-1' });
+    expect(afterFail.items.at(-1)).toMatchObject({ kind: 'notice', text: 'Error: rate limit hit' });
+
+    // 5. Claude-shaped Bash card sends tool_name "Bash", tool_input.command, cwd, and honors allowAlways.
     node.resolveInteraction = () => ({ allow: true, always: true });
     driver.handleSessionEvent(
       sk,
-      mkEv(7, {
-        t: 'request.opened',
-        turnId: 't2',
-        requestId: 'req-1',
-        kind: 'approval',
-        title: 'Run deploy script',
-        inputPreview: 'deploy.sh',
-      }),
+      mkEv(
+        14,
+        {
+          t: 'request.opened',
+          requestId: 'req-bash',
+          kind: 'tool_approval',
+          title: 'Bash: lark-cli send hi',
+          risk: { writes: true },
+          allowedDecisions: ['allow_once', 'allow_session', 'deny'],
+          allowAlways: true,
+          defaultDeny: true,
+        },
+        { itemId: 'tu-bash-1', native: { toolName: 'Bash', input: { command: 'lark-cli send hi' } } },
+      ),
     );
     await until(() => resolvedDecisions.length === 1);
-    expect(node.asked).toHaveLength(1);
-    expect(node.asked[0]).toMatchObject({ kind: 'permission', session_id: 'asst-1', tool_name: 'Run deploy script' });
+    expect(node.asked[0]).toMatchObject({
+      kind: 'permission',
+      session_id: 'asst-1',
+      tool_name: 'Bash',
+      tool_input: { command: 'lark-cli send hi' },
+      tool_use_id: 'tu-bash-1',
+      cwd: '/Users/demo/.persona/assistant',
+      always_label: 'Always allow for this session',
+    });
     expect(resolvedDecisions[0]).toEqual({
       sessionKey: sk,
-      requestId: 'req-1',
+      requestId: 'req-bash',
       decision: { kind: 'allow_session' },
     });
 
-    // 6. Interrupt cancels open phone card (interaction.cancel) and settles the turn.
-    let holdCard!: (r: InteractionResolution) => void;
-    node.resolveInteraction = () => new Promise<InteractionResolution>((r) => {
-      holdCard = r;
-    });
+    // When allowAlways is false: omit always_label AND downgrade res.always to allow_once!
     driver.handleSessionEvent(
       sk,
-      mkEv(8, {
+      mkEv(
+        15,
+        {
+          t: 'request.opened',
+          requestId: 'req-no-always',
+          kind: 'file_change',
+          title: 'Edit: README.md',
+          risk: { writes: true },
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+        { itemId: 'tu-edit-1', native: { toolName: 'Edit', input: { file_path: '/Users/demo/.persona/assistant/README.md' } } },
+      ),
+    );
+    await until(() => resolvedDecisions.length === 2);
+    expect(node.asked[1]).toMatchObject({
+      tool_name: 'Edit',
+      tool_input: { file_path: '/Users/demo/.persona/assistant/README.md' },
+      cwd: '/Users/demo/.persona/assistant',
+    });
+    expect(node.asked[1]!.always_label).toBeUndefined();
+    expect(resolvedDecisions[1]).toEqual({
+      sessionKey: sk,
+      requestId: 'req-no-always',
+      decision: { kind: 'allow_once' },
+    });
+
+    // Auto-resolved requests (resolver.kind === 'auto') MUST NOT open a phone card!
+    driver.handleSessionEvent(
+      sk,
+      mkEv(16, {
         t: 'request.opened',
-        turnId: 't3',
-        requestId: 'req-2',
-        kind: 'approval',
-        title: 'Wait forever',
+        requestId: 'req-auto-denied',
+        kind: 'tool_approval',
+        title: 'Read: ~/.ssh/id_rsa',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        resolver: { kind: 'auto', decision: { kind: 'deny', message: 'denied' } },
       }),
     );
-    await until(() => node.asked.length === 2);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(node.asked).toHaveLength(2);
+
+    // 6. Interrupt cancels open phone card (interaction.cancel) and settles the turn.
+    let holdCard!: (r: InteractionResolution) => void;
+    node.resolveInteraction = () =>
+      new Promise<InteractionResolution>((r) => {
+        holdCard = r;
+      });
+    driver.handleSessionEvent(
+      sk,
+      mkEv(17, {
+        t: 'request.opened',
+        requestId: 'req-2',
+        kind: 'tool_approval',
+        title: 'Wait forever',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+      }),
+    );
+    await until(() => node.asked.length === 3);
 
     const intRes = await node.peer!.call<{ ok: boolean; settled: boolean }>('session.interrupt', { session_id: 'asst-1' });
     expect(intRes).toEqual({ ok: true, settled: true });
@@ -379,7 +725,6 @@ describe('PersonaRuntime with caps.assistant', () => {
     await node.peer!.call('session.start', { session_id: 'asst-2', cwd: '/tmp/asst', assistant: true });
     const sk = driver.getSession('asst-2')!.sessionKey;
 
-    // First send marks session busy; second send while busy returns { queued: true }.
     const r1 = await node.peer!.call<{ ok?: boolean; queued?: boolean }>('session.send', {
       session_id: 'asst-2',
       text: 'first',
@@ -393,7 +738,6 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     expect(r2.queued).toBe(true);
 
-    // Emit a large tool output (> 4KB) while unwatched, then watch with since_seq=1 -> backfills clipped item, session.item returns full text.
     const bigOutput = 'A'.repeat(6000);
     driver.handleSessionEvent(sk, {
       v: 1,
@@ -401,8 +745,8 @@ describe('PersonaRuntime with caps.assistant', () => {
       generation: 1,
       seq: 1,
       ts: Date.now(),
-      body: { t: 'item.completed', turnId: 't1', item: { itemId: 'big1', type: 'command', title: 'cat', status: 'completed', result: { ok: true, preview: bigOutput } } },
-    });
+      body: { t: 'item.completed', item: { itemId: 'big1', type: 'command', title: 'cat', status: 'completed', result: { preview: bigOutput, truncated: false, isError: false } } },
+    } as SessionEvent);
 
     await node.peer!.call('session.watch', { session_id: 'asst-2', since_seq: 1 });
     const backfill = await until(() => node.last('session.items'));
@@ -411,7 +755,6 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(toolRes.full_size).toBe(6000);
     expect(toolRes.text.length).toBeLessThan(6000);
 
-    // Verify backward pagination uses has_more (no more_before, no from_seq) and inclusive from_seq+through_seq sets more:false.
     const pageBack = await node.peer!.call<Record<string, unknown>>('session.items', {
       session_id: 'asst-2',
       limit: 2,
@@ -434,7 +777,6 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     expect(full.text).toBe(bigOutput);
 
-    // Question card -> translates answers back to Decision { kind: 'answer' }.
     node.resolveInteraction = () => ({ answers: { 'Pick env': 'prod, staging' } });
     driver.handleSessionEvent(sk, {
       v: 1,
@@ -444,20 +786,22 @@ describe('PersonaRuntime with caps.assistant', () => {
       ts: Date.now(),
       body: {
         t: 'request.opened',
-        turnId: 't1',
         requestId: 'q-req',
         kind: 'question',
         title: 'Choose target',
+        risk: {},
+        allowedDecisions: ['answer', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
         questions: [{ id: 'env', text: 'Pick env', multiSelect: true, options: [{ label: 'prod' }, { label: 'staging' }] }],
       },
-    });
+    } as SessionEvent);
     await until(() => resolved.length === 1);
     expect(resolved[0]).toEqual({
       requestId: 'q-req',
       decision: { kind: 'answer', answers: { env: ['prod', 'staging'] } },
     });
 
-    // Phone dismiss -> invokes local fallbackResolve.
     node.resolveInteraction = () => ({ dismiss: true });
     driver.handleSessionEvent(sk, {
       v: 1,
@@ -465,174 +809,43 @@ describe('PersonaRuntime with caps.assistant', () => {
       generation: 1,
       seq: 3,
       ts: Date.now(),
-      body: { t: 'request.opened', turnId: 't1', requestId: 'd-req', kind: 'tool_approval', title: 'Confirm local' },
-    });
-    await until(() => resolved.length === 2);
-    expect(fallbackCalls).toBe(1);
-    expect(resolved[1]).toEqual({ requestId: 'd-req', decision: { kind: 'allow_once' } });
-  });
-
-  it('personaRuntimeModule satisfies ModuleManifest, subscribes to kernel events, streams replies, and resolves phone cards', async () => {
-    expect(personaRuntimeModule.id).toBe('persona-runtime');
-    expect(personaRuntimeModule.kind).toBe('feature');
-    expect(personaRuntimeModule.config?.section).toBe('personaRuntime');
-    expect(personaRuntimeModule.config?.defaultEnabled).toBe(false);
-    expect(personaRuntimeModule.features).toEqual(['persona.runtime']);
-    expect(typeof personaRuntimeModule.setup).toBe('function');
-
-    const node = await startFakeNode();
-    cleanups.push(() => node.close());
-
-    const openedLanes: Array<{ sessionKey: string; agent?: string; opts?: { cwd?: string } }> = [];
-    const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
-    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
-
-    const makeSub = (sessionKey: string): KernelSubscription => {
-      const queue: SessionEvent[] = [];
-      let wake: (() => void) | undefined;
-      const ctrl = {
-        closed: false,
-        push(ev: SessionEvent) {
-          queue.push(ev);
-          const w = wake;
-          wake = undefined;
-          w?.();
-        },
-      };
-      subscribers.set(sessionKey, ctrl);
-      return {
-        dropped: 0,
-        close() {
-          ctrl.closed = true;
-          const w = wake;
-          wake = undefined;
-          w?.();
-        },
-        async *[Symbol.asyncIterator]() {
-          while (!ctrl.closed || queue.length > 0) {
-            if (queue.length > 0) {
-              yield queue.shift()!;
-              continue;
-            }
-            await new Promise<void>((r) => {
-              wake = r;
-            });
-          }
-        },
-      };
-    };
-
-    const fakeKernel = {
-      id: 'persona-runtime',
-      log: () => {},
-      events: () => [],
-      head: () => 0,
-      subscribe: (sessionKey: string) => makeSub(sessionKey),
-      lanes: {
-        has: (sk: string) => openedLanes.some((l) => l.sessionKey === sk),
-        open: async (sessionKey: string, agent?: string, opts?: { cwd?: string }) => {
-          openedLanes.push({ sessionKey, agent, opts });
-        },
-        command: async (cmd: ClientCommand, origin: Origin) => {
-          commands.push({ cmd, origin });
-          return { ok: true as const, value: {} };
-        },
-        input: async () => ({ ok: true as const, disposition: 'new_turn' as const }),
-      },
-      records: { get: () => undefined, set: () => {} },
-      blobs: { put: async () => 'sha256:test' },
-      runConfig: { get: () => ({ harness: 'h', kind: 'k', plan: false, ownerProfileSwitch: false, overridden: false }), set: () => {}, presets: () => [], offering: () => [] },
-    } as unknown as KernelContext;
-
-    const cfg = personaRuntimeModule.config!.resolve(
-      { socketPath: node.socketPath, agent: 'brain' },
-      { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
-    );
-
-    const inst = await personaRuntimeModule.setup(fakeKernel, cfg);
-    // Setup must not connect before start().
-    expect(inst.features?.()).toEqual([]);
-    expect(inst.hooks?.resolver?.({ sessionKey: 'persona-rt:s1' } as never)).toEqual({
-      kind: 'human',
-      principals: [PERSONA_RUNTIME_PRINCIPAL_ID],
-      routes: [],
-    });
-    expect(inst.hooks?.resolver?.({ sessionKey: 'other:s1' } as never)).toBeUndefined();
-
-    await inst.start!();
-    cleanups.push(async () => {
-      await inst.stop?.();
-    });
-    await node.ready;
-    expect(inst.features?.()).toEqual(['persona.runtime']);
-
-    await node.peer!.call('session.start', {
-      session_id: 'mod-1',
-      cwd: '/tmp/assistant',
-      assistant: true,
-    });
-    expect(openedLanes).toEqual([{ sessionKey: 'persona-rt:mod-1', agent: 'brain', opts: { cwd: '/tmp/assistant' } }]);
-    const sub = subscribers.get('persona-rt:mod-1')!;
-    expect(sub).toBeDefined();
-
-    await node.peer!.call('session.watch', { session_id: 'mod-1' });
-    await node.peer!.call('session.send', { session_id: 'mod-1', text: 'Run deploy' });
-
-    // Emit streaming delta + request.opened + final text + turn.completed from kernel subscription.
-    node.resolveInteraction = () => ({ allow: true });
-    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 1, ts: Date.now(), body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'] } } as SessionEvent);
-    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 2, ts: Date.now(), body: { t: 'text.delta', turnId: 't1', delta: 'Deploying...' } } as SessionEvent);
-    sub.push({
-      v: 1,
-      sessionKey: 'persona-rt:mod-1',
-      generation: 1,
-      seq: 3,
-      ts: Date.now(),
       body: {
         t: 'request.opened',
-        requestId: 'req-mod-1',
+        requestId: 'd-req',
         kind: 'tool_approval',
-        title: 'Run deploy script',
-        risk: { writes: true },
+        title: 'Confirm local',
+        risk: {},
         allowedDecisions: ['allow_once', 'deny'],
         allowAlways: false,
         defaultDeny: true,
       },
     } as SessionEvent);
-
-    await until(() => commands.some((c) => c.cmd.type === 'resolve' && c.cmd.requestId === 'req-mod-1'));
-    const resCmd = commands.find((c) => c.cmd.type === 'resolve')!;
-    expect(resCmd.cmd).toEqual({
-      type: 'resolve',
-      sessionKey: 'persona-rt:mod-1',
-      requestId: 'req-mod-1',
-      decision: { kind: 'allow_once' },
-    });
-    expect(resCmd.origin.kind).toBe('peer');
-    expect(resCmd.origin.principal?.id).toBe(PERSONA_RUNTIME_PRINCIPAL_ID);
-
-    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 4, ts: Date.now(), body: { t: 'text.snapshot', turnId: 't1', text: 'Deployed.', final: true } } as SessionEvent);
-    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 5, ts: Date.now(), body: { t: 'turn.completed', turnId: 't1', status: 'completed' } } as SessionEvent);
-
-    await until(() =>
-      node.all('session.items').some((p) => (p.items as Array<{ text?: string }>).some((i) => i.text === 'Deployed.')),
-    );
-    await until(() => {
-      const s = node.last('runtime.sessions')?.sessions as Array<{ session_id: string; status: string }> | undefined;
-      return s?.find((x) => x.session_id === 'mod-1')?.status === 'done';
-    });
-
-    await inst.stop!();
-    expect(sub.closed).toBe(true);
+    await until(() => resolved.length === 2);
+    expect(fallbackCalls).toBe(1);
+    expect(resolved[1]).toEqual({ requestId: 'd-req', decision: { kind: 'allow_once' } });
   });
 
-  it('handles real interrupt settling, input refusals, restart recovery, mode/memory_dir/images/MCP tools, shell gate, supervision policy, ask retry, and socket env', async () => {
-    // 1. defaultSocketPath honors PERSONA_RUNTIME_SOCKET > PERSONA_HOME > ~/.persona.
-    expect(defaultSocketPath({ PERSONA_RUNTIME_SOCKET: '/custom/r.sock', PERSONA_HOME: '/ignored' })).toBe('/custom/r.sock');
-    expect(defaultSocketPath({ PERSONA_HOME: '/srv/persona' })).toBe('/srv/persona/runtime.sock');
-    expect(defaultSocketPath({})).toMatch(/\.persona\/runtime\.sock$/);
+  it('sends unique inputIds across multiple turns and restarts, exempts persona-runtime from LoopGuard, warns/suppresses missing agent tools, and enforces bypassPermissions/acceptEdits', async () => {
+    // 1. LoopGuard exemption: 15 consecutive inputs from external:persona-runtime never trip the pair limit!
+    const guard = new LoopGuard({ mode: 'enforce', pair: { maxTurns: 10, windowMs: 15 * 60_000 }, exemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID] });
+    for (let i = 1; i <= 15; i++) {
+      const trip = guard.check({
+        inputId: `pr_${i}`,
+        content: [{ type: 'text', text: `msg ${i}` }],
+        origin: { kind: 'peer', principal: { id: PERSONA_RUNTIME_PRINCIPAL_ID, labels: ['external'] }, evidence: 'device_only', via: 'persona-runtime' },
+        replyRoute: null,
+      });
+      expect(trip).toBeUndefined();
+    }
 
-    // 2. Helper unit checks: matchShellGateTool & isInsideDir & pageItems.
+    // 2. defaultSocketPath expands ~, relative PERSONA_HOME, and explicit PERSONA_RUNTIME_SOCKET.
+    expect(defaultSocketPath({ PERSONA_RUNTIME_SOCKET: '/custom/r.sock', PERSONA_HOME: '/ignored' })).toBe('/custom/r.sock');
+    expect(defaultSocketPath({ PERSONA_RUNTIME_SOCKET: '~/custom.sock' })).toBe(join(homedir(), 'custom.sock'));
+    expect(defaultSocketPath({ PERSONA_HOME: '/srv/persona' })).toBe('/srv/persona/runtime.sock');
+    expect(defaultSocketPath({ PERSONA_HOME: '~/.my-persona' })).toBe(join(homedir(), '.my-persona', 'runtime.sock'));
+    expect(defaultSocketPath({ PERSONA_HOME: 'rel-persona' })).toBe(join(homedir(), 'rel-persona', 'runtime.sock'));
+
+    // 3. Helper unit checks.
     const gateTools: HubTool[] = [
       { name: 'lark_send', description: 'Send via Lark', shell: { command: 'lark-cli', path: '/opt/skills/lark.sh' } },
     ];
@@ -643,8 +856,9 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(isInsideDir('../etc/passwd', '/tmp/mem', '/tmp/mem')).toBe(false);
     expect(pageItems([], { from_seq: 1, through_seq: 5 }, { history: 'h', toSeq: 0 }).more).toBe(false);
 
-    // 3. Full personaRuntimeModule test with persistent records, events log, blobs, runConfig, setInstructions, and MCP tools.
+    // 4. Full module test with realistic deduping kernel + persistent records/logs + agent.tools check.
     const node = await startFakeNode({
+      features: ['assistant_pids', 'prefer_running', 'session_live', 'assistant_command_gate'],
       tools: [
         { name: 'ask_user', description: 'Ask user on phone' },
         { name: 'lark_send', description: 'Gated Lark send', shell: { command: 'lark-cli' } },
@@ -652,179 +866,136 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     cleanups.push(() => node.close());
 
-    const records = new Map<string, string>();
-    const eventLogs = new Map<string, SessionEvent[]>();
-    const blobs: Array<{ mime: string; size: number }> = [];
-    const runConfigs: Array<{ sessionKey: string; o: unknown }> = [];
-    const instructionsMap = new Map<string, string | null>();
-    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
-    let nextInputResult: { ok: true; disposition?: 'new_turn' | 'queued' | 'observe_only' } | { ok: false; reason: string } = { ok: true, disposition: 'new_turn' };
-    let lastInputBlocks: unknown[] = [];
-
-    const makeKernel = (): KernelContext =>
-      ({
-        id: 'persona-runtime',
-        log: () => {},
-        events: (sk: string) => [...(eventLogs.get(sk) ?? [])],
-        head: (sk: string) => eventLogs.get(sk)?.length ?? 0,
-        subscribe: (sessionKey: string): KernelSubscription => {
-          const queue: SessionEvent[] = [];
-          let wake: (() => void) | undefined;
-          const ctrl = {
-            closed: false,
-            push(ev: SessionEvent) {
-              const log = eventLogs.get(sessionKey) ?? [];
-              log.push(ev);
-              eventLogs.set(sessionKey, log);
-              queue.push(ev);
-              const w = wake;
-              wake = undefined;
-              w?.();
-            },
-          };
-          subscribers.set(sessionKey, ctrl);
-          return {
-            dropped: 0,
-            close() {
-              ctrl.closed = true;
-              const w = wake;
-              wake = undefined;
-              w?.();
-            },
-            async *[Symbol.asyncIterator]() {
-              while (!ctrl.closed || queue.length > 0) {
-                if (queue.length > 0) {
-                  yield queue.shift()!;
-                  continue;
-                }
-                await new Promise<void>((r) => {
-                  wake = r;
-                });
-              }
-            },
-          };
-        },
-        lanes: {
-          has: () => true,
-          open: async () => {},
-          setInstructions: async (sk: string, instr: string | null) => {
-            instructionsMap.set(sk, instr);
-          },
-          command: async (cmd: ClientCommand) => {
-            if (cmd.type === 'interrupt') {
-              // Emit turn.interrupted asynchronously so interrupt() must actually wait for it!
-              setTimeout(() => {
-                subscribers.get(cmd.sessionKey)?.push({
-                  v: 1,
-                  sessionKey: cmd.sessionKey,
-                  generation: 1,
-                  seq: (eventLogs.get(cmd.sessionKey)?.length ?? 0) + 1,
-                  ts: Date.now(),
-                  body: { t: 'turn.interrupted', turnId: 't-int', reason: 'user' },
-                } as SessionEvent);
-              }, 15);
-              return { ok: true as const, value: {} };
-            }
-            return { ok: true as const, value: {} };
-          },
-          input: async (sk: string, input: { content: unknown[]; channelContext?: Record<string, unknown> }) => {
-            lastInputBlocks = input.content;
-            if (nextInputResult.ok && nextInputResult.disposition !== 'observe_only') {
-              const log = eventLogs.get(sk) ?? [];
-              log.push({
-                v: 1,
-                sessionKey: sk,
-                generation: 1,
-                seq: log.length + 1,
-                ts: Date.now(),
-                body: { t: 'input.admitted', inputId: 'in-1', disposition: nextInputResult.disposition ?? 'new_turn', input },
-              } as unknown as SessionEvent);
-              eventLogs.set(sk, log);
-            }
-            return nextInputResult;
-          },
-        },
-        records: {
-          get: (k: string) => records.get(k),
-          set: (k: string, v: string | undefined) => {
-            if (v === undefined) records.delete(k);
-            else records.set(k, v);
-          },
-        },
-        blobs: {
-          put: async (bytes: Uint8Array, meta: { mime: string }) => {
-            blobs.push({ mime: meta.mime, size: bytes.byteLength });
-            return `sha256:img-${blobs.length}`;
-          },
-        },
-        runConfig: {
-          get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
-          set: (sessionKey: string, o: unknown) => {
-            runConfigs.push({ sessionKey, o });
-          },
-          presets: () => [],
-          offering: () => [],
-        },
-      }) as unknown as KernelContext;
+    const sharedRecords = new Map<string, string>();
+    const sharedLogs = new Map<string, SessionEvent[]>();
+    let exposeTools = false;
+    const fk = createRealisticFakeKernel({
+      records: sharedRecords,
+      eventLogs: sharedLogs,
+      agentTools: () => (exposeTools ? ['persona_assistant_tools', 'persona_assistant_call'] : []),
+    });
 
     const cfg = personaRuntimeModule.config!.resolve(
-      { socketPath: node.socketPath },
+      { socketPath: node.socketPath, agent: 'brain' },
       { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
     );
 
-    const inst = await personaRuntimeModule.setup(makeKernel(), cfg);
+    const inst = await personaRuntimeModule.setup(fk.kernel, cfg);
     await inst.start!();
     cleanups.push(async () => {
       await inst.stop?.();
     });
     await node.ready;
 
-    // Declares caps.supervision_policy when kernel supports setInstructions.
+    // Warned at start because agents.brain.tools is empty.
+    expect(fk.logs.some((l) => l.level === 'warn' && l.msg.includes('agents.brain.tools'))).toBe(true);
     expect((node.hello?.caps as Record<string, boolean>)?.supervision_policy).toBe(true);
     await until(() => inst.offeredTools?.().length === 2);
 
-    // Start session with plan mode, memory_dir, and supervision_instructions.
+    // Start session in plan mode with supervision_instructions.
     await node.peer!.call('session.start', {
       session_id: 'sup-1',
       cwd: '/tmp/work',
       assistant: true,
-      mode: 'plan',
-      memory_dir: '/tmp/mem',
+      permission_mode: 'plan',
       supervision_instructions: 'Always verify tests.',
     });
-    expect(instructionsMap.get('persona-rt:sup-1')).toBe('Always verify tests.');
-    expect(runConfigs.some((r) => r.sessionKey === 'persona-rt:sup-1' && (r.o as { mode?: string }).mode === 'plan')).toBe(true);
+    expect(fk.instructionsMap.get('persona-rt:sup-1')).toBe('Always verify tests.');
+    expect(fk.openedLanes[0]!.opts?.loopGuardExemptPrincipals).toEqual([PERSONA_RUNTIME_PRINCIPAL_ID]);
 
-    // Resolver checks: shell gate blocked, plan mode blocks writes, memory_dir auto-allowed outside plan mode.
-    expect(
-      inst.hooks?.resolver?.(
-        { sessionKey: 'persona-rt:sup-1' } as never,
-        { requestId: 'r1', kind: 'tool_approval', title: 'Bash', inputPreview: 'lark-cli send hi', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
-      ),
-    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
-    expect(
-      inst.hooks?.resolver?.(
-        { sessionKey: 'persona-rt:sup-1' } as never,
-        { requestId: 'r2', kind: 'file_change', title: 'Edit', inputPreview: '/tmp/work/a.ts', risk: { writes: true }, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
-      ),
-    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    // Message 1: with tools disabled on agent, tool hint is suppressed from <persona-context>.
+    await node.peer!.call('session.send', {
+      session_id: 'sup-1',
+      text: 'First message',
+      mode: 'default',
+      memory_dir: '/tmp/mem',
+    });
+    expect(fk.inputRecords).toHaveLength(1);
+    expect(typeof fk.inputRecords[0]!.input.inputId).toBe('string');
+    expect(fk.inputRecords[0]!.input.inputId.length).toBeGreaterThan(0);
+    const firstTextBlock = fk.inputRecords[0]!.input.content.find((c) => c.type === 'text') as { text: string };
+    expect(firstTextBlock.text).not.toContain('persona_assistant_call');
 
-    // Switch to default mode and send an image + text!
+    // Emit non-final + final snapshot & complete turn 1 -> only ONE assistant reply!
+    fk.subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
+      ts: Date.now(),
+      body: { t: 'text.snapshot', text: 'Reply 1', final: false },
+    } as SessionEvent);
+    fk.subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
+      ts: Date.now(),
+      body: { t: 'text.snapshot', text: 'Reply 1', final: true },
+    } as SessionEvent);
+    fk.subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't1', status: 'completed' },
+    } as SessionEvent);
+
+    // Message 2 (WITHOUT client_msg_id) MUST NOT be dropped as duplicate — gets fresh inputId!
+    exposeTools = true;
     const pngBase64 = Buffer.from('fake-png-bytes').toString('base64');
     await node.peer!.call('session.send', {
       session_id: 'sup-1',
-      text: 'Look at this',
+      text: 'Second message',
       images: [{ mime: 'image/png', data: pngBase64 }],
-      mode: 'default',
+      mode: 'bypassPermissions',
+      memory_dir: '/tmp/mem',
     });
-    expect(blobs).toEqual([{ mime: 'image/png', size: 14 }]);
-    expect(lastInputBlocks.some((b) => (b as { type?: string; ref?: string }).type === 'image' && (b as { ref?: string }).ref === 'sha256:img-1')).toBe(true);
+    expect(fk.inputRecords).toHaveLength(2);
+    expect(fk.inputRecords[1]!.input.inputId).not.toBe(fk.inputRecords[0]!.input.inputId);
+    expect(fk.blobs).toEqual([{ mime: 'image/png', size: 14 }]);
+    const secondTextBlock = fk.inputRecords[1]!.input.content.find((c) => c.type === 'text') as { text: string };
+    expect(secondTextBlock.text).toContain('persona_assistant_call');
 
-    // Now outside plan mode, memory_dir edits are auto-allowed.
+    // Resolver in bypassPermissions:
+    // - file_change & non-Bash tools are auto-allowed directly!
     expect(
       inst.hooks?.resolver?.(
         { sessionKey: 'persona-rt:sup-1' } as never,
-        { requestId: 'r3', kind: 'file_change', title: 'Edit', inputPreview: '/tmp/mem/todo.md', risk: { writes: true }, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+        { requestId: 'r-bypass-file', kind: 'file_change', title: 'Edit: a.ts', risk: { writes: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Edit', input: { file_path: '/tmp/work/a.ts' } },
+      ),
+    ).toEqual({ kind: 'auto', decision: { kind: 'allow_once' } });
+    // - Bash with assistant_command_gate routes to Persona node so node command gate runs!
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r-bypass-bash', kind: 'tool_approval', title: 'Bash: git status', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Bash', input: { command: 'git status' } },
+      ),
+    ).toEqual({ kind: 'human', principals: [PERSONA_RUNTIME_PRINCIPAL_ID], routes: [] });
+    // - Shell command matching command-gate tool is intercepted via structured native.input.command (no inputPreview)!
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r-gate', kind: 'tool_approval', title: 'Bash: lark-cli send hi', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Bash', input: { command: 'lark-cli send hi' } },
+      ),
+    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+
+    // Switch to acceptEdits mid-turn via session.modes (must NOT throw busy!).
+    const mRes = await node.peer!.call<{ ok: boolean; permission_mode?: string; effort?: string }>('session.modes', {
+      session_id: 'sup-1',
+      permission_mode: 'acceptEdits',
+      effort: 'high',
+    });
+    expect(mRes).toEqual({ ok: true, permission_mode: 'acceptEdits', effort: 'high' });
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r-accept-file', kind: 'file_change', title: 'Edit: b.ts', risk: { writes: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Edit', input: { file_path: '/tmp/work/b.ts' } },
       ),
     ).toEqual({ kind: 'auto', decision: { kind: 'allow_once' } });
 
@@ -837,7 +1008,7 @@ describe('PersonaRuntime with caps.assistant', () => {
       }),
     ).rejects.toMatchObject({ code: 'busy' });
 
-    // Real interrupt waits for turn.interrupted before returning settled: true!
+    // Real interrupt waits for turn.completed { status: 'interrupted' } before returning settled: true!
     const intRes = await node.peer!.call<{ ok: boolean; settled?: boolean }>('session.interrupt', { session_id: 'sup-1' });
     expect(intRes).toEqual({ ok: true, settled: true });
 
@@ -847,48 +1018,51 @@ describe('PersonaRuntime with caps.assistant', () => {
       text: 'Now idle',
       supervision_instructions: '',
     });
-    expect(instructionsMap.get('persona-rt:sup-1')).toBeNull();
-    subscribers.get('persona-rt:sup-1')!.push({
+    expect(fk.instructionsMap.get('persona-rt:sup-1')).toBeNull();
+    fk.subscribers.get('persona-rt:sup-1')!.push({
       v: 1,
       sessionKey: 'persona-rt:sup-1',
       generation: 1,
-      seq: (eventLogs.get('persona-rt:sup-1')?.length ?? 0) + 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
       ts: Date.now(),
-      body: { t: 'text.snapshot', turnId: 't2', text: 'Persisted reply', final: true },
+      body: { t: 'text.snapshot', text: 'Persisted reply', final: false },
     } as SessionEvent);
-    subscribers.get('persona-rt:sup-1')!.push({
+    fk.subscribers.get('persona-rt:sup-1')!.push({
       v: 1,
       sessionKey: 'persona-rt:sup-1',
       generation: 1,
-      seq: (eventLogs.get('persona-rt:sup-1')?.length ?? 0) + 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
       ts: Date.now(),
-      body: { t: 'turn.completed', turnId: 't2', status: 'completed' },
+      body: { t: 'text.snapshot', text: 'Persisted reply', final: true },
+    } as SessionEvent);
+    fk.subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: fk.kernel.head('persona-rt:sup-1') + 1,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't3', status: 'completed' },
     } as SessionEvent);
 
-    // MCP tool call routes through runtime.callTool with assistant: true.
-    const toolList = (await inst.tools!.persona_assistant_tools!({ sessionKey: 'persona-rt:sup-1', args: {} })) as { tools: Array<{ name: string }> };
-    expect(toolList.tools.map((t) => t.name)).toContain('ask_user');
-    await inst.tools!.persona_assistant_call!({ sessionKey: 'persona-rt:sup-1', args: { name: 'ask_user', args: { prompt: 'ok?' } } });
-    expect(node.mcpCalls.some((c) => c.name === 'ask_user' && c.assistant === true)).toBe(true);
-
-    // Refused / observe_only input returns RpcError with delivered: 'none' and does NOT stick busy.
-    nextInputResult = { ok: false, reason: 'rate_limited' };
+    // Refused / observe_only input returns RpcError with delivered: 'none' and is skipped in replay!
+    fk.setNextInputOverride({ ok: false, reason: 'rate_limited' });
     await expect(node.peer!.call('session.send', { session_id: 'sup-1', text: 'Blocked' })).rejects.toMatchObject({
       code: 'input_refused',
       data: { delivered: 'none' },
     });
-    nextInputResult = { ok: true, disposition: 'observe_only' };
+    fk.setNextInputOverride({ ok: true, disposition: 'observe_only' });
     await expect(node.peer!.call('session.send', { session_id: 'sup-1', text: 'Observe only' })).rejects.toMatchObject({
       code: 'observe_only',
       data: { delivered: 'none' },
     });
-    nextInputResult = { ok: true, disposition: 'new_turn' };
+    fk.setNextInputOverride(undefined);
 
     // Simulate daemon restart: stop old instance, start fresh instance over the same records + eventLogs!
     const oldPeer = node.peer;
     await inst.stop!();
     node.events.length = 0;
-    const inst2 = await personaRuntimeModule.setup(makeKernel(), cfg);
+    const fk2 = createRealisticFakeKernel({ records: sharedRecords, eventLogs: sharedLogs });
+    const inst2 = await personaRuntimeModule.setup(fk2.kernel, cfg);
     await inst2.start!();
     cleanups.push(async () => {
       await inst2.stop?.();
@@ -898,8 +1072,17 @@ describe('PersonaRuntime with caps.assistant', () => {
       const rows = node.last('runtime.sessions')?.sessions as Array<{ session_id: string }> | undefined;
       return rows?.some((r) => r.session_id === 'sup-1');
     });
-    const rehydrated = await node.peer!.call<{ items: Array<{ text?: string }> }>('session.items', { session_id: 'sup-1' });
-    expect(rehydrated.items.some((i) => i.text === 'Persisted reply')).toBe(true);
+
+    // Replayed items must NOT duplicate Persisted reply and must NOT include observe_only input!
+    const rehydrated = await node.peer!.call<{ items: Array<{ role: string; text?: string }> }>('session.items', { session_id: 'sup-1' });
+    expect(rehydrated.items.filter((i) => i.text === 'Persisted reply')).toHaveLength(1);
+    expect(rehydrated.items.some((i) => i.text === 'Observe only')).toBe(false);
+
+    // First message AFTER daemon restart MUST succeed (not dropped as duplicate)!
+    await node.peer!.call('session.send', { session_id: 'sup-1', text: 'After restart message' });
+    expect(fk2.inputRecords).toHaveLength(1);
+    const afterRestart = await node.peer!.call<{ items: Array<{ text?: string }> }>('session.items', { session_id: 'sup-1' });
+    expect(afterRestart.items.at(-1)?.text).toBe('After restart message');
     await inst2.stop!();
   });
 
@@ -943,22 +1126,36 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(resolved[0]).toEqual({ kind: 'allow_once' });
   });
 
-  it('declares caps.inbox_policy + caps.assistant_environment (never remote_agent), attests isolated worker, isolates inbox lane, and enforces all 3 inbox_policy rules', async () => {
+  it('attests real lane harness worker PID, enforces structured/symlink/case-folded deny_read_paths + native disallowedTools, handles busy session.modes, and isolates inbox lanes', async () => {
+    // 1. Structured, symlink, directory-self, case-folded, $HOME, and @path matching checks.
+    const tmp = mkdtempSync('/tmp/aio-inbox-deny-');
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const secretDir = join(tmp, 'SecretDir');
+    mkdirSync(secretDir, { recursive: true });
+    const secretFile = join(secretDir, 'token.json');
+    writeFileSync(secretFile, '{"tok":"secret"}');
+    const linkToSecret = join(tmp, 'harmless-link');
+    symlinkSync(secretDir, linkToSecret);
+
     expect(clampInboxMode('auto')).toBe('default');
     expect(clampInboxMode('plan')).toBe('default');
     expect(clampInboxMode('bypassPermissions')).toBe('default');
     expect(clampInboxMode('default')).toBe('default');
-    expect(
-      matchesDenyReadPaths('cat /Users/demo/.persona/secrets/key.json', 'Bash', ['/Users/demo/.persona/secrets'], '/tmp/work'),
-    ).toBe('/Users/demo/.persona/secrets');
-    expect(
-      matchesDenyReadPaths('sqlite3 /tmp/data/conversation_summaries.db-wal', 'Bash', ['conversation_summaries.db*'], '/tmp/work'),
-    ).toBe('conversation_summaries.db*');
-    expect(matchesDenyReadPaths('cat README.md', 'Bash', ['/Users/demo/.persona/secrets'], '/tmp/work')).toBeUndefined();
 
-    // Note: fake node intentionally does NOT advertise `inbox_policy` in runtime.hello features!
+    // Directory glob `/dir/**` denies `/dir` itself AND symlinked target AND case-folded path!
+    expect(matchesDenyReadPaths(undefined, 'Grep: token', [`${secretDir}/**`], tmp, { toolName: 'Grep', input: { pattern: 'token', path: secretDir } })).toBe(`${secretDir}/**`);
+    expect(matchesDenyReadPaths(undefined, 'Grep: token', [`${secretDir}/**`], tmp, { toolName: 'Grep', input: { pattern: 'token', path: join(linkToSecret, 'token.json') } })).toBe(`${secretDir}/**`);
+    expect(matchesDenyReadPaths(undefined, 'Read: file', [`${secretDir.toLowerCase()}/**`], tmp, { toolName: 'Read', input: { file_path: secretFile } })).toBe(`${secretDir.toLowerCase()}/**`);
+    // Claude Code Grep { pattern: 'token', path: '~/.ssh' } with title "Grep: token" and NO inputPreview!
+    expect(matchesDenyReadPaths(undefined, 'Grep: token', [join(homedir(), '.ssh') + '/**'], tmp, { toolName: 'Grep', input: { pattern: 'token', path: '~/.ssh' } })).toBe(join(homedir(), '.ssh') + '/**');
+    // Native Claude Code disallowedTools rules include Read/Grep/Glob/Edit/Write for both dir and dir/**.
+    const nativeRules = inboxDenyDisallowedTools([`${secretDir}/**`]);
+    expect(nativeRules.some((r) => r.startsWith('Read(//') && r.endsWith('/**)') && r.includes('SecretDir'))).toBe(true);
+    expect(nativeRules.some((r) => r.startsWith('Grep(//') && r.includes('SecretDir'))).toBe(true);
+
+    // 2. Full module test with realistic FakeNode token/freshness/PID validation and realistic FakeKernel!
     const node = await startFakeNode({
-      features: ['assistant_pids', 'prefer_running', 'session_live'],
+      features: ['assistant_pids', 'prefer_running', 'session_live', 'assistant_command_gate'],
       tools: [
         { name: 'ask_user', description: 'Ask user on phone' },
         { name: 'phone_notify', description: 'Notify phone' },
@@ -966,86 +1163,19 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     cleanups.push(() => node.close());
 
-    const openedLanes: Array<{ sessionKey: string; opts?: { cwd?: string; env?: Record<string, string> } }> = [];
-    const instructions = new Map<string, string | null>();
-    const resolvedCmds: Array<ClientCommand> = [];
-    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
-
-    const fakeKernel = {
-      id: 'persona-runtime',
-      log: () => {},
-      events: () => [],
-      head: () => 0,
-      subscribe: (sessionKey: string): KernelSubscription => {
-        const queue: SessionEvent[] = [];
-        let wake: (() => void) | undefined;
-        const ctrl = {
-          closed: false,
-          push(ev: SessionEvent) {
-            queue.push(ev);
-            const w = wake;
-            wake = undefined;
-            w?.();
-          },
-        };
-        subscribers.set(sessionKey, ctrl);
-        return {
-          dropped: 0,
-          close() {
-            ctrl.closed = true;
-            const w = wake;
-            wake = undefined;
-            w?.();
-          },
-          async *[Symbol.asyncIterator]() {
-            while (!ctrl.closed || queue.length > 0) {
-              if (queue.length > 0) {
-                yield queue.shift()!;
-                continue;
-              }
-              await new Promise<void>((r) => {
-                wake = r;
-              });
-            }
-          },
-        };
-      },
-      lanes: {
-        has: () => true,
-        open: async (sessionKey: string, _agent?: string, opts?: { cwd?: string; env?: Record<string, string> }) => {
-          openedLanes.push({ sessionKey, opts });
-        },
-        setInstructions: async (sessionKey: string, instr: string | null) => {
-          instructions.set(sessionKey, instr);
-        },
-        command: async (cmd: ClientCommand) => {
-          resolvedCmds.push(cmd);
-          return { ok: true as const, value: {} };
-        },
-        input: async () => ({ ok: true as const, disposition: 'new_turn' as const }),
-      },
-      records: { get: () => undefined, set: () => {} },
-      blobs: { put: async () => 'sha256:x' },
-      runConfig: {
-        get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
-        set: () => {},
-        presets: () => [],
-        offering: () => [],
-      },
-    } as unknown as KernelContext;
-
+    const fk = createRealisticFakeKernel();
     const cfg = personaRuntimeModule.config!.resolve(
       { socketPath: node.socketPath },
       { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
     );
-    const inst = await personaRuntimeModule.setup(fakeKernel, cfg);
+    const inst = await personaRuntimeModule.setup(fk.kernel, cfg);
     await inst.start!();
     cleanups.push(async () => {
       await inst.stop?.();
     });
     await node.ready;
 
-    // 1. Capabilities in runtime.hello: assistant + inbox_policy + assistant_environment, NEVER remote_agent.
+    // Capabilities: assistant + inbox_policy + assistant_environment + modes, NEVER remote_agent.
     const caps = node.hello?.caps as Record<string, boolean>;
     expect(caps.assistant).toBe(true);
     expect(caps.inbox_policy).toBe(true);
@@ -1054,104 +1184,139 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(caps.remote_agent).toBeUndefined();
     await until(() => inst.offeredTools?.().length === 2);
 
-    // 2. Start an origin:inbox session with auto/plan mode -> clamped to default, isolated lane persona-rt-inbox:<id>, attested BEFORE lane open!
     const policy = {
-      deny_read_paths: ['/Users/demo/.persona/secrets', 'conversation_summaries.db*'],
+      deny_read_paths: [`${secretDir}/**`, join(homedir(), '.ssh') + '/**'],
       forbid_elicitation: true,
       force_command_ask: true,
     };
+
+    // Real node starts without session_id or plan mode (mode defaults/clamps to default); issue single-use fresh token.
+    node.issueOriginToken('tok-start-1', { fresh: true });
     const started = await node.peer!.call<{ session: { session_id: string; permission_mode?: string } }>('session.start', {
-      session_id: 'inbox-1',
-      cwd: '/tmp/inbox-work',
+      cwd: tmp,
       assistant: true,
-      mode: 'plan',
       origin: 'inbox',
       origin_token: 'tok-start-1',
       inbox_policy: policy,
       env: { PERSONA_SPACE: 'inbox', PATH: '/tmp/assistant-bin:/usr/bin' },
     });
+    const sid = started.session.session_id;
+    const inboxKey = `persona-rt-inbox:${sid}`;
     expect(started.session.permission_mode).toBe('default');
 
-    // Dedicated descendant worker PID attested via session.attest_origin!
+    // Attested PID MUST equal the real lane harness PID (not a placeholder process)!
     expect(node.attestCalls).toHaveLength(1);
     const att1 = node.attestCalls[0]!;
-    expect(att1.session_id).toBe('inbox-1');
-    expect(att1.origin).toBe('inbox');
-    expect(att1.origin_token).toBe('tok-start-1');
-    expect(typeof att1.worker_pid).toBe('number');
-    expect(att1.worker_pid).toBeGreaterThan(0);
-    expect(att1.worker_pid).not.toBe(process.pid);
+    expect(att1.session_id).toBe(sid);
+    expect(att1.worker_pid).toBe(fk.lanePids.get(inboxKey));
+    expect(fk.openedLanes[0]!.sessionKey).toBe(inboxKey);
+    expect(fk.openedLanes[0]!.opts?.eager).toBe(true);
+    expect(fk.openedLanes[0]!.opts?.disallowedTools?.length).toBeGreaterThan(0);
+    expect(fk.instructionsMap.get(inboxKey)).toContain('deny_read_paths');
 
-    // Isolated lane key `persona-rt-inbox:inbox-1` (distinct from main chat `persona-rt:*`) with in-memory env + authoritative policy instructions!
-    expect(openedLanes[0]).toEqual({
-      sessionKey: 'persona-rt-inbox:inbox-1',
-      opts: { cwd: '/tmp/inbox-work', env: { PERSONA_SPACE: 'inbox', PATH: '/tmp/assistant-bin:/usr/bin' } },
-    });
-    expect(instructions.get('persona-rt-inbox:inbox-1')).toContain('deny_read_paths');
-
-    // 3. session.modes with auto/plan clamps back to default!
-    const modeRes = await node.peer!.call<{ ok: boolean; permission_mode?: string }>('session.modes', {
-      session_id: 'inbox-1',
-      permission_mode: 'auto',
+    // Start a turn so the inbox lane is BUSY, then call session.modes -> MUST NOT throw busy!
+    node.issueOriginToken('tok-send-1', { sessionId: sid });
+    await node.peer!.call('session.send', {
+      session_id: sid,
+      text: 'Inspect incoming mail',
       origin: 'inbox',
-      origin_token: 'tok-mode-1',
+      origin_token: 'tok-send-1',
+      inbox_policy: policy,
+    });
+    expect(fk.busySessions.has(inboxKey)).toBe(true);
+
+    node.issueOriginToken('tok-mode-busy', { sessionId: sid });
+    const modeRes = await node.peer!.call<{ ok: boolean; permission_mode?: string; effort?: string }>('session.modes', {
+      session_id: sid,
+      permission_mode: 'auto',
+      effort: 'medium',
+      origin: 'inbox',
+      origin_token: 'tok-mode-busy',
       inbox_policy: policy,
     });
     expect(modeRes.permission_mode).toBe('default');
-    expect(node.attestCalls).toHaveLength(2);
+    expect(modeRes.effort).toBe('medium');
 
-    // 4. Enforce all 3 inbox_policy rules in hooks.resolver & MCP tools:
-    // (a) deny_read_paths -> hard auto-deny.
+    // Enforce all 3 inbox_policy rules with real Claude-shaped request.opened (NO inputPreview, structured native)!
+    // (a) deny_read_paths on Grep ~/.ssh with title "Grep: token"
     expect(
       inst.hooks?.resolver?.(
-        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
-        { requestId: 'r-deny', kind: 'tool_approval', title: 'Read', inputPreview: '/Users/demo/.persona/secrets/token', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+        { sessionKey: inboxKey } as never,
+        { requestId: 'r-grep', kind: 'tool_approval', title: 'Grep: token', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Grep', input: { pattern: 'token', path: '~/.ssh' } },
       ),
     ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
-    // (b) forbid_elicitation -> hard auto-deny on question/elicitation, hidden in MCP tools, rejected on MCP call, never sent to phone!
+    // (b) forbid_elicitation
     expect(
       inst.hooks?.resolver?.(
-        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
-        { requestId: 'r-q', kind: 'question', title: 'Need input', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+        { sessionKey: inboxKey } as never,
+        { requestId: 'r-q', kind: 'question', title: 'Need input', risk: {}, allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: true } as never,
       ),
     ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
-    const visibleTools = (await inst.tools!.persona_assistant_tools!({ sessionKey: 'persona-rt-inbox:inbox-1', args: {} })) as { tools: Array<{ name: string }> };
+    const visibleTools = (await inst.tools!.persona_assistant_tools!({ sessionKey: inboxKey, args: {} })) as { tools: Array<{ name: string }> };
     expect(visibleTools.tools.map((t) => t.name)).toEqual(['phone_notify']);
     await expect(
-      inst.tools!.persona_assistant_call!({ sessionKey: 'persona-rt-inbox:inbox-1', args: { name: 'ask_user', args: {} } }),
+      inst.tools!.persona_assistant_call!({ sessionKey: inboxKey, args: { name: 'ask_user', args: {} } }),
     ).rejects.toThrow(/forbid_elicitation/);
-    // Also verify handleRequestOpened immediately denies question events without sending a phone card!
-    subscribers.get('persona-rt-inbox:inbox-1')!.push({
-      v: 1,
-      sessionKey: 'persona-rt-inbox:inbox-1',
-      generation: 1,
-      seq: 1,
-      ts: Date.now(),
-      body: { t: 'request.opened', requestId: 'r-elicit-live', kind: 'question', title: 'Ask?', risk: {}, allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: true },
-    } as SessionEvent);
-    await until(() => resolvedCmds.some((c) => c.type === 'resolve' && c.requestId === 'r-elicit-live'));
-    expect(node.asked).toHaveLength(0);
-
-    // (c) force_command_ask -> every command routes to human confirmation (never auto-allowed).
+    // (c) force_command_ask routes Bash to human, and card shape is Bash + tool_input.command + cwd!
     expect(
       inst.hooks?.resolver?.(
-        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
-        { requestId: 'r-cmd', kind: 'tool_approval', title: 'Bash', inputPreview: 'ls -la', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+        { sessionKey: inboxKey } as never,
+        { requestId: 'r-cmd', kind: 'tool_approval', title: 'Bash: ls -la', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Bash', input: { command: 'ls -la' } },
       ),
     ).toEqual({ kind: 'human', principals: [PERSONA_RUNTIME_PRINCIPAL_ID], routes: [] });
 
-    // 5. session.send with restart_worker: true spawns a fresh descendant worker PID and re-attests!
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 10,
+      ts: Date.now(),
+      body: {
+        t: 'request.opened',
+        requestId: 'r-cmd-live',
+        kind: 'tool_approval',
+        title: 'Bash: ls -la',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        resolver: { kind: 'human', principals: [PERSONA_RUNTIME_PRINCIPAL_ID], routes: [] },
+      },
+      native: { toolName: 'Bash', input: { command: 'ls -la' } },
+    } as SessionEvent);
+    await until(() => node.asked.length === 1);
+    expect(node.asked[0]).toMatchObject({
+      kind: 'permission',
+      tool_name: 'Bash',
+      tool_input: { command: 'ls -la' },
+      cwd: tmp,
+    });
+
+    // Complete turn, then test restart_worker: true -> resets lane, spawns fresh real worker PID, and re-attests!
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 11,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't1', status: 'completed' },
+    } as SessionEvent);
+
+    node.issueOriginToken('tok-restart-2', { sessionId: sid });
     await node.peer!.call('session.send', {
-      session_id: 'inbox-1',
+      session_id: sid,
       text: 'Summarize this external email',
       origin: 'inbox',
-      origin_token: 'tok-send-2',
+      origin_token: 'tok-restart-2',
       inbox_policy: policy,
       restart_worker: true,
     });
-    expect(node.attestCalls).toHaveLength(3);
-    expect(node.attestCalls[2]!.origin_token).toBe('tok-send-2');
-    expect(node.attestCalls[2]!.worker_pid).not.toBe(att1.worker_pid);
+    const attLast = node.attestCalls.at(-1)!;
+    expect(attLast.origin_token).toBe('tok-restart-2');
+    expect(attLast.worker_pid).toBe(fk.lanePids.get(inboxKey));
+    expect(attLast.worker_pid).not.toBe(att1.worker_pid);
 
     await inst.stop!();
   });

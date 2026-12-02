@@ -673,7 +673,7 @@ export class Gateway {
       // The router's identity maps (the owners config; a host's map once one is pushed).
       identify: async (a) => router.identify(a),
       // The modules' resolvers first (the stranger approval: a guest's turn asks the owner, in their chat, decision 15).
-      resolve: async (req, ctx, extra) => modules.resolver(ctx, req) ?? base.resolve(req, ctx, extra),
+      resolve: async (req, ctx, extra) => modules.resolver(ctx, req, extra?.native) ?? base.resolve(req, ctx, extra),
       // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
       control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
       watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
@@ -1053,7 +1053,24 @@ export class Gateway {
       openLane: async (key, agent, opts) => {
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         if (opts?.env) gw().setSessionEnv(key, opts.env);
-        await gw().laneAfterClose(key, agent);
+        if (opts?.disallowedTools !== undefined) gw().setSessionDisallowedTools(key, opts.disallowedTools);
+        if (opts?.loopGuardExemptPrincipals !== undefined) gw().setSessionLoopGuardExempt(key, opts.loopGuardExemptPrincipals);
+        if (opts?.reset) {
+          const existing = gw().lanes.get(key);
+          if (existing) await gw().closeLane(key, existing, 'reset');
+        }
+        const lane = await gw().laneAfterClose(key, agent);
+        if (opts?.eager) {
+          const workerPid = await lane.openHarness();
+          return workerPid !== undefined ? { workerPid } : {};
+        }
+        const workerPid = lane.workerPid();
+        return workerPid !== undefined ? { workerPid } : {};
+      },
+      laneWorkerPid: (key) => gw().lanes.get(key)?.workerPid(),
+      closeLane: async (key, reason) => {
+        const existing = gw().lanes.get(key);
+        if (existing) await gw().closeLane(key, existing, reason ?? 'closed');
       },
       setSessionInstructions: async (key, instructions) => gw().setSessionInstructions(key, instructions),
       command: (cmd, origin) => gw().command(cmd, origin),
@@ -1854,11 +1871,13 @@ export class Gateway {
     const launched = pinned ? this.launchAdapters(agent, pinned) : undefined;
     const pinnedCwd = this.records.flag(`cwd:${sessionKey}`);
     const sessionEnv = this.moduleSessionEnv.get(sessionKey);
+    const sessionDisallowed = this.moduleSessionDisallowed.get(sessionKey);
     const extraInstr = this.records.flag(`instr:${sessionKey}`);
     const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
     const wrapAdapter = (a: HarnessAdapter): HarnessAdapter => {
       let wrapped = !launched && (pinnedCwd || sessionEnv) ? withLaunch(a, pinnedCwd, sessionEnv) : a;
       if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
+      if (sessionDisallowed && sessionDisallowed.length > 0) wrapped = withDisallowedTools(wrapped, sessionDisallowed);
       return wrapped;
     };
     lane = new Lane({
@@ -1883,7 +1902,7 @@ export class Gateway {
       ...(this.mcp && agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, agent.toolNames) } : {}),
       onLiveEnded: (liveId, reason) => this.liveEnded(sessionKey, liveId, reason),
       liveSpeaker: (a) => this.liveSpeaker(sessionKey, a.liveId, a.atMs),
-      ...this.causeHooks(),
+      ...this.causeHooks(sessionKey),
       onHarnessEvent: (e) => {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
         if (e.body.t === 'session.bound') this.topics.setNativeId(sessionKey, e.body.nativeId);
@@ -2354,7 +2373,7 @@ export class Gateway {
         return `${p}_${randomUUID()}`;
       },
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
-      ...this.causeHooks(),
+      ...this.causeHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
     });
     this.lanes.set(r.sessionKey, lane);
@@ -2379,10 +2398,16 @@ export class Gateway {
   // ---- agent messaging: cause chains, the outbound index, explain (docs/design/agent-messaging) ----
 
   /** Lane options every session gets: the loop guard (`policy.loopGuard`) and the cause index. */
-  private causeHooks(): Pick<LaneOptions, 'loopGuard' | 'onLoopGuard' | 'onCause'> {
+  private causeHooks(sessionKey?: string): Pick<LaneOptions, 'loopGuard' | 'onLoopGuard' | 'onCause'> {
+    const exempt = sessionKey ? this.moduleSessionExempt.get(sessionKey) : undefined;
+    const base = this.o.config.policy.loopGuard;
+    const loopGuard =
+      exempt && exempt.length > 0 && base !== false
+        ? { ...base, exemptPrincipals: [...new Set([...(base?.exemptPrincipals ?? []), ...exempt])] }
+        : base;
     return {
-      loopGuard: this.o.config.policy.loopGuard,
-      onCause: ({ sessionKey, input }) => this.records.putCause(causeRecord(sessionKey, input)),
+      loopGuard,
+      onCause: ({ sessionKey: sk, input }) => this.records.putCause(causeRecord(sk, input)),
       onLoopGuard: (a) => this.loopGuarded(a.sessionKey, a.input, a.trip),
     };
   }
@@ -4538,6 +4563,22 @@ ${a.summary}` }],
 
   /** In-memory per-session env snapshots supplied by trusted feature modules (never persisted or logged). */
   private readonly moduleSessionEnv = new Map<string, Record<string, string>>();
+  private readonly moduleSessionDisallowed = new Map<string, readonly string[]>();
+  private readonly moduleSessionExempt = new Map<string, readonly string[]>();
+
+  /** Store per-session native disallowed tool rules (e.g. Claude Code `--disallowedTools`) in memory. */
+  private setSessionDisallowedTools(key: string, rules: readonly string[]): void {
+    const clean = rules.filter((r) => typeof r === 'string' && r.length > 0);
+    if (clean.length > 0) this.moduleSessionDisallowed.set(key, clean);
+    else this.moduleSessionDisallowed.delete(key);
+  }
+
+  /** Store peer principal IDs exempt from the same-pair loop guard on this session key. */
+  private setSessionLoopGuardExempt(key: string, principals: readonly string[]): void {
+    const clean = principals.filter((p) => typeof p === 'string' && p.length > 0);
+    if (clean.length > 0) this.moduleSessionExempt.set(key, clean);
+    else this.moduleSessionExempt.delete(key);
+  }
 
   /** Pin a per-session working directory for a feature module lane if none is pinned yet. */
   private pinSessionCwd(key: string, cwd: string): void {
@@ -5298,6 +5339,10 @@ function withExtraInstructions(a: HarnessAdapter, extra: string): HarnessAdapter
   return new ExtraInstructionsHarness(a, extra);
 }
 
+function withDisallowedTools(a: HarnessAdapter, disallowed: readonly string[]): HarnessAdapter {
+  return new DisallowedToolsHarness(a, disallowed);
+}
+
 /** Why a launched session's env cannot reach the instance `name`'s adapter (`HarnessAdapter.sessionEnv`), if it cannot. */
 function sessionEnvRefused(name: string, how: SessionEnvSupport | undefined): string | undefined {
   return typeof how === 'object' ? `harness instance ${name} is ${how.refused}` : undefined;
@@ -5403,8 +5448,34 @@ class ExtraInstructionsHarness extends WrappedHarness implements HarnessAdapter 
   }
 }
 
+class DisallowedToolsHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(
+    readonly inner: HarnessAdapter,
+    private readonly disallowed: readonly string[],
+  ) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const merged = [...new Set([...(args.disallowedTools ?? []), ...this.disallowed])];
+    return this.inner.open({ ...args, disallowedTools: merged });
+  }
+}
+
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
-  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness || a instanceof ExtraInstructionsHarness ? innerAdapter(a.inner) : declaredInner(a);
+  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness || a instanceof ExtraInstructionsHarness || a instanceof DisallowedToolsHarness ? innerAdapter(a.inner) : declaredInner(a);
 }
 
 /**

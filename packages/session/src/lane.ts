@@ -577,6 +577,25 @@ export class Lane {
     return this.adapter.id;
   }
 
+  /** OS PID of the live harness child process backing this lane, when available. */
+  workerPid(): number | undefined {
+    return this.session?.workerPid?.();
+  }
+
+  /**
+   * Eagerly open the harness session for this lane (spawning its child process if needed) and
+   * return its OS PID when available.
+   */
+  openHarness(): Promise<number | undefined> {
+    return this.serial(async () => {
+      if (this.closed) return undefined;
+      const run = this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] }));
+      this.lastRun = run;
+      const s = await this.ensureSession(run);
+      return s.workerPid?.();
+    });
+  }
+
   /** Queued input ids, in order. */
   queued(): string[] {
     return this.queue.map((q) => q.input.inputId);

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -256,7 +256,9 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const allowedTools =
       args.mcp && options.mcpAutoAllow !== false ? [...new Set([...(profile.allowedTools ?? []), `mcp__${hostServer}`])] : profile.allowedTools;
 
+    const disallowedTools = [...new Set([...(profile.disallowedTools ?? []), ...(args.disallowedTools ?? [])])];
     const additionalDirectories = [...new Set([...(c.additionalDirectories ?? []), ...(profile.additionalDirectories ?? [])])];
+    const usePidSpawn = !options.sdk?.spawnClaudeCodeProcess && !this.config.query;
     const sdkOptions: Options = {
       ...(c.settings !== undefined ? { settings: c.settings } : {}),
       ...(c.settingSources ? { settingSources: c.settingSources } : {}),
@@ -274,7 +276,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       permissionMode,
       ...(permissionMode === 'bypassPermissions' || byModel ? { allowDangerouslySkipPermissions: true } : {}),
       ...(allowedTools ? { allowedTools } : {}),
-      ...(profile.disallowedTools ? { disallowedTools: profile.disallowedTools } : {}),
+      ...(disallowedTools.length ? { disallowedTools } : {}),
       ...(additionalDirectories.length ? { additionalDirectories } : {}),
       permissionPrompts: profile.permissionPrompts ?? 'host',
       // bypassPermissions never consults canUseTool (the SDK warns when both are set); a profile
@@ -287,6 +289,29 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       ...(Object.keys(mcpServers).length ? { mcpServers } : {}),
       pathToClaudeCodeExecutable: this.claudePath(),
       env,
+      ...(usePidSpawn
+        ? {
+            spawnClaudeCodeProcess: (spawnOpts) => {
+              const child = spawn(spawnOpts.command, spawnOpts.args, {
+                cwd: spawnOpts.cwd,
+                env: spawnOpts.env,
+                stdio: ['pipe', 'pipe', 'pipe'],
+                signal: spawnOpts.signal,
+                windowsHide: true,
+              });
+              session.setWorkerPid(child.pid);
+              child.once('exit', () => session.setWorkerPid(undefined));
+              child.stderr.setEncoding('utf8');
+              child.stderr.on('data', (chunk: string) => {
+                stderr.push(chunk);
+                if (stderr.length > 200) stderr.splice(0, stderr.length - 200);
+                options.sdk?.stderr?.(chunk);
+              });
+              child.stderr.on('error', () => undefined);
+              return child;
+            },
+          }
+        : {}),
       stderr: (d: string) => {
         stderr.push(d);
         if (stderr.length > 200) stderr.splice(0, stderr.length - 200);
