@@ -223,6 +223,40 @@ func (r *router) connected() bool {
 	return r.live != nil
 }
 
+func (r *router) hasFeature(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.live != nil && slices.Contains(r.st.features, name)
+}
+
+func (r *router) listScopes(ctx context.Context, wait time.Duration) ([]routerScope, error) {
+	r.mu.Lock()
+	l := r.live
+	r.mu.Unlock()
+	if l == nil {
+		return nil, errDisconnected
+	}
+	var res routerScopesListResult
+	if err := l.call(ctx, frameScopesList, nil, wait, &res); err != nil {
+		return nil, err
+	}
+	return res.Scopes, nil
+}
+
+func (r *router) scopeChannels(ctx context.Context, scope string, wait time.Duration) ([]routerScopeChannel, error) {
+	r.mu.Lock()
+	l := r.live
+	r.mu.Unlock()
+	if l == nil {
+		return nil, errDisconnected
+	}
+	var res routerScopesChannelsResult
+	if err := l.call(ctx, frameScopesChannels, map[string]any{"scope": scope}, wait, &res); err != nil {
+		return nil, err
+	}
+	return res.Channels, nil
+}
+
 // open dials the router and starts the connection's reader. The key travels in the Authorization header of the
 // upgrade request, never in the address.
 func (r *router) open(ctx context.Context, push bool) (*link, error) {

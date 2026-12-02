@@ -58,6 +58,12 @@
           "other": "路由转来的其他消息：会议、通话或渠道事件"
         }
       }
+    ],
+    "inbox_scopes": [
+      {
+        "id": "agents",
+        "name": "Agents"
+      }
     ]
   },
   "configuration": {

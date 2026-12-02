@@ -797,6 +797,15 @@ export class Gateway {
         verify: (token) => this.backends.verify(token),
         current: (id, keyId, access) => this.backends.current(id, keyId, access),
         history: (id) => this.o.config.backends?.[id]?.history === true,
+        scopes: (id) => this.o.config.backends?.[id]?.scopes === true,
+      },
+      scopes: {
+        list: () => ({ ok: true, value: { scopes: this.listAgentScopes() } }),
+        channels: (scope) => {
+          const channels = this.agentInboundChannels(scope);
+          if (!channels) return { ok: false, code: 'not_found', message: `unknown scope ${JSON.stringify(scope)}` };
+          return { ok: true, value: { scope, channels } };
+        },
       },
       blobs: {
         stat: (ref, backend) => this.hostBlobs.stat(ref, backend),
@@ -1219,6 +1228,13 @@ export class Gateway {
         backends: { list: () => this.backendsList(), key: (id, op, access) => this.backendKey(id, op, access), forget: (id) => this.backendForget(id) },
         sessions: () => this.adminSessions(),
         explain: (id) => this.router.explain(id),
+        scopes: {
+          list: () => ({ scopes: this.listAgentScopes() }),
+          channels: (scope) => {
+            const channels = this.agentInboundChannels(scope);
+            return channels ? { scope, channels } : undefined;
+          },
+        },
         consoleOrigin: (key) => this.consoleOrigin(key),
         ...(this.configStore ? { configStore: this.configStore } : {}),
         routes,
@@ -4686,6 +4702,22 @@ ${a.summary}` }],
       ...(filter.sourceKind !== undefined ? { sourceKind: filter.sourceKind } : {}),
       ...(filter.includeExpired !== undefined ? { includeExpired: filter.includeExpired } : {}),
     });
+  }
+
+  /** List configured interactive agent scopes (ids never contain `/`). */
+  listAgentScopes(): ReturnType<Router['listAgentScopes']> {
+    return this.router.listAgentScopes();
+  }
+
+  /** Inbound channels routed or watched into one agent scope (`agent:<name>` or `<name>`). */
+  agentInboundChannels(scopeOrAgent: string, connectorSource = 'agentsio'): ReturnType<Router['agentInboundChannels']> {
+    const agentName = scopeOrAgent.startsWith('agent:') ? scopeOrAgent.slice('agent:'.length) : scopeOrAgent;
+    const watches = this.watches.list({});
+    const sessionKeys = new Set<string>();
+    for (const w of watches) {
+      if (this.agentOfSession(w.target.sessionKey) === agentName) sessionKeys.add(w.target.sessionKey);
+    }
+    return this.router.agentInboundChannels(scopeOrAgent, { watches, sessionKeys, connectorSource });
   }
 
   /**

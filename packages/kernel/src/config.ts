@@ -567,6 +567,8 @@ const KernelFile = Type.Object(
             routes: Type.Optional(Type.Array(Type.Object({ channel: Type.String(), account: Type.String(), conversationId: Type.String() }, Closed))),
             /** Whether this backend may read conversation history (`history.read`; default false). */
             history: Type.Optional(Type.Boolean()),
+            /** Whether this backend may query agent inbox scopes and inbound channels (`scopes.list` / `scopes.channels`; default false). */
+            scopes: Type.Optional(Type.Boolean()),
           },
           Closed,
         ),
@@ -828,6 +830,8 @@ export interface BackendConfig {
   routes: OutboundScopeRoute[];
   /** May use `history.read`. */
   history: boolean;
+  /** May use `scopes.list` and `scopes.channels`. */
+  scopes: boolean;
 }
 
 export interface ConsoleConfig {
@@ -1534,7 +1538,7 @@ function resolveBackends(file: ConfigFile['backends']): Record<string, BackendCo
       for (const k of ['channel', 'account', 'conversationId'] as const) if (!r[k]) fail(`backends.${id}.routes[${i}]: ${k} is empty`);
       return { channel: r.channel, account: r.account, conversationId: r.conversationId };
     });
-    out[id] = { id, ...(b.note !== undefined ? { note: b.note } : {}), routes, history: b.history ?? false };
+    out[id] = { id, ...(b.note !== undefined ? { note: b.note } : {}), routes, history: b.history ?? false, scopes: b.scopes ?? false };
   }
   return out;
 }

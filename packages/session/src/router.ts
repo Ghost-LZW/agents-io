@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   BindingAction,
@@ -8,6 +9,8 @@ import {
   errors,
   normalizeSourceKind,
   routeKey,
+  type AgentScope,
+  type AgentScopeChannel,
   type Binding,
   type BindingMatch,
   type Evidence,
@@ -968,6 +971,85 @@ export class Router {
     return this.o.topics;
   }
 
+  // ---- inbox scopes (agent → inbound channels from bindings + watches) ----
+
+  /**
+   * List agent scopes (at most 64). Each scope id is `agent:<name>` (never contains `/`).
+   * Optional `sessions` attaches `{ machineId, sessionId }` per agent when known.
+   */
+  listAgentScopes(o: { sessions?: Record<string, { machineId: string; sessionId: string }> } = {}): AgentScope[] {
+    const out: AgentScope[] = [];
+    for (const [name, spec] of this.agents) {
+      if (spec.mode === 'task') continue;
+      if (out.length >= 64) break;
+      const safeId = `agent:${name.replace(/\//g, '_')}`.slice(0, 128);
+      const sess = o.sessions?.[name];
+      out.push({
+        id: safeId,
+        name: name.slice(0, 80),
+        agent: name,
+        ...(sess && sess.machineId && sess.sessionId ? { session: { machineId: sess.machineId, sessionId: sess.sessionId } } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Resolve every inbound channel/source that routes or watches into `scopeOrAgent`
+   * (either `agent:<name>` or bare `<name>`). Returns `undefined` when the agent is unknown.
+   */
+  agentInboundChannels(
+    scopeOrAgent: string,
+    o: { watches?: readonly Watch[]; sessionKeys?: Iterable<string>; connectorSource?: string } = {},
+  ): AgentScopeChannel[] | undefined {
+    const agentName = scopeOrAgent.startsWith('agent:') ? scopeOrAgent.slice('agent:'.length) : scopeOrAgent;
+    const spec = this.agents.get(agentName);
+    if (!spec || spec.mode === 'task') return undefined;
+
+    const connectorSource = o.connectorSource ?? 'agentsio';
+    const seen = new Set<string>();
+    const out: AgentScopeChannel[] = [];
+    const push = (entry: AgentScopeChannel) => {
+      if (out.length >= 256) return;
+      const key = `${entry.source}\0${entry.id ?? ''}\0${entry.channel ?? ''}\0${entry.provider ?? ''}\0${entry.webhook ?? ''}\0${entry.schedule ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(entry);
+    };
+
+    const activeTables: BindingTable[] = [];
+    if (this.config) activeTables.push(this.config);
+    const ht = this.hostTable();
+    if (ht?.active) activeTables.push(ht.table);
+
+    for (const table of activeTables) {
+      for (const b of table.bindings) {
+        if (!targets(b.on)) continue;
+        const targetAgent = b.agent ?? this.o.defaultAgent;
+        if (targetAgent !== agentName) continue;
+        push(channelEntryFromMatch(b.match, connectorSource, 'binding', b.id));
+      }
+    }
+
+    const prefix = spec.sessionPrefix ?? `${spec.name}:`;
+    const mainKey = spec.mainSession ?? `${spec.name}:main`;
+    const pinnedKeys = new Set(o.sessionKeys ?? []);
+    const watches = o.watches ?? this.o.watches?.list() ?? [];
+    for (const w of watches) {
+      const sk = w.target.sessionKey;
+      const belongs =
+        sk === mainKey ||
+        sk === agentName ||
+        (prefix !== '' && sk.startsWith(prefix)) ||
+        pinnedKeys.has(sk);
+      if (!belongs) continue;
+      const m = watchBinding(w).match;
+      push(channelEntryFromMatch(m, connectorSource, 'watch', w.id));
+    }
+
+    return out;
+  }
+
   // ---- explanations -------------------------------------------------------
 
   /** Persist an explanation (`explain` finds it after a restart too). */
@@ -1018,6 +1100,48 @@ export function topicConversation(env: InboundEnvelope): string {
 
 /** Binding id of an `inbound.redispatch` delivery in `explain`. */
 export const REDISPATCH_RULE = 'host:redispatch';
+
+/** Compact a conversation channel id to at most 128 UTF-8 bytes, matching connector `channelIDOf`. */
+function stableScopeChannelId(channel: string, account: string, conversation: string): string {
+  const raw = `${channel}:${account}:${conversation}`;
+  if (Buffer.byteLength(raw, 'utf8') <= 128) return raw;
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 32);
+  const maxPrefix = 128 - hash.length - 1;
+  const prefix = channel.slice(0, Math.max(0, maxPrefix));
+  return prefix ? `${prefix}:${hash}` : hash;
+}
+
+function channelEntryFromMatch(
+  m: BindingMatch,
+  connectorSource: string,
+  from: 'binding' | 'watch',
+  ruleId: string,
+): AgentScopeChannel {
+  let id: string | undefined;
+  const channel = m.channel;
+  const account = m.account;
+  const conversation = m.conversation;
+  if (channel && conversation && !KINDS.has(conversation)) {
+    id = stableScopeChannelId(channel, account ?? 'default', conversation);
+  } else if (m.webhook && m.webhook !== '*') {
+    id = stableScopeChannelId('http-webhook', account ?? 'default', m.webhook);
+  } else if (m.provider && m.provider !== '*') {
+    id = stableScopeChannelId('provider', m.provider, m.conversation ?? m.provider);
+  }
+  return {
+    source: connectorSource,
+    ...(id !== undefined ? { id } : {}),
+    ...(channel !== undefined ? { channel } : {}),
+    ...(account !== undefined ? { account } : {}),
+    ...(conversation !== undefined ? { conversation } : {}),
+    ...(m.conversationKind !== undefined ? { conversationKind: m.conversationKind } : {}),
+    ...(m.provider !== undefined ? { provider: m.provider } : {}),
+    ...(m.webhook !== undefined ? { webhook: m.webhook } : {}),
+    ...(m.schedule !== undefined ? { schedule: m.schedule } : {}),
+    from,
+    ruleId,
+  };
+}
 
 const targets = (on: BindingAction): on is Effective => on === 'dispatch' || on === 'context' || on === 'digest';
 

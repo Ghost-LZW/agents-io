@@ -383,6 +383,14 @@ export class ConsoleServer {
       if (!e) throw new HttpError(404, 'unknown_input', `no routing record for ${id} (unknown, or older than the retention)`);
       return { status: 200, body: e };
     }
+    if (h.scopes && m === 'GET' && p === '/api/scopes') return { status: 200, body: h.scopes.list() };
+    const scopeChannels = h.scopes && m === 'GET' ? /^\/api\/scopes\/([^/]+)\/channels$/.exec(p) : null;
+    if (h.scopes && scopeChannels) {
+      const scope = decode(scopeChannels[1]!);
+      const res = h.scopes.channels(scope);
+      if (!res) throw new HttpError(404, 'not_found', `unknown scope ${scope}`);
+      return { status: 200, body: res };
+    }
     // PB-3: backend keys are managed with the admin credential (the host token or a console session).
     if (h.backends && m === 'GET' && p === '/api/backends') return { status: 200, body: h.backends.list() };
     const backend = h.backends && m === 'POST' ? /^\/api\/backends\/([^/]+)\/(key|forget)$/.exec(p) : null;

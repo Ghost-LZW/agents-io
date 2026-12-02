@@ -10,6 +10,8 @@ import type {
   AdminRoute,
   AdminSessions,
   AdminStatus,
+  AgentScope,
+  AgentScopeChannel,
   BackendAccess,
   ConfigAccess,
   Origin,
@@ -57,6 +59,11 @@ export interface ConsoleHost {
     forget(id: string): Outcome;
   };
   explain(inputId: string): AdminExplain | undefined;
+  /** Agent inbox scopes and inbound channels (`GET /api/scopes`, `GET /api/scopes/:scope/channels`). */
+  readonly scopes?: {
+    list(): { scopes: AgentScope[] };
+    channels(scope: string): { scope: string; channels: AgentScopeChannel[] } | undefined;
+  };
   /** Origin of a console connection's client frames. */
   consoleOrigin(sessionKey: string): Origin;
   /** Absent: the daemon was started without a config file path (`/api/config*` answer 404). */

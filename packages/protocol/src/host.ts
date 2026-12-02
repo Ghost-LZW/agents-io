@@ -747,7 +747,19 @@ export const HostBlobPut = Type.Object({
 });
 export type HostBlobPut = Static<typeof HostBlobPut>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut]);
+/** List agent inbox scopes configured on this daemon (feature `inbox.scopes`). */
+export const ScopesList = Type.Object({ ...Req('scopes.list') });
+export type ScopesList = Static<typeof ScopesList>;
+
+/** Query inbound channels routed or watched into one agent scope (feature `inbox.scopes`). */
+export const ScopesChannels = Type.Object({
+  ...Req('scopes.channels'),
+  /** Scope id (`agent:<name>`) or bare agent name. */
+  scope: Type.String({ minLength: 1, maxLength: 128 }),
+});
+export type ScopesChannels = Static<typeof ScopesChannels>;
+
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -999,7 +1011,7 @@ export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1456,6 +1468,42 @@ export const HostBlobPutResult = Type.Union([
 ]);
 export type HostBlobPutResult = Static<typeof HostBlobPutResult>;
 
+/** One agent scope returned by `scopes.list` (`id` never contains `/`). */
+export const AgentScope = Type.Object({
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  name: Type.String({ minLength: 1, maxLength: 80 }),
+  agent: Type.String(),
+  session: Type.Optional(Type.Object({ machineId: Type.String(), sessionId: Type.String() })),
+});
+export type AgentScope = Static<typeof AgentScope>;
+
+/** One inbound channel/source feeding an agent scope (`scopes.channels`). */
+export const AgentScopeChannel = Type.Object({
+  /** Connector / source id (e.g. `agentsio` or the channel id). */
+  source: Type.String(),
+  /** Stable conversation/channel id within the source; absent means all items of that source. */
+  id: Type.Optional(Type.String()),
+  channel: Type.Optional(Type.String()),
+  account: Type.Optional(Type.String()),
+  conversation: Type.Optional(Type.String()),
+  conversationKind: Type.Optional(Type.String()),
+  provider: Type.Optional(Type.String()),
+  webhook: Type.Optional(Type.String()),
+  schedule: Type.Optional(Type.String()),
+  from: Type.Union([Type.Literal('binding'), Type.Literal('watch')]),
+  ruleId: Type.String(),
+});
+export type AgentScopeChannel = Static<typeof AgentScopeChannel>;
+
+export const ScopesListResult = Type.Object({ scopes: Type.Array(AgentScope) });
+export type ScopesListResult = Static<typeof ScopesListResult>;
+
+export const ScopesChannelsResult = Type.Object({
+  scope: Type.String(),
+  channels: Type.Array(AgentScopeChannel),
+});
+export type ScopesChannelsResult = Static<typeof ScopesChannelsResult>;
+
 /** Result value schema per host request type. */
 export const HOST_RESULT_VALUES = {
   'host.hello': HostHelloResult,
@@ -1488,4 +1536,6 @@ export const HOST_RESULT_VALUES = {
   'blob.stat': HostBlobStatResult,
   'blob.get': HostBlobGetResult,
   'blob.put': HostBlobPutResult,
+  'scopes.list': ScopesListResult,
+  'scopes.channels': ScopesChannelsResult,
 } as const satisfies Record<(typeof HOST_REQUEST_FRAME_TYPES)[number], TSchema>;

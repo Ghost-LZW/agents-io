@@ -17,10 +17,13 @@ const (
 	frameHello   = "host.hello"
 	frameInbound = "inbound"
 	frameResult  = "result"
-	frameDeliver = "deliver"
-	frameAck     = "message.ack"
+	frameDeliver        = "deliver"
+	frameAck            = "message.ack"
+	frameScopesList     = "scopes.list"
+	frameScopesChannels = "scopes.channels"
 
-	featureBackends = "backends"
+	featureBackends    = "backends"
+	featureInboxScopes = "inbox.scopes"
 	// accessRead is hello's backend.access for a read key: an observer, which this program cannot be.
 	accessRead = "read"
 
@@ -180,6 +183,38 @@ type inboundItem struct {
 // renderedMessage is what deliver sends; this version sends words only.
 type renderedMessage struct {
 	Text string `json:"text"`
+}
+
+type routerScope struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Agent   string `json:"agent"`
+	Session *struct {
+		MachineID string `json:"machineId"`
+		SessionID string `json:"sessionId"`
+	} `json:"session,omitempty"`
+}
+
+type routerScopeChannel struct {
+	Source       string `json:"source"`
+	ID           string `json:"id,omitempty"`
+	Channel      string `json:"channel,omitempty"`
+	Account      string `json:"account,omitempty"`
+	Conversation string `json:"conversation,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Webhook      string `json:"webhook,omitempty"`
+	Schedule     string `json:"schedule,omitempty"`
+	From         string `json:"from,omitempty"`
+	RuleID       string `json:"ruleId,omitempty"`
+}
+
+type routerScopesListResult struct {
+	Scopes []routerScope `json:"scopes"`
+}
+
+type routerScopesChannelsResult struct {
+	Scope    string               `json:"scope"`
+	Channels []routerScopeChannel `json:"channels"`
 }
 
 // deliverResult is the settled record of a deliver.
