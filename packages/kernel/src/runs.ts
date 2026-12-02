@@ -189,6 +189,7 @@ export class Runs {
       origin,
       content: f.input as ContentBlock[],
       replyRoute: observe[0] ?? null,
+      source: { kind: 'agents_api' },
       // Out of channelContext: that is shown to the model, the correlation id never is.
       ...(f.correlation !== undefined ? { correlation: f.correlation } : {}),
       channelContext: { channel: 'host', runId: f.runId, agent: agent.name },

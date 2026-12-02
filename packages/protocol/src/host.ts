@@ -4,7 +4,7 @@ import { ContentBlock, Evidence, OriginEvidence, ReplyRoute, V } from './common.
 import { Body } from './events.js';
 import { Decision, Resolver } from './requests.js';
 import { RunSpec } from './run.js';
-import { ConversationKind, InboundEnvelope, InputCause, InputRecord, OriginKind } from './inbound.js';
+import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
 import { BLOB_FRAME_MAX_BYTES, ResultFrame } from './wire.js';
@@ -160,8 +160,10 @@ export const LoopGuardTrip = Type.Object({
   peer: Type.Optional(Type.String()),
   count: Type.Optional(Type.Integer()),
   windowMs: Type.Optional(Type.Integer()),
-  /** The session it was stopped in. */
+  /** The session it was stopped (or observed) in. */
   sessionKey: Type.Optional(Type.String()),
+  /** True in observe mode: the limit would have tripped, but the input was not stopped. */
+  wouldLimit: Type.Optional(Type.Boolean()),
 });
 export type LoopGuardTrip = Static<typeof LoopGuardTrip>;
 
@@ -255,7 +257,9 @@ export const RouteExplanation = Type.Object({
   deferred: Type.Optional(Type.Object({ backends: Type.Array(Type.String()) })),
   /** An agent-originated input: the chain it is part of (`InputRecord.cause`). */
   cause: Type.Optional(InputCause),
-  /** The loop guard stopped it from starting a turn (it was recorded as context). */
+  /** Typed input source and metadata (`InputRecord.source`). */
+  source: Type.Optional(InputSource),
+  /** The loop guard stopped it from starting a turn (or observed `wouldLimit: true` in observe mode). */
   loopGuard: Type.Optional(LoopGuardTrip),
   /** The input of a task run (`run.start`; `matched` names the `host:run` rule and the run's session): its run id and the host's correlation id. */
   run: Type.Optional(RunOfInput),

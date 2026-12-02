@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, ModuleCliCommand, RenderedMessage, ReplyRoute, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach } from '@agents-io/protocol';
+import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import {
   CLI_COMMON_OPTIONS,
@@ -685,12 +685,58 @@ async function bindings(a: CliArgs): Promise<number> {
   }
 }
 
+function formatInputSource(s: InputSource): string {
+  const parts: string[] = [s.kind];
+  if (s.channel) parts.push(`channel=${s.channel.id}/${s.channel.kind}${s.channel.name ? `(${s.channel.name})` : ''}`);
+  if (s.replyTo) parts.push(`replyTo=${s.replyTo}`);
+  if (s.chainId) parts.push(`chainId=${s.chainId}`);
+  if (s.hop !== undefined) parts.push(`hop=${s.hop}`);
+  if (s.machineId) parts.push(`machineId=${s.machineId}`);
+  if (s.manager) parts.push(`manager=${s.manager}`);
+  if (s.provider) parts.push(`provider=${s.provider}`);
+  if (s.webhook) parts.push(`webhook=${s.webhook}`);
+  return parts.join(' ');
+}
+
+function formatLoopGuardTrip(lg: LoopGuardTrip): string {
+  const detail =
+    lg.tripped === 'hops'
+      ? `tripped=hops hop=${lg.hop} limit=${lg.limit}`
+      : `tripped=pair peer=${lg.peer} count=${lg.count} limit=${lg.limit}`;
+  const session = lg.sessionKey ? ` session=${lg.sessionKey}` : '';
+  if (lg.wouldLimit) {
+    return `loop_guard: would_limit (observe mode, NOT stopped) ${detail}${session}`;
+  }
+  return `loop_guard: stopped ${detail}${session}`;
+}
+
+/** Human-readable notes printed to stderr alongside `aio explain` JSON output. */
+export function formatExplainNotes(r: ExplainResult): string[] {
+  const notes: string[] = [];
+  if ('source' in r && r.source) {
+    notes.push(`source: ${formatInputSource(r.source)}`);
+  }
+  if ('loopGuard' in r && r.loopGuard) {
+    notes.push(formatLoopGuardTrip(r.loopGuard));
+  }
+  if ('links' in r) {
+    for (const link of r.links) {
+      if (link.loopGuard) {
+        notes.push(`${link.inputId}: ${formatLoopGuardTrip(link.loopGuard)}`);
+      }
+    }
+  }
+  return notes;
+}
+
 async function explain(a: CliArgs): Promise<number> {
   const id = a.rest[0];
   if (!id) throw new ConfigError('usage: aio explain <inputId | operationId> [--chain]');
   const client = await hostClient(a);
   try {
-    print(await client.explain(id, a.values.chain === true ? { chain: true } : {}));
+    const r = await client.explain(id, a.values.chain === true ? { chain: true } : {});
+    print(r);
+    for (const note of formatExplainNotes(r)) console.error(note);
     return 0;
   } finally {
     client.close();

@@ -11,6 +11,119 @@ export const ConversationKind = Type.Union([
   Type.Literal('other'),
 ]);
 
+/** Exhaustive set of typed input source kinds. */
+export const SOURCE_KINDS = [
+  'owner_device',
+  'owner_voice',
+  'channel',
+  'a2a',
+  'agent_send',
+  'conversation_relay',
+  'task_handoff',
+  'inbox_wake',
+  'pr_event',
+  'extension_event',
+  'agents_api',
+  'webhook',
+  'timer',
+  'unknown',
+] as const;
+
+export const SourceKind = Type.Union([
+  Type.Literal('owner_device'),
+  Type.Literal('owner_voice'),
+  Type.Literal('channel'),
+  Type.Literal('a2a'),
+  Type.Literal('agent_send'),
+  Type.Literal('conversation_relay'),
+  Type.Literal('task_handoff'),
+  Type.Literal('inbox_wake'),
+  Type.Literal('pr_event'),
+  Type.Literal('extension_event'),
+  Type.Literal('agents_api'),
+  Type.Literal('webhook'),
+  Type.Literal('timer'),
+  Type.Literal('unknown'),
+]);
+export type SourceKind = Static<typeof SourceKind>;
+
+const SOURCE_KIND_SET: ReadonlySet<string> = new Set(SOURCE_KINDS);
+
+/**
+ * Normalize an untrusted source kind. Returns `value` if it is in `SOURCE_KINDS`,
+ * otherwise always returns `'unknown'` (never upgrades an unknown value to a more trusted source).
+ */
+export function normalizeSourceKind(value: unknown): SourceKind {
+  return typeof value === 'string' && SOURCE_KIND_SET.has(value) ? (value as SourceKind) : 'unknown';
+}
+
+export const InputSourceChannel = Type.Object({
+  id: Type.String(),
+  kind: Type.String(),
+  name: Type.Optional(Type.String()),
+});
+export type InputSourceChannel = Static<typeof InputSourceChannel>;
+
+/**
+ * Typed provenance metadata describing how an input arrived. On `InboundEnvelope` this is an
+ * adapter claim; on `InputRecord` it is validated and stamped by the gateway/ingress.
+ */
+export const InputSource = Type.Object({
+  kind: SourceKind,
+  manager: Type.Optional(Type.String()),
+  machineId: Type.Optional(Type.String()),
+  channel: Type.Optional(InputSourceChannel),
+  replyTo: Type.Optional(Type.String()),
+  chainId: Type.Optional(Type.String()),
+  hop: Type.Optional(Type.Integer({ minimum: 0 })),
+  provider: Type.Optional(Type.String()),
+  webhook: Type.Optional(Type.String()),
+});
+export type InputSource = Static<typeof InputSource>;
+
+function nonEmptyString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+/**
+ * Parse a wire `InputSource` object accepting both camelCase (`machineId`, `replyTo`, `chainId`)
+ * and snake_case (`machine_id`, `reply_to`, `chain_id`) field names. Unrecognized `kind` values
+ * always fall back to `'unknown'`.
+ */
+export function parseInputSource(raw: unknown): InputSource {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { kind: 'unknown' };
+  const r = raw as Record<string, unknown>;
+  const kind = normalizeSourceKind(r.kind);
+  const manager = nonEmptyString(r.manager);
+  const machineId = nonEmptyString(r.machineId) ?? nonEmptyString(r.machine_id);
+  const replyTo = nonEmptyString(r.replyTo) ?? nonEmptyString(r.reply_to);
+  const chainId = nonEmptyString(r.chainId) ?? nonEmptyString(r.chain_id);
+  const hop = typeof r.hop === 'number' && Number.isInteger(r.hop) && r.hop >= 0 ? r.hop : undefined;
+  const provider = nonEmptyString(r.provider);
+  const webhook = nonEmptyString(r.webhook);
+  let channel: InputSourceChannel | undefined;
+  if (r.channel && typeof r.channel === 'object' && !Array.isArray(r.channel)) {
+    const ch = r.channel as Record<string, unknown>;
+    const id = nonEmptyString(ch.id);
+    const chKind = nonEmptyString(ch.kind);
+    const name = nonEmptyString(ch.name);
+    if (id !== undefined && chKind !== undefined) {
+      channel = { id, kind: chKind, ...(name !== undefined ? { name } : {}) };
+    }
+  }
+  return {
+    kind,
+    ...(manager !== undefined ? { manager } : {}),
+    ...(machineId !== undefined ? { machineId } : {}),
+    ...(channel !== undefined ? { channel } : {}),
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    ...(chainId !== undefined ? { chainId } : {}),
+    ...(hop !== undefined ? { hop } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(webhook !== undefined ? { webhook } : {}),
+  };
+}
+
 /**
  * What a channel adapter claims about one inbound message. Everything here is a
  * claim: identity conclusions are made by the host's `Policy.identify`, never by
@@ -75,6 +188,8 @@ export const InboundEnvelope = Type.Object({
   revisionOf: Type.Optional(Type.String()),
   /** Unix ms when the platform says the message was sent. */
   sentAt: Type.Optional(Type.Number()),
+  /** Adapter's claimed typed source metadata (validated and stamped by ingress). */
+  source: Type.Optional(InputSource),
   /** Platform payload. The core never reads it. */
   raw: Type.Optional(Type.Unknown()),
 });
@@ -157,6 +272,8 @@ export const InputRecord = Type.Object({
    * run's log and `run.ended` can name it. Never shown to the model; clients and adapters cannot set it.
    */
   correlation: Type.Optional(Type.String()),
+  /** Typed input source and metadata, stamped by the gateway/ingress. */
+  source: Type.Optional(InputSource),
   /** Small scalar facts a harness may surface to the model (chat name, sender name…). */
   channelContext: Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()])),
 });

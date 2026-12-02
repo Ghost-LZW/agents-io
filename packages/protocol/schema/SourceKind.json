@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SourceKind",
+  "anyOf": [
+    {
+      "const": "owner_device",
+      "type": "string"
+    },
+    {
+      "const": "owner_voice",
+      "type": "string"
+    },
+    {
+      "const": "channel",
+      "type": "string"
+    },
+    {
+      "const": "a2a",
+      "type": "string"
+    },
+    {
+      "const": "agent_send",
+      "type": "string"
+    },
+    {
+      "const": "conversation_relay",
+      "type": "string"
+    },
+    {
+      "const": "task_handoff",
+      "type": "string"
+    },
+    {
+      "const": "inbox_wake",
+      "type": "string"
+    },
+    {
+      "const": "pr_event",
+      "type": "string"
+    },
+    {
+      "const": "extension_event",
+      "type": "string"
+    },
+    {
+      "const": "agents_api",
+      "type": "string"
+    },
+    {
+      "const": "webhook",
+      "type": "string"
+    },
+    {
+      "const": "timer",
+      "type": "string"
+    },
+    {
+      "const": "unknown",
+      "type": "string"
+    }
+  ]
+}

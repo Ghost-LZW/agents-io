@@ -490,6 +490,7 @@ const KernelFile = Type.Object(
               {
                 maxHops: Type.Optional(Type.Integer({ minimum: 1 })),
                 pair: Type.Optional(Type.Object({ maxTurns: Type.Optional(Type.Integer({ minimum: 1 })), windowMs: Type.Optional(Type.Integer({ minimum: 1 })) }, Closed)),
+                mode: Type.Optional(Type.Union([Type.Literal('enforce'), Type.Literal('observe')])),
               },
               Closed,
             ),

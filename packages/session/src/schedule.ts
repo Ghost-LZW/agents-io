@@ -636,7 +636,7 @@ export class ScheduleDispatcher {
       return;
     }
     const replyRoute = s.route ?? (s.target ? ((await this.o.replyRoute?.(s.target.sessionKey)) ?? null) : null);
-    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, channelContext };
+    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
     if (s.action === 'host') {
       if (!this.o.toHost) throw new FinalFiringError('no host takes scheduled items');
       await this.o.toHost(s, input);

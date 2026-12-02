@@ -492,6 +492,7 @@ export class Router {
       matched: [],
       principal: origin.principal?.id ?? null,
       evidence: origin.evidence,
+      ...(input.source ? { source: input.source } : {}),
       at: this.now(),
     };
     if (echoOf.size) explanation.echoOf = { backends: [...echoOf] };

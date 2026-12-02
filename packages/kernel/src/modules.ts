@@ -1,3 +1,4 @@
+import { parseInputSource } from '@agents-io/protocol';
 import type {
   AdminModule,
   AdminSession,
@@ -13,6 +14,7 @@ import type {
   InboundEnvelope,
   InboundItem,
   InputRecord,
+  InputSource,
   KernelContext,
   KernelDatabase,
   KernelHold,
@@ -1175,7 +1177,14 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         if (refused) throw new Error(`module ${id}: lanes.input takes a peer's input (${refused})`);
         // Only the kernel marks a harness's native command (CT-2), and the loop guard's label is the lane's.
         const { nativeCommand: _n, loopGuard: _l, ...channelContext } = input.channelContext ?? {};
-        return live().laneInput(sessionKey, { ...input, channelContext }, mode ?? 'queue');
+        let source: InputSource;
+        if (input.source !== undefined) {
+          const parsed = parseInputSource(input.source);
+          source = parsed.kind === 'owner_device' || parsed.kind === 'owner_voice' ? { ...parsed, kind: 'unknown' } : parsed;
+        } else {
+          source = { kind: 'a2a' };
+        }
+        return live().laneInput(sessionKey, { ...input, source, channelContext }, mode ?? 'queue');
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only what it queued as a peer, and only that peer's own (CT-1).

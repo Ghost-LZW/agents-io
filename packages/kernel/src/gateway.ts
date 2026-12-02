@@ -36,6 +36,7 @@ import {
   type HostRequestFrame,
   type IdentityEntry,
   type InputRecord,
+  type InputSource,
   type ScheduleDraft,
   type LiveEndpoint,
   type LiveSpeaker,
@@ -117,6 +118,7 @@ import {
   type ExitVerdict,
   type EmitSource,
   type LaneOptions,
+  type LoopGuardStats,
   type ModelReviewer,
   type ProducingTurn,
   type FullPolicy,
@@ -468,6 +470,8 @@ export class Gateway {
   private readonly mcp: HostMcpServer | undefined;
   /** The names of the tools the endpoint offers, in order (`agentTools` for `tools: true`), once asked. */
   private catalogNames: string[] | undefined;
+  /** Observe-mode loop guard counters across all lanes of this gateway process. */
+  private readonly loopGuardObserved = { total: 0, hops: 0, pair: 0 };
   /**
    * Sends for clients outside the daemon in flight (the external MCP module's, `KernelContext.send`
    * `external`): who, taken into the in-flight mark (`sendTime`) for the outbound record.
@@ -1327,8 +1331,17 @@ export class Gateway {
       sessions: { total: sessions.length, live: sessions.filter((s) => s.live).length, running: sessions.filter((s) => s.turnId !== undefined).length },
       runs: { running: this.runs.running() },
       queue: { head: this.hostQueue.head() },
+      loopGuard: this.loopGuardStats(),
       ...(modules.fields as Partial<AdminStatus>),
       modules: modules.modules,
+    };
+  }
+
+  /** Loop guard mode and observe-mode counters for this gateway. */
+  loopGuardStats(): LoopGuardStats {
+    return {
+      mode: this.o.config.policy.loopGuard.mode ?? 'enforce',
+      observed: { ...this.loopGuardObserved },
     };
   }
 
@@ -2165,6 +2178,7 @@ export class Gateway {
       matched: [{ bindingId: RUN_RULE, source: 'host', on: 'dispatch', agent: r.agent, sessionKey: r.sessionKey, ...(r.rejected ? { rejected: r.rejected } : {}) }],
       principal: o.principal?.id ?? null,
       evidence: o.evidence,
+      ...(r.input.source ? { source: r.input.source } : {}),
       at: Date.now(),
       run: { runId: r.runId, ...(r.input.correlation !== undefined ? { correlation: r.input.correlation } : {}) },
     });
@@ -2250,26 +2264,41 @@ export class Gateway {
   }
 
   /**
-   * An input was stopped by the loop guard in `sessionKey` (that session's log has the
-   * context record and a notice): its cause record and routing explanation say so, and the
-   * session whose turn produced it (when this daemon knows it) gets a notice too. Nothing
-   * is sent to any channel: a breaker that talks may feed the agent on the other side.
+   * An input tripped (or in observe mode, would have tripped) the loop guard in `sessionKey`:
+   * its cause record and routing explanation say so, and the session whose turn produced it
+   * (when this daemon knows it) gets a notice too. Nothing is sent to any channel: a breaker
+   * that talks may feed the agent on the other side.
    */
   private loopGuarded(sessionKey: string, input: InputRecord, trip: LoopGuardTrip): void {
+    if (trip.wouldLimit) {
+      this.loopGuardObserved.total++;
+      this.loopGuardObserved[trip.tripped]++;
+    }
     if (input.cause) this.records.putCause({ ...causeRecord(sessionKey, input), loopGuard: trip });
     const e = this.router.explain(input.inputId);
     if (e) this.router.record({ ...e, loopGuard: trip });
     const what = trip.tripped === 'hops' ? `hop ${trip.hop} over the limit of ${trip.limit}` : `${trip.peer} started ${trip.count} turns there (limit ${trip.limit})`;
-    this.log('warn', `loop guard: input ${input.inputId} in ${sessionKey} did not start a turn (${what}); recorded as context`);
+    if (trip.wouldLimit) {
+      const details =
+        trip.tripped === 'hops'
+          ? `tripped=hops hop=${trip.hop} limit=${trip.limit}`
+          : `tripped=pair peer=${trip.peer} count=${trip.count} limit=${trip.limit}`;
+      this.log('warn', `loop guard would_limit (observe): inputId=${input.inputId} session=${sessionKey} ${details}; turn NOT stopped`);
+    } else {
+      this.log('warn', `loop guard: input ${input.inputId} in ${sessionKey} did not start a turn (${what}); recorded as context`);
+    }
     const from = input.cause?.from;
     if (!from || from.sessionKey === sessionKey || !this.isOurSession(from.sessionKey)) return;
+    const message = trip.wouldLimit
+      ? `loop guard (observe / would_limit): what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} (${what}); observed only, turn NOT stopped`
+      : `loop guard: what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} and did not start a turn there (${what}); recorded as context`;
     this.hub.append(from.sessionKey, {
       ts: Date.now(),
       level: 'primary',
       audience: 'status',
       durability: 'durable',
       visibility: 'operators',
-      body: { t: 'notice', code: 'loop_guard', message: `loop guard: what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} and did not start a turn there (${what}); recorded as context` },
+      body: { t: 'notice', code: 'loop_guard', message },
     });
   }
 
@@ -2355,7 +2384,9 @@ export class Gateway {
     const trip = e && !e.loopGuard ? this.records.causesOf(id).find((r) => r.loopGuard)?.loopGuard : undefined;
     if (e) return { ok: true, value: trip ? { ...e, loopGuard: trip } : e };
     const fx = this.explainEffect(id);
-    return fx ? { ok: true, value: fx } : fail('unknown_input', `no routing record or delivery for ${id} (unknown, or older than the retention)`);
+    if (fx) return { ok: true, value: fx };
+    const c = this.explainChain(id);
+    return c ? { ok: true, value: c } : fail('unknown_input', `no routing record or delivery for ${id} (unknown, or older than the retention)`);
   }
 
   /** A side effect by its operationId (as `delivery.settled` names it): session, turn, and the turn's triggering inputs. */
@@ -4078,6 +4109,7 @@ ${a.summary}` }],
       origin: { kind: 'system', principal: null, evidence: 'none', via: `schedule:${s.id}`, adapter: 'schedule' },
       content: [{ type: 'text', text: s.text }],
       replyRoute: null,
+      source: { kind: 'timer' },
       channelContext: { schedule: s.id, createdBy: s.createdBy },
     };
     return { sessionKey, turnId: operationId, run: { harness: 'schedule', model: 'schedule', profile: 'restricted' }, inputs: [input], replyRoute: null, deliveries: [] };
@@ -4661,12 +4693,18 @@ ${a.summary}` }],
             return fail('bad_choice', e instanceof ToolError ? e.message : (e as Error).message);
           }
         }
+        const source: InputSource = isHostOrigin(origin)
+          ? { kind: 'agents_api' }
+          : origin.kind === 'peer'
+            ? { kind: 'a2a' }
+            : { kind: 'owner_device' };
         const input: InputRecord = {
           inputId: inputId!,
           origin,
           content,
           replyRoute: localRoute(cmd.sessionKey),
-          // Field by field: a client never sets origin, cause or channelRef; `loopGuard` is the lane's label.
+          source,
+          // Field by field: a client never sets origin, cause, source or channelRef; `loopGuard` is the lane's label.
           channelContext: { channel: 'local', ...withoutKey(withoutKey(cmd.input.channelContext, 'loopGuard'), 'nativeCommand') },
         };
         const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: { inputId: input.inputId, disposition: r.disposition } } : fail(r.reason));

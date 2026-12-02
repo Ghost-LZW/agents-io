@@ -154,6 +154,13 @@ export const AdminStatus = Type.Object({
   externalMcp: Type.Optional(Type.Object({ url: Type.String(), clients: Type.Array(Type.String()) })),
   /** The registered feature modules, in registration order (daemons before core-slimming G6 do not send it). */
   modules: Type.Optional(Type.Array(AdminModule)),
+  /** Loop guard mode and observe-mode counters. */
+  loopGuard: Type.Optional(
+    Type.Object({
+      mode: Type.Union([Type.Literal('enforce'), Type.Literal('observe')]),
+      observed: Type.Object({ total: Type.Integer(), hops: Type.Integer(), pair: Type.Integer() }),
+    }),
+  ),
 });
 export type AdminStatus = Static<typeof AdminStatus>;
 

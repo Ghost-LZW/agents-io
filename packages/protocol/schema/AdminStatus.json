@@ -279,6 +279,46 @@
           "status": {}
         }
       }
+    },
+    "loopGuard": {
+      "type": "object",
+      "required": [
+        "mode",
+        "observed"
+      ],
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "const": "enforce",
+              "type": "string"
+            },
+            {
+              "const": "observe",
+              "type": "string"
+            }
+          ]
+        },
+        "observed": {
+          "type": "object",
+          "required": [
+            "total",
+            "hops",
+            "pair"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer"
+            },
+            "hops": {
+              "type": "integer"
+            },
+            "pair": {
+              "type": "integer"
+            }
+          }
+        }
+      }
     }
   }
 }

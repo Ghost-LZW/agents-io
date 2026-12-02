@@ -28,7 +28,7 @@ import type { Hub } from './hub.js';
 import type { EventDraft, SessionSnapshot, SessionState, Visibility } from './log.js';
 import { withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
 import { GROUPISH } from './watch.js';
-import { LoopGuard, loopGuardMessage, turnCause, type LoopGuardOptions, type TurnCause } from './loop-guard.js';
+import { LoopGuard, loopGuardMessage, turnCause, type LoopGuardOptions, type LoopGuardStats, type TurnCause } from './loop-guard.js';
 
 export interface ModelReviewArgs {
   sessionKey: string;
@@ -533,6 +533,26 @@ export class Lane {
       // reporting elsewhere is best effort: this session's log has it
     }
     return { ok: true, disposition: 'observe_only' };
+  }
+
+  /**
+   * The loop guard observed a limit exceedance in `observe` mode (`wouldLimit: true`):
+   * the input is NOT stopped and continues to start/join a turn normally. An operator
+   * notice is emitted and `onLoopGuard` records the observation.
+   */
+  private observedLoopGuard(input: InputRecord, trip: LoopGuardTrip): void {
+    const t: LoopGuardTrip = { ...trip, sessionKey: this.sessionKey, wouldLimit: true };
+    this.emit({ level: 'primary', visibility: 'operators', body: { t: 'notice', code: 'loop_guard', message: loopGuardMessage(t, input.inputId) } });
+    try {
+      this.o.onLoopGuard?.({ sessionKey: this.sessionKey, input, trip: t });
+    } catch {
+      // reporting elsewhere is best effort: this session's log has it
+    }
+  }
+
+  /** In-memory loop guard mode and observe-mode counters (undefined when disabled). */
+  loopGuardStats(): LoopGuardStats | undefined {
+    return this.guard?.stats();
   }
 
   /** Context-only inputs the next turn will be handed (latest revisions, arrival order, before the bounds). */
@@ -1050,8 +1070,9 @@ export class Lane {
     this.notePerson(input);
     // The single loop checkpoint: every path that starts or joins a turn (queue, steer, interrupt) comes here.
     const trip = this.guard?.check(input);
-    if (trip) return this.guarded(input, trip, decided);
+    if (trip && !trip.wouldLimit) return this.guarded(input, trip, decided);
     this.indexCause(input);
+    if (trip?.wouldLimit) this.observedLoopGuard(input, trip);
 
     if (mode === 'steer') {
       const r = await this.trySteer(input, expectedTurnId, decided);
@@ -1632,15 +1653,19 @@ export class Lane {
         // the turn that carries it is interrupted (here, or when the harness starts it).
         const trip = this.guard?.check(record, { delegation: true });
         if (trip) {
-          this.stoppedHandoffs.add(b.inputId);
-          for (const k of this.stoppedHandoffs) {
-            if (this.stoppedHandoffs.size <= 64) break;
-            this.stoppedHandoffs.delete(k);
+          if (trip.wouldLimit) {
+            this.observedLoopGuard(record, trip);
+          } else {
+            this.stoppedHandoffs.add(b.inputId);
+            for (const k of this.stoppedHandoffs) {
+              if (this.stoppedHandoffs.size <= 64) break;
+              this.stoppedHandoffs.delete(k);
+            }
+            this.guarded(record, trip);
+            this.emitHarness(e, gen);
+            if (t) await this.interruptStopped(t.turnId, [b.inputId]);
+            return;
           }
-          this.guarded(record, trip);
-          this.emitHarness(e, gen);
-          if (t) await this.interruptStopped(t.turnId, [b.inputId]);
-          return;
         }
         this.emit({ body: { t: 'input.admitted', inputId: b.inputId, disposition: t ? 'steer' : 'new_turn', input: record } });
         this.emitHarness(e, gen);

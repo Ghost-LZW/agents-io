@@ -25,7 +25,7 @@ const names = [
   // U20: the exit check of an outbound.scoped host
   'OutboundContentCalloutAnswer', 'OutboundKind', 'OutboundScopeRoute', 'HostOutboundScopeResult',
   // Agent messaging: cause chain and explain of side effects / chains
-  'InputCause', 'EffectExplanation', 'ChainExplanation', 'ExplainResult', 'ContactCalloutAnswer',
+  'InputCause', 'InputSource', 'SourceKind', 'EffectExplanation', 'ChainExplanation', 'ExplainResult', 'ContactCalloutAnswer',
   // External MCP endpoint (docs/design/external-mcp)
   'ExternalCalloutAnswer', 'ExternalSender',
   // Console / admin HTTP API
