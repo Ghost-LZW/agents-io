@@ -438,6 +438,8 @@ export interface ScheduleDispatcherOptions {
   onError?: (err: unknown, id: string, retryInMs?: number) => void;
   /** A firing failed for good (`isFinalFiring`): it is over, not tried again (`kept`: until the next start, `FinalFiringError.keep`); record it here. */
   onFailed?: (s: Schedule, scheduledAt: number, err: unknown, kept: boolean) => void;
+  /** Called after a firing succeeds (for forwarding timer events to schedule watches). */
+  onFired?: (s: Schedule, input: InputRecord, scheduledAt: number) => void;
   /** The wait before a failed firing is tried again: `minMs` (default 10 s), doubled each time, at most `maxMs` (default 15 min). */
   retry?: { minMs?: number; maxMs?: number };
 }
@@ -630,16 +632,18 @@ export class ScheduleDispatcher {
       createdBy: s.createdBy,
       ...Object.fromEntries(Object.entries(s.meta ?? {}).map(([k, v]) => [`schedule.${k}`, v])),
     };
+    const replyRoute = s.route ?? (s.target ? ((await this.o.replyRoute?.(s.target.sessionKey)) ?? null) : null);
+    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
     if (s.action === 'message') {
       if (!this.o.send) throw new FinalFiringError('this host cannot send scheduled messages');
       await this.o.send(s, inputId);
+      this.o.onFired?.(s, input, scheduledAt);
       return;
     }
-    const replyRoute = s.route ?? (s.target ? ((await this.o.replyRoute?.(s.target.sessionKey)) ?? null) : null);
-    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
     if (s.action === 'host') {
       if (!this.o.toHost) throw new FinalFiringError('no host takes scheduled items');
       await this.o.toHost(s, input);
+      this.o.onFired?.(s, input, scheduledAt);
       return;
     }
     const key = s.target!.sessionKey;
@@ -649,5 +653,6 @@ export class ScheduleDispatcher {
     // A redo the session already has (the earlier process admitted it, then died) answers
     // disposition "duplicate": it was delivered once, which is all that is wanted (SC-1).
     if (!r.ok) throw new Error(`schedule ${s.id} not queued: ${r.reason}`);
+    this.o.onFired?.(s, input, scheduledAt);
   }
 }

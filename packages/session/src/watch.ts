@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
+  WATCH_AGENT_EVENT_TYPES,
   Watch,
   errors,
   routeKey,
+  watchSourceKind,
   type ContentBlock,
   type InboundEnvelope,
   type InputCause,
@@ -11,13 +13,16 @@ import {
   type InputSource,
   type Origin,
   type ReplyRoute,
+  type WatchAgentEventSource,
+  type WatchAgentEventType,
   type WatchDraft,
   type WatchFilter,
   type WatchSource,
+  type WatchSourceKind,
 } from '@agents-io/protocol';
 import { channelRefOf } from './host-queue.js';
 import type { CommandResult, Lane } from './lane.js';
-import { withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
+import { DEFAULT_WATCH_LIMIT, withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
 
 /*
  * Watches: a session subscribing to channel inputs that were not addressed to it.
@@ -70,6 +75,14 @@ export interface DigestSpec {
   note?: string;
 }
 
+export type WatchRemovalReason = 'manual' | 'once' | 'expired' | 'session_end';
+
+export interface WatchListOptions {
+  target?: string;
+  sourceKind?: WatchSourceKind;
+  includeExpired?: boolean;
+}
+
 export interface WatchRegistryOptions {
   /** SQLite file, or `:memory:` (default). Ignored when `db` is given. */
   path?: string;
@@ -78,6 +91,8 @@ export interface WatchRegistryOptions {
   now?: () => number;
   /** How long delivered-envelope markers are kept for idempotency (default 7 days). */
   deliveredTtlMs?: number;
+  /** Optional per-session watch limit enforced directly in `put`/`putWithin`. */
+  watchLimit?: number;
 }
 
 const DAY = 86_400_000;
@@ -88,7 +103,9 @@ export class WatchRegistry {
   private readonly ownsDb: boolean;
   private readonly now: () => number;
   private readonly ttl: number;
+  private readonly watchLimit: number | undefined;
   private readonly watches = new Map<string, Watch>();
+  private readonly removeListeners = new Set<(watch: Watch, reason: WatchRemovalReason) => void>();
   private q: Record<
     | 'put'
     | 'del'
@@ -124,6 +141,7 @@ export class WatchRegistry {
     this.db = o.db ?? new DatabaseSync(o.path ?? ':memory:');
     this.now = o.now ?? Date.now;
     this.ttl = o.deliveredTtlMs ?? 7 * DAY;
+    this.watchLimit = o.watchLimit;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS watches (id TEXT PRIMARY KEY, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS watch_delivered (
@@ -191,6 +209,24 @@ export class WatchRegistry {
     return this.putWithin(w, (write) => write());
   }
 
+  /** Subscribe to watch removals (`manual`, `once`, `expired`, `session_end`). Returns an unsubscribe function. */
+  onRemove(fn: (watch: Watch, reason: WatchRemovalReason) => void): () => void {
+    this.removeListeners.add(fn);
+    return () => this.removeListeners.delete(fn);
+  }
+
+  private notifyRemoved(w: Watch, reason: WatchRemovalReason): void {
+    if (!this.removeListeners.size) return;
+    const copy = structuredClone(w);
+    for (const fn of this.removeListeners) {
+      try {
+        fn(copy, reason);
+      } catch {
+        // listener failure must not break removal
+      }
+    }
+  }
+
   /**
    * `put`, its write run by `commit` inside a transaction that keeps something else with it (a
    * client's `watch.add` with an op id: its receipt). The watches in memory (`list`, `bySource`,
@@ -198,13 +234,20 @@ export class WatchRegistry {
    */
   putWithin(w: Watch, commit: (write: () => void) => void): Watch {
     validateWatch(w);
+    if (this.watchLimit !== undefined) {
+      const count = this.list({ target: w.target.sessionKey }).filter((x) => x.id !== w.id).length;
+      if (count >= this.watchLimit) {
+        throw new WatchError('forbidden', `session ${w.target.sessionKey} already has ${count} watches (limit is ${this.watchLimit}); remove one first`);
+      }
+    }
     commit(() => this.q.put.run(w.id, JSON.stringify(w)));
     this.watches.set(w.id, structuredClone(w));
     return w;
   }
 
   /** Remove a watch and all its delivery state. */
-  remove(id: string): boolean {
+  remove(id: string, reason: WatchRemovalReason = 'manual'): boolean {
+    const prev = this.watches.get(id);
     const had = this.watches.delete(id);
     this.db.exec('BEGIN');
     try {
@@ -215,9 +258,60 @@ export class WatchRegistry {
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
+      if (prev) this.watches.set(id, prev);
       throw e;
     }
+    if (prev) this.notifyRemoved(prev, reason);
     return had;
+  }
+
+  /** Remove all watches targeting `sessionKey` or created by `session:<sessionKey>`. */
+  removeByTarget(sessionKey: string): Watch[] {
+    const creator = `session:${sessionKey}`;
+    const victims = [...this.watches.values()].filter((w) => w.target.sessionKey === sessionKey || w.createdBy === creator);
+    if (!victims.length) return [];
+    return this.removeBatch(victims, 'session_end');
+  }
+
+  /** Actively remove all expired watches and their delivery state / digest buffers. */
+  pruneExpired(now = this.now()): Watch[] {
+    const victims = [...this.watches.values()].filter((w) => this.isExpired(w, now));
+    if (!victims.length) return [];
+    return this.removeBatch(victims, 'expired');
+  }
+
+  private removeBatch(victims: Watch[], reason: WatchRemovalReason): Watch[] {
+    this.db.exec('BEGIN');
+    try {
+      for (const w of victims) {
+        this.q.del.run(w.id);
+        this.q.delDelivered.run(w.id);
+        this.q.delBuf.run(w.id);
+        this.q.delMeta.run(w.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    const removed: Watch[] = [];
+    for (const w of victims) {
+      this.watches.delete(w.id);
+      const copy = structuredClone(w);
+      removed.push(copy);
+      this.notifyRemoved(copy, reason);
+    }
+    return removed;
+  }
+
+  /** Nearest `expiresAt` among watches not in `exclude`, or undefined when none have an expiry. */
+  nearestExpiry(exclude?: ReadonlySet<string>): number | undefined {
+    let min: number | undefined;
+    for (const w of this.watches.values()) {
+      if (w.expiresAt === undefined || exclude?.has(w.id)) continue;
+      if (min === undefined || w.expiresAt < min) min = w.expiresAt;
+    }
+    return min;
   }
 
   isExpired(w: Watch, now = this.now()): boolean {
@@ -236,18 +330,23 @@ export class WatchRegistry {
     return w && !this.isExpired(w) ? structuredClone(w) : undefined;
   }
 
-  /** Live watches, optionally only those targeting one session, oldest first. */
-  list(o: { target?: string; includeExpired?: boolean } = {}): Watch[] {
+  /** Live watches, optionally filtered by target session and/or source kind, oldest first. */
+  list(o: WatchListOptions = {}): Watch[] {
     const now = this.now();
     return [...this.watches.values()]
-      .filter((w) => (o.includeExpired || !this.isExpired(w, now)) && (o.target === undefined || w.target.sessionKey === o.target))
+      .filter(
+        (w) =>
+          (o.includeExpired || !this.isExpired(w, now)) &&
+          (o.target === undefined || w.target.sessionKey === o.target) &&
+          (o.sourceKind === undefined || watchSourceKind(w.source) === o.sourceKind),
+      )
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       .map((w) => structuredClone(w));
   }
 
   /** Live watches whose source matches the envelope (filters are not applied). */
-  bySource(env: InboundEnvelope): Watch[] {
-    return this.list().filter((w) => matchesSource(w.source, env));
+  bySource(env: InboundEnvelope, origin?: Origin): Watch[] {
+    return this.list().filter((w) => matchesSource(w.source, env, origin));
   }
 
   /** Record that `watch` handled `envKey`. False when it already had (idempotency). */
@@ -331,7 +430,7 @@ export class WatchRegistry {
 
 /** `source` names the conversation of `route` by id (the account, when given, must match). */
 function namesRoute(source: WatchSource, route: ReplyRoute): boolean {
-  return source.channel === route.channel && (source.account === undefined || source.account === route.account) && source.conversation === route.conversationId;
+  return source.channel !== undefined && source.channel === route.channel && (source.account === undefined || source.account === route.account) && source.conversation === route.conversationId;
 }
 
 /** Throws `WatchError('invalid')` naming the first problems. */
@@ -341,7 +440,15 @@ export function validateWatch(w: unknown): asserts w is Watch {
   const x = w as Watch;
   if (!x.id.trim()) throw new WatchError('invalid', 'invalid watch: empty id');
   if (!x.target.sessionKey) throw new WatchError('invalid', 'invalid watch: empty target.sessionKey');
-  if (!x.source.channel) throw new WatchError('invalid', 'invalid watch: empty source.channel');
+  const s = x.source;
+  if (s.channel !== undefined && !s.channel.trim()) throw new WatchError('invalid', 'invalid watch: empty source.channel');
+  if (s.provider !== undefined && !s.provider.trim()) throw new WatchError('invalid', 'invalid watch: empty source.provider');
+  if (s.webhook !== undefined && !s.webhook.trim()) throw new WatchError('invalid', 'invalid watch: empty source.webhook');
+  if (s.schedule !== undefined && !s.schedule.trim()) throw new WatchError('invalid', 'invalid watch: empty source.schedule');
+  if (s.channel === undefined && s.provider === undefined && s.webhook === undefined && s.schedule === undefined && s.agentEvent === undefined) {
+    throw new WatchError('invalid', 'invalid watch: source must set at least one of channel, provider, webhook, schedule, or agentEvent');
+  }
+  if (x.expiresAt !== undefined && !Number.isFinite(x.expiresAt)) throw new WatchError('invalid', 'invalid watch: expiresAt must be a finite number');
   if (x.mode === 'digest') {
     if (!x.digest || !(x.digest.everyMs > 0)) throw new WatchError('invalid', 'invalid watch: digest mode needs digest.everyMs > 0');
     if (x.digest.maxItems !== undefined && !(x.digest.maxItems >= 1)) throw new WatchError('invalid', 'invalid watch: digest.maxItems must be >= 1');
@@ -349,10 +456,92 @@ export function validateWatch(w: unknown): asserts w is Watch {
 }
 
 const KINDS = new Set(['dm', 'group', 'thread', 'meeting', 'call', 'mail', 'other']);
+const AGENT_EVENT_SET = new Set<string>(WATCH_AGENT_EVENT_TYPES);
 
-/** Source match: channel, then every field the source sets. `conversation` may name a kind. */
-export function matchesSource(src: WatchSource, env: InboundEnvelope): boolean {
-  if (src.channel !== env.channel) return false;
+/** Match a custom provider selector against an envelope. */
+export function matchesProvider(provider: string, env: InboundEnvelope): boolean {
+  if (provider === '*') return env.channel === 'provider' || Boolean(env.source?.provider);
+  return (env.channel === 'provider' && env.account === provider) || env.source?.provider === provider;
+}
+
+/** Match a webhook endpoint selector against an envelope. */
+export function matchesWebhook(webhook: string, env: InboundEnvelope): boolean {
+  if (webhook === '*') return env.channel === 'http-webhook' || env.source?.kind === 'webhook' || Boolean(env.source?.webhook);
+  return (env.channel === 'http-webhook' && (env.account === webhook || env.conversation.id === webhook)) || env.source?.webhook === webhook;
+}
+
+/** Match a schedule/timer selector against an envelope (and optional stamped origin). */
+export function matchesSchedule(schedule: string, env: InboundEnvelope, origin?: Origin): boolean {
+  const isTimer = env.source?.kind === 'timer' || env.channel === 'schedule';
+  if (schedule === '*') return isTimer || origin?.via.startsWith('schedule:') === true || typeof env.context?.schedule === 'string';
+  if (origin?.via === `schedule:${schedule}`) return true;
+  if (env.context?.schedule === schedule) return true;
+  if (isTimer && (env.conversation.id === schedule || env.sender.channelUserId === `schedule:${schedule}` || env.sender.channelUserId === schedule || env.account === schedule)) {
+    return true;
+  }
+  return false;
+}
+
+export interface ExtractedAgentEvent {
+  event: WatchAgentEventType;
+  agent?: string;
+  sessionKey?: string;
+  machineId?: string;
+}
+
+/** Extract agent lifecycle event metadata from an envelope's event block, context, or source. */
+export function extractAgentEvent(env: InboundEnvelope, origin?: Origin): ExtractedAgentEvent | undefined {
+  const evBlock = env.content.find(
+    (b): b is Extract<ContentBlock, { type: 'event' }> => b.type === 'event' && AGENT_EVENT_SET.has(b.name),
+  );
+  const ctx = env.context ?? {};
+  const ctxEvent =
+    typeof ctx.agentEvent === 'string' && AGENT_EVENT_SET.has(ctx.agentEvent)
+      ? ctx.agentEvent
+      : typeof ctx.event === 'string' && AGENT_EVENT_SET.has(ctx.event)
+        ? ctx.event
+        : undefined;
+  const eventName = (evBlock?.name ?? ctxEvent) as WatchAgentEventType | undefined;
+  if (!eventName) return undefined;
+  const data = (evBlock?.data ?? {}) as Record<string, unknown>;
+  const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+  const agent =
+    nonEmpty(data.agent) ??
+    nonEmpty(ctx.agent) ??
+    (env.channel === 'agent-event' ? nonEmpty(env.sender.channelUserId) : undefined) ??
+    (origin?.declared?.startsWith('agent:') ? origin.declared.slice('agent:'.length) : undefined);
+  const sessionKey =
+    nonEmpty(data.sessionKey) ??
+    nonEmpty(data.session_key) ??
+    nonEmpty(ctx.sessionKey) ??
+    (env.channel === 'agent-event' ? nonEmpty(env.conversation.id) : undefined);
+  const machineId = nonEmpty(data.machineId) ?? nonEmpty(data.machine_id) ?? nonEmpty(ctx.machineId) ?? nonEmpty(env.source?.machineId);
+  return {
+    event: eventName,
+    ...(agent !== undefined ? { agent } : {}),
+    ...(sessionKey !== undefined ? { sessionKey } : {}),
+    ...(machineId !== undefined ? { machineId } : {}),
+  };
+}
+
+/** Match an agent lifecycle event selector against an envelope (and optional stamped origin). */
+export function matchesAgentEvent(want: WatchAgentEventSource, env: InboundEnvelope, origin?: Origin): boolean {
+  const got = extractAgentEvent(env, origin);
+  if (!got) return false;
+  if (want.event !== undefined && want.event !== got.event) return false;
+  if (want.agent !== undefined && want.agent !== got.agent) return false;
+  if (want.sessionKey !== undefined && want.sessionKey !== got.sessionKey) return false;
+  if (want.machineId !== undefined && want.machineId !== got.machineId) return false;
+  return true;
+}
+
+/** Source match: every selector set on `src` must hold. `conversation` may name a kind. */
+export function matchesSource(src: WatchSource, env: InboundEnvelope, origin?: Origin): boolean {
+  if (src.channel !== undefined && src.channel !== env.channel) return false;
+  if (src.provider !== undefined && !matchesProvider(src.provider, env)) return false;
+  if (src.webhook !== undefined && !matchesWebhook(src.webhook, env)) return false;
+  if (src.schedule !== undefined && !matchesSchedule(src.schedule, env, origin)) return false;
+  if (src.agentEvent !== undefined && !matchesAgentEvent(src.agentEvent, env, origin)) return false;
   if (src.account !== undefined && src.account !== env.account) return false;
   if (src.conversation !== undefined && src.conversation !== env.conversation.id) {
     if (!(KINDS.has(src.conversation) && src.conversation === env.conversation.kind)) return false;
@@ -399,8 +588,21 @@ export function contentText(content: ContentBlock[], max = 300): string {
 }
 
 export function describeSource(s: WatchSource): string {
-  const parts = [s.channel, s.account ?? '*', s.conversation ?? s.conversationKind ?? '*'];
-  return `${parts.join(':')}${s.senders?.length ? ` from ${s.senders.join(',')}` : ''}`;
+  if (s.channel !== undefined) {
+    const parts = [s.channel, s.account ?? '*', s.conversation ?? s.conversationKind ?? '*'];
+    return `${parts.join(':')}${s.senders?.length ? ` from ${s.senders.join(',')}` : ''}`;
+  }
+  const tags: string[] = [];
+  if (s.provider !== undefined) tags.push(`provider:${s.provider}`);
+  if (s.webhook !== undefined) tags.push(`webhook:${s.webhook}`);
+  if (s.schedule !== undefined) tags.push(`schedule:${s.schedule}`);
+  if (s.agentEvent !== undefined) {
+    const ev = s.agentEvent;
+    const scope = [ev.agent && `agent=${ev.agent}`, ev.sessionKey && `session=${ev.sessionKey}`, ev.machineId && `machine=${ev.machineId}`].filter(Boolean).join(',');
+    tags.push(`agentEvent:${ev.event ?? '*'}${scope ? `(${scope})` : ''}`);
+  }
+  const base = tags.length ? tags.join('+') : '*';
+  return `${base}${s.senders?.length ? ` from ${s.senders.join(',')}` : ''}`;
 }
 
 export interface WatchDelivery {
@@ -436,6 +638,10 @@ export interface WatchDispatcherOptions {
   now?: () => number;
   newId?: (prefix: string) => string;
   onError?: (err: unknown, watchId: string) => void;
+  /** Called whenever a watch is removed (manual, once auto-removal, expired, or session_end). */
+  onRemoved?: (watch: Watch, reason: WatchRemovalReason) => void;
+  /** Maximum active watches per target session (default: policy.watchLimit or 20). */
+  watchLimit?: number;
   /** Digest text: lines per item are clipped to this many characters (default 240). */
   digestLineChars?: number;
   /** Digest text lists at most this many items, then "… and N more" (default 50). */
@@ -450,10 +656,14 @@ export interface WatchDispatcherOptions {
 export class WatchDispatcher {
   readonly registry: WatchRegistry;
   private readonly policy: FullPolicy;
+  private readonly watchLimit: number;
   private readonly now: () => number;
   private readonly newId: (prefix: string) => string;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly flushing = new Map<string, Promise<void>>();
+  /** In-flight guard for `once: true` watches so concurrent matches never deliver twice. */
+  private readonly onceClaimed = new Set<string>();
   /** `${channel}:${envelopeId}` → envelope key of the first revision, for latest-wins context inputs. */
   private readonly revisionRoot = new Map<string, string>();
   private stopped = false;
@@ -461,8 +671,15 @@ export class WatchDispatcher {
   constructor(private readonly o: WatchDispatcherOptions) {
     this.registry = o.registry;
     this.policy = withDefaults(o.policy);
+    this.watchLimit = o.watchLimit ?? this.policy.watchLimit ?? DEFAULT_WATCH_LIMIT;
     this.now = o.now ?? Date.now;
     this.newId = o.newId ?? ((p) => `${p}_${randomUUID().slice(0, 8)}`);
+    if (o.onRemoved) this.registry.onRemove(o.onRemoved);
+  }
+
+  /** Subscribe to watch removals (`manual`, `once`, `expired`, `session_end`). */
+  onRemoved(fn: (watch: Watch, reason: WatchRemovalReason) => void): () => void {
+    return this.registry.onRemove(fn);
   }
 
   /** Re-arm digest timers from the registry (buffered items survive a restart) and drop expired watches. */
@@ -474,13 +691,15 @@ export class WatchDispatcher {
       if (this.registry.pendingFlushes(id).length) void this.flush(id);
       else this.schedule(id);
     }
-    this.sweep();
+    this.pruneExpired();
   }
 
   stop(): void {
     this.stopped = true;
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
   }
 
   /** Wait for running flushes (tests, shutdown). */
@@ -496,11 +715,18 @@ export class WatchDispatcher {
    * watch is live once `store` has returned, never when it threw (`WatchRegistry.putWithin`).
    */
   async add(by: Origin, draft: WatchDraft, store?: (put: () => void, watch: Watch) => void): Promise<AddWatchResult> {
+    const { ttlMs, ...rest } = draft;
+    if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0)) {
+      return { ok: false, code: 'invalid', message: 'invalid watch: ttlMs must be a positive number' };
+    }
+    const now = this.now();
+    const expiresAt = rest.expiresAt !== undefined ? rest.expiresAt : ttlMs !== undefined ? now + ttlMs : undefined;
     const watch: Watch = {
-      ...draft,
-      id: draft.id?.trim() || this.newId('w'),
+      ...rest,
+      id: rest.id?.trim() || this.newId('w'),
       createdBy: creatorOf(by),
-      createdAt: this.now(),
+      createdAt: now,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
     } as Watch;
     try {
       validateWatch(watch);
@@ -519,14 +745,26 @@ export class WatchDispatcher {
     const existing = this.registry.raw(watch.id);
     if (existing && !(await this.mayRemove(by, existing))) return { ok: false, code: 'forbidden', message: `watch ${watch.id} exists and belongs to ${existing.createdBy}` };
     if ((await this.policy.watch({ watch, by })) !== 'allow') return { ok: false, code: 'forbidden', message: `not allowed to watch ${describeSource(watch.source)}` };
+    // Reap expired watches before checking the per-session limit so expired entries do not count.
+    this.pruneExpired();
+    const activeCount = this.registry.list({ target: watch.target.sessionKey }).filter((w) => w.id !== watch.id).length;
+    if (activeCount >= this.watchLimit) {
+      return { ok: false, code: 'forbidden', message: `session ${watch.target.sessionKey} already has ${activeCount} watches (limit is ${this.watchLimit}); remove one first` };
+    }
     if (existing) {
       // A replaced digest watch flushes what it buffered under the old definition first.
       await this.flush(existing.id);
       this.cancelTimer(existing.id);
     }
-    if (store) this.registry.putWithin(watch, (write) => store(write, watch));
-    else this.registry.put(watch);
+    try {
+      if (store) this.registry.putWithin(watch, (write) => store(write, watch));
+      else this.registry.put(watch);
+    } catch (e) {
+      if (e instanceof WatchError) return { ok: false, code: e.code, message: e.message };
+      throw e;
+    }
     if (watch.mode === 'digest' && this.registry.bufferedCount(watch.id)) this.schedule(watch.id);
+    this.armExpiry();
     return { ok: true, watch };
   }
 
@@ -537,11 +775,24 @@ export class WatchDispatcher {
     if (!(await this.mayRemove(by, w))) return { ok: false, code: 'forbidden', message: `watch ${id} belongs to ${w.createdBy}` };
     await this.flush(id);
     this.cancelTimer(id);
-    return { ok: true, removed: this.registry.remove(id) };
+    const removed = this.registry.remove(id, 'manual');
+    this.armExpiry();
+    return { ok: true, removed };
   }
 
-  list(o: { target?: string } = {}): Watch[] {
-    this.sweep();
+  /** Remove every watch targeting `sessionKey` or created by `session:<sessionKey>` (session end cleanup). */
+  removeByTarget(sessionKey: string): Watch[] {
+    const creator = `session:${sessionKey}`;
+    for (const w of this.registry.list({ includeExpired: true })) {
+      if (w.target.sessionKey === sessionKey || w.createdBy === creator) this.cancelTimer(w.id);
+    }
+    const removed = this.registry.removeByTarget(sessionKey);
+    this.armExpiry();
+    return removed;
+  }
+
+  list(o: WatchListOptions = {}): Watch[] {
+    if (!o.includeExpired) this.pruneExpired();
     return this.registry.list(o);
   }
 
@@ -564,12 +815,12 @@ export class WatchDispatcher {
    * the `Router` matches watches as bindings, then `deliverWatch` runs.
    */
   async fanout(env: InboundEnvelope, origin: Origin, ownSessionKey: string | undefined, channelContext: InputRecord['channelContext']): Promise<WatchDelivery[]> {
-    this.sweep();
+    this.pruneExpired();
     const out: WatchDelivery[] = [];
-    for (const w of this.registry.bySource(env)) {
+    for (const w of this.registry.bySource(env, origin)) {
       if (w.target.sessionKey === ownSessionKey) continue;
       if (!passesFilter(w.filter, env, origin)) continue;
-      out.push(await this.claimAndDeliver(w, env, origin, channelContext));
+      out.push(await this.claimAndDeliver(w, env, origin, channelContext, undefined, env.source));
     }
     return out;
   }
@@ -644,40 +895,52 @@ export class WatchDispatcher {
     const fromHome = w.mode !== 'context' && verdict !== 'drop' && (await this.fromHome(w, env));
     if (fromHome && verdict === 'trigger') verdict = 'context';
     if (verdict === 'drop') return { watchId: w.id, sessionKey, action: 'drop', inputId: input.inputId };
-    // A trigger input is a new input even for a revision (the earlier one may already have run).
-    const trigger = async (): Promise<InputRecord> => ({ ...input, inputId: env.revisionOf !== undefined ? watchInputId(w.id, envKey) : input.inputId, replyRoute: await this.route(w) });
-    let lane: Lane;
+    // One-shot guard for non-digest modes so concurrent matching envelopes never fire twice.
+    const oneShotImmediate = w.once === true && w.mode !== 'digest';
+    if (oneShotImmediate) {
+      if (this.onceClaimed.has(w.id) || !this.registry.get(w.id)) return { watchId: w.id, sessionKey, action: 'duplicate' };
+      this.onceClaimed.add(w.id);
+    }
     try {
-      lane = await this.o.lanes(sessionKey);
-    } catch (e) {
-      // LaneUnavailableError (ingress.ts; matched by shape to keep the modules acyclic).
-      const code = (e as { code?: unknown }).code;
-      if ((e as Error).name !== 'LaneUnavailableError' || typeof code !== 'string') throw e;
-      const refused = verdict === 'trigger' ? await trigger() : input;
-      const on = verdict === 'trigger' ? ('dispatch' as const) : ('context' as const);
-      return { watchId: w.id, sessionKey, action: 'error', error: (e as Error).message, inputId: refused.inputId, unavailable: { code, message: (e as Error).message, on, input: refused } };
+      // A trigger input is a new input even for a revision (the earlier one may already have run).
+      const trigger = async (): Promise<InputRecord> => ({ ...input, inputId: env.revisionOf !== undefined ? watchInputId(w.id, envKey) : input.inputId, replyRoute: await this.route(w) });
+      let lane: Lane;
+      try {
+        lane = await this.o.lanes(sessionKey);
+      } catch (e) {
+        // LaneUnavailableError (ingress.ts; matched by shape to keep the modules acyclic).
+        const code = (e as { code?: unknown }).code;
+        if ((e as Error).name !== 'LaneUnavailableError' || typeof code !== 'string') throw e;
+        const refused = verdict === 'trigger' ? await trigger() : input;
+        const on = verdict === 'trigger' ? ('dispatch' as const) : ('context' as const);
+        return { watchId: w.id, sessionKey, action: 'error', error: (e as Error).message, inputId: refused.inputId, unavailable: { code, message: (e as Error).message, on, input: refused } };
+      }
+      if (verdict === 'trigger') {
+        const trig = await trigger();
+        const result = await lane.command({ type: 'input', sessionKey, input: trig, mode: 'queue' });
+        if (oneShotImmediate && result.ok) this.consumeOnce(w.id);
+        return { watchId: w.id, sessionKey, action: 'trigger', inputId: trig.inputId, result };
+      }
+      const result = await lane.observe(input);
+      if (oneShotImmediate && result.ok) this.consumeOnce(w.id);
+      if (w.mode === 'digest' && !origin.self && !fromHome) {
+        const sender = typeof base.senderName === 'string' ? base.senderName : (origin.principal?.id ?? env.sender.channelUserId);
+        const n = this.registry.buffer(w.id, {
+          envKey,
+          at: this.now(),
+          inputId: input.inputId,
+          sender,
+          via: origin.via,
+          text: contentText(env.content, this.o.digestLineChars ?? 240),
+          kind: env.conversation.kind,
+        });
+        if (w.digest?.maxItems !== undefined && n >= w.digest.maxItems) void this.flush(w.id);
+        else this.schedule(w.id);
+      }
+      return { watchId: w.id, sessionKey, action: 'context', inputId: input.inputId, result };
+    } finally {
+      if (oneShotImmediate) this.onceClaimed.delete(w.id);
     }
-    if (verdict === 'trigger') {
-      const trig = await trigger();
-      const result = await lane.command({ type: 'input', sessionKey, input: trig, mode: 'queue' });
-      return { watchId: w.id, sessionKey, action: 'trigger', inputId: trig.inputId, result };
-    }
-    const result = await lane.observe(input);
-    if (w.mode === 'digest' && !origin.self && !fromHome) {
-      const sender = typeof base.senderName === 'string' ? base.senderName : (origin.principal?.id ?? env.sender.channelUserId);
-      const n = this.registry.buffer(w.id, {
-        envKey,
-        at: this.now(),
-        inputId: input.inputId,
-        sender,
-        via: origin.via,
-        text: contentText(env.content, this.o.digestLineChars ?? 240),
-        kind: env.conversation.kind,
-      });
-      if (w.digest?.maxItems !== undefined && n >= w.digest.maxItems) void this.flush(w.id);
-      else this.schedule(w.id);
-    }
-    return { watchId: w.id, sessionKey, action: 'context', inputId: input.inputId, result };
   }
 
   private async route(w: Watch): Promise<ReplyRoute | null> {
@@ -768,20 +1031,52 @@ export class WatchDispatcher {
       return this.doFlush(id);
     }
     this.registry.endFlush(id, flushId, this.now());
-    if (this.registry.isExpired(w) && !this.registry.bufferedCount(id)) this.registry.remove(id);
+    if (w.once) {
+      this.consumeOnce(id);
+    } else if (this.registry.isExpired(w) && !this.registry.bufferedCount(id)) {
+      this.cancelTimer(id);
+      this.registry.remove(id, 'expired');
+      this.armExpiry();
+    }
   }
 
-  /** Remove expired watches; one with buffered items is flushed first. */
-  private sweep(): void {
+  /** Atomically remove a one-shot watch after its first successful delivery. */
+  private consumeOnce(id: string): void {
+    this.cancelTimer(id);
+    this.registry.remove(id, 'once');
+    this.armExpiry();
+  }
+
+  /** Actively remove expired watches (flushing any with buffered digest items first) and re-arm the expiry timer. */
+  pruneExpired(): Watch[] {
+    const removed: Watch[] = [];
     for (const w of this.registry.list({ includeExpired: true })) {
       if (!this.registry.isExpired(w)) continue;
       if (this.registry.bufferedCount(w.id) || this.registry.pendingFlushes(w.id).length) {
         if (!this.flushing.has(w.id)) void this.flush(w.id);
       } else {
         this.cancelTimer(w.id);
-        this.registry.remove(w.id);
+        if (this.registry.remove(w.id, 'expired')) removed.push(w);
       }
     }
+    this.armExpiry();
+    return removed;
+  }
+
+  /** Schedule a timer for the nearest watch `expiresAt` so expired watches are actively reaped. */
+  private armExpiry(): void {
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    if (this.stopped) return;
+    const exclude = new Set<string>(this.flushing.keys());
+    const next = this.registry.nearestExpiry(exclude);
+    if (next === undefined) return;
+    const delay = Math.max(0, Math.min(next - this.now(), 2 ** 31 - 1));
+    this.expiryTimer = setTimeout(() => {
+      this.expiryTimer = undefined;
+      this.pruneExpired();
+    }, delay);
+    this.expiryTimer.unref?.();
   }
 }
 

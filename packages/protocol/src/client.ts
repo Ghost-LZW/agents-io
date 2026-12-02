@@ -5,7 +5,7 @@ import { InputMode } from './commands.js';
 import { Level, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
 import { ResultFrame } from './wire.js';
-import { WatchFilter, WatchMode, WatchSource } from './watch.js';
+import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
 /*
  * Local client protocol: JSONL over a Unix socket, one frame per line (the same
@@ -76,6 +76,10 @@ export const WatchDraft = Type.Object({
   target: Type.Object({ sessionKey: Type.String() }),
   mode: WatchMode,
   digest: Type.Optional(Type.Object({ everyMs: Type.Number(), maxItems: Type.Optional(Type.Number()) })),
+  /** Automatically remove atomically after the first successful delivery. */
+  once: Type.Optional(Type.Boolean()),
+  /** Relative lifetime in ms; converted to canonical `expiresAt = now + ttlMs` when stored. */
+  ttlMs: Type.Optional(Type.Number()),
   expiresAt: Type.Optional(Type.Number()),
   note: Type.Optional(Type.String()),
 });
@@ -124,8 +128,15 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
   Type.Object({ v: V, type: Type.Literal('watch.remove'), id: Type.String(), watchId: Type.String() }),
-  /** Value: `Watch[]` (only those targeting `sessionKey` when given). */
-  Type.Object({ v: V, type: Type.Literal('watch.list'), id: Type.String(), sessionKey: Type.Optional(Type.String()) }),
+  /** Value: `Watch[]` (filtered by `sessionKey`, `sourceKind`, and `includeExpired` when given). */
+  Type.Object({
+    v: V,
+    type: Type.Literal('watch.list'),
+    id: Type.String(),
+    sessionKey: Type.Optional(Type.String()),
+    sourceKind: Type.Optional(WatchSourceKind),
+    includeExpired: Type.Optional(Type.Boolean()),
+  }),
   /**
    * Topics of flat conversations (decision 6). Value: `Topic[]`, newest
    * `lastActiveAt` first; only those of `conversation` (a route key) and/or

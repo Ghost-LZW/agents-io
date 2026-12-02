@@ -77,7 +77,10 @@ import {
   type TurnContext,
   type TurnProvenance,
   type Watch,
+  type WatchAgentEventType,
   type WatchDraft,
+  type WatchListFilter,
+  type RunEnded,
 } from '@agents-io/protocol';
 import {
   Compositor,
@@ -656,6 +659,7 @@ export class Gateway {
       agentAccounts: c.policy.agentAccounts,
       routes: c.policy.routes,
       watchAllowlist: c.policy.watchAllowlist,
+      watchLimit: c.policy.watchLimit,
       agentContacts: c.policy.agentContacts,
       run: c.harnesses[c.defaultHarness]!.run,
     });
@@ -665,8 +669,9 @@ export class Gateway {
       identify: async (a) => router.identify(a),
       // The modules' resolvers first (the stranger approval: a guest's turn asks the owner, in their chat, decision 15).
       resolve: async (req, ctx, extra) => modules.resolver(ctx) ?? base.resolve(req, ctx, extra),
-      // The host (authenticated with the token) may interrupt and cancel what it started and what it watches.
+      // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
       control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
+      watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
       ...o.policy,
     } as FullPolicy;
     this.policy = {
@@ -758,6 +763,7 @@ export class Gateway {
       explained: (id) => this.router.explain(id),
       recordRunInput: (r) => this.recordRunInput(r),
       hostPeer: () => this.host.hostPeer(),
+      onRunEnded: (frame, info) => this.onRunEnded(frame, info),
       log: (level, msg, data) => this.log(level, msg, data),
     });
     this.host = new HostService({
@@ -800,13 +806,34 @@ export class Gateway {
       ...(o.hostPush?.timeoutMs !== undefined ? { pushTimeoutMs: o.hostPush.timeoutMs } : {}),
       ...(o.hostPush?.retryMs !== undefined ? { pushRetryMs: o.hostPush.retryMs } : {}),
     });
-    // LN-11: each change of a session's attention, once committed, to a host that asked for it.
-    this.hub.onAttention((key, attention) => this.host.attentionChanged(key, attention));
+    // LN-11: each change of a session's attention, once committed, to a host that asked for it and any agentEvent watches.
+    this.hub.onAttention((key, attention) => {
+      this.host.attentionChanged(key, attention);
+      const agent = this.agentOfSession(key);
+      const data = { state: attention.state, reasons: attention.reasons, seq: attention.seq, ...(attention.turnId !== undefined ? { turnId: attention.turnId } : {}) };
+      this.emitAgentEvent({ event: 'attention.changed', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `att:${key}:${attention.seq}` });
+      if (attention.state === 'needs_you') {
+        this.emitAgentEvent({ event: 'agent.needs_you', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `needs_you:${key}:${attention.seq}` });
+      }
+    });
+    // Emit local turn.completed events into agentEvent watches.
+    this.hub.onEvent((e) => {
+      if (e.body.t !== 'turn.completed') return;
+      const agent = this.agentOfSession(e.sessionKey);
+      this.emitAgentEvent({
+        event: 'turn.completed',
+        sessionKey: e.sessionKey,
+        ...(agent !== undefined ? { agent } : {}),
+        data: { turnId: e.body.turnId, status: e.body.status, ...(e.body.error ? { error: e.body.error } : {}) },
+        id: `turn:${e.sessionKey}:${e.body.turnId}:${e.seq}`,
+      });
+    });
     // Watches live next to the log (same SQLite file), so they and their digest buffers survive a restart.
     const registry = o.watches ?? new WatchRegistry(log instanceof SqliteSessionLog ? { db: log.db } : {});
     this.watches = new WatchDispatcher({
       registry,
       policy: this.policy,
+      watchLimit: c.policy.watchLimit,
       lanes: (key) => this.laneAfterClose(key),
       replyRoute: (w) => this.homeRoute(w.target.sessionKey),
       onError: (err, id) => this.log('warn', `watch ${id}: ${(err as Error).message}`),
@@ -818,6 +845,7 @@ export class Gateway {
       replyRoute: (key) => this.homeRoute(key),
       send: (s, operationId) => this.sendScheduled(s, operationId),
       toHost: (s, input) => this.scheduledToHost(s, input),
+      onFired: (s, input) => this.onScheduleFired(s, input),
       onError: (err, id, retryInMs) => this.log('warn', `schedule ${id}: ${(err as Error).message}${retryInMs !== undefined ? `; tried again in ${Math.round(retryInMs / 1000)} s` : ''}`),
       onFailed: (s, scheduledAt, err, kept) => this.scheduleFailed(s, scheduledAt, err, kept),
     });
@@ -4646,8 +4674,136 @@ ${a.summary}` }],
     return this.watches.remove(by, id);
   }
 
-  listWatches(sessionKey?: string): Watch[] {
-    return this.watches.list(sessionKey !== undefined ? { target: sessionKey } : {});
+  listWatches(filter?: string | WatchListFilter): Watch[] {
+    if (typeof filter === 'string') return this.watches.list({ target: filter });
+    if (!filter) return this.watches.list({});
+    return this.watches.list({
+      ...(filter.sessionKey !== undefined ? { target: filter.sessionKey } : {}),
+      ...(filter.sourceKind !== undefined ? { sourceKind: filter.sourceKind } : {}),
+      ...(filter.includeExpired !== undefined ? { includeExpired: filter.includeExpired } : {}),
+    });
+  }
+
+  /**
+   * Permanently end a session: close its live lane (if open) and automatically clean up
+   * any watches targeting or created by this session. Idle lane eviction for persistent
+   * interactive sessions does NOT call this.
+   */
+  async endSession(sessionKey: string, reason = 'ended'): Promise<{ closedLane: boolean; removedWatches: Watch[] }> {
+    const lane = this.lanes.get(sessionKey);
+    let closedLane = false;
+    if (lane) {
+      await this.closeLane(sessionKey, lane, reason);
+      closedLane = true;
+    }
+    const removedWatches = this.cleanupSessionWatches(sessionKey, reason);
+    return { closedLane, removedWatches };
+  }
+
+  private cleanupSessionWatches(sessionKey: string, reason: string): Watch[] {
+    const removed = this.watches.removeByTarget(sessionKey);
+    if (removed.length) {
+      this.log('info', `${sessionKey}: removed ${removed.length} watch(es) on session end (${reason}): ${removed.map((w) => w.id).join(', ')}`);
+    }
+    return removed;
+  }
+
+  private onRunEnded(frame: RunEnded, info: { agent: string }): void {
+    this.cleanupSessionWatches(frame.sessionKey, `run ${frame.runId} ${frame.status}`);
+    this.emitAgentEvent({
+      event: 'agent.finished',
+      sessionKey: frame.sessionKey,
+      agent: info.agent,
+      data: {
+        runId: frame.runId,
+        status: frame.status,
+        exitCode: frame.exitCode,
+        ...(frame.turnId !== undefined ? { turnId: frame.turnId } : {}),
+        ...(frame.correlation !== undefined ? { correlation: frame.correlation } : {}),
+        ...(frame.error ? { error: frame.error } : {}),
+      },
+      id: `run_ended:${frame.runId}`,
+    });
+  }
+
+  /** Emit a local agent lifecycle event internally into matching `agentEvent` watches. */
+  private emitAgentEvent(a: { event: WatchAgentEventType; sessionKey: string; agent?: string; machineId?: string; data: Record<string, unknown>; id: string }): void {
+    if (this.stopped) return;
+    if (!this.watches.registry.list({ sourceKind: 'agentEvent' }).length) return;
+    const now = Date.now();
+    const env: InboundEnvelope = {
+      v: PROTOCOL_VERSION,
+      id: a.id,
+      channel: 'agent-event',
+      account: 'local',
+      conversation: { id: a.sessionKey, kind: 'other' },
+      sender: {
+        channelUserId: a.agent ?? a.sessionKey,
+        ...(a.agent ? { displayName: a.agent } : {}),
+        isBot: true,
+        evidence: 'platform_signed',
+      },
+      content: [
+        {
+          type: 'event',
+          name: a.event,
+          data: {
+            event: a.event,
+            sessionKey: a.sessionKey,
+            ...(a.agent !== undefined ? { agent: a.agent } : {}),
+            ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+            ...a.data,
+          },
+        },
+      ],
+      context: {
+        agentEvent: a.event,
+        sessionKey: a.sessionKey,
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+      },
+      source: {
+        kind: 'extension_event',
+        conversationId: a.sessionKey,
+        ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+      },
+      replyRoute: null,
+      sentAt: now,
+    };
+    const origin: Origin = {
+      kind: 'system',
+      principal: null,
+      evidence: 'daemon',
+      ...(a.agent !== undefined ? { declared: `agent:${a.agent}` } : {}),
+      via: `agent-event:${a.event}:${a.sessionKey}`,
+      adapter: 'agent-event',
+    };
+    void this.watches.fanout(env, origin, a.sessionKey, env.context ?? {}).catch((err) => {
+      this.log('warn', `agentEvent watch fan-out failed (${a.event} for ${a.sessionKey}): ${(err as Error).message}`);
+    });
+  }
+
+  /** Forward schedule firings to any matching `schedule` watches (excluding the schedule's own target session). */
+  private onScheduleFired(s: Schedule, input: InputRecord): void {
+    if (this.stopped) return;
+    if (!this.watches.registry.list({ sourceKind: 'schedule' }).length) return;
+    const at = Date.parse(String(input.channelContext.firedAt)) || Date.now();
+    const env: InboundEnvelope = {
+      v: PROTOCOL_VERSION,
+      id: input.inputId,
+      channel: 'schedule',
+      account: s.route?.account ?? 'schedule',
+      conversation: { id: s.id, kind: 'other' },
+      sender: { channelUserId: `schedule:${s.id}`, displayName: `schedule ${s.id}`, evidence: 'none' },
+      content: input.content,
+      replyRoute: null,
+      context: input.channelContext,
+      source: { kind: 'timer' },
+      sentAt: at,
+    };
+    void this.watches.fanout(env, input.origin, s.target?.sessionKey, input.channelContext).catch((err) => {
+      this.log('warn', `schedule watch fan-out failed (${s.id}): ${(err as Error).message}`);
+    });
   }
 
   /** Origin stamped on everything a local client sends. Clients cannot choose it. */

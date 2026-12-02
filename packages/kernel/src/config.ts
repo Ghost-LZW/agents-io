@@ -8,6 +8,7 @@ import {
   IdentityEntry,
   ScheduleDraft,
   Tier,
+  WatchAgentEventSource,
   WatchDraft,
   errors,
   type BindingTable,
@@ -21,9 +22,8 @@ import {
   type OutboundScopeRoute,
   type Principal,
   type RunSpec,
-  type WatchSource,
 } from '@agents-io/protocol';
-import { DEFAULT_BLOB_MAX_BYTES, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions } from '@agents-io/session';
+import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
 import type { ChannelRegistry } from './channel-registry.js';
@@ -460,6 +460,8 @@ const KernelFile = Type.Object(
           answerOnBehalf: Type.Optional(Type.Boolean()),
           /** Schedules an agent may keep for its session (schedule_add), default 20. */
           scheduleLimit: Type.Optional(Type.Integer({ minimum: 0 })),
+          /** Maximum active watches per target session (default 20). */
+          watchLimit: Type.Optional(Type.Integer({ minimum: 0 })),
           /** The shortest period of an agent's schedule, in minutes, default 5. */
           scheduleMinMinutes: Type.Optional(Type.Number({ minimum: 1 })),
           /**
@@ -474,6 +476,10 @@ const KernelFile = Type.Object(
                   account: Type.Optional(Type.String()),
                   conversation: Type.Optional(Type.String()),
                   conversationKind: Type.Optional(WatchDraft.properties.source.properties.conversationKind),
+                  provider: Type.Optional(Type.String()),
+                  webhook: Type.Optional(Type.String()),
+                  schedule: Type.Optional(Type.String()),
+                  agentEvent: Type.Optional(WatchAgentEventSource),
                 },
                 Closed,
               ),
@@ -760,7 +766,9 @@ export interface Config {
      */
     strangers: 'drop' | 'ask';
     routes: string[];
-    watchAllowlist: Partial<Pick<WatchSource, 'channel' | 'account' | 'conversation' | 'conversationKind'>>[];
+    watchAllowlist: WatchAllowlistEntry[];
+    /** Maximum active watches per target session. */
+    watchLimit: number;
     /** Schedules an agent may keep for its session. */
     scheduleLimit: number;
     /** The shortest period of an agent's schedule, in minutes. */
@@ -1115,6 +1123,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       strangers: c.policy?.strangers ?? 'drop',
       routes: c.policy?.routes ?? [],
       watchAllowlist: c.policy?.watchAllowlist ?? [],
+      watchLimit: c.policy?.watchLimit ?? DEFAULT_WATCH_LIMIT,
       scheduleLimit: c.policy?.scheduleLimit ?? 20,
       scheduleMinMinutes: c.policy?.scheduleMinMinutes ?? 5,
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
