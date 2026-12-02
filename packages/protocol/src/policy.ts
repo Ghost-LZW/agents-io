@@ -113,6 +113,8 @@ export interface Policy {
    * sources on the deployment's allowlist (no human approval).
    */
   watch?(args: { watch: Watch; by: Origin }): Promise<'allow' | 'deny'>;
+  /** Maximum active watches per target session (default 20). */
+  watchLimit?: number;
   /**
    * Semantic gate for a watched input that passed the watch's filters. Default
    * keeps the watch's own mode. Inputs that arrive via a watch are untrusted:

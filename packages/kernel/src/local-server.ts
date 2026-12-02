@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type ResultFrame, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type ResultFrame, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -53,7 +53,7 @@ export interface LocalHost {
   sessions(): SessionInfo[];
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
   removeWatch(by: Origin, id: string): Promise<RemoveWatchResult>;
-  listWatches(sessionKey?: string): Watch[];
+  listWatches(filter?: string | WatchListFilter): Watch[];
   /** Host protocol; without it host frames are answered `unsupported`. */
   readonly hostFrames?: HostFrames;
   /** `tui.attach` (decision 15); without it the frame is answered `unsupported`. */
@@ -376,7 +376,14 @@ export class FrameConn implements Peer {
     if (op) return this.onOp(op);
     try {
       // The local client is the owner: its origin goes to Policy.watch like any other creator's.
-      if (f.type === 'watch.list') return this.result(f.id, { ok: true, value: this.host.listWatches(f.sessionKey) });
+      if (f.type === 'watch.list') {
+        const filter: WatchListFilter = {
+          ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}),
+          ...(f.sourceKind !== undefined ? { sourceKind: f.sourceKind } : {}),
+          ...(f.includeExpired !== undefined ? { includeExpired: f.includeExpired } : {}),
+        };
+        return this.result(f.id, { ok: true, value: this.host.listWatches(filter) });
+      }
       if (f.type === 'watch.add') {
         const r = await this.host.addWatch(this.origin(f.watch.target.sessionKey), f.watch);
         return this.result(f.id, r.ok ? { ok: true, value: r.watch } : { ok: false, code: r.code, message: r.message });

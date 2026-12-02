@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpath, readFile, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
+  WATCH_AGENT_EVENT_TYPES,
   agentRouteKey,
   routeKey,
   type BlobStore,
@@ -21,6 +22,8 @@ import {
   type ModuleToolDef,
   type ModuleToolHandler,
   type Watch,
+  type WatchAgentEventSource,
+  type WatchAgentEventType,
   type ScheduleDraft,
   type ScheduleView,
   type WatchDraft,
@@ -1121,36 +1124,94 @@ async function watchTool(w: SessionWatches | undefined, sessionKey: string, name
   // watch_add: the target is always the caller's own session.
   if (args.target !== undefined || args.sessionKey !== undefined) throw new ToolError('watch_add has no target: a watch always delivers to your own session; remove the target argument');
   const src = args.source as Record<string, unknown> | undefined;
-  if (!src || typeof src !== 'object') throw new ToolError('source is required: { channel, account?, conversation?, conversationKind?, senders? }');
-  const channel = str(src.channel, 'source.channel')!;
+  if (!src || typeof src !== 'object') throw new ToolError('source is required: at least one of channel, provider, webhook, schedule, or agent_event');
+  const channel = str(src.channel, 'source.channel', true);
+  const provider = str(src.provider, 'source.provider', true);
+  const webhook = str(src.webhook, 'source.webhook', true);
+  const schedule = str(src.schedule, 'source.schedule', true);
+  const rawAgentEvent = src.agent_event ?? src.agentEvent;
+  let agentEvent: WatchAgentEventSource | undefined;
+  if (rawAgentEvent !== undefined) {
+    if (!rawAgentEvent || typeof rawAgentEvent !== 'object' || Array.isArray(rawAgentEvent)) {
+      throw new ToolError('source.agent_event must be an object { event?, agent?, sessionKey?, machineId? }');
+    }
+    const ae = rawAgentEvent as Record<string, unknown>;
+    const ev = str(ae.event, 'source.agent_event.event', true);
+    if (ev !== undefined && !(WATCH_AGENT_EVENT_TYPES as readonly string[]).includes(ev)) {
+      throw new ToolError(`source.agent_event.event must be one of ${WATCH_AGENT_EVENT_TYPES.join(', ')}`);
+    }
+    const agent = str(ae.agent, 'source.agent_event.agent', true);
+    const sk = str(ae.sessionKey ?? ae.session_key, 'source.agent_event.sessionKey', true);
+    const machineId = str(ae.machineId ?? ae.machine_id, 'source.agent_event.machineId', true);
+    agentEvent = {
+      ...(ev !== undefined ? { event: ev as WatchAgentEventType } : {}),
+      ...(agent !== undefined ? { agent } : {}),
+      ...(sk !== undefined ? { sessionKey: sk } : {}),
+      ...(machineId !== undefined ? { machineId } : {}),
+    };
+  }
+  if (!channel && !provider && !webhook && !schedule && !agentEvent) {
+    throw new ToolError('source must set at least one of channel, provider, webhook, schedule, or agent_event');
+  }
   const kind = str(src.conversationKind, 'source.conversationKind', true);
   if (kind && !WATCH_KINDS.includes(kind)) throw new ToolError(`source.conversationKind must be one of ${WATCH_KINDS.join(', ')}`);
   const mode = str(args.mode, 'mode')!;
   if (!WATCH_MODES.includes(mode)) throw new ToolError(`mode must be one of ${WATCH_MODES.join(', ')}`);
+  if (args.once !== undefined && typeof args.once !== 'boolean') throw new ToolError('once must be a boolean');
+  const once = args.once === true ? true : undefined;
   const senders = Array.isArray(src.senders) ? (src.senders as unknown[]).map(String) : undefined;
   const keywords = Array.isArray(args.keywords) ? (args.keywords as unknown[]).map(String) : undefined;
   const mentions = Array.isArray(args.mentions) ? (args.mentions as unknown[]).map(String) : undefined;
   const every = typeof args.digest_every_minutes === 'number' ? args.digest_every_minutes : undefined;
   const maxItems = typeof args.digest_max_items === 'number' ? args.digest_max_items : undefined;
   if (mode === 'digest' && every === undefined) throw new ToolError('digest mode needs digest_every_minutes');
-  const expiresIn = typeof args.expires_in_minutes === 'number' ? args.expires_in_minutes : undefined;
+  const rawTtlMs = args.ttl_ms;
+  if (rawTtlMs !== undefined && (typeof rawTtlMs !== 'number' || !Number.isFinite(rawTtlMs) || rawTtlMs <= 0)) {
+    throw new ToolError('ttl_ms must be a positive number');
+  }
+  const rawExpiresIn = args.expires_in_minutes;
+  if (rawExpiresIn !== undefined && (typeof rawExpiresIn !== 'number' || !Number.isFinite(rawExpiresIn) || rawExpiresIn <= 0)) {
+    throw new ToolError('expires_in_minutes must be a positive number');
+  }
+  const ttlMs = typeof rawTtlMs === 'number' ? Math.round(rawTtlMs) : typeof rawExpiresIn === 'number' ? Math.round(rawExpiresIn * 60_000) : undefined;
   const id = str(args.id, 'id', true);
   const note = str(args.note, 'note', true);
   const account = str(src.account, 'source.account', true);
   const conversation = str(src.conversation, 'source.conversation', true);
   const draft: WatchDraft = {
     ...(id ? { id } : {}),
-    source: { channel, ...(account ? { account } : {}), ...(conversation ? { conversation } : {}), ...(kind ? { conversationKind: kind as never } : {}), ...(senders?.length ? { senders } : {}) },
+    source: {
+      ...(channel ? { channel } : {}),
+      ...(provider ? { provider } : {}),
+      ...(webhook ? { webhook } : {}),
+      ...(schedule ? { schedule } : {}),
+      ...(agentEvent ? { agentEvent } : {}),
+      ...(account ? { account } : {}),
+      ...(conversation ? { conversation } : {}),
+      ...(kind ? { conversationKind: kind as never } : {}),
+      ...(senders?.length ? { senders } : {}),
+    },
     ...(keywords?.length || mentions?.length ? { filter: { ...(keywords?.length ? { keywords } : {}), ...(mentions?.length ? { mentions } : {}) } } : {}),
     target: { sessionKey: sessionKey },
     mode: mode as WatchDraft['mode'],
+    ...(once ? { once: true } : {}),
     ...(mode === 'digest' ? { digest: { everyMs: Math.round(every! * 60_000), ...(maxItems ? { maxItems } : {}) } } : {}),
-    ...(expiresIn ? { expiresAt: Date.now() + Math.round(expiresIn * 60_000) } : {}),
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
     ...(note ? { note } : {}),
   };
   const r = await w.add(sessionKey, draft);
   if (!r.ok) {
-    const what = [channel, account, conversation ?? kind].filter(Boolean).join(':');
+    const what = [
+      channel,
+      provider ? `provider:${provider}` : undefined,
+      webhook ? `webhook:${webhook}` : undefined,
+      schedule ? `schedule:${schedule}` : undefined,
+      agentEvent ? `agentEvent:${agentEvent.event ?? '*'}` : undefined,
+      account,
+      conversation ?? kind,
+    ]
+      .filter(Boolean)
+      .join(':');
     if (r.code === 'forbidden' && /not allowed to watch/.test(r.message))
       throw new ToolError(`the source ${what} is not on the owner's watch allowlist, so you cannot watch it; ask the owner to add it (policy.watchAllowlist) or to create the watch themselves`);
     throw new ToolError(r.message);

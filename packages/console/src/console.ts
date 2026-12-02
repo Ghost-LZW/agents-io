@@ -9,6 +9,7 @@ import {
   ADMIN_WS_BEARER_PREFIX,
   ADMIN_WS_PATH,
   ADMIN_WS_SUBPROTOCOL,
+  WATCH_SOURCE_KINDS,
   type AdminEndpoint,
   AdminBackendKeyRequest,
   AdminConfigPut,
@@ -19,7 +20,10 @@ import {
   errors,
   type AdminError,
   type AdminLoginResult,
+  type AdminWatchDeleteResult,
+  type AdminWatches,
   type BackendAccess,
+  type WatchSourceKind,
 } from '@agents-io/protocol';
 import {
   FrameConn,
@@ -301,7 +305,7 @@ export class ConsoleServer {
       const url = new URL(req.url ?? '/', 'http://console');
       if (req.method === 'OPTIONS') {
         if (kind !== 'allowed') throw new HttpError(403, 'forbidden', 'CORS preflight from an origin that is not allowed');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE');
         res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
         res.setHeader('Access-Control-Max-Age', '600');
         res.writeHead(204).end();
@@ -352,6 +356,27 @@ export class ConsoleServer {
     if (m === 'GET' && p === '/api/status') return { status: 200, body: h.status() };
     if (m === 'GET' && p === '/api/queue') return { status: 200, body: h.queue() };
     if (m === 'GET' && p === '/api/sessions') return { status: 200, body: h.sessions() };
+    if (m === 'GET' && p === '/api/watches') {
+      const sessionKey = url.searchParams.get('sessionKey') ?? undefined;
+      const rawKind = url.searchParams.get('sourceKind') ?? undefined;
+      if (rawKind !== undefined && !(WATCH_SOURCE_KINDS as readonly string[]).includes(rawKind)) {
+        throw new HttpError(400, 'invalid_request', `sourceKind must be one of ${WATCH_SOURCE_KINDS.join(', ')}`);
+      }
+      const includeExpired = url.searchParams.get('includeExpired') === 'true';
+      const watches = h.local.listWatches({
+        ...(sessionKey !== undefined ? { sessionKey } : {}),
+        ...(rawKind !== undefined ? { sourceKind: rawKind as WatchSourceKind } : {}),
+        ...(includeExpired ? { includeExpired: true } : {}),
+      });
+      return { status: 200, body: { watches } satisfies AdminWatches };
+    }
+    if (m === 'DELETE' && p.startsWith('/api/watches/')) {
+      const id = param(p, '/api/watches/');
+      if (!id) throw new HttpError(400, 'invalid_request', 'watch id is required');
+      const r = await h.local.removeWatch(h.consoleOrigin(''), id);
+      if (!r.ok) throw new HttpError(r.code === 'forbidden' ? 403 : r.code === 'not_found' ? 404 : 400, r.code, r.message);
+      return { status: 200, body: { id, removed: r.removed } satisfies AdminWatchDeleteResult };
+    }
     if (m === 'GET' && p.startsWith('/api/explain/')) {
       const id = param(p, '/api/explain/');
       const e = h.explain(id);

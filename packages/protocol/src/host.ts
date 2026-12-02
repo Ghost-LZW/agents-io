@@ -7,6 +7,7 @@ import { RunSpec } from './run.js';
 import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
+import { WatchAgentEventSource, WatchSourceKind } from './watch.js';
 import { BLOB_FRAME_MAX_BYTES, ResultFrame } from './wire.js';
 
 /*
@@ -55,8 +56,24 @@ export const BindingMatch = Type.Object({
   actionPrefix: Type.Optional(Type.String()),
   /** Include this deployment's own echoes (default false). */
   includeSelf: Type.Optional(Type.Boolean()),
+  /** Custom provider selector (runtime watches / provider inputs). */
+  provider: Type.Optional(Type.String()),
+  /** Webhook endpoint selector (runtime watches / webhook inputs). */
+  webhook: Type.Optional(Type.String()),
+  /** Schedule id selector (runtime watches / timer firings). */
+  schedule: Type.Optional(Type.String()),
+  /** Agent lifecycle event selector (runtime watches / agent events). */
+  agentEvent: Type.Optional(WatchAgentEventSource),
 });
 export type BindingMatch = Static<typeof BindingMatch>;
+
+/** Filter accepted by `watch.list` frames (client & host connections). */
+export const WatchListFilter = Type.Object({
+  sessionKey: Type.Optional(Type.String()),
+  sourceKind: Type.Optional(WatchSourceKind),
+  includeExpired: Type.Optional(Type.Boolean()),
+});
+export type WatchListFilter = Static<typeof WatchListFilter>;
 
 export const SessionScope = Type.Union([
   Type.Literal('main'),

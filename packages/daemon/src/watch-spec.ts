@@ -91,10 +91,21 @@ const dur = (ms: number) => (ms % 86_400_000 === 0 ? `${ms / 86_400_000}d` : ms 
 /** One line per watch for listings. */
 export function formatWatch(w: Watch): string {
   const s = w.source;
-  const src = [`channel=${s.channel}`, s.account && `account=${s.account}`, s.conversation && `conversation=${s.conversation}`, s.conversationKind && `kind=${s.conversationKind}`, s.senders?.length && `senders=${s.senders.join(',')}`];
+  const src = [
+    s.channel && `channel=${s.channel}`,
+    s.provider && `provider=${s.provider}`,
+    s.webhook && `webhook=${s.webhook}`,
+    s.schedule && `schedule=${s.schedule}`,
+    s.agentEvent && `agentEvent=${s.agentEvent.event ?? '*'}`,
+    s.account && `account=${s.account}`,
+    s.conversation && `conversation=${s.conversation}`,
+    s.conversationKind && `kind=${s.conversationKind}`,
+    s.senders?.length && `senders=${s.senders.join(',')}`,
+  ];
   const f = w.filter;
   const flt = [f?.keywords?.length && `keywords=${f.keywords.join(',')}`, f?.mentions?.length && `mentions=${f.mentions.join(',')}`, f?.excludeSelf === false && 'self=true'];
   const mode = w.mode === 'digest' && w.digest ? `mode=digest every=${dur(w.digest.everyMs)}${w.digest.maxItems ? ` max=${w.digest.maxItems}` : ''}` : `mode=${w.mode}`;
+  const once = w.once ? ' once=true' : '';
   const exp = w.expiresAt ? ` expires=${new Date(w.expiresAt).toISOString()}` : '';
-  return `${w.id}\t→ ${w.target.sessionKey}\t${[...src, ...flt].filter(Boolean).join(' ')} ${mode}${exp}\tby ${w.createdBy}${w.note ? `\tnote: ${w.note}` : ''}`;
+  return `${w.id}\t→ ${w.target.sessionKey}\t${[...src, ...flt].filter(Boolean).join(' ')} ${mode}${once}${exp}\tby ${w.createdBy}${w.note ? `\tnote: ${w.note}` : ''}`;
 }

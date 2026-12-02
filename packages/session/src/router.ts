@@ -25,7 +25,7 @@ import {
 import { IdentityError, IdentityMap, OWNER_LABEL, checkIdentities, ownerIdentities, type IdentityRules } from './identity.js';
 import { conversationRouteKey } from './policy.js';
 import { titleFrom, type TopicCreateOptions, type TopicDraft, type TopicRecord, type TopicRegistry } from './topics.js';
-import { contentText } from './watch.js';
+import { contentText, matchesAgentEvent, matchesProvider, matchesSchedule, matchesWebhook } from './watch.js';
 
 /*
  * Routing (docs/HOSTS.md §2, decisions 1–3). Every stamped input is matched
@@ -894,6 +894,10 @@ export function addressesSelf(env: InboundEnvelope, selfAccounts: ReadonlySet<st
 export function matches(m: BindingMatch, env: InboundEnvelope, origin: Origin, selfAccounts: ReadonlySet<string> = new Set()): boolean {
   if (origin.self && !m.includeSelf) return false;
   if (m.channel !== undefined && m.channel !== env.channel) return false;
+  if (m.provider !== undefined && !matchesProvider(m.provider, env)) return false;
+  if (m.webhook !== undefined && !matchesWebhook(m.webhook, env)) return false;
+  if (m.schedule !== undefined && !matchesSchedule(m.schedule, env, origin)) return false;
+  if (m.agentEvent !== undefined && !matchesAgentEvent(m.agentEvent, env, origin)) return false;
   if (m.account !== undefined && m.account !== env.account) return false;
   if (m.conversation !== undefined && m.conversation !== env.conversation.id) return false;
   if (m.conversationKind !== undefined && m.conversationKind !== env.conversation.kind) return false;
@@ -926,7 +930,11 @@ export function watchBinding(w: Watch): Binding {
   const f = w.filter;
   const kindName = s.conversation !== undefined && KINDS.has(s.conversation) ? s.conversation : undefined;
   const match: BindingMatch = {
-    channel: s.channel,
+    ...(s.channel !== undefined ? { channel: s.channel } : {}),
+    ...(s.provider !== undefined ? { provider: s.provider } : {}),
+    ...(s.webhook !== undefined ? { webhook: s.webhook } : {}),
+    ...(s.schedule !== undefined ? { schedule: s.schedule } : {}),
+    ...(s.agentEvent !== undefined ? { agentEvent: { ...s.agentEvent } } : {}),
     ...(s.account !== undefined ? { account: s.account } : {}),
     ...(s.conversation !== undefined && kindName === undefined ? { conversation: s.conversation } : {}),
     ...(s.conversationKind !== undefined || kindName !== undefined ? { conversationKind: (s.conversationKind ?? kindName) as BindingMatch['conversationKind'] } : {}),
