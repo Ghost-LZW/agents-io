@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach } from '@agents-io/protocol';
+import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import {
   CLI_COMMON_OPTIONS,
@@ -710,11 +710,38 @@ function formatLoopGuardTrip(lg: LoopGuardTrip): string {
   return `loop_guard: stopped ${detail}${session}`;
 }
 
+function formatMatchedCriteria(mc: NonNullable<RouteExplanation['matched'][number]['matchedCriteria']>): string {
+  const parts: string[] = [];
+  if (mc.sourceKind !== undefined) parts.push(`sourceKind=${mc.sourceKind}`);
+  if (mc.provider !== undefined) parts.push(`provider=${mc.provider}`);
+  if (mc.webhook !== undefined) parts.push(`webhook=${mc.webhook}`);
+  if (mc.chainId !== undefined) parts.push(`chainId=${mc.chainId}`);
+  if (mc.hop !== undefined) parts.push(`hop=${mc.hop}`);
+  return parts.join(' ');
+}
+
+function formatFrontResolution(f: NonNullable<RouteExplanation['matched'][number]['front']>): string {
+  const parts: string[] = [`outcome=${f.outcome}`, `session=${f.sessionKey}`];
+  if (f.agent !== undefined) parts.push(`agent=${f.agent}`);
+  if (f.reason !== undefined) parts.push(`reason=${f.reason}`);
+  return parts.join(' ');
+}
+
 /** Human-readable notes printed to stderr alongside `aio explain` JSON output. */
 export function formatExplainNotes(r: ExplainResult): string[] {
   const notes: string[] = [];
   if ('source' in r && r.source) {
     notes.push(`source: ${formatInputSource(r.source)}`);
+  }
+  if ('matched' in r && Array.isArray(r.matched)) {
+    for (const m of r.matched) {
+      if (m.matchedCriteria) {
+        notes.push(`rule ${m.bindingId}: matchedCriteria ${formatMatchedCriteria(m.matchedCriteria)}`);
+      }
+      if (m.front) {
+        notes.push(`rule ${m.bindingId}: front ${formatFrontResolution(m.front)}`);
+      }
+    }
   }
   if ('loopGuard' in r && r.loopGuard) {
     notes.push(formatLoopGuardTrip(r.loopGuard));

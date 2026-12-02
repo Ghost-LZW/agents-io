@@ -458,16 +458,18 @@ export function validateWatch(w: unknown): asserts w is Watch {
 const KINDS = new Set(['dm', 'group', 'thread', 'meeting', 'call', 'mail', 'other']);
 const AGENT_EVENT_SET = new Set<string>(WATCH_AGENT_EVENT_TYPES);
 
-/** Match a custom provider selector against an envelope. */
-export function matchesProvider(provider: string, env: InboundEnvelope): boolean {
-  if (provider === '*') return env.channel === 'provider' || Boolean(env.source?.provider);
-  return (env.channel === 'provider' && env.account === provider) || env.source?.provider === provider;
+/** Match a custom provider selector against an envelope (and optional stamped input source). */
+export function matchesProvider(provider: string, env: InboundEnvelope, source?: InputSource): boolean {
+  const src = source ?? env.source;
+  if (provider === '*') return env.channel === 'provider' || Boolean(src?.provider);
+  return (env.channel === 'provider' && env.account === provider) || src?.provider === provider;
 }
 
-/** Match a webhook endpoint selector against an envelope. */
-export function matchesWebhook(webhook: string, env: InboundEnvelope): boolean {
-  if (webhook === '*') return env.channel === 'http-webhook' || env.source?.kind === 'webhook' || Boolean(env.source?.webhook);
-  return (env.channel === 'http-webhook' && (env.account === webhook || env.conversation.id === webhook)) || env.source?.webhook === webhook;
+/** Match a webhook endpoint selector against an envelope (and optional stamped input source). */
+export function matchesWebhook(webhook: string, env: InboundEnvelope, source?: InputSource): boolean {
+  const src = source ?? env.source;
+  if (webhook === '*') return env.channel === 'http-webhook' || src?.kind === 'webhook' || Boolean(src?.webhook);
+  return (env.channel === 'http-webhook' && (env.account === webhook || env.conversation.id === webhook)) || src?.webhook === webhook;
 }
 
 /** Match a schedule/timer selector against an envelope (and optional stamped origin). */

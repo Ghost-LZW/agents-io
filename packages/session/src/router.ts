@@ -2,9 +2,11 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   BindingAction,
   BindingTable,
+  SOURCE_KINDS,
   SessionLaunch,
   SessionScope,
   errors,
+  normalizeSourceKind,
   routeKey,
   type Binding,
   type BindingMatch,
@@ -72,6 +74,8 @@ export interface AgentSpec {
 export type BindingSource = RouteExplanation['matched'][number]['source'];
 type Effective = 'dispatch' | 'context' | 'digest';
 export type CalloutOutcome = NonNullable<RouteExplanation['matched'][number]['callout']>['outcome'];
+export type FrontOutcome = NonNullable<RouteExplanation['matched'][number]['front']>['outcome'];
+export type MatchedCriteria = NonNullable<RouteExplanation['matched'][number]['matchedCriteria']>;
 
 /** One target session of a routed input. */
 export interface RouteDelivery {
@@ -153,6 +157,23 @@ export interface CalloutAnswer {
 
 export type RouteCallout = (bindingId: string, input: InputRecord, envelope: InboundEnvelope) => Promise<CalloutAnswer>;
 
+/** Arguments passed to `RouterOptions.resolveFront` for a rule with `session: "front"`. */
+export interface FrontRequest {
+  rule: string;
+  agent?: string;
+  input: InputRecord;
+  envelope: InboundEnvelope;
+}
+
+/** Host's answer to a `front` callout (empty or `null` triggers fallback). */
+export interface FrontAnswer {
+  sessionKey?: string;
+  agent?: string;
+  reason?: string;
+}
+
+export type FrontResolver = (req: FrontRequest) => Promise<FrontAnswer | null | undefined>;
+
 export interface RouterOptions {
   /** Every agent a rule may name. */
   agents: AgentSpec[];
@@ -179,6 +200,14 @@ export interface RouterOptions {
   routeCallout?: RouteCallout;
   /** Callout timeout when the rule names none (default 1500 ms). */
   calloutTimeoutMs?: number;
+  /** Answers `session: "front"` resolution (the daemon forwards to the connected host's `front` hook). */
+  resolveFront?: FrontResolver;
+  /** Whether the connected host declared the `front` callout hook (default: `router.hostConnected`). */
+  frontAvailable?: () => boolean;
+  /** Timeout for `front` callout resolution (default 1500 ms). */
+  frontTimeoutMs?: number;
+  /** Global fallback session key for `session: "front"` rules without `fallbackSession` (default: target agent's `main`). */
+  defaultFrontSession?: string;
   /** Whether a host is connected at start (default false: a persisted host table stays suspended until `setHostConnected(true)`). */
   hostConnected?: boolean;
   /**
@@ -200,6 +229,7 @@ export interface RouterOptions {
 const DAY = 86_400_000;
 const STRENGTH: Record<Effective, number> = { dispatch: 3, digest: 2, context: 1 };
 const KINDS = new Set(['dm', 'group', 'thread', 'meeting', 'call', 'mail', 'other']);
+const SOURCE_KIND_SET: ReadonlySet<string> = new Set(SOURCE_KINDS);
 const NON_DM_KINDS = ['group', 'thread', 'meeting', 'call', 'mail', 'other'] as const;
 
 /** Host table state for `bindings.get` and operators. */
@@ -385,6 +415,11 @@ export class Router {
 
   private identitiesExpireAt: number | undefined;
 
+  /** Alias for `validate` (throws `RouterError` naming the first problem). */
+  validateTable(table: BindingTable, source: 'config' | 'host' = 'config'): void {
+    this.validate(table, source);
+  }
+
   /** Throws `RouterError` naming the first problem. */
   validate(table: BindingTable, source: 'config' | 'host'): void {
     const errs = errors(BindingTable, table);
@@ -398,9 +433,25 @@ export class Router {
       const actions = [b.on, ...(b.callout?.onFailure ? [b.callout.onFailure] : [])];
       if (actions.some(targets) || b.agent !== undefined) this.target(b.agent ?? this.o.defaultAgent, where);
       if (typeof b.session === 'object' && !b.session.key) throw new RouterError('invalid', `${where}: session.key is empty`);
+      if (b.fallbackSession === 'front') throw new RouterError('invalid', `${where}: fallbackSession cannot be "front"`);
+      if (typeof b.fallbackSession === 'object' && !b.fallbackSession.key) throw new RouterError('invalid', `${where}: fallbackSession.key is empty`);
       if (actions.includes('digest') && !(b.digest && b.digest.everyMs > 0)) throw new RouterError('invalid', `${where}: digest needs digest.everyMs > 0`);
       if (b.digest?.maxItems !== undefined && !(b.digest.maxItems >= 1)) throw new RouterError('invalid', `${where}: digest.maxItems must be >= 1`);
       if (b.match.conversationKind !== undefined && !KINDS.has(b.match.conversationKind)) throw new RouterError('invalid', `${where}: unknown conversationKind`);
+      if (b.match.sourceKind !== undefined) {
+        for (const k of b.match.sourceKind) {
+          if (!SOURCE_KIND_SET.has(k)) throw new RouterError('invalid', `${where}: unknown sourceKind ${JSON.stringify(k)}`);
+        }
+      }
+      if (b.match.hop !== undefined) {
+        const h = b.match.hop;
+        if (typeof h !== 'object' || h === null || Array.isArray(h)) throw new RouterError('invalid', `${where}: match.hop must be an object`);
+        if (h.min !== undefined && (!Number.isInteger(h.min) || h.min < 0)) throw new RouterError('invalid', `${where}: match.hop.min must be an integer >= 0`);
+        if (h.max !== undefined && (!Number.isInteger(h.max) || h.max < 0)) throw new RouterError('invalid', `${where}: match.hop.max must be an integer >= 0`);
+        if (h.eq !== undefined && (!Number.isInteger(h.eq) || h.eq < 0)) throw new RouterError('invalid', `${where}: match.hop.eq must be an integer >= 0`);
+        if (h.min !== undefined && h.max !== undefined && h.min > h.max) throw new RouterError('invalid', `${where}: match.hop.min (${h.min}) must be <= match.hop.max (${h.max})`);
+        if (h.min === undefined && h.max === undefined && h.eq === undefined) throw new RouterError('invalid', `${where}: match.hop must specify at least one of min, max, or eq`);
+      }
       if (b.callout?.skipWhenPinned && !targets(b.on)) throw new RouterError('invalid', `${where}: callout.skipWhenPinned needs an on that targets a session (dispatch, context, digest)`);
       if (b.to !== undefined) {
         // `to` picks a backend's queue: a rule that can never queue for the host has no use for it.
@@ -506,21 +557,22 @@ export class Router {
       if (clickOf !== undefined) return to === clickOf ? undefined : `the clicked message was sent by backend ${JSON.stringify(clickOf)}: only rules to it take the click`;
       return to !== undefined ? `the clicked message was not sent by backend ${JSON.stringify(to)}` : undefined;
     };
-    const skipped = (r: Rule, on: BindingAction, message: string, callout?: Resolved['callout'], code = 'click_sender'): Skipped => ({
-      skipped: { bindingId: r.binding.id, source: r.source, on, ...(r.binding.to !== undefined ? { to: r.binding.to } : {}), ...tagOf(r.binding), ...(callout ? { callout } : {}), rejected: { code, message } },
+    const skipped = (r: Rule, on: BindingAction, message: string, callout?: Resolved['callout'], code = 'click_sender', matchedCriteria?: MatchedCriteria): Skipped => ({
+      skipped: { bindingId: r.binding.id, source: r.source, on, ...(r.binding.to !== undefined ? { to: r.binding.to } : {}), ...tagOf(r.binding), ...(callout ? { callout } : {}), ...(matchedCriteria ? { matchedCriteria } : {}), rejected: { code, message } },
     });
     // PB-8: a rule naming the backend that delivered this message never gets its echo.
     const ownEcho = (r: Rule): boolean => r.binding.to !== undefined && echoOf.has(r.binding.to);
 
     const rules = this.rules();
     // Such a rule is skipped whether or not it asks for self inputs: it is listed when the rest of its match holds.
-    const hits = rules.filter((r) => matches(ownEcho(r) ? { ...r.binding.match, includeSelf: true } : r.binding.match, env, origin, this.selfAccounts));
+    const hits = rules.filter((r) => matches(ownEcho(r) ? { ...r.binding.match, includeSelf: true } : r.binding.match, env, origin, this.selfAccounts, input));
     // Callouts run in parallel so one slow host does not add up per rule. A rule the click or the echo is not for is never asked.
     const resolved: (Resolved | Skipped)[] = await Promise.all(
       hits.map((r) => {
-        if (ownEcho(r)) return skipped(r, r.binding.on, `the message is one backend ${JSON.stringify(r.binding.to)} delivered itself: its echo is not queued for it`, undefined, 'own_echo');
+        const mc = matchedCriteriaOf(r.binding.match, env, input);
+        if (ownEcho(r)) return skipped(r, r.binding.on, `the message is one backend ${JSON.stringify(r.binding.to)} delivered itself: its echo is not queued for it`, undefined, 'own_echo', mc);
         const why = notForClick(r.binding.to);
-        return why !== undefined ? skipped(r, r.binding.on, why) : this.resolve(r, env, input);
+        return why !== undefined ? skipped(r, r.binding.on, why, undefined, 'click_sender', mc) : this.resolve(r, env, input, mc);
       }),
     );
     // A click on a backend's message is that backend's alone: the legacy admit is not asked either.
@@ -532,7 +584,7 @@ export class Router {
     for (let answered of resolved) {
       // A backend's click goes into its queue or nowhere: a callout that answered a session (or drop) does not take it.
       if (!('skipped' in answered) && clickOf !== undefined && answered.on !== 'host') {
-        answered = skipped(answered, answered.on, `a click on a message backend ${JSON.stringify(clickOf)} sent can only be queued for it (on: "host")`, answered.callout);
+        answered = skipped(answered, answered.on, `a click on a message backend ${JSON.stringify(clickOf)} sent can only be queued for it (on: "host")`, answered.callout, 'click_sender', answered.matchedCriteria);
       }
       if ('skipped' in answered) {
         explanation.matched.push(answered.skipped);
@@ -595,6 +647,7 @@ export class Router {
     o: { inputId: string; agent?: string; session?: SessionScope; launch?: SessionLaunch; redispatchOf: NonNullable<Explanation['redispatchOf']> },
   ): { ok: true; delivery: RouteDelivery; explanation: Explanation } | { ok: false; code: string; message: string } {
     if (o.session !== undefined && errors(SessionScope, o.session).length) throw new RouterError('invalid', `session ${JSON.stringify(o.session)}`);
+    if (o.session === 'front') throw new RouterError('invalid', 'inbound.redispatch does not support session: "front"');
     if (o.launch !== undefined && errors(SessionLaunch, o.launch).length) throw new RouterError('invalid', `launch ${JSON.stringify(Object.keys(o.launch ?? {}))}`);
     const agent = this.target(o.agent ?? this.o.defaultAgent, 'inbound.redispatch');
     const r: Resolved = { binding: { id: REDISPATCH_RULE, match: {}, on: 'dispatch' }, source: 'host', on: 'dispatch', agent: agent.name, ...(o.session !== undefined ? { session: o.session } : {}) };
@@ -626,18 +679,46 @@ export class Router {
     let on = r.on;
     // Our own echoes are recorded at most, never start a turn: no rule can make the deployment loop on its output.
     if (origin.self && on === 'dispatch') on = 'context';
-    const entry: RouteExplanation['matched'][number] = { bindingId: r.binding.id, source: r.source, on, ...(r.binding.to !== undefined ? { to: r.binding.to } : {}), ...tagOf(r.binding), ...(r.callout ? { callout: r.callout } : {}) };
+    const entry: RouteExplanation['matched'][number] = {
+      bindingId: r.binding.id,
+      source: r.source,
+      on,
+      ...(r.binding.to !== undefined ? { to: r.binding.to } : {}),
+      ...tagOf(r.binding),
+      ...(r.callout ? { callout: r.callout } : {}),
+      ...(r.matchedCriteria ? { matchedCriteria: r.matchedCriteria } : {}),
+    };
     if (!targets(on)) return { on, entry };
     let agent = r.watchId !== undefined || r.legacyKey !== undefined ? undefined : this.agents.get(r.agent ?? this.o.defaultAgent ?? '');
-    // A flat conversation whose agent was chosen (`/agent`) goes to that agent, for every table rule.
-    if (agent && env.conversation.threadId === undefined) {
+    // A flat conversation whose agent was chosen (`/agent`) goes to that agent, for every table rule (unless front resolution explicitly chose an agent).
+    if (agent && !r.frontAgentExplicit && env.conversation.threadId === undefined) {
       const chosen = this.conversationAgent(topicConversation(env));
       if (chosen) agent = this.agents.get(chosen) ?? agent;
     }
-    const scope = r.legacyKey !== undefined ? { sessionKey: r.legacyKey } : this.scope(r.session, agent, env, on);
+    const scope =
+      r.legacyKey !== undefined
+        ? { sessionKey: r.legacyKey }
+        : r.frontFallback
+          ? this.frontFallbackScope(r.binding.fallbackSession, agent, env, on)
+          : this.scope(r.session, agent, env, on);
     const sessionKey = scope.sessionKey;
     if (agent) entry.agent = agent.name;
     entry.sessionKey = sessionKey;
+    if (r.frontFallback) {
+      entry.front = {
+        outcome: r.frontFallback.outcome,
+        sessionKey,
+        ...(agent ? { agent: agent.name } : {}),
+        ...(r.frontFallback.reason !== undefined ? { reason: r.frontFallback.reason } : {}),
+      };
+    } else if (r.front) {
+      entry.front = {
+        outcome: 'resolved',
+        sessionKey,
+        ...(agent ? { agent: agent.name } : {}),
+        ...(r.front.reason !== undefined ? { reason: r.front.reason } : {}),
+      };
+    }
     const delivery: RouteDelivery = {
       bindingId: r.binding.id,
       source: r.source,
@@ -655,40 +736,126 @@ export class Router {
     return { on, entry, delivery };
   }
 
-  private async resolve(r: Rule, env: InboundEnvelope, input: InputRecord): Promise<Resolved> {
+  private frontFallbackScope(fallbackSession: SessionScope | undefined, agent: AgentSpec | undefined, env: InboundEnvelope, on: BindingAction): { sessionKey: string; topic?: TopicRecord } {
+    if (fallbackSession !== undefined && fallbackSession !== 'front') return this.scope(fallbackSession, agent, env, on);
+    if (this.o.defaultFrontSession !== undefined) return { sessionKey: this.o.defaultFrontSession };
+    return this.scope('main', agent, env, on);
+  }
+
+  private async resolve(r: Rule, env: InboundEnvelope, input: InputRecord, matchedCriteria?: MatchedCriteria): Promise<Resolved> {
     const b = r.binding;
-    const base: Resolved = { ...r, on: b.on, ...(b.agent !== undefined ? { agent: b.agent } : {}), ...(b.session !== undefined ? { session: b.session } : {}) };
-    if (!b.callout) return base;
-    const onFailure = b.callout.onFailure ?? 'host';
-    const fail = (outcome: CalloutOutcome, reason?: string): Resolved => ({ ...base, on: onFailure, callout: { outcome, on: onFailure, ...(reason !== undefined ? { reason } : {}) } });
-    // Once the rule's own session is pinned (a launch recorded), the rule routes alone: the host is asked once per session key.
-    if (b.callout.skipWhenPinned && targets(b.on) && this.o.launches) {
-      const key = this.scope(b.session, this.agents.get(b.agent ?? this.o.defaultAgent ?? ''), env, b.on, true).sessionKey;
-      if (this.o.launches.pinned(key)) return { ...base, callout: { outcome: 'skipped_pinned', on: b.on } };
+    const base: Resolved = {
+      ...r,
+      on: b.on,
+      ...(b.agent !== undefined ? { agent: b.agent } : {}),
+      ...(b.session !== undefined ? { session: b.session } : {}),
+      ...(matchedCriteria ? { matchedCriteria } : {}),
+    };
+    let out: Resolved;
+    if (!b.callout) {
+      out = base;
+    } else {
+      const onFailure = b.callout.onFailure ?? 'host';
+      const fail = (outcome: CalloutOutcome, reason?: string): Resolved => ({ ...base, on: onFailure, callout: { outcome, on: onFailure, ...(reason !== undefined ? { reason } : {}) } });
+      // Once the rule's own session is pinned (a launch recorded), the rule routes alone: the host is asked once per session key.
+      if (b.callout.skipWhenPinned && targets(b.on) && b.session !== 'front' && this.o.launches) {
+        const key = this.scope(b.session, this.agents.get(b.agent ?? this.o.defaultAgent ?? ''), env, b.on, true).sessionKey;
+        if (this.o.launches.pinned(key)) return { ...base, callout: { outcome: 'skipped_pinned', on: b.on } };
+      }
+      const call = this.o.routeCallout;
+      if (!call || !this.connected) {
+        out = fail('no_host');
+      } else {
+        const { raw: _raw, ...envelope } = env;
+        let answer: CalloutAnswer | undefined;
+        let failed: Resolved | undefined;
+        try {
+          answer = await withTimeout(call(b.id, input, envelope), b.callout.timeoutMs ?? this.o.calloutTimeoutMs ?? 1500);
+        } catch (e) {
+          this.o.log?.('warn', `callout for binding ${b.id} failed: ${(e as Error).message}`);
+          failed = fail(e instanceof CalloutTimeout ? 'timeout' : 'error');
+        }
+        if (failed) {
+          out = failed;
+        } else {
+          const bad = this.badAnswer(answer!, b);
+          if (bad) {
+            this.o.log?.('warn', `callout for binding ${b.id} answered badly: ${bad}`);
+            out = fail('error', answer && typeof answer === 'object' && answer.launch !== undefined ? 'bad_launch' : undefined);
+          } else {
+            out = {
+              ...base,
+              on: answer!.on,
+              ...(answer!.agent !== undefined ? { agent: answer!.agent } : {}),
+              ...(answer!.session !== undefined ? { session: answer!.session } : {}),
+              callout: { outcome: 'answered', on: answer!.on },
+              ...(answer!.launch !== undefined ? { launch: answer!.launch, failed: (reason: string) => fail('error', reason) } : {}),
+              ...(answer!.history === false ? { noHistory: true as const } : {}),
+            };
+          }
+        }
+      }
     }
-    const call = this.o.routeCallout;
-    if (!call || !this.connected) return fail('no_host');
+    if (targets(out.on) && out.session === 'front') return this.resolveFront(out, env, input);
+    return out;
+  }
+
+  private async resolveFront(res: Resolved, env: InboundEnvelope, input: InputRecord): Promise<Resolved> {
+    const reqAgent = res.agent ?? this.o.defaultAgent;
+    const fallback = (outcome: Exclude<FrontOutcome, 'resolved'>, reason?: string): Resolved => ({
+      ...res,
+      frontFallback: { outcome, ...(reason !== undefined && reason !== '' ? { reason } : {}) },
+    });
+    const call = this.o.resolveFront;
+    if (!call || !this.connected || (this.o.frontAvailable && !this.o.frontAvailable())) {
+      return fallback('fallback_no_host', !this.connected ? 'host offline' : 'host does not answer front');
+    }
     const { raw: _raw, ...envelope } = env;
-    let answer: CalloutAnswer;
+    let answer: FrontAnswer | null | undefined;
     try {
-      answer = await withTimeout(call(b.id, input, envelope), b.callout.timeoutMs ?? this.o.calloutTimeoutMs ?? 1500);
+      answer = await withTimeout(
+        call({ rule: res.binding.id, ...(reqAgent !== undefined ? { agent: reqAgent } : {}), input, envelope }),
+        this.o.frontTimeoutMs ?? 1500,
+      );
     } catch (e) {
-      this.o.log?.('warn', `callout for binding ${b.id} failed: ${(e as Error).message}`);
-      return fail(e instanceof CalloutTimeout ? 'timeout' : 'error');
+      const msg = (e as Error).message;
+      const code = (e as { code?: string })?.code;
+      this.o.log?.('warn', `front callout for binding ${res.binding.id} failed: ${msg}`);
+      if (e instanceof CalloutTimeout || code === 'timeout') return fallback('fallback_timeout', msg);
+      if (code === 'no_host') return fallback('fallback_no_host', msg);
+      return fallback('fallback_error', msg);
     }
-    const bad = this.badAnswer(answer, b);
-    if (bad) {
-      this.o.log?.('warn', `callout for binding ${b.id} answered badly: ${bad}`);
-      return fail('error', answer && typeof answer === 'object' && answer.launch !== undefined ? 'bad_launch' : undefined);
+    if (answer === null || answer === undefined) return fallback('fallback_empty');
+    if (typeof answer !== 'object' || Array.isArray(answer)) {
+      this.o.log?.('warn', `front callout for binding ${res.binding.id} answered badly: not an object`);
+      return fallback('fallback_error', 'invalid front answer: not an object');
+    }
+    const reason = typeof answer.reason === 'string' && answer.reason.length > 0 ? answer.reason : undefined;
+    if (answer.sessionKey !== undefined && typeof answer.sessionKey !== 'string') {
+      return fallback('fallback_error', 'invalid front answer: sessionKey must be a string');
+    }
+    if (answer.agent !== undefined && typeof answer.agent !== 'string') {
+      return fallback('fallback_error', 'invalid front answer: agent must be a string');
+    }
+    if (answer.sessionKey === undefined || !answer.sessionKey.trim()) {
+      return fallback('fallback_empty', reason);
+    }
+    if (answer.sessionKey.startsWith('run:')) {
+      return fallback('fallback_error', `${answer.sessionKey} is a task run session key`);
+    }
+    if (answer.agent !== undefined) {
+      try {
+        this.target(answer.agent, `front answer for ${res.binding.id}`);
+      } catch (e) {
+        this.o.log?.('warn', `front callout for binding ${res.binding.id} answered badly: ${(e as Error).message}`);
+        return fallback('fallback_error', (e as Error).message);
+      }
     }
     return {
-      ...base,
-      on: answer.on,
-      ...(answer.agent !== undefined ? { agent: answer.agent } : {}),
-      ...(answer.session !== undefined ? { session: answer.session } : {}),
-      callout: { outcome: 'answered', on: answer.on },
-      ...(answer.launch !== undefined ? { launch: answer.launch, failed: (reason: string) => fail('error', reason) } : {}),
-      ...(answer.history === false ? { noHistory: true as const } : {}),
+      ...res,
+      session: { key: answer.sessionKey },
+      ...(answer.agent !== undefined ? { agent: answer.agent, frontAgentExplicit: true as const } : {}),
+      front: { outcome: 'resolved', sessionKey: answer.sessionKey, ...(reason !== undefined ? { reason } : {}) },
     };
   }
 
@@ -736,6 +903,7 @@ export class Router {
     if (typeof s === 'object') return { sessionKey: s.key };
     const name = agent?.name ?? this.o.defaultAgent ?? 'default';
     if (s === 'main') return { sessionKey: agent?.mainSession ?? `${name}:main` };
+    if (s === 'front') return { sessionKey: this.o.defaultFrontSession ?? agent?.mainSession ?? `${name}:main` };
     const prefix = agent?.sessionPrefix ?? `${name}:`;
     // Context (and digest items) of a flat conversation that keeps topics go where its turns go now, the current
     // topic, also from per-thread / per-conversation rules such as the default `observe-<kind>` (whose key is the first topic's).
@@ -829,6 +997,10 @@ interface Resolved extends Rule {
   agent?: string;
   session?: SessionScope;
   callout?: { outcome: CalloutOutcome; on: BindingAction; reason?: string };
+  matchedCriteria?: MatchedCriteria;
+  front?: { outcome: 'resolved'; sessionKey: string; reason?: string };
+  frontFallback?: { outcome: Exclude<FrontOutcome, 'resolved'>; reason?: string };
+  frontAgentExplicit?: true;
   /** A callout answer's launch, and the rule's failure mode should it be refused. */
   launch?: SessionLaunch;
   failed?: (reason: string) => Resolved;
@@ -891,11 +1063,12 @@ export function addressesSelf(env: InboundEnvelope, selfAccounts: ReadonlySet<st
 }
 
 /** Fixed-field match: every field the rule sets must hold. Empty lists count as unset. */
-export function matches(m: BindingMatch, env: InboundEnvelope, origin: Origin, selfAccounts: ReadonlySet<string> = new Set()): boolean {
+export function matches(m: BindingMatch, env: InboundEnvelope, origin: Origin, selfAccounts: ReadonlySet<string> = new Set(), input?: InputRecord): boolean {
   if (origin.self && !m.includeSelf) return false;
+  const src = input?.source ?? env.source;
   if (m.channel !== undefined && m.channel !== env.channel) return false;
-  if (m.provider !== undefined && !matchesProvider(m.provider, env)) return false;
-  if (m.webhook !== undefined && !matchesWebhook(m.webhook, env)) return false;
+  if (m.provider !== undefined && !matchesProvider(m.provider, env, src)) return false;
+  if (m.webhook !== undefined && !matchesWebhook(m.webhook, env, src)) return false;
   if (m.schedule !== undefined && !matchesSchedule(m.schedule, env, origin)) return false;
   if (m.agentEvent !== undefined && !matchesAgentEvent(m.agentEvent, env, origin)) return false;
   if (m.account !== undefined && m.account !== env.account) return false;
@@ -917,7 +1090,49 @@ export function matches(m: BindingMatch, env: InboundEnvelope, origin: Origin, s
     const id = actionIdOf(env);
     if (id === undefined || !id.startsWith(m.actionPrefix)) return false;
   }
+  if (m.sourceKind?.length) {
+    const kind = normalizeSourceKind(src?.kind);
+    if (!m.sourceKind.includes(kind)) return false;
+  }
+  if (m.chainId !== undefined) {
+    const chain = input ? (input.cause?.chain ?? input.source?.chainId) : env.source?.chainId;
+    if (chain !== m.chainId) return false;
+  }
+  if (m.hop !== undefined) {
+    const hop = input ? (input.cause?.hop ?? input.source?.hop ?? 0) : (env.source?.hop ?? 0);
+    if (m.hop.eq !== undefined && hop !== m.hop.eq) return false;
+    if (m.hop.min !== undefined && hop < m.hop.min) return false;
+    if (m.hop.max !== undefined && hop > m.hop.max) return false;
+  }
   return true;
+}
+
+/** Records the extended match criteria that matched on a rule (undefined when none of them were used). */
+function matchedCriteriaOf(m: BindingMatch, env: InboundEnvelope, input: InputRecord): MatchedCriteria | undefined {
+  const src = input.source ?? env.source;
+  const out: MatchedCriteria = {};
+  let any = false;
+  if (m.sourceKind?.length) {
+    out.sourceKind = normalizeSourceKind(src?.kind);
+    any = true;
+  }
+  if (m.provider !== undefined) {
+    out.provider = m.provider;
+    any = true;
+  }
+  if (m.webhook !== undefined) {
+    out.webhook = m.webhook;
+    any = true;
+  }
+  if (m.chainId !== undefined) {
+    out.chainId = m.chainId;
+    any = true;
+  }
+  if (m.hop !== undefined) {
+    out.hop = input.cause?.hop ?? input.source?.hop ?? 0;
+    any = true;
+  }
+  return any ? out : undefined;
 }
 
 /**
@@ -958,7 +1173,11 @@ export function watchBinding(w: Watch): Binding {
 /** Describe a rule's match as a watch source (digest text). */
 export function sourceOf(m: BindingMatch | undefined): WatchSource {
   return {
-    channel: m?.channel ?? '*',
+    ...(m?.channel !== undefined ? { channel: m.channel } : !m?.provider && !m?.webhook && !m?.schedule && !m?.agentEvent ? { channel: '*' } : {}),
+    ...(m?.provider !== undefined ? { provider: m.provider } : {}),
+    ...(m?.webhook !== undefined ? { webhook: m.webhook } : {}),
+    ...(m?.schedule !== undefined ? { schedule: m.schedule } : {}),
+    ...(m?.agentEvent !== undefined ? { agentEvent: m.agentEvent } : {}),
     ...(m?.account !== undefined ? { account: m.account } : {}),
     ...(m?.conversation !== undefined ? { conversation: m.conversation } : {}),
     ...(m?.conversationKind !== undefined && m.conversationKind !== 'call' ? { conversationKind: m.conversationKind } : {}),

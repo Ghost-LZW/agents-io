@@ -643,6 +643,10 @@ export class Gateway {
       // An agent account's message declaring one of our sessions (SendOp.as) is our own echo.
       isSelfDeclared: (declared) => declared.startsWith('session:') && this.isOurSession(declared.slice('session:'.length)),
       routeCallout: (bindingId, input, envelope) => this.host.routeCallout(bindingId, input, envelope),
+      resolveFront: (req) => this.host.frontCallout(req),
+      frontAvailable: () => this.host.answers('front'),
+      frontTimeoutMs: c.hostCallouts.frontTimeoutMs,
+      ...(c.policy.defaultFrontSession !== undefined ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
       topics: this.topics,
       // Decision 7: callout answers may launch the session they land in; pinned sessions may skip the callout.
       launches: {
@@ -782,7 +786,7 @@ export class Gateway {
       redispatch: (name, f) => this.redispatch(name, f),
       compactSession: (f, origin) => this.compactSession(f, origin),
       prewarmSession: (f) => this.prewarmSession(f),
-      calloutTimeouts: { resolve: c.hostCallouts.resolveTimeoutMs, review: c.hostCallouts.reviewTimeoutMs, outbound: c.hostCallouts.outboundTimeoutMs, external: c.hostCallouts.externalTimeoutMs },
+      calloutTimeouts: { resolve: c.hostCallouts.resolveTimeoutMs, review: c.hostCallouts.reviewTimeoutMs, outbound: c.hostCallouts.outboundTimeoutMs, external: c.hostCallouts.externalTimeoutMs, front: c.hostCallouts.frontTimeoutMs },
       moduleFeatures: () => this.modules.features(),
       explain: (id, chain) => this.explain(id, chain),
       testHooks: () => this.testHooks !== undefined,

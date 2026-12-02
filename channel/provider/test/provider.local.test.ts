@@ -314,7 +314,9 @@ if (n === 1) {
     });
 
     const run1 = adapter1.start(ctx1);
-    await waitFor(() => emitted1.some((e) => e.id === 'b1'));
+    await waitFor(
+      () => emitted1.some((e) => e.id === 'b1') && adapter1.store.getState('feed-poller').cursor === 'cursor-2',
+    );
     await adapter1.close();
     await run1;
 

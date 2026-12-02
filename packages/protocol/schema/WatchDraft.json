@@ -13,9 +13,6 @@
     },
     "source": {
       "type": "object",
-      "required": [
-        "channel"
-      ],
       "properties": {
         "channel": {
           "type": "string"
@@ -58,6 +55,49 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "provider": {
+          "type": "string"
+        },
+        "webhook": {
+          "type": "string"
+        },
+        "schedule": {
+          "type": "string"
+        },
+        "agentEvent": {
+          "type": "object",
+          "properties": {
+            "event": {
+              "anyOf": [
+                {
+                  "const": "agent.finished",
+                  "type": "string"
+                },
+                {
+                  "const": "agent.needs_you",
+                  "type": "string"
+                },
+                {
+                  "const": "turn.completed",
+                  "type": "string"
+                },
+                {
+                  "const": "attention.changed",
+                  "type": "string"
+                }
+              ]
+            },
+            "agent": {
+              "type": "string"
+            },
+            "sessionKey": {
+              "type": "string"
+            },
+            "machineId": {
+              "type": "string"
+            }
           }
         }
       }
@@ -122,6 +162,12 @@
           "type": "number"
         }
       }
+    },
+    "once": {
+      "type": "boolean"
+    },
+    "ttlMs": {
+      "type": "number"
     },
     "expiresAt": {
       "type": "number"

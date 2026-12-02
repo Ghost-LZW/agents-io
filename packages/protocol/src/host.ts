@@ -4,7 +4,7 @@ import { ContentBlock, Evidence, OriginEvidence, ReplyRoute, V } from './common.
 import { Body } from './events.js';
 import { Decision, Resolver } from './requests.js';
 import { RunSpec } from './run.js';
-import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind } from './inbound.js';
+import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
 import { WatchAgentEventSource, WatchSourceKind } from './watch.js';
@@ -34,6 +34,14 @@ export const BindingAction = Type.Union([
 ]);
 export type BindingAction = Static<typeof BindingAction>;
 
+/** Causal hop count predicate for `BindingMatch.hop`. */
+export const HopMatch = Type.Object({
+  min: Type.Optional(Type.Integer({ minimum: 0 })),
+  max: Type.Optional(Type.Integer({ minimum: 0 })),
+  eq: Type.Optional(Type.Integer({ minimum: 0 })),
+});
+export type HopMatch = Static<typeof HopMatch>;
+
 /** Fixed match fields; every field set must hold. No regex, OR or time windows. */
 export const BindingMatch = Type.Object({
   channel: Type.Optional(Type.String()),
@@ -56,10 +64,16 @@ export const BindingMatch = Type.Object({
   actionPrefix: Type.Optional(Type.String()),
   /** Include this deployment's own echoes (default false). */
   includeSelf: Type.Optional(Type.Boolean()),
-  /** Custom provider selector (runtime watches / provider inputs). */
+  /** Input's stamped `source.kind` must be in this list; unrecognized values match as `'unknown'`. */
+  sourceKind: Type.Optional(Type.Array(SourceKind)),
+  /** Matches when input's `source.provider === provider`, or `env.channel === 'provider' && env.account === provider` (also used by runtime watches). */
   provider: Type.Optional(Type.String()),
-  /** Webhook endpoint selector (runtime watches / webhook inputs). */
+  /** Matches when input's `source.webhook === webhook`, or `env.channel === 'http-webhook' && (env.account === webhook || env.conversation.id === webhook)` (also used by runtime watches). */
   webhook: Type.Optional(Type.String()),
+  /** Matches when `(input.cause?.chain ?? input.source?.chainId) === chainId`. */
+  chainId: Type.Optional(Type.String()),
+  /** Matches when causal hop `(input.cause?.hop ?? input.source?.hop ?? 0)` satisfies min/max/eq constraints. */
+  hop: Type.Optional(HopMatch),
   /** Schedule id selector (runtime watches / timer firings). */
   schedule: Type.Optional(Type.String()),
   /** Agent lifecycle event selector (runtime watches / agent events). */
@@ -81,6 +95,8 @@ export const SessionScope = Type.Union([
   Type.Literal('per-thread'),
   /** The current topic of a flat conversation (decision 6; `topic.ts`). Threaded conversations keep one session per thread. */
   Type.Literal('topic'),
+  /** Resolve the front-most session dynamically via the host's `front` callout, with fallback. */
+  Type.Literal('front'),
   Type.Object({ key: Type.String() }),
 ]);
 export type SessionScope = Static<typeof SessionScope>;
@@ -93,6 +109,8 @@ export const Binding = Type.Object({
   agent: Type.Optional(Type.String()),
   /** Default `per-conversation`. */
   session: Type.Optional(SessionScope),
+  /** Fallback session scope when `session: "front"` cannot be resolved by the host (cannot itself be `'front'`). */
+  fallbackSession: Type.Optional(SessionScope),
   digest: Type.Optional(Type.Object({ everyMs: Type.Number(), maxItems: Type.Optional(Type.Number()) })),
   /**
    * Opt-in synchronous callout to the host for this rule only (Envoy ext_authz style).
@@ -234,6 +252,31 @@ export const RouteExplanation = Type.Object({
        * afterwards on a rule that matched, when its queue entry was held back and then dropped
        * (`echoOf.late`).
        */
+      /** Extended match criteria that matched on this rule (only present when the rule used them). */
+      matchedCriteria: Type.Optional(
+        Type.Object({
+          sourceKind: Type.Optional(Type.String()),
+          provider: Type.Optional(Type.String()),
+          webhook: Type.Optional(Type.String()),
+          chainId: Type.Optional(Type.String()),
+          hop: Type.Optional(Type.Integer({ minimum: 0 })),
+        }),
+      ),
+      /** Front-session resolution outcome when the rule had `session: "front"`. */
+      front: Type.Optional(
+        Type.Object({
+          outcome: Type.Union([
+            Type.Literal('resolved'),
+            Type.Literal('fallback_no_host'),
+            Type.Literal('fallback_timeout'),
+            Type.Literal('fallback_error'),
+            Type.Literal('fallback_empty'),
+          ]),
+          sessionKey: Type.String(),
+          agent: Type.Optional(Type.String()),
+          reason: Type.Optional(Type.String()),
+        }),
+      ),
       rejected: Type.Optional(Type.Object({ code: Type.String(), message: Type.Optional(Type.String()) })),
     }),
   ),
@@ -737,6 +780,19 @@ export const RouteCallout = Type.Object({
   args: Type.Object({ bindingId: Type.String(), input: InputRecord, envelope: InboundEnvelope }),
 });
 
+/** A `front` callout for a binding with `session: "front"` (feature `session.front`). Answer `{ sessionKey?, agent?, reason? }` or `null`. */
+export const FrontCallout = Type.Object({
+  ...Req('policy'),
+  hook: Type.Literal('front'),
+  args: Type.Object({
+    rule: Type.String(),
+    agent: Type.Optional(Type.String()),
+    input: InputRecord,
+    envelope: InboundEnvelope,
+  }),
+});
+export type FrontCallout = Static<typeof FrontCallout>;
+
 export const RunStatus = Type.Union([
   Type.Literal('completed'),
   /** Cancelled (`run.cancel`, daemon stopping). */
@@ -928,8 +984,19 @@ export type ReviewCalloutAnswer = Static<typeof ReviewCalloutAnswer>;
 export const ContactCalloutAnswer = Type.Object({ verdict: Type.Union([Type.Literal('allow'), Type.Literal('deny')]) });
 export type ContactCalloutAnswer = Static<typeof ContactCalloutAnswer>;
 
+/** The host's answer to a `front` callout (or `null` / empty object to trigger fallback). */
+export const FrontCalloutAnswer = Type.Union([
+  Type.Null(),
+  Type.Object({
+    sessionKey: Type.Optional(Type.String()),
+    agent: Type.Optional(Type.String()),
+    reason: Type.Optional(Type.String()),
+  }),
+]);
+export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
+
 /** `attention.changed` (`AttentionChanged`): only to a host whose hello asked `optIn: ["attention"]`. */
-export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
+export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
 export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put'] as const;
