@@ -1055,9 +1055,19 @@ export class Gateway {
         if (opts?.env) gw().setSessionEnv(key, opts.env);
         if (opts?.disallowedTools !== undefined) gw().setSessionDisallowedTools(key, opts.disallowedTools);
         if (opts?.loopGuardExemptPrincipals !== undefined) gw().setSessionLoopGuardExempt(key, opts.loopGuardExemptPrincipals);
-        if (opts?.reset) {
-          const existing = gw().lanes.get(key);
-          if (existing) await gw().closeLane(key, existing, 'reset');
+        const existing = gw().lanes.get(key);
+        if (existing) {
+          if (opts?.reset) {
+            await gw().closeLane(key, existing, 'reset');
+          } else {
+            const nextFp = gw().moduleLaneFingerprint(key);
+            if (gw().laneModuleFingerprint.get(key) !== nextFp) {
+              const snap = gw().hub.snapshot(key);
+              if (!snap.turn && snap.pendingRequests.length === 0 && snap.queued.length === 0) {
+                await gw().closeLane(key, existing, 'module options updated');
+              }
+            }
+          }
         }
         const lane = await gw().laneAfterClose(key, agent);
         if (opts?.eager) {
@@ -1469,7 +1479,7 @@ export class Gateway {
     });
 
     const externalClients: Array<{ module: string; id: string; level: string; connections: number }> = [];
-    for (const m of this.modules.statuses()) {
+    for (const m of this.modules.status()) {
       const st = m.status as { clients?: unknown; connections?: unknown } | undefined;
       if (!st || !Array.isArray(st.clients)) continue;
       const conns = typeof st.connections === 'number' && Number.isFinite(st.connections) ? Math.max(0, Math.floor(st.connections)) : 0;
@@ -1874,10 +1884,15 @@ export class Gateway {
     const sessionDisallowed = this.moduleSessionDisallowed.get(sessionKey);
     const extraInstr = this.records.flag(`instr:${sessionKey}`);
     const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
-    const wrapAdapter = (a: HarnessAdapter): HarnessAdapter => {
-      let wrapped = !launched && (pinnedCwd || sessionEnv) ? withLaunch(a, pinnedCwd, sessionEnv) : a;
+    const adapterCache = new Map<string, HarnessAdapter>();
+    const wrapAdapter = (name: string): HarnessAdapter => {
+      const cached = adapterCache.get(name);
+      if (cached) return cached;
+      const base = launched ? launched.adapter(name) : this.agentHarness(agent, name);
+      let wrapped = !launched && (pinnedCwd || sessionEnv) ? withLaunch(base, pinnedCwd, sessionEnv) : base;
       if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
       if (sessionDisallowed && sessionDisallowed.length > 0) wrapped = withDisallowedTools(wrapped, sessionDisallowed);
+      adapterCache.set(name, wrapped);
       return wrapped;
     };
     lane = new Lane({
@@ -1888,12 +1903,12 @@ export class Gateway {
         return to && routeKey(to) === key ? to : undefined;
       },
       // A launched session's adapters go through both: the lane uses `harnessFor` whenever it is set.
-      harness: wrapAdapter(launched ? launched.adapter(agent.harness) : this.agentHarness(agent)),
+      harness: wrapAdapter(agent.harness),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
       harnessFor: (name: string) =>
         this.takeovers.get(sessionKey)?.instance === name
           ? this.takeovers.get(sessionKey)!.takeover.harness
-          : wrapAdapter(launched ? launched.adapter(name) : this.agentHarness(agent, name)),
+          : wrapAdapter(name),
       resumeFor: (id) => this.nativeIdOf(sessionKey, id),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
@@ -1914,6 +1929,7 @@ export class Gateway {
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
+    this.laneModuleFingerprint.set(sessionKey, this.moduleLaneFingerprint(sessionKey));
     this.laneInfo.set(sessionKey, { agent, ...(agent.configured ? { cwd } : {}) });
     if (launched) this.launched.set(sessionKey, launched);
     for (const ch of this.channels) this.compose(sessionKey, ch);
@@ -2399,12 +2415,21 @@ export class Gateway {
 
   /** Lane options every session gets: the loop guard (`policy.loopGuard`) and the cause index. */
   private causeHooks(sessionKey?: string): Pick<LaneOptions, 'loopGuard' | 'onLoopGuard' | 'onCause'> {
-    const exempt = sessionKey ? this.moduleSessionExempt.get(sessionKey) : undefined;
     const base = this.o.config.policy.loopGuard;
-    const loopGuard =
-      exempt && exempt.length > 0 && base !== false
-        ? { ...base, exemptPrincipals: [...new Set([...(base?.exemptPrincipals ?? []), ...exempt])] }
-        : base;
+    const baseExempt = typeof base.exemptPrincipals === 'function' ? undefined : base.exemptPrincipals;
+    const baseGetter = typeof base.exemptPrincipals === 'function' ? base.exemptPrincipals : undefined;
+    const loopGuard = sessionKey
+      ? {
+          ...base,
+          exemptPrincipals: () => {
+            const dyn = this.moduleSessionExempt.get(sessionKey);
+            const fromBase = baseGetter ? baseGetter() : baseExempt;
+            if (!dyn?.length) return fromBase;
+            if (!fromBase?.length) return dyn;
+            return [...new Set([...fromBase, ...dyn])];
+          },
+        }
+      : base;
     return {
       loopGuard,
       onCause: ({ sessionKey: sk, input }) => this.records.putCause(causeRecord(sk, input)),
@@ -3473,6 +3498,7 @@ ${a.summary}` }],
       }
     }
     this.lanes.delete(sessionKey);
+    this.laneModuleFingerprint.delete(sessionKey);
     this.laneInfo.delete(sessionKey);
     const launched = this.launched.get(sessionKey);
     this.launched.delete(sessionKey);
@@ -4565,6 +4591,16 @@ ${a.summary}` }],
   private readonly moduleSessionEnv = new Map<string, Record<string, string>>();
   private readonly moduleSessionDisallowed = new Map<string, readonly string[]>();
   private readonly moduleSessionExempt = new Map<string, readonly string[]>();
+  private readonly laneModuleFingerprint = new Map<string, string>();
+
+  /** Stable snapshot of per-session module lane options used to detect when an existing idle lane must be rebuilt. */
+  private moduleLaneFingerprint(key: string): string {
+    const cwd = this.records.flag(`cwd:${key}`) ?? '';
+    const env = this.moduleSessionEnv.get(key);
+    const envEntries = env ? Object.keys(env).sort().map((k) => [k, env[k]]) : [];
+    const disallowed = this.moduleSessionDisallowed.get(key) ?? [];
+    return JSON.stringify({ cwd, env: envEntries, disallowed });
+  }
 
   /** Store per-session native disallowed tool rules (e.g. Claude Code `--disallowedTools`) in memory. */
   private setSessionDisallowedTools(key: string, rules: readonly string[]): void {

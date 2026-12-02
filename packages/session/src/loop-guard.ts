@@ -46,8 +46,9 @@ export interface LoopGuardOptions {
   /**
    * Peer principal IDs exempt from the same-pair turn limit when carrying no agent cause chain
    * (e.g. a human-backed local runtime bridge where each message is a person typing).
+   * May be a static list or a live getter queried at check time.
    */
-  exemptPrincipals?: readonly string[];
+  exemptPrincipals?: readonly string[] | (() => readonly string[] | undefined);
 }
 
 export const LOOP_GUARD_DEFAULTS = { maxHops: 8, pair: { maxTurns: 10, windowMs: 15 * 60_000 }, mode: 'enforce' } as const;
@@ -78,7 +79,8 @@ export class LoopGuard {
   private readonly maxHops: number;
   private readonly maxTurns: number;
   private readonly windowMs: number;
-  private readonly exemptPrincipals: ReadonlySet<string>;
+  private readonly exemptStatic: ReadonlySet<string>;
+  private readonly exemptGetter: (() => readonly string[] | undefined) | undefined;
   private pairs = new Map<string, PairEntry>();
   private observed = { total: 0, hops: 0, pair: 0 };
 
@@ -90,7 +92,19 @@ export class LoopGuard {
     this.maxHops = Math.max(1, o.maxHops ?? LOOP_GUARD_DEFAULTS.maxHops);
     this.maxTurns = Math.max(1, o.pair?.maxTurns ?? LOOP_GUARD_DEFAULTS.pair.maxTurns);
     this.windowMs = Math.max(1, o.pair?.windowMs ?? LOOP_GUARD_DEFAULTS.pair.windowMs);
-    this.exemptPrincipals = new Set(o.exemptPrincipals ?? []);
+    if (typeof o.exemptPrincipals === 'function') {
+      this.exemptStatic = new Set();
+      this.exemptGetter = o.exemptPrincipals;
+    } else {
+      this.exemptStatic = new Set(o.exemptPrincipals ?? []);
+      this.exemptGetter = undefined;
+    }
+  }
+
+  private isExemptPrincipal(principalId: string): boolean {
+    if (this.exemptStatic.has(principalId)) return true;
+    const dynamic = this.exemptGetter?.();
+    return dynamic !== undefined && dynamic.includes(principalId);
   }
 
   /** Current mode and observe-mode counters. */
@@ -110,7 +124,7 @@ export class LoopGuard {
    */
   check(input: InputRecord, o: { delegation?: boolean } = {}): LoopGuardTrip | undefined {
     const principalId = input.origin.principal?.id;
-    if (principalId && this.exemptPrincipals.has(principalId) && !o.delegation && input.cause === undefined) {
+    if (principalId && this.isExemptPrincipal(principalId) && !o.delegation && input.cause === undefined) {
       return undefined;
     }
     if (!countsAsAgent(input) && !o.delegation) {

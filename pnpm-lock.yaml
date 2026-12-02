@@ -384,6 +384,9 @@ importers:
         specifier: ^0.34.0
         version: 0.34.52
     devDependencies:
+      '@agents-io/session':
+        specifier: workspace:*
+        version: link:../session
       '@agents-io/testkit':
         specifier: workspace:*
         version: link:../testkit
