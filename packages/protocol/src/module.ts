@@ -4,7 +4,7 @@ import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
-import type { Audience, Level, SessionEvent } from './events.js';
+import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
@@ -337,7 +337,7 @@ export interface ModuleHooks {
    * Synchronous and quick; a throw is the policy's error (the lane denies the request). Served
    * from when the daemon runs to the end. The stranger approval: a guest's turn asks the owner.
    */
-  resolver?(ctx: TurnContext): Resolver | undefined;
+  resolver?(ctx: TurnContext, req?: BodyOf<'request.opened'>): Resolver | undefined;
   /**
    * The run of a session's next turn, over what the agent's policy planned. (What the owner set
    * for a session, a preset too, is the kernel's to apply: `KernelContext.runConfig`.)
@@ -918,8 +918,13 @@ export interface KernelContext {
   readonly lanes: {
     /** A lane is open for the session. */
     has(sessionKey: string): boolean;
-    /** Open the session's lane (with this agent, for a new session). */
-    open(sessionKey: string, agent?: string): Promise<void>;
+    /** Open the session's lane (with this agent, and optional workspace cwd, for a new session). */
+    open(sessionKey: string, agent?: string, opts?: { cwd?: string }): Promise<void>;
+    /**
+     * Set or clear authoritative per-session instructions (`HarnessOpenArgs.instructions`) on an
+     * idle session; throws an error with `code: 'busy'` when a turn or pending request is active.
+     */
+    setInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
     /**
      * A client command (input, interrupt, resolve, …) to a session, as from `origin`: a peer's, as
      * for `input` (any other origin rejects); the policy decides as for any client.

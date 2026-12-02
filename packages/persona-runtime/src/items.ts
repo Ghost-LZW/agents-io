@@ -32,10 +32,11 @@ export interface ItemsQueryParams {
 export interface ItemsPage {
   items: RuntimeItem[];
   history: string;
-  from_seq: number;
+  from_seq?: number;
   to_seq: number;
-  more_before?: boolean;
+  has_more?: boolean;
   more_after?: boolean;
+  more?: boolean;
 }
 
 const TOOL_MAP: Record<string, string> = {
@@ -115,17 +116,19 @@ export function pageItems(
       history: meta.history,
       from_seq: after,
       to_seq: toSeq,
+      has_more: false,
       ...(moreAfter ? { more_after: true } : {}),
     };
   }
 
-  if (typeof params.from_seq === 'number' && typeof params.through_seq === 'number') {
-    slice = all.filter((i) => i.seq > params.from_seq! && i.seq <= params.through_seq!);
+  if (typeof params.through_seq === 'number' && params.through_seq > 0) {
+    const from = typeof params.from_seq === 'number' ? params.from_seq : 1;
+    slice = all.filter((i) => i.seq >= from && i.seq <= params.through_seq!);
     return {
       items: slice.map(lightItem),
       history: meta.history,
-      from_seq: params.from_seq,
-      to_seq: slice.length > 0 ? slice[slice.length - 1]!.seq : params.through_seq,
+      to_seq: slice.length > 0 ? slice[slice.length - 1]!.seq : meta.toSeq,
+      more: false,
     };
   }
 
@@ -158,14 +161,12 @@ export function pageItems(
     }
   }
 
-  const fromSeq = slice.length > 0 ? Math.max(0, slice[0]!.seq - 1) : 0;
   const toSeq = slice.length > 0 ? slice[slice.length - 1]!.seq : meta.toSeq;
   return {
     items: slice.map(lightItem),
     history: meta.history,
-    from_seq: fromSeq,
     to_seq: toSeq,
-    ...(moreBefore ? { more_before: true } : {}),
+    has_more: moreBefore,
   };
 }
 
@@ -177,17 +178,50 @@ function itemToolName(item: ItemSummary): string {
   return appToolName(item.title || item.type);
 }
 
+/** Strip hidden `<persona-context>...</persona-context>` wrapper from persisted user inputs when replaying. */
+function stripPersonaContext(text: string): string {
+  return text.replace(/^<persona-context>\n[\s\S]*?<\/persona-context>\s*/u, '');
+}
+
 /**
  * Translate a persisted agents-io `SessionEvent` into zero or more Persona runtime items.
  * Context blocks injected for the model (like `<persona-context>`) are never turned into visible chat items.
+ * Pass `includeUserInputs: true` when replaying a durable session log after a restart.
  */
 export function mapSessionEventToItems(
   ev: SessionEvent,
   nextSeq: () => number,
+  opts: { includeUserInputs?: boolean } = {},
 ): RuntimeItem[] {
   const ts = new Date(ev.ts).toISOString();
   const b = ev.body;
   switch (b.t) {
+    case 'input.admitted': {
+      if (!opts.includeUserInputs || !b.input) return [];
+      const texts = b.input.content
+        .filter((c): c is Extract<typeof c, { type: 'text' }> => c.type === 'text')
+        .map((c) => stripPersonaContext(c.text))
+        .filter((t) => t.length > 0);
+      const text = texts.join('\n').trim();
+      const hasImages = b.input.content.some((c) => c.type === 'image');
+      if (!text && !hasImages) return [];
+      const clientMsgId =
+        typeof b.input.channelContext?.clientMsgId === 'string' && b.input.channelContext.clientMsgId
+          ? b.input.channelContext.clientMsgId
+          : undefined;
+      const seq = nextSeq();
+      return [
+        {
+          id: `${seq}#0`,
+          seq,
+          ts,
+          role: 'user',
+          kind: 'text',
+          text: text || '[image]',
+          ...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
+        },
+      ];
+    }
     case 'text.snapshot': {
       if (!b.text) return [];
       const seq = nextSeq();

@@ -3,6 +3,7 @@ import type {
   AdminModule,
   AdminSession,
   AdminStatus,
+  BodyOf,
   ChannelAdapter,
   ClientCommand,
   ExternalCalloutAnswer,
@@ -689,11 +690,11 @@ export class ModuleHost {
    * registration order, that gives a resolver; undefined when none does. A hook that throws, or
    * answers something that is no resolver, throws (the policy's error: the lane denies the request).
    */
-  resolver(ctx: TurnContext): Resolver | undefined {
+  resolver(ctx: TurnContext, req?: BodyOf<'request.opened'>): Resolver | undefined {
     for (const m of this.active()) {
       const hook = m.instance!.hooks?.resolver;
       if (!hook) continue;
-      const r: unknown = hook(ctx);
+      const r: unknown = hook(ctx, req);
       if (r === undefined || r === null) continue;
       if (!Value.Check(ResolverSchema, r)) throw new Error(`module ${m.r.manifest.id}: resolver answered no Resolver`);
       return r as Resolver;
@@ -1019,7 +1020,8 @@ export interface KernelBackend {
   setConversationAgent(conversation: string, agent: string): void;
   record(e: RouteExplanation & { at: number }): void;
   hasLane(sessionKey: string): boolean;
-  openLane(sessionKey: string, agent: string | undefined): Promise<void>;
+  openLane(sessionKey: string, agent: string | undefined, opts?: { cwd?: string }): Promise<void>;
+  setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */
   laneInput(sessionKey: string, input: InputRecord, mode: 'queue' | 'steer' | 'interrupt'): Promise<KernelInputResult>;
@@ -1163,7 +1165,12 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
     },
     lanes: {
       has: (sessionKey) => live().hasLane(sessionKey),
-      open: (sessionKey, agent) => live().openLane(sessionKey, agent),
+      open: (sessionKey, agent, opts) => live().openLane(sessionKey, agent, opts),
+      setInstructions: async (sessionKey, instructions) => {
+        const fn = live().setSessionInstructions;
+        if (!fn) throw Object.assign(new Error('per-session instructions are not supported by this kernel'), { code: 'unsupported' });
+        await fn(text(sessionKey, 'lanes.setInstructions: sessionKey'), instructions === null ? null : String(instructions));
+      },
       command: async (cmd, origin) => {
         // As lanes.input: a module acts in a session only as a peer, never as a person, a host, the kernel or an owner.
         const refused = peerRefusal(origin, live().owner().principals);

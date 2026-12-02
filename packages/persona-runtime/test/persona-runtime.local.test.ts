@@ -6,7 +6,12 @@ import type { ClientCommand, Decision, KernelContext, KernelSubscription, Origin
 import {
   Peer,
   PERSONA_RUNTIME_PRINCIPAL_ID,
+  RpcError,
   createAgentsIoPersonaRuntime,
+  defaultSocketPath,
+  isInsideDir,
+  matchShellGateTool,
+  pageItems,
   personaRuntimeModule,
   type AgentsIoRuntimeBackend,
   type HubTool,
@@ -198,7 +203,7 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(runtime.assistantPid('asst-1', process.pid)).toBe(false);
 
     // 3. Watch the session and send an assistant message with hidden <persona-context> and client_msg_id.
-    await node.peer!.call('session.watch', { session_id: 'asst-1', after_seq: 0 });
+    await node.peer!.call('session.watch', { session_id: 'asst-1' });
     await node.peer!.call('session.send', {
       session_id: 'asst-1',
       text: 'Check the build',
@@ -380,7 +385,7 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     expect(r2.queued).toBe(true);
 
-    // Emit a large tool output (> 4KB) while unwatched, then watch with after_seq=0 -> backfills clipped item, session.item returns full text.
+    // Emit a large tool output (> 4KB) while unwatched, then watch with since_seq=1 -> backfills clipped item, session.item returns full text.
     const bigOutput = 'A'.repeat(6000);
     driver.handleSessionEvent(sk, {
       v: 1,
@@ -391,12 +396,29 @@ describe('PersonaRuntime with caps.assistant', () => {
       body: { t: 'item.completed', turnId: 't1', item: { itemId: 'big1', type: 'command', title: 'cat', status: 'completed', result: { ok: true, preview: bigOutput } } },
     });
 
-    await node.peer!.call('session.watch', { session_id: 'asst-2', after_seq: 0 });
+    await node.peer!.call('session.watch', { session_id: 'asst-2', since_seq: 1 });
     const backfill = await until(() => node.last('session.items'));
     const backItems = backfill.items as Array<{ id: string; kind: string; text: string; full_size?: number }>;
     const toolRes = backItems.find((i) => i.kind === 'tool_result')!;
     expect(toolRes.full_size).toBe(6000);
     expect(toolRes.text.length).toBeLessThan(6000);
+
+    // Verify backward pagination uses has_more (no more_before, no from_seq) and inclusive from_seq+through_seq sets more:false.
+    const pageBack = await node.peer!.call<Record<string, unknown>>('session.items', {
+      session_id: 'asst-2',
+      limit: 2,
+    });
+    expect(pageBack.has_more).toBe(true);
+    expect('more_before' in pageBack).toBe(false);
+    expect('from_seq' in pageBack).toBe(false);
+
+    const rangePage = await node.peer!.call<{ items: Array<{ seq: number }>; more?: boolean }>('session.items', {
+      session_id: 'asst-2',
+      from_seq: 1,
+      through_seq: 2,
+    });
+    expect(rangePage.more).toBe(false);
+    expect(rangePage.items.map((i) => i.seq)).toEqual([1, 2]);
 
     const full = await node.peer!.call<{ id: string; text: string }>('session.item', {
       session_id: 'asst-2',
@@ -453,7 +475,7 @@ describe('PersonaRuntime with caps.assistant', () => {
     const node = await startFakeNode();
     cleanups.push(() => node.close());
 
-    const openedLanes: Array<{ sessionKey: string; agent?: string }> = [];
+    const openedLanes: Array<{ sessionKey: string; agent?: string; opts?: { cwd?: string } }> = [];
     const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
     const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
 
@@ -500,8 +522,8 @@ describe('PersonaRuntime with caps.assistant', () => {
       subscribe: (sessionKey: string) => makeSub(sessionKey),
       lanes: {
         has: (sk: string) => openedLanes.some((l) => l.sessionKey === sk),
-        open: async (sessionKey: string, agent?: string) => {
-          openedLanes.push({ sessionKey, agent });
+        open: async (sessionKey: string, agent?: string, opts?: { cwd?: string }) => {
+          openedLanes.push({ sessionKey, agent, opts });
         },
         command: async (cmd: ClientCommand, origin: Origin) => {
           commands.push({ cmd, origin });
@@ -541,7 +563,7 @@ describe('PersonaRuntime with caps.assistant', () => {
       cwd: '/tmp/assistant',
       assistant: true,
     });
-    expect(openedLanes).toEqual([{ sessionKey: 'persona-rt:mod-1', agent: 'brain' }]);
+    expect(openedLanes).toEqual([{ sessionKey: 'persona-rt:mod-1', agent: 'brain', opts: { cwd: '/tmp/assistant' } }]);
     const sub = subscribers.get('persona-rt:mod-1')!;
     expect(sub).toBeDefined();
 
@@ -594,5 +616,322 @@ describe('PersonaRuntime with caps.assistant', () => {
 
     await inst.stop!();
     expect(sub.closed).toBe(true);
+  });
+
+  it('handles real interrupt settling, input refusals, restart recovery, mode/memory_dir/images/MCP tools, shell gate, supervision policy, ask retry, and socket env', async () => {
+    // 1. defaultSocketPath honors PERSONA_RUNTIME_SOCKET > PERSONA_HOME > ~/.persona.
+    expect(defaultSocketPath({ PERSONA_RUNTIME_SOCKET: '/custom/r.sock', PERSONA_HOME: '/ignored' })).toBe('/custom/r.sock');
+    expect(defaultSocketPath({ PERSONA_HOME: '/srv/persona' })).toBe('/srv/persona/runtime.sock');
+    expect(defaultSocketPath({})).toMatch(/\.persona\/runtime\.sock$/);
+
+    // 2. Helper unit checks: matchShellGateTool & isInsideDir & pageItems.
+    const gateTools: HubTool[] = [
+      { name: 'lark_send', description: 'Send via Lark', shell: { command: 'lark-cli', path: '/opt/skills/lark.sh' } },
+    ];
+    expect(matchShellGateTool('lark-cli send hi', gateTools)?.tool.name).toBe('lark_send');
+    expect(matchShellGateTool('bash /opt/skills/lark.sh --help', gateTools)?.tool.name).toBe('lark_send');
+    expect(matchShellGateTool('git status', gateTools)).toBeUndefined();
+    expect(isInsideDir('/tmp/mem/notes.md', '/tmp/mem', '/tmp/work')).toBe(true);
+    expect(isInsideDir('../etc/passwd', '/tmp/mem', '/tmp/mem')).toBe(false);
+    expect(pageItems([], { from_seq: 1, through_seq: 5 }, { history: 'h', toSeq: 0 }).more).toBe(false);
+
+    // 3. Full personaRuntimeModule test with persistent records, events log, blobs, runConfig, setInstructions, and MCP tools.
+    const node = await startFakeNode({
+      tools: [
+        { name: 'ask_user', description: 'Ask user on phone' },
+        { name: 'lark_send', description: 'Gated Lark send', shell: { command: 'lark-cli' } },
+      ],
+    });
+    cleanups.push(() => node.close());
+
+    const records = new Map<string, string>();
+    const eventLogs = new Map<string, SessionEvent[]>();
+    const blobs: Array<{ mime: string; size: number }> = [];
+    const runConfigs: Array<{ sessionKey: string; o: unknown }> = [];
+    const instructionsMap = new Map<string, string | null>();
+    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
+    let nextInputResult: { ok: true; disposition?: 'new_turn' | 'queued' | 'observe_only' } | { ok: false; reason: string } = { ok: true, disposition: 'new_turn' };
+    let lastInputBlocks: unknown[] = [];
+
+    const makeKernel = (): KernelContext =>
+      ({
+        id: 'persona-runtime',
+        log: () => {},
+        events: (sk: string) => [...(eventLogs.get(sk) ?? [])],
+        head: (sk: string) => eventLogs.get(sk)?.length ?? 0,
+        subscribe: (sessionKey: string): KernelSubscription => {
+          const queue: SessionEvent[] = [];
+          let wake: (() => void) | undefined;
+          const ctrl = {
+            closed: false,
+            push(ev: SessionEvent) {
+              const log = eventLogs.get(sessionKey) ?? [];
+              log.push(ev);
+              eventLogs.set(sessionKey, log);
+              queue.push(ev);
+              const w = wake;
+              wake = undefined;
+              w?.();
+            },
+          };
+          subscribers.set(sessionKey, ctrl);
+          return {
+            dropped: 0,
+            close() {
+              ctrl.closed = true;
+              const w = wake;
+              wake = undefined;
+              w?.();
+            },
+            async *[Symbol.asyncIterator]() {
+              while (!ctrl.closed || queue.length > 0) {
+                if (queue.length > 0) {
+                  yield queue.shift()!;
+                  continue;
+                }
+                await new Promise<void>((r) => {
+                  wake = r;
+                });
+              }
+            },
+          };
+        },
+        lanes: {
+          has: () => true,
+          open: async () => {},
+          setInstructions: async (sk: string, instr: string | null) => {
+            instructionsMap.set(sk, instr);
+          },
+          command: async (cmd: ClientCommand) => {
+            if (cmd.type === 'interrupt') {
+              // Emit turn.interrupted asynchronously so interrupt() must actually wait for it!
+              setTimeout(() => {
+                subscribers.get(cmd.sessionKey)?.push({
+                  v: 1,
+                  sessionKey: cmd.sessionKey,
+                  generation: 1,
+                  seq: (eventLogs.get(cmd.sessionKey)?.length ?? 0) + 1,
+                  ts: Date.now(),
+                  body: { t: 'turn.interrupted', turnId: 't-int', reason: 'user' },
+                } as SessionEvent);
+              }, 15);
+              return { ok: true as const, value: {} };
+            }
+            return { ok: true as const, value: {} };
+          },
+          input: async (sk: string, input: { content: unknown[]; channelContext?: Record<string, unknown> }) => {
+            lastInputBlocks = input.content;
+            if (nextInputResult.ok && nextInputResult.disposition !== 'observe_only') {
+              const log = eventLogs.get(sk) ?? [];
+              log.push({
+                v: 1,
+                sessionKey: sk,
+                generation: 1,
+                seq: log.length + 1,
+                ts: Date.now(),
+                body: { t: 'input.admitted', inputId: 'in-1', disposition: nextInputResult.disposition ?? 'new_turn', input },
+              } as unknown as SessionEvent);
+              eventLogs.set(sk, log);
+            }
+            return nextInputResult;
+          },
+        },
+        records: {
+          get: (k: string) => records.get(k),
+          set: (k: string, v: string | undefined) => {
+            if (v === undefined) records.delete(k);
+            else records.set(k, v);
+          },
+        },
+        blobs: {
+          put: async (bytes: Uint8Array, meta: { mime: string }) => {
+            blobs.push({ mime: meta.mime, size: bytes.byteLength });
+            return `sha256:img-${blobs.length}`;
+          },
+        },
+        runConfig: {
+          get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
+          set: (sessionKey: string, o: unknown) => {
+            runConfigs.push({ sessionKey, o });
+          },
+          presets: () => [],
+          offering: () => [],
+        },
+      }) as unknown as KernelContext;
+
+    const cfg = personaRuntimeModule.config!.resolve(
+      { socketPath: node.socketPath },
+      { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
+    );
+
+    const inst = await personaRuntimeModule.setup(makeKernel(), cfg);
+    await inst.start!();
+    cleanups.push(async () => {
+      await inst.stop?.();
+    });
+    await node.ready;
+
+    // Declares caps.supervision_policy when kernel supports setInstructions.
+    expect((node.hello?.caps as Record<string, boolean>)?.supervision_policy).toBe(true);
+    await until(() => inst.offeredTools?.().length === 2);
+
+    // Start session with plan mode, memory_dir, and supervision_instructions.
+    await node.peer!.call('session.start', {
+      session_id: 'sup-1',
+      cwd: '/tmp/work',
+      assistant: true,
+      mode: 'plan',
+      memory_dir: '/tmp/mem',
+      supervision_instructions: 'Always verify tests.',
+    });
+    expect(instructionsMap.get('persona-rt:sup-1')).toBe('Always verify tests.');
+    expect(runConfigs.some((r) => r.sessionKey === 'persona-rt:sup-1' && (r.o as { mode?: string }).mode === 'plan')).toBe(true);
+
+    // Resolver checks: shell gate blocked, plan mode blocks writes, memory_dir auto-allowed outside plan mode.
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r1', kind: 'tool_approval', title: 'Bash', inputPreview: 'lark-cli send hi', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r2', kind: 'file_change', title: 'Edit', inputPreview: '/tmp/work/a.ts', risk: { writes: true }, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+
+    // Switch to default mode and send an image + text!
+    const pngBase64 = Buffer.from('fake-png-bytes').toString('base64');
+    await node.peer!.call('session.send', {
+      session_id: 'sup-1',
+      text: 'Look at this',
+      images: [{ mime: 'image/png', data: pngBase64 }],
+      mode: 'default',
+    });
+    expect(blobs).toEqual([{ mime: 'image/png', size: 14 }]);
+    expect(lastInputBlocks.some((b) => (b as { type?: string; ref?: string }).type === 'image' && (b as { ref?: string }).ref === 'sha256:img-1')).toBe(true);
+
+    // Now outside plan mode, memory_dir edits are auto-allowed.
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt:sup-1' } as never,
+        { requestId: 'r3', kind: 'file_change', title: 'Edit', inputPreview: '/tmp/mem/todo.md', risk: { writes: true }, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toEqual({ kind: 'auto', decision: { kind: 'allow_once' } });
+
+    // Changing supervision_instructions while busy MUST be refused with code 'busy'.
+    await expect(
+      node.peer!.call('session.send', {
+        session_id: 'sup-1',
+        text: 'Try change policy while busy',
+        supervision_instructions: 'Different policy',
+      }),
+    ).rejects.toMatchObject({ code: 'busy' });
+
+    // Real interrupt waits for turn.interrupted before returning settled: true!
+    const intRes = await node.peer!.call<{ ok: boolean; settled?: boolean }>('session.interrupt', { session_id: 'sup-1' });
+    expect(intRes).toEqual({ ok: true, settled: true });
+
+    // Clearing supervision_instructions with "" clears authoritative policy once idle.
+    await node.peer!.call('session.send', {
+      session_id: 'sup-1',
+      text: 'Now idle',
+      supervision_instructions: '',
+    });
+    expect(instructionsMap.get('persona-rt:sup-1')).toBeNull();
+    subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: (eventLogs.get('persona-rt:sup-1')?.length ?? 0) + 1,
+      ts: Date.now(),
+      body: { t: 'text.snapshot', turnId: 't2', text: 'Persisted reply', final: true },
+    } as SessionEvent);
+    subscribers.get('persona-rt:sup-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt:sup-1',
+      generation: 1,
+      seq: (eventLogs.get('persona-rt:sup-1')?.length ?? 0) + 1,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't2', status: 'completed' },
+    } as SessionEvent);
+
+    // MCP tool call routes through runtime.callTool with assistant: true.
+    const toolList = (await inst.tools!.persona_assistant_tools!({ sessionKey: 'persona-rt:sup-1', args: {} })) as { tools: Array<{ name: string }> };
+    expect(toolList.tools.map((t) => t.name)).toContain('ask_user');
+    await inst.tools!.persona_assistant_call!({ sessionKey: 'persona-rt:sup-1', args: { name: 'ask_user', args: { prompt: 'ok?' } } });
+    expect(node.mcpCalls.some((c) => c.name === 'ask_user' && c.assistant === true)).toBe(true);
+
+    // Refused / observe_only input returns RpcError with delivered: 'none' and does NOT stick busy.
+    nextInputResult = { ok: false, reason: 'rate_limited' };
+    await expect(node.peer!.call('session.send', { session_id: 'sup-1', text: 'Blocked' })).rejects.toMatchObject({
+      code: 'input_refused',
+      data: { delivered: 'none' },
+    });
+    nextInputResult = { ok: true, disposition: 'observe_only' };
+    await expect(node.peer!.call('session.send', { session_id: 'sup-1', text: 'Observe only' })).rejects.toMatchObject({
+      code: 'observe_only',
+      data: { delivered: 'none' },
+    });
+    nextInputResult = { ok: true, disposition: 'new_turn' };
+
+    // Simulate daemon restart: stop old instance, start fresh instance over the same records + eventLogs!
+    const oldPeer = node.peer;
+    await inst.stop!();
+    node.events.length = 0;
+    const inst2 = await personaRuntimeModule.setup(makeKernel(), cfg);
+    await inst2.start!();
+    cleanups.push(async () => {
+      await inst2.stop?.();
+    });
+    await until(() => {
+      if (!node.peer || node.peer === oldPeer || node.peer.isClosed) return false;
+      const rows = node.last('runtime.sessions')?.sessions as Array<{ session_id: string }> | undefined;
+      return rows?.some((r) => r.session_id === 'sup-1');
+    });
+    const rehydrated = await node.peer!.call<{ items: Array<{ text?: string }> }>('session.items', { session_id: 'sup-1' });
+    expect(rehydrated.items.some((i) => i.text === 'Persisted reply')).toBe(true);
+    await inst2.stop!();
+  });
+
+  it('retries resumable interaction cards on node_gone before succeeding', async () => {
+    const node = await startFakeNode();
+    cleanups.push(() => node.close());
+
+    let attempts = 0;
+    node.resolveInteraction = () => {
+      attempts++;
+      if (attempts === 1) throw new RpcError('no hub connected', 'node_gone');
+      return { allow: true };
+    };
+
+    const resolved: Decision[] = [];
+    const { runtime, driver } = createAgentsIoPersonaRuntime(
+      {
+        async sendInput() {},
+        async interrupt() { return { settled: true }; },
+        async resolveRequest(_sk, _rid, dec) { resolved.push(dec); },
+      },
+      { socketPath: node.socketPath, askRetryMs: 20, askResumeWaitMs: 2000 },
+    );
+    runtime.start();
+    cleanups.push(async () => runtime.stop());
+    await node.ready;
+
+    await node.peer!.call('session.start', { session_id: 'retry-1', cwd: '/tmp/a', assistant: true });
+    driver.handleSessionEvent('persona-rt:retry-1', {
+      v: 1,
+      sessionKey: 'persona-rt:retry-1',
+      generation: 1,
+      seq: 1,
+      ts: Date.now(),
+      body: { t: 'request.opened', requestId: 'req-retry', kind: 'tool_approval', title: 'Retry me', risk: {}, allowedDecisions: ['allow_once'], allowAlways: false, defaultDeny: true },
+    } as SessionEvent);
+
+    await until(() => resolved.length === 1);
+    expect(attempts).toBe(2);
+    expect(node.asked[0]!.id).toBe(node.asked[1]!.id);
+    expect(resolved[0]).toEqual({ kind: 'allow_once' });
   });
 });

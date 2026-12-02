@@ -672,7 +672,7 @@ export class Gateway {
       // The router's identity maps (the owners config; a host's map once one is pushed).
       identify: async (a) => router.identify(a),
       // The modules' resolvers first (the stranger approval: a guest's turn asks the owner, in their chat, decision 15).
-      resolve: async (req, ctx, extra) => modules.resolver(ctx) ?? base.resolve(req, ctx, extra),
+      resolve: async (req, ctx, extra) => modules.resolver(ctx, req) ?? base.resolve(req, ctx, extra),
       // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
       control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
       watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
@@ -1047,9 +1047,11 @@ export class Gateway {
       setConversationAgent: (conversation, agent) => gw().router.setConversationAgent(conversation, agent),
       record: (e) => gw().router.record(e),
       hasLane: (key) => gw().lanes.has(key),
-      openLane: async (key, agent) => {
+      openLane: async (key, agent, opts) => {
+        if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         await gw().laneAfterClose(key, agent);
       },
+      setSessionInstructions: async (key, instructions) => gw().setSessionInstructions(key, instructions),
       command: (cmd, origin) => gw().command(cmd, origin),
       laneInput: async (key, input, mode) => {
         const lane = gw().lanes.get(key) ?? (await gw().laneAfterClose(key));
@@ -1782,7 +1784,14 @@ export class Gateway {
     const c = this.o.config;
     const pinned = agent.configured ? this.records.launchOf(sessionKey) : undefined;
     const launched = pinned ? this.launchAdapters(agent, pinned) : undefined;
-    const cwd = pinned?.cwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
+    const pinnedCwd = this.records.flag(`cwd:${sessionKey}`);
+    const extraInstr = this.records.flag(`instr:${sessionKey}`);
+    const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
+    const wrapAdapter = (a: HarnessAdapter): HarnessAdapter => {
+      let wrapped = !launched && pinnedCwd ? withLaunch(a, pinnedCwd, undefined) : a;
+      if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
+      return wrapped;
+    };
     lane = new Lane({
       sessionKey,
       // A request asked of the owner (a guest's turn, decision 15) gets its card in the owner's chat.
@@ -1791,14 +1800,12 @@ export class Gateway {
         return to && routeKey(to) === key ? to : undefined;
       },
       // A launched session's adapters go through both: the lane uses `harnessFor` whenever it is set.
-      harness: launched ? launched.adapter(agent.harness) : this.agentHarness(agent),
+      harness: wrapAdapter(launched ? launched.adapter(agent.harness) : this.agentHarness(agent)),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
       harnessFor: (name: string) =>
         this.takeovers.get(sessionKey)?.instance === name
           ? this.takeovers.get(sessionKey)!.takeover.harness
-          : launched
-            ? launched.adapter(name)
-            : this.agentHarness(agent, name),
+          : wrapAdapter(launched ? launched.adapter(name) : this.agentHarness(agent, name)),
       resumeFor: (id) => this.nativeIdOf(sessionKey, id),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
@@ -4460,6 +4467,33 @@ ${a.summary}` }],
     };
   }
 
+  /** Pin a per-session working directory for a feature module lane if none is pinned yet. */
+  private pinSessionCwd(key: string, cwd: string): void {
+    if (!this.records.flag(`cwd:${key}`)) {
+      this.records.setFlag(`cwd:${key}`, cwd);
+    }
+  }
+
+  /**
+   * Set or clear authoritative per-session instructions (`HarnessOpenArgs.instructions`) on an
+   * idle session. Refuses with `code: 'busy'` when a turn, queued input, or pending request is active;
+   * closes any open idle lane so the next turn re-opens the harness with the updated instructions.
+   */
+  private async setSessionInstructions(key: string, instructions: string | null): Promise<void> {
+    const snap = this.hub.snapshot(key);
+    if (snap.turn || snap.pendingRequests.length > 0 || snap.queued.length > 0) {
+      throw Object.assign(new Error(`session ${key} is busy`), { code: 'busy' });
+    }
+    const next = instructions && instructions.length > 0 ? instructions : undefined;
+    const prev = this.records.flag(`instr:${key}`);
+    if (prev === next) return;
+    this.records.setFlag(`instr:${key}`, next);
+    const lane = this.lanes.get(key);
+    if (lane) {
+      await this.closeLane(key, lane, 'instructions updated');
+    }
+  }
+
   /** Set (a value) or clear (`null`) what is set for a session's next turns (`KernelContext.runConfig.set`); a preset must be one its provider gives. */
   private setRunOverride(key: string, o: KernelRunOverrides): void {
     if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) throw new Error(`no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`);
@@ -5170,6 +5204,18 @@ export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Reco
   return env ? new LaunchEnvHarness(a, env) : a;
 }
 
+/**
+ * An adapter with authoritative per-session instructions appended to the agent's own instructions
+ * (`HarnessOpenArgs.instructions`), isolated to this session and never mutating shared config.
+ */
+function withExtraInstructions(a: HarnessAdapter, extra: string): HarnessAdapter {
+  if (a instanceof InstanceHarness) {
+    const combined = a.instructions ? `${a.instructions}\n\n${extra}` : extra;
+    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen);
+  }
+  return new ExtraInstructionsHarness(a, extra);
+}
+
 /** Why a launched session's env cannot reach the instance `name`'s adapter (`HarnessAdapter.sessionEnv`), if it cannot. */
 function sessionEnvRefused(name: string, how: SessionEnvSupport | undefined): string | undefined {
   return typeof how === 'object' ? `harness instance ${name} is ${how.refused}` : undefined;
@@ -5249,8 +5295,34 @@ class LaunchEnvHarness extends WrappedHarness implements HarnessAdapter {
  * The kind's adapter under the gateway's wrappers (an instance's, a launched session's env) and a
  * module descriptor's declarations (`declaredInner`): the object a factory or `create` returned.
  */
+class ExtraInstructionsHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(
+    readonly inner: HarnessAdapter,
+    private readonly extra: string,
+  ) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const instructions = args.instructions ? `${args.instructions}\n\n${this.extra}` : this.extra;
+    return this.inner.open({ ...args, instructions });
+  }
+}
+
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
-  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness ? innerAdapter(a.inner) : declaredInner(a);
+  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness || a instanceof ExtraInstructionsHarness ? innerAdapter(a.inner) : declaredInner(a);
 }
 
 /**

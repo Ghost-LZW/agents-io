@@ -11,6 +11,10 @@ const STREAM_INTERVAL_MS = 120;
 const SEND_CACHE_TTL_MS = 10 * 60_000;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
+const CONFLICT_RETRY_MS = 30_000;
+const ASK_RESUME_WAIT_MS = 120_000;
+const ASK_RETRY_INTERVAL_MS = 1000;
+const WATCH_REPLAY_MAX_PAGES = 8;
 
 export type SessionStatus = 'working' | 'blocked' | 'done' | 'idle' | 'offline';
 
@@ -45,6 +49,7 @@ export interface StartParams {
   effort?: string;
   mode?: string;
   memory_dir?: string;
+  supervision_instructions?: string;
 }
 
 export interface SendParams {
@@ -56,6 +61,7 @@ export interface SendParams {
   context?: string;
   mode?: string;
   memory_dir?: string;
+  supervision_instructions?: string;
 }
 
 export interface InterruptParams {
@@ -135,9 +141,13 @@ export interface PersonaRuntimeOptions {
   agent?: string;
   socketPath?: string;
   assistant?: boolean;
+  supervisionPolicy?: boolean;
   answerFirst?: 'auto' | 'phone' | 'local';
   pushDelayMs?: number;
   retryMs?: number;
+  conflictRetryMs?: number;
+  askResumeWaitMs?: number;
+  askRetryMs?: number;
   onHub?: (connected: boolean) => void;
   log?: (msg: string) => void;
 }
@@ -161,8 +171,31 @@ interface CachedSend {
   unknown: boolean;
 }
 
-export function defaultSocketPath(): string {
+export function defaultSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.PERSONA_RUNTIME_SOCKET?.trim();
+  if (explicit) return explicit;
+  const home = env.PERSONA_HOME?.trim();
+  if (home) return join(home, 'runtime.sock');
   return join(homedir(), '.persona', 'runtime.sock');
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal!.reason ?? new Error('aborted'));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    t.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -177,9 +210,13 @@ export class PersonaRuntime {
   readonly instance: string;
   private readonly socketPath: string;
   private readonly assistantCap: boolean;
+  private readonly supervisionPolicyCap: boolean;
   private readonly answerFirst: 'auto' | 'phone' | 'local';
   private readonly pushDelayMs: number;
   private readonly retryBaseMs: number;
+  private readonly conflictRetryMs: number;
+  private readonly askResumeWaitMs: number;
+  private readonly askRetryMs: number;
   private readonly log: (msg: string) => void;
 
   private peer?: Peer;
@@ -189,9 +226,12 @@ export class PersonaRuntime {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private retryMs: number;
   private pushTimer?: ReturnType<typeof setTimeout>;
+  private warnedConflict = false;
 
   private hubOnline = false;
+  private hubBacks = 0;
   private features: string[] = [];
+  private readonly listed = new Set<string>();
   private readonly watched = new Map<string, WatchState>();
   private readonly streams = new Map<string, StreamState>();
   private readonly sends = new Map<string, CachedSend>();
@@ -211,9 +251,13 @@ export class PersonaRuntime {
     this.instance = randomUUID();
     this.socketPath = opts.socketPath ?? defaultSocketPath();
     this.assistantCap = opts.assistant === true && typeof driver.start === 'function' && typeof driver.send === 'function';
+    this.supervisionPolicyCap = this.assistantCap && opts.supervisionPolicy === true;
     this.answerFirst = opts.answerFirst ?? 'auto';
     this.pushDelayMs = opts.pushDelayMs ?? 50;
     this.retryBaseMs = opts.retryMs ?? RETRY_BASE_MS;
+    this.conflictRetryMs = opts.conflictRetryMs ?? CONFLICT_RETRY_MS;
+    this.askResumeWaitMs = opts.askResumeWaitMs ?? ASK_RESUME_WAIT_MS;
+    this.askRetryMs = opts.askRetryMs ?? ASK_RETRY_INTERVAL_MS;
     this.retryMs = this.retryBaseMs;
     this.log = opts.log ?? (() => {});
   }
@@ -289,10 +333,9 @@ export class PersonaRuntime {
       return false;
     }
     if (Number.isInteger(pid) && pid > 0) {
-      if (this.assistantPids.get(sessionId) === pid) return true;
       this.assistantPids.set(sessionId, pid);
     } else {
-      if (!this.assistantPids.delete(sessionId)) return true;
+      this.assistantPids.delete(sessionId);
     }
     return this.reportAssistantPids();
   }
@@ -374,14 +417,14 @@ export class PersonaRuntime {
     }
   }
 
-  /** Send a card (permission / question / plan) to the phone and wait for a resolution. */
+  /**
+   * Send a card (permission / question / plan) to the phone and wait for a resolution.
+   * Retries resumable runtime-chosen ids on `node_gone`/`closed`/hub-loss for up to `askResumeWaitMs` (default 2 min).
+   */
   async ask(
     interaction: InteractionPayload,
     opts: { signal?: AbortSignal; timeoutSeconds?: number } = {},
   ): Promise<InteractionResolution> {
-    if (!this.ready || !this.readyPeer || !this.hubOnline) {
-      return { dismiss: true };
-    }
     const sid = interaction.session_id;
     let set = this.asking.get(sid);
     if (!set) {
@@ -397,17 +440,41 @@ export class PersonaRuntime {
     opts.signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const params: Record<string, unknown> = { interaction };
-      if (opts.timeoutSeconds) params.timeout_seconds = opts.timeoutSeconds;
-      const res = await this.readyPeer.call<InteractionResolution>('interaction.create', params, {
-        timeoutMs: 0,
-        signal: opts.signal,
-      });
-      return res ?? { dismiss: true };
-    } catch (err) {
-      if (opts.signal?.aborted) throw err;
-      this.log(`interaction.create failed: ${err instanceof Error ? err.message : String(err)}`);
-      return { dismiss: true };
+      let lost: { at: number; backs: number } | undefined;
+      const resumable = (): boolean => {
+        if (!lost || lost.backs !== this.hubBacks) {
+          lost = { at: Date.now(), backs: this.hubBacks };
+        }
+        return Date.now() - lost.at < this.askResumeWaitMs;
+      };
+
+      for (;;) {
+        if (opts.signal?.aborted) throw opts.signal.reason ?? new Error('aborted');
+        const p = this.readyPeer;
+        if (!this.ready || !p || !this.hubOnline) {
+          if (!resumable()) return { dismiss: true };
+          await sleepAbortable(this.askRetryMs, opts.signal);
+          continue;
+        }
+        try {
+          if (!this.listed.has(sid)) await this.pushSessions();
+          const params: Record<string, unknown> = { interaction };
+          if (opts.timeoutSeconds) params.timeout_seconds = opts.timeoutSeconds;
+          const res = await p.call<InteractionResolution>('interaction.create', params, {
+            timeoutMs: 0,
+            signal: opts.signal,
+          });
+          return res ?? { dismiss: true };
+        } catch (err) {
+          if (opts.signal?.aborted) throw err;
+          if (err instanceof RpcError && (err.code === 'node_gone' || err.code === 'closed') && resumable()) {
+            await sleepAbortable(this.askRetryMs, opts.signal);
+            continue;
+          }
+          this.log(`interaction.create failed: ${err instanceof Error ? err.message : String(err)}`);
+          return { dismiss: true };
+        }
+      }
     } finally {
       opts.signal?.removeEventListener('abort', onAbort);
       const cur = this.asking.get(sid);
@@ -470,6 +537,7 @@ export class PersonaRuntime {
       rename: typeof this.driver.rename === 'function',
       close: typeof this.driver.close === 'function',
       assistant: this.assistantCap,
+      ...(this.supervisionPolicyCap ? { supervision_policy: true } : {}),
     };
     const h: Record<string, unknown> = {
       runtime: this.id,
@@ -515,10 +583,12 @@ export class PersonaRuntime {
     });
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(explicitDelayMs?: number): void {
     if (this.stopped) return;
-    const delay = existsSync(this.socketPath) ? Math.min(this.retryBaseMs, 1000) : this.retryMs;
-    this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
+    const delay = explicitDelayMs ?? (existsSync(this.socketPath) ? Math.min(this.retryBaseMs, 1000) : this.retryMs);
+    if (explicitDelayMs === undefined) {
+      this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
+    }
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
@@ -541,6 +611,7 @@ export class PersonaRuntime {
     });
     this.peer = p;
 
+    let conflictDelay: number | undefined;
     try {
       const res = await p.call<{ protocol?: number; hub?: boolean; features?: string[] }>(
         'runtime.hello',
@@ -551,15 +622,23 @@ export class PersonaRuntime {
         p.close();
         return;
       }
+      this.warnedConflict = false;
       this.retryMs = this.retryBaseMs;
       this.readyPeer = p;
       this.features = Array.isArray(res?.features) ? res.features : [];
       this.setHubConnected(Boolean(res?.hub));
       this.flushCancellations();
-      this.reportAssistantPids();
       await this.pushSessions();
     } catch (err) {
-      this.log(`runtime.hello failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof RpcError && err.code === 'runtime_conflict') {
+        conflictDelay = this.conflictRetryMs;
+        if (!this.warnedConflict) {
+          this.warnedConflict = true;
+          this.log(`runtime.hello conflict: ${err.message} (retrying every ${Math.round(this.conflictRetryMs / 1000)}s)`);
+        }
+      } else {
+        this.log(`runtime.hello failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       p.close(err);
     }
 
@@ -567,18 +646,21 @@ export class PersonaRuntime {
     if (this.peer === p) {
       this.peer = undefined;
       this.readyPeer = undefined;
+      this.listed.clear();
       for (const sid of this.watched.keys()) this.driver.watchChanged?.(sid, false);
       this.watched.clear();
       this.setHubConnected(false);
     }
-    if (!this.stopped && gen === this.runGen) this.scheduleReconnect();
+    if (!this.stopped && gen === this.runGen) this.scheduleReconnect(conflictDelay);
   }
 
   private setHubConnected(connected: boolean): void {
     const changed = this.hubOnline !== connected;
     this.hubOnline = connected;
     if (connected) {
+      if (changed) this.hubBacks++;
       this.flushCancellations();
+      this.reportAssistantPids();
       if (this.assistantCap) {
         void this.tools({ assistant: true }).catch((err) => {
           this.log(`mcp.tools(assistant) refresh failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -617,7 +699,10 @@ export class PersonaRuntime {
       const annotated = rows.map((row) =>
         this.isAsking(row.session_id) && row.status !== 'offline' ? { ...row, status: 'blocked' as const } : row,
       );
+      this.listed.clear();
+      for (const row of annotated) this.listed.add(row.session_id);
       this.readyPeer?.notify('runtime.sessions', { sessions: annotated });
+      this.reportAssistantPids();
     } catch (err) {
       this.log(`listSessions failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -687,35 +772,51 @@ export class PersonaRuntime {
   private async handleWatch(params: Record<string, unknown>): Promise<unknown> {
     const sid = String(params.session_id ?? '');
     if (!sid) throw new RpcError('session_id required', 'invalid_params');
-    const afterSeq = typeof params.after_seq === 'number' ? params.after_seq : undefined;
-    const knownHistory = typeof params.history === 'string' ? params.history : undefined;
+    const sinceSeq = typeof params.since_seq === 'number' ? params.since_seq : 0;
+    const knownHistory = typeof params.history === 'string' && params.history ? params.history : undefined;
 
-    const wasWatching = this.watched.has(sid);
-    let last = afterSeq ?? 0;
-    let history = knownHistory;
+    const prev = this.watched.get(sid);
+    const wasWatching = prev !== undefined;
+    let last = sinceSeq;
+    let history = knownHistory ?? prev?.history;
 
-    if (afterSeq !== undefined) {
-      const page = await this.driver.items({ session_id: sid, after_seq: afterSeq });
-      history = page.history;
-      if (page.items.length > 0 || (knownHistory !== undefined && knownHistory !== page.history)) {
-        this.readyPeer?.notify('session.items', {
-          session_id: sid,
-          items: page.items,
-          history: page.history,
-          from_seq: page.from_seq,
-          to_seq: page.to_seq,
-          ...(page.more_after ? { more_after: true } : {}),
-        });
+    if (sinceSeq > 0) {
+      let after = sinceSeq;
+      for (let i = 0; i < WATCH_REPLAY_MAX_PAGES; i++) {
+        const page = await this.driver.items({ session_id: sid, after_seq: after });
+        const historyChanged = Boolean(page.history) && history !== undefined && page.history !== history;
+        if ((page.items?.length ?? 0) > 0 || page.to_seq !== last || historyChanged || page.from_seq === 0) {
+          const moreAfter = i === WATCH_REPLAY_MAX_PAGES - 1 && page.more_after === true;
+          this.readyPeer?.notify('session.items', {
+            session_id: sid,
+            items: page.items,
+            history: page.history,
+            from_seq: page.from_seq ?? after,
+            to_seq: page.to_seq,
+            ...(moreAfter ? { more_after: true } : {}),
+          });
+          last = page.to_seq;
+        }
+        if (page.history !== undefined) history = page.history;
+        if (!page.more_after) break;
+        after = page.to_seq;
       }
-      last = page.to_seq;
     } else if (this.driver.cursor) {
       const cur = await this.driver.cursor(sid);
-      if (typeof cur === 'number') {
-        last = cur;
-      } else {
-        last = cur.to_seq;
-        history = cur.history;
+      const curSeq = typeof cur === 'number' ? cur : cur.to_seq;
+      const curHistory = typeof cur === 'number' ? undefined : cur.history;
+      const historyChanged = Boolean(curHistory) && knownHistory !== undefined && curHistory !== knownHistory;
+      if (historyChanged) {
+        this.readyPeer?.notify('session.items', {
+          session_id: sid,
+          items: [],
+          history: curHistory,
+          from_seq: 0,
+          to_seq: curSeq,
+        });
       }
+      last = curSeq;
+      history = curHistory ?? history;
     }
 
     this.watched.set(sid, { last, history });
