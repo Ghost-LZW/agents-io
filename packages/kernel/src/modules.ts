@@ -1027,6 +1027,8 @@ export interface KernelBackend {
       cwd?: string;
       env?: Record<string, string>;
       disallowedTools?: readonly string[];
+      allowedMcpTools?: readonly string[];
+      isolatedPosture?: boolean;
       loopGuardExemptPrincipals?: readonly string[];
       eager?: boolean;
       reset?: boolean;

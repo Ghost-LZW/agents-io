@@ -267,10 +267,23 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       return;
     }
 
-    if (b.t === 'turn.completed') {
+    if (b.t === 'input.rejected') {
       this.runtime?.streamEnd(s.id);
       s.streamText = '';
       s.busy = false;
+      this.appendMapped(s, ev);
+      this.runtime?.sessionsChanged(0);
+      return;
+    }
+
+    if (b.t === 'turn.completed') {
+      const partial = s.streamText;
+      this.runtime?.streamEnd(s.id);
+      s.streamText = '';
+      s.busy = false;
+      if (b.status !== 'completed' && partial.trim().length > 0) {
+        this.pushItem(s, { role: 'assistant', kind: 'text', text: partial });
+      }
       this.appendMapped(s, ev);
       this.runtime?.sessionsChanged(0);
       if (s.pendingClearSupervision && s.supervisionInstructions !== undefined) {
@@ -509,6 +522,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
           s.sessionKey = sessionKeyFor(s.id, 'inbox');
           if (oldKey !== s.sessionKey) {
             s.history = `aio:${s.id}:${randomUUID().slice(0, 8)}`;
+            s.items = [];
           }
           this.byKey.set(s.sessionKey, s);
           const opened = await this.backend.openSession?.({
@@ -567,8 +581,12 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         s.sessionKey = sessionKeyFor(s.id);
         if (oldKey !== s.sessionKey) {
           s.history = `aio:${s.id}:${randomUUID().slice(0, 8)}`;
+          s.items = [];
         }
         this.byKey.set(s.sessionKey, s);
+        if (this.backend.setSupervisionInstructions) {
+          await this.backend.setSupervisionInstructions(s.sessionKey, s.supervisionInstructions ?? null);
+        }
         const opened = await this.backend.openSession?.({
           sessionId: s.id,
           sessionKey: s.sessionKey,
@@ -876,8 +894,35 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     const items: RuntimeItem[] = [];
     let seq = 0;
     let lastEventSeq = 0;
+    let lastNonFinalText: string | undefined;
+    let sawFinalInTurn = false;
     for (const ev of events) {
       if (typeof ev.seq === 'number' && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
+      if (ev.body.t === 'turn.started') {
+        lastNonFinalText = undefined;
+        sawFinalInTurn = false;
+      } else if (ev.body.t === 'text.snapshot') {
+        if (ev.body.final) {
+          sawFinalInTurn = true;
+          lastNonFinalText = undefined;
+        } else if (ev.body.text.trim().length > 0) {
+          lastNonFinalText = ev.body.text;
+        }
+      } else if (ev.body.t === 'turn.completed') {
+        if (ev.body.status !== 'completed' && !sawFinalInTurn && lastNonFinalText) {
+          const sNum = ++seq;
+          items.push({
+            id: `${sNum}#0`,
+            seq: sNum,
+            ts: new Date(ev.ts).toISOString(),
+            role: 'assistant',
+            kind: 'text',
+            text: lastNonFinalText,
+          });
+        }
+        lastNonFinalText = undefined;
+        sawFinalInTurn = false;
+      }
       const mapped = mapSessionEventToItems(ev, () => ++seq, { includeUserInputs: true });
       if (mapped.length > 0) items.push(...mapped);
     }

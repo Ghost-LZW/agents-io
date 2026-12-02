@@ -270,6 +270,10 @@ export function mapSessionEventToItems(
       const seq = nextSeq();
       return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: b.message }];
     }
+    case 'input.rejected': {
+      const seq = nextSeq();
+      return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: `Error: ${b.reason}` }];
+    }
     case 'turn.completed': {
       if (b.status === 'failed') {
         const seq = nextSeq();

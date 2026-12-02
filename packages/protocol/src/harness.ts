@@ -37,6 +37,12 @@ export interface HarnessOpenArgs {
    * (e.g. Claude Code `--disallowedTools Read(/secret/**)` for isolated sessions).
    */
   disallowedTools?: readonly string[];
+  /**
+   * Run this session in strict isolated posture (untrusted external content): force default/ask
+   * permission mode, ignore deployment/profile `allowedTools` and `bypassModels`, disable user/local
+   * settings allow-lists, and force explicit confirmation for shell commands.
+   */
+  isolatedPosture?: boolean;
 }
 
 /**

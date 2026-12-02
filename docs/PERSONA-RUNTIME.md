@@ -8,13 +8,19 @@ Add a `personaRuntime` section to your `aio.config.json`:
 
 ```json
 {
+  "harnesses": {
+    "claude": {
+      "use": "claude-code"
+    }
+  },
+  "defaultHarness": "claude",
   "agents": {
     "assistant": {
       "harness": "claude",
-      "cwd": "/path/to/workspace",
-      "tools": true
+      "tools": ["persona_assistant_tools", "persona_assistant_call"]
     }
   },
+  "defaultAgent": "assistant",
   "personaRuntime": {
     "enabled": true,
     "runtime": "agents-io",
@@ -25,9 +31,12 @@ Add a `personaRuntime` section to your `aio.config.json`:
 }
 ```
 
-Required agent setting for Persona assistant tools:
+Required agent settings for Persona assistant tools and permission posture:
 
-- Set `agents.<agent>.tools` to `true` (or an explicit list containing `"persona_assistant_tools"` and `"persona_assistant_call"`). Without `tools` enabled on the target agent, the kernel does not mount the host MCP tool endpoint and `persona-runtime` suppresses the assistant-tool hint.
+- Set `agents.<agent>.tools` to `["persona_assistant_tools", "persona_assistant_call"]` (recommended over `tools: true` so the assistant agent only mounts Persona's assistant tool bridge rather than every kernel host output/schedule/watch tool; `origin: "inbox"` lanes additionally narrow the host MCP token to these two tools at the kernel level). Without `tools` enabled on the target agent, the kernel does not mount the host MCP tool endpoint and `persona-runtime` suppresses the assistant-tool hint.
+- Leave `agents.<agent>.profile` unset (do NOT set `"profile": "bypass"`): Persona controls permission mode per conversation (`default`, `acceptEdits`, `bypassPermissions`, `plan`), and setting a deployment-level `bypass` profile on the agent bypasses phone cards and node command gating on main chats.
+- Leave `agents.<agent>.cwd` unset unless you want a fallback default; Persona pins the session working directory per conversation.
+- **Supported harnesses**: Claude Code (`use: "claude-code"`) is the primary supported harness. Codex over stdio is supported via per-lane `ownProcess` (each lane with session env or isolated posture runs its own stdio `codex app-server` child process); shared Unix-socket Codex servers cannot take per-session env and are refused.
 
 Optional settings:
 

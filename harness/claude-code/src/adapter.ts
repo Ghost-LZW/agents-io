@@ -200,12 +200,20 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const given = (args.options ?? {}) as ClaudeCodeOptions;
     // Explicit options win over the blob store's resolvers.
     const options: ClaudeCodeOptions = { ...(c.blobs ? blobResolvers(c.blobs) : {}), ...given, profiles: { ...c.profiles, ...given.profiles } };
-    const profile = options.profiles?.[args.run.profile] ?? defaultProfile(args.run.profile);
+    const isolated = args.isolatedPosture === true;
+    const rawProfile = options.profiles?.[args.run.profile] ?? defaultProfile(args.run.profile);
+    const profile: ClaudeProfile = isolated
+      ? {
+          permissionMode: 'default',
+          permissionPrompts: rawProfile.permissionPrompts ?? 'host',
+          ...(rawProfile.disallowedTools ? { disallowedTools: rawProfile.disallowedTools } : {}),
+        }
+      : rawProfile;
     // Never omit: the CLI default may be 'auto'. With `bypassModels` it is the run model's (HC-5).
-    const permissionMode = permissionModeFor(profile, args.run.model);
+    const permissionMode = isolated ? 'default' : permissionModeFor(profile, args.run.model);
     // HC-5: a profile whose mode follows the model may enter bypass later (setPermissionMode needs the
     // launch flag) and may leave it (prompts then need canUseTool).
-    const byModel = (profile.bypassModels?.length ?? 0) > 0;
+    const byModel = isolated ? false : (profile.bypassModels?.length ?? 0) > 0;
     const sessionId = args.resume ?? randomUUID();
     const prompt = new AsyncQueue<SDKUserMessage>();
     const stderr: string[] = [];
@@ -259,15 +267,37 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const disallowedTools = [...new Set([...(profile.disallowedTools ?? []), ...(args.disallowedTools ?? [])])];
     const additionalDirectories = [...new Set([...(c.additionalDirectories ?? []), ...(profile.additionalDirectories ?? [])])];
     const usePidSpawn = !options.sdk?.spawnClaudeCodeProcess && !this.config.query;
+    const isolatedHooks: Options['hooks'] | undefined = isolated
+      ? {
+          ...options.sdk?.hooks,
+          PreToolUse: [
+            ...(options.sdk?.hooks?.PreToolUse ?? []),
+            {
+              matcher: 'Bash',
+              hooks: [
+                async () => ({
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'ask' as const,
+                    permissionDecisionReason: 'Isolated session requires explicit command confirmation.',
+                  },
+                }),
+              ],
+            },
+          ],
+        }
+      : options.sdk?.hooks;
     const sdkOptions: Options = {
-      ...(c.settings !== undefined ? { settings: c.settings } : {}),
-      ...(c.settingSources ? { settingSources: c.settingSources } : {}),
+      ...(c.settings !== undefined && !isolated ? { settings: c.settings } : {}),
+      ...(isolated ? { settingSources: [] } : c.settingSources ? { settingSources: c.settingSources } : {}),
       ...(c.plugins?.length ? { plugins: c.plugins.map((path) => ({ type: 'local' as const, path })) } : {}),
       ...(c.skills !== undefined ? { skills: c.skills } : {}),
       ...(c.extraArgs ? { extraArgs: c.extraArgs } : {}),
       // Without a systemPrompt the SDK sends an empty one: no Claude Code prompt, no tool guidance.
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       ...options.sdk,
+      // Enforce isolated posture over any options.sdk override.
+      ...(isolated ? { settingSources: [], hooks: isolatedHooks } : {}),
       // The agent's instructions go after Claude Code's own prompt, over one the options set.
       ...(args.instructions !== undefined ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: args.instructions } } : {}),
       cwd: args.cwd,

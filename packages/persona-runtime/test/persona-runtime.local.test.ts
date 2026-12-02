@@ -1317,6 +1317,47 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(attLast.origin_token).toBe('tok-restart-2');
     expect(attLast.worker_pid).toBe(fk.lanePids.get(inboxKey));
     expect(attLast.worker_pid).not.toBe(att1.worker_pid);
+    expect(fk.openedLanes[0]!.opts).toMatchObject({
+      allowedMcpTools: ['persona_assistant_tools', 'persona_assistant_call'],
+      isolatedPosture: true,
+    });
+
+    // Partial streamed text on an interrupted turn is preserved as an assistant item before Interrupted notice.
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 20,
+      ts: Date.now(),
+      body: { t: 'text.delta', delta: 'Partial summary before stop', stream: 'answer' },
+    } as SessionEvent);
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 21,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't2', status: 'interrupted' },
+    } as SessionEvent);
+    await until(() => !fk.busySessions.has(inboxKey));
+    const afterInt = await node.peer!.call<{ items: Array<{ role: string; kind: string; text?: string }> }>('session.items', { session_id: sid });
+    expect(afterInt.items.slice(-2)).toMatchObject([
+      { role: 'assistant', kind: 'text', text: 'Partial summary before stop' },
+      { role: 'system', kind: 'notice', text: 'Interrupted' },
+    ]);
+
+    // input.rejected clears busy and appends an Error notice item.
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 22,
+      ts: Date.now(),
+      body: { t: 'input.rejected', inputIds: ['in-fail'], reason: 'start_failed: claude binary not found' },
+    } as SessionEvent);
+    await new Promise((r) => setTimeout(r, 25));
+    const afterRej = await node.peer!.call<{ items: Array<{ kind: string; text?: string }> }>('session.items', { session_id: sid });
+    expect(afterRej.items.at(-1)).toMatchObject({ kind: 'notice', text: 'Error: start_failed: claude binary not found' });
 
     await inst.stop!();
   });

@@ -1054,6 +1054,8 @@ export class Gateway {
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         if (opts?.env) gw().setSessionEnv(key, opts.env);
         if (opts?.disallowedTools !== undefined) gw().setSessionDisallowedTools(key, opts.disallowedTools);
+        if (opts?.allowedMcpTools !== undefined) gw().setSessionMcpTools(key, opts.allowedMcpTools);
+        if (opts?.isolatedPosture !== undefined) gw().setSessionIsolatedPosture(key, opts.isolatedPosture);
         if (opts?.loopGuardExemptPrincipals !== undefined) gw().setSessionLoopGuardExempt(key, opts.loopGuardExemptPrincipals);
         const existing = gw().lanes.get(key);
         if (existing) {
@@ -1882,19 +1884,41 @@ export class Gateway {
     const pinnedCwd = this.records.flag(`cwd:${sessionKey}`);
     const sessionEnv = this.moduleSessionEnv.get(sessionKey);
     const sessionDisallowed = this.moduleSessionDisallowed.get(sessionKey);
+    const sessionMcpTools = this.moduleSessionMcpTools.get(sessionKey);
+    const isolatedPosture = this.moduleSessionIsolated.get(sessionKey) === true;
     const extraInstr = this.records.flag(`instr:${sessionKey}`);
     const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
     const adapterCache = new Map<string, HarnessAdapter>();
+    const moduleOwned: HarnessAdapter[] = [];
     const wrapAdapter = (name: string): HarnessAdapter => {
       const cached = adapterCache.get(name);
       if (cached) return cached;
-      const base = launched ? launched.adapter(name) : this.agentHarness(agent, name);
-      let wrapped = !launched && (pinnedCwd || sessionEnv) ? withLaunch(base, pinnedCwd, sessionEnv) : base;
+      let base = launched ? launched.adapter(name) : this.agentHarness(agent, name);
+      let perOpenEnv = sessionEnv;
+      if (!launched && (sessionEnv || isolatedPosture)) {
+        if (sessionEnv) {
+          const refused = sessionEnvRefused(name, base.sessionEnv);
+          if (refused) throw new Error(`launch_unsupported: ${refused}; this session's env cannot apply there`);
+        }
+        if (base.sessionEnv === 'own-process' && typeof base.ownProcess === 'function') {
+          base = base.ownProcess({ env: sessionEnv ?? {}, ...(cwd !== undefined ? { cwd } : {}) });
+          if (!this.sharedAdapter(base)) moduleOwned.push(base);
+          perOpenEnv = undefined;
+        }
+      }
+      let wrapped = !launched && (pinnedCwd || perOpenEnv) ? withLaunch(base, pinnedCwd, perOpenEnv) : base;
       if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
       if (sessionDisallowed && sessionDisallowed.length > 0) wrapped = withDisallowedTools(wrapped, sessionDisallowed);
+      if (isolatedPosture) wrapped = withIsolatedPosture(wrapped);
       adapterCache.set(name, wrapped);
       return wrapped;
     };
+    const effectiveMcpTools = (() => {
+      if (!sessionMcpTools) return agent.toolNames;
+      if (!agent.toolNames) return [...sessionMcpTools];
+      const allow = new Set(sessionMcpTools);
+      return agent.toolNames.filter((t) => allow.has(t));
+    })();
     lane = new Lane({
       sessionKey,
       // A request asked of the owner (a guest's turn, decision 15) gets its card in the owner's chat.
@@ -1914,7 +1938,7 @@ export class Gateway {
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
       cwd,
-      ...(this.mcp && agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, agent.toolNames) } : {}),
+      ...(this.mcp && agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, effectiveMcpTools) } : {}),
       onLiveEnded: (liveId, reason) => this.liveEnded(sessionKey, liveId, reason),
       liveSpeaker: (a) => this.liveSpeaker(sessionKey, a.liveId, a.atMs),
       ...this.causeHooks(sessionKey),
@@ -1932,6 +1956,7 @@ export class Gateway {
     this.laneModuleFingerprint.set(sessionKey, this.moduleLaneFingerprint(sessionKey));
     this.laneInfo.set(sessionKey, { agent, ...(agent.configured ? { cwd } : {}) });
     if (launched) this.launched.set(sessionKey, launched);
+    this.moduleOwnedAdapters.set(sessionKey, moduleOwned);
     for (const ch of this.channels) this.compose(sessionKey, ch);
     // A parked topic's lane opened again (an answer to a question it asked): it idles out like any parked one.
     if (this.topics.bySession(sessionKey)?.state === 'parked') this.idleOut(sessionKey);
@@ -3502,6 +3527,8 @@ ${a.summary}` }],
     this.laneInfo.delete(sessionKey);
     const launched = this.launched.get(sessionKey);
     this.launched.delete(sessionKey);
+    const ownedAdapters = this.moduleOwnedAdapters.get(sessionKey);
+    this.moduleOwnedAdapters.delete(sessionKey);
     const comps = this.sessionCompositors.get(sessionKey) ?? [];
     this.sessionCompositors.delete(sessionKey);
     await within(lane.close(reason).catch(() => undefined), 8000);
@@ -3509,6 +3536,9 @@ ${a.summary}` }],
     await within(Promise.all(comps.map((x) => x.stop())), 5000);
     for (const x of comps) this.compositors.splice(this.compositors.indexOf(x), 1);
     await launched?.dispose();
+    if (ownedAdapters?.length) {
+      await Promise.all(ownedAdapters.map((a) => within(this.harnessCall(a, 'dispose'), 3000)));
+    }
     this.log('info', `${sessionKey}: lane closed (${reason})`);
   }
 
@@ -4479,7 +4509,15 @@ ${a.summary}` }],
           run = { ...rest, ...agentRun(set.preset, set.inst) };
         }
         const allOwner = d.inputs.length > 0 && d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL));
-        return { ...run, ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.profile && allOwner ? { profile: o.profile } : {}) };
+        const forcedIsolated = this.moduleSessionIsolated.get(sessionKey) === true;
+        return {
+          ...run,
+          ...(o.model ? { model: o.model } : {}),
+          ...(o.effort ? { effort: o.effort } : {}),
+          ...(o.mode ? { mode: o.mode } : {}),
+          ...(o.profile && allOwner ? { profile: o.profile } : {}),
+          ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
+        };
       },
     };
   }
@@ -4590,7 +4628,10 @@ ${a.summary}` }],
   /** In-memory per-session env snapshots supplied by trusted feature modules (never persisted or logged). */
   private readonly moduleSessionEnv = new Map<string, Record<string, string>>();
   private readonly moduleSessionDisallowed = new Map<string, readonly string[]>();
+  private readonly moduleSessionMcpTools = new Map<string, readonly string[]>();
+  private readonly moduleSessionIsolated = new Map<string, boolean>();
   private readonly moduleSessionExempt = new Map<string, readonly string[]>();
+  private readonly moduleOwnedAdapters = new Map<string, HarnessAdapter[]>();
   private readonly laneModuleFingerprint = new Map<string, string>();
 
   /** Stable snapshot of per-session module lane options used to detect when an existing idle lane must be rebuilt. */
@@ -4599,7 +4640,21 @@ ${a.summary}` }],
     const env = this.moduleSessionEnv.get(key);
     const envEntries = env ? Object.keys(env).sort().map((k) => [k, env[k]]) : [];
     const disallowed = this.moduleSessionDisallowed.get(key) ?? [];
-    return JSON.stringify({ cwd, env: envEntries, disallowed });
+    const mcpTools = this.moduleSessionMcpTools.get(key) ?? null;
+    const isolated = this.moduleSessionIsolated.get(key) === true;
+    return JSON.stringify({ cwd, env: envEntries, disallowed, mcpTools, isolated });
+  }
+
+  /** Narrow the host MCP tools exposed on this session's lane to an explicit allowlist. */
+  private setSessionMcpTools(key: string, tools: readonly string[]): void {
+    const clean = tools.filter((t) => typeof t === 'string' && t.length > 0);
+    this.moduleSessionMcpTools.set(key, clean);
+  }
+
+  /** Force strict isolated permission posture (restricted profile, no settings/profile allow bypass) on this lane. */
+  private setSessionIsolatedPosture(key: string, isolated: boolean): void {
+    if (isolated) this.moduleSessionIsolated.set(key, true);
+    else this.moduleSessionIsolated.delete(key);
   }
 
   /** Store per-session native disallowed tool rules (e.g. Claude Code `--disallowedTools`) in memory. */
@@ -5379,6 +5434,10 @@ function withDisallowedTools(a: HarnessAdapter, disallowed: readonly string[]): 
   return new DisallowedToolsHarness(a, disallowed);
 }
 
+function withIsolatedPosture(a: HarnessAdapter): HarnessAdapter {
+  return new IsolatedPostureHarness(a);
+}
+
 /** Why a launched session's env cannot reach the instance `name`'s adapter (`HarnessAdapter.sessionEnv`), if it cannot. */
 function sessionEnvRefused(name: string, how: SessionEnvSupport | undefined): string | undefined {
   return typeof how === 'object' ? `harness instance ${name} is ${how.refused}` : undefined;
@@ -5510,8 +5569,36 @@ class DisallowedToolsHarness extends WrappedHarness implements HarnessAdapter {
   }
 }
 
+class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(readonly inner: HarnessAdapter) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    return this.inner.open({ ...args, isolatedPosture: true });
+  }
+}
+
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
-  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness || a instanceof ExtraInstructionsHarness || a instanceof DisallowedToolsHarness ? innerAdapter(a.inner) : declaredInner(a);
+  return a instanceof InstanceHarness ||
+    a instanceof LaunchEnvHarness ||
+    a instanceof ExtraInstructionsHarness ||
+    a instanceof DisallowedToolsHarness ||
+    a instanceof IsolatedPostureHarness
+    ? innerAdapter(a.inner)
+    : declaredInner(a);
 }
 
 /**

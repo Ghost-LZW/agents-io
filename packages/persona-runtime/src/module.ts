@@ -791,11 +791,13 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
               const combined = supervisionInstructions ? `${policyText}\n\n${supervisionInstructions}` : policyText;
               await kernel.lanes.setInstructions(sessionKey, combined);
             }
-            const disallowedTools = origin === 'inbox' && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : [];
+            const isInbox = origin === 'inbox';
+            const disallowedTools = isInbox && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : [];
             const res = await kernel.lanes.open(sessionKey, cfg.agent, {
               ...(cwd ? { cwd } : {}),
               ...(env ? { env } : {}),
               disallowedTools,
+              ...(isInbox ? { allowedMcpTools: [TOOL_LIST_NAME, TOOL_CALL_NAME], isolatedPosture: true } : {}),
               loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
               ...(eager ? { eager: true } : {}),
               ...(reset ? { reset: true } : {}),
@@ -807,8 +809,10 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           async updateRunConfig({ sessionKey, mode, effort, origin, env }) {
             applyRunMode(kernel, sessionKey, mode, origin, effort);
             if (env) {
+              const isInbox = origin === 'inbox';
               await kernel.lanes.open(sessionKey, cfg.agent, {
                 env,
+                ...(isInbox ? { allowedMcpTools: [TOOL_LIST_NAME, TOOL_CALL_NAME], isolatedPosture: true } : {}),
                 loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
               });
             }
@@ -820,10 +824,12 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
             ensureSubscription(sessionKey);
             applyRunMode(kernel, sessionKey, mode, origin, effort);
             if (env || !kernel.lanes.has(sessionKey)) {
-              const disallowedTools = origin === 'inbox' && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : undefined;
+              const isInbox = origin === 'inbox';
+              const disallowedTools = isInbox && inboxPolicy ? inboxDenyDisallowedTools(inboxPolicy.deny_read_paths) : undefined;
               await kernel.lanes.open(sessionKey, cfg.agent, {
                 ...(env ? { env } : {}),
                 ...(disallowedTools !== undefined ? { disallowedTools } : {}),
+                ...(isInbox ? { allowedMcpTools: [TOOL_LIST_NAME, TOOL_CALL_NAME], isolatedPosture: true } : {}),
                 loopGuardExemptPrincipals: [PERSONA_RUNTIME_PRINCIPAL_ID],
               });
             }
