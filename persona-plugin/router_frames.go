@@ -196,16 +196,17 @@ type routerScope struct {
 }
 
 type routerScopeChannel struct {
-	Source       string `json:"source"`
-	ID           string `json:"id,omitempty"`
-	Channel      string `json:"channel,omitempty"`
-	Account      string `json:"account,omitempty"`
-	Conversation string `json:"conversation,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	Webhook      string `json:"webhook,omitempty"`
-	Schedule     string `json:"schedule,omitempty"`
-	From         string `json:"from,omitempty"`
-	RuleID       string `json:"ruleId,omitempty"`
+	Source           string `json:"source"`
+	ID               string `json:"id,omitempty"`
+	Channel          string `json:"channel,omitempty"`
+	Account          string `json:"account,omitempty"`
+	Conversation     string `json:"conversation,omitempty"`
+	ConversationKind string `json:"conversationKind,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Webhook          string `json:"webhook,omitempty"`
+	Schedule         string `json:"schedule,omitempty"`
+	From             string `json:"from,omitempty"`
+	RuleID           string `json:"ruleId,omitempty"`
 }
 
 type routerScopesListResult struct {

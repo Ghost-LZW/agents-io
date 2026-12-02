@@ -86,8 +86,8 @@ describe('HostService scopes.list and scopes.channels', () => {
     expect(ch.ok).toBe(true);
     expect((ch as { ok: true; value: { channels: unknown[] } }).value.channels).toEqual([
       expect.objectContaining({ source: 'agentsio', id: 'lark-bot:default:oc_123', from: 'binding', ruleId: 'r1' }),
-      expect.objectContaining({ source: 'agentsio', id: 'http-webhook:default:deploy', from: 'binding', ruleId: 'r2' }),
-      expect.objectContaining({ source: 'agentsio', id: 'provider:gh:gh', from: 'watch', ruleId: 'w1' }),
+      expect.objectContaining({ source: 'agentsio', webhook: 'deploy', from: 'binding', ruleId: 'r2' }),
+      expect.objectContaining({ source: 'agentsio', provider: 'gh', from: 'watch', ruleId: 'w1' }),
     ]);
 
     const missing = await host.handle(peer as never, { v: 1, type: 'scopes.channels', id: '4', scope: 'agent:nope' });

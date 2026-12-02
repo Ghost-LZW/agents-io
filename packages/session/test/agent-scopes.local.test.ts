@@ -95,10 +95,28 @@ describe('Router agent inbox scopes & inbound channels', () => {
     expect(ch).toBeDefined();
     expect(ch).toEqual([
       expect.objectContaining({ source: 'agentsio', id: 'lark-bot:default:oc_release', from: 'binding', ruleId: 'b-group' }),
-      expect.objectContaining({ source: 'agentsio', id: 'http-webhook:default:github-pr', webhook: 'github-pr', from: 'binding', ruleId: 'b-webhook' }),
-      expect.objectContaining({ source: 'agentsio', id: 'provider:gh-notifs:gh-notifs', provider: 'gh-notifs', from: 'watch', ruleId: 'w-provider' }),
+      expect.objectContaining({ source: 'agentsio', webhook: 'github-pr', from: 'binding', ruleId: 'b-webhook' }),
+      expect.objectContaining({ source: 'agentsio', provider: 'gh-notifs', from: 'watch', ruleId: 'w-provider' }),
       expect.objectContaining({ source: 'agentsio', id: 'mail:work:th_otp', from: 'watch', ruleId: 'w-custom-session' }),
     ]);
+    // Webhook and provider-only matches leave id unset so connectors expand them against real places.
+    expect(ch?.[1]?.id).toBeUndefined();
+    expect(ch?.[2]?.id).toBeUndefined();
+
+    // Channel + conversation without account also omits id (avoiding wrong "default" assumption).
+    const rNoAcc = new Router({
+      agents: [{ name: 'ops', mode: 'interactive' }],
+      defaultAgent: 'ops',
+      config: {
+        version: '1',
+        identities: [],
+        bindings: [{ id: 'b-no-acc', match: { channel: 'lark-bot', conversation: 'oc_ops' }, on: 'dispatch', agent: 'ops', session: 'main' }],
+      },
+    });
+    const noAccCh = rNoAcc.agentInboundChannels('agent:ops', { connectorSource: 'agentsio' });
+    expect(noAccCh?.[0]?.id).toBeUndefined();
+    expect(noAccCh?.[0]).toMatchObject({ channel: 'lark-bot', conversation: 'oc_ops' });
+    rNoAcc.close();
 
     // Whole-channel binding omits id (matches every item of that source).
     const assistantCh = r.agentInboundChannels('assistant', { watches: [], connectorSource: 'agentsio' });

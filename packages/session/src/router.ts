@@ -1121,12 +1121,13 @@ function channelEntryFromMatch(
   const channel = m.channel;
   const account = m.account;
   const conversation = m.conversation;
-  if (channel && conversation && !KINDS.has(conversation)) {
-    id = stableScopeChannelId(channel, account ?? 'default', conversation);
-  } else if (m.webhook && m.webhook !== '*') {
-    id = stableScopeChannelId('http-webhook', account ?? 'default', m.webhook);
-  } else if (m.provider && m.provider !== '*') {
-    id = stableScopeChannelId('provider', m.provider, m.conversation ?? m.provider);
+  // Emit an exact channel id only when channel, account and conversation are all explicitly fixed;
+  // omit id for account-unspecified, provider-only, webhook, or broader rules so connectors can expand
+  // them against observed places without assuming account "default" or guessing conversation ids.
+  if (channel && account && conversation && !KINDS.has(conversation)) {
+    id = stableScopeChannelId(channel, account, conversation);
+  } else if (m.provider && m.provider !== '*' && conversation && !KINDS.has(conversation)) {
+    id = stableScopeChannelId('provider', m.provider, conversation);
   }
   return {
     source: connectorSource,
