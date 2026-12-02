@@ -1,0 +1,15 @@
+{
+  "name": "@agents-io/channel-http-webhook",
+  "version": "0.1.0",
+  "description": "Inbound HTTP webhook channel adapter with HMAC-SHA256 verification, replay protection, and SQLite durability",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0"
+  },
+  "devDependencies": {
+    "@agents-io/testkit": "workspace:*"
+  }
+}
