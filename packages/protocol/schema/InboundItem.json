@@ -483,6 +483,12 @@
                 }
               ]
             },
+            "conversationId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
             "manager": {
               "type": "string"
             },
@@ -1009,6 +1015,12 @@
                   "type": "string"
                 }
               ]
+            },
+            "conversationId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
             },
             "manager": {
               "type": "string"

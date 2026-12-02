@@ -489,6 +489,12 @@
                 }
               ]
             },
+            "conversationId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
             "manager": {
               "type": "string"
             },

@@ -70,6 +70,8 @@ export type InputSourceChannel = Static<typeof InputSourceChannel>;
  */
 export const InputSource = Type.Object({
   kind: SourceKind,
+  conversationId: Type.Optional(Type.String()),
+  title: Type.Optional(Type.String()),
   manager: Type.Optional(Type.String()),
   machineId: Type.Optional(Type.String()),
   channel: Type.Optional(InputSourceChannel),
@@ -86,14 +88,16 @@ function nonEmptyString(v: unknown): string | undefined {
 }
 
 /**
- * Parse a wire `InputSource` object accepting both camelCase (`machineId`, `replyTo`, `chainId`)
- * and snake_case (`machine_id`, `reply_to`, `chain_id`) field names. Unrecognized `kind` values
- * always fall back to `'unknown'`.
+ * Parse a wire `InputSource` object accepting both camelCase (`conversationId`, `machineId`,
+ * `replyTo`, `chainId`) and snake_case (`conversation_id`, `machine_id`, `reply_to`, `chain_id`)
+ * field names. Unrecognized `kind` values always fall back to `'unknown'`.
  */
 export function parseInputSource(raw: unknown): InputSource {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { kind: 'unknown' };
   const r = raw as Record<string, unknown>;
   const kind = normalizeSourceKind(r.kind);
+  const conversationId = nonEmptyString(r.conversationId) ?? nonEmptyString(r.conversation_id);
+  const title = nonEmptyString(r.title);
   const manager = nonEmptyString(r.manager);
   const machineId = nonEmptyString(r.machineId) ?? nonEmptyString(r.machine_id);
   const replyTo = nonEmptyString(r.replyTo) ?? nonEmptyString(r.reply_to);
@@ -113,6 +117,8 @@ export function parseInputSource(raw: unknown): InputSource {
   }
   return {
     kind,
+    ...(conversationId !== undefined ? { conversationId } : {}),
+    ...(title !== undefined ? { title } : {}),
     ...(manager !== undefined ? { manager } : {}),
     ...(machineId !== undefined ? { machineId } : {}),
     ...(channel !== undefined ? { channel } : {}),
