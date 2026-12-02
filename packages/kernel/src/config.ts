@@ -419,9 +419,9 @@ const KernelFile = Type.Object(
      */
     topics: Type.Optional(Type.Object({ parkedIdleMs: Type.Optional(Type.Number({ minimum: 0 })) }, Closed)),
     /**
-     * Timeouts of the host's `resolve` / `outbound` / `external` callouts (a host opts in with
+     * Timeouts of the host's `resolve` / `review` / `outbound` / `external` / `front` callouts (a host opts in with
      * `host.hello { callouts: [...] }`; `route` callouts use the rule's own timeout).
-     * Defaults 3000 / 2000 / 2000 ms.
+     * Defaults 3000 / 15000 / 2000 / 2000 / 1500 ms.
      */
     hostCallouts: Type.Optional(
       Type.Object(
@@ -430,6 +430,7 @@ const KernelFile = Type.Object(
           review: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
           outbound: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
           external: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
+          front: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
         },
         Closed,
       ),
@@ -443,6 +444,8 @@ const KernelFile = Type.Object(
           agentAccounts: Type.Optional(Type.Array(Type.String())),
           /** Put every owner DM (any channel) into this one session. */
           ownerSessionKey: Type.Optional(Type.String()),
+          /** Global fallback session key for `session: "front"` rules that set no `fallbackSession` (default: target agent's `main`). */
+          defaultFrontSession: Type.Optional(Type.String({ minLength: 1 })),
           /**
            * Messages from people the deployment does not know, addressed to it (a DM, an @ in a group;
            * not mail): `drop` (default) leaves them as routed; `ask` asks the owner, in the chat of
@@ -752,6 +755,8 @@ export interface Config {
     selfAccounts: string[];
     agentAccounts: string[];
     ownerSessionKey?: string;
+    /** Global fallback session key for `session: "front"` rules without `fallbackSession`. */
+    defaultFrontSession?: string;
     /**
      * `policy.strangers` (default `drop`). Deprecated, kept for one release: whether the stranger
      * approval module is on (`ask`) or off (`drop`), as `modules` says (its section `strangers`
@@ -782,8 +787,8 @@ export interface Config {
   outputTools: boolean;
   /** How long a parked topic's lane stays open while idle (0: until the daemon stops). */
   topics: { parkedIdleMs: number };
-  /** Host `resolve` / `outbound` callout timeouts (ms). */
-  hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number };
+  /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
+  hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number; frontTimeoutMs: number };
   local: { principal: Principal; session: string };
   /** The console API server. */
   console: ConsoleConfig;
@@ -1106,12 +1111,14 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       reviewTimeoutMs: c.hostCallouts?.review?.timeoutMs ?? 15_000,
       outboundTimeoutMs: c.hostCallouts?.outbound?.timeoutMs ?? 2000,
       externalTimeoutMs: c.hostCallouts?.external?.timeoutMs ?? 2000,
+      frontTimeoutMs: c.hostCallouts?.front?.timeoutMs ?? 1500,
     },
     policy: {
       owners,
       selfAccounts: c.policy?.selfAccounts ?? [],
       agentAccounts: c.policy?.agentAccounts ?? [],
       ...(ownerSessionKey ? { ownerSessionKey } : {}),
+      ...(c.policy?.defaultFrontSession ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
       strangers: c.policy?.strangers ?? 'drop',
       routes: c.policy?.routes ?? [],
       watchAllowlist: c.policy?.watchAllowlist ?? [],

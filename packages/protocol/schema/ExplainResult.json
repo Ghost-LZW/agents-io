@@ -167,6 +167,69 @@
                   }
                 }
               },
+              "matchedCriteria": {
+                "type": "object",
+                "properties": {
+                  "sourceKind": {
+                    "type": "string"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "webhook": {
+                    "type": "string"
+                  },
+                  "chainId": {
+                    "type": "string"
+                  },
+                  "hop": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                }
+              },
+              "front": {
+                "type": "object",
+                "required": [
+                  "outcome",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "outcome": {
+                    "anyOf": [
+                      {
+                        "const": "resolved",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_no_host",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_timeout",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_error",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_empty",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "sessionKey": {
+                    "type": "string"
+                  },
+                  "agent": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              },
               "rejected": {
                 "type": "object",
                 "required": [

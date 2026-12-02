@@ -5,6 +5,7 @@ import {
   type AttentionChanged,
   ContactCalloutAnswer,
   ExternalCalloutAnswer,
+  FrontCalloutAnswer,
   OutboundCalloutAnswer,
   OutboundContentCalloutAnswer,
   PROTOCOL_VERSION,
@@ -28,7 +29,7 @@ import {
   type ReplyRoute,
   type TurnContext,
 } from '@agents-io/protocol';
-import { RouterError, type CalloutAnswer, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
+import { RouterError, type CalloutAnswer, type FrontAnswer, type FrontRequest, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
 import type { LogFn, Outcome } from './gateway.js';
 import type { HostFrames, Peer } from './local-server.js';
 import type { DaemonRecords } from './records.js';
@@ -78,8 +79,8 @@ export interface HostServiceDeps {
   prewarmSession(f: Extract<HostRequestFrame, { type: 'session.prewarm' }>): Promise<Outcome>;
   /** `policy.answerOnBehalf`: the `resolve.onBehalfOf` feature is advertised only when it is on. */
   answerOnBehalf?: boolean;
-  /** Per-hook timeouts of the `resolve` / `review` / `outbound` / `contact` / `external` callouts (config `hostCallouts`). */
-  calloutTimeouts?: { resolve?: number; review?: number; outbound?: number; contact?: number; external?: number };
+  /** Per-hook timeouts of the `resolve` / `review` / `outbound` / `contact` / `external` / `front` callouts (config `hostCallouts`). */
+  calloutTimeouts?: { resolve?: number; review?: number; outbound?: number; contact?: number; external?: number; front?: number };
   /** The features of the modules that run (`ModuleManifest.features`; the external MCP module's `external.mcp`), advertised after the kernel's own. */
   moduleFeatures?: () => readonly string[];
   /** `explain`: a routing record, a side effect by operationId, or (`chain`) an agent input's chain. */
@@ -732,6 +733,34 @@ export class HostService implements HostFrames {
   }
 
   /**
+   * The router's `resolveFront`: ask the connected host (`policy { hook: 'front' }`) which session is
+   * currently in front for a binding with `session: "front"`. Returns `null` when the host returns null/undefined.
+   */
+  async frontCallout(req: FrontRequest): Promise<FrontAnswer | null> {
+    const h = this.host;
+    if (!h || !h.hooks.has('front')) {
+      const err = new Error(h ? `host ${h.name} does not answer front callouts` : 'no host connected');
+      (err as { code?: string }).code = 'no_host';
+      throw err;
+    }
+    const args = {
+      rule: req.rule,
+      ...(req.agent !== undefined ? { agent: req.agent } : {}),
+      input: req.input,
+      envelope: req.envelope,
+    };
+    const r = await h.peer.request({ type: 'policy', hook: 'front', args }, this.d.calloutTimeouts?.front ?? 1500);
+    if (!r.ok) {
+      const err = new Error(`${r.error?.code ?? 'error'}: ${r.error?.message ?? ''}`);
+      (err as { code?: string }).code = r.error?.code ?? 'error';
+      throw err;
+    }
+    if (r.value === undefined || r.value === null) return null;
+    if (!check(FrontCalloutAnswer, r.value)) throw new Error(`bad front answer: ${errors(FrontCalloutAnswer, r.value).slice(0, 2).join('; ')}`);
+    return r.value;
+  }
+
+  /**
    * `Policy.resolve` asked of the host (hook `resolve`). Throws when the host does
    * not answer it, times out, fails or answers something that is not a Resolver:
    * the caller falls back to its own policy.
@@ -892,6 +921,7 @@ export const FEATURES = [
   'attention',
   'binding.tag',
   'blobs',
+  'session.front',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */
@@ -968,8 +998,8 @@ export interface StoredScope {
 }
 
 /** The `policy` hooks a host may answer. */
-export type CalloutHook = 'route' | 'resolve' | 'review' | 'outbound' | 'outbound.content' | 'outbound.scoped' | 'contact' | 'external';
-const HOOKS: readonly CalloutHook[] = ['route', 'resolve', 'review', 'outbound', 'outbound.content', 'outbound.scoped', 'contact', 'external'];
+export type CalloutHook = 'route' | 'front' | 'resolve' | 'review' | 'outbound' | 'outbound.content' | 'outbound.scoped' | 'contact' | 'external';
+const HOOKS: readonly CalloutHook[] = ['route', 'front', 'resolve', 'review', 'outbound', 'outbound.content', 'outbound.scoped', 'contact', 'external'];
 
 /** `host.hello.callouts`: `true` = route only; a list names the hooks (unknown names ignored). */
 export function calloutHooks(c: boolean | string[] | undefined): Set<CalloutHook> {

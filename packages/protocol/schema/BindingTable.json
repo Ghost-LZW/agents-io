@@ -103,6 +103,95 @@
               },
               "includeSelf": {
                 "type": "boolean"
+              },
+              "sourceKind": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "const": "owner_device",
+                      "type": "string"
+                    },
+                    {
+                      "const": "owner_voice",
+                      "type": "string"
+                    },
+                    {
+                      "const": "channel",
+                      "type": "string"
+                    },
+                    {
+                      "const": "a2a",
+                      "type": "string"
+                    },
+                    {
+                      "const": "agent_send",
+                      "type": "string"
+                    },
+                    {
+                      "const": "conversation_relay",
+                      "type": "string"
+                    },
+                    {
+                      "const": "task_handoff",
+                      "type": "string"
+                    },
+                    {
+                      "const": "inbox_wake",
+                      "type": "string"
+                    },
+                    {
+                      "const": "pr_event",
+                      "type": "string"
+                    },
+                    {
+                      "const": "extension_event",
+                      "type": "string"
+                    },
+                    {
+                      "const": "agents_api",
+                      "type": "string"
+                    },
+                    {
+                      "const": "webhook",
+                      "type": "string"
+                    },
+                    {
+                      "const": "timer",
+                      "type": "string"
+                    },
+                    {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook": {
+                "type": "string"
+              },
+              "chainId": {
+                "type": "string"
+              },
+              "hop": {
+                "type": "object",
+                "properties": {
+                  "min": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "eq": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                }
               }
             }
           },
@@ -149,6 +238,45 @@
               },
               {
                 "const": "topic",
+                "type": "string"
+              },
+              {
+                "const": "front",
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "key"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "fallbackSession": {
+            "anyOf": [
+              {
+                "const": "main",
+                "type": "string"
+              },
+              {
+                "const": "per-conversation",
+                "type": "string"
+              },
+              {
+                "const": "per-thread",
+                "type": "string"
+              },
+              {
+                "const": "topic",
+                "type": "string"
+              },
+              {
+                "const": "front",
                 "type": "string"
               },
               {
