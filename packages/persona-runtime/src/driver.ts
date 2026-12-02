@@ -461,10 +461,10 @@ export function buildInteractionPayload(id: string, sessionId: string, req: Requ
       kind: 'question',
       session_id: sessionId,
       questions: req.questions.map((q) => ({
-        question: q.prompt,
+        question: q.text,
         ...(q.header ? { header: q.header } : {}),
         ...(q.options?.length ? { options: q.options.map((o) => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })) } : {}),
-        ...(q.multi ? { multi_select: true } : {}),
+        ...(q.multiSelect ? { multi_select: true } : {}),
       })),
     };
   }
@@ -484,8 +484,8 @@ export function resolutionToDecision(req: RequestOpened, res: InteractionResolut
     const answers: Record<string, string | string[]> = {};
     if (req.questions?.length) {
       for (const q of req.questions) {
-        const v = rawAnswers[q.prompt] ?? rawAnswers[q.id];
-        if (v !== undefined) answers[q.id] = q.multi ? v.split(', ').filter(Boolean) : v;
+        const v = rawAnswers[q.text] ?? rawAnswers[q.id];
+        if (v !== undefined) answers[q.id] = q.multiSelect ? v.split(', ').filter(Boolean) : v;
       }
     } else {
       Object.assign(answers, rawAnswers);
@@ -495,7 +495,8 @@ export function resolutionToDecision(req: RequestOpened, res: InteractionResolut
   if (res.allow === true || res.approve === true) {
     return res.always ? { kind: 'allow_session' } : { kind: 'allow_once' };
   }
-  return { kind: 'deny', ...(res.message ?? res.feedback ? { reason: res.message ?? res.feedback } : {}) };
+  const msg = res.message ?? res.feedback;
+  return { kind: 'deny', ...(msg ? { message: msg } : {}) };
 }
 
 /** Convenience factory wiring `AgentsIoRuntimeDriver` + `PersonaRuntime` with `caps.assistant: true`. */

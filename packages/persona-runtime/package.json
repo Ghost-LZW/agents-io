@@ -11,7 +11,8 @@
   },
   "files": ["dist"],
   "dependencies": {
-    "@agents-io/protocol": "workspace:*"
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0"
   },
   "devDependencies": {
     "@agents-io/testkit": "workspace:*"

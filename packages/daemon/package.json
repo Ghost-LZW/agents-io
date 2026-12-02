@@ -30,6 +30,7 @@
     "@agents-io/harness-jsonl-bridge": "workspace:*",
     "@agents-io/harness-persona": "workspace:*",
     "@agents-io/kernel": "workspace:*",
+    "@agents-io/persona-runtime": "workspace:*",
     "@agents-io/protocol": "workspace:*",
     "@agents-io/session": "workspace:*",
     "@sinclair/typebox": "^0.34.0",

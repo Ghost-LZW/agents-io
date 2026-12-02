@@ -284,6 +284,9 @@ importers:
       '@agents-io/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@agents-io/persona-runtime':
+        specifier: workspace:*
+        version: link:../persona-runtime
       '@agents-io/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -364,6 +367,19 @@ importers:
       '@agents-io/session':
         specifier: workspace:*
         version: link:../session
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+    devDependencies:
+      '@agents-io/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
+  packages/persona-runtime:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@sinclair/typebox':
         specifier: ^0.34.0
         version: 0.34.52

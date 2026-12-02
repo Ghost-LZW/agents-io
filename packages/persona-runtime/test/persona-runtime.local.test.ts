@@ -2,10 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Decision, SessionEvent } from '@agents-io/protocol';
+import type { ClientCommand, Decision, KernelContext, KernelSubscription, Origin, SessionEvent } from '@agents-io/protocol';
 import {
   Peer,
+  PERSONA_RUNTIME_PRINCIPAL_ID,
   createAgentsIoPersonaRuntime,
+  personaRuntimeModule,
   type AgentsIoRuntimeBackend,
   type HubTool,
   type InteractionPayload,
@@ -416,7 +418,7 @@ describe('PersonaRuntime with caps.assistant', () => {
         requestId: 'q-req',
         kind: 'question',
         title: 'Choose target',
-        questions: [{ id: 'env', prompt: 'Pick env', multi: true, options: [{ label: 'prod' }, { label: 'staging' }] }],
+        questions: [{ id: 'env', text: 'Pick env', multiSelect: true, options: [{ label: 'prod' }, { label: 'staging' }] }],
       },
     });
     await until(() => resolved.length === 1);
@@ -433,10 +435,164 @@ describe('PersonaRuntime with caps.assistant', () => {
       generation: 1,
       seq: 3,
       ts: Date.now(),
-      body: { t: 'request.opened', turnId: 't1', requestId: 'd-req', kind: 'approval', title: 'Confirm local' },
+      body: { t: 'request.opened', turnId: 't1', requestId: 'd-req', kind: 'tool_approval', title: 'Confirm local' },
     });
     await until(() => resolved.length === 2);
     expect(fallbackCalls).toBe(1);
     expect(resolved[1]).toEqual({ requestId: 'd-req', decision: { kind: 'allow_once' } });
+  });
+
+  it('personaRuntimeModule satisfies ModuleManifest, subscribes to kernel events, streams replies, and resolves phone cards', async () => {
+    expect(personaRuntimeModule.id).toBe('persona-runtime');
+    expect(personaRuntimeModule.kind).toBe('feature');
+    expect(personaRuntimeModule.config?.section).toBe('personaRuntime');
+    expect(personaRuntimeModule.config?.defaultEnabled).toBe(false);
+    expect(personaRuntimeModule.features).toEqual(['persona.runtime']);
+    expect(typeof personaRuntimeModule.setup).toBe('function');
+
+    const node = await startFakeNode();
+    cleanups.push(() => node.close());
+
+    const openedLanes: Array<{ sessionKey: string; agent?: string }> = [];
+    const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
+    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
+
+    const makeSub = (sessionKey: string): KernelSubscription => {
+      const queue: SessionEvent[] = [];
+      let wake: (() => void) | undefined;
+      const ctrl = {
+        closed: false,
+        push(ev: SessionEvent) {
+          queue.push(ev);
+          const w = wake;
+          wake = undefined;
+          w?.();
+        },
+      };
+      subscribers.set(sessionKey, ctrl);
+      return {
+        dropped: 0,
+        close() {
+          ctrl.closed = true;
+          const w = wake;
+          wake = undefined;
+          w?.();
+        },
+        async *[Symbol.asyncIterator]() {
+          while (!ctrl.closed || queue.length > 0) {
+            if (queue.length > 0) {
+              yield queue.shift()!;
+              continue;
+            }
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+          }
+        },
+      };
+    };
+
+    const fakeKernel = {
+      id: 'persona-runtime',
+      log: () => {},
+      events: () => [],
+      head: () => 0,
+      subscribe: (sessionKey: string) => makeSub(sessionKey),
+      lanes: {
+        has: (sk: string) => openedLanes.some((l) => l.sessionKey === sk),
+        open: async (sessionKey: string, agent?: string) => {
+          openedLanes.push({ sessionKey, agent });
+        },
+        command: async (cmd: ClientCommand, origin: Origin) => {
+          commands.push({ cmd, origin });
+          return { ok: true as const, value: {} };
+        },
+        input: async () => ({ ok: true as const, disposition: 'new_turn' as const }),
+      },
+      records: { get: () => undefined, set: () => {} },
+      blobs: { put: async () => 'sha256:test' },
+      runConfig: { get: () => ({ harness: 'h', kind: 'k', plan: false, ownerProfileSwitch: false, overridden: false }), set: () => {}, presets: () => [], offering: () => [] },
+    } as unknown as KernelContext;
+
+    const cfg = personaRuntimeModule.config!.resolve(
+      { socketPath: node.socketPath, agent: 'brain' },
+      { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
+    );
+
+    const inst = await personaRuntimeModule.setup(fakeKernel, cfg);
+    // Setup must not connect before start().
+    expect(inst.features?.()).toEqual([]);
+    expect(inst.hooks?.resolver?.({ sessionKey: 'persona-rt:s1' } as never)).toEqual({
+      kind: 'human',
+      principals: [PERSONA_RUNTIME_PRINCIPAL_ID],
+      routes: [],
+    });
+    expect(inst.hooks?.resolver?.({ sessionKey: 'other:s1' } as never)).toBeUndefined();
+
+    await inst.start!();
+    cleanups.push(async () => {
+      await inst.stop?.();
+    });
+    await node.ready;
+    expect(inst.features?.()).toEqual(['persona.runtime']);
+
+    await node.peer!.call('session.start', {
+      session_id: 'mod-1',
+      cwd: '/tmp/assistant',
+      assistant: true,
+    });
+    expect(openedLanes).toEqual([{ sessionKey: 'persona-rt:mod-1', agent: 'brain' }]);
+    const sub = subscribers.get('persona-rt:mod-1')!;
+    expect(sub).toBeDefined();
+
+    await node.peer!.call('session.watch', { session_id: 'mod-1' });
+    await node.peer!.call('session.send', { session_id: 'mod-1', text: 'Run deploy' });
+
+    // Emit streaming delta + request.opened + final text + turn.completed from kernel subscription.
+    node.resolveInteraction = () => ({ allow: true });
+    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 1, ts: Date.now(), body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'] } } as SessionEvent);
+    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 2, ts: Date.now(), body: { t: 'text.delta', turnId: 't1', delta: 'Deploying...' } } as SessionEvent);
+    sub.push({
+      v: 1,
+      sessionKey: 'persona-rt:mod-1',
+      generation: 1,
+      seq: 3,
+      ts: Date.now(),
+      body: {
+        t: 'request.opened',
+        requestId: 'req-mod-1',
+        kind: 'tool_approval',
+        title: 'Run deploy script',
+        risk: { writes: true },
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+      },
+    } as SessionEvent);
+
+    await until(() => commands.some((c) => c.cmd.type === 'resolve' && c.cmd.requestId === 'req-mod-1'));
+    const resCmd = commands.find((c) => c.cmd.type === 'resolve')!;
+    expect(resCmd.cmd).toEqual({
+      type: 'resolve',
+      sessionKey: 'persona-rt:mod-1',
+      requestId: 'req-mod-1',
+      decision: { kind: 'allow_once' },
+    });
+    expect(resCmd.origin.kind).toBe('peer');
+    expect(resCmd.origin.principal?.id).toBe(PERSONA_RUNTIME_PRINCIPAL_ID);
+
+    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 4, ts: Date.now(), body: { t: 'text.snapshot', turnId: 't1', text: 'Deployed.', final: true } } as SessionEvent);
+    sub.push({ v: 1, sessionKey: 'persona-rt:mod-1', generation: 1, seq: 5, ts: Date.now(), body: { t: 'turn.completed', turnId: 't1', status: 'completed' } } as SessionEvent);
+
+    await until(() =>
+      node.all('session.items').some((p) => (p.items as Array<{ text?: string }>).some((i) => i.text === 'Deployed.')),
+    );
+    await until(() => {
+      const s = node.last('runtime.sessions')?.sessions as Array<{ session_id: string; status: string }> | undefined;
+      return s?.find((x) => x.session_id === 'mod-1')?.status === 'done';
+    });
+
+    await inst.stop!();
+    expect(sub.closed).toBe(true);
   });
 });

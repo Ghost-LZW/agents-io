@@ -10,6 +10,7 @@ import { codexHarnessModule } from '@agents-io/harness-codex';
 import { bridgeHarnessModule } from '@agents-io/harness-jsonl-bridge';
 import { personaHarnessModule } from '@agents-io/harness-persona';
 import { ChannelRegistry, HarnessRegistry, ModuleRegistry, moduleChannelModule, type ModuleChannelEntry, type ModuleChannelSettings } from '@agents-io/kernel';
+import { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection } from '@agents-io/persona-runtime';
 import { acpServerModule, type AcpServerSection } from './acp-server.js';
 import { agUiModule, type AgUiSection } from './ag-ui.js';
 import { externalMcpModule, type ExternalMcpSection } from './external-mcp.js';
@@ -86,7 +87,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, personaRuntimeModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -108,6 +109,7 @@ export interface BuiltinModuleSections {
   ownerCommands?: OwnerCommandsSection;
   acpServer?: AcpServerSection;
   agUi?: AgUiSection;
+  personaRuntime?: PersonaRuntimeSection;
   externalMcp?: ExternalMcpSection;
 }
 
@@ -131,6 +133,9 @@ export type { AcpServerClient, AcpServerConfig, AcpServerSection } from './acp-s
 
 /** The AG-UI endpoint's section and settings (`agUi`). */
 export { DEFAULT_AG_UI_PORT, type AgUiConfig, type AgUiSection } from './ag-ui.js';
+
+/** The Persona runtime module (`personaRuntime`: exposes agents-io sessions on Persona's `runtime.sock`). */
+export { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection };
 
 /** The external MCP endpoint's settings and their parts (`Config.externalMcp`, deprecated: `Config.modules`). */
 export { DEFAULT_EXTERNAL_MCP_PORT, type ExternalMcpClient, type ExternalMcpConfig, type ExternalMcpSection } from './external-mcp.js';
