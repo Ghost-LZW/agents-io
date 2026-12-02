@@ -1,0 +1,442 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Decision, SessionEvent } from '@agents-io/protocol';
+import {
+  Peer,
+  createAgentsIoPersonaRuntime,
+  type AgentsIoRuntimeBackend,
+  type HubTool,
+  type InteractionPayload,
+  type InteractionResolution,
+} from '../src/index.js';
+
+interface FakeNode {
+  socketPath: string;
+  hello: Record<string, unknown> | undefined;
+  peer: Peer | undefined;
+  ready: Promise<void>;
+  events: Array<{ event: string; params: Record<string, unknown> }>;
+  asked: InteractionPayload[];
+  mcpToolsCalls: Array<Record<string, unknown>>;
+  mcpCalls: Array<Record<string, unknown>>;
+  tools: HubTool[];
+  resolveInteraction: (ix: InteractionPayload) => InteractionResolution | Promise<InteractionResolution>;
+  last(event: string): Record<string, unknown> | undefined;
+  all(event: string): Array<Record<string, unknown>>;
+  setHub(connected: boolean): void;
+  close(): Promise<void>;
+}
+
+async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub?: boolean } = {}): Promise<FakeNode> {
+  const dir = mkdtempSync('/tmp/aio-prt-');
+  const socketPath = join(dir, 'runtime.sock');
+  let markReady!: () => void;
+  const ready = new Promise<void>((r) => {
+    markReady = r;
+  });
+
+  const node: FakeNode = {
+    socketPath,
+    hello: undefined,
+    peer: undefined,
+    ready,
+    events: [],
+    asked: [],
+    mcpToolsCalls: [],
+    mcpCalls: [],
+    tools: opts.tools ?? [
+      { name: 'ask_user', description: 'Ask user' },
+      { name: 'phone_notify', description: 'Notify phone' },
+    ],
+    resolveInteraction: () => ({ allow: true }),
+    last: (ev) => node.events.filter((e) => e.event === ev).at(-1)?.params,
+    all: (ev) => node.events.filter((e) => e.event === ev).map((e) => e.params),
+    setHub: (connected) => {
+      hub = connected;
+      node.peer?.notify('runtime.hub', { connected });
+    },
+    close: async () => {
+      node.peer?.close();
+      await new Promise<void>((r) => server.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+
+  let hub = opts.hub ?? true;
+  const features = opts.features ?? ['assistant_pids', 'prefer_running', 'session_live'];
+
+  const server = createServer((socket) => {
+    const p = new Peer(socket, {
+      prefix: 'n',
+      onRequest: async (method, params) => {
+        if (method === 'runtime.hello') {
+          node.hello = params;
+          node.peer = p;
+          setImmediate(markReady);
+          return { protocol: 1, node_version: 'fake-1', hub, features };
+        }
+        if (method === 'mcp.tools') {
+          node.mcpToolsCalls.push(params);
+          return { tools: node.tools };
+        }
+        if (method === 'mcp.call') {
+          node.mcpCalls.push(params);
+          return { content: [{ type: 'text', text: `ran:${String(params.name)}` }], is_error: false };
+        }
+        if (method === 'interaction.create') {
+          const ix = params.interaction as InteractionPayload;
+          node.asked.push(ix);
+          return node.resolveInteraction(ix);
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+      onEvent: (event, params) => {
+        node.events.push({ event, params });
+      },
+    });
+  });
+
+  await new Promise<void>((r) => server.listen(socketPath, r));
+  return node;
+}
+
+async function until<T>(fn: () => T | undefined | false, timeoutMs = 3000): Promise<T> {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+describe('PersonaRuntime with caps.assistant', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length) {
+      await cleanups.pop()!();
+    }
+  });
+
+  it('declares caps.assistant, handles session.start/send/interrupt, streaming items, mcp.tools{assistant:true}, phone-first cards, and assistantPid', async () => {
+    const node = await startFakeNode();
+    cleanups.push(() => node.close());
+
+    const sentInputs: Array<{
+      sessionId: string;
+      sessionKey: string;
+      text: string;
+      context?: string;
+      clientMsgId?: string;
+      assistant: boolean;
+      mode?: string;
+      assistantTools?: readonly HubTool[];
+      callAssistantTool?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
+    const resolvedDecisions: Array<{ sessionKey: string; requestId: string; decision: Decision }> = [];
+    const interrupted: string[] = [];
+
+    const backend: AgentsIoRuntimeBackend = {
+      async openSession({ assistant }) {
+        return { workerPid: assistant ? 424242 : undefined, model: 'test-model' };
+      },
+      async sendInput(args) {
+        sentInputs.push(args);
+        return { queued: false };
+      },
+      async interrupt(sessionKey) {
+        interrupted.push(sessionKey);
+        return { settled: true };
+      },
+      async resolveRequest(sessionKey, requestId, decision) {
+        resolvedDecisions.push({ sessionKey, requestId, decision });
+      },
+    };
+
+    const { runtime, driver } = createAgentsIoPersonaRuntime(backend, {
+      socketPath: node.socketPath,
+      pushDelayMs: 5,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+
+    await node.ready;
+
+    // 1. Handshake declares caps.assistant and fetches mcp.tools { assistant: true }.
+    expect(node.hello).toMatchObject({
+      runtime: 'agents-io',
+      launcher: 'agents-io',
+      caps: {
+        start: true,
+        send: true,
+        interrupt: true,
+        rename: true,
+        close: true,
+        assistant: true,
+      },
+    });
+    await until(() => node.mcpToolsCalls.some((c) => c.assistant === true));
+
+    // 2. session.start with assistant: true honors requested session_id, preserves cwd, and reports assistantPid.
+    const started = await node.peer!.call<{ session: { session_id: string; cwd: string } }>('session.start', {
+      session_id: 'asst-1',
+      cwd: '/Users/demo/.persona/assistant',
+      assistant: true,
+    });
+    expect(started.session.session_id).toBe('asst-1');
+    expect(started.session.cwd).toBe('/Users/demo/.persona/assistant');
+
+    const pidEvent = await until(() => node.last('runtime.assistant_pids'));
+    expect(pidEvent).toEqual({ pids: { 'asst-1': 424242 } });
+
+    // Refuses reporting main process PID.
+    expect(runtime.assistantPid('asst-1', process.pid)).toBe(false);
+
+    // 3. Watch the session and send an assistant message with hidden <persona-context> and client_msg_id.
+    await node.peer!.call('session.watch', { session_id: 'asst-1', after_seq: 0 });
+    await node.peer!.call('session.send', {
+      session_id: 'asst-1',
+      text: 'Check the build',
+      context: 'Live snapshot: 2 pending tasks',
+      client_msg_id: 'cmsg-1',
+      assistant: true,
+      mode: 'default',
+      memory_dir: '/Users/demo/.persona/memory',
+    });
+
+    // Duplicate send with same client_msg_id is deduplicated (does not invoke backend twice).
+    await node.peer!.call('session.send', {
+      session_id: 'asst-1',
+      text: 'Check the build',
+      client_msg_id: 'cmsg-1',
+      assistant: true,
+    });
+    expect(sentInputs).toHaveLength(1);
+    expect(sentInputs[0]).toMatchObject({
+      sessionId: 'asst-1',
+      text: 'Check the build',
+      context: 'Live snapshot: 2 pending tasks',
+      clientMsgId: 'cmsg-1',
+      assistant: true,
+      mode: 'default',
+    });
+    expect(sentInputs[0]!.assistantTools?.map((t) => t.name)).toEqual(['ask_user', 'phone_notify']);
+
+    // Passthrough mcp.call { ..., assistant: true } works for assistant session.
+    const toolRes = await sentInputs[0]!.callAssistantTool!('phone_notify', { text: 'hi' });
+    expect(toolRes).toMatchObject({ is_error: false });
+    expect(node.mcpCalls).toEqual([
+      { name: 'phone_notify', args: { text: 'hi' }, session_id: 'asst-1', assistant: true },
+    ]);
+
+    // Visible chat items carry user text + client_msg_id, NOT <persona-context>.
+    const page1 = await node.peer!.call<{ items: Array<{ role: string; text?: string; client_msg_id?: string }> }>('session.items', {
+      session_id: 'asst-1',
+    });
+    expect(page1.items).toHaveLength(1);
+    expect(page1.items[0]).toMatchObject({ role: 'user', text: 'Check the build', client_msg_id: 'cmsg-1' });
+    expect(page1.items[0]!.text).not.toContain('Live snapshot');
+
+    // 4. Streaming deltas, tool items, and final snapshot push over session.delta / session.items.
+    const sk = driver.getSession('asst-1')!.sessionKey;
+    const mkEv = (seq: number, body: SessionEvent['body']): SessionEvent => ({
+      v: 1,
+      sessionKey: sk,
+      generation: 1,
+      seq,
+      ts: Date.now(),
+      body,
+    });
+
+    driver.handleSessionEvent(sk, mkEv(1, { t: 'turn.started', turnId: 't1', inputIds: ['in1'], run: { harness: 'claude', profile: 'default' } }));
+    driver.handleSessionEvent(sk, mkEv(2, { t: 'text.delta', turnId: 't1', delta: 'Working on ' }));
+    driver.handleSessionEvent(sk, mkEv(3, { t: 'item.started', turnId: 't1', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'running', inputSummary: 'pnpm test' } }));
+    driver.handleSessionEvent(sk, mkEv(4, { t: 'item.completed', turnId: 't1', item: { itemId: 'cmd1', type: 'command', title: 'pnpm test', status: 'completed', result: { ok: true, preview: 'all green' } } }));
+    driver.handleSessionEvent(sk, mkEv(5, { t: 'text.snapshot', turnId: 't1', text: 'Build is green.' }));
+    driver.handleSessionEvent(sk, mkEv(6, { t: 'turn.completed', turnId: 't1', status: 'completed' }));
+
+    await until(() => node.all('session.delta').some((d) => d.text === ''));
+    const deltas = node.all('session.delta').map((d) => d.text);
+    expect(deltas).toContain('Working on ');
+    expect(deltas.at(-1)).toBe('');
+
+    const fullPage = await node.peer!.call<{ items: Array<{ kind: string; tool_name?: string; text?: string }>; to_seq: number }>('session.items', {
+      session_id: 'asst-1',
+    });
+    expect(fullPage.items.map((i) => i.kind)).toEqual(['text', 'tool_use', 'tool_result', 'text']);
+    expect(fullPage.items[1]!.tool_name).toBe('Bash');
+    expect(fullPage.items[3]!.text).toBe('Build is green.');
+
+    // 5. Phone-first card: assistant session sends permission card to phone even if local UI is open, and maps resolution to Decision.
+    node.resolveInteraction = () => ({ allow: true, always: true });
+    driver.handleSessionEvent(
+      sk,
+      mkEv(7, {
+        t: 'request.opened',
+        turnId: 't2',
+        requestId: 'req-1',
+        kind: 'approval',
+        title: 'Run deploy script',
+        inputPreview: 'deploy.sh',
+      }),
+    );
+    await until(() => resolvedDecisions.length === 1);
+    expect(node.asked).toHaveLength(1);
+    expect(node.asked[0]).toMatchObject({ kind: 'permission', session_id: 'asst-1', tool_name: 'Run deploy script' });
+    expect(resolvedDecisions[0]).toEqual({
+      sessionKey: sk,
+      requestId: 'req-1',
+      decision: { kind: 'allow_session' },
+    });
+
+    // 6. Interrupt cancels open phone card (interaction.cancel) and settles the turn.
+    let holdCard!: (r: InteractionResolution) => void;
+    node.resolveInteraction = () => new Promise<InteractionResolution>((r) => {
+      holdCard = r;
+    });
+    driver.handleSessionEvent(
+      sk,
+      mkEv(8, {
+        t: 'request.opened',
+        turnId: 't3',
+        requestId: 'req-2',
+        kind: 'approval',
+        title: 'Wait forever',
+      }),
+    );
+    await until(() => node.asked.length === 2);
+
+    const intRes = await node.peer!.call<{ ok: boolean; settled: boolean }>('session.interrupt', { session_id: 'asst-1' });
+    expect(intRes).toEqual({ ok: true, settled: true });
+    expect(interrupted).toEqual([sk]);
+    await until(() => node.all('interaction.cancel').length >= 1);
+    holdCard({ dismiss: true });
+
+    // 7. Assistant tools cannot be called from non-assistant sessions.
+    const ordinary = await node.peer!.call<{ session: { session_id: string } }>('session.start', {
+      session_id: 'ord-1',
+      cwd: '/tmp/some-project',
+      assistant: false,
+    });
+    await expect(
+      runtime.callTool({ name: 'ask_user', args: {}, session_id: ordinary.session.session_id, assistant: true }),
+    ).rejects.toThrow(/assistant MCP tools/);
+
+    // 8. Clearing assistantPid sends empty pids map.
+    driver.setWorkerPid('asst-1', 0);
+    await until(() => Object.keys((node.last('runtime.assistant_pids')?.pids as Record<string, number>) ?? {}).length === 0);
+  });
+
+  it('handles question cards, phone dismiss fallback, queued sends, item clipping + full fetch, and watch backfill', async () => {
+    const node = await startFakeNode();
+    cleanups.push(() => node.close());
+
+    const resolved: Array<{ requestId: string; decision: Decision }> = [];
+    let fallbackCalls = 0;
+
+    const backend: AgentsIoRuntimeBackend = {
+      async sendInput() {
+        return { queued: false };
+      },
+      async interrupt() {
+        return { settled: true };
+      },
+      async resolveRequest(_sk, requestId, decision) {
+        resolved.push({ requestId, decision });
+      },
+      async fallbackResolve() {
+        fallbackCalls++;
+        return { kind: 'allow_once' };
+      },
+    };
+
+    const { runtime, driver } = createAgentsIoPersonaRuntime(backend, {
+      socketPath: node.socketPath,
+      pushDelayMs: 5,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    await node.ready;
+
+    await node.peer!.call('session.start', { session_id: 'asst-2', cwd: '/tmp/asst', assistant: true });
+    const sk = driver.getSession('asst-2')!.sessionKey;
+
+    // First send marks session busy; second send while busy returns { queued: true }.
+    const r1 = await node.peer!.call<{ ok?: boolean; queued?: boolean }>('session.send', {
+      session_id: 'asst-2',
+      text: 'first',
+      client_msg_id: 'q1',
+    });
+    expect(r1.ok).toBe(true);
+    const r2 = await node.peer!.call<{ ok?: boolean; queued?: boolean }>('session.send', {
+      session_id: 'asst-2',
+      text: 'second',
+      client_msg_id: 'q2',
+    });
+    expect(r2.queued).toBe(true);
+
+    // Emit a large tool output (> 4KB) while unwatched, then watch with after_seq=0 -> backfills clipped item, session.item returns full text.
+    const bigOutput = 'A'.repeat(6000);
+    driver.handleSessionEvent(sk, {
+      v: 1,
+      sessionKey: sk,
+      generation: 1,
+      seq: 1,
+      ts: Date.now(),
+      body: { t: 'item.completed', turnId: 't1', item: { itemId: 'big1', type: 'command', title: 'cat', status: 'completed', result: { ok: true, preview: bigOutput } } },
+    });
+
+    await node.peer!.call('session.watch', { session_id: 'asst-2', after_seq: 0 });
+    const backfill = await until(() => node.last('session.items'));
+    const backItems = backfill.items as Array<{ id: string; kind: string; text: string; full_size?: number }>;
+    const toolRes = backItems.find((i) => i.kind === 'tool_result')!;
+    expect(toolRes.full_size).toBe(6000);
+    expect(toolRes.text.length).toBeLessThan(6000);
+
+    const full = await node.peer!.call<{ id: string; text: string }>('session.item', {
+      session_id: 'asst-2',
+      item_id: toolRes.id,
+    });
+    expect(full.text).toBe(bigOutput);
+
+    // Question card -> translates answers back to Decision { kind: 'answer' }.
+    node.resolveInteraction = () => ({ answers: { 'Pick env': 'prod, staging' } });
+    driver.handleSessionEvent(sk, {
+      v: 1,
+      sessionKey: sk,
+      generation: 1,
+      seq: 2,
+      ts: Date.now(),
+      body: {
+        t: 'request.opened',
+        turnId: 't1',
+        requestId: 'q-req',
+        kind: 'question',
+        title: 'Choose target',
+        questions: [{ id: 'env', prompt: 'Pick env', multi: true, options: [{ label: 'prod' }, { label: 'staging' }] }],
+      },
+    });
+    await until(() => resolved.length === 1);
+    expect(resolved[0]).toEqual({
+      requestId: 'q-req',
+      decision: { kind: 'answer', answers: { env: ['prod', 'staging'] } },
+    });
+
+    // Phone dismiss -> invokes local fallbackResolve.
+    node.resolveInteraction = () => ({ dismiss: true });
+    driver.handleSessionEvent(sk, {
+      v: 1,
+      sessionKey: sk,
+      generation: 1,
+      seq: 3,
+      ts: Date.now(),
+      body: { t: 'request.opened', turnId: 't1', requestId: 'd-req', kind: 'approval', title: 'Confirm local' },
+    });
+    await until(() => resolved.length === 2);
+    expect(fallbackCalls).toBe(1);
+    expect(resolved[1]).toEqual({ requestId: 'd-req', decision: { kind: 'allow_once' } });
+  });
+});

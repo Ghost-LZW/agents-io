@@ -13,6 +13,7 @@ const tiers = ['local', 'e2e', 'live'] as const;
 const src = (dir: string) => fileURLToPath(new URL(`./${dir}/src/index.ts`, import.meta.url));
 const alias = [
   { find: /^@agents-io\/protocol$/, replacement: src('packages/protocol') },
+  { find: /^@agents-io\/persona-runtime$/, replacement: src('packages/persona-runtime') },
   { find: /^@agents-io\/testkit$/, replacement: src('packages/testkit') },
   { find: /^@agents-io\/session$/, replacement: src('packages/session') },
   { find: /^@agents-io\/host-mcp$/, replacement: src('packages/host-mcp') },

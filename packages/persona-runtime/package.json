@@ -1,0 +1,19 @@
+{
+  "name": "@agents-io/persona-runtime",
+  "version": "0.1.0",
+  "description": "Persona Agent runtime adapter for agents-io: exposes agents-io sessions as a Persona runtime with caps.assistant",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@agents-io/testkit": "workspace:*"
+  }
+}
