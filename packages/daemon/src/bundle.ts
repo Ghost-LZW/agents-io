@@ -1,10 +1,14 @@
+import { httpWebhookChannelModule, type HttpWebhookChannelEntry, type HttpWebhookChannelSettings } from '@agents-io/channel-http-webhook';
 import { bridgeChannelModule, type BridgeChannelEntry } from '@agents-io/channel-jsonl-bridge';
 import { larkBotChannelModule, type LarkBotChannelEntry, type LarkBotChannelSettings } from '@agents-io/channel-lark-bot';
 import { mailChannelModule, type MailChannelEntry } from '@agents-io/channel-mail';
+import { personaChannelModule, type PersonaChannelEntry, type PersonaChannelSettings } from '@agents-io/channel-persona';
+import { providerChannelModule, type ProviderChannelEntry } from '@agents-io/channel-provider';
 import { acpHarnessModule } from '@agents-io/harness-acp';
 import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { codexHarnessModule } from '@agents-io/harness-codex';
 import { bridgeHarnessModule } from '@agents-io/harness-jsonl-bridge';
+import { personaHarnessModule } from '@agents-io/harness-persona';
 import { ChannelRegistry, HarnessRegistry, ModuleRegistry, moduleChannelModule, type ModuleChannelEntry, type ModuleChannelSettings } from '@agents-io/kernel';
 import { acpServerModule, type AcpServerSection } from './acp-server.js';
 import { agUiModule, type AgUiSection } from './ag-ui.js';
@@ -29,21 +33,29 @@ import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
  * `launchAliases` (deprecated, one release): the `HarnessInstance` fields their launch settings
  * were under before `launch`.
  */
-export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, codexHarnessModule, bridgeHarnessModule, acpHarnessModule], {
+export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, codexHarnessModule, bridgeHarnessModule, acpHarnessModule, personaHarnessModule], {
   launchAliases: { [claudeCodeHarnessModule.kind]: 'claude', [codexHarnessModule.kind]: 'codex' },
 });
 
 /**
  * The built-in channel types, in the order of the config file schema's union. An entry without an
  * `evidence` grant gives what the adapters shipped here say they can (their `caps.evidence`) for
- * lark-bot and mail; a bridge's or a module's peer is someone else's code, so only `device_only`
+ * lark-bot, mail and http-webhook (which verifies HMAC signatures); a bridge's, module's,
+ * provider's or persona's peer is external or user-configured code, so only `device_only`
  * (channel-stamping E3). This trust is given here, by the composition root, not by the modules.
  * What a type adds to the console is its own (`ChannelModule.admin`: lark-bot's bot provisioning),
  * mounted by the gateway for the types its registry has.
  */
-export const builtinChannels = new ChannelRegistry([larkBotChannelModule, mailChannelModule, bridgeChannelModule, moduleChannelModule], {
-  defaultEvidence: { [larkBotChannelModule.type]: 'caps', [mailChannelModule.type]: 'caps' },
-});
+export const builtinChannels = new ChannelRegistry(
+  [larkBotChannelModule, mailChannelModule, httpWebhookChannelModule, providerChannelModule, personaChannelModule, bridgeChannelModule, moduleChannelModule],
+  {
+    defaultEvidence: {
+      [larkBotChannelModule.type]: 'caps',
+      [mailChannelModule.type]: 'caps',
+      [httpWebhookChannelModule.type]: 'caps',
+    },
+  },
+);
 
 /**
  * The built-in feature modules (core-slimming G6), in the order their tools, commands, features and
@@ -124,10 +136,24 @@ export { DEFAULT_AG_UI_PORT, type AgUiConfig, type AgUiSection } from './ag-ui.j
 export { DEFAULT_EXTERNAL_MCP_PORT, type ExternalMcpClient, type ExternalMcpConfig, type ExternalMcpSection } from './external-mcp.js';
 
 /** A built-in channel type's own keys, as written (`ChannelEntry` adds the keys every entry has). */
-export type BuiltinChannelEntry = LarkBotChannelEntry | MailChannelEntry | BridgeChannelEntry | ModuleChannelEntry;
+export type BuiltinChannelEntry =
+  | LarkBotChannelEntry
+  | MailChannelEntry
+  | HttpWebhookChannelEntry
+  | ProviderChannelEntry
+  | PersonaChannelEntry
+  | BridgeChannelEntry
+  | ModuleChannelEntry;
 
 /** A built-in channel type's own keys, resolved (`ResolvedChannel` adds the keys every entry has and `account`). */
-export type BuiltinChannelSettings = LarkBotChannelSettings | MailChannelEntry | BridgeChannelEntry | ModuleChannelSettings;
+export type BuiltinChannelSettings =
+  | LarkBotChannelSettings
+  | MailChannelEntry
+  | HttpWebhookChannelSettings
+  | ProviderChannelEntry
+  | PersonaChannelSettings
+  | BridgeChannelEntry
+  | ModuleChannelSettings;
 
 /** Deprecated, kept for one release: moved to `@agents-io/channel-lark-bot`. */
 export type { LarkChannelConfig } from '@agents-io/channel-lark-bot';

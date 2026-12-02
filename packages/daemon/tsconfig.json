@@ -12,8 +12,12 @@
     { "path": "../../harness/claude-code" },
     { "path": "../../harness/codex" },
     { "path": "../../harness/jsonl-bridge" },
+    { "path": "../../harness/persona" },
+    { "path": "../../channel/http-webhook" },
     { "path": "../../channel/lark-bot" },
     { "path": "../../channel/mail" },
+    { "path": "../../channel/persona" },
+    { "path": "../../channel/provider" },
     { "path": "../../channel/jsonl-bridge" }
   ]
 }

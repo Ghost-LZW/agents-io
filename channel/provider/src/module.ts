@@ -9,7 +9,7 @@ import type { ProviderBackoffOptions, ProviderMode } from './runner.js';
  * deduplication, crash backoff, credential hygiene, and machine placement declaration.
  */
 
-export interface ProviderChannelEntry {
+export type ProviderChannelEntry = {
   type: 'provider';
   mode: ProviderMode;
   command: string;
@@ -25,7 +25,7 @@ export interface ProviderChannelEntry {
   dedupTtlMs?: number;
   machine?: string;
   config?: unknown;
-}
+};
 
 /** A command-line flag naming a secret (`--token`, `--api-key=`): the next argument (or its value) is one. */
 const SECRET_FLAG = /^--?[\w-]*(secret|password|passwd|token|api[-_]?key|credential|auth)[\w-]*$/i;

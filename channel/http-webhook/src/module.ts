@@ -41,7 +41,7 @@ export const EndpointConfigSchema = Type.Object({
 export type EndpointConfigEntry = Static<typeof EndpointConfigSchema>;
 
 /** An `http-webhook` config entry as written (multi-endpoint map or single-endpoint shorthand). */
-export interface HttpWebhookChannelEntry {
+export type HttpWebhookChannelEntry = {
   type: 'http-webhook';
   listen?: string;
   host?: string;
@@ -68,10 +68,10 @@ export interface HttpWebhookChannelEntry {
   senderField?: string;
   eventTypeHeader?: string;
   eventTypeField?: string;
-}
+};
 
 /** Resolved `http-webhook` settings passed to `create()`. */
-export interface HttpWebhookChannelSettings {
+export type HttpWebhookChannelSettings = {
   type: 'http-webhook';
   host: string;
   port: number;
@@ -80,7 +80,7 @@ export interface HttpWebhookChannelSettings {
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
   endpoints: Record<string, EndpointConfig>;
-}
+};
 
 function resolveEndpoint(
   raw: EndpointConfigEntry,
