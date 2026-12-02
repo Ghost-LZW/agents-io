@@ -12,6 +12,7 @@ import {
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
+  type OverviewReadResult,
   type AdminSession,
   type AdminSessions,
   type AdminChannelsApplied,
@@ -798,6 +799,7 @@ export class Gateway {
         current: (id, keyId, access) => this.backends.current(id, keyId, access),
         history: (id) => this.o.config.backends?.[id]?.history === true,
         scopes: (id) => this.o.config.backends?.[id]?.scopes === true,
+        overview: (id) => this.o.config.backends?.[id]?.overview === true,
       },
       scopes: {
         list: () => ({ ok: true, value: { scopes: this.listAgentScopes() } }),
@@ -807,6 +809,7 @@ export class Gateway {
           return { ok: true, value: { scope, channels } };
         },
       },
+      overview: () => ({ ok: true, value: this.overviewRead() }),
       blobs: {
         stat: (ref, backend) => this.hostBlobs.stat(ref, backend),
         get: (f, backend) => this.hostBlobs.get(f, backend),
@@ -1412,6 +1415,70 @@ export class Gateway {
    * `backends.list` / `GET /api/backends`: the configured backends, then the ids that left the config
    * but still have a consumer (items, a cursor, grants kept under the id, PB-2). Registers nobody.
    */
+  /** Read-only operational overview for management UIs (`overview.read`): never includes secret values. */
+  overviewRead(): OverviewReadResult {
+    const scopes = this.listAgentScopes();
+    const agents = scopes.map((scope) => ({
+      scope,
+      channels: this.agentInboundChannels(scope.id) ?? [],
+    }));
+    const rawBackends = this.backendsList().backends;
+    const backends = rawBackends.map((b) => {
+      const keys: Array<{ id: string; level: 'readwrite' | 'read'; connections: number; createdAt?: number }> = [];
+      if (b.key) {
+        keys.push({
+          id: b.key.id,
+          level: 'readwrite',
+          connections: b.connections,
+          createdAt: b.key.createdAt,
+        });
+      }
+      if (b.read?.key) {
+        keys.push({
+          id: b.read.key.id,
+          level: 'read',
+          connections: b.read.connections,
+          createdAt: b.read.key.createdAt,
+        });
+      }
+      return {
+        id: b.id,
+        configured: b.configured,
+        ...(b.note !== undefined ? { note: b.note } : {}),
+        pending: b.pending,
+        keys,
+      };
+    });
+
+    const externalClients: Array<{ module: string; id: string; level: string; connections: number }> = [];
+    for (const m of this.modules.statuses()) {
+      const st = m.status as { clients?: unknown; connections?: unknown } | undefined;
+      if (!st || !Array.isArray(st.clients)) continue;
+      const conns = typeof st.connections === 'number' && Number.isFinite(st.connections) ? Math.max(0, Math.floor(st.connections)) : 0;
+      for (const name of st.clients) {
+        if (typeof name !== 'string' || !name) continue;
+        externalClients.push({
+          module: m.id,
+          id: name,
+          level: m.id,
+          connections: conns,
+        });
+      }
+    }
+
+    return {
+      agents,
+      bindings: {
+        config: this.router.configTable() ?? null,
+        host: this.router.hostTable() ?? null,
+        hostConnected: this.router.hostConnected,
+      },
+      watches: this.listWatches(),
+      backends,
+      externalClients,
+    };
+  }
+
   backendsList(): BackendsListResult {
     const configured = this.o.config.backends ?? {};
     const consumers = new Map(this.hostQueue.consumers().flatMap((x) => (x.target !== undefined && x.name === `backend:${x.target}` ? [[x.target, x] as const] : [])));

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -42,9 +43,10 @@ func TestInboxScopesListAndChannels(t *testing.T) {
 	)
 
 	// Record one group place and one dm place so narrowed kind=group route expands to exact group id only.
+	now := time.Now()
 	st := r.x.store()
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "demo-chat", Account: "work", ConversationID: "oc_grp1"}, ConvKind: "group"})
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "demo-chat", Account: "work", ConversationID: "oc_dm1"}, ConvKind: "dm"})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "demo-chat", Account: "work", ConversationID: "oc_grp1"}, ConvKind: "group", ReceivedAt: now})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "demo-chat", Account: "work", ConversationID: "oc_dm1"}, ConvKind: "dm", ReceivedAt: now})
 
 	// 1. inbox_scope.list via JSON-RPC protocol (dispatched through ext.Program.InboxScopes).
 	var listRes wire.InboxScopeListResult
@@ -121,11 +123,12 @@ func TestInboxScopesRouterCacheMergeAndExpansion(t *testing.T) {
 		}),
 	)
 	r.waitState(wire.ConnectorStateOk)
+	now := time.Now()
 	st := r.x.store()
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "lark-bot", Account: "work", ConversationID: "oc_team"}, ConvKind: "group"})
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "lark-bot", Account: "personal", ConversationID: "oc_team"}, ConvKind: "group"})
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "provider", Account: "linear", ConversationID: "issue-42"}, ConvKind: "other"})
-	st.sawPlace(itemRec{Route: &replyRoute{Channel: "http-webhook", Account: "github-pr", ConversationID: "repo-1"}, ConvKind: "other"})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "lark-bot", Account: "work", ConversationID: "oc_team"}, ConvKind: "group", ReceivedAt: now})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "lark-bot", Account: "personal", ConversationID: "oc_team"}, ConvKind: "group", ReceivedAt: now})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "provider", Account: "linear", ConversationID: "issue-42"}, ConvKind: "other", ReceivedAt: now})
+	st.sawPlace(itemRec{Route: &replyRoute{Channel: "http-webhook", Account: "github-pr", ConversationID: "repo-1"}, ConvKind: "other", ReceivedAt: now})
 
 	// Seed cached router snapshot (router sends agent:reviewer without session + provider/webhook/no-account matchers).
 	r.x.scopeMu.Lock()

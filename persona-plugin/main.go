@@ -145,6 +145,9 @@ type app struct {
 	scopeCache  routerScopeCache
 	scopeWakeCh chan struct{}
 
+	overviewMu    sync.RWMutex
+	overviewCache routerOverviewCache
+
 	wakeCh chan struct{}
 	bg     sync.WaitGroup // the worker: once it is over no run is started
 	runs   sync.WaitGroup
@@ -200,6 +203,12 @@ func program(x *app) ext.Program {
 			inboxScopeContributionID: {
 				List:     x.inboxScopesList,
 				Channels: x.inboxScopeChannels,
+			},
+		},
+		UI: map[string]ext.Page{
+			uiOverviewID: {
+				Render: x.renderOverview,
+				Action: x.actionOverview,
 			},
 		},
 	}

@@ -114,12 +114,16 @@ export interface HostServiceDeps {
     history(id: string): boolean;
     /** `backends.<id>.scopes`: the backend may use `scopes.list` and `scopes.channels`. */
     scopes?(id: string): boolean;
+    /** `backends.<id>.overview`: the backend may use `overview.read`. */
+    overview?(id: string): boolean;
   };
   /** `scopes.list` / `scopes.channels` (feature `inbox.scopes`): agent scopes and their inbound channels. */
   scopes?: {
     list(): Outcome;
     channels(scope: string): Outcome;
   };
+  /** `overview.read` (feature `overview.read`): read-only operational snapshot (never carries secret values). */
+  overview?(): Outcome;
   /**
    * `blob.stat` / `blob.get` / `blob.put` (feature `blobs`, PB-6). `backend`: the frame came with that
    * backend's key and sees only its own blobs; without it, the shared store. Absent (an embedder
@@ -292,11 +296,13 @@ export class HostService implements HostFrames {
       if (backend.access === 'read') {
         // PB-7: a read key observes. Default deny, and one answer for everything it may not do.
         const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
-        if (!(READ_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed)) return READ_ONLY;
+        const overviewAllowed = f.type === 'overview.read' && this.d.backends.overview?.(backend.id) === true;
+        if (!(READ_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed || overviewAllowed)) return READ_ONLY;
       } else {
         // PB-1: default deny. A frame added later is not a backend's until it is listed here.
         const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
-        const allowed = BACKEND_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed;
+        const overviewAllowed = f.type === 'overview.read' && this.d.backends.overview?.(backend.id) === true;
+        const allowed = BACKEND_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed || overviewAllowed;
         if (!allowed) return fail('forbidden', `${f.type} is not open to a backend key`);
       }
     }
@@ -404,6 +410,17 @@ export class HostService implements HostFrames {
         const channels = this.d.router.agentInboundChannels(f.scope);
         if (!channels) return fail('not_found', `unknown scope ${JSON.stringify(f.scope)}`);
         return ok({ scope: f.scope, channels });
+      }
+      case 'overview.read': {
+        if (this.d.overview) return this.d.overview();
+        const scopes = this.d.router.listAgentScopes();
+        return ok({
+          agents: scopes.map((scope) => ({ scope, channels: this.d.router.agentInboundChannels(scope.id) ?? [] })),
+          bindings: { config: this.d.router.configTable() ?? null, host: this.d.router.hostTable() ?? null, hostConnected: this.d.router.hostConnected },
+          watches: [],
+          backends: [],
+          externalClients: [],
+        });
       }
     }
   }
@@ -543,7 +560,7 @@ export class HostService implements HostFrames {
       backend: { id: b.id, access: 'read' },
       bindings: { version: null, active: false },
       // Only what a read key can use (READ_FRAMES): not `blobs`, which says blob.put too.
-      features: [BACKENDS_FEATURE, 'binding.tag', ...(this.d.blobs ? [BLOBS_READ_FEATURE] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : [])],
+      features: [BACKENDS_FEATURE, 'binding.tag', ...(this.d.blobs ? [BLOBS_READ_FEATURE] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -591,7 +608,7 @@ export class HostService implements HostFrames {
       ...(f.consumer !== undefined ? { inbound: { consumer: name, acked: this.d.queue.cursor(name), head: this.d.queue.headOf(name) } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
       // Only what a backend key can use now (the frames in BACKEND_FRAMES).
-      features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : [])],
+      features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -940,6 +957,7 @@ export const FEATURES = [
   'blobs',
   'session.front',
   'inbox.scopes',
+  'overview.read',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

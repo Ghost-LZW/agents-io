@@ -54,6 +54,7 @@ describe('HostService scopes.list and scopes.channels', () => {
         current: () => true,
         history: () => false,
         scopes: (id) => id === 'alpha' && backendScopes,
+        overview: (id) => id === 'alpha' && backendScopes,
       },
       log: () => {},
     });
@@ -108,6 +109,8 @@ describe('HostService scopes.list and scopes.channels', () => {
     expect((h1 as { ok: true; value: { features: string[] } }).value.features).not.toContain('inbox.scopes');
     const r1 = await denied.host.handle(p1 as never, { v: 1, type: 'scopes.list', id: '2' });
     expect(r1).toMatchObject({ ok: false, code: 'forbidden' });
+    const o1 = await denied.host.handle(p1 as never, { v: 1, type: 'overview.read', id: '3' });
+    expect(o1).toMatchObject({ ok: false, code: 'forbidden' });
     denied.host.close();
     denied.router.close();
     denied.watches.close();
@@ -119,8 +122,13 @@ describe('HostService scopes.list and scopes.channels', () => {
     const h2 = await allowed.host.handle(p2 as never, { v: 1, type: 'host.hello', id: '1', token: 'aiob_alpha', name: 'a' });
     expect(h2.ok).toBe(true);
     expect((h2 as { ok: true; value: { features: string[] } }).value.features).toContain('inbox.scopes');
+    expect((h2 as { ok: true; value: { features: string[] } }).value.features).toContain('overview.read');
     const r2 = await allowed.host.handle(p2 as never, { v: 1, type: 'scopes.list', id: '2' });
     expect(r2.ok).toBe(true);
+    const o2 = await allowed.host.handle(p2 as never, { v: 1, type: 'overview.read', id: '3' });
+    expect(o2.ok).toBe(true);
+    expect(JSON.stringify(o2)).not.toContain('aiob_alpha');
+    expect(JSON.stringify(o2)).not.toContain('host-tok');
     allowed.host.close();
     allowed.router.close();
     allowed.watches.close();

@@ -21,9 +21,11 @@ const (
 	frameAck            = "message.ack"
 	frameScopesList     = "scopes.list"
 	frameScopesChannels = "scopes.channels"
+	frameOverviewRead   = "overview.read"
 
-	featureBackends    = "backends"
-	featureInboxScopes = "inbox.scopes"
+	featureBackends     = "backends"
+	featureInboxScopes  = "inbox.scopes"
+	featureOverviewRead = "overview.read"
 	// accessRead is hello's backend.access for a read key: an observer, which this program cannot be.
 	accessRead = "read"
 
@@ -216,6 +218,109 @@ type routerScopesListResult struct {
 type routerScopesChannelsResult struct {
 	Scope    string               `json:"scope"`
 	Channels []routerScopeChannel `json:"channels"`
+}
+
+type routerOverviewAgent struct {
+	Scope    routerScope          `json:"scope"`
+	Channels []routerScopeChannel `json:"channels"`
+}
+
+type routerBindingMatch struct {
+	Channel          string   `json:"channel,omitempty"`
+	Account          string   `json:"account,omitempty"`
+	Conversation     string   `json:"conversation,omitempty"`
+	ConversationKind string   `json:"conversationKind,omitempty"`
+	SourceKind       string   `json:"sourceKind,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+	Webhook          string   `json:"webhook,omitempty"`
+	From             string   `json:"from,omitempty"`
+	Mentions         []string `json:"mentions,omitempty"`
+	ActionPrefix     string   `json:"actionPrefix,omitempty"`
+}
+
+type routerBinding struct {
+	ID      string             `json:"id"`
+	Match   routerBindingMatch `json:"match"`
+	On      string             `json:"on"`
+	Agent   string             `json:"agent,omitempty"`
+	Session string             `json:"session,omitempty"`
+	To      string             `json:"to,omitempty"`
+	Tag     string             `json:"tag,omitempty"`
+}
+
+type routerBindingTable struct {
+	Version  string          `json:"version"`
+	Bindings []routerBinding `json:"bindings"`
+}
+
+type routerHostBindingTable struct {
+	Table     routerBindingTable `json:"table"`
+	Active    bool               `json:"active"`
+	Suspended string             `json:"suspended,omitempty"`
+}
+
+type routerBindingsState struct {
+	Config        *routerBindingTable     `json:"config"`
+	Host          *routerHostBindingTable `json:"host"`
+	HostConnected bool                    `json:"hostConnected"`
+}
+
+type routerWatchSource struct {
+	Channel          string `json:"channel,omitempty"`
+	Account          string `json:"account,omitempty"`
+	Conversation     string `json:"conversation,omitempty"`
+	ConversationKind string `json:"conversationKind,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Webhook          string `json:"webhook,omitempty"`
+	Schedule         string `json:"schedule,omitempty"`
+	AgentEvent       *struct {
+		Event      string `json:"event,omitempty"`
+		Agent      string `json:"agent,omitempty"`
+		SessionKey string `json:"sessionKey,omitempty"`
+	} `json:"agentEvent,omitempty"`
+}
+
+type routerWatch struct {
+	ID        string            `json:"id"`
+	Source    routerWatchSource `json:"source"`
+	Target    struct {
+		SessionKey string `json:"sessionKey"`
+	} `json:"target"`
+	Mode      string `json:"mode"`
+	Once      bool   `json:"once,omitempty"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"`
+	Note      string `json:"note,omitempty"`
+	CreatedBy string `json:"createdBy,omitempty"`
+}
+
+type routerOverviewBackendKey struct {
+	ID          string `json:"id"`
+	Level       string `json:"level"`
+	Connections int    `json:"connections"`
+	CreatedAt   int64  `json:"createdAt,omitempty"`
+}
+
+type routerOverviewBackend struct {
+	ID         string                     `json:"id"`
+	Configured bool                       `json:"configured"`
+	Note       string                     `json:"note,omitempty"`
+	Pending    int                        `json:"pending"`
+	Keys       []routerOverviewBackendKey `json:"keys"`
+}
+
+type routerOverviewExternalClient struct {
+	Module      string `json:"module"`
+	ID          string `json:"id"`
+	Level       string `json:"level"`
+	Connections int    `json:"connections"`
+}
+
+type routerOverview struct {
+	Agents          []routerOverviewAgent          `json:"agents"`
+	Bindings        routerBindingsState            `json:"bindings"`
+	Watches         []routerWatch                  `json:"watches"`
+	Backends        []routerOverviewBackend        `json:"backends"`
+	ExternalClients []routerOverviewExternalClient `json:"externalClients"`
 }
 
 // deliverResult is the settled record of a deliver.

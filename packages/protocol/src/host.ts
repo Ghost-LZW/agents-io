@@ -7,7 +7,7 @@ import { RunSpec } from './run.js';
 import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
-import { WatchAgentEventSource, WatchSourceKind } from './watch.js';
+import { Watch, WatchAgentEventSource, WatchSourceKind } from './watch.js';
 import { BLOB_FRAME_MAX_BYTES, ResultFrame } from './wire.js';
 
 /*
@@ -759,7 +759,11 @@ export const ScopesChannels = Type.Object({
 });
 export type ScopesChannels = Static<typeof ScopesChannels>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels]);
+/** Read-only operational overview for management UIs (agents, bindings, watches, key metadata without secrets; feature `overview.read`). */
+export const OverviewRead = Type.Object({ ...Req('overview.read') });
+export type OverviewRead = Static<typeof OverviewRead>;
+
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1011,7 +1015,7 @@ export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1504,6 +1508,49 @@ export const ScopesChannelsResult = Type.Object({
 });
 export type ScopesChannelsResult = Static<typeof ScopesChannelsResult>;
 
+/** Key metadata row in `overview.read` (id, level and connection count only; never secret material). */
+export const OverviewBackendKey = Type.Object({
+  id: Type.String(),
+  level: BackendAccess,
+  connections: Type.Integer({ minimum: 0 }),
+  createdAt: Type.Optional(Type.Number()),
+});
+export type OverviewBackendKey = Static<typeof OverviewBackendKey>;
+
+/** Backend entry in `overview.read`. */
+export const OverviewBackend = Type.Object({
+  id: Type.String(),
+  configured: Type.Boolean(),
+  note: Type.Optional(Type.String()),
+  pending: Type.Integer({ minimum: 0 }),
+  keys: Type.Array(OverviewBackendKey),
+});
+export type OverviewBackend = Static<typeof OverviewBackend>;
+
+/** External client credential metadata in `overview.read` (id, module/level, connection count; never token value). */
+export const OverviewExternalClient = Type.Object({
+  module: Type.String(),
+  id: Type.String(),
+  level: Type.String(),
+  connections: Type.Integer({ minimum: 0 }),
+});
+export type OverviewExternalClient = Static<typeof OverviewExternalClient>;
+
+/** `overview.read` answer: read-only snapshot of agents/channels, bindings, watches, and key metadata. */
+export const OverviewReadResult = Type.Object({
+  agents: Type.Array(
+    Type.Object({
+      scope: AgentScope,
+      channels: Type.Array(AgentScopeChannel),
+    }),
+  ),
+  bindings: BindingsGetResult,
+  watches: Type.Array(Watch),
+  backends: Type.Array(OverviewBackend),
+  externalClients: Type.Array(OverviewExternalClient),
+});
+export type OverviewReadResult = Static<typeof OverviewReadResult>;
+
 /** Result value schema per host request type. */
 export const HOST_RESULT_VALUES = {
   'host.hello': HostHelloResult,
@@ -1538,4 +1585,5 @@ export const HOST_RESULT_VALUES = {
   'blob.put': HostBlobPutResult,
   'scopes.list': ScopesListResult,
   'scopes.channels': ScopesChannelsResult,
+  'overview.read': OverviewReadResult,
 } as const satisfies Record<(typeof HOST_REQUEST_FRAME_TYPES)[number], TSchema>;

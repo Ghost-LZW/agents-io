@@ -257,6 +257,20 @@ func (r *router) scopeChannels(ctx context.Context, scope string, wait time.Dura
 	return res.Channels, nil
 }
 
+func (r *router) readOverview(ctx context.Context, wait time.Duration) (routerOverview, error) {
+	r.mu.Lock()
+	l := r.live
+	r.mu.Unlock()
+	if l == nil {
+		return routerOverview{}, errDisconnected
+	}
+	var out routerOverview
+	if err := l.call(ctx, frameOverviewRead, nil, wait, &out); err != nil {
+		return routerOverview{}, err
+	}
+	return out, nil
+}
+
 // open dials the router and starts the connection's reader. The key travels in the Authorization header of the
 // upgrade request, never in the address.
 func (r *router) open(ctx context.Context, push bool) (*link, error) {
