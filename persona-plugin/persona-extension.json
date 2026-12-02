@@ -61,7 +61,7 @@
     ],
     "inbox_scopes": [
       {
-        "id": "agents",
+        "id": "agentsio_agents",
         "name": "Agents"
       }
     ],

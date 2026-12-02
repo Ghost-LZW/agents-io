@@ -23,7 +23,7 @@ func TestManifestDeclaresInboxScopes(t *testing.T) {
 	}
 	s := m.Contributes.InboxScopes[0]
 	if s.ID != inboxScopeContributionID || s.Name != "Agents" {
-		t.Errorf("inbox_scope = %+v, want {id:agents name:Agents}", s)
+		t.Errorf("inbox_scope = %+v, want {id:%s name:Agents}", s, inboxScopeContributionID)
 	}
 }
 
@@ -63,7 +63,7 @@ func TestInboxScopesListAndChannels(t *testing.T) {
 		t.Errorf("scope[0].session = %+v", listRes.Scopes[0].Session)
 	}
 	for _, sc := range listRes.Scopes {
-		if strings.Contains(sc.ID, "/") {
+		if strings.Contains(sc.ID.String(), "/") {
 			t.Errorf("scope id %q must not contain '/'", sc.ID)
 		}
 	}
@@ -173,7 +173,7 @@ func TestInboxScopesRouterCacheMergeAndExpansion(t *testing.T) {
 	}
 	gotIDs := map[string]bool{}
 	for _, ch := range revCh.Channels {
-		gotIDs[ch.Source+"|"+ch.ID] = true
+		gotIDs[ch.Source+"|"+ch.ID.String()] = true
 	}
 	for _, want := range []string{
 		connectorID + "|lark-bot:work:oc_team",

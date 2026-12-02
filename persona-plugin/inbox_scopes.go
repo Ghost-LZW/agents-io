@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	inboxScopeContributionID = "agents"
+	inboxScopeContributionID = "agentsio_agents"
 	inboxScopesMax           = 64
 	inboxScopeChannelsMax    = 256
 	inboxScopeIDMaxBytes     = 128
@@ -153,17 +153,18 @@ func (x *app) inboxScopesList(_ context.Context, _ wire.InboxScopeListParams) (w
 	scopes := make([]wire.InboxScope, 0)
 	idxByID := map[string]int{}
 	add := func(it wire.InboxScope) {
-		if !validScopeID(it.ID) {
+		rawID := it.ID.String()
+		if !validScopeID(rawID) {
 			return
 		}
 		it.Name = clipRunes(it.Name, inboxScopeNameMaxChars)
 		if it.Name == "" {
-			it.Name = it.ID
+			it.Name = rawID
 		}
 		if it.Session != nil && (it.Session.MachineID == "" || it.Session.SessionID == "") {
 			it.Session = nil
 		}
-		if idx, exists := idxByID[it.ID]; exists {
+		if idx, exists := idxByID[rawID]; exists {
 			// Merge session coordinates when router scopes and configured agent_targets share an id.
 			if scopes[idx].Session == nil && it.Session != nil {
 				scopes[idx].Session = it.Session
@@ -173,7 +174,7 @@ func (x *app) inboxScopesList(_ context.Context, _ wire.InboxScopeListParams) (w
 		if len(scopes) >= inboxScopesMax {
 			return
 		}
-		idxByID[it.ID] = len(scopes)
+		idxByID[rawID] = len(scopes)
 		scopes = append(scopes, it)
 	}
 
@@ -183,9 +184,12 @@ func (x *app) inboxScopesList(_ context.Context, _ wire.InboxScopeListParams) (w
 		id := sanitizeScopeID("agent:", a.Name)
 		var sess *wire.InboxScopeSession
 		if a.MachineID != "" && a.SessionID != "" {
-			sess = &wire.InboxScopeSession{MachineID: a.MachineID, SessionID: a.SessionID}
+			sess = &wire.InboxScopeSession{
+				MachineID: wire.InboxScopeMachineID(a.MachineID),
+				SessionID: wire.InboxScopeSessionID(a.SessionID),
+			}
 		}
-		add(wire.InboxScope{ID: id, Name: a.Name, Session: sess})
+		add(wire.InboxScope{ID: wire.InboxScopeLocalID(id), Name: a.Name, Session: sess})
 	}
 
 	// 2. Configured launchers (attach latest launched session if one exists in store).
@@ -196,19 +200,25 @@ func (x *app) inboxScopesList(_ context.Context, _ wire.InboxScopeListParams) (w
 		if st != nil {
 			for _, rec := range st.all() {
 				if rec.Tag == tagLaunch && rec.Target == l.Name && rec.Run.MachineID != "" && rec.Run.SessionID != "" {
-					sess = &wire.InboxScopeSession{MachineID: rec.Run.MachineID, SessionID: rec.Run.SessionID}
+					sess = &wire.InboxScopeSession{
+						MachineID: wire.InboxScopeMachineID(rec.Run.MachineID),
+						SessionID: wire.InboxScopeSessionID(rec.Run.SessionID),
+					}
 				}
 			}
 		}
-		add(wire.InboxScope{ID: id, Name: l.Name, Session: sess})
+		add(wire.InboxScope{ID: wire.InboxScopeLocalID(id), Name: l.Name, Session: sess})
 	}
 
 	// 3. Cached router-provided interactive agent scopes (from routing rules and watches).
 	if snap.hasSnapshot {
 		for _, rs := range snap.scopes {
-			item := wire.InboxScope{ID: rs.ID, Name: rs.Name}
+			item := wire.InboxScope{ID: wire.InboxScopeLocalID(rs.ID), Name: rs.Name}
 			if rs.Session != nil && rs.Session.MachineID != "" && rs.Session.SessionID != "" {
-				item.Session = &wire.InboxScopeSession{MachineID: rs.Session.MachineID, SessionID: rs.Session.SessionID}
+				item.Session = &wire.InboxScopeSession{
+					MachineID: wire.InboxScopeMachineID(rs.Session.MachineID),
+					SessionID: wire.InboxScopeSessionID(rs.Session.SessionID),
+				}
 			}
 			add(item)
 		}
@@ -218,20 +228,22 @@ func (x *app) inboxScopesList(_ context.Context, _ wire.InboxScopeListParams) (w
 }
 
 func (x *app) inboxScopeChannels(_ context.Context, p wire.InboxScopeChannelsParams) (wire.InboxScopeChannelsResult, error) {
-	if !validScopeID(p.Scope) {
+	scopeID := p.Scope.String()
+	if !validScopeID(scopeID) {
 		return wire.InboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope"}
 	}
 
 	channels := make([]wire.InboxScopeChannel, 0)
 	seen := map[string]bool{}
 	add := func(ch wire.InboxScopeChannel) {
+		chID := ch.ID.String()
 		if len(channels) >= inboxScopeChannelsMax || ch.Source == "" {
 			return
 		}
-		if len(ch.ID) > channelIDMaxBytes {
+		if len(chID) > channelIDMaxBytes {
 			return
 		}
-		key := ch.Source + "\x00" + ch.ID
+		key := ch.Source + "\x00" + chID
 		if seen[key] {
 			return
 		}
@@ -250,7 +262,7 @@ func (x *app) inboxScopeChannels(_ context.Context, p wire.InboxScopeChannelsPar
 	// 1. Cached router-side inbound channels (from Binding rules and live watches).
 	snap := x.routerScopesSnapshot()
 	if snap.hasSnapshot {
-		if rChans, ok := snap.channels[p.Scope]; ok {
+		if rChans, ok := snap.channels[scopeID]; ok {
 			knownScope = true
 			for _, rc := range rChans {
 				expandRouterChannel(rc, places, add)
@@ -261,19 +273,19 @@ func (x *app) inboxScopeChannels(_ context.Context, p wire.InboxScopeChannelsPar
 	// 2. Local extension settings (agent_targets / launchers) and routes.
 	set := x.settings()
 	var wantAction, wantTarget string
-	if strings.HasPrefix(p.Scope, "agent:") {
-		name := strings.TrimPrefix(p.Scope, "agent:")
+	if strings.HasPrefix(scopeID, "agent:") {
+		name := strings.TrimPrefix(scopeID, "agent:")
 		for _, a := range set.agents {
-			if sanitizeScopeID("agent:", a.Name) == p.Scope || a.Name == name {
+			if sanitizeScopeID("agent:", a.Name) == scopeID || a.Name == name {
 				knownScope = true
 				wantAction, wantTarget = tagAgent, a.Name
 				break
 			}
 		}
-	} else if strings.HasPrefix(p.Scope, "launch:") {
-		name := strings.TrimPrefix(p.Scope, "launch:")
+	} else if strings.HasPrefix(scopeID, "launch:") {
+		name := strings.TrimPrefix(scopeID, "launch:")
 		for _, l := range set.launchers {
-			if sanitizeScopeID("launch:", l.Name) == p.Scope || l.Name == name {
+			if sanitizeScopeID("launch:", l.Name) == scopeID || l.Name == name {
 				knownScope = true
 				wantAction, wantTarget = tagLaunch, l.Name
 				break
@@ -301,7 +313,7 @@ func (x *app) inboxScopeChannels(_ context.Context, p wire.InboxScopeChannelsPar
 			for _, rec := range st.all() {
 				if rec.Tag == wantAction && rec.Target == wantTarget {
 					if id := channelIDOf(rec.Channel, rec.Account, rec.ConvID); id != "" {
-						add(wire.InboxScopeChannel{Source: connectorID, ID: id})
+						add(wire.InboxScopeChannel{Source: connectorID, ID: wire.InboxScopeChannelID(id)})
 					}
 				}
 			}
@@ -319,7 +331,7 @@ func expandRouterChannel(rc routerScopeChannel, places []placeRec, add func(wire
 		src = connectorID
 	}
 	if rc.ID != "" {
-		add(wire.InboxScopeChannel{Source: src, ID: rc.ID})
+		add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(rc.ID)})
 		return
 	}
 
@@ -334,14 +346,14 @@ func expandRouterChannel(rc routerScopeChannel, places []placeRec, add func(wire
 				continue
 			}
 			if id := channelIDOf(pl.Channel, pl.Account, pl.ConvID); id != "" {
-				add(wire.InboxScopeChannel{Source: src, ID: id})
+				add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(id)})
 				matched = true
 			}
 		}
 		if !matched {
 			if rc.Conversation != "" && !isConvKindToken(rc.Conversation) {
 				if id := channelIDOf("provider", rc.Provider, rc.Conversation); id != "" {
-					add(wire.InboxScopeChannel{Source: src, ID: id})
+					add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(id)})
 					return
 				}
 			}
@@ -364,7 +376,7 @@ func expandRouterChannel(rc routerScopeChannel, places []placeRec, add func(wire
 				continue
 			}
 			if id := channelIDOf(pl.Channel, pl.Account, pl.ConvID); id != "" {
-				add(wire.InboxScopeChannel{Source: src, ID: id})
+				add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(id)})
 				matched = true
 			}
 		}
@@ -405,7 +417,7 @@ func expandRouterChannel(rc routerScopeChannel, places []placeRec, add func(wire
 			continue
 		}
 		if id := channelIDOf(pl.Channel, pl.Account, pl.ConvID); id != "" {
-			add(wire.InboxScopeChannel{Source: src, ID: id})
+			add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(id)})
 			matched = true
 		}
 	}
@@ -418,7 +430,7 @@ func expandRouterChannel(rc routerScopeChannel, places []placeRec, add func(wire
 			acc = "default"
 		}
 		if id := channelIDOf(rc.Channel, acc, rc.Conversation); id != "" {
-			add(wire.InboxScopeChannel{Source: src, ID: id})
+			add(wire.InboxScopeChannel{Source: src, ID: wire.InboxScopeChannelID(id)})
 		}
 	}
 }
@@ -513,7 +525,7 @@ func collectChannelsForRoute(r routeRule, places []placeRec, add func(wire.Inbox
 					}
 					for _, cv := range convs {
 						if id := channelIDOf(ch, acc, cv); id != "" {
-							add(wire.InboxScopeChannel{Source: connectorID, ID: id})
+							add(wire.InboxScopeChannel{Source: connectorID, ID: wire.InboxScopeChannelID(id)})
 						}
 					}
 				}
@@ -548,7 +560,7 @@ func collectChannelsForRoute(r routeRule, places []placeRec, add func(wire.Inbox
 			continue
 		}
 		if id := channelIDOf(pl.Channel, pl.Account, pl.ConvID); id != "" {
-			add(wire.InboxScopeChannel{Source: connectorID, ID: id})
+			add(wire.InboxScopeChannel{Source: connectorID, ID: wire.InboxScopeChannelID(id)})
 		}
 	}
 }

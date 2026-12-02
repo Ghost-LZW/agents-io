@@ -1,7 +1,6 @@
 package main
 
 import (
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,8 +55,6 @@ type thing struct {
 	Extra   *extra                      `json:"extra,omitempty"`
 }
 
-var channelKindPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-
 const (
 	channelIDMaxBytes  = 128
 	channelNameMaxChar = 80
@@ -76,44 +73,41 @@ func clipRunes(s string, max int) string {
 	return string(r[:max-1]) + "…"
 }
 
-// channelKindOf maps a conversation/channel/source kind onto the open channel kind token set.
-func channelKindOf(convKind, channel, sourceKind string) string {
+// channelKindOf maps a conversation/channel/source kind onto the closed wire.ConnectorChannelKind set.
+func channelKindOf(convKind, channel, sourceKind string) wire.ConnectorChannelKind {
 	switch strings.ToLower(strings.TrimSpace(sourceKind)) {
 	case "webhook":
-		return "webhook"
+		return wire.ConnectorChannelKindWebhook
 	case "timer":
-		return "schedule"
+		return wire.ConnectorChannelKindSchedule
 	case "pr_event":
-		return "repo"
+		return wire.ConnectorChannelKindRepo
 	}
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case "http-webhook":
-		return "webhook"
+		return wire.ConnectorChannelKindWebhook
 	case "schedule":
-		return "schedule"
+		return wire.ConnectorChannelKindSchedule
 	}
 	switch strings.ToLower(strings.TrimSpace(convKind)) {
 	case "dm", "direct":
-		return "direct"
+		return wire.ConnectorChannelKindDirect
 	case "group":
-		return "group"
+		return wire.ConnectorChannelKindGroup
 	case "thread", "topic":
-		return "topic"
+		return wire.ConnectorChannelKindTopic
 	case "mail":
-		return "mail"
+		return wire.ConnectorChannelKindMail
 	case "webhook":
-		return "webhook"
+		return wire.ConnectorChannelKindWebhook
 	case "schedule":
-		return "schedule"
+		return wire.ConnectorChannelKindSchedule
 	case "repo":
-		return "repo"
+		return wire.ConnectorChannelKindRepo
 	case "doc":
-		return "doc"
+		return wire.ConnectorChannelKindDoc
 	}
-	if k := strings.ToLower(strings.TrimSpace(convKind)); channelKindPattern.MatchString(k) {
-		return k
-	}
-	return "other"
+	return wire.ConnectorChannelKindOther
 }
 
 // channelIDOf returns a stable 1–128 byte identifier for the conversation within this connector.
@@ -167,7 +161,7 @@ func channelOf(rec itemRec) *wire.ConnectorThingChannel {
 		name = senderOf(rec)
 	}
 	return &wire.ConnectorThingChannel{
-		ID:   id,
+		ID:   wire.ConnectorChannelID(id),
 		Kind: channelKindOf(rec.ConvKind, rec.Channel, rec.SourceKind),
 		Name: clipRunes(name, channelNameMaxChar),
 	}

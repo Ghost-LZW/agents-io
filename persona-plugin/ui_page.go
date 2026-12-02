@@ -603,7 +603,7 @@ func buildKeysSections(ov routerOverview, hasOverview bool) []wire.Section {
 
 func formatScopeChannelLabel(ch wire.InboxScopeChannel) string {
 	if ch.ID != "" {
-		return ch.ID
+		return ch.ID.String()
 	}
 	return ch.Source + ":*"
 }
