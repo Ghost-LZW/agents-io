@@ -188,8 +188,13 @@ func program(x *app) ext.Program {
 				"inbox.reply":  ext.Method(x.reply),
 				"inbox.settle": ext.Method(x.settle),
 			}.For(connectorID),
-			inboxScopeNamespace: x.inboxScopeHandler,
 			"settings": x.settingsHandler,
+		},
+		InboxScopes: map[string]ext.InboxScopes{
+			inboxScopeContributionID: {
+				List:     x.inboxScopesList,
+				Channels: x.inboxScopeChannels,
+			},
 		},
 	}
 }

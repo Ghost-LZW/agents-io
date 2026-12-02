@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // The Inbox side of Persona's connector protocol, as this extension uses it. Written from the public protocol
@@ -49,16 +51,9 @@ type thing struct {
 	// Done ends the hub's open item ("replied").
 	Done string `json:"done,omitempty"`
 	// Tags say what the thing is about, for muting and rules.
-	Tags    []thingTag    `json:"tags,omitempty"`
-	Channel *thingChannel `json:"channel,omitempty"`
-	Extra   *extra        `json:"extra,omitempty"`
-}
-
-// thingChannel identifies the channel/conversation a thing came from (extensible inbox protocol §A).
-type thingChannel struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Name string `json:"name,omitempty"`
+	Tags    []thingTag                  `json:"tags,omitempty"`
+	Channel *wire.ConnectorThingChannel `json:"channel,omitempty"`
+	Extra   *extra                      `json:"extra,omitempty"`
 }
 
 var channelKindPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
@@ -159,7 +154,7 @@ func channelIDOf(channel, account, convID string) string {
 	return prefix + ":" + h
 }
 
-func channelOf(rec itemRec) *thingChannel {
+func channelOf(rec itemRec) *wire.ConnectorThingChannel {
 	id := channelIDOf(rec.Channel, rec.Account, rec.ConvID)
 	if id == "" {
 		return nil
@@ -171,7 +166,7 @@ func channelOf(rec itemRec) *thingChannel {
 	if name == "" {
 		name = senderOf(rec)
 	}
-	return &thingChannel{
+	return &wire.ConnectorThingChannel{
 		ID:   id,
 		Kind: channelKindOf(rec.ConvKind, rec.Channel, rec.SourceKind),
 		Name: clipRunes(name, channelNameMaxChar),

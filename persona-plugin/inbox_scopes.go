@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -10,10 +9,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 const (
-	inboxScopeNamespace      = "inbox_scope"
 	inboxScopeContributionID = "agents"
 	inboxScopesMax           = 64
 	inboxScopeChannelsMax    = 256
@@ -21,39 +20,6 @@ const (
 	inboxScopeNameMaxChars   = 80
 	inboxScopeRouterWait     = 1200 * time.Millisecond
 )
-
-type inboxScopeListParams struct {
-	Contribution string `json:"contribution"`
-}
-
-type inboxScopeSession struct {
-	MachineID string `json:"machine_id"`
-	SessionID string `json:"session_id"`
-}
-
-type inboxScopeItem struct {
-	ID      string             `json:"id"`
-	Name    string             `json:"name"`
-	Session *inboxScopeSession `json:"session,omitempty"`
-}
-
-type inboxScopeListResult struct {
-	Scopes []inboxScopeItem `json:"scopes"`
-}
-
-type inboxScopeChannelsParams struct {
-	Contribution string `json:"contribution"`
-	Scope        string `json:"scope"`
-}
-
-type inboxScopeChannel struct {
-	Source string `json:"source"`
-	ID     string `json:"id,omitempty"`
-}
-
-type inboxScopeChannelsResult struct {
-	Channels []inboxScopeChannel `json:"channels"`
-}
 
 // validScopeID checks the protocol rules for an inbox scope id: 1–128 bytes, no control chars, no '/'.
 func validScopeID(id string) bool {
@@ -91,38 +57,10 @@ func sanitizeScopeID(prefix, raw string) string {
 	return id
 }
 
-// inboxScopeHandler dispatches inbox_scope.list and inbox_scope.channels per extensible inbox protocol §C
-// until Program.InboxScopes lands in sdk/go/ext.
-func (x *app) inboxScopeHandler(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	switch method {
-	case "list":
-		var p inboxScopeListParams
-		if len(params) > 0 {
-			if err := json.Unmarshal(params, &p); err != nil {
-				return nil, &ext.Error{Code: "invalid_params", Message: "params: " + err.Error()}
-			}
-		}
-		return x.inboxScopesList(ctx, p)
-	case "channels":
-		var p inboxScopeChannelsParams
-		if len(params) > 0 {
-			if err := json.Unmarshal(params, &p); err != nil {
-				return nil, &ext.Error{Code: "invalid_params", Message: "params: " + err.Error()}
-			}
-		}
-		return x.inboxScopeChannels(ctx, p)
-	default:
-		return nil, &ext.Error{Code: "method_not_found", Message: "unknown inbox_scope method: " + method}
-	}
-}
-
-func (x *app) inboxScopesList(ctx context.Context, p inboxScopeListParams) (inboxScopeListResult, error) {
-	if p.Contribution != inboxScopeContributionID {
-		return inboxScopeListResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope contribution"}
-	}
-	scopes := make([]inboxScopeItem, 0)
+func (x *app) inboxScopesList(ctx context.Context, _ wire.InboxScopeListParams) (wire.InboxScopeListResult, error) {
+	scopes := make([]wire.InboxScope, 0)
 	seen := map[string]bool{}
-	add := func(it inboxScopeItem) {
+	add := func(it wire.InboxScope) {
 		if len(scopes) >= inboxScopesMax || !validScopeID(it.ID) || seen[it.ID] {
 			return
 		}
@@ -141,9 +79,9 @@ func (x *app) inboxScopesList(ctx context.Context, p inboxScopeListParams) (inbo
 	if rt := x.router(); rt != nil && rt.hasFeature(featureInboxScopes) {
 		if rScopes, err := rt.listScopes(ctx, inboxScopeRouterWait); err == nil {
 			for _, rs := range rScopes {
-				item := inboxScopeItem{ID: rs.ID, Name: rs.Name}
+				item := wire.InboxScope{ID: rs.ID, Name: rs.Name}
 				if rs.Session != nil && rs.Session.MachineID != "" && rs.Session.SessionID != "" {
-					item.Session = &inboxScopeSession{MachineID: rs.Session.MachineID, SessionID: rs.Session.SessionID}
+					item.Session = &wire.InboxScopeSession{MachineID: rs.Session.MachineID, SessionID: rs.Session.SessionID}
 				}
 				add(item)
 			}
@@ -154,42 +92,39 @@ func (x *app) inboxScopesList(ctx context.Context, p inboxScopeListParams) (inbo
 	set := x.settings()
 	for _, a := range set.agents {
 		id := sanitizeScopeID("agent:", a.Name)
-		var sess *inboxScopeSession
+		var sess *wire.InboxScopeSession
 		if a.MachineID != "" && a.SessionID != "" {
-			sess = &inboxScopeSession{MachineID: a.MachineID, SessionID: a.SessionID}
+			sess = &wire.InboxScopeSession{MachineID: a.MachineID, SessionID: a.SessionID}
 		}
-		add(inboxScopeItem{ID: id, Name: a.Name, Session: sess})
+		add(wire.InboxScope{ID: id, Name: a.Name, Session: sess})
 	}
 
 	// 3. Configured launchers (attach latest launched session if one exists in store).
 	st := x.store()
 	for _, l := range set.launchers {
 		id := sanitizeScopeID("launch:", l.Name)
-		var sess *inboxScopeSession
+		var sess *wire.InboxScopeSession
 		if st != nil {
 			for _, rec := range st.all() {
 				if rec.Tag == tagLaunch && rec.Target == l.Name && rec.Run.MachineID != "" && rec.Run.SessionID != "" {
-					sess = &inboxScopeSession{MachineID: rec.Run.MachineID, SessionID: rec.Run.SessionID}
+					sess = &wire.InboxScopeSession{MachineID: rec.Run.MachineID, SessionID: rec.Run.SessionID}
 				}
 			}
 		}
-		add(inboxScopeItem{ID: id, Name: l.Name, Session: sess})
+		add(wire.InboxScope{ID: id, Name: l.Name, Session: sess})
 	}
 
-	return inboxScopeListResult{Scopes: scopes}, nil
+	return wire.InboxScopeListResult{Scopes: scopes}, nil
 }
 
-func (x *app) inboxScopeChannels(ctx context.Context, p inboxScopeChannelsParams) (inboxScopeChannelsResult, error) {
-	if p.Contribution != inboxScopeContributionID {
-		return inboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope contribution"}
-	}
+func (x *app) inboxScopeChannels(ctx context.Context, p wire.InboxScopeChannelsParams) (wire.InboxScopeChannelsResult, error) {
 	if !validScopeID(p.Scope) {
-		return inboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope"}
+		return wire.InboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope"}
 	}
 
-	channels := make([]inboxScopeChannel, 0)
+	channels := make([]wire.InboxScopeChannel, 0)
 	seen := map[string]bool{}
-	add := func(ch inboxScopeChannel) {
+	add := func(ch wire.InboxScopeChannel) {
 		if len(channels) >= inboxScopeChannelsMax || ch.Source == "" {
 			return
 		}
@@ -216,7 +151,7 @@ func (x *app) inboxScopeChannels(ctx context.Context, p inboxScopeChannelsParams
 				if src == "" {
 					src = connectorID
 				}
-				add(inboxScopeChannel{Source: src, ID: rc.ID})
+				add(wire.InboxScopeChannel{Source: src, ID: rc.ID})
 			}
 		}
 	}
@@ -245,7 +180,7 @@ func (x *app) inboxScopeChannels(ctx context.Context, p inboxScopeChannelsParams
 	}
 
 	if !knownScope {
-		return inboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope"}
+		return wire.InboxScopeChannelsResult{}, &ext.Error{Code: "not_found", Message: "unknown inbox scope"}
 	}
 
 	st := x.store()
@@ -267,20 +202,20 @@ func (x *app) inboxScopeChannels(ctx context.Context, p inboxScopeChannelsParams
 			for _, rec := range st.all() {
 				if rec.Tag == wantAction && rec.Target == wantTarget {
 					if id := channelIDOf(rec.Channel, rec.Account, rec.ConvID); id != "" {
-						add(inboxScopeChannel{Source: connectorID, ID: id})
+						add(wire.InboxScopeChannel{Source: connectorID, ID: id})
 					}
 				}
 			}
 		}
 	}
 
-	return inboxScopeChannelsResult{Channels: channels}, nil
+	return wire.InboxScopeChannelsResult{Channels: channels}, nil
 }
 
 // collectChannelsForRoute turns one extension route rule into protocol channel entries.
 // Specific channel/account/conv conditions emit exact channel ids; broader rules match known places
 // and emit a whole-source entry (omitted id) when the rule can match unseen conversations of this connector.
-func collectChannelsForRoute(r routeRule, places []placeRec, add func(inboxScopeChannel)) {
+func collectChannelsForRoute(r routeRule, places []placeRec, add func(wire.InboxScopeChannel)) {
 	var channels, accounts, convs []string
 	hasNeg := false
 	for _, c := range r.Conds {
@@ -308,7 +243,7 @@ func collectChannelsForRoute(r routeRule, places []placeRec, add func(inboxScope
 				for _, acc := range accs {
 					for _, cv := range convs {
 						if id := channelIDOf(ch, acc, cv); id != "" {
-							add(inboxScopeChannel{Source: connectorID, ID: id})
+							add(wire.InboxScopeChannel{Source: connectorID, ID: id})
 						}
 					}
 				}
@@ -326,11 +261,11 @@ func collectChannelsForRoute(r routeRule, places []placeRec, add func(inboxScope
 				continue
 			}
 			if id := channelIDOf(pl.Channel, pl.Account, pl.ConvID); id != "" {
-				add(inboxScopeChannel{Source: connectorID, ID: id})
+				add(wire.InboxScopeChannel{Source: connectorID, ID: id})
 			}
 		}
 		return
 	}
 	// Broad rule (no specific conv): emit whole-source entry for this connector so matching items are included.
-	add(inboxScopeChannel{Source: connectorID})
+	add(wire.InboxScopeChannel{Source: connectorID})
 }
