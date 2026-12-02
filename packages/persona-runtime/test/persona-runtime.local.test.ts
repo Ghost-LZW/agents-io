@@ -187,6 +187,7 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
     };
   }> = [];
   const lanePids = new Map<string, number>();
+  const laneEnvs = new Map<string, string>();
   let nextPid = 500_000;
   const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
   const blobs: Array<{ mime: string; size: number }> = [];
@@ -273,6 +274,14 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
       ) => {
         openedLanes.push({ sessionKey, agent, opts: openOpts });
         if (openOpts?.reset) lanePids.delete(sessionKey);
+        if (openOpts?.env) {
+          const prevEnv = laneEnvs.get(sessionKey);
+          const nextEnv = JSON.stringify(Object.keys(openOpts.env).sort().map((k) => [k, openOpts.env![k]]));
+          if (prevEnv !== undefined && prevEnv !== nextEnv && !busySessions.has(sessionKey)) {
+            lanePids.delete(sessionKey);
+          }
+          laneEnvs.set(sessionKey, nextEnv);
+        }
         if (openOpts?.eager && !lanePids.has(sessionKey)) {
           lanePids.set(sessionKey, ++nextPid);
         }
@@ -285,10 +294,13 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
         busySessions.delete(sk);
       },
       setInstructions: async (sk: string, instr: string | null) => {
+        const prev = instructionsMap.get(sk) ?? null;
+        if (prev === instr) return;
         if (busySessions.has(sk)) {
           throw Object.assign(new Error(`session ${sk} is busy`), { code: 'busy' });
         }
         instructionsMap.set(sk, instr);
+        lanePids.delete(sk);
       },
       command: async (cmd: ClientCommand, origin: Origin) => {
         commands.push({ cmd, origin });
@@ -1346,18 +1358,92 @@ describe('PersonaRuntime with caps.assistant', () => {
       { role: 'system', kind: 'notice', text: 'Interrupted' },
     ]);
 
-    // input.rejected clears busy and appends an Error notice item.
+    // input.rejected with reason 'interrupted' does NOT add a duplicate 'Error: interrupted' notice.
     fk.subscribers.get(inboxKey)!.push({
       v: 1,
       sessionKey: inboxKey,
       generation: 1,
       seq: 22,
       ts: Date.now(),
+      body: { t: 'input.rejected', inputIds: ['in-int'], reason: 'interrupted' },
+    } as SessionEvent);
+    // input.rejected with real failure reason DOES append Error notice.
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 23,
+      ts: Date.now(),
       body: { t: 'input.rejected', inputIds: ['in-fail'], reason: 'start_failed: claude binary not found' },
     } as SessionEvent);
     await new Promise((r) => setTimeout(r, 25));
     const afterRej = await node.peer!.call<{ items: Array<{ kind: string; text?: string }> }>('session.items', { session_id: sid });
+    expect(afterRej.items.some((i) => i.text === 'Error: interrupted')).toBe(false);
     expect(afterRej.items.at(-1)).toMatchObject({ kind: 'notice', text: 'Error: start_failed: claude binary not found' });
+
+    // Inbox memory_dir writes MUST NOT be auto-allowed (route to human card instead)!
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: inboxKey } as never,
+        { requestId: 'r-mem', kind: 'file_change', title: 'Write: memory.md', risk: { writes: true }, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } as never,
+        { toolName: 'Write', input: { file_path: join(tmp, 'mem', 'note.md') } },
+      ),
+    ).toEqual({ kind: 'human', principals: [PERSONA_RUNTIME_PRINCIPAL_ID], routes: [] });
+
+    // Inbox send with changed supervision_instructions AND changed env MUST rebuild FIRST and attest the NEW PID!
+    const pidBeforeRoleChange = fk.lanePids.get(inboxKey);
+    node.issueOriginToken('tok-role-env', { sessionId: sid });
+    await node.peer!.call('session.send', {
+      session_id: sid,
+      text: 'Follow updated role',
+      origin: 'inbox',
+      origin_token: 'tok-role-env',
+      inbox_policy: policy,
+      memory_dir: join(tmp, 'mem'),
+      supervision_instructions: 'New inbox role',
+      env: { PERSONA_SPACE: 'inbox', PERSONA_GATE_LEASE: 'lease-2' },
+    });
+    const attAfterRoleChange = node.attestCalls.at(-1)!;
+    expect(attAfterRoleChange.origin_token).toBe('tok-role-env');
+    expect(attAfterRoleChange.worker_pid).toBe(fk.lanePids.get(inboxKey));
+    expect(attAfterRoleChange.worker_pid).not.toBe(pidBeforeRoleChange);
+
+    // Mid-turn input.rejected MUST NOT clear active turn busy or streamText!
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 30,
+      ts: Date.now(),
+      body: { t: 'turn.started', turnId: 't-live', inputIds: ['in-live'], replyRoute: null },
+    } as SessionEvent);
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 31,
+      ts: Date.now(),
+      body: { t: 'text.delta', delta: 'Streaming live', stream: 'answer' },
+    } as SessionEvent);
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 32,
+      ts: Date.now(),
+      body: { t: 'input.rejected', inputIds: ['other-in'], reason: 'policy_error: unrelated' },
+    } as SessionEvent);
+    fk.subscribers.get(inboxKey)!.push({
+      v: 1,
+      sessionKey: inboxKey,
+      generation: 1,
+      seq: 33,
+      ts: Date.now(),
+      body: { t: 'turn.completed', turnId: 't-live', status: 'interrupted' },
+    } as SessionEvent);
+    await until(() => !fk.busySessions.has(inboxKey));
+    const afterMidRej = await node.peer!.call<{ items: Array<{ role: string; kind: string; text?: string }> }>('session.items', { session_id: sid });
+    expect(afterMidRej.items.some((i) => i.role === 'assistant' && i.text === 'Streaming live')).toBe(true);
 
     await inst.stop!();
   });

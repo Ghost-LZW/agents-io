@@ -756,8 +756,10 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
             }
           }
 
-          // 4. Changes inside memory_dir are auto-allowed outside plan mode (when not blocked by deny_read_paths above).
+          // 4. Changes inside memory_dir are auto-allowed outside plan mode on non-inbox sessions only.
           if (
+            !inboxPolicy &&
+            session?.origin !== 'inbox' &&
             session?.memoryDir &&
             mode !== 'plan' &&
             req &&

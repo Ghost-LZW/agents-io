@@ -143,6 +143,8 @@ interface ManagedSession {
   updatedAt: number;
   items: RuntimeItem[];
   streamText: string;
+  lastNonFinalText?: string;
+  activeTurnId?: string;
   activeRequests: Map<string, { personaId: string; abort: AbortController }>;
   workerPid?: number;
   pendingClearSupervision?: boolean;
@@ -229,8 +231,10 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     s.updatedAt = ev.ts || Date.now();
 
     if (b.t === 'turn.started') {
+      s.activeTurnId = b.turnId;
       s.busy = true;
       s.streamText = '';
+      delete s.lastNonFinalText;
       this.runtime?.sessionsChanged(0);
       return;
     }
@@ -244,9 +248,22 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     }
 
     if (b.t === 'text.snapshot') {
-      if (!b.final) return;
+      if (!b.final) {
+        if (b.text.trim().length > 0) s.lastNonFinalText = b.text;
+        return;
+      }
+      delete s.lastNonFinalText;
       this.runtime?.streamEnd(s.id);
       s.streamText = '';
+      this.appendMapped(s, ev);
+      return;
+    }
+
+    if (b.t === 'item.started') {
+      if (b.item.type !== 'reasoning' && b.item.type !== 'agent_message' && b.item.type !== 'user_message' && s.streamText) {
+        this.runtime?.streamEnd(s.id);
+        s.streamText = '';
+      }
       this.appendMapped(s, ev);
       return;
     }
@@ -268,16 +285,21 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     }
 
     if (b.t === 'input.rejected') {
-      this.runtime?.streamEnd(s.id);
-      s.streamText = '';
-      s.busy = false;
+      if (!s.activeTurnId) {
+        this.runtime?.streamEnd(s.id);
+        s.streamText = '';
+        delete s.lastNonFinalText;
+        s.busy = false;
+      }
       this.appendMapped(s, ev);
       this.runtime?.sessionsChanged(0);
       return;
     }
 
     if (b.t === 'turn.completed') {
-      const partial = s.streamText;
+      const partial = s.streamText.trim().length > 0 ? s.streamText : (s.lastNonFinalText ?? '');
+      delete s.activeTurnId;
+      delete s.lastNonFinalText;
       this.runtime?.streamEnd(s.id);
       s.streamText = '';
       s.busy = false;
@@ -447,6 +469,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   async send(params: SendParams): Promise<{ queued?: boolean; ok?: boolean }> {
     const isInboxCall = params.origin === 'inbox';
     let s = this.sessions.get(params.session_id) ?? this.rehydrateOne(params.session_id, params.origin);
+    let supervisionApplied = false;
     if (!s) {
       // Per Persona runtime spec, send must handle sessions persisted by the node even when absent from memory.
       if (!VALID_SESSION_ID.test(params.session_id)) {
@@ -478,6 +501,10 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         streamText: '',
         activeRequests: new Map(),
       };
+      if (params.supervision_instructions !== undefined) {
+        await this.applySupervisionPolicy(s, params.supervision_instructions);
+        supervisionApplied = true;
+      }
       try {
         const opened = await this.backend.openSession?.({
           sessionId: id,
@@ -486,6 +513,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
           assistant,
           ...(mode ? { mode } : {}),
           ...(params.memory_dir ? { memoryDir: params.memory_dir } : {}),
+          ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
           ...(s.origin ? { origin: s.origin } : {}),
           ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
           ...(s.env ? { env: s.env } : {}),
@@ -525,53 +553,38 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
             s.items = [];
           }
           this.byKey.set(s.sessionKey, s);
-          const opened = await this.backend.openSession?.({
-            sessionId: s.id,
-            sessionKey: s.sessionKey,
-            cwd: s.cwd,
-            assistant: true,
-            mode: clampInboxMode(params.mode ?? s.permissionMode),
-            ...(s.effort ? { effort: s.effort } : {}),
-            ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
-            ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
-            origin: 'inbox',
-            inboxPolicy: s.inboxPolicy,
-            ...(s.env ? { env: s.env } : {}),
-            eager: true,
-            reset: true,
-          });
-          const pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
-          if (params.origin_token) {
-            try {
-              await this.attestWorkerPid(s.id, params.origin_token, pid);
-            } catch (err) {
-              await this.backend.closeSession?.(s.sessionKey, s.id).catch(() => undefined);
-              throw err;
-            }
-          }
-          if (pid) this.setWorkerPid(s.id, pid);
-        } else if (params.origin_token) {
-          let pid = this.backend.getWorkerPid?.(s.sessionKey);
-          if (!pid) {
-            const opened = await this.backend.openSession?.({
-              sessionId: s.id,
-              sessionKey: s.sessionKey,
-              cwd: s.cwd,
-              assistant: true,
-              mode: clampInboxMode(params.mode ?? s.permissionMode),
-              ...(s.effort ? { effort: s.effort } : {}),
-              ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
-              ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
-              origin: 'inbox',
-              inboxPolicy: s.inboxPolicy,
-              ...(s.env ? { env: s.env } : {}),
-              eager: true,
-            });
-            pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
-          }
-          await this.attestWorkerPid(s.id, params.origin_token, pid);
-          if (pid) this.setWorkerPid(s.id, pid);
         }
+        // Apply supervision policy and eager openSession (with latest env/policy) BEFORE attestWorkerPid,
+        // so any lane rebuild caused by supervision/env updates happens first and we attest the actual process that runs the turn.
+        if (params.supervision_instructions !== undefined) {
+          await this.applySupervisionPolicy(s, params.supervision_instructions);
+          supervisionApplied = true;
+        }
+        const opened = await this.backend.openSession?.({
+          sessionId: s.id,
+          sessionKey: s.sessionKey,
+          cwd: s.cwd,
+          assistant: true,
+          mode: clampInboxMode(params.mode ?? s.permissionMode),
+          ...(s.effort ? { effort: s.effort } : {}),
+          ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+          ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
+          origin: 'inbox',
+          inboxPolicy: s.inboxPolicy,
+          ...(s.env ? { env: s.env } : {}),
+          eager: true,
+          ...(needNewLane ? { reset: true } : {}),
+        });
+        const pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
+        if (params.origin_token) {
+          try {
+            await this.attestWorkerPid(s.id, params.origin_token, pid);
+          } catch (err) {
+            if (needNewLane) await this.backend.closeSession?.(s.sessionKey, s.id).catch(() => undefined);
+            throw err;
+          }
+        }
+        if (pid) this.setWorkerPid(s.id, pid);
       } else if (params.origin === '' && params.restart_worker === true && s.origin === 'inbox') {
         const oldKey = s.sessionKey;
         await this.backend.closeSession?.(oldKey, s.id);
@@ -601,31 +614,33 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         const pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
         if (s.assistant && pid) this.setWorkerPid(s.id, pid);
       } else if (wantInbox && params.origin_token) {
-        let pid = this.backend.getWorkerPid?.(s.sessionKey);
-        if (!pid || params.restart_worker === true) {
-          const opened = await this.backend.openSession?.({
-            sessionId: s.id,
-            sessionKey: s.sessionKey,
-            cwd: s.cwd,
-            assistant: true,
-            mode: clampInboxMode(params.mode ?? s.permissionMode),
-            ...(s.effort ? { effort: s.effort } : {}),
-            ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
-            origin: 'inbox',
-            ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
-            ...(s.env ? { env: s.env } : {}),
-            eager: true,
-            ...(params.restart_worker === true ? { reset: true } : {}),
-          });
-          pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
+        if (params.supervision_instructions !== undefined) {
+          await this.applySupervisionPolicy(s, params.supervision_instructions);
+          supervisionApplied = true;
         }
+        const opened = await this.backend.openSession?.({
+          sessionId: s.id,
+          sessionKey: s.sessionKey,
+          cwd: s.cwd,
+          assistant: true,
+          mode: clampInboxMode(params.mode ?? s.permissionMode),
+          ...(s.effort ? { effort: s.effort } : {}),
+          ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+          ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
+          origin: 'inbox',
+          ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
+          ...(s.env ? { env: s.env } : {}),
+          eager: true,
+          ...(params.restart_worker === true ? { reset: true } : {}),
+        });
+        const pid = opened?.workerPid ?? this.backend.getWorkerPid?.(s.sessionKey);
         await this.attestWorkerPid(s.id, params.origin_token, pid);
         if (pid) this.setWorkerPid(s.id, pid);
       }
     }
 
     // Apply supervision policy before sending any prompt (rule 6: fail closed or busy refusal before send).
-    if (params.supervision_instructions !== undefined) {
+    if (!supervisionApplied && params.supervision_instructions !== undefined) {
       await this.applySupervisionPolicy(s, params.supervision_instructions);
     }
 

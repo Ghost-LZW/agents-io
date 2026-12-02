@@ -626,9 +626,10 @@ export class CodexHarness implements HarnessAdapter {
   }
 
   private async openOn(server: AppServer, args: HarnessOpenArgs, opts: CodexOpenOptions): Promise<HarnessSession> {
-    const profile = args.isolatedPosture
-      ? { approvalPolicy: 'untrusted' as const, sandbox: 'read-only' as const, approvalsReviewer: 'user' as const }
-      : resolveProfile(args.run.profile, opts.profiles);
+    if (args.isolatedPosture) {
+      throw new Error('launch_unsupported: codex cannot enforce Inbox isolation');
+    }
+    const profile = resolveProfile(args.run.profile, opts.profiles);
     const config: Record<string, JsonValue> = { ...(opts.config as Record<string, JsonValue> | undefined) };
     if (args.mcp) {
       const mcpServers = { ...((config.mcp_servers as Record<string, JsonValue> | undefined) ?? {}) };

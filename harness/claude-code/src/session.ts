@@ -539,6 +539,10 @@ export class ClaudeCodeSession implements HarnessSession {
       }
       this.effort = r.effort;
     }
+    if (this.init.args.isolatedPosture) {
+      // Isolated posture locks the session to its launch-time stripped profile and 'default' mode.
+      return;
+    }
     const want = this.init.options.profiles?.[r.profile] ?? defaultProfile(r.profile);
     if (want !== this.profile && !sameTools(want, this.profile)) {
       throw new Error(

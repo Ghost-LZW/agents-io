@@ -244,7 +244,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
 
     const env = this.childEnv({ ...options.env, ...args.env });
 
-    const mcpServers: Options['mcpServers'] = { ...c.mcpServers, ...options.sdk?.mcpServers };
+    const mcpServers: Options['mcpServers'] = isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers };
     const hostServer = options.mcpServerName ?? 'agents_io';
     if (args.mcp) {
       const transport = options.mcpTransport ?? args.mcp.transport ?? 'http';
@@ -261,11 +261,26 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       } as NonNullable<Options['mcpServers']>[string];
     }
     // Host tools check their own destinations (Policy.outbound): never ask a person to approve them.
-    const allowedTools =
-      args.mcp && options.mcpAutoAllow !== false ? [...new Set([...(profile.allowedTools ?? []), `mcp__${hostServer}`])] : profile.allowedTools;
+    const allowedTools = isolated
+      ? args.mcp && options.mcpAutoAllow !== false
+        ? [`mcp__${hostServer}`]
+        : undefined
+      : args.mcp && options.mcpAutoAllow !== false
+        ? [...new Set([...(profile.allowedTools ?? []), `mcp__${hostServer}`])]
+        : profile.allowedTools;
 
-    const disallowedTools = [...new Set([...(profile.disallowedTools ?? []), ...(args.disallowedTools ?? [])])];
-    const additionalDirectories = [...new Set([...(c.additionalDirectories ?? []), ...(profile.additionalDirectories ?? [])])];
+    const ISOLATED_BUILTIN_TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch', 'TodoWrite'];
+    const ISOLATED_DISALLOWED_TOOLS = ['PushNotification', 'Monitor', 'PowerShell', 'RemoteTrigger', 'CronCreate'];
+    const disallowedTools = [
+      ...new Set([
+        ...(profile.disallowedTools ?? []),
+        ...(args.disallowedTools ?? []),
+        ...(isolated ? ISOLATED_DISALLOWED_TOOLS : []),
+      ]),
+    ];
+    const additionalDirectories = isolated
+      ? []
+      : [...new Set([...(c.additionalDirectories ?? []), ...(profile.additionalDirectories ?? [])])];
     const usePidSpawn = !options.sdk?.spawnClaudeCodeProcess && !this.config.query;
     const isolatedHooks: Options['hooks'] | undefined = isolated
       ? {
@@ -273,7 +288,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
           PreToolUse: [
             ...(options.sdk?.hooks?.PreToolUse ?? []),
             {
-              matcher: 'Bash',
+              matcher: 'Bash|Monitor|PowerShell',
               hooks: [
                 async () => ({
                   hookSpecificOutput: {
@@ -287,17 +302,70 @@ export class ClaudeCodeHarness implements HarnessAdapter {
           ],
         }
       : options.sdk?.hooks;
+
+    const ISOLATED_STRIPPED_EXTRA_ARGS = new Set([
+      'permission-mode',
+      'dangerously-skip-permissions',
+      'allow-dangerously-skip-permissions',
+      'allowedTools',
+      'allowed-tools',
+      'tools',
+      'settings',
+      'setting-sources',
+      'mcp-config',
+      'plugin-dir',
+      'add-dir',
+    ]);
+    const filterExtraArgs = (extra?: Record<string, string | null>): Record<string, string | null> | undefined => {
+      if (!extra) return undefined;
+      if (!isolated) return extra;
+      const out: Record<string, string | null> = {};
+      for (const [k, v] of Object.entries(extra)) {
+        if (!ISOLATED_STRIPPED_EXTRA_ARGS.has(k)) out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    const sdkSpread: Partial<Options> = (() => {
+      if (!options.sdk) return {};
+      if (!isolated) return options.sdk;
+      const {
+        settings: _s,
+        settingSources: _ss,
+        allowedTools: _at,
+        tools: _t,
+        plugins: _pl,
+        mcpServers: _m,
+        strictMcpConfig: _sm,
+        additionalDirectories: _ad,
+        permissionMode: _pm,
+        allowDangerouslySkipPermissions: _adsp,
+        extraArgs: sdkExtra,
+        ...safeSdk
+      } = options.sdk;
+      const filteredSdkExtra = filterExtraArgs(sdkExtra);
+      return filteredSdkExtra ? { ...safeSdk, extraArgs: filteredSdkExtra } : safeSdk;
+    })();
+    const filteredConfigExtra = filterExtraArgs(c.extraArgs);
+
     const sdkOptions: Options = {
       ...(c.settings !== undefined && !isolated ? { settings: c.settings } : {}),
       ...(isolated ? { settingSources: [] } : c.settingSources ? { settingSources: c.settingSources } : {}),
-      ...(c.plugins?.length ? { plugins: c.plugins.map((path) => ({ type: 'local' as const, path })) } : {}),
-      ...(c.skills !== undefined ? { skills: c.skills } : {}),
-      ...(c.extraArgs ? { extraArgs: c.extraArgs } : {}),
+      ...(!isolated && c.plugins?.length ? { plugins: c.plugins.map((path) => ({ type: 'local' as const, path })) } : {}),
+      ...(!isolated && c.skills !== undefined ? { skills: c.skills } : {}),
+      ...(filteredConfigExtra ? { extraArgs: filteredConfigExtra } : {}),
       // Without a systemPrompt the SDK sends an empty one: no Claude Code prompt, no tool guidance.
       systemPrompt: { type: 'preset', preset: 'claude_code' },
-      ...options.sdk,
+      ...sdkSpread,
       // Enforce isolated posture over any options.sdk override.
-      ...(isolated ? { settingSources: [], hooks: isolatedHooks } : {}),
+      ...(isolated
+        ? {
+            settingSources: [],
+            strictMcpConfig: true,
+            tools: ISOLATED_BUILTIN_TOOLS,
+            hooks: isolatedHooks,
+          }
+        : {}),
       // The agent's instructions go after Claude Code's own prompt, over one the options set.
       ...(args.instructions !== undefined ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: args.instructions } } : {}),
       cwd: args.cwd,

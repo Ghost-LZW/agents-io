@@ -4694,13 +4694,13 @@ ${a.summary}` }],
    * closes any open idle lane so the next turn re-opens the harness with the updated instructions.
    */
   private async setSessionInstructions(key: string, instructions: string | null): Promise<void> {
+    const next = instructions && instructions.length > 0 ? instructions : undefined;
+    const prev = this.records.flag(`instr:${key}`);
+    if (prev === next) return;
     const snap = this.hub.snapshot(key);
     if (snap.turn || snap.pendingRequests.length > 0 || snap.queued.length > 0) {
       throw Object.assign(new Error(`session ${key} is busy`), { code: 'busy' });
     }
-    const next = instructions && instructions.length > 0 ? instructions : undefined;
-    const prev = this.records.flag(`instr:${key}`);
-    if (prev === next) return;
     this.records.setFlag(`instr:${key}`, next);
     const lane = this.lanes.get(key);
     if (lane) {
