@@ -116,11 +116,25 @@ type origin struct {
 	Self     bool   `json:"self"`
 }
 
+type inputSourceChannel struct {
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name,omitempty"`
+}
+
+type inputSource struct {
+	Kind     string              `json:"kind"`
+	Channel  *inputSourceChannel `json:"channel,omitempty"`
+	Provider string              `json:"provider,omitempty"`
+	Webhook  string              `json:"webhook,omitempty"`
+}
+
 type inputRecord struct {
 	InputID        string         `json:"inputId"`
 	Origin         origin         `json:"origin"`
 	Content        []contentBlock `json:"content"`
 	ReplyRoute     *replyRoute    `json:"replyRoute"`
+	Source         *inputSource   `json:"source,omitempty"`
 	ChannelContext map[string]any `json:"channelContext"`
 }
 
