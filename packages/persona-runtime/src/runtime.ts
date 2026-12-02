@@ -36,6 +36,12 @@ export interface RuntimeSessionRow {
   start_error?: string;
 }
 
+export interface InboxPolicy {
+  deny_read_paths?: string[];
+  forbid_elicitation: boolean;
+  force_command_ask: boolean;
+}
+
 export interface StartParams {
   session_id?: string;
   cwd: string;
@@ -50,6 +56,10 @@ export interface StartParams {
   mode?: string;
   memory_dir?: string;
   supervision_instructions?: string;
+  origin?: string;
+  origin_token?: string;
+  inbox_policy?: InboxPolicy;
+  env?: Record<string, string>;
 }
 
 export interface SendParams {
@@ -62,6 +72,21 @@ export interface SendParams {
   mode?: string;
   memory_dir?: string;
   supervision_instructions?: string;
+  origin?: string;
+  origin_token?: string;
+  inbox_policy?: InboxPolicy;
+  env?: Record<string, string>;
+  restart_worker?: boolean;
+}
+
+export interface ModesParams {
+  session_id: string;
+  permission_mode?: string;
+  mode?: string;
+  origin?: string;
+  origin_token?: string;
+  inbox_policy?: InboxPolicy;
+  env?: Record<string, string>;
 }
 
 export interface InterruptParams {
@@ -125,6 +150,7 @@ export interface RuntimeDriver {
   start?(params: StartParams): Promise<{ session: RuntimeSessionRow }>;
   send?(params: SendParams): Promise<{ queued?: boolean; ok?: boolean } | void>;
   interrupt?(params: InterruptParams): Promise<{ settled?: boolean } | void>;
+  modes?(params: ModesParams): Promise<{ permission_mode?: string } | void>;
   rename?(params: RenameParams): Promise<void>;
   close?(params: CloseParams): Promise<void>;
   hasLocalClient?(sessionId: string): boolean;
@@ -142,6 +168,8 @@ export interface PersonaRuntimeOptions {
   socketPath?: string;
   assistant?: boolean;
   supervisionPolicy?: boolean;
+  inboxPolicy?: boolean;
+  assistantEnvironment?: boolean;
   answerFirst?: 'auto' | 'phone' | 'local';
   pushDelayMs?: number;
   retryMs?: number;
@@ -211,6 +239,8 @@ export class PersonaRuntime {
   private readonly socketPath: string;
   private readonly assistantCap: boolean;
   private readonly supervisionPolicyCap: boolean;
+  private readonly inboxPolicyCap: boolean;
+  private readonly assistantEnvironmentCap: boolean;
   private readonly answerFirst: 'auto' | 'phone' | 'local';
   private readonly pushDelayMs: number;
   private readonly retryBaseMs: number;
@@ -252,6 +282,8 @@ export class PersonaRuntime {
     this.socketPath = opts.socketPath ?? defaultSocketPath();
     this.assistantCap = opts.assistant === true && typeof driver.start === 'function' && typeof driver.send === 'function';
     this.supervisionPolicyCap = this.assistantCap && opts.supervisionPolicy === true;
+    this.inboxPolicyCap = this.assistantCap && opts.inboxPolicy === true;
+    this.assistantEnvironmentCap = this.assistantCap && opts.assistantEnvironment === true;
     this.answerFirst = opts.answerFirst ?? 'auto';
     this.pushDelayMs = opts.pushDelayMs ?? 50;
     this.retryBaseMs = opts.retryMs ?? RETRY_BASE_MS;
@@ -527,6 +559,42 @@ export class PersonaRuntime {
     return this.readyPeer.call<HubToolCallResult>('mcp.call', call, { timeoutMs: 0, signal: opts.signal });
   }
 
+  /**
+   * Attest an `origin: "inbox"` session's dedicated descendant worker PID before loading tools or running turns
+   * (`session.attest_origin`). Refuses to send `process.pid` itself.
+   */
+  async attestOrigin(
+    params: { session_id: string; origin: string; origin_token: string; worker_pid: number },
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ ok: true }> {
+    const p = this.readyPeer;
+    if (!this.ready || !p) throw new RpcError('not connected to the node', 'closed');
+    if (
+      !params.session_id ||
+      !params.origin ||
+      !params.origin_token ||
+      !Number.isSafeInteger(params.worker_pid) ||
+      params.worker_pid <= 0 ||
+      params.worker_pid === process.pid
+    ) {
+      throw new RpcError('attestOrigin requires session_id, origin, origin_token, and a dedicated descendant worker_pid', 'invalid_worker_pid');
+    }
+    const res = await p.call<{ ok?: boolean }>(
+      'session.attest_origin',
+      {
+        session_id: params.session_id,
+        origin: params.origin,
+        origin_token: params.origin_token,
+        worker_pid: params.worker_pid,
+      },
+      { timeoutMs: 10_000, signal: opts.signal },
+    );
+    if (res?.ok !== true) {
+      throw new RpcError('origin attestation was not accepted by the node', 'origin_attestation_rejected');
+    }
+    return { ok: true };
+  }
+
   // ---- internal connection & RPC handling ---------------------------------
 
   private helloPayload(): Record<string, unknown> {
@@ -534,10 +602,13 @@ export class PersonaRuntime {
       start: typeof this.driver.start === 'function',
       send: typeof this.driver.send === 'function',
       interrupt: typeof this.driver.interrupt === 'function',
+      ...(typeof this.driver.modes === 'function' ? { modes: true } : {}),
       rename: typeof this.driver.rename === 'function',
       close: typeof this.driver.close === 'function',
       assistant: this.assistantCap,
       ...(this.supervisionPolicyCap ? { supervision_policy: true } : {}),
+      ...(this.inboxPolicyCap ? { inbox_policy: true } : {}),
+      ...(this.assistantEnvironmentCap ? { assistant_environment: true } : {}),
     };
     const h: Record<string, unknown> = {
       runtime: this.id,
@@ -749,6 +820,12 @@ export class PersonaRuntime {
         const res = await this.driver.interrupt({ session_id: sid });
         this.sessionsChanged(0);
         return res?.settled === true ? { ok: true, settled: true } : { ok: true };
+      }
+      case 'session.modes': {
+        if (!this.driver.modes) throw new RpcError('modes not supported', 'unsupported');
+        const res = await this.driver.modes(params as unknown as ModesParams);
+        this.sessionsChanged(0);
+        return res?.permission_mode ? { ok: true, permission_mode: res.permission_mode } : { ok: true };
       }
       case 'session.rename': {
         if (!this.driver.rename) throw new RpcError('rename not supported', 'unsupported');

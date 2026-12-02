@@ -1052,6 +1052,7 @@ export class Gateway {
       hasLane: (key) => gw().lanes.has(key),
       openLane: async (key, agent, opts) => {
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
+        if (opts?.env) gw().setSessionEnv(key, opts.env);
         await gw().laneAfterClose(key, agent);
       },
       setSessionInstructions: async (key, instructions) => gw().setSessionInstructions(key, instructions),
@@ -1852,10 +1853,11 @@ export class Gateway {
     const pinned = agent.configured ? this.records.launchOf(sessionKey) : undefined;
     const launched = pinned ? this.launchAdapters(agent, pinned) : undefined;
     const pinnedCwd = this.records.flag(`cwd:${sessionKey}`);
+    const sessionEnv = this.moduleSessionEnv.get(sessionKey);
     const extraInstr = this.records.flag(`instr:${sessionKey}`);
     const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
     const wrapAdapter = (a: HarnessAdapter): HarnessAdapter => {
-      let wrapped = !launched && pinnedCwd ? withLaunch(a, pinnedCwd, undefined) : a;
+      let wrapped = !launched && (pinnedCwd || sessionEnv) ? withLaunch(a, pinnedCwd, sessionEnv) : a;
       if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
       return wrapped;
     };
@@ -4534,11 +4536,24 @@ ${a.summary}` }],
     };
   }
 
+  /** In-memory per-session env snapshots supplied by trusted feature modules (never persisted or logged). */
+  private readonly moduleSessionEnv = new Map<string, Record<string, string>>();
+
   /** Pin a per-session working directory for a feature module lane if none is pinned yet. */
   private pinSessionCwd(key: string, cwd: string): void {
     if (!this.records.flag(`cwd:${key}`)) {
       this.records.setFlag(`cwd:${key}`, cwd);
     }
+  }
+
+  /** Store an in-memory per-session env snapshot for a feature module lane (never persisted to disk or logged). */
+  private setSessionEnv(key: string, env: Record<string, string>): void {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env)) {
+      if (typeof v === 'string') clean[k] = v;
+    }
+    if (Object.keys(clean).length > 0) this.moduleSessionEnv.set(key, clean);
+    else this.moduleSessionEnv.delete(key);
   }
 
   /**

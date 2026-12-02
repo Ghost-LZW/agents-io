@@ -1020,7 +1020,7 @@ export interface KernelBackend {
   setConversationAgent(conversation: string, agent: string): void;
   record(e: RouteExplanation & { at: number }): void;
   hasLane(sessionKey: string): boolean;
-  openLane(sessionKey: string, agent: string | undefined, opts?: { cwd?: string }): Promise<void>;
+  openLane(sessionKey: string, agent: string | undefined, opts?: { cwd?: string; env?: Record<string, string> }): Promise<void>;
   setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */

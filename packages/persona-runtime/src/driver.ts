@@ -15,9 +15,11 @@ import {
   type CloseParams,
   type HubTool,
   type HubToolCallResult,
+  type InboxPolicy,
   type InteractionPayload,
   type InteractionResolution,
   type InterruptParams,
+  type ModesParams,
   type PersonaRuntimeOptions,
   type RenameParams,
   type RuntimeDriver,
@@ -38,6 +40,8 @@ export interface PersistedSessionMeta {
   effort?: string;
   memoryDir?: string;
   supervisionInstructions?: string;
+  origin?: string;
+  inboxPolicy?: InboxPolicy;
   history: string;
   updatedAt: number;
 }
@@ -57,8 +61,13 @@ export interface AgentsIoRuntimeBackend {
     mode?: string;
     memoryDir?: string;
     supervisionInstructions?: string;
+    origin?: string;
+    inboxPolicy?: InboxPolicy;
+    env?: Record<string, string>;
     assistantTools?: readonly HubTool[];
   }): Promise<{ workerPid?: number; model?: string } | void>;
+  /** Ensure (or respawn) a dedicated descendant worker process for an `origin: "inbox"` session and return its PID. */
+  ensureInboxWorker?(sessionId: string, opts?: { restart?: boolean }): Promise<number>;
   /** Submit one turn's input (with optional hidden `<persona-context>` block and images for the model). */
   sendInput(args: {
     sessionId: string;
@@ -70,6 +79,9 @@ export interface AgentsIoRuntimeBackend {
     assistant: boolean;
     mode?: string;
     memoryDir?: string;
+    origin?: string;
+    inboxPolicy?: InboxPolicy;
+    env?: Record<string, string>;
     assistantTools?: readonly HubTool[];
     callAssistantTool?: (name: string, toolArgs: Record<string, unknown>) => Promise<HubToolCallResult>;
   }): Promise<{ queued?: boolean; workerPid?: number } | void>;
@@ -82,7 +94,7 @@ export interface AgentsIoRuntimeBackend {
   /** Optional local UI fallback when the phone dismisses an interaction. */
   fallbackResolve?(sessionKey: string, req: RequestOpened): Promise<Decision | undefined>;
   /** Close/retire a session. */
-  closeSession?(sessionKey: string): Promise<void>;
+  closeSession?(sessionKey: string, sessionId?: string): Promise<void>;
   /** Load persisted session metadata across daemon restarts. */
   loadPersistedSessions?(): PersistedSessionMeta[];
   /** Save or update persisted session metadata. */
@@ -107,6 +119,10 @@ interface ManagedSession {
   effort?: string;
   memoryDir?: string;
   supervisionInstructions?: string;
+  origin?: string;
+  inboxPolicy?: InboxPolicy;
+  /** Latest in-memory `caps.assistant_environment` snapshot (never persisted or logged). */
+  env?: Record<string, string>;
   history: string;
   busy: boolean;
   updatedAt: number;
@@ -117,6 +133,19 @@ interface ManagedSession {
 }
 
 const VALID_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+/** For `origin: "inbox"` sessions, never allow or report auto, plan, or bypassPermissions modes. */
+export function clampInboxMode(mode: string | undefined): string {
+  const m = (mode ?? '').trim().toLowerCase();
+  if (!m || m === 'auto' || m === 'plan' || m === 'bypass' || m === 'bypasspermissions' || m === 'bypass_permissions') {
+    return 'default';
+  }
+  return mode!.trim();
+}
+
+export function sessionKeyFor(sessionId: string, origin?: string): string {
+  return origin === 'inbox' ? `persona-rt-inbox:${sessionId}` : `persona-rt:${sessionId}`;
+}
 
 /**
  * Bridges Persona runtime RPC calls (`session.start/send/interrupt`, streaming items,
@@ -238,6 +267,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     for (const s of this.sessions.values()) {
       const lastAssistant = [...s.items].reverse().find((i) => i.role === 'assistant' && i.kind === 'text');
       const status = s.activeRequests.size > 0 ? 'blocked' : s.busy ? 'working' : s.items.length > 0 ? 'done' : 'idle';
+      const reportedMode = s.origin === 'inbox' ? clampInboxMode(s.permissionMode) : s.permissionMode;
       out.push({
         session_id: s.id,
         title: s.title,
@@ -249,7 +279,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         space_id: s.cwd,
         space_name: basename(s.cwd) || s.cwd,
         ...(s.model ? { model: s.model } : {}),
-        ...(s.permissionMode ? { permission_mode: s.permissionMode } : {}),
+        ...(reportedMode ? { permission_mode: reportedMode } : {}),
         ...(s.effort ? { effort: s.effort } : {}),
         started_by_persona: true,
       });
@@ -281,9 +311,20 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         ? params.session_id
         : undefined;
     const id = requestedId ?? `aio-${randomUUID().slice(0, 12)}`;
-    const sessionKey = `persona-rt:${id}`;
-    const assistant = params.assistant === true || (this.assistantDir !== undefined && cwd === this.assistantDir);
-    const initialMode = params.mode ?? params.permission_mode;
+    const isInbox = params.origin === 'inbox';
+    const sessionKey = sessionKeyFor(id, params.origin);
+    const assistant = params.assistant === true || isInbox || (this.assistantDir !== undefined && cwd === this.assistantDir);
+    const rawMode = params.mode ?? params.permission_mode;
+    const initialMode = isInbox ? clampInboxMode(rawMode) : rawMode;
+
+    // Inbox sessions require origin_token + inbox_policy and strict worker attestation BEFORE opening or loading tools.
+    let inboxWorkerPid: number | undefined;
+    if (isInbox) {
+      if (!params.origin_token || !params.inbox_policy) {
+        throw new RpcError('origin:inbox start requires origin_token and inbox_policy', 'invalid_origin');
+      }
+      inboxWorkerPid = await this.attestInboxWorker(id, params.origin_token, false);
+    }
 
     const s: ManagedSession = {
       id,
@@ -295,6 +336,9 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       ...(initialMode ? { permissionMode: initialMode } : {}),
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.memory_dir ? { memoryDir: params.memory_dir } : {}),
+      ...(isInbox ? { origin: 'inbox', inboxPolicy: params.inbox_policy } : {}),
+      ...(params.env ? { env: { ...params.env } } : {}),
+      ...(inboxWorkerPid ? { workerPid: inboxWorkerPid } : {}),
       history: `aio:${id}`,
       busy: false,
       updatedAt: Date.now(),
@@ -333,13 +377,17 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       ...(initialMode ? { mode: initialMode } : {}),
       ...(params.memory_dir ? { memoryDir: params.memory_dir } : {}),
       ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
+      ...(s.origin ? { origin: s.origin } : {}),
+      ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
+      ...(s.env ? { env: s.env } : {}),
       ...(assistantTools ? { assistantTools } : {}),
     });
     if (opened?.model) {
       s.model = opened.model;
       this.persist(s);
     }
-    if (assistant && opened?.workerPid) this.setWorkerPid(id, opened.workerPid);
+    const effectivePid = inboxWorkerPid ?? opened?.workerPid;
+    if (assistant && effectivePid) this.setWorkerPid(id, effectivePid);
 
     if (params.prompt || (Array.isArray(params.images) && params.images.length > 0)) {
       await this.send({
@@ -350,6 +398,9 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         assistant,
         ...(initialMode ? { mode: initialMode } : {}),
         ...(params.memory_dir ? { memory_dir: params.memory_dir } : {}),
+        ...(s.origin ? { origin: s.origin } : {}),
+        ...(s.inboxPolicy ? { inbox_policy: s.inboxPolicy } : {}),
+        ...(s.env ? { env: s.env } : {}),
       });
     }
 
@@ -359,24 +410,36 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   }
 
   async send(params: SendParams): Promise<{ queued?: boolean; ok?: boolean }> {
-    let s = this.sessions.get(params.session_id) ?? this.rehydrateOne(params.session_id);
+    const isInboxCall = params.origin === 'inbox';
+    let s = this.sessions.get(params.session_id) ?? this.rehydrateOne(params.session_id, params.origin);
     if (!s) {
       // Per Persona runtime spec, send must handle sessions persisted by the node even when absent from memory.
       if (!VALID_SESSION_ID.test(params.session_id)) {
         throw new RpcError(`no session ${params.session_id}`, 'not_found');
       }
       const id = params.session_id;
-      const sessionKey = `persona-rt:${id}`;
+      const sessionKey = sessionKeyFor(id, params.origin);
       const cwd = this.assistantDir ?? process.cwd();
-      const assistant = params.assistant === true || this.assistantDir !== undefined;
+      const assistant = params.assistant === true || isInboxCall || this.assistantDir !== undefined;
+      const mode = isInboxCall ? clampInboxMode(params.mode) : params.mode;
+      let inboxWorkerPid: number | undefined;
+      if (isInboxCall) {
+        if (!params.origin_token || !params.inbox_policy) {
+          throw new RpcError('origin:inbox send requires origin_token and inbox_policy', 'invalid_origin', { delivered: 'none' });
+        }
+        inboxWorkerPid = await this.attestInboxWorker(id, params.origin_token, false);
+      }
       s = {
         id,
         sessionKey,
         title: basename(cwd) || id,
         cwd,
         assistant,
-        ...(params.mode ? { permissionMode: params.mode } : {}),
+        ...(mode ? { permissionMode: mode } : {}),
         ...(params.memory_dir ? { memoryDir: params.memory_dir } : {}),
+        ...(isInboxCall ? { origin: 'inbox', inboxPolicy: params.inbox_policy } : {}),
+        ...(params.env ? { env: { ...params.env } } : {}),
+        ...(inboxWorkerPid ? { workerPid: inboxWorkerPid } : {}),
         // Fresh epoch token so clients detect that items could not be restored from disk.
         history: `aio:${id}:${randomUUID().slice(0, 8)}`,
         busy: false,
@@ -393,9 +456,69 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         sessionKey,
         cwd,
         assistant,
-        ...(params.mode ? { mode: params.mode } : {}),
+        ...(mode ? { mode } : {}),
         ...(params.memory_dir ? { memoryDir: params.memory_dir } : {}),
+        ...(s.origin ? { origin: s.origin } : {}),
+        ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
+        ...(s.env ? { env: s.env } : {}),
       });
+      if (assistant && inboxWorkerPid) this.setWorkerPid(id, inboxWorkerPid);
+    } else {
+      // Handle origin attestation / worker respawn / origin transition on existing session.
+      const wantInbox = isInboxCall || (params.origin === undefined && s.origin === 'inbox');
+      if (params.env) s.env = { ...params.env };
+      if (isInboxCall) {
+        if (params.inbox_policy) s.inboxPolicy = params.inbox_policy;
+        if (!s.inboxPolicy) {
+          throw new RpcError('origin:inbox send requires inbox_policy', 'invalid_origin', { delivered: 'none' });
+        }
+        const needNewLane = s.origin !== 'inbox' || params.restart_worker === true;
+        if (needNewLane) {
+          const oldKey = s.sessionKey;
+          await this.backend.closeSession?.(oldKey, s.id);
+          this.byKey.delete(oldKey);
+          s.origin = 'inbox';
+          s.sessionKey = sessionKeyFor(s.id, 'inbox');
+          this.byKey.set(s.sessionKey, s);
+        }
+        if (params.origin_token) {
+          const pid = await this.attestInboxWorker(s.id, params.origin_token, params.restart_worker === true);
+          this.setWorkerPid(s.id, pid);
+        }
+        if (needNewLane) {
+          await this.backend.openSession?.({
+            sessionId: s.id,
+            sessionKey: s.sessionKey,
+            cwd: s.cwd,
+            assistant: true,
+            mode: clampInboxMode(params.mode ?? s.permissionMode),
+            ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+            origin: 'inbox',
+            inboxPolicy: s.inboxPolicy,
+            ...(s.env ? { env: s.env } : {}),
+          });
+        }
+      } else if (params.origin === '' && params.restart_worker === true && s.origin === 'inbox') {
+        const oldKey = s.sessionKey;
+        await this.backend.closeSession?.(oldKey, s.id);
+        this.byKey.delete(oldKey);
+        delete s.origin;
+        delete s.inboxPolicy;
+        s.sessionKey = sessionKeyFor(s.id);
+        this.byKey.set(s.sessionKey, s);
+        await this.backend.openSession?.({
+          sessionId: s.id,
+          sessionKey: s.sessionKey,
+          cwd: s.cwd,
+          assistant: s.assistant,
+          ...(params.mode ?? s.permissionMode ? { mode: params.mode ?? s.permissionMode } : {}),
+          ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+          ...(s.env ? { env: s.env } : {}),
+        });
+      } else if (wantInbox && params.origin_token) {
+        const pid = await this.attestInboxWorker(s.id, params.origin_token, params.restart_worker === true);
+        this.setWorkerPid(s.id, pid);
+      }
     }
 
     // Apply supervision policy before sending any prompt (rule 6: fail closed or busy refusal before send).
@@ -405,7 +528,8 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
 
     const wasBusy = s.busy;
     if (params.assistant === true) s.assistant = true;
-    if (params.mode) s.permissionMode = params.mode;
+    const effectiveMode = s.origin === 'inbox' ? clampInboxMode(params.mode ?? s.permissionMode) : (params.mode ?? s.permissionMode);
+    if (effectiveMode) s.permissionMode = effectiveMode;
     if (params.memory_dir) s.memoryDir = params.memory_dir;
     this.persist(s);
 
@@ -442,8 +566,11 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         ...(params.context ? { context: params.context } : {}),
         ...(params.client_msg_id ? { clientMsgId: params.client_msg_id } : {}),
         assistant: isAssistant,
-        ...(params.mode ?? s.permissionMode ? { mode: params.mode ?? s.permissionMode } : {}),
+        ...(effectiveMode ? { mode: effectiveMode } : {}),
         ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+        ...(s.origin ? { origin: s.origin } : {}),
+        ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
+        ...(s.env ? { env: s.env } : {}),
         ...(assistantTools ? { assistantTools } : {}),
         ...(callAssistantTool ? { callAssistantTool } : {}),
       });
@@ -465,6 +592,35 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     if (isAssistant && res?.workerPid) this.setWorkerPid(s.id, res.workerPid);
     if (wasBusy || res?.queued) return { queued: true };
     return { ok: true };
+  }
+
+  async modes(params: ModesParams): Promise<{ permission_mode?: string }> {
+    const s = this.require(params.session_id);
+    if (params.env) s.env = { ...params.env };
+    if (params.origin === 'inbox') {
+      s.origin = 'inbox';
+      if (params.inbox_policy) s.inboxPolicy = params.inbox_policy;
+      if (params.origin_token) {
+        const pid = await this.attestInboxWorker(s.id, params.origin_token, false);
+        this.setWorkerPid(s.id, pid);
+      }
+    }
+    const rawMode = params.permission_mode ?? params.mode;
+    const nextMode = s.origin === 'inbox' ? clampInboxMode(rawMode ?? s.permissionMode) : (rawMode ?? s.permissionMode);
+    if (nextMode) s.permissionMode = nextMode;
+    this.persist(s);
+    await this.backend.openSession?.({
+      sessionId: s.id,
+      sessionKey: s.sessionKey,
+      cwd: s.cwd,
+      assistant: s.assistant,
+      ...(nextMode ? { mode: nextMode } : {}),
+      ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
+      ...(s.origin ? { origin: s.origin } : {}),
+      ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
+      ...(s.env ? { env: s.env } : {}),
+    });
+    return nextMode ? { permission_mode: nextMode } : {};
   }
 
   async interrupt(params: InterruptParams): Promise<{ settled?: boolean }> {
@@ -504,7 +660,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       delete s.supervisionInstructions;
     }
     if (s.assistant) this.setWorkerPid(s.id, 0);
-    await this.backend.closeSession?.(s.sessionKey);
+    await this.backend.closeSession?.(s.sessionKey, s.id);
     // Assistant chats stay in the runtime on interrupt-only close; explicit close drops non-assistant or releases worker.
     if (!s.assistant) {
       this.sessions.delete(s.id);
@@ -516,6 +672,20 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   }
 
   // ---- helpers ------------------------------------------------------------
+
+  private async attestInboxWorker(sessionId: string, originToken: string, restart: boolean): Promise<number> {
+    if (!this.backend.ensureInboxWorker || !this.runtime) {
+      throw new RpcError('inbox origin attestation worker is unavailable', 'launcher_incompatible', { delivered: 'none' });
+    }
+    const workerPid = await this.backend.ensureInboxWorker(sessionId, { restart });
+    await this.runtime.attestOrigin({
+      session_id: sessionId,
+      origin: 'inbox',
+      origin_token: originToken,
+      worker_pid: workerPid,
+    });
+    return workerPid;
+  }
 
   private async applySupervisionPolicy(s: ManagedSession, rawPolicy: string): Promise<void> {
     const next = rawPolicy.trim();
@@ -557,6 +727,8 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       ...(s.effort ? { effort: s.effort } : {}),
       ...(s.memoryDir ? { memoryDir: s.memoryDir } : {}),
       ...(s.supervisionInstructions ? { supervisionInstructions: s.supervisionInstructions } : {}),
+      ...(s.origin ? { origin: s.origin } : {}),
+      ...(s.inboxPolicy ? { inboxPolicy: s.inboxPolicy } : {}),
       history: s.history,
       updatedAt: s.updatedAt,
     });
@@ -583,6 +755,8 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       ...(meta.effort ? { effort: meta.effort } : {}),
       ...(meta.memoryDir ? { memoryDir: meta.memoryDir } : {}),
       ...(meta.supervisionInstructions ? { supervisionInstructions: meta.supervisionInstructions } : {}),
+      ...(meta.origin ? { origin: meta.origin } : {}),
+      ...(meta.inboxPolicy ? { inboxPolicy: meta.inboxPolicy } : {}),
       history: meta.history || `aio:${meta.id}`,
       busy: false,
       updatedAt: meta.updatedAt || Date.now(),
@@ -596,12 +770,12 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     return s;
   }
 
-  private rehydrateOne(sessionId: string): ManagedSession | undefined {
+  private rehydrateOne(sessionId: string, origin?: string): ManagedSession | undefined {
     const persisted = this.backend.loadPersistedSessions?.() ?? [];
     const found = persisted.find((m) => m.id === sessionId);
     if (found) return this.restoreFromMeta(found);
 
-    const sessionKey = `persona-rt:${sessionId}`;
+    const sessionKey = sessionKeyFor(sessionId, origin);
     const events = this.backend.readSessionEvents?.(sessionKey) ?? [];
     if (events.length === 0) return undefined;
     const cwd = this.assistantDir ?? process.cwd();
@@ -611,6 +785,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       title: basename(cwd) || sessionId,
       cwd,
       assistant: true,
+      ...(origin ? { origin } : {}),
       history: `aio:${sessionId}`,
       updatedAt: events[events.length - 1]?.ts ?? Date.now(),
     });
@@ -649,6 +824,15 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   private async handleRequestOpened(s: ManagedSession, req: RequestOpened): Promise<void> {
     const rt = this.runtime;
     if (!rt) return;
+
+    // Defense in depth: forbid_elicitation in inbox sessions immediately denies questions without showing phone cards.
+    if (s.inboxPolicy?.forbid_elicitation && (req.kind === 'question' || req.kind === 'elicitation')) {
+      await this.backend.resolveRequest?.(s.sessionKey, req.requestId, {
+        kind: 'deny',
+        message: 'User elicitation is forbidden in inbox conversations.',
+      });
+      return;
+    }
 
     const pid = interactionId(rt.id, s.id, req.kind, req.requestId);
     const ac = new AbortController();
@@ -738,6 +922,8 @@ export function createAgentsIoPersonaRuntime(
     launcher: opts.launcher ?? 'agents-io',
     assistant: opts.assistant ?? true,
     supervisionPolicy: opts.supervisionPolicy ?? typeof backend.setSupervisionInstructions === 'function',
+    inboxPolicy: opts.inboxPolicy ?? typeof backend.ensureInboxWorker === 'function',
+    assistantEnvironment: opts.assistantEnvironment ?? true,
     ...opts,
   });
   driver.attach(runtime);

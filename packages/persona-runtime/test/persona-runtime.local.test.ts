@@ -7,10 +7,12 @@ import {
   Peer,
   PERSONA_RUNTIME_PRINCIPAL_ID,
   RpcError,
+  clampInboxMode,
   createAgentsIoPersonaRuntime,
   defaultSocketPath,
   isInsideDir,
   matchShellGateTool,
+  matchesDenyReadPaths,
   pageItems,
   personaRuntimeModule,
   type AgentsIoRuntimeBackend,
@@ -26,6 +28,7 @@ interface FakeNode {
   ready: Promise<void>;
   events: Array<{ event: string; params: Record<string, unknown> }>;
   asked: InteractionPayload[];
+  attestCalls: Array<Record<string, unknown>>;
   mcpToolsCalls: Array<Record<string, unknown>>;
   mcpCalls: Array<Record<string, unknown>>;
   tools: HubTool[];
@@ -51,6 +54,7 @@ async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub
     ready,
     events: [],
     asked: [],
+    attestCalls: [],
     mcpToolsCalls: [],
     mcpCalls: [],
     tools: opts.tools ?? [
@@ -96,6 +100,10 @@ async function startFakeNode(opts: { features?: string[]; tools?: HubTool[]; hub
           const ix = params.interaction as InteractionPayload;
           node.asked.push(ix);
           return node.resolveInteraction(ix);
+        }
+        if (method === 'session.attest_origin') {
+          node.attestCalls.push(params);
+          return { ok: true };
         }
         throw new Error(`unexpected method ${method}`);
       },
@@ -933,5 +941,218 @@ describe('PersonaRuntime with caps.assistant', () => {
     expect(attempts).toBe(2);
     expect(node.asked[0]!.id).toBe(node.asked[1]!.id);
     expect(resolved[0]).toEqual({ kind: 'allow_once' });
+  });
+
+  it('declares caps.inbox_policy + caps.assistant_environment (never remote_agent), attests isolated worker, isolates inbox lane, and enforces all 3 inbox_policy rules', async () => {
+    expect(clampInboxMode('auto')).toBe('default');
+    expect(clampInboxMode('plan')).toBe('default');
+    expect(clampInboxMode('bypassPermissions')).toBe('default');
+    expect(clampInboxMode('default')).toBe('default');
+    expect(
+      matchesDenyReadPaths('cat /Users/demo/.persona/secrets/key.json', 'Bash', ['/Users/demo/.persona/secrets'], '/tmp/work'),
+    ).toBe('/Users/demo/.persona/secrets');
+    expect(
+      matchesDenyReadPaths('sqlite3 /tmp/data/conversation_summaries.db-wal', 'Bash', ['conversation_summaries.db*'], '/tmp/work'),
+    ).toBe('conversation_summaries.db*');
+    expect(matchesDenyReadPaths('cat README.md', 'Bash', ['/Users/demo/.persona/secrets'], '/tmp/work')).toBeUndefined();
+
+    // Note: fake node intentionally does NOT advertise `inbox_policy` in runtime.hello features!
+    const node = await startFakeNode({
+      features: ['assistant_pids', 'prefer_running', 'session_live'],
+      tools: [
+        { name: 'ask_user', description: 'Ask user on phone' },
+        { name: 'phone_notify', description: 'Notify phone' },
+      ],
+    });
+    cleanups.push(() => node.close());
+
+    const openedLanes: Array<{ sessionKey: string; opts?: { cwd?: string; env?: Record<string, string> } }> = [];
+    const instructions = new Map<string, string | null>();
+    const resolvedCmds: Array<ClientCommand> = [];
+    const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
+
+    const fakeKernel = {
+      id: 'persona-runtime',
+      log: () => {},
+      events: () => [],
+      head: () => 0,
+      subscribe: (sessionKey: string): KernelSubscription => {
+        const queue: SessionEvent[] = [];
+        let wake: (() => void) | undefined;
+        const ctrl = {
+          closed: false,
+          push(ev: SessionEvent) {
+            queue.push(ev);
+            const w = wake;
+            wake = undefined;
+            w?.();
+          },
+        };
+        subscribers.set(sessionKey, ctrl);
+        return {
+          dropped: 0,
+          close() {
+            ctrl.closed = true;
+            const w = wake;
+            wake = undefined;
+            w?.();
+          },
+          async *[Symbol.asyncIterator]() {
+            while (!ctrl.closed || queue.length > 0) {
+              if (queue.length > 0) {
+                yield queue.shift()!;
+                continue;
+              }
+              await new Promise<void>((r) => {
+                wake = r;
+              });
+            }
+          },
+        };
+      },
+      lanes: {
+        has: () => true,
+        open: async (sessionKey: string, _agent?: string, opts?: { cwd?: string; env?: Record<string, string> }) => {
+          openedLanes.push({ sessionKey, opts });
+        },
+        setInstructions: async (sessionKey: string, instr: string | null) => {
+          instructions.set(sessionKey, instr);
+        },
+        command: async (cmd: ClientCommand) => {
+          resolvedCmds.push(cmd);
+          return { ok: true as const, value: {} };
+        },
+        input: async () => ({ ok: true as const, disposition: 'new_turn' as const }),
+      },
+      records: { get: () => undefined, set: () => {} },
+      blobs: { put: async () => 'sha256:x' },
+      runConfig: {
+        get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
+        set: () => {},
+        presets: () => [],
+        offering: () => [],
+      },
+    } as unknown as KernelContext;
+
+    const cfg = personaRuntimeModule.config!.resolve(
+      { socketPath: node.socketPath },
+      { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
+    );
+    const inst = await personaRuntimeModule.setup(fakeKernel, cfg);
+    await inst.start!();
+    cleanups.push(async () => {
+      await inst.stop?.();
+    });
+    await node.ready;
+
+    // 1. Capabilities in runtime.hello: assistant + inbox_policy + assistant_environment, NEVER remote_agent.
+    const caps = node.hello?.caps as Record<string, boolean>;
+    expect(caps.assistant).toBe(true);
+    expect(caps.inbox_policy).toBe(true);
+    expect(caps.assistant_environment).toBe(true);
+    expect(caps.modes).toBe(true);
+    expect(caps.remote_agent).toBeUndefined();
+    await until(() => inst.offeredTools?.().length === 2);
+
+    // 2. Start an origin:inbox session with auto/plan mode -> clamped to default, isolated lane persona-rt-inbox:<id>, attested BEFORE lane open!
+    const policy = {
+      deny_read_paths: ['/Users/demo/.persona/secrets', 'conversation_summaries.db*'],
+      forbid_elicitation: true,
+      force_command_ask: true,
+    };
+    const started = await node.peer!.call<{ session: { session_id: string; permission_mode?: string } }>('session.start', {
+      session_id: 'inbox-1',
+      cwd: '/tmp/inbox-work',
+      assistant: true,
+      mode: 'plan',
+      origin: 'inbox',
+      origin_token: 'tok-start-1',
+      inbox_policy: policy,
+      env: { PERSONA_SPACE: 'inbox', PATH: '/tmp/assistant-bin:/usr/bin' },
+    });
+    expect(started.session.permission_mode).toBe('default');
+
+    // Dedicated descendant worker PID attested via session.attest_origin!
+    expect(node.attestCalls).toHaveLength(1);
+    const att1 = node.attestCalls[0]!;
+    expect(att1.session_id).toBe('inbox-1');
+    expect(att1.origin).toBe('inbox');
+    expect(att1.origin_token).toBe('tok-start-1');
+    expect(typeof att1.worker_pid).toBe('number');
+    expect(att1.worker_pid).toBeGreaterThan(0);
+    expect(att1.worker_pid).not.toBe(process.pid);
+
+    // Isolated lane key `persona-rt-inbox:inbox-1` (distinct from main chat `persona-rt:*`) with in-memory env + authoritative policy instructions!
+    expect(openedLanes[0]).toEqual({
+      sessionKey: 'persona-rt-inbox:inbox-1',
+      opts: { cwd: '/tmp/inbox-work', env: { PERSONA_SPACE: 'inbox', PATH: '/tmp/assistant-bin:/usr/bin' } },
+    });
+    expect(instructions.get('persona-rt-inbox:inbox-1')).toContain('deny_read_paths');
+
+    // 3. session.modes with auto/plan clamps back to default!
+    const modeRes = await node.peer!.call<{ ok: boolean; permission_mode?: string }>('session.modes', {
+      session_id: 'inbox-1',
+      permission_mode: 'auto',
+      origin: 'inbox',
+      origin_token: 'tok-mode-1',
+      inbox_policy: policy,
+    });
+    expect(modeRes.permission_mode).toBe('default');
+    expect(node.attestCalls).toHaveLength(2);
+
+    // 4. Enforce all 3 inbox_policy rules in hooks.resolver & MCP tools:
+    // (a) deny_read_paths -> hard auto-deny.
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
+        { requestId: 'r-deny', kind: 'tool_approval', title: 'Read', inputPreview: '/Users/demo/.persona/secrets/token', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    // (b) forbid_elicitation -> hard auto-deny on question/elicitation, hidden in MCP tools, rejected on MCP call, never sent to phone!
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
+        { requestId: 'r-q', kind: 'question', title: 'Need input', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toMatchObject({ kind: 'auto', decision: { kind: 'deny' } });
+    const visibleTools = (await inst.tools!.persona_assistant_tools!({ sessionKey: 'persona-rt-inbox:inbox-1', args: {} })) as { tools: Array<{ name: string }> };
+    expect(visibleTools.tools.map((t) => t.name)).toEqual(['phone_notify']);
+    await expect(
+      inst.tools!.persona_assistant_call!({ sessionKey: 'persona-rt-inbox:inbox-1', args: { name: 'ask_user', args: {} } }),
+    ).rejects.toThrow(/forbid_elicitation/);
+    // Also verify handleRequestOpened immediately denies question events without sending a phone card!
+    subscribers.get('persona-rt-inbox:inbox-1')!.push({
+      v: 1,
+      sessionKey: 'persona-rt-inbox:inbox-1',
+      generation: 1,
+      seq: 1,
+      ts: Date.now(),
+      body: { t: 'request.opened', requestId: 'r-elicit-live', kind: 'question', title: 'Ask?', risk: {}, allowedDecisions: ['answer', 'deny'], allowAlways: false, defaultDeny: true },
+    } as SessionEvent);
+    await until(() => resolvedCmds.some((c) => c.type === 'resolve' && c.requestId === 'r-elicit-live'));
+    expect(node.asked).toHaveLength(0);
+
+    // (c) force_command_ask -> every command routes to human confirmation (never auto-allowed).
+    expect(
+      inst.hooks?.resolver?.(
+        { sessionKey: 'persona-rt-inbox:inbox-1' } as never,
+        { requestId: 'r-cmd', kind: 'tool_approval', title: 'Bash', inputPreview: 'ls -la', risk: {}, allowedDecisions: [], allowAlways: false, defaultDeny: true } as never,
+      ),
+    ).toEqual({ kind: 'human', principals: [PERSONA_RUNTIME_PRINCIPAL_ID], routes: [] });
+
+    // 5. session.send with restart_worker: true spawns a fresh descendant worker PID and re-attests!
+    await node.peer!.call('session.send', {
+      session_id: 'inbox-1',
+      text: 'Summarize this external email',
+      origin: 'inbox',
+      origin_token: 'tok-send-2',
+      inbox_policy: policy,
+      restart_worker: true,
+    });
+    expect(node.attestCalls).toHaveLength(3);
+    expect(node.attestCalls[2]!.origin_token).toBe('tok-send-2');
+    expect(node.attestCalls[2]!.worker_pid).not.toBe(att1.worker_pid);
+
+    await inst.stop!();
   });
 });

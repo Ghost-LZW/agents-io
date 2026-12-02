@@ -918,8 +918,8 @@ export interface KernelContext {
   readonly lanes: {
     /** A lane is open for the session. */
     has(sessionKey: string): boolean;
-    /** Open the session's lane (with this agent, and optional workspace cwd, for a new session). */
-    open(sessionKey: string, agent?: string, opts?: { cwd?: string }): Promise<void>;
+    /** Open the session's lane (with this agent, and optional workspace cwd / in-memory env, for a new session). */
+    open(sessionKey: string, agent?: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<void>;
     /**
      * Set or clear authoritative per-session instructions (`HarnessOpenArgs.instructions`) on an
      * idle session; throws an error with `code: 'busy'` when a turn or pending request is active.
