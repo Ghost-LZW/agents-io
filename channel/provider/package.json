@@ -1,0 +1,10 @@
+{
+  "name": "@agents-io/channel-provider",
+  "version": "0.1.0",
+  "description": "Custom event-source provider runtime (daemon and poll modes) with durable cursor, dedup, and credential hygiene",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": { "@agents-io/protocol": "workspace:*", "@sinclair/typebox": "^0.34.0" },
+  "devDependencies": { "@agents-io/testkit": "workspace:*" }
+}
