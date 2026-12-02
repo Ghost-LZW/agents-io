@@ -1950,6 +1950,7 @@ export class Gateway {
       // The modules' hook (topic titles); a checked turn's once its checked answers settled (U20: what a
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
+      ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);

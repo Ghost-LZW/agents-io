@@ -282,7 +282,8 @@ export class ClaudeCodeSession implements HarnessSession {
     if (existing) return existing.promise; // redelivered after reinitialize: never open a second prompt
 
     const isQuestion = QUESTION_TOOLS.has(toolName);
-    const allowAlways = !isQuestion && !opts.suppressAlwaysAllowRule && (opts.suggestions?.length ?? 0) > 0;
+    const allowAlways =
+      !this.init.args.isolatedPosture && !isQuestion && !opts.suppressAlwaysAllowRule && (opts.suggestions?.length ?? 0) > 0;
     let resolve!: (r: PermissionResult) => void;
     const promise = new Promise<PermissionResult>((r) => (resolve = r));
     const req: OpenRequest = {

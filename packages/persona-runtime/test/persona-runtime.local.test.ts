@@ -1358,7 +1358,7 @@ describe('PersonaRuntime with caps.assistant', () => {
       { role: 'system', kind: 'notice', text: 'Interrupted' },
     ]);
 
-    // input.rejected with reason 'interrupted' does NOT add a duplicate 'Error: interrupted' notice.
+    // input.rejected with reason 'interrupted' emits 'Message not delivered.' (NOT duplicate 'Error: interrupted').
     fk.subscribers.get(inboxKey)!.push({
       v: 1,
       sessionKey: inboxKey,
@@ -1379,7 +1379,23 @@ describe('PersonaRuntime with caps.assistant', () => {
     await new Promise((r) => setTimeout(r, 25));
     const afterRej = await node.peer!.call<{ items: Array<{ kind: string; text?: string }> }>('session.items', { session_id: sid });
     expect(afterRej.items.some((i) => i.text === 'Error: interrupted')).toBe(false);
+    expect(afterRej.items.some((i) => i.text === 'Message not delivered.')).toBe(true);
     expect(afterRej.items.at(-1)).toMatchObject({ kind: 'notice', text: 'Error: start_failed: claude binary not found' });
+
+    // Failed inbox start with supervision_instructions MUST leave no persisted meta or leftover instructions!
+    await expect(
+      node.peer!.call('session.start', {
+        session_id: 'inbox-bad-tok',
+        cwd: tmp,
+        assistant: true,
+        origin: 'inbox',
+        origin_token: 'invalid-unissued-token',
+        inbox_policy: policy,
+        supervision_instructions: 'Should be rolled back',
+      }),
+    ).rejects.toThrow();
+    expect(fk.records.get('sessions') ?? '').not.toContain('inbox-bad-tok');
+    expect(fk.instructionsMap.get('persona-rt-inbox:inbox-bad-tok')).toBeNull();
 
     // Inbox memory_dir writes MUST NOT be auto-allowed (route to human card instead)!
     expect(

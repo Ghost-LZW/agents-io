@@ -271,15 +271,16 @@ export function mapSessionEventToItems(
       return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: b.message }];
     }
     case 'input.rejected': {
-      // Turn-completion reasons already have a corresponding turn.completed notice (avoid duplicate Error: interrupted).
+      if (b.reason === 'completed') return [];
+      // Unconsumed/interrupted/failed/ambiguous follow-ups get a clear delivery notice without duplicating 'Error: interrupted'.
       if (
         b.reason === 'interrupted' ||
-        b.reason === 'completed' ||
         b.reason === 'failed' ||
         b.reason === 'ambiguous' ||
         b.reason === 'not_consumed'
       ) {
-        return [];
+        const seq = nextSeq();
+        return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: 'Message not delivered.' }];
       }
       const seq = nextSeq();
       return [{ id: `${seq}#0`, seq, ts, role: 'system', kind: 'notice', text: `Error: ${b.reason}` }];

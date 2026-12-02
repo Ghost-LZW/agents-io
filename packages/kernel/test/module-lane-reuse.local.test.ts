@@ -38,9 +38,10 @@ interface RecordedOpen {
   pid: number;
   turns: Array<{ turnId: string; run?: RunSpec; text: string }>;
   closed: boolean;
+  crash?: () => void;
 }
 
-function makePidHarness(opts: { sessionEnv?: 'open' | 'own-process'; id?: string } = {}) {
+function makePidHarness(opts: { sessionEnv?: 'open' | 'own-process'; id?: string; holdTurn?: boolean } = {}) {
   let nextPid = 700_000;
   const opens: RecordedOpen[] = [];
   const ownProcesses: Array<{ env: Record<string, string>; cwd?: string; disposed: boolean }> = [];
@@ -84,6 +85,13 @@ function makePidHarness(opts: { sessionEnv?: 'open' | 'own-process'; id?: string
         wake = undefined;
         w?.();
       };
+      rec.crash = () => {
+        rec.closed = true;
+        done = true;
+        const w = wake;
+        wake = undefined;
+        w?.();
+      };
 
       return {
         nativeId: () => `native-${pid}`,
@@ -113,6 +121,7 @@ function makePidHarness(opts: { sessionEnv?: 'open' | 'own-process'; id?: string
             durability: 'durable',
             body: { t: 'input.consumed', inputIds: inputs.map((i) => i.inputId), turnId },
           });
+          if (opts.holdTurn) return;
           push({
             v: 1,
             ts: Date.now(),
@@ -467,5 +476,69 @@ describe('Kernel module lanes: adapter reuse, isolated posture, MCP narrowing, p
 
     await k.lanes.close!(sk, 'done');
     expect(h.ownProcesses[0]!.disposed).toBe(true);
+  });
+
+  it('refuses lazy harness respawn on isolatedPosture lanes when the attested worker crashes with queued input', async () => {
+    const dir = tmp('aio-crash-iso-');
+    const mod = makeTestModule();
+    const h = makePidHarness({ sessionEnv: 'open', id: 'fake-claude', holdTurn: true });
+    const registries = {
+      ...coreRegistries(),
+      moduleRegistry: new ModuleRegistry([mod.manifest], { origin: 'builtin' }),
+      harnessRegistry: new HarnessRegistry([
+        {
+          kind: 'fake-claude',
+          schema: Type.Object({}),
+          create: () => h.adapter,
+        },
+      ]),
+    };
+    const config = {
+      ...resolveConfig(
+        {
+          dataDir: dir,
+          cwd: dir,
+          harnesses: { fc: { use: 'fake-claude' } },
+          defaultHarness: 'fc',
+          agents: { assistant: { harness: 'fc' } },
+          defaultAgent: 'assistant',
+          policy: { owners: [] },
+        },
+        { env: {}, baseDir: dir, cwd: dir, ...registries },
+      ),
+      socketPath: join(dir, 'run', 'aio.sock'),
+    };
+    const gw = await Gateway.start({ config, ...registries, listen: false, logger: () => {} });
+    cleanups.push(() => gw.stop());
+
+    const k = mod.kernel();
+    const sk = 'persona-rt-inbox:crash-1';
+    const opened = await k.lanes.open(sk, 'assistant', {
+      cwd: dir,
+      isolatedPosture: true,
+      loopGuardExemptPrincipals: ['external:test-runtime'],
+      eager: true,
+    });
+    expect(opened?.workerPid).toBeGreaterThan(0);
+    expect(h.opens).toHaveLength(1);
+
+    // Start turn 1 (held open) and queue turn 2 behind it.
+    expect(
+      await k.lanes.input(sk, { inputId: 'iso-1', content: [{ type: 'text', text: 'first' }], origin: peerOrigin(sk), replyRoute: null }),
+    ).toEqual({ ok: true, disposition: 'new_turn' });
+    await until(() => h.opens[0]!.turns.length === 1);
+    expect(
+      await k.lanes.input(sk, { inputId: 'iso-2', content: [{ type: 'text', text: 'queued untrusted' }], origin: peerOrigin(sk), replyRoute: null }),
+    ).toEqual({ ok: true, disposition: 'queued' });
+
+    // Crash the attested worker mid-turn!
+    h.opens[0]!.crash!();
+
+    // The lane MUST reject queued 'iso-2' with worker_replaced instead of lazily spawning an unattested second worker!
+    const rejected = await until(() =>
+      k.events(sk, 0).find((e) => e.body.t === 'input.rejected' && e.body.inputIds.includes('iso-2')),
+    );
+    expect(rejected.body.t === 'input.rejected' && rejected.body.reason).toMatch(/worker_replaced/);
+    expect(h.opens).toHaveLength(1);
   });
 });

@@ -259,15 +259,6 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       return;
     }
 
-    if (b.t === 'item.started') {
-      if (b.item.type !== 'reasoning' && b.item.type !== 'agent_message' && b.item.type !== 'user_message' && s.streamText) {
-        this.runtime?.streamEnd(s.id);
-        s.streamText = '';
-      }
-      this.appendMapped(s, ev);
-      return;
-    }
-
     if (b.t === 'request.opened') {
       void this.handleRequestOpened(s, ev, b);
       return;
@@ -398,12 +389,11 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       activeRequests: new Map(),
     };
 
-    if (params.supervision_instructions !== undefined) {
-      await this.applySupervisionPolicy(s, params.supervision_instructions);
-    }
-
     let opened: { workerPid?: number; model?: string } | void;
     try {
+      if (params.supervision_instructions !== undefined) {
+        await this.applySupervisionPolicy(s, params.supervision_instructions, { persist: false });
+      }
       opened = await this.backend.openSession?.({
         sessionId: id,
         sessionKey,
@@ -426,6 +416,10 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       }
     } catch (err) {
       await this.backend.closeSession?.(sessionKey, id).catch(() => undefined);
+      if (s.supervisionInstructions !== undefined) {
+        await this.backend.setSupervisionInstructions?.(sessionKey, null).catch(() => undefined);
+      }
+      this.backend.deletePersistedSession?.(id);
       throw err;
     }
 
@@ -501,11 +495,11 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         streamText: '',
         activeRequests: new Map(),
       };
-      if (params.supervision_instructions !== undefined) {
-        await this.applySupervisionPolicy(s, params.supervision_instructions);
-        supervisionApplied = true;
-      }
       try {
+        if (params.supervision_instructions !== undefined) {
+          await this.applySupervisionPolicy(s, params.supervision_instructions, { persist: false });
+          supervisionApplied = true;
+        }
         const opened = await this.backend.openSession?.({
           sessionId: id,
           sessionKey,
@@ -526,6 +520,10 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
         if (workerPid) s.workerPid = workerPid;
       } catch (err) {
         await this.backend.closeSession?.(sessionKey, id).catch(() => undefined);
+        if (s.supervisionInstructions !== undefined) {
+          await this.backend.setSupervisionInstructions?.(sessionKey, null).catch(() => undefined);
+        }
+        this.backend.deletePersistedSession?.(id);
         throw err;
       }
       this.sessions.set(id, s);
@@ -857,7 +855,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     });
   }
 
-  private async applySupervisionPolicy(s: ManagedSession, rawPolicy: string): Promise<void> {
+  private async applySupervisionPolicy(s: ManagedSession, rawPolicy: string, opts: { persist?: boolean } = {}): Promise<void> {
     const next = rawPolicy.trim();
     const prev = s.supervisionInstructions ?? '';
     if (next === prev) return;
@@ -882,7 +880,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     }
     if (next) s.supervisionInstructions = next;
     else delete s.supervisionInstructions;
-    this.persist(s);
+    if (opts.persist !== false) this.persist(s);
   }
 
   private persist(s: ManagedSession): void {
@@ -1042,14 +1040,16 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
     try {
       let decision: Decision | undefined;
       if (rt.phoneFirst(s.id)) {
+        const forbidAlways = s.origin === 'inbox';
         const payload = buildInteractionPayload(pid, s.id, req, {
           native: ev.native,
           itemId: ev.itemId,
           cwd: s.cwd,
+          forbidAlways,
         });
         const res = await rt.ask(payload, { signal: ac.signal });
         if (!res.dismiss) {
-          decision = resolutionToDecision(req, res);
+          decision = resolutionToDecision(req, res, { forbidAlways });
         }
       }
       if (!decision && !ac.signal.aborted) {
@@ -1079,7 +1079,7 @@ export function buildInteractionPayload(
   id: string,
   sessionId: string,
   req: BodyOf<'request.opened'>,
-  opts: { native?: unknown; itemId?: string; cwd?: string } = {},
+  opts: { native?: unknown; itemId?: string; cwd?: string; forbidAlways?: boolean } = {},
 ): InteractionPayload {
   if (req.kind === 'question' && req.questions?.length) {
     return {
@@ -1155,12 +1155,16 @@ export function buildInteractionPayload(
     tool_input: toolInput,
     ...(opts.itemId ? { tool_use_id: opts.itemId } : {}),
     ...(cwd ? { cwd } : {}),
-    ...(req.allowAlways ? { always_label: 'Always allow for this session' } : {}),
+    ...(req.allowAlways && !opts.forbidAlways ? { always_label: 'Always allow for this session' } : {}),
     summary: req.title,
   };
 }
 
-export function resolutionToDecision(req: BodyOf<'request.opened'>, res: InteractionResolution): Decision {
+export function resolutionToDecision(
+  req: BodyOf<'request.opened'>,
+  res: InteractionResolution,
+  opts: { forbidAlways?: boolean } = {},
+): Decision {
   if (req.kind === 'question') {
     const rawAnswers = res.answers ?? {};
     const answers: Record<string, string | string[]> = {};
@@ -1175,7 +1179,7 @@ export function resolutionToDecision(req: BodyOf<'request.opened'>, res: Interac
     return { kind: 'answer', answers };
   }
   if (res.allow === true || res.approve === true) {
-    return res.always && req.allowAlways ? { kind: 'allow_session' } : { kind: 'allow_once' };
+    return res.always && req.allowAlways && !opts.forbidAlways ? { kind: 'allow_session' } : { kind: 'allow_once' };
   }
   const msg = res.message ?? res.feedback;
   return { kind: 'deny', ...(msg ? { message: msg } : {}) };

@@ -243,6 +243,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     });
 
     const env = this.childEnv({ ...options.env, ...args.env });
+    if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
 
     const mcpServers: Options['mcpServers'] = isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers };
     const hostServer = options.mcpServerName ?? 'agents_io';

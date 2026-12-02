@@ -134,6 +134,12 @@ export interface LaneOptions {
   onLoopGuard?: (a: { sessionKey: string; input: InputRecord; trip: LoopGuardTrip }) => void;
   /** An input with a cause was admitted (as an input or as context), e.g. to index it for `explain --chain`. Errors are ignored. */
   onCause?: (a: { sessionKey: string; input: InputRecord }) => void;
+  /**
+   * When true (isolated/attested lanes), only explicit `openHarness()` may spawn a harness process.
+   * If a live harness exits while inputs are queued, `ensureSession` rejects the queued turn instead
+   * of lazily spawning an unattested worker.
+   */
+  requireEagerOpen?: boolean;
 }
 
 /** A live running on the session (decision 11): what delegated inputs are attributed to. */
@@ -591,7 +597,7 @@ export class Lane {
       if (this.closed) return undefined;
       const run = this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] }));
       this.lastRun = run;
-      const s = await this.ensureSession(run);
+      const s = await this.ensureSession(run, { eager: true });
       return s.workerPid?.();
     });
   }
@@ -1476,7 +1482,7 @@ export class Lane {
     return batch;
   }
 
-  private async ensureSession(run: RunSpec): Promise<HarnessSession> {
+  private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
     const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness) : this.o.harness;
     if (this.session && adapter !== this.adapter) {
       // The turn names another harness: end this binding, the next one opens below.
@@ -1486,6 +1492,9 @@ export class Lane {
       await old.close(`switching to harness ${adapter.id}`).catch(() => undefined);
     }
     if (this.session) return this.session;
+    if (this.o.requireEagerOpen && !opts?.eager) {
+      throw new Error('worker_replaced: isolated worker exited; re-attest before running queued input');
+    }
     if (!this.caps || adapter !== this.adapter) this.caps = (await adapter.probe()).caps;
     this.adapter = adapter;
     const resume = this.o.resumeFor ? this.o.resumeFor(adapter.id) : this.o.resume;

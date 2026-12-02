@@ -198,6 +198,7 @@ describe('permission mode by model', () => {
 
     expect(ctx.q.options.permissionMode).toBe('default');
     expect(ctx.q.options.allowDangerouslySkipPermissions).toBeUndefined();
+    expect((ctx.q.options.env as Record<string, string>)?.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
     expect(ctx.q.options.settingSources).toEqual([]);
     expect(ctx.q.options.settings).toBeUndefined();
     expect(ctx.q.options.plugins).toBeUndefined();
@@ -213,6 +214,19 @@ describe('permission mode by model', () => {
     // applyRun at turn start must NOT throw sameTools or call setPermissionMode('acceptEdits').
     ctx.give('t1', 'a');
     await ctx.s.startTurn('t1', [input('a', 'hi')], { ...run, profile: 'restricted' });
+    // Even if the CLI offers setMode acceptEdits suggestions, isolatedPosture must set allowAlways: false!
+    const ac = new AbortController();
+    const askP = ctx.q.options.canUseTool!('Edit', { file_path: '/tmp/a.md' }, {
+      signal: ac.signal,
+      toolUseID: 'tu-edit-iso',
+      requestId: 'req-edit-iso',
+      suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] as never,
+    } as never);
+    const openedEvs = await collectUntil(ctx.it, (e) => e.body.t === 'request.opened');
+    const opened = openedEvs.find((e) => e.body.t === 'request.opened')!;
+    expect(opened.body).toMatchObject({ t: 'request.opened', allowAlways: false, allowedDecisions: ['allow_once', 'deny'] });
+    await ctx.s.respond('req-edit-iso', { kind: 'allow_once' });
+    await askP;
     await finishTurn(ctx, 0);
     expect(modeCalls(ctx.q)).toEqual([]);
   });
