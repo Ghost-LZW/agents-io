@@ -46,7 +46,87 @@ const PersonaRuntimeKeys = {
 export type PersonaRuntimeSection = Static<TObject<typeof PersonaRuntimeKeys>> & { enabled?: boolean };
 
 /** Resolved settings for the Persona runtime feature module. */
-export type PersonaRuntimeConfig = Static<TObject<typeof PersonaRuntimeKeys>>;
+export type PersonaRuntimeConfig = Static<TObject<typeof PersonaRuntimeKeys>> & {
+  /** Persona engine kind mapped from the configured agent's harness (e.g. `claude`, `codex`). */
+  personaAgent?: string;
+  /** Raw harness kind resolved for diagnostics when `personaAgent` could not be mapped. */
+  resolvedHarnessKind?: string;
+};
+
+/** Closed list of Persona `AssistantEngineKind` values accepted by `assistant.segment.check`. */
+const KNOWN_PERSONA_ENGINES = new Set([
+  'claude',
+  'codex',
+  'agy',
+  'pi',
+  'opencode',
+  'omp',
+  'dsh',
+  'grok',
+  'gemini',
+  'qwen',
+  'kimi',
+  'droid',
+  'cursor',
+  'traex',
+]);
+
+/** Map an agents-io harness kind to Persona's known `AssistantEngineKind` for `runtime.hello.agent`. */
+export function mapHarnessKindToPersonaAgent(harnessKind: string | undefined): string | undefined {
+  if (!harnessKind) return undefined;
+  const k = harnessKind.trim().toLowerCase();
+  if (k === 'claude-code' || k === 'claude') return 'claude';
+  if (k === 'codex') return 'codex';
+  if (KNOWN_PERSONA_ENGINES.has(k)) return k;
+  return undefined;
+}
+
+function resolveHarnessKindForAgent(
+  agentName: string | undefined,
+  ctx: { valueAt(path: string): unknown },
+): string | undefined {
+  const agents = ctx.valueAt('agents');
+  const defaultAgent = ctx.valueAt('defaultAgent');
+  const presets = ctx.valueAt('presets');
+  const harnesses = ctx.valueAt('harnesses');
+  const defaultHarness = ctx.valueAt('defaultHarness');
+
+  let harnessName: string | undefined;
+  if (isRecord(agents)) {
+    const targetName =
+      agentName ??
+      (typeof defaultAgent === 'string' && defaultAgent.trim() ? defaultAgent.trim() : undefined) ??
+      Object.keys(agents)[0];
+    const agentEntry = targetName ? agents[targetName] : undefined;
+    if (isRecord(agentEntry)) {
+      if (typeof agentEntry.harness === 'string' && agentEntry.harness.trim()) {
+        harnessName = agentEntry.harness.trim();
+      } else if (typeof agentEntry.preset === 'string' && agentEntry.preset.trim() && isRecord(presets)) {
+        const presetEntry = presets[agentEntry.preset.trim()];
+        if (isRecord(presetEntry) && typeof presetEntry.harness === 'string' && presetEntry.harness.trim()) {
+          harnessName = presetEntry.harness.trim();
+        }
+      }
+    }
+  }
+
+  if (isRecord(harnesses)) {
+    const resolvedName =
+      harnessName ??
+      (typeof defaultHarness === 'string' && defaultHarness.trim() ? defaultHarness.trim() : undefined) ??
+      Object.keys(harnesses)[0];
+    const harnessEntry = resolvedName ? harnesses[resolvedName] : undefined;
+    if (isRecord(harnessEntry) && typeof harnessEntry.use === 'string' && harnessEntry.use.trim()) {
+      return harnessEntry.use.trim();
+    }
+  }
+
+  const legacyHarness = ctx.valueAt('harness');
+  if (isRecord(legacyHarness) && typeof legacyHarness.use === 'string' && legacyHarness.use.trim()) {
+    return legacyHarness.use.trim();
+  }
+  return undefined;
+}
 
 const PERSONA_MCP_TOOLS: readonly ModuleToolDef[] = [
   {
@@ -552,6 +632,10 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
       if (c.assistantDir !== undefined) out.assistantDir = ctx.path(substituteString(ctx, c.assistantDir, 'personaRuntime.assistantDir'));
       if (c.agent !== undefined) out.agent = substituteString(ctx, c.agent, 'personaRuntime.agent');
       if (c.answerFirst !== undefined) out.answerFirst = c.answerFirst;
+      const harnessKind = resolveHarnessKindForAgent(out.agent, ctx);
+      if (harnessKind) out.resolvedHarnessKind = harnessKind;
+      const personaAgent = mapHarnessKindToPersonaAgent(harnessKind);
+      if (personaAgent) out.personaAgent = personaAgent;
       return out;
     },
   },
@@ -779,6 +863,12 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
       start: async () => {
         stopping = false;
         warnedMissingTools = false;
+        if (!cfg.personaAgent) {
+          kernel.log(
+            'warn',
+            `persona-runtime: agent "${cfg.agent ?? 'default'}" harness "${cfg.resolvedHarnessKind ?? 'unknown'}" does not map to a known Persona engine kind (claude, codex, ...); runtime.hello will omit agent and Persona main-chat follow-up messages will be rejected with unknown_engine`,
+          );
+        }
         if (kernel.agents?.tools) {
           const configured = kernel.agents.tools(cfg.agent);
           if (configured.length === 0) {
@@ -859,9 +949,14 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
                 );
               }
             }
+            const wrappedParts = contextParts.map((part) =>
+              part.startsWith('<persona-context>') && part.endsWith('</persona-context>')
+                ? part
+                : `<persona-context>\n${part}\n</persona-context>`,
+            );
             const composed =
-              contextParts.length > 0
-                ? `<persona-context>\n${contextParts.join('\n\n')}\n</persona-context>\n\n${text}`
+              wrappedParts.length > 0
+                ? `${wrappedParts.join('\n\n')}\n\n${text}`
                 : text;
             if (composed) content.push({ type: 'text', text: composed });
 
@@ -973,6 +1068,7 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           ...(cfg.runtime ? { runtime: cfg.runtime } : {}),
           ...(cfg.name ? { name: cfg.name } : {}),
           ...(cfg.launcher ? { launcher: cfg.launcher } : {}),
+          ...(cfg.personaAgent ? { agent: cfg.personaAgent } : {}),
           ...(cfg.socketPath ? { socketPath: cfg.socketPath } : {}),
           ...(cfg.assistantDir ? { assistantDir: cfg.assistantDir } : {}),
           ...(cfg.answerFirst ? { answerFirst: cfg.answerFirst } : {}),

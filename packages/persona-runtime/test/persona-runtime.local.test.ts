@@ -1471,4 +1471,127 @@ describe('PersonaRuntime with caps.assistant', () => {
 
     await inst.stop!();
   });
+
+  it('maps harness kind to runtime.hello.agent and session rows, warns when unmapped, and strips bare persona-context without double-wrapping', async () => {
+    // 1. Direct unit checks on stripPersonaContext (matching Persona compat.StripSnapshotBlocks)
+    const { stripPersonaContext, mapHarnessKindToPersonaAgent } = await import('../src/index.js');
+    expect(mapHarnessKindToPersonaAgent('claude-code')).toBe('claude');
+    expect(mapHarnessKindToPersonaAgent('codex')).toBe('codex');
+    expect(mapHarnessKindToPersonaAgent('acp')).toBeUndefined();
+
+    expect(stripPersonaContext('<persona-context>\n- 现在：x\n</persona-context>\n\nHello')).toBe('Hello');
+    expect(
+      stripPersonaContext(
+        '<persona-context>\n<persona-context>\ninner\n</persona-context>\n\ntools\n</persona-context>\n\nHello',
+      ),
+    ).toBe('Hello');
+    const handoff = '<persona-context kind="context" title="接上旧主对话" url="">\n摘要正文\n</persona-context>\n今天有什么安排';
+    expect(stripPersonaContext(`<persona-context>\n- 现在：x\n</persona-context>\n\n${handoff}`)).toBe(handoff);
+
+    // 2. Full module test with claude-code harness -> hello.agent === 'claude' and session.agent === 'claude'
+    const node = await startFakeNode({
+      features: ['assistant_pids', 'prefer_running', 'session_live'],
+      tools: [{ name: 'ask_user', description: 'Ask user' }],
+    });
+    cleanups.push(() => node.close());
+
+    const fk = createRealisticFakeKernel();
+    const resolveCtx = (harnessUse: string) =>
+      ({
+        substitute: (s: string) => s,
+        path: (p: string) => p,
+        valueAt: (k: string) => {
+          if (k === 'defaultAgent') return 'assistant';
+          if (k === 'agents') return { assistant: { harness: 'main', tools: ['persona_assistant_tools', 'persona_assistant_call'] } };
+          if (k === 'harnesses') return { main: { use: harnessUse } };
+          return undefined;
+        },
+        fail: (m: string) => {
+          throw new Error(m);
+        },
+        harnesses: [],
+      }) as never;
+
+    const cfgClaude = personaRuntimeModule.config!.resolve(
+      { socketPath: node.socketPath, agent: 'assistant' },
+      resolveCtx('claude-code'),
+    );
+    expect(cfgClaude.personaAgent).toBe('claude');
+    expect(
+      personaRuntimeModule.config!.resolve({ socketPath: node.socketPath, agent: 'assistant' }, resolveCtx('codex')).personaAgent,
+    ).toBe('codex');
+
+    const inst = await personaRuntimeModule.setup(fk.kernel, cfgClaude);
+    await inst.start!();
+    cleanups.push(async () => {
+      await inst.stop?.();
+    });
+    await node.ready;
+
+    expect(node.hello?.agent).toBe('claude');
+    expect(fk.logs.some((l) => l.level === 'warn' && l.msg.includes('unknown_engine'))).toBe(false);
+
+    // Prepare-style empty session.start (assistant.segment.prepare path)
+    const started = await node.peer!.call<{ session: { session_id: string; agent?: string; status: string } }>('session.start', {
+      cwd: '/tmp/assistant',
+      assistant: true,
+      permission_mode: 'default',
+    });
+    expect(started.session.agent).toBe('claude');
+    expect(started.session.status).toBe('idle');
+
+    // Message 1: carry summary (attributed) in text + bare <persona-context> in context + bare block in text
+    await node.peer!.call('session.send', {
+      session_id: started.session.session_id,
+      text: `<persona-context>\n- extra bare\n</persona-context>\n\n${handoff}`,
+      context: '<persona-context>\n- 现在：2026-12-03\n</persona-context>',
+      assistant: true,
+      supervision_instructions: '',
+      client_msg_id: 'cm-1',
+    });
+
+    // Follow-up message 2 while turn 1 is still active (simulates back-to-back send after segment.check)
+    const send2 = await node.peer!.call<{ queued?: boolean; ok?: boolean }>('session.send', {
+      session_id: started.session.session_id,
+      text: 'Second follow-up',
+      context: '<persona-context>\n- 现在：2026-12-03 20:42\n</persona-context>',
+      assistant: true,
+      supervision_instructions: '',
+      client_msg_id: 'cm-2',
+    });
+    expect(send2.queued).toBe(true);
+
+    // Model input MUST NOT double-wrap params.context in nested <persona-context> tags
+    const firstBlock = fk.inputRecords[0]!.input.content[0]!;
+    const modelText1 = firstBlock.type === 'text' ? firstBlock.text : '';
+    expect(modelText1).not.toContain('<persona-context>\n<persona-context>');
+    expect(modelText1).toContain('- 现在：2026-12-03');
+    expect(modelText1).toContain('接上旧主对话');
+
+    // Visible user item MUST strip bare <persona-context> while keeping attributed handoff chip for Persona app
+    const itemsPage = await node.peer!.call<{ items: Array<{ role: string; kind: string; text?: string; client_msg_id?: string }> }>(
+      'session.items',
+      { session_id: started.session.session_id },
+    );
+    const userItems = itemsPage.items.filter((i) => i.role === 'user');
+    expect(userItems).toHaveLength(2);
+    expect(userItems[0]!.text).toBe(handoff);
+    expect(userItems[0]!.text).not.toContain('- 现在：2026-12-03');
+    expect(userItems[0]!.text).not.toContain('extra bare');
+    expect(userItems[1]!.text).toBe('Second follow-up');
+
+    await inst.stop!();
+
+    // 3. Unmapped harness kind logs explicit unknown_engine warning in start()
+    const fkWarn = createRealisticFakeKernel();
+    const cfgUnknown = personaRuntimeModule.config!.resolve(
+      { socketPath: node.socketPath, agent: 'assistant' },
+      resolveCtx('acp'),
+    );
+    expect(cfgUnknown.personaAgent).toBeUndefined();
+    const instWarn = await personaRuntimeModule.setup(fkWarn.kernel, cfgUnknown);
+    await instWarn.start!();
+    expect(fkWarn.logs.some((l) => l.level === 'warn' && l.msg.includes('unknown_engine'))).toBe(true);
+    await instWarn.stop!();
+  });
 });

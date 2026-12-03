@@ -20,6 +20,7 @@ export type SessionStatus = 'working' | 'blocked' | 'done' | 'idle' | 'offline';
 
 export interface RuntimeSessionRow {
   session_id: string;
+  agent?: string;
   title: string;
   cwd: string;
   status: SessionStatus;

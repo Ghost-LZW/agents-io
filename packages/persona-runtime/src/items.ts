@@ -178,9 +178,71 @@ function itemToolName(item: ItemSummary): string {
   return appToolName(item.title || item.type);
 }
 
-/** Strip hidden `<persona-context>...</persona-context>` wrapper from persisted user inputs when replaying. */
-function stripPersonaContext(text: string): string {
-  return text.replace(/^<persona-context>\n[\s\S]*?<\/persona-context>\s*/u, '');
+/**
+ * Strip top-level attribute-free (bare) `<persona-context>...</persona-context>` snapshot/instruction
+ * blocks (including nested bare blocks) and their trailing whitespace, matching Persona's
+ * `compat.StripSnapshotBlocks`. Attributed blocks such as `<persona-context kind="context" ...>`
+ * or `<persona-context kind="quote" ...>` are preserved intact so the Persona app can render them
+ * as collapsible context cards/chips.
+ */
+export function stripPersonaContext(text: string): string {
+  const OPEN_RE = /<persona-context(?:\s[^>]*?)?>/gu;
+  const CLOSE = '</persona-context>';
+  let out = '';
+  let i = 0;
+
+  while (i < text.length) {
+    OPEN_RE.lastIndex = i;
+    const m = OPEN_RE.exec(text);
+    if (!m) {
+      out += text.slice(i);
+      break;
+    }
+    const start = m.index;
+    const tag = m[0];
+    const isBare = tag === '<persona-context>';
+
+    // Find matching closing tag, tracking nested <persona-context...> openings.
+    let depth = 1;
+    let cursor = start + tag.length;
+    let end = -1;
+    while (depth > 0 && cursor < text.length) {
+      OPEN_RE.lastIndex = cursor;
+      const nextOpen = OPEN_RE.exec(text);
+      const nextClose = text.indexOf(CLOSE, cursor);
+      if (nextClose < 0) {
+        // Unclosed tag: leave the remainder untouched.
+        end = -1;
+        break;
+      }
+      if (nextOpen && nextOpen.index < nextClose) {
+        depth++;
+        cursor = nextOpen.index + nextOpen[0].length;
+      } else {
+        depth--;
+        cursor = nextClose + CLOSE.length;
+        if (depth === 0) end = cursor;
+      }
+    }
+
+    if (end < 0) {
+      out += text.slice(i);
+      break;
+    }
+
+    if (isBare) {
+      out += text.slice(i, start);
+      let after = end;
+      while (after < text.length && /\s/u.test(text[after]!)) after++;
+      i = after;
+    } else {
+      // Attributed block (kind="context", kind="quote", ...): keep whole.
+      out += text.slice(i, end);
+      i = end;
+    }
+  }
+
+  return out;
 }
 
 /**

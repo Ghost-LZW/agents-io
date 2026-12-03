@@ -7,6 +7,7 @@ import {
   lightItem,
   mapSessionEventToItems,
   pageItems,
+  stripPersonaContext,
   type ItemsPage,
   type ItemsQueryParams,
   type RuntimeItem,
@@ -175,12 +176,14 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
   private readonly byKey = new Map<string, ManagedSession>();
   private runtime?: PersonaRuntime;
   private readonly assistantDir?: string;
+  private readonly personaAgent?: string;
 
   constructor(
     private readonly backend: AgentsIoRuntimeBackend,
-    opts: { assistantDir?: string } = {},
+    opts: { assistantDir?: string; agent?: string } = {},
   ) {
     this.assistantDir = opts.assistantDir;
+    this.personaAgent = opts.agent;
   }
 
   attach(runtime: PersonaRuntime): void {
@@ -318,6 +321,7 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       const reportedMode = s.origin === 'inbox' ? clampInboxMode(s.permissionMode) : s.permissionMode;
       out.push({
         session_id: s.id,
+        ...(this.personaAgent ? { agent: this.personaAgent } : {}),
         title: s.title,
         cwd: s.cwd,
         status,
@@ -703,9 +707,10 @@ export class AgentsIoRuntimeDriver implements RuntimeDriver {
       return { ok: true };
     }
 
-    // Append visible user item WITHOUT `<persona-context>` and with `client_msg_id` ONLY when provided.
+    // Append visible user item WITHOUT bare `<persona-context>` snapshots (while preserving attributed
+    // `<persona-context kind="...">` blocks for the Persona app) and with `client_msg_id` ONLY when provided.
     const hasImages = Array.isArray(params.images) && params.images.length > 0;
-    const trimmedText = text.trim();
+    const trimmedText = stripPersonaContext(text).trim();
     if (trimmedText || hasImages) {
       const userItem: Omit<RuntimeItem, 'id' | 'seq' | 'ts'> = {
         role: 'user',
@@ -1190,7 +1195,10 @@ export function createAgentsIoPersonaRuntime(
   backend: AgentsIoRuntimeBackend,
   opts: PersonaRuntimeOptions & { assistantDir?: string } = {},
 ): { runtime: PersonaRuntime; driver: AgentsIoRuntimeDriver } {
-  const driver = new AgentsIoRuntimeDriver(backend, { assistantDir: opts.assistantDir });
+  const driver = new AgentsIoRuntimeDriver(backend, {
+    ...(opts.assistantDir ? { assistantDir: opts.assistantDir } : {}),
+    ...(opts.agent ? { agent: opts.agent } : {}),
+  });
   const runtime = new PersonaRuntime(driver, {
     runtime: opts.runtime ?? 'agents-io',
     name: opts.name ?? 'agents-io',
