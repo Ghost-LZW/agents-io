@@ -1175,13 +1175,21 @@ describe('PersonaRuntime with caps.assistant', () => {
     });
     cleanups.push(() => node.close());
 
-    const fk = createRealisticFakeKernel();
+    let offeredByInst: (() => readonly string[]) | undefined;
+    const fk = createRealisticFakeKernel({
+      agentTools: () => [...(offeredByInst?.() ?? [])],
+    });
     const cfg = personaRuntimeModule.config!.resolve(
       { socketPath: node.socketPath },
       { substitute: (s) => s, path: (p) => p, valueAt: () => undefined, fail: (m) => { throw new Error(m); }, harnesses: [] } as never,
     );
     const inst = await personaRuntimeModule.setup(fk.kernel, cfg);
+    offeredByInst = inst.offeredTools;
+    // Offered immediately before start()/connect so kernel.agents.tools() and initial HostMcpServer
+    // tools/list see both assistant tools without false boot warnings or cold-start caching races.
+    expect(inst.offeredTools?.()).toEqual(['persona_assistant_tools', 'persona_assistant_call']);
     await inst.start!();
+    expect(fk.logs.some((l) => l.level === 'warn' && l.msg.includes('has no tools configured'))).toBe(false);
     cleanups.push(async () => {
       await inst.stop?.();
     });

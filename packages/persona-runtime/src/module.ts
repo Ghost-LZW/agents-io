@@ -671,7 +671,11 @@ export const personaRuntimeModule: ModuleManifest<PersonaRuntimeConfig> = {
           return runtime.callTool({ name, args: toolArgs, session_id: sid, assistant: true });
         },
       },
-      offeredTools: () => (runtime?.hubConnected && runtime.assistantTools.length > 0 ? [TOOL_LIST_NAME, TOOL_CALL_NAME] : []),
+      // Always offer both Persona assistant MCP tools while persona-runtime is enabled so:
+      // 1) start() sees configured agents.<agent>.tools accurately before runtime.sock connects, and
+      // 2) a harness session opened before mcp.tools arrives (or during hub reconnect) does not cache
+      //    an empty HostMcpServer tools/list. Both handlers guard assistant session & hubConnected.
+      offeredTools: () => [TOOL_LIST_NAME, TOOL_CALL_NAME],
       hooks: {
         resolver: (ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown) => {
           const sid = sessionIdFromKey(ctx.sessionKey);
