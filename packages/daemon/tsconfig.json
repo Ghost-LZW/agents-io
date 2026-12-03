@@ -8,6 +8,7 @@
     { "path": "../host-mcp" },
     { "path": "../kernel" },
     { "path": "../console" },
+    { "path": "../native-dispatch" },
     { "path": "../persona-runtime" },
     { "path": "../../harness/acp" },
     { "path": "../../harness/claude-code" },

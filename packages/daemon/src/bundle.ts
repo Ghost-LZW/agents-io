@@ -10,6 +10,7 @@ import { codexHarnessModule } from '@agents-io/harness-codex';
 import { bridgeHarnessModule } from '@agents-io/harness-jsonl-bridge';
 import { personaHarnessModule } from '@agents-io/harness-persona';
 import { ChannelRegistry, HarnessRegistry, ModuleRegistry, moduleChannelModule, type ModuleChannelEntry, type ModuleChannelSettings } from '@agents-io/kernel';
+import { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection } from '@agents-io/native-dispatch';
 import { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection } from '@agents-io/persona-runtime';
 import { acpServerModule, type AcpServerSection } from './acp-server.js';
 import { agUiModule, type AgUiSection } from './ag-ui.js';
@@ -87,7 +88,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, personaRuntimeModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -109,6 +110,7 @@ export interface BuiltinModuleSections {
   ownerCommands?: OwnerCommandsSection;
   acpServer?: AcpServerSection;
   agUi?: AgUiSection;
+  nativeDispatch?: NativeDispatchSection;
   personaRuntime?: PersonaRuntimeSection;
   externalMcp?: ExternalMcpSection;
 }
@@ -134,6 +136,8 @@ export type { AcpServerClient, AcpServerConfig, AcpServerSection } from './acp-s
 /** The AG-UI endpoint's section and settings (`agUi`). */
 export { DEFAULT_AG_UI_PORT, type AgUiConfig, type AgUiSection } from './ag-ui.js';
 
+/** The native-first cross-session dispatch module (`nativeDispatch`: native Codex/Claude channels with herdr fallback). */
+export { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection };
 /** The Persona runtime module (`personaRuntime`: exposes agents-io sessions on Persona's `runtime.sock`). */
 export { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection };
 

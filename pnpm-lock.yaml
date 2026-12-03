@@ -284,6 +284,9 @@ importers:
       '@agents-io/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@agents-io/native-dispatch':
+        specifier: workspace:*
+        version: link:../native-dispatch
       '@agents-io/persona-runtime':
         specifier: workspace:*
         version: link:../persona-runtime
@@ -374,6 +377,25 @@ importers:
       '@agents-io/testkit':
         specifier: workspace:*
         version: link:../testkit
+
+  packages/native-dispatch:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@agents-io/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
 
   packages/persona-runtime:
     dependencies:
