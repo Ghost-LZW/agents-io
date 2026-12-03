@@ -281,6 +281,32 @@ describe('xm hub provider: who may read and write what', () => {
     expect((await none.hub.req(A, 'session.create', {})).error).toMatchObject({ code: 'forbidden' });
   });
 
+  it('no name makes a session but session.create: an unknown key under the hub\'s own prefix is not_found for session.interrupt, session.resolve and session.input, and is never listed; a session session.create gave out stays the hub\'s after a restart, written to or not #CF-10', async () => {
+    const dir = tmp();
+    const first = await world({ dir });
+    const session = await chat(first.hub);
+    const made = ['xm-hub:hub:never-existed', 'xm-hub:hub:00000000-0000-4000-8000-000000000000', 'xm-hub:hub:../../escape', 'xm-hub:hub:a\nb'];
+    const none = { code: 'not_found', message: 'no such session' };
+    for (const key of made) {
+      expect((await first.hub.req(A, 'session.interrupt', { session: key })).error).toEqual(none);
+      expect((await first.hub.req(A, 'session.resolve', { session: key, requestId: 'r', decision: { kind: 'deny' } })).error).toEqual(none);
+      expect((await first.hub.req(A, 'session.input', { session: key, inputId: 'x', text: 'hi' })).error).toEqual(none);
+      expect((await first.hub.req(A, 'session.subscribe', { session: key })).error).toEqual(none);
+    }
+    expect(((await first.hub.ask(A, 'sessions.list')).sessions as { id: string }[]).map((s) => s.id)).toEqual([session]);
+    await first.w.stop();
+
+    // Nothing was written to it: the restarted daemon lists it no more, and a message to it is still taken.
+    const again = await world({ dir });
+    expect((await again.hub.ask(A, 'sessions.list')).sessions).toEqual([]);
+    for (const key of made) expect((await again.hub.req(A, 'session.interrupt', { session: key })).error).toEqual(none);
+    expect((await again.hub.ask(A, 'sessions.list')).sessions).toEqual([]);
+    expect(await again.hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'one' })).toEqual({ inputId: 'm-1' });
+    await done(again.w, session);
+    expect(((await again.hub.ask(A, 'sessions.list')).sessions as { id: string }[]).map((s) => s.id)).toEqual([session]);
+    for (const key of made) expect((await again.hub.req(A, 'session.input', { session: key, inputId: 'x', text: 'hi' })).error).toEqual(none);
+  });
+
   it('limits: text longer than maxTextChars and more than inputsPerMinute inputs are refused, nothing queued #SE-5', async () => {
     const { w, hub } = await world({ xmHub: { limits: { maxTextChars: 10, inputsPerMinute: 2 } } });
     const session = await chat(hub);
@@ -300,6 +326,12 @@ describe('xm hub provider: who may read and write what', () => {
     await done(counted.w, s1);
     expect((await counted.hub.req(A, 'session.input', { session: s1, inputId: 'm-2', text: 'two' })).error).toMatchObject({ code: 'denied', message: expect.stringContaining('loop guard') });
     expect(log(counted.w, s1).filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    // The same message sent again (a client's Retry keeps its inputId) is refused again: never an ok for a message that starts nothing.
+    await counted.hub.ask(A, 'session.subscribe', { session: s1, fromSeq: 0 });
+    for (let i = 0; i < 2; i++) expect((await counted.hub.req(A, 'session.input', { session: s1, inputId: 'm-2', text: 'two' })).error).toMatchObject({ code: 'denied', message: expect.stringContaining('loop guard') });
+    await settle();
+    expect(log(counted.w, s1).filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    expect(JSON.stringify(counted.hub.session(A))).not.toContain('m-2');
 
     const typing = await world({ raw: guard, xmHub: { personTyping: true } });
     const s2 = await chat(typing.hub);

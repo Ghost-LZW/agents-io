@@ -1,6 +1,8 @@
+import { createServer, type Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { until } from './helpers.js';
-import { A, B, FakeXmHub, TOKEN, chat, done, settle, status, types, world } from './xm-hub-helpers.js';
+import { cleanups, until } from './helpers.js';
+import { A, B, FakeXmHub, TOKEN, chat, done, settle, status, timing, types, world } from './xm-hub-helpers.js';
 
 /*
  * The xm hub provider's connection and subscriptions as clients and the hub come and go (the
@@ -46,7 +48,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
     expect(hub.odd).toEqual([]);
   });
 
-  it('the hub connection drops: every subscription ends, the provider dials again (waiting longer each time) and says hello, announces its sessions, and a client that subscribes again from its head misses nothing', async () => {
+  it('the hub connection drops: every subscription ends, the provider dials again and says hello, announces its sessions, and a client that subscribes again from its head misses nothing', async () => {
     const { w, hub } = await world();
     const session = await chat(hub);
     await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'one' });
@@ -72,7 +74,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
     expect(hub.session(A).slice(seen).every((e) => e.seq >= head)).toBe(true);
   });
 
-  it('a hub that is away, or that rejects the token, is logged once and retried, never fatal; a token that is not a provider\'s is said so; the daemon stops cleanly while dialing', async () => {
+  it('a hub that is away, or that rejects the token, is logged once and retried, never fatal; a token that is not a provider\'s is said so', async () => {
     // Rejected (401 before the upgrade): the daemon runs, and connects once the hub knows the token.
     const rejected = await world({ hubToken: 'another-token-0123456789abcdef', connect: false });
     await until(() => rejected.lines.some((l) => l.includes('the hub rejected this token')));
@@ -89,7 +91,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
     await until(() => wrong.lines.some((l) => l.includes('as a client token, not a provider\'s')));
     expect(status(wrong.w).connected).toBe(false);
 
-    // Nothing listens: retried quietly (one line), and the stop does not wait for a dial.
+    // Nothing listens: retried quietly (one line).
     const dead = await new FakeXmHub(TOKEN).listen();
     const url = dead.url;
     await dead.close();
@@ -97,8 +99,100 @@ describe('xm hub provider: clients and the connection come and go', () => {
     await until(() => away.lines.some((l) => l.includes('xm hub connection lost')));
     await new Promise((r) => setTimeout(r, 150));
     expect(away.lines.filter((l) => l.includes('xm hub connection lost')).length).toBe(1);
+  });
+
+  it('the wait between dials: minMs after the first failure, then twice as long each time, never past maxMs', async () => {
+    const { hub } = await world({ mode: 'refuse', connect: false, xmHub: { reconnect: { minMs: 100, maxMs: 400 } } });
+    const at = await until(() => (hub.dialedAt.length >= 6 ? hub.dialedAt : undefined), 8000);
+    const gaps = at.slice(1, 6).map((t, i) => t - at[i]!);
+    // A timer is never early by more than a few ms; a dial on this machine takes a few.
+    for (const [i, least] of [100, 200, 400, 400, 400].entries()) expect(gaps[i]).toBeGreaterThanOrEqual(least - 10);
+    for (const g of gaps.slice(2)) expect(g).toBeLessThan(700);
+    expect(hub.hellos).toEqual([]);
+  });
+
+  it('a peer that takes the connection and never welcomes (nor answers a close) is given up after the hello wait and dialed again', async () => {
+    timing({ helloMs: 100 });
+    const { w, hub, lines } = await world({ mode: 'silent', connect: false });
+    await until(() => hub.dialedAt.length >= 3);
+    expect(lines.filter((l) => l.includes('xm hub connection lost (no welcome from the hub)'))).toHaveLength(1);
+    expect(status(w)).toMatchObject({ connected: false, subscriptions: 0 });
+    // A hub that is there again is found by the next dial.
+    hub.mode = 'serve';
+    await until(() => status(w).connected);
+  });
+
+  it('a hub that stops answering while connected (frozen, or the network gone with no close) answers no ping: the provider drops the connection, its subscriptions end, and it dials again', async () => {
+    timing({ pingEveryMs: 40, pingWaitMs: 120 });
+    const { w, hub, lines } = await world();
+    const session = await chat(hub);
+    // An answered ping keeps a healthy connection: several rounds pass with nothing lost.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(status(w)).toMatchObject({ connected: true, subscriptions: 1 });
+    expect(hub.hellos).toHaveLength(1);
+
+    hub.freeze();
+    await until(() => hub.hellos.length === 2 && status(w).connected);
+    expect(lines.some((l) => l.includes('xm hub connection lost (the hub stopped answering)'))).toBe(true);
+    expect(status(w).subscriptions).toBe(0);
+    expect(await hub.ask(A, 'session.subscribe', { session })).toMatchObject({ head: expect.any(Number) });
+  });
+
+  it('a hub that stops reading while a subscription is sent much: past the unsent bound the connection is given up at once and dialed again, never waiting for a close the hub will not answer', async () => {
+    timing({ maxBufferedBytes: 64 * 1024 });
+    const { w, hub, lines } = await world({ xmHub: { personTyping: true, limits: { maxTextChars: 2_000_000 } } });
+    const { session } = (await hub.ask(A, 'session.create', {})) as { session: string };
+    // About 16 MB of durable events: more than any socket buffer between the two takes.
+    for (let i = 1; i <= 8; i++) {
+      await hub.ask(A, 'session.input', { session, inputId: `m-${i}`, text: 'x'.repeat(1_000_000) });
+      await done(w, session, i);
+    }
+    hub.freeze();
+    void hub.req(B, 'session.subscribe', { session, fromSeq: 0 });
+    await until(() => lines.some((l) => l.includes('the hub is not taking frames')), 8000);
+    await until(() => hub.hellos.length === 2 && status(w).connected);
+    expect(lines.some((l) => l.includes('xm hub connection lost (the hub stopped reading)'))).toBe(true);
+    expect(status(w).subscriptions).toBe(0);
+  });
+
+  it('an address that takes the connection and never answers the dial is given up after the dial wait and dialed again; the daemon stops at once while a dial waits', async () => {
+    const taken: Socket[] = [];
+    const hole = createServer((s) => void taken.push(s));
+    await new Promise<void>((r) => hole.listen(0, '127.0.0.1', r));
+    cleanups.push(() => {
+      for (const s of taken) s.destroy();
+      return new Promise<void>((r) => hole.close(() => r()));
+    });
+    timing({ dialMs: 150 });
+    const { w, lines } = await world({ connect: false, xmHub: { url: `http://127.0.0.1:${(hole.address() as AddressInfo).port}` } });
+    await until(() => lines.some((l) => l.includes('xm hub connection lost (the hub did not answer)')));
+    // Dialed again after the wait, and given up again: said once.
+    const n = taken.length;
+    await until(() => taken.length >= n + 2);
+    expect(lines.filter((l) => l.includes('xm hub connection lost'))).toHaveLength(1);
+    // The next dial would wait 20 s for an answer: the stop does not.
+    timing({ dialMs: 20_000 });
+    const m = taken.length;
+    await until(() => taken.length > m);
     const t0 = Date.now();
-    await away.w.stop();
-    expect(Date.now() - t0).toBeLessThan(2000);
+    await w.stop();
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it('an event larger than one frame of the hub is not sent (the size counted in bytes, not characters): the connection stays, and the rest of the turn still comes', async () => {
+    const { w, hub, lines } = await world();
+    const local = await w.client();
+    await local.input('S1', 'short');
+    await done(w, 'S1');
+    await hub.ask(A, 'session.subscribe', { session: 'S1' });
+    // 1.5 million characters of three bytes each, written in the session by its owner: under the hub's limit as characters, over it as bytes.
+    await local.input('S1', '\u4e2d'.repeat(1_500_000));
+    await done(w, 'S1', 2);
+    await until(() => hub.session(A).filter((e) => e.body.t === 'turn.completed').length === 2);
+    expect(lines.some((l) => l.includes('over the hub\'s frame limit; not sent'))).toBe(true);
+    expect(hub.session(A).filter((e) => e.body.t === 'input.admitted')).toHaveLength(1);
+    // The stand-in hub closes a connection that sends more than 4 MiB, as the hub does: it did not.
+    expect(hub.hellos).toHaveLength(1);
+    expect(status(w).connected).toBe(true);
   });
 });

@@ -57,7 +57,7 @@ The config change takes effect at the next start. `GET /api/status` shows the mo
 | `agent` | An agent of the deployment. With it, `session.create` opens a session `xm-hub:hub:<id>`; without it the hub's clients create none. |
 | `approvals` | Default `false`: the policy decides, which denies the tools of a restricted turn nobody of the deployment started. `true`: the approvals of turns started from the hub alone are asked of the hub's clients. |
 | `personTyping` | Default `false`: messages from the hub count against the loop guard's same-pair limit like any outside agent's (`policy.loopGuard.pair`: 10 turns in 15 minutes by default). `true`: they are not counted. |
-| `limits` | `maxTextChars` (16000), `inputsPerMinute` (30, all hub clients together, `session.create` included), `replayMaxEvents` (2000), `maxSubscriptions` (256). |
+| `limits` | `maxTextChars` (16000), `inputsPerMinute` (30, all hub clients together, `session.create` included), `replayMaxEvents` (500; keep it well under 1024, see section 5), `maxSubscriptions` (256). |
 | `reconnect` | `minMs` (1000), `maxMs` (30000): the wait before dialing again, doubling from one to the other. |
 
 ## 2. Who the hub's clients are to the daemon
@@ -108,14 +108,17 @@ the seq of the durable event before it), and most bodies pass through. What is l
 A message sent from the hub keeps the client's own `inputId` in `input.admitted`, `turn.started`
 and `input.rejected`, so a client matches the message it already shows. In the session log the id
 is `xm:<inputId>`; the same id again is the same message (INVARIANTS IN-5), which makes a retried
-`session.input` safe.
+`session.input` safe: it is answered as the first time. That holds for a refusal too: a message the
+loop guard kept as context only was answered `denied`, and the same `inputId` again is answered
+`denied` again (no `input.admitted` is ever sent for it, so an ok would leave the client's message
+waiting for good).
 
 ## 4. Methods
 
 | Method | What the daemon does |
 | --- | --- |
 | `sessions.list` | The sessions in scope, latest activity first: `{ id, title?, state, head }`. `title` is a topic's title, or the one given to `session.create`. The same value goes out on the `sessions` stream when a turn starts or ends, a session is created, or the connection is new. |
-| `session.create {title?}` | A new session with `agent`; `forbidden` without one. |
+| `session.create {title?}` | A new session with `agent`; `forbidden` without one. It is the only way a session is made from the hub: a key nobody was given (whatever it looks like) answers `not_found` to every other method. |
 | `session.subscribe {session, fromSeq?}` | Answers `{ head }`, then sends the durable events after `fromSeq` (at most the last `replayMaxEvents`), then live ones, to the asking client only. Subscribing again replaces the client's subscription to that session. |
 | `session.unsubscribe {session}` | Ends it. A `gone` frame ends all of a client's; a dropped hub connection ends everyone's. |
 | `session.input {session, inputId, text, mode?}` | Queues the text (`mode`: `queue`, `steer`, `interrupt`). Answers `{ inputId }`. |
@@ -124,7 +127,7 @@ is `xm:<inputId>`; the same id again is the same message (INVARIANTS IN-5), whic
 
 Errors carry a `code`: `invalid`, `not_found`, `forbidden`, `denied` (a host's `external` callout,
 the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rate_limited`,
-`unavailable`, `stopping`, `unknown_method`.
+`unavailable`, `stopping`, `unknown_method`, `too_large` (the answer does not fit one frame of the hub).
 
 ## 5. The connection
 
@@ -135,12 +138,25 @@ the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rat
   `minMs`. Clients subscribe again from the seq they have, so nothing is lost or drawn twice.
 - A hub that is away, or one that answers 401, never fails the daemon's start: it is logged once
   per distinct failure and retried (a rejected token every `maxMs`).
-- A frame over the hub's size limit is not sent (logged). If the hub stops reading, the connection
-  is closed and redialed rather than buffering without bound.
+- The daemon pings the hub every 30 s, as xm's own peers do. A hub that does not answer within 15 s
+  (frozen, or gone with the network and no close) is given up: the connection is dropped at once,
+  without waiting for a close handshake, and dialed again. The same goes for a dial with no answer
+  in 20 s, a connection with no `welcome` in 10 s, and a hub that stops reading (16 MB unsent).
+  Status and the feature list say `connected` only between a `welcome` and that.
+- A frame over the hub's size limit (4 MiB, counted in bytes) is not sent (logged): the hub would
+  close the connection for it. A request whose answer is that large is answered `too_large`.
+- A replay goes out in bursts of 50 events with a short pause. The hub keeps at most 1024 frames
+  for a client that is slow to read and drops the client past that, and a provider cannot see that
+  queue: the default `replayMaxEvents` (500) stays under it whatever the client's speed. A larger
+  value risks a slow client being dropped by the hub while it opens a long chat (it subscribes
+  again from what it has).
 
 ## 6. Tests
 
 `packages/daemon/test/xm-hub.test.ts` drives the module against a stand-in hub
 (`xm-hub-helpers.ts`: an in-process WebSocket server speaking the hub's frames) with the
 `FakeHarness` behind every session: the round trip, a retried input, approvals and questions,
-interrupt, replay from `fromSeq`, `gone`, reconnect, scopes, limits, and what is never sent.
+interrupt, replay from `fromSeq`, `gone`, scopes, limits, and what is never sent.
+`xm-hub.local.test.ts` covers the connection: reconnect and its backoff, a rejected token, a peer
+that never welcomes, a hub that stops answering or stops reading, a dial with no answer, and a
+frame over the hub's limit.

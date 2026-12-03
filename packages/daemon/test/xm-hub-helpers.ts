@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { InputRecord, Policy } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
+import { xmHubTiming } from '../src/xm-hub.js';
 import { cleanups, daemon, until, type World } from './helpers.js';
 
 /*
@@ -37,6 +38,14 @@ export class FakeXmHub {
   readonly events: HubEvent[] = [];
   /** How each dial presented itself. */
   readonly dials: { authorization?: string; protocols: string[]; path: string; upgrade: boolean }[] = [];
+  /** When each dial that was upgraded came (ms). */
+  readonly dialedAt: number[] = [];
+  /**
+   * What a dial that is upgraded meets: `serve` (the hub); `refuse`: closed at once, before any
+   * welcome; `silent`: a peer that takes the connection and then neither reads nor answers anything
+   * (no welcome, no pong, no close handshake).
+   */
+  mode: 'serve' | 'refuse' | 'silent' = 'serve';
   /** The hello frames taken. */
   readonly hellos: unknown[] = [];
   /** What the welcome says this connection is. */
@@ -47,7 +56,8 @@ export class FakeXmHub {
   private readonly pending = new Map<string, (a: HubAnswer) => void>();
   private next = 0;
   private http!: Server;
-  private readonly wss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has('xm.v1') ? 'xm.v1' : false) });
+  /** As the hub: a frame over 4 MiB closes the connection that sent it. */
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024, handleProtocols: (p) => (p.has('xm.v1') ? 'xm.v1' : false) });
 
   constructor(private token: string) {}
 
@@ -82,9 +92,9 @@ export class FakeXmHub {
     });
     this.http.on('upgrade', (req, socket, head) => {
       if (req.url !== '/ws' || !note(req, true)) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-        return void socket.destroy();
+        return void socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       }
+      this.dialedAt.push(Date.now());
       this.wss.handleUpgrade(req, socket, head, (ws) => this.accept(ws));
     });
     await new Promise<void>((r) => this.http.listen(port, '127.0.0.1', r));
@@ -93,6 +103,8 @@ export class FakeXmHub {
   }
 
   private accept(ws: WebSocket): void {
+    if (this.mode === 'refuse') return void ws.close(1011, 'not now');
+    if (this.mode === 'silent') return void stall(ws);
     let welcomed = false;
     ws.on('message', (raw) => {
       const f = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -157,6 +169,11 @@ export class FakeXmHub {
     this.provider?.terminate();
   }
 
+  /** Stop reading the provider's connection without closing it (a hub that froze, a network that went away): nothing it sends is answered from now on. */
+  freeze(): void {
+    if (this.provider) stall(this.provider);
+  }
+
   /** The session events sent to the client connection `to`. */
   session(to: string, session?: string): XmEvent[] {
     return this.events.filter((e) => e.stream === 'session' && e.to === to).map((e) => e.data as unknown as XmEvent).filter((e) => session === undefined || e.session === session);
@@ -178,6 +195,18 @@ export class FakeXmHub {
     this.http.closeAllConnections?.();
     await new Promise<void>((r) => this.http.close(() => r()));
   }
+}
+
+/** Leave the connection open and never read it again. */
+function stall(ws: WebSocket): void {
+  (ws as unknown as { _socket: { pause(): void } })._socket.pause();
+}
+
+/** Shorten the connection's waits for this test (put back after it). */
+export function timing(o: Partial<typeof xmHubTiming>): void {
+  const was = { ...xmHubTiming };
+  cleanups.push(() => void Object.assign(xmHubTiming, was));
+  Object.assign(xmHubTiming, o);
 }
 
 // ---- a daemon with the module on, dialing a stand-in hub --------------------------------
@@ -216,12 +245,14 @@ export const script: FakeTurnScript = async (t) => {
   t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
 };
 
-export async function world(o: { xmHub?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; connect?: boolean; policy?: Partial<Policy> } = {}) {
+export async function world(o: { xmHub?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; mode?: FakeXmHub['mode']; connect?: boolean; policy?: Partial<Policy>; dir?: string } = {}) {
   const hub = await new FakeXmHub(o.hubToken ?? TOKEN).listen();
   if (o.role) hub.role = o.role;
+  if (o.mode) hub.mode = o.mode;
   const lines: string[] = [];
   const w = await daemon({
     ...(o.policy ? { policy: o.policy } : {}),
+    ...(o.dir ? { dir: o.dir } : {}),
     script,
     env: { XM_HUB_TOKEN: TOKEN },
     gateway: { logger: (level, msg) => void lines.push(`${level} ${msg}`) },

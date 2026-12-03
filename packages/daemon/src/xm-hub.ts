@@ -1,3 +1,4 @@
+import WebSocket from 'ws';
 import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type { BodyOf, ContentBlock, InputRecord, KernelContext, ModuleManifest, ModuleResolveContext, Origin, Resolver, SessionEvent, TurnContext } from '@agents-io/protocol';
 import { LaneUnavailableError } from '@agents-io/session';
@@ -29,16 +30,30 @@ const FEATURE = 'xm-hub';
 const CLIENT = 'hub';
 const SUBPROTOCOL = 'xm.v1';
 const PROTOCOL_VERSION = 1;
-/** The hub drops a frame over 4 MiB; one that large is not sent. */
-const MAX_FRAME_CHARS = 3 * 1024 * 1024;
-/** Unsent bytes at which the connection is given up (the hub is not reading): it is redialed and the clients subscribe again. */
-const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
-/** Replayed events go out in bursts of this many, letting the socket drain in between. */
-const REPLAY_BURST = 100;
-const DIAL_TIMEOUT_MS = 20_000;
-const HELLO_TIMEOUT_MS = 10_000;
-/** A connection that lasted this long was a good one: the next retry starts from the shortest wait again. */
-const STABLE_MS = 30_000;
+/** The hub closes a connection that sends a frame over 4 MiB (bytes). */
+const HUB_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+/** The largest frame sent: under the hub's limit, with room for what the hub adds when it relays one. */
+const MAX_FRAME_BYTES = HUB_MAX_FRAME_BYTES - 64 * 1024;
+/**
+ * Replayed events go out in bursts of this many, with a pause and a drained socket in between. The
+ * hub keeps at most 1024 frames for a client that reads slowly and drops the client past that, and a
+ * provider cannot see that queue: a replay stays well under it (`replayMaxEvents`), and is not sent
+ * all at once.
+ */
+const REPLAY_BURST = 50;
+const REPLAY_PAUSE_MS = 20;
+/** How many sessions created from the hub are remembered as its own (the newest). */
+const ISSUED_MAX = 500;
+
+/**
+ * The connection's waits and bounds. They are not settings: a test shortens them.
+ * `dialMs`: no answer to the dial; `helloMs`: no welcome after it; `pingEveryMs` / `pingWaitMs`: how
+ * often the hub is asked whether it is there, and how long it has to answer (as xm's own peers do);
+ * `closeWaitMs`: how long a goodbye waits for the hub's; `stableMs`: a connection that lasted this
+ * long was a good one (the next retry starts from the shortest wait again); `maxBufferedBytes`:
+ * unsent bytes at which the hub is taken as not reading.
+ */
+export const xmHubTiming = { dialMs: 20_000, helloMs: 10_000, pingEveryMs: 30_000, pingWaitMs: 15_000, closeWaitMs: 2_000, stableMs: 30_000, maxBufferedBytes: 16 * 1024 * 1024 };
 /** How long after a change the session list is announced (changes close together are one announcement). */
 const ANNOUNCE_DELAY_MS = 200;
 /** The id of an input an xm client sent, in the session's log: the client's own id after this prefix. */
@@ -77,7 +92,7 @@ const XmHubKeys = {
         maxTextChars: Type.Optional(Type.Integer({ minimum: 1 })),
         /** Inputs per minute, all hub clients together (default 30). */
         inputsPerMinute: Type.Optional(Type.Integer({ minimum: 1 })),
-        /** How many of a session's last durable events a subscription replays (default 2000). */
+        /** How many of a session's last durable events a subscription replays (default 500; the hub drops a client it holds more than 1024 frames for). */
         replayMaxEvents: Type.Optional(Type.Integer({ minimum: 1 })),
         /** Sessions open to a subscription at once, all hub clients together (default 256). */
         maxSubscriptions: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -139,7 +154,7 @@ export function resolveXmHub(c: Omit<XmHubSection, 'enabled'>, ctx: Pick<ModuleR
     client: client as PeerClient & { token: string },
     approvals: c.approvals === true,
     personTyping: c.personTyping === true,
-    limits: { maxTextChars: l.maxTextChars ?? 16_000, inputsPerMinute: l.inputsPerMinute ?? 30, replayMaxEvents: l.replayMaxEvents ?? 2000, maxSubscriptions: l.maxSubscriptions ?? 256 },
+    limits: { maxTextChars: l.maxTextChars ?? 16_000, inputsPerMinute: l.inputsPerMinute ?? 30, replayMaxEvents: l.replayMaxEvents ?? 500, maxSubscriptions: l.maxSubscriptions ?? 256 },
     reconnect: { minMs, maxMs: Math.max(minMs, c.reconnect?.maxMs ?? 30_000) },
   };
 }
@@ -218,6 +233,15 @@ const invalid = (message: string) => new XmError('invalid', message);
 
 // ---- the connection ------------------------------------------------------------------------
 
+/** How one connection ended. */
+interface LinkEnd {
+  reason: string;
+  /** The hub answered 401: it does not know this token. */
+  rejected?: boolean;
+  /** Not fixed by dialing again soon (the token is another role's). */
+  fatal?: boolean;
+}
+
 /** The provider's connection to the hub: dial, hello, answer, and dial again when it drops. */
 export class XmHubLink {
   readonly provider: XmProvider;
@@ -226,6 +250,8 @@ export class XmHubLink {
   private welcomed: { name: string } | undefined;
   /** Ends the wait between two dials. */
   private wake: (() => void) | undefined;
+  /** Gives the current connection up now, without waiting for the hub to agree. */
+  private giveUp: ((reason: string) => void) | undefined;
   private running: Promise<void> | undefined;
   private lastFailure = '';
 
@@ -256,7 +282,15 @@ export class XmHubLink {
     this.stopped = true;
     this.provider.gone(undefined);
     this.wake?.();
-    this.ws?.close();
+    const ws = this.ws;
+    const giveUp = this.giveUp;
+    if (ws && giveUp) {
+      if (ws.readyState === WebSocket.OPEN) {
+        // Say goodbye, but do not depend on the answer: a hub that is not there never gives one.
+        ws.close(1000);
+        setTimeout(() => giveUp('stopped'), xmHubTiming.closeWaitMs).unref();
+      } else giveUp('stopped');
+    }
     await this.running;
   }
 
@@ -268,13 +302,13 @@ export class XmHubLink {
       // Every client is gone with the connection: they subscribe again when the provider is back.
       this.provider.gone(undefined);
       if (this.stopped || this.k.stopping()) return;
-      if (Date.now() - started > STABLE_MS) wait = this.cfg.reconnect.minMs;
+      if (Date.now() - started > xmHubTiming.stableMs) wait = this.cfg.reconnect.minMs;
       // A token the hub does not know is not fixed by retrying fast (it may be added later: keep trying, slowly).
-      const rejected = !end.opened && (await this.rejected());
-      const why = rejected ? 'the hub rejected this token (xmHub.token: a provider token of that hub)' : end.reason;
-      const delay = rejected || end.fatal ? this.cfg.reconnect.maxMs : wait;
+      const why = end.rejected ? 'the hub rejected this token (xmHub.token: a provider token of that hub)' : end.reason;
+      const slow = end.rejected === true || end.fatal === true;
+      const delay = slow ? this.cfg.reconnect.maxMs : wait;
       // One line per distinct failure: a hub that is away is retried for as long as it takes.
-      if (why !== this.lastFailure) this.k.log(rejected || end.fatal ? 'error' : 'warn', `xm hub connection lost (${why}); retrying every ${delay} ms at most`);
+      if (why !== this.lastFailure) this.k.log(slow ? 'error' : 'warn', `xm hub connection lost (${why}); retrying every ${delay} ms at most`);
       this.lastFailure = why;
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, delay);
@@ -289,49 +323,92 @@ export class XmHubLink {
     }
   }
 
-  /** One connection, from dial to close. */
-  private once(): Promise<{ opened: boolean; reason: string; fatal?: boolean }> {
+  /**
+   * One connection, from dial to its end. It ends when the socket closes, or as soon as this side
+   * gives it up (no welcome, no pong, the hub not reading): never waiting for a close handshake,
+   * which a hub that stopped answering does not complete.
+   */
+  private once(): Promise<LinkEnd> {
     return new Promise((resolve) => {
-      let opened = false;
-      let fatal: string | undefined;
+      const T = xmHubTiming;
       let ws: WebSocket;
       try {
-        // Node's WebSocket takes request headers (undici): the token never goes in the URL or a subprotocol.
-        ws = new WebSocket(this.cfg.url, { protocols: [SUBPROTOCOL], headers: { authorization: `Bearer ${this.cfg.client.token}` } });
+        // The token goes in a request header: never in the URL or a subprotocol. No redirect is followed with it.
+        ws = new WebSocket(this.cfg.url, [SUBPROTOCOL], { headers: { authorization: `Bearer ${this.cfg.client.token}` }, handshakeTimeout: T.dialMs, maxPayload: HUB_MAX_FRAME_BYTES, perMessageDeflate: false, followRedirects: false });
       } catch (e) {
-        return resolve({ opened: false, reason: `cannot dial: ${(e as Error).message}` });
+        return resolve({ reason: `cannot dial: ${(e as Error).message}` });
       }
       this.ws = ws;
-      // No answer to the dial, or no welcome after it: not a hub that is there.
-      let timer: NodeJS.Timeout | undefined = setTimeout(() => ws.close(), DIAL_TIMEOUT_MS);
-      timer.unref();
-      const settle = () => {
-        if (timer) clearTimeout(timer);
-        timer = undefined;
+      let opened = false;
+      let httpStatus: number | undefined;
+      let given: { reason: string; fatal?: boolean } | undefined;
+      let ended = false;
+      let hello: NodeJS.Timeout | undefined;
+      let pingEvery: NodeJS.Timeout | undefined;
+      let pong: NodeJS.Timeout | undefined;
+
+      const finish = (code?: number) => {
+        if (ended) return;
+        ended = true;
+        clearTimeout(hello);
+        clearInterval(pingEvery);
+        clearTimeout(pong);
+        // What a socket given up still says is nobody's to hear (an error with no listener would throw).
+        ws.removeAllListeners();
+        ws.on('error', () => {});
+        if (this.ws === ws) this.ws = undefined;
+        this.giveUp = undefined;
+        const was = this.welcomed;
+        this.welcomed = undefined;
+        const reason =
+          given?.reason ??
+          (was ? `closed${code ? ` (${code})` : ''}` : opened ? 'closed before the welcome' : httpStatus !== undefined ? `the hub answered HTTP ${httpStatus}` : 'the hub did not answer');
+        resolve({ reason, ...(httpStatus === 401 ? { rejected: true } : {}), ...(given?.fatal ? { fatal: true } : {}) });
       };
-      ws.onopen = () => {
+      const giveUp = (reason: string, fatal = false) => {
+        if (ended) return;
+        given = { reason, ...(fatal ? { fatal } : {}) };
+        finish();
+        ws.terminate();
+      };
+      this.giveUp = giveUp;
+
+      ws.on('unexpected-response', (_req, res) => {
+        httpStatus = res.statusCode;
+        res.resume();
+        ws.terminate();
+      });
+      ws.on('open', () => {
         opened = true;
-        settle();
-        timer = setTimeout(() => ws.close(), HELLO_TIMEOUT_MS);
-        timer.unref();
+        hello = setTimeout(() => giveUp('no welcome from the hub'), T.helloMs);
+        hello.unref();
         ws.send(JSON.stringify({ type: 'hello', v: PROTOCOL_VERSION }));
-      };
-      ws.onmessage = (m) => {
-        if (typeof m.data !== 'string') return;
+        // A hub that went away without closing the connection answers no ping: nothing else would say so.
+        pingEvery = setInterval(() => {
+          if (pong || ws.readyState !== WebSocket.OPEN) return;
+          pong = setTimeout(() => giveUp('the hub stopped answering'), T.pingWaitMs);
+          pong.unref();
+          ws.ping();
+        }, T.pingEveryMs);
+        pingEvery.unref();
+      });
+      ws.on('pong', () => {
+        clearTimeout(pong);
+        pong = undefined;
+      });
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) return;
         let f: HubFrame;
         try {
-          f = JSON.parse(m.data) as HubFrame;
+          f = JSON.parse(String(data)) as HubFrame;
         } catch {
           return;
         }
         if (!f || typeof f !== 'object') return;
         if (f.type === 'welcome') {
-          settle();
-          if (f.role !== 'provider') {
-            // A client's or a node's token: the hub would never relay a session request here.
-            fatal = `the hub knows xmHub.token as a ${typeof f.role === 'string' ? f.role.slice(0, 32) : 'non-provider'} token, not a provider's`;
-            return ws.close();
-          }
+          clearTimeout(hello);
+          // A client's or a node's token: the hub would never relay a session request here.
+          if (f.role !== 'provider') return giveUp(`the hub knows xmHub.token as a ${typeof f.role === 'string' ? f.role.slice(0, 32) : 'non-provider'} token, not a provider's`, true);
           this.welcomed = { name: typeof f.name === 'string' ? f.name.slice(0, 128) : '' };
           this.lastFailure = '';
           this.k.log('info', `connected to the xm hub at ${this.cfg.url} as provider ${JSON.stringify(this.welcomed.name)}`);
@@ -343,37 +420,16 @@ export class XmHubLink {
         } else if (f.type === 'req') {
           void this.answer(ws, f);
         }
-      };
-      ws.onerror = () => {
+      });
+      ws.on('error', () => {
         // The close that follows says the rest; an error event carries nothing safe to log.
-      };
-      ws.onclose = (e) => {
-        settle();
-        if (this.ws === ws) this.ws = undefined;
-        const was = this.welcomed;
-        this.welcomed = undefined;
-        const reason = fatal ?? (was ? `closed${e.code ? ` (${e.code})` : ''}` : opened ? 'closed before the welcome' : 'the hub did not answer');
-        resolve({ opened, reason, ...(fatal ? { fatal: true } : {}) });
-      };
+      });
+      ws.on('close', (code) => finish(code));
     });
   }
 
-  /**
-   * Whether the hub refuses this token (HTTP 401 on `/ws`, before any upgrade): the WebSocket API
-   * does not say why a dial failed, so the same address is asked once over plain HTTP.
-   */
-  private async rejected(): Promise<boolean> {
-    try {
-      const res = await fetch(this.cfg.url.replace(/^ws/, 'http'), { headers: { authorization: `Bearer ${this.cfg.client.token}` }, redirect: 'manual', signal: AbortSignal.timeout(5000) });
-      await res.body?.cancel();
-      return res.status === 401;
-    } catch {
-      return false;
-    }
-  }
-
   private async answer(ws: WebSocket, f: HubFrame): Promise<void> {
-    if (typeof f.id !== 'string') return;
+    if (typeof f.id !== 'string' || f.id.length > 512) return;
     const from = typeof f.from === 'string' ? f.from : '';
     const method = typeof f.method === 'string' ? f.method : '';
     let res: Record<string, unknown>;
@@ -387,31 +443,35 @@ export class XmHubLink {
       res = { type: 'res', id: f.id, ok: false, error: known ? { code: (e as XmError).code, message: (e as Error).message } : { code: 'failed', message: 'internal error' } };
     }
     // Answered on the connection that asked: a newer one's clients never asked this.
-    if (this.ws === ws) this.send(res);
+    if (this.ws !== ws) return;
+    // An answer the hub would not relay is still an answer: the client is told, not left to wait.
+    if (this.send(res) === 'too_large') this.send({ type: 'res', id: f.id, ok: false, error: { code: 'too_large', message: 'the answer is larger than one frame of the hub' } });
   }
 
-  /** Send one frame; false when there is no connection, or it was not sent. */
-  private send(frame: Record<string, unknown>): boolean {
+  /** Send one frame: `sent`, or why not (`too_large`: over the hub's frame limit; `closed`: no connection, or it was just given up). */
+  private send(frame: Record<string, unknown>): 'sent' | 'too_large' | 'closed' {
     const ws = this.ws;
-    if (!ws || !this.welcomed || ws.readyState !== WebSocket.OPEN) return false;
+    if (!ws || !this.welcomed || ws.readyState !== WebSocket.OPEN) return 'closed';
     const text = JSON.stringify(frame);
-    if (text.length > MAX_FRAME_CHARS) {
-      this.k.log('warn', `xm hub: a ${String(frame.type)} frame of ${text.length} characters is over the hub's frame limit; not sent`);
-      return false;
+    // The hub's limit is in bytes: text outside ASCII is up to three per character.
+    const bytes = Buffer.byteLength(text);
+    if (bytes > MAX_FRAME_BYTES) {
+      this.k.log('warn', `xm hub: a ${String(frame.type)} frame of ${bytes} bytes is over the hub's frame limit; not sent`);
+      return 'too_large';
     }
-    if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+    if (ws.bufferedAmount > xmHubTiming.maxBufferedBytes) {
       // The hub is not reading: give the connection up rather than hold everyone's frames.
       this.k.log('warn', 'xm hub: the hub is not taking frames; reconnecting');
-      ws.close();
-      return false;
+      this.giveUp?.('the hub stopped reading');
+      return 'closed';
     }
     ws.send(text);
-    return true;
+    return 'sent';
   }
 
   /** Resolves once what was sent has mostly left this process (or the connection is gone). */
   private async drained(): Promise<void> {
-    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setTimeout(r, REPLAY_PAUSE_MS));
     for (let i = 0; i < 500; i++) {
       const ws = this.ws;
       if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount < 1024 * 1024) return;
@@ -453,7 +513,7 @@ export class XmProvider {
   constructor(
     private readonly k: KernelContext,
     private readonly cfg: XmHubConfig,
-    private readonly out: { connected(): boolean; event(to: string | undefined, stream: string, data: unknown): boolean; drained(): Promise<void> },
+    private readonly out: { connected(): boolean; event(to: string | undefined, stream: string, data: unknown): 'sent' | 'too_large' | 'closed'; drained(): Promise<void> },
   ) {
     this.c = cfg.client;
     this.origin = peerOrigin(this.c, ENDPOINT);
@@ -498,7 +558,7 @@ export class XmProvider {
       }
       const text = JSON.stringify(sessions);
       if (text === this.announced) return;
-      if (this.out.event(undefined, 'sessions', { sessions })) this.announced = text;
+      if (this.out.event(undefined, 'sessions', { sessions }) === 'sent') this.announced = text;
     }, ANNOUNCE_DELAY_MS);
     this.announceTimer.unref();
   }
@@ -564,8 +624,20 @@ export class XmProvider {
       const known = Object.entries(this.titles()).filter(([key]) => this.k.sessions.known(key));
       this.k.records.set('titles', JSON.stringify(Object.fromEntries([...known, [s.key, title]].slice(-500))));
     }
+    // Remembered as issued here: only such a session is opened again once the daemon no longer runs it.
+    this.k.records.set('issued', JSON.stringify([...this.issued(), s.key].slice(-ISSUED_MAX)));
     this.touch();
     return { session: s.key };
+  }
+
+  /** The keys `session.create` gave out (the newest `ISSUED_MAX`). */
+  private issued(): string[] {
+    try {
+      const v = JSON.parse(this.k.records.get('issued') ?? '[]') as unknown;
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
   }
 
   private async open(key: string, agent: string | undefined): Promise<void> {
@@ -578,9 +650,11 @@ export class XmProvider {
 
   /**
    * The session a request names, when the hub's clients may `need` it. One they may not read is as
-   * if there were none (its existence is not theirs to learn).
+   * if there were none (its existence is not theirs to learn). `reopen` (`session.input` alone, which
+   * is rate limited): one `session.create` gave out that this daemon no longer runs is opened again;
+   * no other name ever makes a session.
    */
-  private session(p: Record<string, unknown>, method: string, need: 'read' | 'input'): { key: string; agent?: string } {
+  private session(p: Record<string, unknown>, method: string, need: 'read' | 'input', reopen = false): { key: string; agent?: string } {
     const key = str(p.session);
     if (!key) throw invalid(`${method} needs session`);
     const known = this.k.sessions.known(key);
@@ -589,8 +663,8 @@ export class XmProvider {
       throw new PeerRefusal('not_found', 'no such session');
     }
     if (known && mayInput(this.c, ENDPOINT, key)) return { key };
-    // One of its own that this daemon no longer runs (created, never written to, and the daemon restarted): opened again.
-    if (!known && key.startsWith(ownPrefix(CLIENT, ENDPOINT)) && this.c.agent !== undefined) return { key, agent: this.c.agent };
+    // One it gave out that the daemon's session store no longer has: opened again.
+    if (!known && reopen && this.c.agent !== undefined && key.startsWith(ownPrefix(CLIENT, ENDPOINT)) && this.issued().includes(key)) return { key, agent: this.c.agent };
     if (!known || !mayRead(this.c, ENDPOINT, key)) throw new PeerRefusal('not_found', 'no such session');
     throw new PeerRefusal('forbidden', 'this session is read-only from the hub (not in xmHub.scopes input)');
   }
@@ -676,7 +750,7 @@ export class XmProvider {
     if (!clientId || typeof p.text !== 'string') throw invalid('session.input needs inputId and text');
     const mode = p.mode ?? 'queue';
     if (mode !== 'queue' && mode !== 'steer' && mode !== 'interrupt') throw invalid('session.input: mode is queue, steer or interrupt');
-    const s = this.session(p, 'session.input', 'input');
+    const s = this.session(p, 'session.input', 'input', true);
     const content: ContentBlock[] = [{ type: 'text', text: p.text }];
     checkText(content, this.cfg.limits.maxTextChars);
     if (this.k.stopping()) throw new PeerRefusal('stopping', 'the daemon is stopping; try again later');
@@ -710,7 +784,13 @@ export class XmProvider {
     });
     const r = await this.k.lanes.input(s.key, input, mode);
     if (!r.ok) throw new PeerRefusal('denied', `the session refused the input: ${r.reason}`);
-    if (r.disposition === 'observe_only') throw new PeerRefusal('denied', 'kept as context only: the loop guard stopped it (too many turns started from outside without a person writing in this session; policy.loopGuard.pair, or xmHub.personTyping)');
+    if (r.disposition === 'observe_only') throw guardRefusal();
+    if (r.disposition === 'duplicate') {
+      // The same id again (IN-5): answered as the first time. One the loop guard kept as context was refused, and still is:
+      // no `input.admitted` ever reaches the client for it, so an ok here would leave its message "sending" for good.
+      const first = this.k.events(s.key, 0).findLast((e) => e.body.t === 'input.admitted' && e.body.inputId === inputId);
+      if (first?.body.t === 'input.admitted' && first.body.disposition === 'observe_only') throw guardRefusal();
+    }
     this.touch();
     return { inputId: clientId };
   }
@@ -739,6 +819,9 @@ export class XmProvider {
     return {};
   }
 }
+
+const guardRefusal = () =>
+  new PeerRefusal('denied', 'kept as context only: the loop guard stopped it (too many turns started from outside without a person writing in this session; policy.loopGuard.pair, or xmHub.personTyping)');
 
 function end(s: Subscription): void {
   if (s.closed) return;

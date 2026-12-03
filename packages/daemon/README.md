@@ -713,7 +713,7 @@ answers the session methods the hub relays from its clients. Full guide: `docs/X
 "xmHub": {                                       // module xm-hub; dials <url>/ws as a provider
   "url": "https://<hub address>", "token": "env:XM_HUB_TOKEN",
   "scopes": ["read", "input:*"], "agent": "dev", "approvals": true, "personTyping": true,
-  "limits": { "maxTextChars": 16000, "inputsPerMinute": 30, "replayMaxEvents": 2000, "maxSubscriptions": 256 },
+  "limits": { "maxTextChars": 16000, "inputsPerMinute": 30, "replayMaxEvents": 500, "maxSubscriptions": 256 },
   "reconnect": { "minMs": 1000, "maxMs": 30000 }
 }
 ```
