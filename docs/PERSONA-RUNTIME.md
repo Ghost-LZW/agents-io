@@ -37,6 +37,21 @@ Required agent settings for Persona assistant tools and permission posture:
 - Leave `agents.<agent>.profile` unset (do NOT set `"profile": "bypass"`): Persona controls permission mode per conversation (`default`, `acceptEdits`, `bypassPermissions`, `plan`), and setting a deployment-level `bypass` profile on the agent bypasses phone cards and node command gating on main chats.
 - Leave `agents.<agent>.cwd` unset unless you want a fallback default; Persona pins the session working directory per conversation.
 - **Supported harnesses**: Claude Code (`use: "claude-code"`) is the primary supported harness and is **required for the Inbox AI twin (`origin: "inbox"`)**. Codex over stdio is supported for non-inbox main chats via per-lane `ownProcess`, while shared Unix-socket Codex servers (and Inbox isolated posture on Codex) are refused with `launch_unsupported`.
+- **Custom Claude config directory / model gateway**: If Claude Code authenticates via a custom `CLAUDE_CONFIG_DIR` and gateway settings file instead of `~/.claude` OAuth login, set `configDir` and `settings` (file path only; never copy secrets into `aio.config.json` and never enable `--dangerously-skip-permissions`) on `harnesses.claude`:
+
+```json
+{
+  "harnesses": {
+    "claude": {
+      "use": "claude-code",
+      "configDir": "~/.config/claude",
+      "settings": "~/.config/claude/setting.json"
+    }
+  }
+}
+```
+
+  See [NATIVE-DISPATCH.md](./NATIVE-DISPATCH.md) if you also enable native cross-session dispatch (`nativeDispatch`) against manually opened Claude Code sessions sharing that `configDir`.
 
 Optional settings:
 

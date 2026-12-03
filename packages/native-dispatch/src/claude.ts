@@ -52,8 +52,18 @@ export interface ClaudeNativeConfig {
   model?: string;
   /** Working directory for the peer relay session (default `process.cwd()`). */
   cwd?: string;
-  /** Claude config dir (default `$CLAUDE_CONFIG_DIR` or `~/.claude`). */
+  /**
+   * Claude config directory (`CLAUDE_CONFIG_DIR`, default `$CLAUDE_CONFIG_DIR` or `~/.claude`).
+   * Applied to both `claude agents --json` enumeration and the peer `claude -p` worker because
+   * Claude Code scopes session discovery/registration to `CLAUDE_CONFIG_DIR`.
+   */
   configDir?: string;
+  /**
+   * Optional path to a Claude Code settings JSON file (e.g. `~/.config/claude/setting.json`).
+   * Passed verbatim to `claude --settings <path>` without ever reading, copying, or logging its
+   * contents; `crossSessionInbound: "accept"` is then merged via `apply_flag_settings`.
+   */
+  settings?: string;
   /** Command/send timeout in ms. Default 30000. */
   timeoutMs?: number;
   /** Environment for child `claude` commands. */
@@ -121,8 +131,15 @@ export function extractInboundPeerReply(
 
   const from = typeof origin?.from === 'string' ? origin.from : undefined;
   const fromSession = typeof origin?.fromSession === 'string' ? origin.fromSession : undefined;
-  if (expectedFrom && expectedFrom.length > 0 && (from || fromSession)) {
-    const ok = expectedFrom.some((e) => e === from || e === fromSession);
+  const fromName = typeof origin?.name === 'string' ? origin.name : undefined;
+  if (expectedFrom && expectedFrom.length > 0 && (from || fromSession || fromName)) {
+    const ok = expectedFrom.some(
+      (e) =>
+        e === from ||
+        e === fromSession ||
+        e === fromName ||
+        (from !== undefined && from.includes(e)),
+    );
     if (!ok) return undefined;
   }
 
@@ -154,11 +171,19 @@ export function extractInboundPeerReply(
  *   to send via `SendMessage` and optionally receive replies via `crossSessionInbound: "accept"`.
  * - NEVER connects directly to or writes to another session's `/tmp/cc-socks/<pid>.sock`.
  */
+function expandHomePath(p: string): string {
+  if (p === '~') return homedir();
+  if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+  return p;
+}
+
 export class ClaudeNativeChannel {
   private readonly claudePath: string;
   private readonly model: string | undefined;
   private readonly cwd: string;
+  private readonly explicitConfigDir: string | undefined;
   private readonly configDir: string;
+  private readonly settingsPath: string | undefined;
   private readonly timeoutMs: number;
   private readonly env: NodeJS.ProcessEnv | undefined;
   private readonly deps: ClaudeNativeDeps;
@@ -166,17 +191,31 @@ export class ClaudeNativeChannel {
   constructor(cfg: ClaudeNativeConfig = {}, deps: ClaudeNativeDeps = {}) {
     this.claudePath = cfg.claudePath ?? 'claude';
     this.model = cfg.model;
-    this.cwd = cfg.cwd ?? process.cwd();
-    this.configDir = cfg.configDir ?? cfg.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
+    this.cwd = cfg.cwd ? expandHomePath(cfg.cwd) : process.cwd();
+    const rawConfigDir = cfg.configDir?.trim() || cfg.env?.CLAUDE_CONFIG_DIR?.trim();
+    this.explicitConfigDir = rawConfigDir ? expandHomePath(rawConfigDir) : undefined;
+    this.configDir =
+      this.explicitConfigDir ??
+      (process.env.CLAUDE_CONFIG_DIR?.trim() ? expandHomePath(process.env.CLAUDE_CONFIG_DIR.trim()) : join(homedir(), '.claude'));
+    this.settingsPath = cfg.settings?.trim() ? expandHomePath(cfg.settings.trim()) : undefined;
     this.timeoutMs = cfg.timeoutMs ?? 30_000;
     this.env = cfg.env;
     this.deps = deps;
   }
 
+  /** Build child env ensuring `CLAUDE_CONFIG_DIR` is consistently set when configured. */
+  private childEnv(): NodeJS.ProcessEnv {
+    const base = { ...(this.env ?? process.env) };
+    if (this.explicitConfigDir) {
+      base.CLAUDE_CONFIG_DIR = this.explicitConfigDir;
+    }
+    return base;
+  }
+
   private async getLocalCliVersion(): Promise<string | undefined> {
     if (this.deps.getCliVersion) return this.deps.getCliVersion();
     try {
-      const { stdout } = await execFileText(this.claudePath, ['--version'], { timeout: 10_000, env: this.env });
+      const { stdout } = await execFileText(this.claudePath, ['--version'], { timeout: 10_000, env: this.childEnv() });
       return stdout.trim();
     } catch {
       return undefined;
@@ -205,7 +244,7 @@ export class ClaudeNativeChannel {
 
   private async listRawAgents(): Promise<ClaudeAgentEntry[]> {
     if (this.deps.listAgentsJson) return this.deps.listAgentsJson();
-    const { stdout } = await execFileText(this.claudePath, ['agents', '--json'], { timeout: this.timeoutMs, env: this.env });
+    const { stdout } = await execFileText(this.claudePath, ['agents', '--json'], { timeout: this.timeoutMs, env: this.childEnv() });
     const parsed = JSON.parse(stdout.trim() || '[]');
     return Array.isArray(parsed) ? (parsed as ClaudeAgentEntry[]) : [];
   }
@@ -272,6 +311,7 @@ export class ClaudeNativeChannel {
   private relayWithOfficialPeerWorker(args: {
     targetSessionId: string;
     targetName?: string;
+    targetPid?: number;
     stampedText: string;
     waitForReply: boolean;
     replyTimeoutMs: number;
@@ -281,8 +321,10 @@ export class ClaudeNativeChannel {
     }
 
     // Official documented peer-session mode:
-    // - Non-bare `claude -p` streaming JSON session so it binds its own inbox socket & gets SendMessage.
-    // - `--settings '{"crossSessionInbound":"accept"}'` so replies arrive unattended without 5m hold expiry.
+    // - Non-bare `claude -p` streaming JSON session (NO `--bare`, NO `--dangerously-skip-permissions`)
+    //   so it binds its own inbox socket & gets ListAgents/SendMessage.
+    // - When `settings` file path is configured, pass `--settings <path>` verbatim (never read/copy it)
+    //   and merge `{ crossSessionInbound: "accept" }` via `apply_flag_settings` control request.
     // - Strict least-privilege tools: ONLY ListAgents and SendMessage; no Bash/Edit/Write/Web tools.
     const cliArgs = [
       '-p',
@@ -290,13 +332,14 @@ export class ClaudeNativeChannel {
       'stream-json',
       '--output-format',
       'stream-json',
+      '--replay-user-messages',
       '--verbose',
       '--permission-mode',
       'default',
       '--settings',
-      JSON.stringify({ crossSessionInbound: 'accept' }),
+      this.settingsPath ?? JSON.stringify({ crossSessionInbound: 'accept' }),
       '--allowedTools',
-      'ListAgents,SendMessage',
+      'ListAgents,SendMessage,ToolSearch',
       '--disallowedTools',
       'Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch',
       ...(this.model ? ['--model', this.model] : []),
@@ -315,7 +358,7 @@ export class ClaudeNativeChannel {
       try {
         child = spawn(this.claudePath, cliArgs, {
           cwd: this.cwd,
-          env: this.env ?? process.env,
+          env: this.childEnv(),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -370,7 +413,11 @@ export class ClaudeNativeChannel {
       }, totalBudget);
       overallTimer.unref?.();
 
-      const expectedFrom = [args.targetSessionId, ...(args.targetName ? [args.targetName] : [])];
+      const expectedFrom = [
+        args.targetSessionId,
+        ...(args.targetName ? [args.targetName] : []),
+        ...(args.targetPid !== undefined ? [`${args.targetPid}.sock`] : []),
+      ];
       const targetAddr = args.targetName || args.targetSessionId;
 
       const handleFrame = (frame: Record<string, unknown>) => {
@@ -499,14 +546,28 @@ export class ClaudeNativeChannel {
       });
 
       const relayPrompt = [
-        `Relay the following message verbatim to peer Claude Code session "${targetAddr}" (sessionId: ${args.targetSessionId}) using the SendMessage tool.`,
-        'If needed, call ListAgents first to confirm the exact peer address, then call SendMessage exactly once with the verbatim payload below.',
-        'Do not modify the payload and do not call any other tool.',
+        `Relay the following message verbatim ONLY to peer Claude Code session "${targetAddr}" (sessionId: ${args.targetSessionId}) using the SendMessage tool.`,
+        'If needed, call ListAgents first to confirm the exact peer address of that single session, then call SendMessage exactly once to that target with the verbatim payload below.',
+        'NEVER message any other session, do not modify the payload, and do not call any other tool.',
         '',
         '--- BEGIN PAYLOAD ---',
         args.stampedText,
         '--- END PAYLOAD ---',
       ].join('\n');
+
+      if (this.settingsPath) {
+        // Merge crossSessionInbound: "accept" on top of the configured --settings file path
+        // via the official streaming-JSON control request without ever reading the settings file.
+        const applySettingsReq = JSON.stringify({
+          type: 'control_request',
+          request_id: 'nd-cross-session-inbound',
+          request: {
+            subtype: 'apply_flag_settings',
+            settings: { crossSessionInbound: 'accept' },
+          },
+        });
+        child.stdin?.write(applySettingsReq + '\n');
+      }
 
       const userFrame = JSON.stringify({
         type: 'user',
@@ -552,6 +613,7 @@ export class ClaudeNativeChannel {
     const res = await this.relayWithOfficialPeerWorker({
       targetSessionId: matched.id,
       ...(matched.name ? { targetName: matched.name } : {}),
+      ...(matched.pid !== undefined ? { targetPid: matched.pid } : {}),
       stampedText: args.stampedText,
       waitForReply: args.waitForReply,
       replyTimeoutMs: args.replyTimeoutMs,

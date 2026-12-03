@@ -51,6 +51,7 @@ const NativeDispatchKeys = {
         model: Type.Optional(Type.String({ minLength: 1 })),
         cwd: Type.Optional(Type.String({ minLength: 1 })),
         configDir: Type.Optional(Type.String({ minLength: 1 })),
+        settings: Type.Optional(Type.String({ minLength: 1 })),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 300_000 })),
       },
       Closed,
@@ -127,6 +128,52 @@ function substituteString(ctx: { substitute: (v: unknown, where: string) => unkn
   return typeof res === 'string' ? res : String(res);
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Reuse `configDir`, `settings` (path only), and `executable` from a configured `claude-code`
+ * harness entry when `nativeDispatch.claude` omits them, so native peer discovery shares the
+ * exact `CLAUDE_CONFIG_DIR` and gateway settings path without duplicating configuration.
+ */
+function findClaudeHarnessDefaults(ctx: {
+  valueAt: (path: string) => unknown;
+  path: (p: string) => string;
+}): { configDir?: string; settings?: string; claudePath?: string } {
+  const harnesses = ctx.valueAt('harnesses');
+  if (!isRecord(harnesses)) return {};
+  const defaultName = typeof ctx.valueAt('defaultHarness') === 'string' ? (ctx.valueAt('defaultHarness') as string) : undefined;
+  const ordered: Record<string, unknown>[] = [];
+  if (defaultName && isRecord(harnesses[defaultName])) {
+    ordered.push(harnesses[defaultName] as Record<string, unknown>);
+  }
+  for (const [name, entry] of Object.entries(harnesses)) {
+    if (name === defaultName || !isRecord(entry)) continue;
+    ordered.push(entry);
+  }
+  const match = ordered.find((e) => e.use === 'claude-code');
+  if (!match) return {};
+  const out: { configDir?: string; settings?: string; claudePath?: string } = {};
+  const rawConfigDir =
+    typeof match.configDir === 'string' && match.configDir.trim()
+      ? match.configDir.trim()
+      : isRecord(match.env) && typeof match.env.CLAUDE_CONFIG_DIR === 'string' && match.env.CLAUDE_CONFIG_DIR.trim()
+        ? match.env.CLAUDE_CONFIG_DIR.trim()
+        : undefined;
+  if (rawConfigDir && !rawConfigDir.startsWith('env:')) {
+    out.configDir = ctx.path(rawConfigDir);
+  }
+  if (typeof match.settings === 'string' && match.settings.trim() && !match.settings.startsWith('env:')) {
+    out.settings = ctx.path(match.settings.trim());
+  }
+  if (typeof match.executable === 'string' && match.executable.trim()) {
+    const exe = match.executable.trim();
+    out.claudePath = exe.startsWith('~') || exe.startsWith('.') || exe.includes('/') ? ctx.path(exe) : exe;
+  }
+  return out;
+}
+
 /**
  * Built-in feature module for native-first cross-session dispatch with herdr fallback.
  * Off by default; enable via `nativeDispatch: { enabled: true, ... }` in `aio.config.json`.
@@ -154,14 +201,20 @@ export const nativeDispatchModule: ModuleManifest<NativeDispatchConfig> = {
           ...(c.codex.timeoutMs !== undefined ? { timeoutMs: c.codex.timeoutMs } : {}),
         };
       }
-      if (c.claude !== undefined) {
+      const inheritedClaude = findClaudeHarnessDefaults(ctx);
+      const explicitClaude = c.claude;
+      if (explicitClaude !== undefined || Object.keys(inheritedClaude).length > 0) {
         out.claude = {
-          ...(c.claude.enabled !== undefined ? { enabled: c.claude.enabled } : {}),
-          ...(c.claude.claudePath !== undefined ? { claudePath: substituteString(ctx, c.claude.claudePath, 'nativeDispatch.claude.claudePath') } : {}),
-          ...(c.claude.model !== undefined ? { model: substituteString(ctx, c.claude.model, 'nativeDispatch.claude.model') } : {}),
-          ...(c.claude.cwd !== undefined ? { cwd: ctx.path(substituteString(ctx, c.claude.cwd, 'nativeDispatch.claude.cwd')) } : {}),
-          ...(c.claude.configDir !== undefined ? { configDir: ctx.path(substituteString(ctx, c.claude.configDir, 'nativeDispatch.claude.configDir')) } : {}),
-          ...(c.claude.timeoutMs !== undefined ? { timeoutMs: c.claude.timeoutMs } : {}),
+          ...(inheritedClaude.claudePath ? { claudePath: inheritedClaude.claudePath } : {}),
+          ...(inheritedClaude.configDir ? { configDir: inheritedClaude.configDir } : {}),
+          ...(inheritedClaude.settings ? { settings: inheritedClaude.settings } : {}),
+          ...(explicitClaude?.enabled !== undefined ? { enabled: explicitClaude.enabled } : {}),
+          ...(explicitClaude?.claudePath !== undefined ? { claudePath: substituteString(ctx, explicitClaude.claudePath, 'nativeDispatch.claude.claudePath') } : {}),
+          ...(explicitClaude?.model !== undefined ? { model: substituteString(ctx, explicitClaude.model, 'nativeDispatch.claude.model') } : {}),
+          ...(explicitClaude?.cwd !== undefined ? { cwd: ctx.path(substituteString(ctx, explicitClaude.cwd, 'nativeDispatch.claude.cwd')) } : {}),
+          ...(explicitClaude?.configDir !== undefined ? { configDir: ctx.path(substituteString(ctx, explicitClaude.configDir, 'nativeDispatch.claude.configDir')) } : {}),
+          ...(explicitClaude?.settings !== undefined ? { settings: ctx.path(substituteString(ctx, explicitClaude.settings, 'nativeDispatch.claude.settings')) } : {}),
+          ...(explicitClaude?.timeoutMs !== undefined ? { timeoutMs: explicitClaude.timeoutMs } : {}),
         };
       }
       if (c.herdr !== undefined) {

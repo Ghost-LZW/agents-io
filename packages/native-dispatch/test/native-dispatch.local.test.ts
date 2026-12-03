@@ -305,7 +305,7 @@ describe('NativeDispatch: Claude Code peer session + eligibility fallbacks', () 
     expect(res.reply?.origin.kind).toBe('peer');
     expect(res.reply?.origin.principal?.labels).toEqual(['external', 'agent']);
 
-    // Verify stream-json inbound peer reply extractor
+    // Verify stream-json inbound peer reply extractor (both name/sessionId and real uds:/tmp/cc-socks/<pid>.sock format)
     expect(
       extractInboundPeerReply(
         {
@@ -316,6 +316,17 @@ describe('NativeDispatch: Claude Code peer session + eligibility fallbacks', () 
         ['sess-claude-1', 'my-claude-tui'],
       ),
     ).toEqual({ text: 'Direct peer body', from: 'my-claude-tui', fromSession: 'sess-claude-1' });
+
+    expect(
+      extractInboundPeerReply(
+        {
+          type: 'user',
+          origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/42001.sock', name: 'my-claude-tui', body: 'UDS peer reply' },
+          message: { role: 'user', content: '<peer-message>UDS peer reply</peer-message>' },
+        },
+        ['sess-claude-1', 'my-claude-tui', '42001.sock'],
+      ),
+    ).toEqual({ text: 'UDS peer reply', from: 'uds:/tmp/cc-socks/42001.sock' });
   });
 
   it('falls back to herdr when Claude peer is < 2.1.224, --bare, or owned by a different OS user', async () => {
@@ -450,7 +461,7 @@ describe('NativeDispatch: other harnesses, per-kind disable, loop guard, and mod
     expect(router.recentAudit()).toHaveLength(4);
   });
 
-  it('resolves nativeDispatchModule config schema and registers MCP tools and status cleanly', async () => {
+  it('resolves nativeDispatchModule config schema, inherits harnesses.claude configDir/settings, and registers MCP tools', async () => {
     const cfg = nativeDispatchModule.config!.resolve(
       {
         native: { codex: true, 'claude-code': false },
@@ -460,14 +471,56 @@ describe('NativeDispatch: other harnesses, per-kind disable, loop guard, and mod
       },
       {
         substitute: (s: string) => s,
-        path: (p: string) => p,
-        valueAt: () => undefined,
+        path: (p: string) => (p.startsWith('~/') ? `/home/test/${p.slice(2)}` : p),
+        valueAt: (key: string) => {
+          if (key === 'defaultHarness') return 'claude';
+          if (key === 'harnesses') {
+            return {
+              claude: {
+                use: 'claude-code',
+                configDir: '~/.config/claude',
+                settings: '~/.config/claude/setting.json',
+                executable: '/opt/homebrew/bin/claude',
+              },
+            };
+          }
+          return undefined;
+        },
         fail: (m: string) => {
           throw new Error(m);
         },
         harnesses: [],
       } as never,
     );
+
+    expect(cfg.claude).toEqual({
+      claudePath: '/opt/homebrew/bin/claude',
+      configDir: '/home/test/.config/claude',
+      settings: '/home/test/.config/claude/setting.json',
+    });
+
+    // Explicit nativeDispatch.claude settings override inherited harness defaults.
+    const overridden = nativeDispatchModule.config!.resolve(
+      {
+        claude: { configDir: '/custom/claude-dir', settings: '/custom/settings.json' },
+      },
+      {
+        substitute: (s: string) => s,
+        path: (p: string) => p,
+        valueAt: (key: string) =>
+          key === 'harnesses'
+            ? { claude: { use: 'claude-code', configDir: '/default/claude', settings: '/default/setting.json' } }
+            : undefined,
+        fail: (m: string) => {
+          throw new Error(m);
+        },
+        harnesses: [],
+      } as never,
+    );
+    expect(overridden.claude).toEqual({
+      configDir: '/custom/claude-dir',
+      settings: '/custom/settings.json',
+    });
 
     const logs: string[] = [];
     const fakeKernel = {
