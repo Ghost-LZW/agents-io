@@ -970,10 +970,11 @@ export const ExternalCallout = Type.Object({
     id: Type.String(),
     /**
      * Where the client came in when it is not the external MCP endpoint (absent), by the endpoint
-     * module's id: `acp-server` (the ACP server, `aio acp`) or `ag-ui` (the AG-UI endpoint). `client`
-     * is its name in that endpoint's `clients`.
+     * module's id: `acp-server` (the ACP server, `aio acp`), `ag-ui` (the AG-UI endpoint) or `xm-hub`
+     * (the xm hub provider). `client` is its name in that endpoint's `clients` (the xm hub provider
+     * has one: `hub`).
      */
-    endpoint: Type.Optional(Type.Union([Type.Literal('acp-server'), Type.Literal('ag-ui')])),
+    endpoint: Type.Optional(Type.Union([Type.Literal('acp-server'), Type.Literal('ag-ui'), Type.Literal('xm-hub')])),
   }),
 });
 

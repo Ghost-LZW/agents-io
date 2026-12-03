@@ -94,6 +94,8 @@ export async function daemon(
     chat?: FakeChannel;
     /** In-process channels besides `fake`, each under its adapter's id. */
     moreChannels?: FakeChannel[];
+    /** The environment the config is resolved with (`env:NAME` values); default none. */
+    env?: Record<string, string>;
   } = {},
 ): Promise<World> {
   const dir = o.dir ?? tmp();
@@ -103,7 +105,7 @@ export async function daemon(
     const c = (raw as { console?: Record<string, unknown> }).console;
     (raw as Record<string, unknown>).console = { port: 0, ...c };
   }
-  const base = resolveConfig(raw, { env: {}, baseDir: dir, cwd: dir, ...(o.harnessRegistry ? { harnessRegistry: o.harnessRegistry } : {}), ...(o.channelRegistry ? { channelRegistry: o.channelRegistry } : {}), ...(o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {}) });
+  const base = resolveConfig(raw, { env: o.env ?? {}, baseDir: dir, cwd: dir, ...(o.harnessRegistry ? { harnessRegistry: o.harnessRegistry } : {}), ...(o.channelRegistry ? { channelRegistry: o.channelRegistry } : {}), ...(o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {}) });
   const configPath = join(dir, 'aio.config.json');
   if (o.console && !o.dir) writeFileSync(configPath, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock'), ...(o.console ? { source: { path: configPath, envFile: join(dir, '.env.live') } } : {}) };

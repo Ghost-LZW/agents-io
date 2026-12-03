@@ -32,4 +32,6 @@ export * from './bundle.js';
 export { acpPipe, acpServerModule } from './acp-server.js';
 export { AcpProjection, permissionDecision, permissionOptions, questionDecision, questionForm, stopReasonOf, toolKindOf, toolStatusOf, type AcpFormSchema, type AcpOut } from './acp-projection.js';
 export { agUiModule } from './ag-ui.js';
+export { xmHubModule } from './xm-hub.js';
+export { toXmEvent, type XmSessionEvent } from './xm-hub-projection.js';
 export { AgUiProjection, sessionState, type AgUiEvent } from './ag-ui-projection.js';

@@ -20,6 +20,7 @@ import { presetsModule, type PresetsSection } from './presets.js';
 import { strangersModule, type StrangersSection } from './strangers.js';
 import { liveToolsModule, scheduleToolsModule, topicToolsModule, watchToolsModule, type ToolModuleSection } from './tool-modules.js';
 import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
+import { xmHubModule, type XmHubSection } from './xm-hub.js';
 
 /*
  * The composition root (docs/design/core-slimming §6): the built-in modules register here, and
@@ -79,7 +80,8 @@ export const builtinChannels = new ChannelRegistry(
  * which asks the presets module what a preset gives. Then the north projections (core-slimming
  * G9), each off unless its section is in the file: the ACP server (`acpServer`; editors and t3code
  * reach a session through `aio acp`, the command it adds to the CLI) and the AG-UI endpoint (`agUi`;
- * web UIs, over HTTP and SSE). The external MCP endpoint (off unless its
+ * web UIs, over HTTP and SSE). Then the xm hub provider (`xmHub`; off unless its section is in the file): the
+ * daemon's sessions for the clients of an xm hub, which it dials. The external MCP endpoint (off unless its
  * section `externalMcp` is in the file) is the
  * last: it starts after everything else and stops first, so no external write comes in while the
  * rest stops; a module added later goes before it. Its settings and status stay where they were
@@ -88,7 +90,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, xmHubModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -112,6 +114,7 @@ export interface BuiltinModuleSections {
   agUi?: AgUiSection;
   nativeDispatch?: NativeDispatchSection;
   personaRuntime?: PersonaRuntimeSection;
+  xmHub?: XmHubSection;
   externalMcp?: ExternalMcpSection;
 }
 
@@ -140,6 +143,9 @@ export { DEFAULT_AG_UI_PORT, type AgUiConfig, type AgUiSection } from './ag-ui.j
 export { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection };
 /** The Persona runtime module (`personaRuntime`: exposes agents-io sessions on Persona's `runtime.sock`). */
 export { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection };
+
+/** The xm hub provider's section and settings (`xmHub`). */
+export type { XmHubConfig, XmHubSection } from './xm-hub.js';
 
 /** The external MCP endpoint's settings and their parts (`Config.externalMcp`, deprecated: `Config.modules`). */
 export { DEFAULT_EXTERNAL_MCP_PORT, type ExternalMcpClient, type ExternalMcpConfig, type ExternalMcpSection } from './external-mcp.js';

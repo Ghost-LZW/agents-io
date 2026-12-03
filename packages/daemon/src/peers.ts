@@ -6,7 +6,7 @@ import { globMatch, isLoopback } from '@agents-io/host-mcp';
 import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
 
 /*
- * What the north projections (core-slimming G9: the ACP server, the AG-UI endpoint) share with
+ * What the north projections (core-slimming G9: the ACP server, the AG-UI endpoint, the xm hub provider) share with
  * each other and with the external MCP endpoint (docs/design/external-mcp): configured clients,
  * each with its own token and scopes; nothing else is allowed (CF-10). Whatever a client does is
  * stamped by the daemon with the client's own principal, kind `peer`, never a person (ID-10), asked
@@ -18,7 +18,7 @@ import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
  */
 
 /** Which north endpoint, by its module's id (`origin.adapter`, the `external` callout's `endpoint`). */
-export type PeerEndpoint = 'acp-server' | 'ag-ui';
+export type PeerEndpoint = 'acp-server' | 'ag-ui' | 'xm-hub';
 
 const Closed = { additionalProperties: false } as const;
 

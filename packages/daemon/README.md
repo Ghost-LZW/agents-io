@@ -703,6 +703,38 @@ security review: `docs/design/north-projections/`.
 - Status: `acp-server` `{ clients, connections }`, `ag-ui` `{ url, clients }` (while it listens);
   features `acp.server`, `ag-ui`.
 
+## xm hub provider (`xmHub`)
+
+Off unless configured. The built-in feature module `xm-hub` makes this daemon's sessions a provider
+of an [xm](https://github.com/Ghost-LZW/xm) hub: it dials the hub's `/ws` (outbound only), and
+answers the session methods the hub relays from its clients. Full guide: `docs/XM-HUB.md`.
+
+```jsonc
+"xmHub": {                                       // module xm-hub; dials <url>/ws as a provider
+  "url": "https://<hub address>", "token": "env:XM_HUB_TOKEN",
+  "scopes": ["read", "input:*"], "agent": "dev", "approvals": true, "personTyping": true,
+  "limits": { "maxTextChars": 16000, "inputsPerMinute": 30, "replayMaxEvents": 2000, "maxSubscriptions": 256 },
+  "reconnect": { "minMs": 1000, "maxMs": 30000 }
+}
+```
+
+- `token` is always `env:NAME` (a literal fails the config); a hub off this machine only over TLS.
+- The hub tells a provider only a connection id, so all its clients act as one principal
+  (`external:xm-hub` unless configured), stamped `kind: "peer"`, `adapter` / `via` `xm-hub` /
+  `xm-hub:hub`: scopes as the north projections' (`read`, `read:<pattern>`, `input:<pattern>`), a
+  host's `external` callout decides every input (`args.endpoint: "xm-hub"`), interrupt only of
+  turns the hub started, answers only to requests asked of that principal (`approvals: true`).
+- `sessions.list` (+ the `sessions` stream), `session.create` (needs `agent`; sessions
+  `xm-hub:hub:<id>`), `session.subscribe {session, fromSeq}` (replay, then live events addressed
+  to the asking client), `session.unsubscribe`, `session.input` (the client's `inputId` comes
+  back in `input.admitted`; the same id again is one message), `session.interrupt`,
+  `session.resolve`. A `gone` frame ends a client's subscriptions; a dropped connection ends all
+  and is redialed with a growing wait.
+- The mapping is `src/xm-hub-projection.ts`: participants' events only, bodies rebuilt field by
+  field, never `internal` events or raw `native` payloads; a checked turn's answer (U20) only once
+  past the host's exit check (`src/external-view.ts`).
+- Status: `{ url, connected, name, subscriptions }`; feature `xm-hub` while connected.
+
 ## Topics (decision 6)
 
 A flat conversation (no platform threads) can hold several **topics**, each its
