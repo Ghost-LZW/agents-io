@@ -1,4 +1,4 @@
-import { defaultProfile, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import { defaultProfile, isEffort, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import type { RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
@@ -8,14 +8,14 @@ import { findOnPath, type Instance } from '../config.js';
  * (`run`, instructions, disallowed tools, the isolated posture), never sent by the host. Claude Code
  * only (step 1a):
  *
- *   claude --session-id <uuid> [--model <id>] --permission-mode <m> [--disallowedTools …]
- *          [--append-system-prompt <instructions>] [-- <first message>]
+ *   claude --session-id <uuid> [--model <id>] [--effort <level>] --permission-mode <m>
+ *          [--disallowedTools …] [--append-system-prompt <instructions>] [-- <first message>]
  *
  * The uuid is the executor's, minted before the process starts. No hooks, no bridge, no host MCP.
  * The environment is what the headless adapter would get here: the executor's own, the instance's
  * `env` over it, its `configDir` as `CLAUDE_CONFIG_DIR`, with the parent-session markers unset (as
- * `aio tui` does). What the terminal UI cannot take from the open (an effort) is left out and named
- * in `note`.
+ * `aio tui` does). The effort goes as `--effort` when it is a level Claude Code takes (as the
+ * headless session checks it); another is left out and named in `note`.
  */
 
 /** Markers of a Claude session an executor may itself run inside: inherited, they would make the pane's Claude a child session (no transcript). */
@@ -75,13 +75,14 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     '--session-id',
     a.uuid,
     ...(model ? ['--model', model] : []),
+    ...(isEffort(a.run.effort) ? ['--effort', a.run.effort] : []),
     '--permission-mode',
     mode,
     ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
     ...(a.instructions ? ['--append-system-prompt', a.instructions] : []),
     ...(a.prompt ? ['--', a.prompt] : []),
   ];
-  const left = a.run.effort ? [`effort ${a.run.effort}`] : [];
+  const left = a.run.effort && !isEffort(a.run.effort) ? [`effort ${a.run.effort}`] : [];
   return { argv, env, unset: [...PARENT_SESSION_ENV], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}) };
 }
 
