@@ -1,28 +1,46 @@
 import { hostname } from 'node:os';
 import { createConnection } from 'node:net';
 import { Type } from '@sinclair/typebox';
-import { encodeFrame, PROTOCOL_VERSION, type KernelContext, type KernelOutcome, type ModuleCliArgs, type ModuleManifest } from '@agents-io/protocol';
-import { EnrollError, type MachineView } from './enroll.js';
-import { ExecutorHost } from './host.js';
+import {
+  encodeFrame,
+  PROTOCOL_VERSION,
+  type AdminContext,
+  type AdminRoute,
+  type KernelContext,
+  type KernelOutcome,
+  type ModuleActionResult,
+  type ModuleCliArgs,
+  type ModuleManifest,
+  type Origin,
+  type RenderedMessage,
+  type ReplyRoute,
+} from '@agents-io/protocol';
+import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §3, §4.1): off unless the config has
  * its section. It runs the listener (join endpoint and links) and answers the owner's commands:
- * `aio executor invite <name> [--approved]`, `approve <name>`, `reject <name>`, `list`. Those run
- * in the CLI's process and reach the daemon through its local socket (`module.connect`), so they
- * act on the running host (an approval wakes the waiting join at once).
+ * `aio executor invite <name> [--approved]`, `approve <name>`, `reject <name>`, `revoke <name>`,
+ * `list`. Those run in the CLI's process and reach the daemon through its local socket
+ * (`module.connect`), so they act on the running host (an approval wakes the waiting join at once).
  *
- * Not yet (§12.3 (3)): the approve/reject card on the owner's route (`onAction`) and the console
- * buttons, `revoke`, `rename`, `aio session move-machine`, TLS, the dialer for machines that listen.
+ * The same approve and reject, one tap each, without the CLI (§4.1 step 3): a join that waits sends
+ * the owner a card on their own chat (`ownerRoute`) with Approve and Reject buttons (`onAction`,
+ * prefix `executors:`; only an owner's click counts, and only for the join the card showed), and
+ * the console serves `GET /api/executors` and `POST /api/executors/:machine/approve|reject|revoke`
+ * (the module's admin routes). The CLI stays the path that needs neither a channel nor a console.
+ *
+ * Not yet (§12.3 (3)): `rename`, `aio session move-machine`, TLS, the dialer for machines that listen.
  *
  * Terminal agents (docs/design/observe-only §2.3, §8.1): it provides the agent `observe`, keeps the
  * machines' `observed` lists, answers `aio observe [follow|adopt|forget]`, and reopens the adopted
  * sessions at start (`observe.ts`).
  */
 
-export const EXECUTORS_MODULE_ID = 'executors';
+export { EXECUTORS_MODULE_ID } from './host.js';
 export const DEFAULT_EXECUTORS_PORT = 7443;
 
 /** `executors` as written. */
@@ -47,11 +65,46 @@ const Keys = {
 };
 
 /** What `aio executor …` sends (`module.connect`'s `hello`). */
-export type ExecutorCommand = { op: 'invite'; name: string; approved?: boolean } | { op: 'approve'; name: string } | { op: 'reject'; name: string } | { op: 'list' };
+export type ExecutorCommand =
+  | { op: 'invite'; name: string; approved?: boolean }
+  | { op: 'approve'; name: string }
+  | { op: 'reject'; name: string }
+  | { op: 'revoke'; name: string }
+  | { op: 'list' };
+
+/** The approve card's button ids: `executors:<approve|reject>:<machineId>:<joinedAt>` (the join it shows). */
+export const EXECUTORS_ACTION_PREFIX = 'executors:';
+
+/** What the console's routes and the card's buttons act through: the running module's (per kernel context, never a module-level singleton). */
+const running = new WeakMap<KernelContext, { act(op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown; list(): unknown }>();
+
+const Machines = Type.Array(Type.Record(Type.String(), Type.Unknown()));
+const Answer = Type.Record(Type.String(), Type.Unknown());
+
+/** The console's part (`ModuleManifest.admin`): the machines, and the owner's three buttons. */
+const consoleRoutes: AdminRoute[] = [
+  { method: 'GET', path: '/api/executors', status: 200, response: Machines, handle: (_req, ctx) => withRunning(ctx, (m) => m.list()) },
+  ...(['approve', 'reject', 'revoke'] as const).map(
+    (op): AdminRoute => ({ method: 'POST', path: `/api/executors/:machine/${op}`, status: 200, response: Answer, handle: (req, ctx) => withRunning(ctx, (m) => m.act(op, req.params.machine ?? '', 'owner (console)')) }),
+  ),
+];
+
+function withRunning(ctx: AdminContext, fn: (m: NonNullable<ReturnType<typeof running.get>>) => unknown): { status: number; body: unknown } {
+  const m = ctx.kernel ? running.get(ctx.kernel) : undefined;
+  if (!m) return { status: 503, body: { error: { code: 'unavailable', message: 'the executors module is not running' } } };
+  try {
+    return { status: 200, body: fn(m) };
+  } catch (e) {
+    if (!(e instanceof EnrollError)) throw e;
+    return { status: e.code === 'unknown_machine' ? 404 : 409, body: { error: { code: e.code, message: e.message } } };
+  }
+}
 
 export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   id: EXECUTORS_MODULE_ID,
   kind: 'feature',
+  needs: ['kernel:db', 'kernel:owner', 'kernel:ownerRoute', 'kernel:send', 'kernel:channelFor'],
+  admin: { routes: consoleRoutes },
   config: {
     section: 'executors',
     schema: Keys,
@@ -63,7 +116,7 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   },
   cli: {
     executor: {
-      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | list   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
+      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
       options: { approved: 'boolean' },
       run: (a) => executorCli(a),
     },
@@ -81,9 +134,25 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
   let host: ExecutorHost | undefined;
   let listener: ExecutorListener | undefined;
   let url: string | undefined;
+  const cards = new ApproveCards(kernel, () => host);
+  /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
+  const act = (op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown => {
+    if (!host) throw new EnrollError('unavailable', 'the executors module is not running');
+    const before = host.machine(name);
+    const waiting = before ? host.enroll.waitingJoin(before.machine_id) : undefined;
+    const r = op === 'approve' ? host.enroll.approve(name, by) : op === 'reject' ? host.enroll.reject(name, by) : host.revoke(name, by);
+    if (waiting && op !== 'revoke') cards.answered(waiting, op === 'approve' ? `Approved by ${by}.` : `Rejected by ${by}; the same link works for the right machine.`);
+    return r;
+  };
   return {
+    hooks: {
+      onAction: { prefix: EXECUTORS_ACTION_PREFIX, handle: (a: { actionId: string; origin: Origin }) => cards.click(a, act) },
+    },
     start: async () => {
       host = ExecutorHost.of(kernel.db, { events: (k: string, from: number) => kernel.events(k, from) });
+      host.stopping = false;
+      host.joinWaiting = (j) => void cards.send(j);
+      running.set(kernel, { act, list: () => host!.enroll.list().map((m) => ({ ...m, live: host!.isLive(m.machineId) })) });
       // The module's log, also when a remote harness's open created the host first.
       host.log = (l, m, d) => kernel.log(l, m, d);
       host.audit = (machineId, what, data) => {
@@ -108,8 +177,12 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       }
     },
     stop: async () => {
+      running.delete(kernel);
       host?.stop();
-      if (host) host.publicUrl = undefined;
+      if (host) {
+        host.publicUrl = undefined;
+        host.joinWaiting = () => {};
+      }
       await listener?.close();
     },
     status: () => (host ? { url, ...host.status() } : undefined),
@@ -122,7 +195,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       try {
         const op = (hello as { op?: unknown } | null)?.op;
         if (op === 'observed' || op === 'adopt' || op === 'forget') return observeCommand(kernel, host, observeArgs(hello)).then((value): KernelOutcome => ({ ok: true, value }), refused);
-        return { ok: true, value: command(host, hello) };
+        return { ok: true, value: command(host, hello, act) };
       } catch (e) {
         return refused(e);
       }
@@ -151,16 +224,16 @@ function observeArgs(raw: unknown): ObserveCommand {
   }
 }
 
-function command(host: ExecutorHost, raw: unknown): unknown {
+function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject' | 'revoke', name: string, by: string) => unknown): unknown {
   const c = (raw && typeof raw === 'object' ? raw : {}) as Partial<ExecutorCommand> & { name?: unknown };
   const name = typeof c.name === 'string' ? c.name : '';
   switch (c.op) {
     case 'invite':
       return host.enroll.invite(name, { approved: (c as { approved?: unknown }).approved === true, by: 'owner (cli)' });
     case 'approve':
-      return host.enroll.approve(name, 'owner (cli)');
     case 'reject':
-      return host.enroll.reject(name, 'owner (cli)');
+    case 'revoke':
+      return act(c.op, name, 'owner (cli)');
     case 'list':
       return host.enroll.list().map((m) => ({ ...m, live: host.isLive(m.machineId) }));
     default:
@@ -174,13 +247,13 @@ function command(host: ExecutorHost, raw: unknown): unknown {
 async function executorCli(a: ModuleCliArgs): Promise<number> {
   const [op, name, ...more] = a.positionals;
   const usage = () => {
-    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | list\n');
+    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list\n');
     return 2;
   };
   if (more.length) return usage();
   let cmd: ExecutorCommand;
   if (op === 'list' && name === undefined) cmd = { op: 'list' };
-  else if ((op === 'invite' || op === 'approve' || op === 'reject') && name) cmd = op === 'invite' ? { op, name, ...(a.options.approved === true ? { approved: true } : {}) } : { op, name };
+  else if ((op === 'invite' || op === 'approve' || op === 'reject' || op === 'revoke') && name) cmd = op === 'invite' ? { op, name, ...(a.options.approved === true ? { approved: true } : {}) } : { op, name };
   else return usage();
   let socket: string;
   try {
@@ -211,6 +284,8 @@ function render(cmd: ExecutorCommand, v: unknown): string {
     }
     case 'reject':
       return `rejected the join waiting as ${cmd.name}; the same link works for the right machine\n`;
+    case 'revoke':
+      return `revoked ${cmd.name}: its link is closed and its token refused; to bring it back: aio executor invite ${cmd.name}\n`;
     case 'list': {
       const rows = v as (MachineView & { live: boolean })[];
       if (!rows.length) return 'no machines: aio executor invite <name>\n';
@@ -225,6 +300,92 @@ function render(cmd: ExecutorCommand, v: unknown): string {
         .join('\n')
         .concat('\n');
     }
+  }
+}
+
+/**
+ * The approve card (§4.1 step 3): one per waiting join, on the owner's own chat, sent through the
+ * outbox once (`executors:pending:<machineId>:<joinedAt>`) and settled in the owner's session (or a
+ * log of its own, `executors`); its buttons name the join they show, so a click on an old card
+ * never approves a newer join. Edited to the answer when it comes (from any path), while this
+ * process knows the card. No owner chat known yet: no card (the CLI and the console remain).
+ */
+class ApproveCards {
+  private readonly shown = new Map<string, { route: ReplyRoute; providerMessageId: string; text: string }>();
+
+  constructor(
+    private readonly kernel: KernelContext,
+    private readonly host: () => ExecutorHost | undefined,
+  ) {}
+
+  private key(j: Pick<WaitingJoin, 'machineId' | 'joinedAt'>): string {
+    return `${j.machineId}:${j.joinedAt}`;
+  }
+
+  private text(j: WaitingJoin): string {
+    const where = [j.hostname, j.address].filter(Boolean).join(', ');
+    return j.rejoin
+      ? `Machine ${j.name} wants to join again${where ? ` from ${where}` : ''}. Approving it hands it ${j.name}'s sessions.`
+      : `A machine wants to join as ${j.name}${where ? `: ${where}` : ''}. Approve it to let this host run agents there.`;
+  }
+
+  async send(j: WaitingJoin): Promise<void> {
+    let to: ReplyRoute | null = null;
+    try {
+      to = this.kernel.ownerRoute();
+    } catch {
+      to = null;
+    }
+    if (!to) {
+      this.kernel.log('info', `executors: ${j.name} waits for approval (aio executor approve ${j.name}); no card: the owner's chat is not known yet`);
+      return;
+    }
+    const text = this.text(j);
+    const msg: RenderedMessage = {
+      text,
+      actions: [
+        { id: `${EXECUTORS_ACTION_PREFIX}approve:${j.machineId}:${j.joinedAt}`, label: 'Approve', style: 'primary' },
+        { id: `${EXECUTORS_ACTION_PREFIX}reject:${j.machineId}:${j.joinedAt}`, label: 'Reject', style: 'danger' },
+      ],
+    };
+    try {
+      const r = await this.kernel.send(to, msg, { operationId: `executors:pending:${this.key(j)}`, sessionKey: this.kernel.owner().sessionKey ?? 'executors' });
+      if (r?.status === 'delivered' && r.providerMessageId) this.shown.set(this.key(j), { route: to, providerMessageId: r.providerMessageId, text });
+    } catch (e) {
+      this.kernel.log('warn', `executors: the approve card for ${j.name} was not sent: ${(e as Error).message}`);
+    }
+  }
+
+  /** A click on a card's button: only an owner's, only for the join the card showed. */
+  async click(a: { actionId: string; origin: Origin }, act: (op: 'approve' | 'reject', name: string, by: string) => unknown): Promise<ModuleActionResult | undefined> {
+    const m = /^executors:(approve|reject):(m_[a-z2-7]{20}):(\d+)$/.exec(a.actionId);
+    if (!m) return undefined;
+    // An owner: one of the deployment's owner principals (or labelled owner by identity, as the stranger cards check).
+    const who = a.origin.principal?.id;
+    const owner = who !== undefined && (this.kernel.owner().principals.includes(who) || (a.origin.principal?.labels ?? []).includes('owner'));
+    if (!who || !owner) return { ok: false, reason: 'not_owner' };
+    const host = this.host();
+    if (!host) return { ok: false, reason: 'unavailable' };
+    const machine = host.enroll.machineById(m[2]!);
+    const waiting = machine ? host.enroll.waitingJoin(machine.machine_id) : undefined;
+    if (!machine || !waiting || String(waiting.joinedAt) !== m[3]) return { ok: false, reason: 'already_answered' };
+    try {
+      act(m[1] as 'approve' | 'reject', machine.name, `${who} (card)`);
+    } catch (e) {
+      if (e instanceof EnrollError) return { ok: false, reason: e.code };
+      throw e;
+    }
+    return { ok: true };
+  }
+
+  /** The join a card showed was answered: the card says so, without buttons. */
+  answered(j: WaitingJoin, outcome: string): void {
+    const card = this.shown.get(this.key(j));
+    if (!card) return;
+    this.shown.delete(this.key(j));
+    void Promise.resolve()
+      .then(() => this.kernel.channelFor(card.route)?.edit?.(card.route, card.providerMessageId, { text: `${card.text}\n\n${outcome}` }, { operationId: `executors:answered:${this.key(j)}`, sequence: 1 }))
+      .catch((e: Error) => this.kernel.log('warn', `executors: the approve card for ${j.name} was not updated: ${e.message}`));
   }
 }
 

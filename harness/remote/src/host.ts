@@ -15,7 +15,7 @@ import {
   type KernelDatabase,
   type SessionEvent,
 } from '@agents-io/protocol';
-import { Enrollment } from './enroll.js';
+import { Enrollment, type WaitingJoin } from './enroll.js';
 import { LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
 import { ensureTables, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
@@ -122,6 +122,12 @@ export class RemoteError extends Error {
 }
 
 const hosts = new WeakMap<KernelDatabase, ExecutorHost>();
+/** The feature module that serves executors (`executors`); a `remote` instance needs it on. */
+export const EXECUTORS_MODULE_ID = 'executors';
+/** After a host (re)start, how long a machine may take to dial again before a sender is told it is offline (its backoff tops at 60 s ±20%). */
+export const AWAY_GRACE_START_MS = 90_000;
+/** After a machine's link went, how long before a sender is told it is offline (its first redials come within seconds). */
+export const AWAY_GRACE_LINK_MS = 10_000;
 
 export class ExecutorHost {
   /** The host of this database, created on first use (this process's `hostEpoch` is raised then). */
@@ -142,6 +148,8 @@ export class ExecutorHost {
   readonly enroll: Enrollment;
   log: HostLog = noLog;
   audit: (machineId: string, what: string, data: Record<string, unknown>) => void = () => {};
+  /** A join waits for the owner (the `executors` feature sends the approve card). */
+  joinWaiting: (j: WaitingJoin) => void = () => {};
   /** Where invite links point (`executors.publicUrl`); set by the feature module while it listens. */
   publicUrl: string | undefined;
   /** A newer host process owns this database, or the epoch was raised too often: serve no executor (§4.4). */
@@ -162,6 +170,15 @@ export class ExecutorHost {
   private flushTimer: NodeJS.Timeout | undefined;
   private pumpQueued = false;
   private raises: number[] = [];
+  /** Per machine: who waits for it to come back or go away (`RemoteHarness.availability`). */
+  private readonly watchers = new Map<string, Set<(state: 'ready' | 'away') => void>>();
+  /** Per machine: when its last link went (the away period's identity); before any, this process's start. */
+  private readonly awayAt = new Map<string, number>();
+  private readonly startedAt = Date.now();
+  /** `stop` ran (the feature stops before the lanes detach): no machine is reported offline meanwhile. */
+  stopping = false;
+  /** Turns this process adopted after a restart (`turn.adopted` written once per binding and turn). */
+  private readonly adopted = new Set<string>();
 
   private constructor(
     private readonly db: KernelDatabase,
@@ -172,7 +189,7 @@ export class ExecutorHost {
     ensureTables(db);
     this.hostId = this.hostIdentity();
     this.hostEpoch = this.raiseEpoch();
-    this.enroll = new Enrollment(db, { hostId: () => this.hostId, publicUrl: () => this.publicUrl, audit: (m, w, d) => this.audit(m, w, d) });
+    this.enroll = new Enrollment(db, { hostId: () => this.hostId, publicUrl: () => this.publicUrl, audit: (m, w, d) => this.audit(m, w, d), onWaiting: (j) => this.joinWaiting(j) });
   }
 
   // ---- identity and epoch (§2.2, §4.4) ----------------------------------------
@@ -238,6 +255,117 @@ export class ExecutorHost {
 
   isLive(machineId: string): boolean {
     return this.links.get(machineId)?.live === true;
+  }
+
+  // ---- availability (§9.3) ----------------------------------------------------------
+
+  /** When the machine's current away period began; undefined while it is live. */
+  awaySince(machineId: string): number | undefined {
+    if (this.isLive(machineId)) return undefined;
+    return this.awayAt.get(machineId) ?? this.startedAt;
+  }
+
+  /**
+   * When a sender may be told the machine is offline (`HarnessAvailability.noticeAt`): not while
+   * this host stops (the links close because of it, not the machine), and not before the executor
+   * had its chance to dial again: `AWAY_GRACE_START_MS` after this process started (its redial
+   * backoff reaches 60 s while the host was down), `AWAY_GRACE_LINK_MS` after a link went.
+   */
+  awayNoticeAt(machineId: string): number {
+    if (this.stopping) return Number.POSITIVE_INFINITY;
+    const since = this.awaySince(machineId);
+    if (since === undefined) return 0;
+    return since + (this.awayAt.has(machineId) ? AWAY_GRACE_LINK_MS : AWAY_GRACE_START_MS);
+  }
+
+  /** Hear the machine go live (`ready`) or away; returns the unsubscribe. */
+  watch(machineId: string, cb: (state: 'ready' | 'away') => void): () => void {
+    const set = this.watchers.get(machineId) ?? new Set();
+    this.watchers.set(machineId, set);
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+      if (!set.size) this.watchers.delete(machineId);
+    };
+  }
+
+  private tell(machineId: string, state: 'ready' | 'away'): void {
+    for (const cb of [...(this.watchers.get(machineId) ?? [])]) {
+      try {
+        cb(state);
+      } catch (e) {
+        this.log('warn', `machine ${machineId}: a watcher failed: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** The link finished its SYNC: commands go out; the queues waiting for the machine start again. */
+  becameLive(link: LinkHandle): void {
+    if (this.links.get(link.machineId) !== link || !link.live) return;
+    this.awayAt.delete(link.machineId);
+    this.tell(link.machineId, 'ready');
+  }
+
+  // ---- host-restart adoption (§7.3) --------------------------------------------------
+
+  /**
+   * After a host restart, the turn the session's log shows open, when it was dispatched on this
+   * binding and its outbox row is not settled (`queued`, `sent`, `accepted`): the executor may be
+   * running it, so the proxy adopts it (`turn.adopted`, queued before anything the executor
+   * replays) instead of letting the lane settle it `host_restarted`. Once per binding and turn.
+   */
+  adoptOpenTurn(r: Route): void {
+    if (!this.events) return;
+    let open: { turnId: string; inputIds: string[] } | undefined;
+    for (const e of this.events(r.sessionKey, 0)) {
+      const b = e.body;
+      if (b.t === 'turn.started' || b.t === 'turn.adopted') open = { turnId: b.turnId, inputIds: [...b.inputIds] };
+      else if (b.t === 'turn.completed' && open?.turnId === b.turnId) open = undefined;
+    }
+    if (!open || this.adopted.has(`${r.bid}:${open.turnId}`)) return;
+    const row = this.db
+      .prepare("SELECT state FROM module_executors_outbox WHERE bid = ? AND op = 'startTurn' AND turn_id = ? AND state IN ('queued', 'sent', 'accepted')")
+      .get(r.bid, open.turnId) as { state: string } | undefined;
+    if (!row) return;
+    this.adopted.add(`${r.bid}:${open.turnId}`);
+    this.own(r, { ts: Date.now(), turnId: open.turnId, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.adopted', turnId: open.turnId, inputIds: open.inputIds } });
+  }
+
+  // ---- revocation (§4.5) --------------------------------------------------------------
+
+  /**
+   * `aio executor revoke <machine>`: its token is gone (the next upgrade gets 403) and its live link
+   * closes now (4403). Its turns that were sent end `ambiguous executor_revoked` (they may have run),
+   * the ones never sent end `failed machine_revoked`; its sessions' streams end, so their next turn
+   * opens again and is refused `machine_revoked`, which rejects what waits in their queues with
+   * the reply route (IN-1).
+   */
+  revoke(name: string, by?: string): { machineId: string } {
+    const m = this.enroll.revoke(name, by);
+    const link = this.links.get(m.machineId);
+    if (link) {
+      link.send({ t: 'bye', reason: 'revoked' });
+      link.close(EXEC_CLOSE.revoked, 'revoked');
+    }
+    const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, m.machineId) as { bid: string }[]).map((x) => x.bid);
+    for (const bid of bids) {
+      const r = this.route(bid);
+      if (!r) continue;
+      for (const row of this.rows(bid, ['queued', 'sent', 'accepted'])) {
+        if (row.op !== 'startTurn') {
+          this.setState(row.bid, row.n, 'abandoned');
+          continue;
+        }
+        if (row.state === 'queued') {
+          this.setState(row.bid, row.n, 'abandoned');
+          if (row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: 'machine_revoked', retryable: false, message: `machine ${name} was revoked before this turn reached it; it did not run` } } });
+        } else this.lose(r, row, 'executor_revoked', `machine ${name} was revoked while this ran; it may have done part of the work; it is not rerun`);
+      }
+      r.session?.lost(`machine ${name} was revoked`);
+    }
+    // Queues waiting for the machine go on: their next open is refused `machine_revoked`.
+    this.tell(m.machineId, 'ready');
+    return { machineId: m.machineId };
   }
 
   /** The cached inventory entry `target` of a machine (from its last `hello`). */
@@ -448,6 +576,8 @@ export class ExecutorHost {
   unregister(link: LinkHandle): void {
     if (this.links.get(link.machineId) !== link) return;
     this.links.delete(link.machineId);
+    this.awayAt.set(link.machineId, Date.now());
+    this.tell(link.machineId, 'away');
     this.db.prepare('UPDATE module_executors_machines SET last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     for (const r of this.routes.values()) {
       if (r.machineId !== link.machineId) continue;
@@ -458,6 +588,7 @@ export class ExecutorHost {
 
   /** Close every link (`bye{host_stopping}`); nothing on the executor is closed or interrupted. */
   stop(): void {
+    this.stopping = true;
     clearTimeout(this.flushTimer);
     this.flush();
     for (const l of [...this.links.values()]) {

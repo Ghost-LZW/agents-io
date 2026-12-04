@@ -685,10 +685,17 @@ aio executor invite box-a        # prints a link; on box-a: aio exec join '<link
 aio executor approve box-a       # once box-a waits (aio executor list shows it)
 ```
 
+While box-a waits, the owner also gets a card on their own chat with Approve and Reject buttons
+(one tap; only an owner's tap counts), and the console has the same buttons
+(`GET /api/executors`, `POST /api/executors/<name>/approve|reject|revoke`); the CLI needs neither.
 `aio executor reject <name>` turns a waiting join away (the same link works for the right
-machine); `aio executor list` shows each machine, connected or away. Without the `executors`
-section a `remote` instance refuses to open. Not yet: approval cards, revocation, TLS on the
-listener, and a queue for a machine that is away (its turns wait for it).
+machine); `aio executor revoke <name>` closes the machine's link at once and refuses its token
+(to bring it back, invite it again); `aio executor list` shows each machine, connected or away.
+While a machine is away, messages for its sessions wait in this daemon's queue (the sender is told
+once, unless it is back within seconds, or within 90 s of a daemon restart; after 7 days they are
+rejected), also across a restart or upgrade of the daemon, and run when it is back. Without the
+`executors` section a `remote` instance refuses to open, and nothing waits. Not
+yet: TLS on the listener, the host dialing a machine that listens.
 
 On any machine with the executor, `aio exec observe` lists the Claude Code sessions someone started by
 hand in a terminal there (bound to their conversation, or unbound with the reason), and
