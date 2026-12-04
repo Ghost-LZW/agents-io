@@ -12,6 +12,9 @@ import type { BodyOf, ContentBlock, SessionEvent } from '@agents-io/protocol';
  * - A body is rebuilt field by field from a fixed list (an unknown body, or a new field of a known
  *   one, is not forwarded until it is added here): no origins, principals, reply routes, run specs
  *   (working directories, instructions), resolvers, usage, or harness-native suggestions.
+ * - Not a denial's message: neither in `request.resolved` nor as the result of the step it declined.
+ * - Streamed text of the main answer and its reasoning only (not a subagent's, not a command's output).
+ * - A request's `inputPreview` (what is approved, as written) only when an xm client may answer it.
  *
  * Pure: the same event gives the same answer, so a replay and the live stream draw the same chat.
  */
@@ -29,7 +32,8 @@ export interface XmSessionEvent {
 export interface XmProjectionOptions {
   /**
    * Whether an xm client may answer this request (its resolver is a person's and names the
-   * provider's principal). One it may not answer is still shown, with no decisions to choose from.
+   * provider's principal). One it may not answer is still shown, with no decisions to choose from
+   * and without its `inputPreview`.
    */
   mayResolve(req: BodyOf<'request.opened'>): boolean;
   /**
@@ -86,6 +90,9 @@ function bodyOf(e: SessionEvent, o: XmProjectionOptions): XmSessionEvent['body']
         ...(b.error ? { error: { code: b.error.code, retryable: b.error.retryable, ...(b.error.message !== undefined ? { message: b.error.message } : {}) } } : {}),
       };
     case 'text.delta':
+      // The main answer and its reasoning only: a subagent's own text (`parentItemId`) is not the answer, and a
+      // command's output stream is not chat text (a client would append either to the answer it draws).
+      if (e.parentItemId !== undefined || (b.stream !== 'answer' && b.stream !== 'reasoning')) return undefined;
       return { t: b.t, delta: b.delta, stream: b.stream };
     case 'text.snapshot':
       // The answer being written; a snapshot for another audience (status lines, an approval's text) is not chat text.
@@ -94,6 +101,9 @@ function bodyOf(e: SessionEvent, o: XmProjectionOptions): XmSessionEvent['body']
     case 'item.started':
     case 'item.completed': {
       const i = b.item;
+      // A declined step's result is the denial as the harness hands it to the model: the denier's message, which may
+      // name a person. Not carried (the status says it was declined); the model may still repeat it in its answer.
+      const result = i.result && i.status !== 'declined' ? { result: { preview: i.result.preview, truncated: i.result.truncated, isError: i.result.isError } } : {};
       return {
         t: b.t,
         item: {
@@ -102,7 +112,7 @@ function bodyOf(e: SessionEvent, o: XmProjectionOptions): XmSessionEvent['body']
           title: i.title,
           status: i.status,
           ...(i.inputSummary !== undefined ? { inputSummary: i.inputSummary } : {}),
-          ...(i.result ? { result: { preview: i.result.preview, truncated: i.result.truncated, isError: i.result.isError } } : {}),
+          ...result,
         },
       };
     }
@@ -120,7 +130,9 @@ function bodyOf(e: SessionEvent, o: XmProjectionOptions): XmSessionEvent['body']
         kind: b.kind,
         title: b.title,
         risk: { ...(b.risk.writes !== undefined ? { writes: b.risk.writes } : {}), ...(b.risk.network !== undefined ? { network: b.risk.network } : {}), ...(b.risk.elevated !== undefined ? { elevated: b.risk.elevated } : {}) },
-        ...(b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
+        // What is approved as written (a command whole, what a write puts in a file, a plan): for whoever decides it.
+        // A request asked of someone else is shown by its title (its step has the input's summary).
+        ...(may && b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
         ...(b.questions ? { questions: b.questions.map((q) => ({ id: q.id, text: q.text, ...(q.header !== undefined ? { header: q.header } : {}), ...(q.options ? { options: q.options.map((x) => ({ label: x.label, ...(x.description !== undefined ? { description: x.description } : {}) })) } : {}), ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}), ...(q.secret !== undefined ? { secret: q.secret } : {}) })) } : {}),
         // `native` decisions carry a harness's own payload: not offered to a remote client.
         allowedDecisions: may ? b.allowedDecisions.filter((d) => DECISIONS.has(d)) : [],
@@ -133,7 +145,8 @@ function bodyOf(e: SessionEvent, o: XmProjectionOptions): XmSessionEvent['body']
     }
     case 'request.resolved': {
       // The decision's kind, and a question's answers that are not secret: never a denial's message (it may name a
-      // person), a permission update or a harness's own payload; of who answered, only what kind of resolver.
+      // person; nor is it in the declined step's result, above), a permission update or a harness's own payload; of
+      // who answered, only what kind of resolver.
       const secret = b.decision?.kind === 'answer' ? o.secretQuestions?.(b.requestId) : undefined;
       const shown = b.decision?.kind === 'answer' && secret ? Object.fromEntries(Object.entries(b.decision.answers).filter(([id]) => !secret.has(id))) : undefined;
       return { t: b.t, requestId: b.requestId, decision: b.decision ? { kind: b.decision.kind, ...(shown ? { answers: shown } : {}) } : null, by: typeof b.by === 'string' ? b.by : { kind: b.by.kind } };
