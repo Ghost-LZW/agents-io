@@ -7,7 +7,7 @@
 //   CLIENT=1          a terminal joins a native session with `fake-tui --resume <id>` (nativeClient)
 //   MODE=stubborn     ignores shutdown (and SIGTERM): the host has to kill it
 // A turn binds native session `native-<sessionKey>`. Its text: `long…` runs until interrupted;
-// `die` makes the program exit; an input with media blocks answers what blob.stat / blob.get say of
+// `tick <count> <ms>` completes an item every <ms>, <count> times, then answers; `die` makes the program exit; an input with media blocks answers what blob.stat / blob.get say of
 // each ref; anything else answers `echo: <text>`.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { FakeHarness } from '@agents-io/testkit';
@@ -44,6 +44,14 @@ await serveHarness((init) => {
       t.emit({ t: 'text.snapshot', text: `blobs: ${seen.join(' | ')}`, final: true }, { audience: 'answer' });
     } else if (text.startsWith('long')) {
       await new Promise((_, reject) => t.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    } else if (text.startsWith('tick ')) {
+      // `tick <count> <ms>`: one completed item every <ms>, then the answer (a turn that takes a while and keeps talking).
+      const [, count, ms] = text.split(' ').map(Number);
+      for (let i = 1; i <= count; i++) {
+        await new Promise((r) => setTimeout(r, ms));
+        t.emit({ t: 'item.completed', item: { itemId: `tick-${i}`, type: 'tool', title: `tick ${i}`, status: 'completed' } });
+      }
+      t.emit({ t: 'text.snapshot', text: `ticked ${count}`, final: true }, { audience: 'answer' });
     } else if (text === 'die') {
       setTimeout(() => process.exit(3), 20);
       await new Promise(() => {});

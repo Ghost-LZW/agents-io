@@ -147,8 +147,8 @@ see `docs/E2E.md` §0). New:
   (`scripts/boundaries.json` role `plugin`) and it is loaded only through such an entry. An
   out-of-tree frontend plugin, built in its own repository against `@agents-io/protocol`, is
   loaded the same way.
-- **Harness instances** (`harnesses.<name>`, `use`: `claude-code`, `codex`, `bridge`, `acp` or
-  `module`; see `docs/E2E.md` §0). `claude-code`, `codex`, `bridge` and `acp` are the harness kinds the
+- **Harness instances** (`harnesses.<name>`, `use`: `claude-code`, `codex`, `bridge`, `acp`,
+  `remote` or `module`; see `docs/E2E.md` §0). `claude-code`, `codex`, `bridge`, `acp` and `remote` are the harness kinds the
   daemon's composition root registers (`src/bundle.ts`): each is a `HarnessModule`
   (`@agents-io/protocol`, `harness-module.ts`) in its own package (`harness/*/src/module.ts`)
   that owns its keys, its section of the older `harness` block, its default model and
@@ -664,6 +664,42 @@ host side: `docs/HOSTS.md` §4.2.
   `GET /api/status` shows `externalMcp: { url, clients }` while it listens, and its `modules` entry.
   A bad client token or token file fails the start; a port that is taken is logged, not fatal.
 
+## Executors: a harness on another machine (`remote`)
+
+A session's harness can run on another machine (design: `docs/design/host-executor/`). On the
+host, turn the listener on and name the machine in a `remote` instance:
+
+```json
+"executors": {},
+"harnesses": { "claude-box": { "use": "remote", "machine": "box-a", "target": "claude", "remoteCwd": "~/work" } }
+```
+
+`executors` listens on `0.0.0.0:7443` by default (`listen: { host, port }`); invite links point at
+`http://<hostname>:<port>` unless `publicUrl` names another address (a reverse proxy, TLS).
+A `remote` instance takes `machine` (the name it was invited as), `target` (a harness of that
+machine's executor config) and `remoteCwd`; `cwd`, `env`, `options` and `profiles` are refused:
+they belong in the executor config on that machine. Then:
+
+```sh
+aio executor invite box-a        # prints a link; on box-a: aio-exec join '<link>'
+aio executor approve box-a       # once box-a waits (aio executor list shows it)
+```
+
+`aio executor reject <name>` turns a waiting join away (the same link works for the right
+machine); `aio executor list` shows each machine, connected or away. Without the `executors`
+section a `remote` instance refuses to open. Not yet: approval cards, revocation, TLS on the
+listener, and a queue for a machine that is away (its turns wait for it).
+
+What changed for embedders with executors (2026-12-04): a fifth built-in harness kind, `remote`
+(`@agents-io/harness-remote`), and a built-in feature module, `executors` (off unless its section
+is in the config); `builtinHarnesses.kinds` ends with `remote`.
+New in `@agents-io/protocol`: `HarnessModule.needsKernel` and `HarnessModuleInit.kernel`
+(`HarnessKernel { db, events }`, for registered kinds only), `HarnessAdapter.dispatch: "durable"`,
+`HarnessSession.prepareTurn`, `HarnessEvent.src`, `item.completed.truncated`, the executor link's
+frames (`exec-wire.ts`) and `keyfile.ts` (`writePrivateFile`, `readPrivateFile`,
+`ensurePrivateDir`). The instance wrapper forwards `dispatch`. Nothing changes for a deployment
+without a `remote` instance.
+
 ## North projections: sessions as ACP agents and AG-UI streams (core-slimming G9)
 
 Off unless configured. Two built-in feature modules let a standard front end open any session:
@@ -839,7 +875,7 @@ A feature of the daemon can be a module: a `ModuleManifest` (`@agents-io/protoco
 `builtinModules`, origin `builtin`; so far the topic titles, `topic-title`, the watch, schedule,
 live and topic tools, `tools.watch`, `tools.schedules`, `tools.live`, `tools.topics`, the stranger approval, `strangers`, the
 presets, `presets`, the owner's run-config chat commands, `owner-commands`, the north projections,
-`acp-server` and `ag-ui`, and the external MCP endpoint, `external-mcp`). A third
+`acp-server` and `ag-ui`, the executors listener, `executors`, and the external MCP endpoint, `external-mcp`). A third
 party's module has the same shape (origin `module`): an embedder registers it in its own
 registry, and the bundled `aio` loads one from the config file's `modules` entries (each imported
 at `aio serve`'s start, before the config is resolved: `loadConfigModules`; registered after the

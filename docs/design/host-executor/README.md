@@ -5,13 +5,12 @@
 > owner's direction of 2026-12-04 (function and ease of use before security: invite link, one approve
 > tap, a plain machine token; the key handshake moved to "Optional later hardening", §4.10), then
 > corrected after a review of that revision (see the second entry of "Review notes").
-> Not implemented. Started: the protocol types of the first increment exist in part, uncommitted
-> (`packages/protocol/src/exec-wire.ts`, and the seams `dispatch:"durable"`, `prepareTurn`,
-> `HarnessEvent.src`, `item.completed.truncated`; §12.3). Written against the code at the start of
-> phase 2; every `file:line` below was read then. The core packages
-> (`packages/{protocol,session,kernel,host-mcp}`, `harness/*`) are unchanged on `feat/module-seams`,
-> from which the implementation branch is cut. Nothing was run. The new invariant group is **HX**
-> (EX is taken: explain).
+> Implemented: the first increment (§12.3 (1)), 2026-12-04: `packages/protocol/src/exec-wire.ts`,
+> `harness/remote` (the host side: kind `remote`, feature module `executors`), `packages/executor`
+> (`aio-exec`), the lane seams, proven by `packages/executor/test/two-process.e2e.test.ts`. Not yet:
+> items (2)-(7) of §12.3. The design text below was written against the code at the start of phase
+> 2; every `file:line` was read then. Invariants: **HX-1..HX-8** in `docs/INVARIANTS.md` (EX is
+> taken: explain).
 
 ## 0. Requirements and where they are met
 
@@ -103,20 +102,20 @@ Conclusion: the interface is ready; the transport, identity, durability (sequenc
 | `machineId` | host, at invite: `m_` + 20 base32 characters (100 random bits) | (tenant, host) | names the machine to one host; kept across a re-join (§4.6); the first part of its token (§4.2). Two hosts or tenants see unrelated ids and tokens |
 | `name` | owner, at invite (never from the executor) | host, unique per tenant | config key, e.g. `box-a` |
 | `hostId` | host, once per host (tenant): `h_` + 16 random base32 characters, persisted | tenant | which host (tenant) a link and a binding belong to; in the join answer and in `welcome`; names the executor's per-host state directory |
-| `jid` | executor, random 128-bit when its journal is created | executor | detects a wiped or reinstalled executor state |
-| `instanceId` | executor, random per process start | process | detects two processes on one token |
+| `jid` | executor, when its journal is created: `j_` + 26 base32 characters (130 random bits) | executor | detects a wiped or reinstalled executor state |
+| `instanceId` | executor, per process start: `i_` + 26 base32 characters | process | detects two processes on one token |
 | `hostEpoch` | host, +1 per daemon start, persisted | host | fences a stale host process (§4.4) |
 | `linkEpoch` | host, +1 per authenticated link per machine | link | only the newest link of a machine is live |
 | `bid` | host, at the first open of a (session, instance) on a machine: `b_` + 128 random bits | binding lineage | stable across lane generations and host restarts; opaque (session keys do not reach the executor); bound on the host to one (tenant, `machineId`) (HX-auth, §5.1) |
 | `gen` | lane (`lane.ts:1501`) | host binding | the existing fence |
-| `esid` | executor, per harness open | compute binding | a rebuild (new harness process) gets a new `esid`, announced as a class-A `session.bound` event (§6.3) |
+| `esid` | executor, per harness open: `e_` + 26 base32 characters | compute binding | a rebuild (new harness process) gets a new `esid`, announced as a class-A `session.bound` event (§6.3) |
 | `x` | executor, per `bid` within one `jid`, from 1, gapless over durable events | event | executor sequence; acked cumulatively |
 | `n` | host, per `bid`, +1 when an outbox row is inserted | command | command order and compaction floor (§5.3); no clocks |
 | `cid` | host, deterministic (§5.3) | command | idempotency key |
 | `syncN` | host, per machine, +1 at every SYNC, persisted | executor journal | detects a rolled-back executor journal (§7.1) |
 | `turnId` | lane (unchanged) | turn | never reused; a person's rerun is a new turn |
 
-Encodings: base32 is RFC 4648, lowercase, no padding (`hostId`, `machineId`, invite code); binary in JSON and the token's secret are base64url without padding.
+Encodings: base32 is RFC 4648, lowercase, no padding (`hostId`, `machineId`, `jid`, `instanceId`, `esid`, `bid`, invite code); binary in JSON and the token's secret are base64url without padding. The host checks every id against its pattern (`exec-wire.ts`; `jid`, `instanceId`, `esid`: `^[jie]_[a-z2-7]{26}$`): an executor that mints them otherwise is refused at `hello` (4400).
 
 ### 2.3 State ownership
 
@@ -178,13 +177,17 @@ The owner's direction (2026-12-04): function and ease of use come first, an inte
    ```
 
    The link carries the host's address (`publicUrl`) and a one-time invite code (`aioi_` + 128 random bits, base32). The host stores only the code's SHA-256, with the name. The console and display plugins can offer the same link (as text or a QR code).
-2. **Join (executor).** `aio-exec join <link>` posts `{joinNonce, hostname, os, exec:{version}, harnesses:[names]}` to the link. `joinNonce` is 128 random bits the executor keeps at `<state>/joins/<sha256(code)>` until it has its token (keyed by the code because `hostId` is not known before the first answer); running `join` again with the same link reuses it, so a re-run continues the same join. The host binds the invite to the first `joinNonce` it sees, records the machine `pending` with the hostname and the peer address, and answers `202 {machineId, hostId, state:"pending"}`. The executor long-polls the same request (60 s per poll) until it is approved. Join is one outbound HTTP request from the executor to the host, also for a machine that later uses the direct inbound connection (§4.3).
+2. **Join (executor).** `aio-exec join <link>` posts `{joinNonce, hostname, os, exec:{version}, harnesses:[names]}` to the link. `joinNonce` is 128 random bits (22 base64url characters, `^[A-Za-z0-9_-]{22}$`) the executor keeps at `<state>/joins/<sha256(code)>` until it has its token (keyed by the code because `hostId` is not known before the first answer); running `join` again with the same link reuses it, so a re-run continues the same join. The host binds the invite to the first `joinNonce` it sees, records the machine `pending` with the hostname and the peer address, and answers `202 {machineId, hostId, state:"pending", name}`. The executor long-polls the same request (50 s per poll, under a reverse proxy's usual 60 s idle timeout) until it is approved. Join is one outbound HTTP request from the executor to the host, also for a machine that later uses the direct inbound connection (§4.3).
 3. **Approve (owner, one tap).** The pending machine shows with its name, hostname and address in `aio executor list`, in the console, and as a card with **Approve** and **Reject** buttons on the owner's route. `aio executor approve box-a` / `reject box-a`, the console buttons and the card's buttons call the same host commands. Approvals and rejections are audited with who answered.
    - **The card.** The `executors` module sends `ctx.send(ctx.ownerRoute(), RenderedMessage{text, actions:[{id:"executors:approve:<machineId>", label:"Approve", style:"primary"}, {id:"executors:reject:<machineId>", label:"Reject", style:"danger"}]}, {operationId:"executors:pending:<machineId>", sessionKey: <the owner's session key>})` (`packages/protocol/src/module.ts:1040`, `:1062-1064`), so it is sent once per pending machine, and registers `ModuleHooks.onAction{prefix:"executors:"}` (`module.ts:320`), the same pattern as the stranger cards (`aio:stranger:`). The handler acts only when the click's `origin` is one of `ctx.owner().principals`. Every channel or display plugin that renders `actions` shows the buttons with no plugin work. With no owner route, the CLI and console remain.
    - **Reject** clears the pending join (nonce, hostname, address) and the invite goes back to unused, so the same link works for the right machine; the rejected executor's polls get `403 rejected`.
 4. **Token.** The executor's next poll gets `200 {machineId, hostId, wsUrl, token, dialToken}`. The host mints the tokens at that moment and keeps only the machine token's hash; if the answer is lost, the next poll with the same `joinNonce` gets fresh tokens that replace the previous ones. The executor writes the token first (§4.2) and the dial token's SHA-256 to `<state>/hosts/<hostId>/dial.sha256`, then deletes the `joinNonce` file: a token on disk wins, and an executor that has one never polls again (`join` with the same link prints "already joined box-a" and runs). Then it writes its starter config (§4.7) and starts serving (`aio-exec join` goes on as `aio-exec run` unless `--no-run`; `aio-exec install-service` writes the launchd or systemd unit). The invite is used up at the first connection authenticated with the delivered token.
 
-**Join answers:** `202` pending; `200` the tokens; `404` unknown code; `409 code_used` (another `joinNonce` holds the invite, or it is used up); `410 expired`; `403 rejected`.
+**Join answers:** `202` pending; `200` the tokens; `404 unknown_code`; `409 code_used` (another `joinNonce` holds the invite, or it is used up); `410 expired`; `403 rejected`; `400` a body that is not a join request. A refusal's body is `{"error":{"code","message"}}`. The executor asks again after a `5xx`. The dial token is `aiod_` + 43 base64url characters (256 random bits); the executor keeps only its SHA-256.
+
+**Upgrade answers** (`GET /executor` with `Authorization: Bearer <token>` and subprotocol `aio-exec.1`): `401` wrong or unknown token, `403` revoked, `429` too many failures from one address (10 a minute) or more than 4 upgrades at once, `400` no subprotocol, `404` another path, `503` the host serves no executors (`epoch_conflict`, §4.4); a link closed for that reason gets close code 1013.
+
+Approve and `aio executor list` find the waiting join among all of a machine's open invites, so a machine that used the first of two links is still the one approved. A rejected `join` drops its nonce: running it again is a new join the owner can approve.
 
 **Expiry.** An invite, used or pending, expires 7 days after it was made: polls get `410 expired` and approval is refused ("the invite expired; run `aio executor invite box-a` again"). Inviting the same name again reuses the name and its `machineId`.
 
@@ -339,14 +342,15 @@ None of this is needed for phase 2, and the wire leaves room for each (`welcome.
  "defaults":{"cwd":"~/work"},
  "buffer":{"state":"ok","unackedBytes":1048576},
  "bindings":[
-   {"bid":"b_51…","esid":"e_9…","gen":7,"lastX":1312,"he":41,"nativeId":"3f2c…","floorN":12,"maxN":19,
+   {"bid":"b_51…","esid":"e_9…","gen":7,"lastX":1312,"ackX":1290,"he":41,"nativeId":"3f2c…","floorN":12,"maxN":19,
     "turns":[{"turnId":"turn_7a","n":18,"state":"running"}],"openRequests":["req_12"]},
-   {"bid":"b_77…","esid":"e_2…","gen":3,"lastX":40,"floorN":4,"maxN":4,"turns":[]}]}
+   {"bid":"b_77…","esid":"e_2…","gen":3,"lastX":40,"ackX":40,"floorN":4,"maxN":4,"turns":[]}]}
 ```
 
-- `syncN`: the last value the host wrote into this journal at a SYNC (§7.1); a value lower than the host's record means the journal was rolled back.
+- `syncN`: the last value the host wrote into this journal at a SYNC (§7.1). The host stores `hello.syncN + 1` before it sends `resume`, so a `resume` lost on the way leaves the executor one behind; only a value lower than that (below the last one the executor itself reported) means the journal was rolled back.
+- `ackX`: the journal holds no event at or below it (the last `ack` it kept): a replay can start no lower than `ackX + 1`. A host that finds the journal rolled back starts its cursor there, so the replay has no hole.
 - `floorN`: every command of the binding with `n ≤ floorN` was compacted (only after the host's `rack` covered it); `maxN`: the highest `n` the journal has seen. A command with `floorN < n` that the journal does not know provably never reached it. No clocks are compared.
-- `turns` lists every turn of the binding the journal knows with `n > floorN`, with state `intent-inflight | intent-orphaned | accepted | running | completed | lost`. `intent-inflight`: this process journaled the intent and is still inside the harness call (its result follows on this link); `intent-orphaned`: the intent was written by an earlier process, so the executor has already settled it `ambiguous executor_restarted` (§7.2).
+- `turns` lists every turn of the binding the journal knows with `n > floorN` that is still open or whose result the host has not racked (so `hello` stays small), with state `intent-inflight | intent-orphaned | accepted | running | completed | lost`. `intent-inflight`: this process journaled the intent and is still inside the harness call (its result follows on this link); `intent-orphaned`: the intent was written by an earlier process, so the executor has already settled it `ambiguous executor_restarted` (§7.2).
 - The host caches `inventory` so `RemoteHarness.probe()` answers while the machine is away. `{"t":"inventory","inventory":[…]}` is resent whenever it changes.
 
 `resume`, the host's answer:
@@ -815,7 +819,8 @@ This amends RS-6 for remote-pinned sessions only (Q2, adopted: function first).
 | `HarnessEvent.src?: string`; `item.completed.truncated?: true` | `events.ts:330` | cursor in the log row (§6.3); `emitHarness` already carries it (`lane.ts:1031-1039`); closing items a gap cut (§6.5) |
 | `HarnessAdapter.availability?` | `harness.ts:125`; `pump` `lane.ts:1552` | the away gate (§9.3) |
 | `HarnessAdapter.keepsQueue?: true`, `Lane.restoreQueued()`, `detach` skips `rejectQueue` for it | `gateway.ts:4196-4202`; `lane.ts:897`, `:916-926`, `:2126-2137` | inputs survive a host restart, graceful or not, with their attempt counts (§9.4, §7.3) |
-| Kernel handoff to a harness kind: `HarnessModuleInit.kernel?` (db and records) for kinds that declare `needsKernel`, usable from `setup`; the `module.ts:539` late-binding note amended to say `db` is usable from `setup` | `harness-module.ts:66-73`; `harness.ts:330-345`; `module.ts:539` | `RemoteHarness` reaches the executors tables without a module-level singleton; adoption (`gateway.ts:1220`) runs before `modules.start` (`:1230`); tables are created lazily on first use |
+| Kernel handoff to a harness kind: `HarnessModuleInit.kernel?: HarnessKernel {db, events}` (the log's database and a synchronous read of a session's log) for registered kinds that declare `needsKernel` | `harness-module.ts`; `gateway.ts` `buildHarness` | `RemoteHarness` reaches the executors tables without a module-level singleton and reads the log for the turn fence and the cursor; tables are created lazily on first use, so `module.ts:539` stays as it is. As built: `{db, events}`, not `{db, records}`: the fence and the cursor read the log synchronously |
+| `WrappedHarness.dispatch` forwards the adapter's `dispatch` | `gateway.ts` `WrappedHarness` | without it the instance wrapper hid `'durable'` from the lane |
 | `control resume_interrupted` | `lane.ts:1083-1084` | person-initiated continue (§8.4) |
 | `SessionLaunch.machine?` | `packages/protocol/src/host.ts:155` | caller placement (§9.2) |
 
@@ -825,7 +830,7 @@ Docs: invariants **HX-1..HX-n** in `docs/INVARIANTS.md` (the link's machine is t
 
 Goal: prove the protocol end to end with two processes on one machine, with nothing that needs a build and one targeted test file that runs from source.
 
-Already there, uncommitted in `packages/protocol`: `exec-wire.ts` in part (the old handshake frames `challenge`/`auth`/`welcome`/`denied`, `hello`/`resume`, acks, `ev`, `res`, the commands `open`, `startTurn`, `interrupt`, `close`, the refused-field list, error codes, `cid`/`src` helpers; no `ping`/`pong`/`bye` yet), and the seam types `HarnessAdapter.dispatch: "durable"`, `HarnessSession.prepareTurn`, `HarnessEvent.src` and `item.completed.truncated` (`harness.ts`, `events.ts`).
+Status (2026-12-04): items 1-5 and the proof below are done. Deviations, each for a reason stated where it is built: the epoch lives in its own table (`module_executors_host`) for a one-statement compare-and-set; `esid` goes in `open` only (a resent `startTurn` after an executor restart would otherwise be `stale_binding`); an event hole closes the link (the executor replays from the cursor on the next one); a harness that exits by itself ends its open turn `ambiguous harness_closed` before its `closed` event; a `startTurn` row whose turn the log settled before the executor got it is `abandoned`, never sent; case 3 is proven by dropping the command on the way (no crash-point hook in production code), case 2 is not covered yet.
 
 1. **Protocol frames.** Adjust `exec-wire.ts` to §3-§5:
    - Remove the handshake: `challenge`, `auth`, `denied`, the MAC envelope, `cbMode`, the `B32Bytes` and `Sig` helpers, `EXEC_LIMITS.preAuthMaxFrame`, `EXEC_CLOSE.authFailed` (4401; now HTTP 401 at the upgrade), and `EXEC_PATH_PREFIX` with its `/executor/<hostKeyId>` comment (the path is `/executor`).
