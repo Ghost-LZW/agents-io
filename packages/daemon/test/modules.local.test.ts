@@ -153,7 +153,7 @@ describe('the module registry', () => {
     expect(bad({ commands: [{ name: 'probe', aliases: ['Probe'], help: '/probe' }] })).toThrow('module probe: commands: /probe: alias "Probe" is not a command name');
     expect(bad({ commands: [{ name: 'probe', aliases: 'p' as never, help: '/probe' }] })).toThrow('module probe: commands: /probe: aliases must be an array of command names');
     expect(bad({ commands: [{ name: 'probe', aliases: ['probe'], help: '/probe' }] })).toThrow("module probe: command /probe is also module probe's");
-    expect(bad({ commands: [{ name: 'probe', help: '/probe', helpBefore: 'model' }] })).toThrow('module probe: commands: /probe: helpBefore "model" is not a kernel command (help, status, stop, steer, answer, new, topics, switch, tui)');
+    expect(bad({ commands: [{ name: 'probe', help: '/probe', helpBefore: 'model' }] })).toThrow('module probe: commands: /probe: helpBefore "model" is not a kernel command (help, status, stop, steer, answer, new, topics, switch, tui, run, waits)');
     expect(bad({ features: ['session.launch'] })).toThrow('module probe: feature "session.launch" is the kernel\'s');
     expect(bad({ features: ['backends'] })).toThrow('module probe: feature "backends" is the kernel\'s');
     // The names a hello gives for the key levels (PB-7) are the kernel's too, though neither is in FEATURES.
