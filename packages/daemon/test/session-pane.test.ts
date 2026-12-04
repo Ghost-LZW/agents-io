@@ -107,6 +107,8 @@ describe('session.create with pane', () => {
     const c = await w.client();
     expect(await c.features()).toContain('session.pane');
     expect(FEATURES).toContain('session.pane');
+    // A plugin reads the same list (KernelContext.features), to say a feature to its own clients only when it is here.
+    expect(box.kernel().features()).toEqual(await c.features());
     const r = await frame(c, { type: 'session.create', opId: 'p-1', machine: 'box-a', cwd: '~/src/app', model: 'id:claude-fast-1', title: 'Fix the README', pane: true, input: hi });
     const a = r.value as SessionCreateAnswer;
     expect(errors(SessionCreateAnswer, a)).toEqual([]);

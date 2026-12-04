@@ -1046,6 +1046,8 @@ export interface KernelBackend {
   placementOf(sessionKey: string): Placement | undefined;
   /** `KernelContext.placement.machines`: the `machines` frame's answer. */
   machines(): PlacementMachine[];
+  /** `KernelContext.features`: what `host.hello` would list now. */
+  features(): string[];
   /** `KernelContext.sessions.create`: the `session.create` frame, as `origin`. */
   createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.models.list`: the `models` frame's answer. */
@@ -1228,6 +1230,7 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
       machines: () => live().machines(),
     },
+    features: () => live().features(),
     status: () => live().status(),
     stopping: () => live().stopping(),
     // Asked, never set (a module cannot change what the lanes decide with): a frozen view, the same while the policy object is.

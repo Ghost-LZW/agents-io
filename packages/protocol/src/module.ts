@@ -875,6 +875,12 @@ export interface KernelContext {
     of(sessionKey: string): Placement | undefined;
     machines(): PlacementMachine[];
   };
+  /**
+   * The features this daemon speaks now, as `host.hello` and `client.features` list them (the
+   * kernel's, then the running modules'): a plugin that relays a feature to its own clients says it
+   * only when it is here. Absent from a daemon before it (a plugin then treats it as none).
+   */
+  features(): string[];
   /** The daemon's status, as `GET /api/status` shows it. */
   status(): AdminStatus;
   /** The daemon is stopping: start no new work (the module's `stop` comes next). */
