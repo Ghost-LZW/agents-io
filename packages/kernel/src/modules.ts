@@ -1287,7 +1287,11 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       connected: () => live().hostConnected(),
       answers: (hook) => live().hostAnswers(hook),
       heldBy: (hook) => live().hostHeldBy(hook),
-      external: (args) => live().hostExternal(args),
+      external: async (args) => {
+        // A module names only itself as where a client came in: the host is never told another module's id on its word.
+        if (args?.endpoint !== undefined && args.endpoint !== id) throw new Error(`module ${id}: host.external: endpoint must be the module's own id (or absent)`);
+        return live().hostExternal(args);
+      },
       isToken: (token) => live().isHostToken(token),
     },
   };
