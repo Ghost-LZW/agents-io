@@ -1,0 +1,275 @@
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+import { EXEC_CLOSE, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
+import { ExecutorHost } from '../src/host.js';
+import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
+
+/*
+ * The host's side of its executors without sockets (docs/design/host-executor §4.4, §5.1, §6.3,
+ * §7.1): `hostEpoch`, the binding ownership check, the outbox and its SYNC table, acks from the
+ * log's committed `src`.
+ */
+
+const KEY = 'chat:1';
+
+/** An enrolled machine with one pinned session and a link object. */
+async function machine(h = newHost(), name = 'box-a', key = KEY) {
+  const { machineId } = await enrolled(h.host, name, name.padEnd(22, 'n').slice(0, 22));
+  const m = h.host.machine(name)!;
+  const row = h.host.pin(key, 'claude-a', m);
+  return { ...h, machineId, m, bid: row.bid, link: new FakeLink(h.host, machineId) };
+}
+
+const rows = (db: DatabaseSync, bid: string) => db.prepare('SELECT n, cid, op, state FROM module_executors_outbox WHERE bid = ? ORDER BY n').all(bid) as { n: number; cid: string; op: string; state: string }[];
+const ev = (bid: string, x: number, body: ExecEv['e']['body'], turnId?: string): ExecEv => ({
+  t: 'ev',
+  bid,
+  esid: `e_${'e'.repeat(26)}`,
+  gen: 1,
+  x,
+  e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', ...(turnId ? { turnId } : {}), body },
+});
+
+describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
+  it('raises hostEpoch by one per start; a stale process stops serving, a restored one raises above what the executor saw', () => {
+    const file = join(tmp(), 'log.db');
+    const older = ExecutorHost.of(new DatabaseSync(file));
+    const newer = ExecutorHost.of(new DatabaseSync(file));
+    expect([older.hostEpoch, newer.hostEpoch]).toEqual([1, 2]);
+    expect(newer.hostId).toBe(older.hostId);
+    // The older process hears `stale_host_epoch`: the stored epoch is a newer process's, so it stops and never raises.
+    older.staleEpoch(2);
+    expect(older.conflict).toMatch(/epoch_conflict/);
+    expect(older.hostEpoch).toBe(1);
+    // The newest process whose stored epoch is its own (restored from a backup) raises above `seen`.
+    newer.staleEpoch(9);
+    expect(newer.conflict).toBeUndefined();
+    expect(newer.hostEpoch).toBe(10);
+    expect(ExecutorHost.of(new DatabaseSync(file)).hostEpoch).toBe(11);
+  });
+
+  it('pins a session to its first machine: another machine for the same session and instance is machine_mismatch', async () => {
+    const a = await machine();
+    await enrolled(a.host, 'box-b', 'b'.repeat(22));
+    expect(a.host.pin(KEY, 'claude-a', a.host.machine('box-a')!).bid).toBe(a.bid);
+    expect(() => a.host.pin(KEY, 'claude-a', a.host.machine('box-b')!)).toThrow(/runs on machine box-a, not box-b/);
+    // Another instance of the same session is its own binding.
+    expect(a.host.pin(KEY, 'codex-b', a.host.machine('box-b')!).bid).not.toBe(a.bid);
+  });
+
+  it('checks every binding an executor names against its link: another machine\'s closes the link before anything changes, an unknown one is told to close #HX-3', async () => {
+    const a = await machine();
+    const { machineId: other } = await enrolled(a.host, 'box-b', 'b'.repeat(22));
+    a.host.enqueue(a.bid, 'open', execCid.open(a.bid, 1, 1), { gen: 1, harness: 'claude', run: { harness: 'x', model: 'm', profile: 'default' } });
+    const b = new FakeLink(a.host, other);
+    const turns = [{ turnId: 't1', n: 1, state: 'running' as const }];
+    expect(b.connect(hello({ bindings: [{ bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 5, ackX: 0, he: 1, floorN: 0, maxN: 1, turns }] }))).toBeUndefined();
+    expect(b.closed).toEqual({ code: EXEC_CLOSE.protocol, reason: 'bid_mismatch' });
+    expect(a.audits.filter((x) => x.what === 'bid_mismatch')).toEqual([{ machineId: other, what: 'bid_mismatch', data: { bid: a.bid } }]);
+    expect(rows(a.db, a.bid)).toEqual([{ n: 1, cid: execCid.open(a.bid, 1, 1), op: 'open', state: 'queued' }]);
+    expect(a.db.prepare('SELECT * FROM module_executors_cursors').all()).toEqual([]);
+
+    // A binding the host does not have at all: `close` in resume, the link stays.
+    const unknown = `b_${'u'.repeat(26)}`;
+    const r = a.link.connect(hello({ bindings: [{ bid: unknown, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 3, ackX: 0, he: 1, floorN: 0, maxN: 1, turns: [] }] }));
+    expect(r).toMatchObject({ t: 'resume', bindings: { [unknown]: 'close' }, jidKnown: true, syncN: 1 });
+    expect(a.link.closed).toBeUndefined();
+    // Its frames are dropped; another machine's binding in an event closes the link.
+    a.host.event(a.link, ev(unknown, 1, { t: 'notice', code: 'other', message: 'x' }));
+    expect(a.link.closed).toBeUndefined();
+    const c = new FakeLink(a.host, other);
+    c.connect(hello());
+    a.host.event(c, ev(a.bid, 1, { t: 'notice', code: 'other', message: 'x' }));
+    expect(c.closed).toEqual({ code: EXEC_CLOSE.protocol, reason: 'bid_mismatch' });
+  });
+
+  it('numbers commands per binding, records each cid once, sends them in n order once live, records answers and racks them', async () => {
+    const a = await machine();
+    const run = { harness: 'claude-a', model: 'm', profile: 'default' };
+    a.host.enqueue(a.bid, 'open', execCid.open(a.bid, 1, 1), { gen: 1, harness: 'claude', run });
+    a.host.enqueue(a.bid, 'startTurn', execCid.startTurn('t1'), { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.host.enqueue(a.bid, 'startTurn', execCid.startTurn('t1'), { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.host.pump();
+    await Promise.resolve();
+    expect(rows(a.db, a.bid).map((r) => [r.n, r.op, r.state])).toEqual([
+      [1, 'open', 'queued'],
+      [2, 'startTurn', 'queued'],
+    ]);
+    a.link.connect(hello());
+    a.host.pump();
+    await Promise.resolve();
+    expect(a.link.frames('cmd').map((c) => [c.n, c.cid, c.he])).toEqual([
+      [1, execCid.open(a.bid, 1, 1), a.host.hostEpoch],
+      [2, 't:t1', a.host.hostEpoch],
+    ]);
+    const esid = `e_${'s'.repeat(26)}`;
+    a.host.answer(a.link, { t: 'res', cid: execCid.open(a.bid, 1, 1), ok: true, value: { esid, mode: 'opened', nativeId: 'n-1' } });
+    a.host.flush();
+    expect(a.link.frames('rack').at(-1)).toEqual({ t: 'rack', r: { [a.bid]: 1 } });
+    expect(a.db.prepare('SELECT esid, native_id FROM module_executors_sessions WHERE bid = ?').get(a.bid)).toEqual({ esid, native_id: 'n-1' });
+    a.host.answer(a.link, { t: 'res', cid: 't:t1', ok: true, value: { state: 'accepted' } });
+    a.host.flush();
+    expect(a.link.frames('rack').at(-1)).toEqual({ t: 'rack', r: { [a.bid]: 2 } });
+    expect(rows(a.db, a.bid).map((r) => r.state)).toEqual(['done', 'accepted']);
+    // A replayed copy of an answer changes nothing.
+    a.host.answer(a.link, { t: 'res', cid: 't:t1', ok: true, value: { state: 'accepted' }, replayed: true });
+    expect(rows(a.db, a.bid).map((r) => r.state)).toEqual(['done', 'accepted']);
+  });
+
+  it('ends a refused startTurn failed and an unknown one ambiguous, through the binding\'s stream #HX-8', async () => {
+    const a = await machine();
+    a.host.enqueue(a.bid, 'startTurn', 't:t1', { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.host.enqueue(a.bid, 'startTurn', 't:t2', { gen: 1, turnId: 't2', inputs: [] }, 't2');
+    a.link.connect(hello());
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: 't:t1', ok: false, error: { code: 'busy', message: 'a turn runs', retryable: true } });
+    a.host.answer(a.link, { t: 'res', cid: 't:t2', ok: true, value: { state: 'unknown' } });
+    const q = a.host.route(a.bid)!.queue.map((i) => ('own' in i ? i.own.body : undefined));
+    expect(q).toEqual([
+      { t: 'turn.completed', turnId: 't1', status: 'failed', error: { code: 'busy', retryable: true, message: 'a turn runs' } },
+      { t: 'turn.completed', turnId: 't2', status: 'ambiguous', error: { code: 'executor_restarted', retryable: false, message: expect.any(String) } },
+    ]);
+    expect(rows(a.db, a.bid).map((r) => r.state)).toEqual(['failed', 'lost']);
+  });
+
+  it('SYNC on the same journal: resends what provably never arrived, waits for what the replay settles, never reruns at or below floorN #HX-5', async () => {
+    const a = await machine();
+    for (const t of ['t1', 't2', 't3', 't4']) a.host.enqueue(a.bid, 'startTurn', `t:${t}`, { gen: 1, turnId: t, inputs: [] }, t);
+    a.link.connect(hello());
+    a.host.pump();
+    await Promise.resolve();
+    expect(rows(a.db, a.bid).every((r) => r.state === 'sent')).toBe(true);
+    a.link.close(1006, 'dropped');
+
+    const again = new FakeLink(a.host, a.machineId);
+    const b = { bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 0, ackX: 0, he: 1, floorN: 1, maxN: 3 };
+    const r = again.connect(hello({ syncN: 1, bindings: [{ ...b, turns: [{ turnId: 't2', n: 2, state: 'intent-orphaned' }, { turnId: 't3', n: 3, state: 'intent-inflight' }] }] }));
+    expect(r).toMatchObject({ jidKnown: true, syncN: 2, acks: { [a.bid]: 0 }, racks: { [a.bid]: 1 }, bindings: { [a.bid]: 'keep' } });
+    // t1: n ≤ floorN with no record → unknown, never resent. t2: orphaned → its replay ends it. t3: in flight → resent. t4: never received → resent.
+    expect(rows(a.db, a.bid).map((x) => [x.cid, x.state])).toEqual([
+      ['t:t1', 'lost'],
+      ['t:t2', 'accepted'],
+      ['t:t3', 'sent'],
+      ['t:t4', 'sent'],
+    ]);
+    expect(again.frames('cmd').map((c) => c.cid)).toEqual(['t:t3', 't:t4']);
+    expect(again.sent.findIndex((f) => f.t === 'resume')).toBeLessThan(again.sent.findIndex((f) => f.t === 'cmd'));
+    const q = a.host.route(a.bid)!.queue.map((i) => ('own' in i ? i.own.body : undefined));
+    expect(q).toEqual([{ t: 'turn.completed', turnId: 't1', status: 'ambiguous', error: { code: 'executor_reset', retryable: false, message: expect.any(String) } }]);
+  });
+
+  it('SYNC with another journal (wiped or reinstalled): what was in flight is ambiguous executor_reset, nothing is resent, the cursor starts over #HX-5', async () => {
+    const a = await machine();
+    a.host.enqueue(a.bid, 'startTurn', 't:t1', { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.link.connect(hello());
+    a.host.pump();
+    await Promise.resolve();
+    a.link.close(1006, 'dropped');
+    const again = new FakeLink(a.host, a.machineId);
+    const r = again.connect(hello({ jid: JID2 }));
+    expect(r).toMatchObject({ jidKnown: false });
+    expect(again.frames('cmd')).toEqual([]);
+    expect(rows(a.db, a.bid).map((x) => x.state)).toEqual(['lost']);
+    expect(a.db.prepare('SELECT jid, applied_x FROM module_executors_cursors WHERE bid = ?').get(a.bid)).toEqual({ jid: JID2, applied_x: 0 });
+    expect(a.host.route(a.bid)!.queue[0]).toMatchObject({ own: { body: { t: 'turn.completed', status: 'ambiguous', error: { code: 'executor_reset' } } } });
+  });
+
+  it('acks up to the highest x whose log row is committed; duplicates are acked and dropped; a hole resets the link; the cursor survives a restart #HX-7', async () => {
+    const file = join(tmp(), 'log.db');
+    const log = new FakeLog();
+    const a = await machine(newHost({ file, log }));
+    a.link.connect(hello());
+    const route = a.host.route(a.bid)!;
+    const body = (i: number) => ({ t: 'notice' as const, code: 'other' as const, message: `n${i}` });
+    for (const x of [1, 2, 3]) a.host.event(a.link, ev(a.bid, x, body(x)));
+    expect(route.queue).toHaveLength(3);
+    // The lane handled 1 and 2 (their rows carry `src`); 3 was pulled, not yet written.
+    log.append(KEY, { ...ev(a.bid, 1, body(1)).e, src: execSrc(JID, a.bid, 1) });
+    log.append(KEY, { ...ev(a.bid, 2, body(2)).e, src: execSrc(JID, a.bid, 2) });
+    a.host.handled(a.bid);
+    a.host.flush();
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 2 } });
+    // The proxy dropped 3 (never logged): it counts once everything below it is applied.
+    a.host.droppedX(a.bid, 3);
+    a.host.flush();
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 3 } });
+    // A duplicate is acked again and not queued.
+    route.queue.length = 0;
+    a.host.event(a.link, ev(a.bid, 2, body(2)));
+    a.host.flush();
+    expect(route.queue).toHaveLength(0);
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 3 } });
+    // A hole: not applied, the link is reset so the executor replays from the cursor.
+    a.host.event(a.link, ev(a.bid, 5, body(5)));
+    expect(a.link.closed).toEqual({ code: EXEC_CLOSE.protocol, reason: 'event hole' });
+    expect(route.queue).toHaveLength(0);
+
+    // A new process on the same database: the cursor from the checkpoint and the log's `src` (current journal only).
+    log.append(KEY, { ...ev(a.bid, 4, body(4)).e, src: execSrc(JID, a.bid, 4) });
+    log.append(KEY, { ...ev(a.bid, 9, body(9)).e, src: execSrc(JID2, a.bid, 9) });
+    const next = ExecutorHost.of(new DatabaseSync(file), { events: log.events });
+    expect(next.route(a.bid)!.appliedX).toBe(4);
+    const l2 = new FakeLink(next, a.machineId);
+    expect(l2.connect(hello({ syncN: 1, bindings: [{ bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 6, ackX: 0, he: 1, floorN: 0, maxN: 0, turns: [] }] }))).toMatchObject({ acks: { [a.bid]: 4 }, jidKnown: true });
+  });
+
+  it('a resume that never arrived is no rollback, twice in a row; a rolled-back journal restarts the cursor at its trim point, so its replay has no hole #HX-6 #HX-7', async () => {
+    const a = await machine();
+    const body = (i: number) => ({ t: 'notice' as const, code: 'other' as const, message: `n${i}` });
+    expect(a.link.connect(hello())).toMatchObject({ syncN: 1 });
+    for (const x of [1, 2, 3, 4, 5]) {
+      a.host.event(a.link, ev(a.bid, x, body(x)));
+      a.log.append(KEY, { ...ev(a.bid, x, body(x)).e, src: execSrc(JID, a.bid, x) });
+    }
+    a.host.handled(a.bid);
+    a.host.flush();
+    expect(a.host.route(a.bid)!.appliedX).toBe(5);
+    a.link.close(1006, 'dropped');
+    // The executor never stored syncN 1 (the link dropped before `resume`): it says 0 again, twice.
+    for (let i = 0; i < 2; i++) {
+      const l = new FakeLink(a.host, a.machineId);
+      expect(l.connect(hello({ syncN: 0 }))).toMatchObject({ jidKnown: true, syncN: 1 });
+      l.close(1006, 'dropped');
+    }
+    expect(a.host.route(a.bid)!.appliedX).toBe(5);
+    // The same journal restored from an older copy: events to 3, trimmed to 2.
+    const l = new FakeLink(a.host, a.machineId);
+    const r = l.connect(hello({ syncN: 1, bindings: [{ bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 3, ackX: 2, he: 1, floorN: 0, maxN: 0, turns: [] }] }));
+    expect(r).toMatchObject({ jidKnown: false, acks: { [a.bid]: 2 } });
+    const route = a.host.route(a.bid)!;
+    route.queue.length = 0;
+    a.host.event(l, ev(a.bid, 3, body(3)));
+    expect(l.closed).toBeUndefined();
+    expect(route.queue).toHaveLength(1);
+  });
+
+  it('never sends a startTurn whose turn the log settled before the executor got it (abandoned) #HX-5', async () => {
+    const a = await machine();
+    a.host.enqueue(a.bid, 'startTurn', 't:t1', { gen: 1, turnId: 't1', inputs: [] }, 't1');
+    a.host.enqueue(a.bid, 'startTurn', 't:t2', { gen: 1, turnId: 't2', inputs: [] }, 't2');
+    // While the machine was away the host restarted and settled t1.
+    const at = { ts: 1, turnId: 't1', level: 'primary' as const, audience: 'status' as const, durability: 'durable' as const };
+    a.log.append(KEY, { ...at, body: { t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: null } });
+    a.log.append(KEY, { ...at, body: { t: 'turn.completed', turnId: 't1', status: 'ambiguous', error: { code: 'host_restarted', retryable: false } } });
+    a.link.connect(hello());
+    a.host.pump();
+    await Promise.resolve();
+    expect(rows(a.db, a.bid).map((x) => [x.cid, x.state])).toEqual([
+      ['t:t1', 'abandoned'],
+      ['t:t2', 'sent'],
+    ]);
+    expect(a.link.frames('cmd').map((c) => c.cid)).toEqual(['t:t2']);
+  });
+
+  it('supersedes an older link of the same machine (4409)', async () => {
+    const a = await machine();
+    a.link.connect(hello());
+    const b = new FakeLink(a.host, a.machineId);
+    b.connect(hello());
+    expect(a.link.closed).toEqual({ code: EXEC_CLOSE.superseded, reason: 'superseded' });
+    expect(a.host.isLive(a.machineId)).toBe(true);
+    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2 });
+  });
+});

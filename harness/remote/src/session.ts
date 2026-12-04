@@ -1,0 +1,304 @@
+import {
+  EXEC_LIMITS,
+  EXEC_RUN_FIELDS,
+  execCid,
+  type HarnessAdapter,
+  type HarnessCaps,
+  type HarnessEvent,
+  type HarnessKernel,
+  type HarnessOpenArgs,
+  type HarnessSession,
+  type InputRecord,
+  type RunSpec,
+  type SessionEnvSupport,
+  type SteerResult,
+  type Decision,
+} from '@agents-io/protocol';
+import { filterExecutorEvent, LogTurns } from './filter.js';
+import { ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import type { MachineRow } from './tables.js';
+
+/*
+ * The proxy (docs/design/host-executor §2.1, §6, §9.2): a `remote` instance's adapter. Its
+ * sessions drive a harness of an executor's config on the machine the instance names, through the
+ * host's outbox: a command is a row, sent when the machine is live and resent with the same `cid`
+ * when it provably never arrived. `startTurn` never waits on the network (`dispatch: 'durable'`,
+ * §6.2): with the session layer's seam, `prepareTurn` writes the row in the log's transaction;
+ * without it, `startTurn` writes it. Events come back numbered; each is rebuilt and fenced
+ * (`filterExecutorEvent`) when the lane pulls it, and acked once its log row is committed.
+ *
+ * Phase-2 limits on a remote instance: no session env (`sessionEnv: refused`), no host MCP (the
+ * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
+ * turn) and `respond` is refused until those commands exist (§12.3 (2)).
+ */
+
+/** A `remote` instance's own settings. */
+export interface RemoteLaunch {
+  /** The approved machine's name. */
+  machine: string;
+  /** A harness of that machine's executor config. */
+  target: string;
+  /** The working directory on that machine, sent as written (absent: the executor's `defaultCwd`). */
+  remoteCwd?: string;
+}
+
+export const REMOTE_SESSION_ENV: SessionEnvSupport = { refused: 'on another machine: set env in its executor config' };
+
+/** What a remote harness can do before its machine said (`probe` while it was never seen). */
+const FALLBACK_CAPS: HarnessCaps = {
+  steer: 'none',
+  interrupt: true,
+  approvals: true,
+  questions: true,
+  tokenDeltas: false,
+  cancelQueued: false,
+  injectWithoutTurn: false,
+  resume: true,
+  switchModelMidSession: true,
+  switchProfileMidSession: true,
+};
+
+export interface RemoteHarnessOptions {
+  /** The instance name (`harnesses.<name>`). */
+  name: string;
+  launch: RemoteLaunch;
+  kernel?: HarnessKernel;
+  log: HostLog;
+  /** Tests: shorter deadlines. */
+  openDeadlineMs?: number;
+}
+
+export class RemoteHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly dispatch = 'durable' as const;
+  readonly sessionEnv = REMOTE_SESSION_ENV;
+  readonly displayName: string;
+
+  constructor(private readonly o: RemoteHarnessOptions) {
+    this.id = o.name;
+    this.displayName = `${o.launch.target} on ${o.launch.machine}`;
+  }
+
+  /** The host of the daemon's log database. */
+  get host(): ExecutorHost {
+    if (!this.o.kernel) throw new RemoteError('unavailable', `harness instance ${this.id}: a remote harness needs the host's records (it is built by the daemon)`);
+    return ExecutorHost.of(this.o.kernel.db, { events: (k, from) => this.o.kernel!.events(k, from), log: this.o.log });
+  }
+
+  /** Answered from the machine's last `hello`, also while it is away. */
+  async probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    const m = this.host.machine(this.o.launch.machine);
+    const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
+    const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };
+    // Commands this increment does not carry yet.
+    caps.steer = 'none';
+    caps.cancelQueued = false;
+    caps.injectWithoutTurn = false;
+    return { version: inv?.version ?? 'unknown', caps };
+  }
+
+  /**
+   * Pin the session to the machine and record the `open`. While the machine is live this waits for
+   * the executor's answer (bounded), so a refused open fails here as an in-process one would; while
+   * it is away the open waits in the outbox and this returns at once (§7.3).
+   */
+  async open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const host = this.host;
+    const { machine: name, target, remoteCwd } = this.o.launch;
+    // Without the listener no executor can connect: say so now instead of leaving the turn waiting.
+    if (host.publicUrl === undefined) throw new RemoteError('unavailable', `harness instance ${this.id} runs on machine ${name}, but this daemon does not serve executors: add an "executors" section to its config`);
+    const m = host.machine(name);
+    if (!m) throw new RemoteError('machine_unknown', `machine ${name} is not enrolled: run aio executor invite ${name} on the host, then aio-exec join <link> on that machine`);
+    if (m.state === 'revoked') throw new RemoteError('machine_revoked', `machine ${name} was revoked: invite it again`);
+    if (m.state !== 'approved') throw new RemoteError('machine_pending', `machine ${name} is not approved yet: aio executor approve ${name}`);
+    const row = host.pin(args.sessionKey, this.id, m);
+    let resume: string | undefined;
+    if (args.resume !== undefined) {
+      const slash = args.resume.indexOf('/');
+      if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
+      resume = args.resume.slice(slash + 1);
+    }
+    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log);
+    const cid = execCid.open(row.bid, host.hostEpoch, args.generation);
+    host.enqueue(row.bid, 'open', cid, {
+      gen: args.generation,
+      // The live compute binding, if any: the executor rebinds it to this generation instead of opening anew.
+      ...(row.esid ? { esid: row.esid } : {}),
+      harness: target,
+      ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}),
+      ...(resume !== undefined ? { resume } : {}),
+      run: runOf(args.run),
+      ...(args.instructions !== undefined ? { instructions: args.instructions } : {}),
+      ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),
+      ...(args.isolatedPosture ? { isolatedPosture: true } : {}),
+    });
+    if (!host.isLive(m.machine_id)) {
+      host.pump();
+      return session;
+    }
+    const answer = host.result(cid, this.o.openDeadlineMs ?? EXEC_LIMITS.resDeadlineMs.open);
+    host.pump();
+    const res = await answer;
+    if (!res) {
+      // Stays sent: resent at the next SYNC, answered from the executor's journal.
+      return session;
+    }
+    if (!res.ok) {
+      session.end();
+      const e = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
+      throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable);
+    }
+    return session;
+  }
+}
+
+/** Only `RunSpec` fields the executor takes (`EXEC_RUN_FIELDS`); `harness` is its own, it maps the name. */
+function runOf(run: RunSpec): RunSpec {
+  const out: Record<string, unknown> = {};
+  for (const k of EXEC_RUN_FIELDS) if (run[k] !== undefined) out[k] = run[k];
+  return out as RunSpec;
+}
+
+export class RemoteSession implements HarnessSession, BindingSession {
+  readonly events: AsyncIterable<HarnessEvent>;
+  private readonly route: Route;
+  private readonly turns: LogTurns;
+  private readonly fenced = new Set<string>();
+  private waiter: (() => void) | undefined;
+  private ended = false;
+  /** End the stream once what is queued was pulled (the executor's journal was reset). */
+  private ending = false;
+
+  constructor(
+    private readonly host: ExecutorHost,
+    readonly bid: string,
+    private readonly machine: MachineRow,
+    readonly sessionKey: string,
+    private readonly gen: number,
+    kernel: HarnessKernel,
+    private readonly log: HostLog,
+  ) {
+    this.route = host.attach(bid, this);
+    this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
+    this.events = { [Symbol.asyncIterator]: () => this.stream() };
+  }
+
+  /** `<machineId>/<native id>` (§9.2): a resume never reaches another machine's transcript. */
+  nativeId(): string | undefined {
+    return this.route.nativeId !== undefined ? `${this.machine.machine_id}/${this.route.nativeId}` : undefined;
+  }
+
+  /** Inside the session layer's log transaction (§6.2): the dispatch commits with `turn.started`. */
+  prepareTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): void {
+    // An ended session throws here, inside the transaction: no row, no `turn.started`, the inputs are rejected.
+    this.alive();
+    this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run) } : {}) }, turnId);
+  }
+
+  /** Wakes the sender; never waits on the network. A refusal ends the turn `failed` through the stream (§5.3.1). */
+  async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
+    this.alive();
+    if (!this.host.hasCommand(this.bid, execCid.startTurn(turnId))) this.prepareTurn(turnId, inputs, run);
+    this.host.pump();
+  }
+
+  /** Not carried yet: the input waits in the host's queue as the next turn. */
+  async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
+    return 'not_steerable';
+  }
+
+  async interrupt(turnId: string): Promise<void> {
+    this.alive();
+    this.host.enqueue(this.bid, 'interrupt', execCid.interrupt(turnId), { gen: this.gen, turnId });
+    this.host.pump();
+  }
+
+  async respond(_requestId: string, _decision: Decision): Promise<void> {
+    throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet`);
+  }
+
+  async close(reason: string): Promise<void> {
+    if (this.ended) return;
+    this.host.enqueue(this.bid, 'close', execCid.close(this.bid, this.host.hostEpoch, this.gen), { gen: this.gen, reason });
+    this.host.pump();
+    this.end();
+  }
+
+  /** End the stream now, without a command (a refused open). */
+  end(): void {
+    this.ended = true;
+    this.host.detach(this.bid, this);
+    this.wake();
+  }
+
+  wake(): void {
+    const w = this.waiter;
+    this.waiter = undefined;
+    w?.();
+  }
+
+  lost(reason: string): void {
+    this.log('warn', `session ${this.sessionKey}: ${reason}`);
+    this.ending = true;
+    this.wake();
+  }
+
+  private alive(): void {
+    if (this.ended || this.ending) throw new RemoteError('closed', `the session on ${this.machine.name} has ended`);
+  }
+
+  /**
+   * The lane's pull is the ack's signal (§6.3): the code after a `yield` runs when the lane asks for
+   * the next event, by when the previous one's log rows are written. The filter runs at pull time,
+   * against the log as it is then.
+   */
+  private async *stream(): AsyncGenerator<HarnessEvent> {
+    const r = this.route;
+    for (;;) {
+      if (this.ended) return;
+      const item = r.queue.shift();
+      if (!item) {
+        if (this.ending) return this.end();
+        await new Promise<void>((resolve) => (this.waiter = resolve));
+        continue;
+      }
+      if ('own' in item) {
+        const t = item.own.body.t === 'turn.completed' ? item.own.body.turnId : undefined;
+        // The proxy's own ending of a turn the log already settled (the executor's replay got there first).
+        if (t !== undefined && this.turns.refresh().settled(t) !== undefined) continue;
+        if (t !== undefined) this.host.turnDone(this.bid, t);
+        yield item.own;
+        continue;
+      }
+      const { ev, jid } = item;
+      if (r.pulledJid !== jid) {
+        r.pulledJid = jid;
+        r.pulledX = 0;
+      }
+      if (ev.x <= r.pulledX) continue; // already handed to the lane in this process
+      r.pulledX = ev.x;
+      const out = filterExecutorEvent(ev, jid, {
+        machineId: this.machine.machine_id,
+        machineName: this.machine.name,
+        turns: this.turns.refresh(),
+        dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
+        fenced: this.fenced,
+      });
+      const fx = out.effects;
+      if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
+      if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
+      if (fx.deny !== undefined) this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
+      if (!out.event) {
+        this.host.droppedX(this.bid, ev.x);
+      } else {
+        yield out.event;
+        this.host.handled(this.bid);
+      }
+      if (ev.closed) {
+        // The harness ended by itself on the executor: the stream ends, the lane's onHarnessClosed applies.
+        this.end();
+        return;
+      }
+    }
+  }
+}

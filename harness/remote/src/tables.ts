@@ -1,0 +1,127 @@
+import type { KernelDatabase } from '@agents-io/protocol';
+
+/*
+ * The executors' tables in the session log's database (docs/design/host-executor §9.2), created
+ * on first use: the outbox has to commit in the same transaction as the log's `turn.started`
+ * (§6.2), so it lives in the log's own SQLite connection. Tenant `''` until tenants exist (§11.2).
+ *
+ * Beyond §9.2: `module_executors_host` holds `hostId` and `hostEpoch` (a table, not the host's
+ * records, so raising the epoch is one conditional UPDATE, §4.4); invites carry their own approval
+ * (`approved_at`, `approved_by`) and the nonces a Reject turned away (`rejected_json`), because a
+ * re-join invite of a machine that is already approved is approved on its own; machines carry
+ * `link_epoch`.
+ */
+
+export const TENANT = '';
+
+const DDL = `
+CREATE TABLE IF NOT EXISTS module_executors_host (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS module_executors_invites (
+  code_hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, machine_id TEXT NOT NULL, name TEXT NOT NULL,
+  created_by TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, preapproved INTEGER NOT NULL DEFAULT 0,
+  join_nonce TEXT, joined_at INTEGER, hostname TEXT, address TEXT, used_at INTEGER,
+  approved_at INTEGER, approved_by TEXT, rejected_json TEXT);
+CREATE INDEX IF NOT EXISTS module_executors_invites_machine ON module_executors_invites (tenant, machine_id);
+CREATE TABLE IF NOT EXISTS module_executors_machines (
+  tenant TEXT NOT NULL, machine_id TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, hostname TEXT,
+  created_at INTEGER NOT NULL, approved_at INTEGER, approved_by TEXT, last_seen INTEGER, revoked_at INTEGER,
+  sync_n INTEGER NOT NULL DEFAULT 0, dial_url TEXT, inventory_json TEXT, inventory_at INTEGER,
+  link_epoch INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant, machine_id), UNIQUE (tenant, name));
+CREATE TABLE IF NOT EXISTS module_executors_tokens (
+  machine_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, dial_token TEXT NOT NULL, issued_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS module_executors_sessions (
+  tenant TEXT NOT NULL, session_key TEXT NOT NULL, instance TEXT NOT NULL, machine_id TEXT NOT NULL,
+  bid TEXT NOT NULL UNIQUE, esid TEXT, native_id TEXT, pinned_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, session_key, instance));
+CREATE TABLE IF NOT EXISTS module_executors_outbox (
+  bid TEXT NOT NULL, n INTEGER NOT NULL, cid TEXT NOT NULL, op TEXT NOT NULL, turn_id TEXT, state TEXT NOT NULL,
+  body_json TEXT NOT NULL, result_json TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (bid, n), UNIQUE (bid, cid));
+CREATE TABLE IF NOT EXISTS module_executors_cursors (
+  bid TEXT PRIMARY KEY, jid TEXT, applied_x INTEGER NOT NULL DEFAULT 0, log_seq INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);
+`;
+
+const created = new WeakSet<KernelDatabase>();
+
+/** Create the tables once per database object. */
+export function ensureTables(db: KernelDatabase): void {
+  if (created.has(db)) return;
+  db.exec(DDL);
+  created.add(db);
+}
+
+export type MachineState = 'invited' | 'pending' | 'approved' | 'revoked';
+
+export interface MachineRow {
+  tenant: string;
+  machine_id: string;
+  name: string;
+  state: MachineState;
+  hostname: string | null;
+  created_at: number;
+  approved_at: number | null;
+  approved_by: string | null;
+  last_seen: number | null;
+  revoked_at: number | null;
+  sync_n: number;
+  inventory_json: string | null;
+  link_epoch: number;
+}
+
+export interface InviteRow {
+  code_hash: string;
+  tenant: string;
+  machine_id: string;
+  name: string;
+  created_by: string | null;
+  created_at: number;
+  expires_at: number;
+  preapproved: number;
+  join_nonce: string | null;
+  joined_at: number | null;
+  hostname: string | null;
+  address: string | null;
+  used_at: number | null;
+  approved_at: number | null;
+  approved_by: string | null;
+  rejected_json: string | null;
+}
+
+export interface SessionRow {
+  tenant: string;
+  session_key: string;
+  instance: string;
+  machine_id: string;
+  bid: string;
+  esid: string | null;
+  native_id: string | null;
+  pinned_at: number;
+}
+
+/**
+ * An outbox row's state (§7.1): `queued` → `sent` → `accepted` (a turn the executor took) →
+ * `done`; `failed` (refused, a known outcome); `lost` (the outcome is unknown, never resent);
+ * `abandoned` (a `startTurn` the executor never got, whose turn the log settled first: never sent).
+ */
+export type OutboxState = 'queued' | 'sent' | 'accepted' | 'done' | 'failed' | 'lost' | 'abandoned';
+
+export interface OutboxRow {
+  bid: string;
+  n: number;
+  cid: string;
+  op: string;
+  turn_id: string | null;
+  state: OutboxState;
+  body_json: string;
+  result_json: string | null;
+  at: number;
+}
+
+export interface CursorRow {
+  bid: string;
+  jid: string | null;
+  applied_x: number;
+  log_seq: number;
+  at: number;
+}
