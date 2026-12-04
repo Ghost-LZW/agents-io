@@ -105,6 +105,10 @@ export class ExecutorListener {
   // ---- the link's upgrade (§3) ----------------------------------------------------
 
   private upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    // A socket's 'error' with no listener is thrown: a peer that answers a refusal with a reset
+    // (ECONNRESET) would stop the daemon without ever showing a token. The socket is ended or
+    // handed to the WebSocket server either way; an error on it here needs no other handling.
+    socket.on('error', () => undefined);
     const address = addressOf(req);
     const path = (req.url ?? '/').split('?')[0]!;
     if (!path.endsWith(EXEC_PATH)) return refuse(socket, 404);
