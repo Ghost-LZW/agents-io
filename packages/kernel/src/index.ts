@@ -18,6 +18,8 @@ export * from './host.js';
 export * from './runs.js';
 export * from './records.js';
 export * from './token.js';
+// What a session can do (feature `session.caps`), and the words the CLI and chat use for it.
+export { capsColumn, capsLine, deriveSessionCaps, type SessionCapsSources } from './session-caps.js';
 export { FrameConn, LocalServer, type FrameTransport, type HostFrames, type LocalHost, type Peer } from './local-server.js';
 // The console's seam: what the gateway gives the console API (`@agents-io/console`) and takes of it.
 export * from './console-host.js';

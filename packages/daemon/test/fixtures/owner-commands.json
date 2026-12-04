@@ -5,7 +5,7 @@
     "> /status",
     "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\ncwd <dir>\nstate idle",
     "> /status",
-    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\ncwd <dir>\nstate idle",
+    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\ncwd <dir>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /agent",
     "This chat talks to helper. Agents: helper, coder",
     "> /agent nobody",
@@ -27,7 +27,7 @@
     "> /effort",
     "effort high on cx (set here)",
     "> /status",
-    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass default (agent policy)\ncwd <dir>\nstate idle",
+    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass default (agent policy)\ncwd <dir>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /plan",
     "Plan mode off for this session.",
     "> /plan on",
@@ -51,7 +51,7 @@
     "> /bypass off",
     "Bypass off for owner turns from the next turn.",
     "> /status",
-    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass restricted\ncwd <dir>\nstate idle",
+    "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass restricted\ncwd <dir>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /compact",
     "/compact is not available on codex yet.",
     "> /preset claude",
@@ -109,7 +109,7 @@
     "> /compact",
     "Compacting (queued behind anything running).",
     "> /status",
-    "session fake:default:c-alice · topic tp_<id>\nagent helper · claude-code (claude-code) · model haiku\nPlan mode unavailable · bypass default (agent policy)\ncwd <dir>\nstate idle"
+    "session fake:default:c-alice · topic tp_<id>\nagent helper · claude-code (claude-code) · model haiku\nPlan mode unavailable · bypass default (agent policy)\ncwd <dir>\nstate idle\ncan: stop, approvals, questions, compact; cannot: steer (queued instead)"
   ],
   "fixed": [
     "> /agent",

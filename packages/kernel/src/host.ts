@@ -729,7 +729,7 @@ export class HostService implements HostFrames {
       bindings: { version: st?.table.version ?? null, active: st?.active ?? false, ...(st?.suspended ? { suspended: st.suspended } : {}) },
       ...(f.consumer !== undefined ? { inbound: { consumer: f.consumer, acked: this.d.queue.cursor(f.consumer), head: this.d.queue.head() } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
-      features: [...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)), ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []), ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []), ...(this.d.moduleFeatures?.() ?? [])],
+      features: this.features(),
       ...(this.d.tenant !== undefined ? { tenant: this.d.tenant } : {}),
       ...(f.callouts !== undefined ? { callouts: role ? [...hooks] : [] } : {}),
       ...(role && hooks.has('outbound.scoped') ? { outboundScope: { revision: this.outboundScope()!.revision, routes: this.outboundScope()!.routes.length } } : {}),
@@ -912,6 +912,21 @@ export class HostService implements HostFrames {
     return r.value;
   }
 
+  /**
+   * What this daemon speaks, as `host.hello` answers it and the client frame `client.features` too
+   * (docs/HOSTS.md §4.18): `FEATURES` that apply here, the kernel's backend and tenant features while
+   * they are on, then the running modules'.
+   */
+  features(): string[] {
+    const backends = this.backendIds().length > 0;
+    return [
+      ...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)),
+      ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []),
+      ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []),
+      ...(this.d.moduleFeatures?.() ?? []),
+    ];
+  }
+
   /** Close the host connection's push loop (daemon stop). */
   close(): void {
     this.host?.push?.close();
@@ -945,7 +960,9 @@ export class HostService implements HostFrames {
  * list: it is what a read key's hello says instead of `blobs` (`blob.stat` and `blob.get`, no `blob.put`). `waits`
  * (WN-1, WN-2, WN-8; docs/design/waited-on): `run.start` takes `upstream`, `waitFor`, `answerBy` and answers `wait`; the
  * client frames `wait.add`, `wait.remove`, `wait.resume`, `wait.list`, `notices.read`, `notices.ack`; a run's log ends with
- * `notice { code: "session_ended" }`. A daemon without it ignores `upstream` and would run with no waiter. These are the
+ * `notice { code: "session_ended" }`. A daemon without it ignores `upstream` and would run with no waiter. `session.caps`
+ * (CL-1; docs/HOSTS.md §4.18): `SessionInfo.caps` and `subscribe`'s answer say what a session can do (`SessionCaps`), and
+ * a steer or interrupt it cannot do is queued instead or answered `unsupported`. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -986,6 +1003,7 @@ export const FEATURES = [
   'inbox.scopes',
   'overview.read',
   'waits',
+  'session.caps',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

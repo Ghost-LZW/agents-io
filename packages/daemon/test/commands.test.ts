@@ -201,7 +201,7 @@ describe('commands', () => {
     await until(() => w.gw.sessions().every((s) => s.state !== 'running'));
   });
 
-  it('a channel without message marks still gets a /steer confirmation #CT-2', async () => {
+  it('a channel without message marks still gets a /steer confirmation #CT-2 #CL-1', async () => {
     const w = await setup({
       script: async (t) => {
         await new Promise<void>((resolve) => t.signal.addEventListener('abort', () => resolve()));
@@ -210,7 +210,8 @@ describe('commands', () => {
     await w.say('long job');
     await until(() => w.gw.sessions().some((s) => s.state === 'running'));
     await w.say('/steer also check this');
-    await until(() => w.replies().some((t) => t.includes('Nothing was running: it starts a turn.')));
+    // The fake harness cannot steer (CL-1): the text waits behind the running turn, and the reply says so.
+    await until(() => w.replies().some((t) => t.includes('This session cannot steer now: queued after the running turn.')));
   });
 
   it('a channel with message marks sends no separate /steer confirmation #CT-2', async () => {
@@ -225,6 +226,7 @@ describe('commands', () => {
     await w.say('/steer also check this');
     expect(w.replies()).not.toContain('Added to the running turn.');
     expect(w.replies()).not.toContain('Nothing was running: it starts a turn.');
+    expect(w.replies()).not.toContain('This session cannot steer now: queued after the running turn.');
   });
 
   it('/stop with nothing running says so; it stops a turn still running in an earlier topic of the chat #CT-2 #CT-1', async () => {

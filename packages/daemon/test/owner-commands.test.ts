@@ -75,7 +75,9 @@ async function deployment(raw: Record<string, unknown>, o: { dir?: string; modul
 
 describe('run-config chat commands', () => {
   it('with the bundled modules, /help, /status and every reply of /agent, /preset, /model, /effort, /plan, /bypass and /compact are as they were before they were a module, byte for byte #CT-2', async () => {
-    // Captured from the gateway before the commands moved into the owner-commands module.
+    // Captured from the gateway before the commands moved into the owner-commands module; since then /status
+    // has one more line, what the session can do (`can: …`, feature session.caps, CL-1), once its harness was probed
+    // and while the instance it is bound to is the one its next turn runs on (not after /preset switched it).
     const out: Record<string, string[]> = {};
     {
       // Codex and Claude Code configured, presets, two agents.
@@ -144,6 +146,8 @@ describe('run-config chat commands', () => {
     expect(status[1]).toBe('agent helper · claude-code (claude-code) · model opus (set here)');
     expect(status[2]).toBe('cwd <dir>');
     expect(status.join('\n')).not.toContain('Plan mode');
+    // What the session can do names no /compact the chat does not have (CL-1).
+    expect(status[4]).toBe('can: stop, approvals, questions; cannot: steer (queued instead)');
 
     // A registry without the module: the same.
     const without = new ModuleRegistry(
@@ -157,5 +161,24 @@ describe('run-config chat commands', () => {
     const lines = (await bare.say('/status')).split('\n');
     expect(lines[1]).toBe('agent helper · claude-code (claude-code) · model haiku');
     expect(lines[2]).toBe('cwd <dir>');
+  });
+
+  it('after /preset switches the session to another instance, its caps are left out until a turn binds that one; then they are all of it, never one instance\'s probe with the other\'s compact and plan #CL-1', async () => {
+    const w = await deployment({
+      harnesses: { cx: { use: 'codex' }, cc: { use: 'claude-code' } },
+      presets: { fast: { harness: 'cx' }, claude: { harness: 'cc' } },
+      agents: { helper: { preset: 'fast' } },
+      defaultAgent: 'helper',
+      topicTitles: { enabled: false },
+    });
+    await w.turn('hi');
+    const key = w.gw.sessions()[0]!.sessionKey;
+    expect(w.gw.sessionCaps(key)).toMatchObject({ plan: true, compact: false });
+    await w.say('/preset claude');
+    expect(w.gw.sessionCaps(key)).toBeUndefined();
+    expect(await w.say('/status')).not.toContain('\ncan: ');
+    await w.turn('again');
+    expect(w.gw.sessions()[0]!.harness).toBe('cc');
+    expect(w.gw.sessionCaps(key)).toMatchObject({ plan: false, compact: true });
   });
 });

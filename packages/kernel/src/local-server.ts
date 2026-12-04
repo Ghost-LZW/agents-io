@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type ResultFrame, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type ResultFrame, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -53,6 +53,10 @@ export interface LocalHost {
   localOrigin(sessionKey: string): Origin;
   command(cmd: ClientCommand, origin: Origin): Promise<Outcome>;
   sessions(): SessionInfo[];
+  /** Feature `session.caps` (CL-1): what a session can do, for `subscribe`'s answer; undefined while unknown. */
+  sessionCaps?(sessionKey: string): SessionCaps | undefined;
+  /** `client.features`: what this daemon speaks (as `host.hello` lists it); without it the answer lists none. */
+  clientFeatures?(): string[];
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
   removeWatch(by: Origin, id: string): Promise<RemoveWatchResult>;
   listWatches(filter?: string | WatchListFilter): Watch[];
@@ -375,6 +379,7 @@ export class FrameConn implements Peer {
     }
     const f: ClientFrame = p.frame;
     if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions() });
+    if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
     if (f.type === 'module.connect') return this.onModuleConnect(f);
     const op = this.opFrame(f);
     if (op) return this.onOp(op);
@@ -520,7 +525,9 @@ export class FrameConn implements Peer {
     this.subs.set(cmd.sessionKey, sub);
     // The result is written before the pump starts, so it always precedes the replay.
     queueMicrotask(() => void this.pump(sub));
-    return { ok: true, value: { head: this.host.hub.log.head(cmd.sessionKey) } };
+    // Feature `session.caps`: the same object as the session's `SessionInfo.caps`, when it is known.
+    const caps = this.host.sessionCaps?.(cmd.sessionKey);
+    return { ok: true, value: { head: this.host.hub.log.head(cmd.sessionKey), ...(caps ? { caps } : {}) } };
   }
 
   private async pump(sub: Subscription): Promise<void> {

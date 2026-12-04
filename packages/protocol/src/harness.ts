@@ -124,8 +124,13 @@ export const STEER_RESULTS: readonly SteerResult[] = ['steered', 'stale', 'not_s
  */
 export interface HarnessAdapter {
   readonly id: string;
-  /** Version assertion; refuse to start on unknown versions. */
-  probe(): Promise<{ version: string; caps: HarnessCaps }>;
+  /**
+   * Version assertion; refuse to start on unknown versions. `assumed`: the caps are a stand-in
+   * until the harness can say (a remote harness whose machine never reported this target): the
+   * lane goes by them and probes again on its next open, and no client is told them as the
+   * session's (feature `session.caps`, CL-1).
+   */
+  probe(): Promise<{ version: string; caps: HarnessCaps; assumed?: boolean }>;
   open(args: HarnessOpenArgs): Promise<HarnessSession>;
   /**
    * How to start the harness's own terminal UI as another client of an open session

@@ -14,6 +14,7 @@ import {
   type BackendsListResult,
   type ObserveDeclaration,
   type OverviewReadResult,
+  type SessionCaps,
   type AdminSession,
   type AdminSessions,
   type AdminChannelsApplied,
@@ -169,6 +170,7 @@ import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
+import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -1715,6 +1717,11 @@ export class Gateway {
     return this.host;
   }
 
+  /** `client.features` on the local socket and the console's `/ws` (LocalHost): what `host.hello` would list. */
+  clientFeatures(): string[] {
+    return this.host.features();
+  }
+
   /**
    * Accept one envelope from a channel: route it (Ingress) and remember who sent
    * it as stamped, so `input.verify` can answer later. Channels started by the
@@ -1864,11 +1871,13 @@ export class Gateway {
     if (this.o.harness || this.o.buildHarness) return;
     for (const inst of Object.values(this.o.config.harnesses)) {
       if (inst.unavailable || inst.kind === 'module' || this.harnessRegistry.get(inst.kind)?.probeAtStart !== true) continue;
-      await this.harness(inst.name)
+      const probed = await this.harness(inst.name)
         .probe()
         .catch((e: Error) => {
           throw new ConfigError(`harnesses.${inst.name} (${inst.kind}): ${e.message}`);
         });
+      // Its probe does not depend on a session: what a session of it can do before its own lane probed (`sessionCaps`).
+      this.instanceCaps.set(inst.name, probed.caps);
     }
   }
 
@@ -2059,6 +2068,8 @@ export class Gateway {
           ? this.takeovers.get(sessionKey)!.takeover.harness
           : wrapAdapter(name),
       resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
+      // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
+      onCaps: (caps, harnessId, assumed) => this.keepCaps(sessionKey, caps, harnessId, assumed),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
@@ -2561,6 +2572,7 @@ export class Gateway {
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
       ...this.causeHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
+      onCaps: (caps, harnessId, assumed) => this.keepCaps(r.sessionKey, caps, harnessId, assumed),
     });
     this.lanes.set(r.sessionKey, lane);
     this.laneInfo.set(r.sessionKey, { agent: r.agent, cwd: r.cwd });
@@ -4758,7 +4770,9 @@ ${a.summary}` }],
     return {
       allowed: async (sessionKey, origin) => (await this.policy.control({ sessionKey, op: 'reset', origin })) === 'allow',
       status: (key, d) => {
-        const info = this.sessions().find((x) => x.sessionKey === key);
+        const info = this.listedSession(key) ? this.sessionInfo(key) : undefined;
+        // The chat line names /compact and /plan only where the chat has them (the owner commands' module on).
+        const caps = info?.caps && this.chatCaps(info.caps);
         const run = this.sessionRun(key);
         const topic = this.topics.bySession(key);
         const native = this.nativeIdOf(key, run.harness);
@@ -4769,13 +4783,17 @@ ${a.summary}` }],
           ...this.modules.statusLines(key),
           `cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`,
           `state ${info?.state ?? 'not open'}${info?.turnId ? ` · turn ${info.turnId}` : ''}${info?.queued ? ` · ${info.queued} queued` : ''}${info?.pendingRequests.length ? ` · waiting on ${info.pendingRequests.length} approval(s)` : ''}`,
+          // Feature `session.caps`: what the session can do, in the words `aio attach` uses; none while unknown.
+          ...(caps ? [capsLine(caps, info?.observed?.note)] : []),
           ...(native ? [`native session ${native}`] : []),
           ...(this.takeovers.get(key)?.takeover.connected ? ['a terminal UI holds this session'] : []),
         ].join('\n');
       },
       interrupt: async (sessionKey, origin, clear) => {
+        // CL-1: a turn its harness cannot stop goes on after `--clear` (the lane clears the queue only).
+        const goesOn = this.lanes.get(sessionKey)?.stoppable() === false;
         const r = await this.command({ type: 'interrupt', sessionKey, ...(clear ? { cancelQueue: true } : {}) }, origin);
-        return r.ok ? { ok: true } : { ok: false, reason: r.code };
+        return r.ok ? { ok: true, ...(goesOn ? { turnGoesOn: true } : {}) } : { ok: false, reason: r.code };
       },
       running: (conversation) =>
         this.topics
@@ -5490,33 +5508,126 @@ ${a.summary}` }],
   sessions(): SessionInfo[] {
     // Prepared sessions (session.prepare) are listed before their first input.
     const keys = new Set([...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()]);
-    return [...keys].sort().map((sessionKey) => {
-      const s = this.hub.snapshot(sessionKey);
-      const launch = this.records.launchOf(sessionKey);
-      return {
-        sessionKey,
-        harness: s.harness,
-        state: s.state,
-        head: s.seq,
-        ...(s.turn ? { turnId: s.turn.turnId } : {}),
-        queued: s.queued.length,
-        pendingRequests: s.pendingRequests.map((r) => r.requestId),
-        live: this.lanes.has(sessionKey),
-        ...(launch ? { launch: launchView(launch) } : {}),
-        ...(s.attention ? { attention: s.attention } : {}),
-        ...this.observedInfo(sessionKey),
-      };
-    });
+    return [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey));
+  }
+
+  /** `sessions()` lists the session (the keys it reads). */
+  private listedSession(key: string): boolean {
+    return this.lanes.has(key) || this.hub.log.sessions().includes(key) || this.records.launchedSessions().includes(key);
+  }
+
+  /** One `SessionInfo` of `sessions()`. */
+  private sessionInfo(sessionKey: string): SessionInfo {
+    const s = this.hub.snapshot(sessionKey);
+    const launch = this.records.launchOf(sessionKey);
+    const bound = this.observeBound(sessionKey);
+    const caps = this.capsOf(sessionKey, bound?.observe, s.harness);
+    return {
+      sessionKey,
+      harness: s.harness,
+      state: s.state,
+      head: s.seq,
+      ...(s.turn ? { turnId: s.turn.turnId } : {}),
+      queued: s.queued.length,
+      pendingRequests: s.pendingRequests.map((r) => r.requestId),
+      live: this.lanes.has(sessionKey),
+      ...(launch ? { launch: launchView(launch) } : {}),
+      ...(s.attention ? { attention: s.attention } : {}),
+      ...this.observedInfo(bound),
+      ...(caps ? { caps } : {}),
+    };
   }
 
   /**
-   * `SessionInfo.observed` of a module agent's session (an adopted terminal agent, observe-only
-   * §2.5): from its latest `session.bound` that carries `observe`. Other sessions' logs are not read.
+   * The latest `session.bound` that carries `observe` of a module agent's session (an adopted
+   * terminal agent, observe-only §2.5). Other sessions' logs are not read.
    */
-  private observedInfo(sessionKey: string): Pick<SessionInfo, 'observed'> {
-    if (![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return {};
+  private observeBound(sessionKey: string): { nativeId: string; observe: ObserveDeclaration } | undefined {
+    if (![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
     let found: { nativeId: string; observe: ObserveDeclaration } | undefined;
     for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t === 'session.bound' && e.body.observe) found = { nativeId: e.body.nativeId, observe: e.body.observe };
+    return found;
+  }
+
+  /**
+   * Caps of each session as its lane last probed them (`LaneOptions.onCaps`), with the instance
+   * probed; kept after the lane closes, until the daemon stops. A stand-in (`assumed`) is not kept.
+   */
+  private readonly probedCaps = new Map<string, { harnessId: string; caps: HarnessCaps }>();
+
+  private keepCaps(sessionKey: string, caps: HarnessCaps, harnessId: string, assumed: boolean): void {
+    if (assumed) this.probedCaps.delete(sessionKey);
+    else this.probedCaps.set(sessionKey, { harnessId, caps });
+  }
+
+  /** `caps` as the chat `/status` says them: `/compact` and `/plan` only where the chat has the command. */
+  private chatCaps(caps: SessionCaps): SessionCaps {
+    const { compact, plan, ...rest } = caps;
+    return {
+      ...rest,
+      ...(compact !== undefined && this.commandTable.has('compact') ? { compact } : {}),
+      ...(plan !== undefined && this.commandTable.has('plan') ? { plan } : {}),
+    };
+  }
+  /** Caps of the instances probed at start (`HarnessModule.probeAtStart`: their probe does not depend on a session). */
+  private readonly instanceCaps = new Map<string, HarnessCaps>();
+
+  /** Feature `session.caps` (CL-1): what the session can do (`SessionInfo.caps`, `subscribe`'s answer); undefined while unknown. */
+  sessionCaps(sessionKey: string): SessionCaps | undefined {
+    return this.capsOf(sessionKey, this.observeBound(sessionKey)?.observe, this.hub.snapshot(sessionKey).harness);
+  }
+
+  /**
+   * `sessionCaps` from what is declared, never guessed: the caps the session's lane probed; for a
+   * session never probed since start, its instance's only when that probe does not depend on the
+   * session (probed at start; never a remote or observed one); otherwise none. The rest from what
+   * the daemon honours for it: `/compact` and `/plan` as `sessionRun` says, the terminal UI as
+   * `tui.attach` decides it (`join` is left out: whether a harness can join depends on its
+   * transport and on a running session), availability from the binding's adapter.
+   */
+  private capsOf(sessionKey: string, observe: ObserveDeclaration | undefined, boundHarness: string | undefined): SessionCaps | undefined {
+    let run: KernelSessionRun | undefined;
+    try {
+      run = this.sessionRun(sessionKey);
+    } catch {
+      run = undefined;
+    }
+    // Every field is about one instance: the one the session is bound to and its next turn runs on. A
+    // preset set since (until the next turn binds it), or a run whose instance is not the agent's, says none.
+    const bound = boundHarness || undefined; // '' while nothing was bound
+    const instance = run?.harness ?? bound;
+    if (instance === undefined || (bound !== undefined && bound !== instance)) return undefined;
+    const kept = this.probedCaps.get(sessionKey);
+    const probed = kept ? (kept.harnessId === instance ? kept.caps : undefined) : observe === undefined ? this.instanceCaps.get(instance) : undefined;
+    if (!probed) return undefined;
+    const provided = !!this.moduleAgents.get(this.laneInfo.get(sessionKey)?.agent.name ?? '') || [...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`));
+    let tui: SessionCaps['tui'];
+    let available: SessionCaps['available'];
+    if (run !== undefined && !provided) {
+      let a: HarnessAdapter | undefined;
+      try {
+        a = this.launched.get(sessionKey)?.adapter(run.harness) ?? this.declared(run.harness);
+      } catch {
+        a = undefined;
+      }
+      if (this.takeoverAdapter(sessionKey, run.harness)) tui = this.o.cli !== undefined ? 'takeover' : 'none';
+      else if (a && typeof innerAdapter(a).nativeClient !== 'function') tui = 'none';
+      if (a) available = a.availability?.state() ?? 'ready';
+    }
+    // The open binding's adapter (a launched session's, a terminal's that holds the session) wins.
+    const lane = this.lanes.get(sessionKey);
+    if (lane) available = lane.available();
+    return deriveSessionCaps({
+      probed,
+      ...(observe ? { observe } : {}),
+      ...(run !== undefined && !provided ? { compact: run.compact !== undefined, plan: run.plan } : {}),
+      ...(tui !== undefined ? { tui } : {}),
+      ...(available !== undefined ? { available } : {}),
+    });
+  }
+
+  /** `SessionInfo.observed` from the session's latest `session.bound.observe` (`observeBound`). */
+  private observedInfo(found: { nativeId: string; observe: ObserveDeclaration } | undefined): Pick<SessionInfo, 'observed'> {
     if (!found) return {};
     const o = found.observe;
     const slash = found.nativeId.indexOf('/');

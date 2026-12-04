@@ -1194,3 +1194,30 @@ describe('Lane: command hooks (op ids)', () => {
     expect(bodies(events(), 'turn.started')).toEqual([]);
   });
 });
+
+describe('lane caps (CL-1)', () => {
+  it('caps a harness only stands in with (probe `assumed`) are told as such and asked again on the next turn, until it can say #CL-1', async () => {
+    const told: { steer: string; assumed: boolean }[] = [];
+    const h = new ManualHarness();
+    let assumed = true;
+    h.probe = async () => ({ version: 'unknown', caps: { ...fakeHarnessCaps, steer: assumed ? 'none' : 'native' }, ...(assumed ? { assumed: true } : {}) });
+    const { lane } = setup({ harness: h, onCaps: (caps, _id, a) => told.push({ steer: caps.steer, assumed: a }) });
+    void lane.command({ type: 'input', sessionKey: 's1', input: input('one', { id: 'a' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 1);
+    h.session!.complete(h.session!.starts[0]!.turnId, ['a']);
+    await lane.whenIdle();
+    assumed = false;
+    void lane.command({ type: 'input', sessionKey: 's1', input: input('two', { id: 'b' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 2);
+    expect(told).toEqual([
+      { steer: 'none', assumed: true },
+      { steer: 'native', assumed: false },
+    ]);
+    // Declared now: not asked again.
+    h.session!.complete(h.session!.starts[1]!.turnId, ['b']);
+    await lane.whenIdle();
+    void lane.command({ type: 'input', sessionKey: 's1', input: input('three', { id: 'c' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 3);
+    expect(told).toHaveLength(2);
+  });
+});

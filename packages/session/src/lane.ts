@@ -83,6 +83,12 @@ export interface LaneOptions {
   /** Native id to resume when opening this adapter id (with `harnessFor`; wins over `resume`). */
   resumeFor?: (harnessId: string) => string | undefined;
   /**
+   * The caps the lane probed and goes by from now on (`HarnessAdapter.probe`, before each open on a
+   * new adapter), with that adapter's id: what a client is told the session can do (feature
+   * `session.caps`, CL-1). `assumed`: a stand-in the harness did not declare (not to be told).
+   */
+  onCaps?: (caps: HarnessCaps, harnessId: string, assumed: boolean) => void;
+  /**
    * Host MCP endpoint mounted into the harness. A function is called on every open
    * (each harness binding), so the host can mint one token per run.
    */
@@ -337,6 +343,8 @@ export class Lane {
   private turn: ActiveTurn | undefined;
   private session: HarnessSession | undefined;
   private caps: HarnessCaps | undefined;
+  /** `caps` are a stand-in until the harness can say (`probe`'s `assumed`): probed again on the next open. */
+  private capsAssumed = false;
   /** The adapter of the open session (or the last one, or `o.harness` before any). */
   private adapter: HarnessAdapter;
   private generation = 0;
@@ -645,6 +653,19 @@ export class Lane {
       this.notifyIdle();
       return taken.map((q) => q.input);
     });
+  }
+
+  /**
+   * Whether an interrupt stops the running turn (CL-1): no turn, or a harness that does not say it
+   * cannot be interrupted. (Commands are serial with the start of a turn: none sees one starting.)
+   */
+  stoppable(): boolean {
+    return !this.turn || this.caps?.interrupt !== false;
+  }
+
+  /** Whether the harness of the open binding (or the last one, or the lane's first) takes a new turn now (`HarnessAdapter.availability`). */
+  available(): 'ready' | 'away' {
+    return this.adapter.availability?.state() ?? 'ready';
   }
 
   activeTurn(): { turnId: string; owner: string | null; inputIds: string[] } | undefined {
@@ -1145,6 +1166,9 @@ export class Lane {
     if (mode === 'steer') {
       const r = await this.trySteer(input, expectedTurnId, decided);
       if (r) return r;
+    } else if (mode === 'interrupt' && this.turn && !this.stoppable()) {
+      // CL-1: a harness that cannot be stopped from here: the input waits its turn, as a steer that cannot be is queued.
+      this.emit({ turnId: this.turn.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt degraded to queue: unsupported' } });
     } else if (mode === 'interrupt' && this.turn) {
       const t = this.turn;
       let allowed: boolean;
@@ -1305,6 +1329,10 @@ export class Lane {
     const allowed = async (op: 'interrupt' | 'cancel_queue', turn?: TurnContext) =>
       (await this.policy.control({ sessionKey: this.sessionKey, op, origin, ...(turn ? { turn } : {}) })) === 'allow';
     if (t && !(await allowed('interrupt', this.context()))) return { ok: false, reason: 'forbidden' };
+    // CL-1: a harness that says it cannot be interrupted from here is not asked to. Without
+    // `cancelQueue` nothing is done; with it the queue is still cleared and the turn goes on (a notice says so).
+    const stoppable = !t || this.caps?.interrupt !== false;
+    if (!stoppable && !cancelQueue) return { ok: false, reason: 'unsupported' };
     // Before anything is done: a retry acts on this turn (or on none), never on one that starts later.
     if (turnId === undefined && pinned === undefined) hooks?.resolved?.(t?.turnId ?? null);
     if (cancelQueue) {
@@ -1320,7 +1348,8 @@ export class Lane {
         this.queue = this.queue.filter((q) => !cancel.includes(q));
       }
     }
-    if (t) await this.interruptTurn(t);
+    if (t && stoppable) await this.interruptTurn(t);
+    else if (t) this.emit({ turnId: t.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: 'interrupt unsupported: this harness cannot be stopped from here; the queue was cleared, the turn goes on' } });
     this.notifyIdle();
     return { ok: true };
   }
@@ -1563,6 +1592,14 @@ export class Lane {
     return batch;
   }
 
+  /** The caps the lane goes by from now on, told to `onCaps`. */
+  private async probeCaps(adapter: HarnessAdapter): Promise<void> {
+    const p = await adapter.probe();
+    this.caps = p.caps;
+    this.capsAssumed = p.assumed === true;
+    this.o.onCaps?.(this.caps, adapter.id, this.capsAssumed);
+  }
+
   private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
     const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness) : this.o.harness;
     if (this.session && adapter !== this.adapter) {
@@ -1572,11 +1609,15 @@ export class Lane {
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: `switching harness ${this.adapter.id} → ${adapter.id}` } });
       await old.close(`switching to harness ${adapter.id}`).catch(() => undefined);
     }
+    if (this.session && this.capsAssumed) {
+      // Stand-in caps (`probe`'s `assumed`): asked again each turn until the harness can say.
+      await this.probeCaps(adapter);
+    }
     if (this.session) return this.session;
     if (this.o.requireEagerOpen && !opts?.eager) {
       throw new Error('worker_replaced: isolated worker exited; re-attest before running queued input');
     }
-    if (!this.caps || adapter !== this.adapter) this.caps = (await adapter.probe()).caps;
+    if (!this.caps || adapter !== this.adapter || this.capsAssumed) await this.probeCaps(adapter);
     this.adapter = adapter;
     const resume = this.o.resumeFor ? this.o.resumeFor(adapter.id) : this.o.resume;
     const gen = ++this.generation;

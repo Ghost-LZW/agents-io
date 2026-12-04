@@ -91,7 +91,8 @@ export interface CommandHost {
   /** May this origin operate the session (Policy.control, as for topic commands)? */
   allowed(sessionKey: string, origin: Origin): Promise<boolean>;
   status(sessionKey: string, delivery: RouteDelivery): string;
-  interrupt(sessionKey: string, origin: Origin, clear: boolean): Promise<CommandResult>;
+  /** `turnGoesOn`: done, but the running turn's harness cannot be stopped (CL-1): only the queue was cleared. */
+  interrupt(sessionKey: string, origin: Origin, clear: boolean): Promise<CommandResult & { turnGoesOn?: boolean }>;
   /** Sessions of this flat conversation (its topics) with a turn running, the most recent first. */
   running(conversation: string): string[];
   /** Deliver an input to the session (the delivery's lane), with a mode. */
@@ -180,14 +181,18 @@ export async function runCommand(
       const target = h.running(topicConversation ?? '').includes(key) || !others.length ? key : others[0]!;
       const r = await h.interrupt(target, a.origin, args === '--clear');
       if (!r.ok && /no_active_turn|stale_turn/.test(r.reason)) return ok('Nothing is running.');
+      // CL-1: its harness takes no interrupt (a terminal holding the session, an observed agent).
+      if (!r.ok && r.reason === 'unsupported') return no('This session cannot be stopped from here (its harness takes no interrupt). /stop --clear drops what waits behind it.');
       const where = target === key ? '' : ` (in another topic of this chat)`;
+      if (r.ok && r.turnGoesOn) return ok(`The queue is cleared${where}; the running turn cannot be stopped from here.`);
       return res(r, args === '--clear' ? `Stopped${where}; the queue is cleared.` : `Stopped${where}.`);
     }
     case 'steer': {
       if (!args) return no('Usage: /steer <text>');
       const r = await h.input(delivery, { ...a.input, content: [{ type: 'text', text: args }] }, 'steer');
       if (!r.ok) return no(`Not done: ${r.reason ?? 'refused'}.`);
-      return ok(r.disposition === 'steer' ? 'Added to the running turn.' : 'Nothing was running: it starts a turn.');
+      // A harness that cannot steer (CL-1) gets it queued behind the running turn.
+      return ok(r.disposition === 'steer' ? 'Added to the running turn.' : r.disposition === 'queued' ? 'This session cannot steer now: queued after the running turn.' : 'Nothing was running: it starts a turn.');
     }
     case 'new': {
       const conversation = topicConversation;
