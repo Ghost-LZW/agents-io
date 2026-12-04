@@ -5,7 +5,8 @@
 > code: A, `bun build --compile` of the existing TypeScript executor (patched copy outside the
 > repo, smoke-tested end to end); B, a Go prototype of the executor core (about 2,000 lines, real
 > turns end to end with the quickstart stub agent). Nothing in this repository was changed by
-> either. The source fixes listed in §3 are not yet in the tree.
+> either. Since then the source fixes of §3 (#1, #2, #4, #5), the build script, the CI job, the
+> release workflow and `install.sh` are in the tree (§6, "Status").
 
 A member of a team should get `aio-exec` onto a machine with one command, join a host with the
 invite link, and never install Node.js, a package manager or `node_modules` for it. This page
@@ -91,7 +92,8 @@ Totals before the remaining roadmap: option 1 **2-4 days**; option 3 **14-22 day
 
 ## 3. What broke under bun, and the fixes
 
-All fixes below were applied to a copy and verified; none is in the tree yet.
+All fixes below were applied to a copy and verified; #1, #2, #4 and #5 are now in the tree, #3, #6 and #9 are
+how `scripts/build-exec.mjs` builds, and #8 is guarded by `packages/executor/test/single-file.local.test.ts`.
 
 | # | Where | What broke | Fix |
 |---|---|---|---|
@@ -181,6 +183,39 @@ own `aio-exec run`.
 5. `aio invite` prints the install-and-join line for the host's version.
 6. Signing: ad hoc only for now. Trade-off: `curl` does not set the quarantine flag, so Gatekeeper does not ask, and we avoid a paid Developer ID and notarization secrets in CI; add notarization if the binary is ever offered as a browser download, a `.pkg` or a brew cask.
 7. Later, not in the first release: windows-x64 (built, never run), `linux-x64-baseline` for CPUs without AVX2, `aio-exec update`, a brew tap.
+
+### Status (2026-12-04)
+
+Done, in the tree:
+
+- §3 #1 (`main.ts`'s direct-run check), #2 (`CLAUDE_AGENT_SDK_VERSION` in `harness/claude-code/src/adapter.ts`,
+  checked against `package.json` and the installed SDK by `test/sdk-version.local.test.ts`), #4
+  (`keepAlive` in `packages/executor/src/link.ts`), #5. `packages/executor/test/single-file.local.test.ts`
+  checks under Node that the bundled sources import only literal modules (the harness kinds are a
+  static map, `config.ts` `KINDS`) and resolve nothing next to themselves, that `main.ts` loads with
+  an `argv[1]` that is no file, and that a socketless upgrade is no error.
+- Step 3 as `scripts/build-exec.mjs` (Node, not sh: one language with the other scripts): bun pinned
+  to 1.4.5 (refuses another), `--compile --minify --no-compile-autoload-dotenv
+  --no-compile-autoload-bunfig`, target runtimes from the bun release zips checked against its
+  `SHASUMS256.txt`, ad hoc re-signing of darwin binaries where `codesign` exists; writes `dist-exec/`
+  with `.tar.xz`, `.tar.gz`, `install.sh` and `SHA256SUMS`.
+- Step 4, split in two. CI (`ci.yml`, job `executor-binary`, ubuntu): builds every target and runs
+  the linux-x64 archive with `scripts/smoke-exec.sh` (`--help`; `status` with and without a config
+  in a temporary state dir; a `.env` in the current directory stays unread; a hard link named `aio`
+  answering `aio exec …`; `install.sh` from `file://`, twice). Release (`release-exec.yml`, tags
+  `exec-v*` and `workflow_dispatch`): builds on macOS (for `codesign`), runs the same smoke on
+  linux-x64, linux-arm64 and darwin-arm64 runners, then attaches the files to the tag's release.
+  By hand, an existing tag must point at the run's commit, and a release that already has files is
+  overwritten only with the `replace` input (a re-run of a tag push may).
+- `install.sh` (`scripts/install-exec.sh`, POSIX sh, shellcheck in CI): as §5.1, plus: the `aio`
+  hard link next to `aio-exec` unless another `aio` is on `PATH`, kept on update (also after an
+  update stopped between its two renames: an `aio` whose help is the launcher's counts as its own); `join` runs
+  `aio exec join`; on macOS a Mach-O whose signature does not verify is signed ad hoc; musl is
+  refused (not built yet). Tested under Node with a fake release (`packages/executor/test/install-sh.local.test.ts`).
+
+Not yet: step 4's e2e, restart and fault-proxy cases and the Agent SDK init check against the
+binary; an Alpine and a darwin-x64 run; step 5 (`aio executor invite` printing the install line: the
+host needs to know which `exec-v` release matches it); the binary does not report its own version.
 
 ## Command names (2026-12-04)
 

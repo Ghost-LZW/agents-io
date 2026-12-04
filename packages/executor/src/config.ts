@@ -70,7 +70,12 @@ export const ExecutorConfigSchema = Type.Object(
 );
 export type ExecutorConfigFile = Static<typeof ExecutorConfigSchema>;
 
-/** The harness kinds this executor can run, loaded on first use (so a bridge-only machine never loads an SDK). */
+/**
+ * The harness kinds this executor can run, loaded on first use (so a bridge-only machine never loads
+ * an SDK). A static map of literal imports: the single-file build bundles exactly these, and a
+ * computed specifier would not be bundled (docs/design/executor-packaging §3 #8;
+ * test/single-file.local.test.ts). A new kind is a new line here.
+ */
 const KINDS: Record<string, () => Promise<HarnessModule<any>>> = {
   bridge: async () => (await import('@agents-io/harness-jsonl-bridge')).bridgeHarnessModule,
   'claude-code': async () => (await import('@agents-io/harness-claude-code')).claudeCodeHarnessModule,

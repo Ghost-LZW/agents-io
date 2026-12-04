@@ -89,6 +89,41 @@ jobs:
           STANDALONE_SIBLINGS: ${{ vars.STANDALONE_SIBLINGS }}
         run: node scripts/standalone-check.mjs quickstart
 
+  # The executor as one file per platform, no Node.js on the machine that runs it
+  # (docs/design/executor-packaging): built with the pinned bun (scripts/build-exec.mjs), then the
+  # linux-x64 binary itself is run, as aio-exec, as `aio exec` and through install.sh
+  # (scripts/smoke-exec.sh). Releases: release-exec.yml.
+  executor-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Pinned with BUN_VERSION in scripts/build-exec.mjs, which refuses any other.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
+
+      - name: shellcheck
+        run: shellcheck -s sh scripts/install-exec.sh scripts/smoke-exec.sh
+
+      - name: build every target
+        run: node scripts/build-exec.mjs
+
+      - name: smoke (linux-x64)
+        run: sh scripts/smoke-exec.sh dist-exec linux-x64
+
   # persona-plugin/ is a Go module of its own (a Persona extension that connects an assistant to the
   # router as a backend); it shares nothing with the pnpm workspace.
   persona-plugin:
