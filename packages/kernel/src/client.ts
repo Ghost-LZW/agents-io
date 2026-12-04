@@ -41,6 +41,9 @@ import {
   type Topic,
   type TopicSwitchResult,
   type TuiAttach,
+  type NoticesReadResult,
+  type Wait,
+  type WaitAddRequest,
   type Watch,
   type WatchDraft,
   type WatchListFilter,
@@ -241,6 +244,33 @@ export class LocalClient {
   watchList(filter?: string | WatchListFilter): Promise<Watch[]> {
     const params = typeof filter === 'string' ? { sessionKey: filter } : (filter ?? {});
     return this.value({ type: 'watch.list', ...params });
+  }
+
+  /** Feature `waits`: someone (default: this connection's person) is told how a session goes. */
+  waitAdd(f: WaitAddRequest): Promise<Wait> {
+    return this.value({ type: 'wait.add', ...f });
+  }
+
+  /** Stop a wait (resumable). */
+  waitRemove(waitId: string): Promise<Wait> {
+    return this.value({ type: 'wait.remove', waitId });
+  }
+
+  waitResume(waitId: string): Promise<Wait> {
+    return this.value({ type: 'wait.resume', waitId });
+  }
+
+  waitList(f: { child?: string; waiter?: string } = {}): Promise<Wait[]> {
+    return this.value({ type: 'wait.list', ...f });
+  }
+
+  /** This connection's person's feed (`waitMs`: wait that long for a row when there is none). */
+  noticesRead(f: { after?: number; all?: boolean; wait?: string; limit?: number; waitMs?: number } = {}): Promise<NoticesReadResult> {
+    return this.value({ type: 'notices.read', ...f });
+  }
+
+  noticesAck(f: { upTo?: number; wait?: string } = {}): Promise<{ acked: number }> {
+    return this.value({ type: 'notices.ack', ...f });
   }
 
   /** Topics of flat conversations (decision 6), newest activity first. */

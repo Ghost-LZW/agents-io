@@ -16,6 +16,8 @@ const names = [
   'ClientFrame', 'ServerFrame', 'SessionInfo', 'Attention', 'AttentionChanged', 'ProgressView', 'Watch', 'BindingTable', 'RouteExplanation', 'TurnProvenance', 'InboundItem', 'HostRequestFrame', 'HostEventFrame', 'WatchDraft',
   // Topics (decision 6)
   'Topic', 'TopicSwitchResult',
+  // Waits (docs/design/waited-on; HOSTS §4.15)
+  'Wait', 'WaitAddRequest', 'WaitNotice', 'NoticesReadResult',
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',

@@ -12,6 +12,8 @@ import {
   type RunStart,
   type RunStartResult,
   type SessionEvent,
+  type WaitEvent,
+  type Waiter,
 } from '@agents-io/protocol';
 import type { Hub, Lane, Subscription } from '@agents-io/session';
 import type { AgentConfig } from './config.js';
@@ -72,6 +74,15 @@ export interface RunDeps {
   recordRunInput(r: { input: InputRecord; runId: string; agent: string; sessionKey: string; rejected?: { code: string; message?: string } }): void;
   /** Where run.ended goes when no connection that asked for the run is left. */
   hostPeer(): Peer | undefined;
+  /**
+   * Feature `waits`: register `run.start.upstream` as the run's wait (`runWaitId`) before its lane
+   * opens. Refused, the run is refused too and nothing runs. Without it `upstream` is refused `unsupported`.
+   */
+  registerWait?(o: { runId: string; sessionKey: string; upstream: Waiter; waitFor?: WaitEvent[]; answerBy?: 'person' | 'upstream'; origin: Origin }): { ok: true; id: string; created: boolean } | { ok: false; code: string; message: string };
+  /** The run's wait id, when it has one. */
+  waitOf?(runId: string): string | undefined;
+  /** Forget the wait this request registered: the run's lane did not open. */
+  dropWait?(id: string): void;
   /** Called once a task run ends (for session cleanup and agent lifecycle watches). */
   onRunEnded?(frame: RunEnded, info: { agent: string }): void;
   log: LogFn;
@@ -124,6 +135,9 @@ const CAUSES = { run_timeout: { status: 'timeout', error: timeoutError }, run_st
 
 export const runSessionKey = (runId: string) => `run:${runId}`;
 
+/** The id of the wait `run.start.upstream` registers (feature `waits`): one per run, so a re-sent `run.start` makes no second one. */
+export const runWaitId = (runId: string) => `wt_run_${runId}`;
+
 export class Runs {
   private readonly active = new Map<string, ActiveRun>();
   private stopped = false;
@@ -147,13 +161,13 @@ export class Runs {
     if (running) {
       // The runId is the idempotency key: the first request's input, overrides and correlation hold.
       running.listeners.add(peer);
-      return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'running', inputId: running.inputId, run: running.spec });
+      return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'running', inputId: running.inputId, run: running.spec, ...this.waitField(f.runId) });
     }
     if (this.d.hub.log.head(sessionKey) > 0) {
       // Ran before (runIds are idempotency keys): report how it ended instead of running it again.
       const ended = this.outcome(f.runId) ?? this.settleDangling(sessionKey, f.runId);
       setImmediate(() => peer.send(ended as unknown as Record<string, unknown>));
-      return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'ended', ended });
+      return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'ended', ended, ...this.waitField(f.runId) });
     }
 
     if (f.inputId !== undefined && (!INPUT_ID.test(f.inputId) || RESERVED_INPUT_ID.test(f.inputId)))
@@ -179,11 +193,20 @@ export class Runs {
     for (const k of Object.keys(env)) if (!VAR_NAME.test(k)) return fail('bad_env', `${JSON.stringify(k)} is not an environment variable name`);
     if (!f.input.length) return fail('empty_input', 'run.start needs input');
 
+    // WN-1: the waiter is registered before the run's lane opens and its input is queued, or nothing runs.
+    let wait: { id: string; created: boolean } | undefined;
+    if (f.upstream !== undefined) {
+      if (!this.d.registerWait) return fail('unsupported', 'this daemon has no waits: run.start upstream is not supported');
+      const r = this.d.registerWait({ runId: f.runId, sessionKey, upstream: f.upstream, ...(f.waitFor ? { waitFor: f.waitFor } : {}), ...(f.answerBy ? { answerBy: f.answerBy } : {}), origin });
+      if (!r.ok) return fail(r.code, r.message);
+      wait = { id: r.id, created: r.created };
+    }
     const turnId = `turn_run_${randomSuffix()}`;
     let built: { lane: Lane; dispose(): Promise<void> };
     try {
       built = this.d.openRunLane({ runId: f.runId, sessionKey, agent, spec, cwd, env, turnId });
     } catch (e) {
+      if (wait?.created) this.d.dropWait?.(wait.id);
       return fail('harness_unavailable', (e as Error).message);
     }
     const observe = f.observe?.routes ?? [];
@@ -236,7 +259,22 @@ export class Runs {
       'info',
       `run ${f.runId}: agent ${agent.name} (${spec.harness}${spec.model ? `, ${spec.model}` : ''}${spec.effort ? `, ${spec.effort}` : ''}, ${spec.profile}) in ${cwd}${Object.keys(env).length ? ` (env: ${Object.keys(env).join(', ')})` : ''}`,
     );
-    return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'started', inputId: input.inputId, run: spec });
+    return ok<RunStartResult>({ runId: f.runId, sessionKey, state: 'started', inputId: input.inputId, run: spec, ...(wait ? { wait: wait.id } : {}) });
+  }
+
+  private waitField(runId: string): { wait?: string } {
+    const id = this.d.waitOf?.(runId);
+    return id !== undefined ? { wait: id } : {};
+  }
+
+  /**
+   * How a run that is not running now ended (`run.ended` as the log has it; a run an earlier
+   * process left without an end: `ambiguous`). Undefined while it runs, or when it never ran.
+   */
+  settled(runId: string): RunEnded | undefined {
+    const sessionKey = runSessionKey(runId);
+    if (this.active.has(runId) || this.d.hub.log.head(sessionKey) === 0) return undefined;
+    return this.outcome(runId) ?? this.settleDangling(sessionKey, runId);
   }
 
   async cancel(runId: string, reason?: string): Promise<Outcome> {

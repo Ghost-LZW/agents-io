@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/WaitNotice",
+  "type": "object",
+  "required": [
+    "seq",
+    "at",
+    "wait",
+    "eventId",
+    "event",
+    "child",
+    "final",
+    "read",
+    "block"
+  ],
+  "properties": {
+    "seq": {
+      "type": "number"
+    },
+    "at": {
+      "type": "number"
+    },
+    "wait": {
+      "type": "string"
+    },
+    "eventId": {
+      "type": "string"
+    },
+    "event": {
+      "anyOf": [
+        {
+          "const": "needs_you",
+          "type": "string"
+        },
+        {
+          "const": "turn",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "type": "string"
+        }
+      ]
+    },
+    "child": {
+      "type": "string"
+    },
+    "final": {
+      "type": "boolean"
+    },
+    "read": {
+      "type": "boolean"
+    },
+    "block": {
+      "type": "object",
+      "required": [
+        "event",
+        "wait",
+        "child"
+      ],
+      "properties": {
+        "event": {
+          "anyOf": [
+            {
+              "const": "agent.needs_you",
+              "type": "string"
+            },
+            {
+              "const": "turn.completed",
+              "type": "string"
+            },
+            {
+              "const": "agent.finished",
+              "type": "string"
+            }
+          ]
+        },
+        "wait": {
+          "type": "string"
+        },
+        "child": {
+          "type": "object",
+          "required": [
+            "sessionKey"
+          ],
+          "properties": {
+            "sessionKey": {
+              "type": "string"
+            },
+            "agent": {
+              "type": "string"
+            }
+          }
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "number"
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "lastText": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

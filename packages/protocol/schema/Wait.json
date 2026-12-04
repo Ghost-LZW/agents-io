@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/Wait",
+  "type": "object",
+  "required": [
+    "id",
+    "child",
+    "waiter",
+    "events",
+    "until",
+    "answerBy",
+    "madeBy",
+    "createdAt",
+    "state",
+    "cursor"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "child": {
+      "type": "object",
+      "required": [
+        "sessionKey"
+      ],
+      "properties": {
+        "sessionKey": {
+          "type": "string"
+        }
+      }
+    },
+    "waiter": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "session"
+          ],
+          "properties": {
+            "session": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "person"
+          ],
+          "properties": {
+            "person": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "route": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "channel",
+                    "account",
+                    "conversationId"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "type": "string"
+                    },
+                    "account": {
+                      "type": "string"
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "threadId": {
+                      "type": "string"
+                    },
+                    "replyToMessageId": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "const": "owner",
+                  "type": "string"
+                },
+                {
+                  "const": "none",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "needs_you",
+            "type": "string"
+          },
+          {
+            "const": "turn",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "until": {
+      "anyOf": [
+        {
+          "const": "end",
+          "type": "string"
+        },
+        {
+          "const": "turn",
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "required": [
+            "inputId"
+          ],
+          "properties": {
+            "inputId": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "answerBy": {
+      "anyOf": [
+        {
+          "const": "person",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "type": "string"
+        }
+      ]
+    },
+    "madeBy": {
+      "type": "string"
+    },
+    "createdAt": {
+      "type": "number"
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "active",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "type": "string"
+        }
+      ]
+    },
+    "cursor": {
+      "type": "number"
+    },
+    "endedAt": {
+      "type": "number"
+    }
+  }
+}

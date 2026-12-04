@@ -9,6 +9,7 @@ import type { OpFrame, OpOutcome } from './client-ops.js';
 import { ConfigError } from './config-error.js';
 import { parseClientFrame, type ClientCommand, type ClientFrame, type ServerFrame, type SessionInfo } from './frames.js';
 import type { Outcome } from './gateway.js';
+import type { KernelWaits } from './waits.js';
 
 /** One socket connection, as the host protocol sees it. */
 export interface Peer {
@@ -59,6 +60,8 @@ export interface LocalHost {
   readonly hostFrames?: HostFrames;
   /** `tui.attach` (decision 15); without it the frame is answered `unsupported`. */
   tuiAttach?(sessionKey: string | undefined): Promise<Outcome>;
+  /** `wait.*` and `notices.*` frames (feature `waits`); without it they are answered `unsupported`. */
+  readonly waitFrames?: Pick<KernelWaits, 'add' | 'remove' | 'resume' | 'list' | 'read' | 'ack'>;
   /** Topic frames; without it they are answered `unsupported`. */
   readonly topicFrames?: {
     topicList(f: { conversation?: string; sessionKey?: string }): Topic[];
@@ -402,6 +405,33 @@ export class FrameConn implements Peer {
       if (!this.host.tuiAttach) return this.result(f.id, { ok: false, code: 'unsupported', message: 'tui.attach is not supported by this server' });
       try {
         return this.result(f.id, await this.host.tuiAttach(f.sessionKey));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    // Waits (feature `waits`): as the connection's principal (the local person; a host as itself).
+    if (f.type === 'wait.add' || f.type === 'wait.remove' || f.type === 'wait.resume' || f.type === 'wait.list' || f.type === 'notices.read' || f.type === 'notices.ack') {
+      const w = this.host.waitFrames;
+      if (!w) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
+      try {
+        switch (f.type) {
+          case 'wait.add': {
+            const { v: _v, type: _t, id: _i, ...body } = f;
+            return this.result(f.id, w.add(this.origin(f.child.sessionKey), body));
+          }
+          case 'wait.remove':
+            return this.result(f.id, w.remove(this.origin(''), f.waitId));
+          case 'wait.resume':
+            return this.result(f.id, w.resume(this.origin(''), f.waitId));
+          case 'wait.list':
+            return this.result(f.id, w.list(this.origin(f.child ?? ''), { ...(f.child !== undefined ? { child: f.child } : {}), ...(f.waiter !== undefined ? { waiter: f.waiter } : {}) }));
+          case 'notices.read': {
+            const { v: _v, type: _t, id: _i, ...q } = f;
+            return this.result(f.id, await w.read(this.origin(''), q, this.signal));
+          }
+          case 'notices.ack':
+            return this.result(f.id, w.ack(this.origin(''), { ...(f.upTo !== undefined ? { upTo: f.upTo } : {}), ...(f.wait !== undefined ? { wait: f.wait } : {}) }));
+        }
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

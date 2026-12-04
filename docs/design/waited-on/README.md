@@ -1,7 +1,8 @@
 # A dispatched agent is always waited on (wait-and-notify delivery)
 
 > Status: design, revised after review (2026-12-04; what changed is in "Review notes" at the end).
-> Not implemented. Written against the working tree of `feat/host-executor` (uncommitted
+> Increment 1 (§14, terminal-only) implemented on 2026-12-04; what it does and where it differs from
+> this text is in "Increment 1 as built" at the end. The rest is not implemented. Written against the working tree of `feat/host-executor` (uncommitted
 > host/executor work present); every `file:line` below was read then. Nothing was run.
 > Builds on `docs/design/host-executor/` (sessions whose harness runs on another machine) and on the
 > existing watches (`packages/protocol/src/watch.ts`, `packages/session/src/watch.ts`). The new
@@ -881,9 +882,11 @@ deployments complete.
 
 ---
 
-## 15. Owner decisions
+## 15. Decisions (taken under the ease-of-use direction)
 
-| # | Question | Recommendation |
+Taken as recommended (2026-12-04): function and ease of use first.
+
+| # | Question | Decision |
 |---|---|---|
 | D1 | Does `aio run` (blocking) also register a person wait, so a killed terminal still gets told? | Yes, feed only (no DM); the CLI marks its rows read when it prints the end. One line: one row per blocking run, and Ctrl-C loses nothing. |
 | D2 | Default person route for an owner: their DM, or the feed only? | DM (`waits.person.route: "owner"`), except waits `aio wait` registers, which are feed only. One line: an owner who dispatches a lot gets a card per run in the DM; `--for` / `/waits stop` trims it. |
@@ -920,3 +923,60 @@ Every finding of the review was checked against the code and applied, except whe
 | Docs, tests, references | §6.4 walkthrough; §13 cases added; `lane.ts:1098`, `module.ts:948`, `ingress.ts:519-520` / `question.ts:13-14`, `watch.ts:873`, `executor_away` origin, plain session key in §4.2 |
 | Owner boundary ruling (2026-12-04) | Boundary paragraph; W9; §3.1 `needs_you` row and §3.2 observed children (blocked via herdr read by the executor, stalled, exit → `finished`; no display needed); §9 rewritten (pane agents through observe mode and herdr, the pane-id join, the node-through-a-hub path only as a no-executor fallback in a display's plugin); §10 displays bullet; §13 observed-children cases; §14 increment 2 |
 | Review of the boundary revision (2026-12-04) | §3.1, §3.2: blocked with no card is a choiceless request from the executor (the lane drops a harness `requires_action`), so the `requires_action` derivation, its `request:null` shape and "durable" are gone; only `stalled` is derived. §3.1: `finished` also from an observed binding closing (exit, forget); a later resume does not undo it. §13 observed-children cases and §14 increment 2 follow |
+
+## Increment 1 as built (2026-12-04)
+
+Terminal-only, complete (§14 item 1). Invariants WN-1 (CLI paths), WN-2 (person), WN-8 (terminal)
+in `docs/INVARIANTS.md` §14b; protocol in `docs/HOSTS.md` §4.15; the walkthrough in
+`docs/CHANNELS.md` §4.
+
+| What | Where |
+|---|---|
+| Schema `Wait`, `Waiter`, `PersonRoute`, `WaitEvent`, `WaitUntil`, `WaitNotice`, `NoticesReadResult` | `packages/protocol/src/wait.ts` |
+| Tables `waits`, `wait_delivered`, `wait_notices`; `WaitDispatcher` (log cursor, `turn`, `finished`) | `packages/session/src/wait.ts` |
+| Who may name and manage a waiter, frames, `session_ended`, settling runs of an older daemon | `packages/kernel/src/waits.ts`; `runs.ts` (`registerWait` before `openRunLane`, `runWaitId`, `settled`) |
+| CLI: `aio wait`, `aio wait list\|remove\|resume`, `aio notify`, `aio run --detach`, blocking `aio run`, `aio input --notify`; `/waits` in `aio attach` | `packages/daemon/src/cli.ts`, `attach.ts`, `wait-format.ts` |
+
+Where it differs from the text above, and why:
+
+- **No `notices.follow` frame.** `notices.read` takes `waitMs` (a long poll, at most 60 s), which
+  `aio notify --follow` and `aio wait` loop on: nothing is pushed on a connection that may be gone,
+  and a reconnect needs nothing but `after`.
+- **`aio input --notify` is a flag** (the local person); naming a session waiter comes with session
+  waiters (increment 3). A session waiter anywhere (`run.start.upstream`, `wait.add`) is answered
+  `unsupported` and nothing runs, rather than accepted and never delivered.
+- **The CLI learns who "me" is from the daemon** (`notices.read { limit: 0 }` answers `person`), not
+  from its own config, which may differ from the daemon's.
+- **`aio wait` shows unread rows first, where they answer the question.** A run started with
+  `--detach` that ended before `aio wait` ran is printed from the run's own wait (and marked read),
+  not told twice; so is the turn of an input sent with `--notify`. An older unread turn of a session
+  is not "this" turn: `aio wait` waits for the next one and leaves that row to `aio notify`. A row
+  told more than a minute ago is printed with a line saying when. A wait on a run that ended earlier
+  reads the run's log from its start, so it is told how the run ended.
+- **`aio wait` reuses your active wait on the child**; a `--route` or `--for` that differs is named
+  on stderr (they apply to a new wait only).
+- **A daemon restart is not a failure.** `aio wait` and `aio notify --follow` reconnect (for up to a
+  minute) and go on with the same wait after the last row seen. Exit codes: 0 completed, 1 failed,
+  124 `--timeout`, 69 no daemon or one without feature `waits`, 75 `limit`.
+- **Unread rows are not pruned.** `keepDoneMs` applies to read rows (from when they were read) and to
+  done waits with no unread row; an unread row, and its wait, stay until read, so a person away
+  longer than a week still finds how the run went. Read, it is delivery state like the rest.
+- **A blocking `aio run` never fails for want of a wait.** Past `maxChildren` it runs without
+  `upstream`, with one line on stderr (blocking runs had no limit before waits).
+- **`aio input --notify` whose input is refused before the log** (`client.input` fails: no
+  `input.rejected` would end the wait) stops the wait it registered.
+- **`aio run --detach` on a run that is going already** gives you a wait of your own (`wait.add`)
+  when you are not an active waiter on it: the first `run.start`'s waiter holds for `wt_run_<runId>`.
+- **The event that ends a wait is always told**, whatever `events` says (the end line of §6.1 is
+  sent for the same reason); other events not asked for only move the cursor.
+- **Additive fields** beyond §4.1: `Wait.endedAt` (for pruning after `keepDoneMs`), `WaitNotice.final`
+  (the wait ended with it) and a `rejected:<child>:<inputId>` event id (an input refused before any
+  turn, delivered as `turn` with `status: "failed"`).
+- **No `waits` config section yet**: every default of §11.2 that increment 1 uses is built in
+  (7 days kept, 100 active waits per waiter, 1000 characters of `lastText`). `waits.person.route`
+  matters only once a channel is told (increment 2); a person waiter's absent `route` is stored as
+  absent and resolved then.
+- **No `waited_on` / `unwaited` notices in the child's log yet**: writing to a `run:` log before
+  its run starts would make it look as if it ran (`runs.ts`: a non-empty log means "ran before").
+- **`needs_you` is not derived yet** (increment 2), so `aio wait` never exits 10 today; the far-behind
+  rule (`replayWindowMs`) is not applied: a person's feed gets every event, one row each.

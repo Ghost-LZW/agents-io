@@ -826,6 +826,305 @@
       "required": [
         "v",
         "type",
+        "id",
+        "child"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "wait.add",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "child": {
+          "type": "object",
+          "required": [
+            "sessionKey"
+          ],
+          "properties": {
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        },
+        "waiter": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "session"
+              ],
+              "properties": {
+                "session": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "person"
+              ],
+              "properties": {
+                "person": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "route": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "const": "owner",
+                      "type": "string"
+                    },
+                    {
+                      "const": "none",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "until": {
+          "anyOf": [
+            {
+              "const": "end",
+              "type": "string"
+            },
+            {
+              "const": "turn",
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "required": [
+                "inputId"
+              ],
+              "properties": {
+                "inputId": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "events": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "needs_you",
+                "type": "string"
+              },
+              {
+                "const": "turn",
+                "type": "string"
+              },
+              {
+                "const": "finished",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "answerBy": {
+          "anyOf": [
+            {
+              "const": "person",
+              "type": "string"
+            },
+            {
+              "const": "upstream",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "waitId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "wait.remove",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "waitId": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "waitId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "wait.resume",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "waitId": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "wait.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "child": {
+          "type": "string"
+        },
+        "waiter": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "notices.read",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "after": {
+          "type": "number"
+        },
+        "all": {
+          "type": "boolean"
+        },
+        "wait": {
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 0,
+          "maximum": 1000,
+          "type": "integer"
+        },
+        "waitMs": {
+          "minimum": 0,
+          "maximum": 60000,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "notices.ack",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "upTo": {
+          "type": "number"
+        },
+        "wait": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
         "id"
       ],
       "properties": {

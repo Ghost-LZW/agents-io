@@ -918,7 +918,10 @@ export class HostService implements HostFrames {
  * the `blob.stat`, `blob.get` and `blob.put` requests (only with a blob store). `backends` and, after it,
  * `backends.access` (PB-1, PB-7; only while a backend is configured): backend keys, and their two levels
  * (`backends.key` takes `access`, key answers and `host.hello` say it). `blobs.read` is never in this
- * list: it is what a read key's hello says instead of `blobs` (`blob.stat` and `blob.get`, no `blob.put`). These are the
+ * list: it is what a read key's hello says instead of `blobs` (`blob.stat` and `blob.get`, no `blob.put`). `waits`
+ * (WN-1, WN-2, WN-8; docs/design/waited-on): `run.start` takes `upstream`, `waitFor`, `answerBy` and answers `wait`; the
+ * client frames `wait.add`, `wait.remove`, `wait.resume`, `wait.list`, `notices.read`, `notices.ack`; a run's log ends with
+ * `notice { code: "session_ended" }`. A daemon without it ignores `upstream` and would run with no waiter. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -958,6 +961,7 @@ export const FEATURES = [
   'session.front',
   'inbox.scopes',
   'overview.read',
+  'waits',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

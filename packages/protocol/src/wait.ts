@@ -1,0 +1,113 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { ReplyRoute } from './common.js';
+
+/*
+ * Waits (docs/design/waited-on): who must hear about a session (the child) when it needs someone,
+ * finishes a turn, or ends. A wait is the kernel's promise to its waiter, kept durably next to the
+ * session log with a cursor into the child's log; it is not a watch (not triaged, its own limit).
+ * Feature `waits` in the daemon's hello says a daemon has them; an older daemon ignores the
+ * `run.start` fields below and has none of the frames.
+ */
+
+/** What a waiter hears about. The same three names on every surface: frames, CLI flags, chat. */
+export const WAIT_EVENTS = ['needs_you', 'turn', 'finished'] as const;
+export const WaitEvent = Type.Union([Type.Literal('needs_you'), Type.Literal('turn'), Type.Literal('finished')]);
+export type WaitEvent = Static<typeof WaitEvent>;
+
+/** Where a person waiter is told besides the feed: a route, `owner` (the owner's DM), or `none` (the feed only). */
+export const PersonRoute = Type.Union([ReplyRoute, Type.Literal('owner'), Type.Literal('none')]);
+export type PersonRoute = Static<typeof PersonRoute>;
+
+/**
+ * Who hears: an agent session of this deployment (a queued system input), or a person (a row in
+ * their durable feed, `notices.read`, and on `route` when one applies). A daemon of increment 1
+ * answers a session waiter `unsupported`.
+ */
+export const Waiter = Type.Union([
+  Type.Object({ session: Type.String({ minLength: 1 }) }),
+  /** `route` absent: the deployment's default for person waiters. */
+  Type.Object({ person: Type.String({ minLength: 1 }), route: Type.Optional(PersonRoute) }),
+]);
+export type Waiter = Static<typeof Waiter>;
+
+/** How long a wait lasts: the child's end (`end`), its running or next turn (`turn`), or the turn that takes one input. */
+export const WaitUntil = Type.Union([Type.Literal('end'), Type.Literal('turn'), Type.Object({ inputId: Type.String({ minLength: 1 }) })]);
+export type WaitUntil = Static<typeof WaitUntil>;
+
+export const WaitState = Type.Union([Type.Literal('active'), Type.Literal('stopped'), Type.Literal('done')]);
+export type WaitState = Static<typeof WaitState>;
+
+export const Wait = Type.Object({
+  /** `wt_run_<runId>` for a wait `run.start` registers; else `wt_<random>`. */
+  id: Type.String(),
+  child: Type.Object({ sessionKey: Type.String() }),
+  waiter: Waiter,
+  /** Default: all three (a run never yields `turn`). The event that ends the wait is always told. */
+  events: Type.Array(WaitEvent),
+  /** Default: `end` for a `run:` child, `turn` for any other. */
+  until: WaitUntil,
+  /** Who may answer the child's questions; only `person` is acted on yet. */
+  answerBy: Type.Union([Type.Literal('person'), Type.Literal('upstream')]),
+  /** `run.start`, `cli`, `host:<name>`, or the principal that added it. */
+  madeBy: Type.String(),
+  createdAt: Type.Number(),
+  state: WaitState,
+  /** The last seq of the child's log that was handled. */
+  cursor: Type.Number(),
+  /** When it became `done` or `stopped`. */
+  endedAt: Type.Optional(Type.Number()),
+});
+export type Wait = Static<typeof Wait>;
+
+/**
+ * One notice as its block reads (docs/design/waited-on §3.1): the event names a model and a
+ * person read everywhere (`turn.completed`, `agent.finished`, `agent.needs_you`), the wait, the
+ * child, and what it did. `lastText` is the end of the child's answer (at most 1000 characters):
+ * the child's output, untrusted.
+ */
+export const WaitNoticeBlock = Type.Object({
+  event: Type.Union([Type.Literal('agent.needs_you'), Type.Literal('turn.completed'), Type.Literal('agent.finished')]),
+  wait: Type.String(),
+  child: Type.Object({ sessionKey: Type.String(), agent: Type.Optional(Type.String()) }),
+  turnId: Type.Optional(Type.String()),
+  /** `turn.completed`: the turn's status (`failed` for an input rejected or cancelled before a turn); `agent.finished`: a run's status. */
+  status: Type.Optional(Type.String()),
+  /** `agent.finished` of a run: its exit code (as `run.ended`). */
+  exitCode: Type.Optional(Type.Number()),
+  error: Type.Optional(Type.Object({ code: Type.String(), message: Type.Optional(Type.String()) })),
+  lastText: Type.Optional(Type.String()),
+});
+export type WaitNoticeBlock = Static<typeof WaitNoticeBlock>;
+
+/** A row of a person's feed (`notices.read`). */
+export const WaitNotice = Type.Object({
+  /** Grows with each row of the deployment's feed; `notices.ack { upTo }` and `after` count in it. */
+  seq: Type.Number(),
+  at: Type.Number(),
+  wait: Type.String(),
+  /** Deterministic: `turn:<child>:<turnId>`, `ended:<child>:<seq>`, `rejected:<child>:<inputId>`. One row per (wait, eventId). */
+  eventId: Type.String(),
+  event: WaitEvent,
+  child: Type.String(),
+  /** The wait ended with this notice. */
+  final: Type.Boolean(),
+  read: Type.Boolean(),
+  block: WaitNoticeBlock,
+});
+export type WaitNotice = Static<typeof WaitNotice>;
+
+/** `wait.add` (the frame's fields but `v`, `type`, `id`). */
+export const WaitAddFields = {
+  child: Type.Object({ sessionKey: Type.String({ minLength: 1 }) }),
+  /** Default: the connection's own person (the local principal), with the deployment's default route. */
+  waiter: Type.Optional(Waiter),
+  until: Type.Optional(WaitUntil),
+  events: Type.Optional(Type.Array(WaitEvent, { minItems: 1 })),
+  answerBy: Type.Optional(Type.Union([Type.Literal('person'), Type.Literal('upstream')])),
+};
+export const WaitAddRequest = Type.Object(WaitAddFields);
+export type WaitAddRequest = Static<typeof WaitAddRequest>;
+
+/** `notices.read`'s value: whose feed it is, its rows (oldest first), and how many are unread. */
+export const NoticesReadResult = Type.Object({ person: Type.String(), notices: Type.Array(WaitNotice), unread: Type.Number() });
+export type NoticesReadResult = Static<typeof NoticesReadResult>;

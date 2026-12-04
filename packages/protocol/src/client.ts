@@ -5,6 +5,7 @@ import { InputMode } from './commands.js';
 import { Level, ObservePane, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
 import { ResultFrame } from './wire.js';
+import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
 /*
@@ -138,6 +139,37 @@ export const ClientFrame = Type.Union([
     includeExpired: Type.Optional(Type.Boolean()),
   }),
   /**
+   * Waits (feature `waits`, docs/design/waited-on): someone is told when a session (the child) ends
+   * the turn it covers or ends. Value: the stored `Wait`. Errors: `unsupported` (a session waiter;
+   * not in this version), `forbidden` (a waiter the connection may not name), `not_found` (a `run:`
+   * child that never ran), `limit` (100 active waits per waiter), `bad_request`.
+   */
+  Type.Object({ v: V, type: Type.Literal('wait.add'), id: Type.String(), ...WaitAddFields }),
+  /** Stop a wait (`state: "stopped"`; it can be resumed). Value: the `Wait`. Errors `not_found`, `forbidden`. */
+  Type.Object({ v: V, type: Type.Literal('wait.remove'), id: Type.String(), waitId: Type.String() }),
+  /** Resume a stopped wait from its cursor. Value: the `Wait`. Errors `not_found`, `forbidden`, `bad_state` (a done wait). */
+  Type.Object({ v: V, type: Type.Literal('wait.resume'), id: Type.String(), waitId: Type.String() }),
+  /** Value: `Wait[]` (done ones too, for 7 days), oldest first; `waiter`: a person id or a session key. */
+  Type.Object({ v: V, type: Type.Literal('wait.list'), id: Type.String(), child: Type.Optional(Type.String()), waiter: Type.Optional(Type.String()) }),
+  /**
+   * The connection's person's feed of notices. Value: `NoticesReadResult`: unread rows (every row
+   * with `all`) with `seq > after`, oldest first, at most `limit` (default 100); only those of
+   * `wait` when given. `waitMs` (at most 60000): when there is none yet, wait that long for one.
+   * Reading marks nothing; `notices.ack` does.
+   */
+  Type.Object({
+    v: V,
+    type: Type.Literal('notices.read'),
+    id: Type.String(),
+    after: Type.Optional(Type.Number()),
+    all: Type.Optional(Type.Boolean()),
+    wait: Type.Optional(Type.String()),
+    limit: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
+    waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 60_000 })),
+  }),
+  /** Mark the person's rows read: `seq <= upTo` (every row without it), only `wait`'s when given. Value: `{ acked }` (rows marked now). */
+  Type.Object({ v: V, type: Type.Literal('notices.ack'), id: Type.String(), upTo: Type.Optional(Type.Number()), wait: Type.Optional(Type.String()) }),
+  /**
    * Topics of flat conversations (decision 6). Value: `Topic[]`, newest
    * `lastActiveAt` first; only those of `conversation` (a route key) and/or
    * `sessionKey` when given.
@@ -224,7 +256,8 @@ export const ServerFrame = Type.Union([
   /**
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head }`; sessions → `SessionInfo[]`; topic.list → `Topic[]`; topic.switch →
-   * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; others → `{}`. Errors carry the lane's
+   * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
+   * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
    */
   ClientResultFrame,
@@ -235,5 +268,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'watch.add', 'watch.remove', 'watch.list', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
