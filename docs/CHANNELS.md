@@ -272,7 +272,7 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 
 - 你输入的每一行都是一条文本输入。
 - 身份是配置里的本地主体，默认就是主人，所以和飞书私聊进的是同一个主体、同一个 session（`main`）。
-- 可用命令：`/steer`、`/interrupt`、`/approve <id>`、`/deny <id>`、`/sessions`。
+- 可用命令：`/steer`、`/interrupt`、`/approve <id>`、`/deny <id>`、`/sessions`、`/waits`（你在等的运行与会话、未读的通知；`/waits stop <id>`、`/waits resume <id>`）。
 
 ### 输出怎么处理
 
@@ -280,6 +280,24 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 - `full` 档能看到全部事件：文字增量、每次工具调用的输入摘要和结果预览、计划、审批请求及其 id。
 - 断线后用 `--from <seq>` 重连，持久事件一条不丢。
 - 在终端发起的轮次，回复路由是本地，不会推到飞书。
+
+### 派出去，被告知（Dispatch and be told，只有终端）
+
+`docs/design/waited-on/` §6.4 的终端一半。只要守护进程在跑，不需要显示端，也不需要任何渠道。派一个任务运行出去就可以走开，回来再问它怎么样了：
+
+```text
+$ aio run --agent dev --detach -- fix the flaky test
+r_42 started; waiting: you (aio notify, aio wait r_42)
+$ aio wait r_42                     # 或者过一会儿再来：aio notify
+run:r_42 (dev) finished: completed. Done: the test now waits for the server. 3 files changed.
+```
+
+- `aio run --detach` 让你成为这次运行的等待者，马上返回；运行的结局写进你的通知（feed），守护进程重启也不丢、不重复。
+- `aio wait <runId | 会话键>` 阻塞到运行结束（或会话的下一轮结束），打印结局：退出码 0 完成、1 失败、124 `--timeout`、69 连不上守护进程（或它太旧、没有等待）、75 你的等待太多。Ctrl-C 或关掉终端都不丢：等待还在，`aio notify` 之后照样告诉你。守护进程重启（比如升级）时它自己重连、接着等，不会把重启当成运行失败。它登记的等待只记 feed，`--route owner` 才会另外推到主人的私聊（那一半在下一个增量）。
+- 阻塞的 `aio run` 也登记一个只记 feed 的等待：终端被关掉时结局留在 `aio notify` 里；正常打印了结局就标为已读。
+- `aio input --session <键> --notify <文字>` 先登记等待、再发这条输入：这条输入那一轮结束时你会收到通知。
+- `aio notify [--all] [--follow]` 按顺序打印通知并标为已读；没读的通知不会过期，离开多久回来都还在；`aio wait list | remove <id> | resume <id>` 列出、停止、恢复等待。
+- 子会话卡在一个问题上（`needs you`，退出码 10）、`aio answer`、在飞书里 `/run`、`/waits` 是下一个增量。
 
 ## 5. 私有通道（`channel/jsonl-bridge`）
 
