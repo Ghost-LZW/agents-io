@@ -1757,9 +1757,15 @@ differences and the choices the design left open:
   `run.model`); the permission mode is the instance profile's as the headless adapter derives it
   (the default agent's `bypass` profile gives `bypassPermissions`, whose warning is a startup
   screen); the instructions go inline (no file); the first message after `--`, at most 16 KiB
-  (more: `pane_start_failed launch`). An effort is not given (the interactive CLI's flag is not
-  checked) and the declaration's note names it. `--effort`, `--disallowedTools` and the initial
-  prompt's transcript line are still to be checked against the interactive CLI.
+  (more: `pane_start_failed launch`). The effort goes as `--effort <level>` when it is a level
+  Claude Code takes (checked against `claude --help` of 2.1.322, which has the flag; another level is
+  left out and the declaration's note names it). Checked against the real tools on 2026-12-05
+  without starting anything: herdr 0.9.3's `session list --json`, `pane process-info --pane`,
+  `agent list` and its API schema's `tab_created` (`tab.tab_id`, `root_pane.pane_id`,
+  `.terminal_id`) are what the client reads, and `pane run <pane> <command>…` takes the line;
+  Claude Code takes `--session-id`, `--model`, `--effort`, `--permission-mode`,
+  `--disallowedTools <tools...>` and `--append-system-prompt`. Still to see on a real start: the
+  initial prompt's transcript line, and how the `bypassPermissions` warning screen surfaces.
 - **What the host sees.** `session.bound` with the declaration is sent at ready (or at a startup
   screen with `starting: true`, then again without it once ready), not at the bind; `session.ready
   { model }` whenever the transcript's main-thread model changes, so `placement.modelId` follows it.
