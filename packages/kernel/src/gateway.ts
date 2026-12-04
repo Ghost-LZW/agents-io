@@ -68,6 +68,9 @@ import {
   type KernelNamedModel,
   type ModelsAnswer,
   type ModelsQuery,
+  type RunConfigApplies,
+  type SessionConfig,
+  type SessionConfigSet,
   type SessionCreateAnswer,
   type SessionCreateArgs,
   type KernelSendResult,
@@ -397,6 +400,26 @@ function runPlacement(o: RunOverride, presetGiven: boolean): { modelName?: strin
     ...(o.effort !== undefined ? { effort: o.effort } : {}),
     ...(o.mode !== undefined ? { mode: o.mode } : {}),
   };
+}
+
+/** What is set for a session after a change (`KernelRunOverrides`: a value sets, `null` clears, absent stays); the chosen name goes with what it chose. */
+function mergeRunOverride(cur: RunOverride, o: KernelRunOverrides): RunOverride {
+  const next = { ...cur };
+  // A preset or model set without a name clears the name.
+  if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
+  else if (o.preset !== undefined || o.model !== undefined) delete next.named;
+  if (o.preset !== undefined) o.preset === null ? delete next.preset : (next.preset = o.preset);
+  if (o.model !== undefined) o.model === null ? delete next.model : (next.model = o.model);
+  if (o.effort !== undefined) o.effort === null ? delete next.effort : (next.effort = o.effort);
+  if (o.mode !== undefined) next.mode = o.mode;
+  if (o.profile !== undefined) o.profile === null ? delete next.profile : (next.profile = o.profile);
+  return next;
+}
+
+/** The same overrides (every key, the chosen name too): a change that changes nothing. */
+function sameOverride(a: RunOverride, b: RunOverride): boolean {
+  const canon = (o: RunOverride): string => JSON.stringify(Object.keys(o).sort().map((k) => [k, (o as Record<string, unknown>)[k]]));
+  return canon(a) === canon(b);
 }
 
 interface RunningChannel {
@@ -739,7 +762,7 @@ export class Gateway {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
       // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping does not.
-      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' ? this.unplaced.get(e.sessionKey) : undefined;
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
@@ -1258,7 +1281,9 @@ export class Gateway {
       },
       laneHarness: (key, module) => gw().laneHarness(key, module),
       sessionRun: (key) => gw().sessionRun(key),
-      setSessionRun: (key, o) => gw().setRunOverride(key, o),
+      setSessionRun: (key, o, by) => gw().setRunOverride(key, o, by),
+      sessionConfig: (key) => gw().sessionConfig(key),
+      changeSessionConfig: (key, set, origin) => gw().runConfigChange(key, set, origin, { lenient: set.lenient === true }) as ReturnType<KernelBackend['changeSessionConfig']>,
       presets: () => gw().presetViews(),
       offering: (cap) => gw().offering(cap),
       channelFor: (route) => gw().channelFor(route)?.adapter,
@@ -2173,6 +2198,31 @@ export class Gateway {
       adapterCache.set(name, wrapped);
       return wrapped;
     };
+    // Feature `session.config` (PL-4): a harness that cannot switch its model in-process but resumes
+    // runs each model and effort on an adapter object of its own (the same id), so a turn planning
+    // another one makes the lane close the binding and open it again on the same native session.
+    const opened = new Map<string, { model: string | null; effort: string | null; adapter: HarnessAdapter }>();
+    const reopenAdapter = (name: string, run: RunSpec): HarnessAdapter => {
+      const base = wrapAdapter(name);
+      const model = run.model ?? null;
+      const effort = run.effort ?? null;
+      const cur = opened.get(name);
+      if (!cur) {
+        opened.set(name, { model, effort, adapter: base });
+        return base;
+      }
+      if (cur.model === model && cur.effort === effort) return cur.adapter;
+      const caps = this.capsKnown(sessionKey, name);
+      // In-process switching (or no resume, or not probed yet): the same binding takes it. An effort
+      // alone reopens only where the harness does not say it switches (or has) one (`effortSwitch` `reopen`).
+      if (!caps || caps.switchModelMidSession || !caps.resume || (cur.model === model && caps.switchEffortMidSession !== undefined)) {
+        Object.assign(cur, { model, effort });
+        return cur.adapter;
+      }
+      const next = sameAdapter(base);
+      opened.set(name, { model, effort, adapter: next });
+      return next;
+    };
     const effectiveMcpTools = (() => {
       if (!sessionMcpTools) return agent.toolNames;
       if (!agent.toolNames) return [...sessionMcpTools];
@@ -2188,10 +2238,12 @@ export class Gateway {
       // A created session's turns run where it was placed (`place:<key>`, feature `session.create.place`).
       harness: wrapAdapter(provided ? agent.harness : (this.placeRecord(sessionKey)?.instance ?? agent.harness)),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
-      harnessFor: (name: string) =>
+      harnessFor: (name: string, run?: RunSpec) =>
         this.takeovers.get(sessionKey)?.instance === name
           ? this.takeovers.get(sessionKey)!.takeover.harness
-          : wrapAdapter(name),
+          : provided || !run || !this.reopensLocally(name)
+            ? wrapAdapter(name)
+            : reopenAdapter(name, run),
       resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed) => this.keepCaps(sessionKey, caps, harnessId, assumed),
@@ -2301,12 +2353,12 @@ export class Gateway {
   /**
    * A session exists once it has an agent or launch row, a lane, or anything in its
    * log but topic bookkeeping (a new topic's key gets `topic.changed` before its lane
-   * opens). The log counts for sessions of the unconfigured default agent, which never
-   * get an agent row.
+   * opens) and run-config changes (a chat's `/model` before its first message: `config.changed`).
+   * The log counts for sessions of the unconfigured default agent, which never get an agent row.
    */
   private sessionExists(sessionKey: string): boolean {
     if (this.records.agentOf(sessionKey) !== undefined || this.records.launchOf(sessionKey) || this.lanes.has(sessionKey)) return true;
-    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed') return true;
+    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed') return true;
     return false;
   }
 
@@ -5082,10 +5134,9 @@ ${a.summary}` }],
    * also while it is unavailable for now), and the run with what is set for the session over the agent's. `preset` is the one set here,
    * else the agent's; `stalePreset` one set here that is no longer given (not configured, or no module provides presets now).
    */
-  private sessionRun(key: string): KernelSessionRun {
+  private sessionRun(key: string, o: RunOverride = this.runOverride(key)): KernelSessionRun {
     const c = this.o.config;
     const agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
-    const o = this.runOverride(key);
     const set = this.overridePreset(o);
     const inst = set?.inst ?? c.harnesses[agent.harness] ?? c.harnesses[c.defaultHarness]!;
     // Feature `session.create.place`: where it was created, an `instance:` name.
@@ -5195,20 +5246,260 @@ ${a.summary}` }],
     }
   }
 
-  /** Set (a value) or clear (`null`) what is set for a session's next turns (`KernelContext.runConfig.set`); a preset must be one its provider gives. */
-  private setRunOverride(key: string, o: KernelRunOverrides): void {
-    if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) throw new Error(`no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`);
+  /**
+   * Set (a value) or clear (`null`) what is set for a session's next turns (`KernelContext.runConfig.set`;
+   * the chat's `/preset`, `/plan`, `/bypass`): `changeRun`, as `by`. A refusal throws with its `code`.
+   */
+  private setRunOverride(key: string, o: KernelRunOverrides, by = 'kernel'): void {
+    this.changeRun(key, o, { by, ...(o.newContext !== undefined ? { newContext: o.newContext } : {}) });
+  }
+
+  /**
+   * The one function every run-config change goes through (feature `session.config`; INVARIANTS
+   * PL-3, PL-4): `session.config.set`, `control` `set_model` / `set_effort` and the chat's `/model`
+   * and `/effort` (through `runConfigChange`, which turns a name into what it sets), and
+   * `KernelContext.runConfig.set` (the chat's `/preset`, `/plan`, `/bypass`). It checks the preset,
+   * that the session stays where it was placed (`checkStaysPlaced`), what the session's caps say
+   * (`unsupported` for a model, effort or mode change where they say `none`; `effort_unknown` outside
+   * the declared levels; the caps of the instance the next turn runs on) and a change of harness
+   * kind, or of instance to one without a native session of it, on a session that has a native
+   * session already (`model_other_harness` unless `newContext`; absent: taken, as `runConfig.set`
+   * always took it). A change that changes nothing writes nothing. Then it writes what is set and
+   * `config.changed` in one transaction (`within` runs in it: a frame's kept answer, PR-3). Nothing
+   * applies inside a turn: the next turn's plan reads it (PL-4).
+   */
+  private changeRun(key: string, o: KernelRunOverrides, a: { by: string; newContext?: boolean; within?: (applies: RunConfigApplies, seq: number) => void }): { applies: RunConfigApplies; seq: number } {
+    const no = (code: string, message: string, detail?: Record<string, unknown>): never => {
+      throw Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+    };
+    if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) no('model_unknown', `no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`, { model: `preset:${o.preset}` });
     this.checkStaysPlaced(key, o);
-    const next = { ...this.runOverride(key) };
-    // The chosen name goes with what it chose: a preset or model set without one clears it.
-    if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
-    else if (o.preset !== undefined || o.model !== undefined) delete next.named;
-    if (o.preset !== undefined) o.preset === null ? delete next.preset : (next.preset = o.preset);
-    if (o.model !== undefined) o.model === null ? delete next.model : (next.model = o.model);
-    if (o.effort !== undefined) o.effort === null ? delete next.effort : (next.effort = o.effort);
-    if (o.mode !== undefined) next.mode = o.mode;
-    if (o.profile !== undefined) o.profile === null ? delete next.profile : (next.profile = o.profile);
-    this.records.setFlag(`run:${key}`, Object.keys(next).length ? JSON.stringify(next) : undefined);
+    const cur = this.runOverride(key);
+    const next = mergeRunOverride(cur, o);
+    // A session whose run cannot be said (its agent is gone): stored as before, nothing more to check.
+    const runOf = (x: RunOverride): KernelSessionRun | undefined => {
+      try {
+        return this.sessionRun(key, x);
+      } catch {
+        return undefined;
+      }
+    };
+    const before = runOf(cur);
+    const after = runOf(next);
+    // Nothing changes (`/plan on` while on, a module setting what is set each message): nothing written, no `config.changed` (PL-4: once per change).
+    if (sameOverride(cur, next)) return { applies: 'next_turn', seq: this.hub.log.head(key) };
+    if (after === undefined) return this.writeRun(key, next, 'next_turn', a);
+    const own = this.sessionCaps(key);
+    // The caps of the instance the next turn runs on: the session's own, else (a preset or `instance:`
+    // set since, until the next turn binds it) derived from what is known of that instance.
+    const caps = (own !== undefined && before?.harness === after.harness ? own : undefined) ?? this.runCapsOf(key, after.harness);
+    const sameInstance = before === undefined || before.harness === after.harness;
+    const modelChanged = before === undefined || before.model !== after.model || !sameInstance;
+    const effortChanged = before === undefined || before.effort !== after.effort;
+    const frozen = own?.observed === true || own?.readOnly === true || this.takeovers.has(key);
+    const why = frozen ? (own?.observed ? 'an observed terminal agent: change it in its terminal' : this.takeovers.has(key) ? "its harness's own terminal UI holds it: change it there" : 'it is read only') : undefined;
+    if (frozen && (modelChanged || effortChanged || (o.mode !== undefined && o.mode !== (before?.mode ?? 'default'))))
+      no('unsupported', `session ${key} takes no run-config change: ${why}`, { sessionKey: key });
+    if (modelChanged && sameInstance && caps?.modelSwitch === 'none' && (o.preset !== undefined || o.model !== undefined || o.named !== undefined))
+      no('unsupported', `${after.harness} cannot change its model on this session (it neither switches in-process nor reopens on the same native session)`, { harness: after.harness });
+    if (effortChanged && caps?.effortSwitch === 'none' && typeof o.effort === 'string')
+      no('unsupported', `${after.harness} (${after.kind}) has no effort setting that applies`, { harness: after.harness });
+    // The levels of the harness the next turn runs on.
+    const efforts = caps?.efforts;
+    if (typeof o.effort === 'string' && efforts !== undefined && !efforts.includes(o.effort))
+      no('effort_unknown', `${after.harness} takes effort ${efforts.join(', ')}, not ${o.effort}`, { effort: o.effort, efforts });
+    // A native session already: what the change does to it.
+    const natives = this.index.get(key)?.natives ?? {};
+    const hasContext = Object.keys(natives).length > 0;
+    const kindChanged = before !== undefined && before.kind !== after.kind;
+    // Another instance (of this kind or another) resumes its own native session when it has one (`resumeFor`), else starts one: the conversation so far is not in it.
+    const losesContext = hasContext && !sameInstance && natives[after.harness] === undefined;
+    if (a.newContext === false && hasContext && (kindChanged || losesContext))
+      no(
+        'model_other_harness',
+        kindChanged
+          ? `that runs on ${after.kind}; session ${key} runs ${before!.kind}, whose conversation ${after.kind} cannot continue (ask for a new context: newContext, aio model --new-context)`
+          : `that runs on the instance ${after.harness}, which has no native session of ${key}: its conversation would start anew (ask for a new context: newContext, aio model --new-context)`,
+        { kind: after.kind, sessionKind: before!.kind, harness: after.harness },
+      );
+    let applies: RunConfigApplies = 'next_turn';
+    if (hasContext && (kindChanged || !sameInstance)) applies = natives[after.harness] !== undefined ? 'next_turn_reopen' : 'next_turn_new_context';
+    else if (hasContext && ((modelChanged && caps?.modelSwitch === 'reopen') || (effortChanged && caps?.effortSwitch === 'reopen'))) applies = 'next_turn_reopen';
+    return this.writeRun(key, next, applies, a);
+  }
+
+  /** The run-config caps (`SessionCaps`) the session would have on `instance`, from what is known of it; undefined while not probed. */
+  private runCapsOf(key: string, instance: string): SessionCaps | undefined {
+    const probed = this.capsKnown(key, instance);
+    if (probed === undefined) return undefined;
+    return deriveSessionCaps({ probed, reopen: this.providedOf(key) === undefined && this.reopensLocally(instance), ...(this.takeovers.has(key) ? { takeover: true } : {}) });
+  }
+
+  /** What `changeRun` decided, written with its `config.changed` in one transaction. */
+  private writeRun(key: string, next: RunOverride, applies: RunConfigApplies, a: { by: string; within?: (applies: RunConfigApplies, seq: number) => void }): { applies: RunConfigApplies; seq: number } {
+    return this.hub.batch(() => {
+      this.records.setFlag(`run:${key}`, Object.keys(next).length ? JSON.stringify(next) : undefined);
+      let v: Pick<SessionConfig, 'model' | 'modelSource' | 'profile' | 'modelId' | 'effort' | 'mode' | 'preset'>;
+      try {
+        v = this.sessionConfig(key);
+      } catch {
+        const c = runPlacement(next, this.overridePreset(next) !== undefined);
+        v = { model: c.modelName ?? null, ...(c.modelSource ? { modelSource: c.modelSource } : {}), ...(c.profile ? { profile: c.profile } : {}), modelId: next.model ?? null, effort: next.effort ?? null, mode: next.mode ?? 'default', preset: next.preset ?? null };
+      }
+      const e = this.hub.append(key, {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          t: 'config.changed',
+          model: v.model,
+          ...(v.modelSource !== undefined ? { modelSource: v.modelSource } : {}),
+          ...(v.profile !== undefined ? { profile: v.profile } : {}),
+          modelId: v.modelId,
+          effort: v.effort,
+          mode: v.mode,
+          preset: v.preset,
+          applies,
+          by: a.by,
+        },
+      });
+      a.within?.(applies, e.seq);
+      return { applies, seq: e.seq };
+    });
+  }
+
+  /** The caps known for a session on `instance` (its lane's probe of it, else the instance's, else another lane's latest probe of it); undefined while not probed. */
+  private capsKnown(key: string, instance: string): HarnessCaps | undefined {
+    const kept = this.probedCaps.get(key);
+    return kept?.harnessId === instance ? kept.caps : (this.instanceCaps.get(instance) ?? this.lastProbe.get(instance));
+  }
+
+  /**
+   * `session.config` (feature `session.config`; `KernelContext.runConfig.config`): what the session's
+   * next turn runs (`sessionRun`), the name chosen for it (`runPlacement`), the presets, the
+   * run-config caps and its machine.
+   */
+  sessionConfig(key: string): SessionConfig {
+    const run = this.sessionRun(key);
+    const o = this.runOverride(key);
+    const chosen = runPlacement(o, this.overridePreset(o) !== undefined);
+    const caps = this.sessionCaps(key) ?? this.runCapsOf(key, run.harness);
+    return {
+      model: chosen.modelName ?? run.model ?? null,
+      ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
+      ...(chosen.profile !== undefined ? { profile: chosen.profile } : {}),
+      modelId: run.model ?? null,
+      effort: run.effort ?? null,
+      mode: run.mode ?? 'default',
+      preset: run.preset ?? null,
+      overridden: run.overridden,
+      presets: this.presetViews(),
+      harness: { instance: run.harness, kind: run.kind, plan: run.plan, compact: run.compact !== undefined },
+      caps: {
+        ...(caps?.modelSwitch !== undefined ? { modelSwitch: caps.modelSwitch } : {}),
+        ...(caps?.effortSwitch !== undefined ? { effortSwitch: caps.effortSwitch } : {}),
+        ...(caps?.efforts !== undefined ? { efforts: caps.efforts } : {}),
+      },
+      machine: this.placement(key)?.machine ?? LOCAL_MACHINE,
+    };
+  }
+
+  /** The `session.config` frame (LocalHost): a known session's `sessionConfig`, else `not_found`. */
+  sessionConfigAnswer(key: string): Outcome {
+    if (!this.isOurSession(key)) return fail('not_found', `no session ${key}`);
+    try {
+      return { ok: true, value: this.sessionConfig(key) };
+    } catch (e) {
+      return fail('no_agent', (e as Error).message);
+    }
+  }
+
+  /** The `session.config.set` frame (LocalHost): once per principal and `opId` (PR-3), on a known session; `runConfigChange`. */
+  setSessionConfig(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+    if (this.stopped) return Promise.resolve(fail('stopped', 'daemon is stopping'));
+    const principal = origin.principal?.id ?? 'local';
+    const { sessionKey, opId, ...set } = args;
+    return this.clientOps.run({ principal, opId, frameType: 'session.config.set', sessionKey }, async (op) => {
+      if (!this.isOurSession(sessionKey)) return fail('not_found', `no session ${sessionKey}`);
+      return this.runConfigChange(sessionKey, set, origin, { within: (answer, seq) => op.settle(answer, seq) });
+    });
+  }
+
+  /**
+   * A change of a session's run config as a client asks it (feature `session.config`): the
+   * `session.config.set` frame, `control` `set_model` / `set_effort`, `KernelContext.runConfig.change`
+   * (the chat's `/model`, `/effort`). Who may: `Policy.control` (`set_model` for a model or mode,
+   * `set_effort` for an effort), and a caller that is not the owner only what the agent's
+   * `sessionParams.models` grants, as for `session.create` (absent: no model or effort; a list: those
+   * names; `"*"`: every listed name, no free `id:`); clearing back to the agent's own needs no grant.
+   * The model name is resolved on the session's machine (`resolveName`: `preset:`, `instance:`,
+   * `id:`, bare); `lenient` takes a bare name that is not listed as a model id. Then `changeRun`.
+   */
+  async runConfigChange(key: string, set: SessionConfigSet, origin: Origin, opts: { lenient?: boolean; within?: (answer: Outcome, seq: number) => void } = {}): Promise<Outcome & { takenAsId?: boolean }> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; its run is set by run.start`, { sessionKey: key });
+    const ops: ('set_model' | 'set_effort')[] = [];
+    if (set.model !== undefined || set.mode !== undefined || set.newContext !== undefined) ops.push('set_model');
+    if (set.effort !== undefined) ops.push('set_effort');
+    for (const op of ops) if ((await this.policy.control({ sessionKey: key, op, origin })) !== 'allow') return refusal('forbidden', `${op} on ${key} is not allowed for ${origin.principal?.id ?? 'this caller'}`, { op });
+    let agent: AgentConfig;
+    try {
+      agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
+    } catch (e) {
+      return fail('no_agent', (e as Error).message);
+    }
+    const owner = (origin.principal?.labels ?? []).includes(OWNER_LABEL);
+    if (!owner) {
+      const grant = agent.configured ? agent.sessionParams?.models : undefined;
+      const chosen = (['model', 'effort'] as const).filter((k) => typeof set[k] === 'string');
+      if (chosen.length && grant === undefined) return refusal('launch_not_allowed', `only the owner chooses ${chosen.join(', ')} for agent ${agent.name}'s sessions (its sessionParams.models is not set)`, { fields: chosen });
+      if (typeof set.model === 'string' && (grant === '*' ? set.model.startsWith('id:') : !grant!.includes(set.model)))
+        return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model ${set.model}`, { fields: ['model'], model: set.model });
+    }
+    const o: KernelRunOverrides = {};
+    let takenAsId = false;
+    if (set.model === null) Object.assign(o, { model: null, preset: null, named: null });
+    else if (set.model !== undefined) {
+      const machine = this.placement(key)?.machine ?? LOCAL_MACHINE;
+      const names = this.configNames(machine);
+      const prefixed = /^(preset|instance|id):/.test(set.model);
+      let r = resolveName(set.model, machine, names);
+      // A free model id only for the owner (a grant never gives one: `"*"` is every listed name).
+      if (!r.ok && opts.lenient && owner && !prefixed) {
+        r = resolveName(`id:${set.model}`, machine, names);
+        takenAsId = true;
+      }
+      if (!r.ok) return r;
+      if (!r.ready) return refusal('model_unavailable', `${set.model} is not ready on ${machine}: ${r.why ?? 'unknown'}`, { model: set.model, machine, why: r.why ?? 'unknown' });
+      if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
+      else if (r.instance !== undefined) Object.assign(o, { named: r.named, preset: null, model: null, effort: null });
+      else Object.assign(o, { model: r.model ?? null });
+    }
+    if (set.effort !== undefined) o.effort = set.effort;
+    if (set.mode !== undefined) o.mode = set.mode;
+    // Plan mode only where the next turn's harness has it (`runConfig.set` stores it anyway, as it always did; the harness ignores it).
+    if (set.mode === 'plan') {
+      let plan = false;
+      try {
+        plan = this.sessionRun(key, mergeRunOverride(this.runOverride(key), o)).plan;
+      } catch {
+        plan = false;
+      }
+      if (!plan) return refusal('unsupported', `Plan mode is not available on the harness ${key}'s next turn runs on`, { mode: 'plan' });
+    }
+    try {
+      const { applies } = this.changeRun(key, o, {
+        by: origin.principal?.id ?? 'local',
+        newContext: set.newContext === true,
+        ...(opts.within ? { within: (applies, seq) => opts.within!({ ok: true, value: { ...this.sessionConfig(key), applies } }, seq) } : {}),
+      });
+      return { ok: true, value: { ...this.sessionConfig(key), applies }, ...(takenAsId ? { takenAsId } : {}) };
+    } catch (e) {
+      const err = e as Error & { code?: string; detail?: Record<string, unknown> };
+      if (err.code === undefined) throw e;
+      return refusal(err.code, err.message, err.detail);
+    }
   }
 
   /**
@@ -5689,6 +5980,13 @@ ${a.summary}` }],
    */
   async command(cmd: ClientCommand, origin: Origin, op?: Op): Promise<Outcome> {
     if (this.stopped) return fail('stopped', 'gateway is stopping');
+    // Feature `session.config`: `set_model` / `set_effort` are a run-config change (the function `session.config.set` goes through); no lane is opened for them.
+    if (cmd.type === 'control' && (cmd.op === 'set_model' || cmd.op === 'set_effort')) {
+      if (!this.isOurSession(cmd.sessionKey)) return fail('not_found', `no session ${cmd.sessionKey}`);
+      const value = cmd.arg === undefined || cmd.arg === '' ? null : cmd.arg;
+      const { takenAsId: _t, ...r } = await this.runConfigChange(cmd.sessionKey, cmd.op === 'set_model' ? { model: value } : { effort: value }, origin);
+      return r;
+    }
     // An input's id is fixed before the lane: a refused input is recorded under it.
     const inputId = cmd.type === 'input' ? (cmd.input.inputId ?? `in_${randomUUID()}`) : undefined;
     let lane: Lane;
@@ -6056,7 +6354,7 @@ ${a.summary}` }],
       if (this.isOurSession(sessionKey)) return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
     }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
-    if (created) this.applyPlace(sessionKey, by !== undefined ? { ...plan!, place: { ...plan!.place, by } } : plan!, args.title);
+    if (created) this.applyPlace(sessionKey, by !== undefined ? { ...plan!, place: { ...plan!.place, by } } : plan!, args.title, principal);
     const checked = plan ? plan.checked : prior?.unchecked !== true;
     let input: SessionCreateAnswer['input'];
     if (args.input) {
@@ -6266,7 +6564,7 @@ ${a.summary}` }],
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
-  private applyPlace(sessionKey: string, plan: PlacePlan, title?: string): void {
+  private applyPlace(sessionKey: string, plan: PlacePlan, title: string | undefined, by: string): void {
     const { agent, place, localCwd, run } = plan;
     this.hub.batch(() => {
       if (agent.configured) {
@@ -6293,6 +6591,22 @@ ${a.summary}` }],
           ...(title !== undefined ? { title } : {}),
         },
       });
+      // What was chosen for its turns (a model name, an effort): `config.changed`, as every path that sets it writes (feature `session.config`).
+      let v: SessionConfig | undefined;
+      try {
+        v = Object.keys(run).length ? this.sessionConfig(sessionKey) : undefined;
+      } catch {
+        v = undefined; // what placement says of it is enough; never a reason to refuse the create
+      }
+      if (v) {
+        this.hub.append(sessionKey, {
+          ts: Date.now(),
+          level: 'detail',
+          audience: 'status',
+          durability: 'durable',
+          body: { t: 'config.changed', model: v.model, ...(v.modelSource !== undefined ? { modelSource: v.modelSource } : {}), ...(v.profile !== undefined ? { profile: v.profile } : {}), modelId: v.modelId, effort: v.effort, mode: v.mode, preset: v.preset, applies: 'next_turn', by },
+        });
+      }
     });
   }
 
@@ -6347,7 +6661,7 @@ ${a.summary}` }],
     if (!plan.ok) return { reply: `Not started: ${plan.code}: ${plan.message}` };
     return {
       apply: (sessionKey) => {
-        this.applyPlace(sessionKey, plan);
+        this.applyPlace(sessionKey, plan, undefined, a.origin.principal?.id ?? 'local');
         const p = this.placement(sessionKey);
         return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
       },
@@ -6376,10 +6690,15 @@ ${a.summary}` }],
    * probed; kept after the lane closes, until the daemon stops. A stand-in (`assumed`) is not kept.
    */
   private readonly probedCaps = new Map<string, { harnessId: string; caps: HarnessCaps }>();
+  /** Each instance's latest probe by any lane (`capsKnown` only: what a run-config change checks before a session's next turn binds the instance). */
+  private readonly lastProbe = new Map<string, HarnessCaps>();
 
   private keepCaps(sessionKey: string, caps: HarnessCaps, harnessId: string, assumed: boolean): void {
     if (assumed) this.probedCaps.delete(sessionKey);
-    else this.probedCaps.set(sessionKey, { harnessId, caps });
+    else {
+      this.probedCaps.set(sessionKey, { harnessId, caps });
+      this.lastProbe.set(harnessId, caps);
+    }
   }
 
   /** `caps` as the chat `/status` says them: `/compact` and `/plan` only where the chat has the command. */
@@ -6437,7 +6756,21 @@ ${a.summary}` }],
       ...(run !== undefined && !provided ? { compact: run.compact !== undefined, plan: run.plan } : {}),
       ...(tui !== undefined ? { tui } : {}),
       ...(available !== undefined ? { available } : {}),
+      // Feature `session.config`: a local instance reopens on the same native session for a new model (`reopenAdapter`).
+      reopen: !provided && this.reopensLocally(instance),
+      ...(this.takeovers.has(sessionKey) ? { takeover: true } : {}),
     });
+  }
+
+  /**
+   * An instance of this daemon (not another machine's, not a module's agent) whose resumed open
+   * applies the run (`HarnessAdapter.resumeAppliesRun`; not Persona's): its lane can reopen it on
+   * the same native session for a new model (`reopenAdapter`).
+   */
+  private reopensLocally(instance: string): boolean {
+    if (this.o.config.harnesses[instance] === undefined || this.runsElsewhere(instance) || parsePlacedInstance(instance) !== undefined) return false;
+    const a = this.declared(instance);
+    return a === undefined || innerAdapter(a).resumeAppliesRun !== false;
   }
 
   /** `SessionInfo.observed` from the session's latest `session.bound.observe` (`observeBound`). */
@@ -6707,6 +7040,21 @@ type TakingOver = HarnessAdapter & Required<Pick<HarnessAdapter, 'takeover'>>;
 /** The static declarations the run-config commands, `/status` and `session.compact` read (`Gateway.runDeclarations`). */
 const RUN_DECLARATIONS = ['displayName', 'compact', 'modes', 'ownerProfileSwitch'] as const;
 type RunDeclarations = Pick<HarnessDeclarations, (typeof RUN_DECLARATIONS)[number]>;
+
+/**
+ * The same adapter under another object identity (feature `session.config`, PL-4): every member reads
+ * through to `a` (methods bound to it), so the id, caps and declarations are `a`'s; a lane holding the
+ * other object closes its binding and opens this one (`LaneOptions.harnessFor`), resuming the same
+ * native session (`resumeFor` keys on the id).
+ */
+function sameAdapter(a: HarnessAdapter): HarnessAdapter {
+  return new Proxy(a, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target) as unknown;
+      return typeof v === 'function' ? (v as (...args: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}
 
 /** A gateway wrapper over the kind's adapter (`inner`): what that adapter declares statically reads through. */
 abstract class WrappedHarness {

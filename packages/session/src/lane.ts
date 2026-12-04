@@ -78,8 +78,11 @@ export interface LaneOptions {
    * names. Each open uses it; a turn naming another adapter than the open
    * session's closes that session and opens the new one (next generation).
    * `harness` stays the adapter events are attributed to before the first open.
+   * `run` (the turn's plan): another adapter object for the same id when that harness needs a new
+   * process for it (a model it cannot switch to in-process, INVARIANTS PL-4): the binding is closed
+   * and opened again on the same native session (`resumeFor` keys on the id).
    */
-  harnessFor?: (name: string) => HarnessAdapter;
+  harnessFor?: (name: string, run?: RunSpec) => HarnessAdapter;
   /** Native id to resume when opening this adapter id (with `harnessFor`; wins over `resume`). */
   resumeFor?: (harnessId: string) => string | undefined;
   /**
@@ -1601,13 +1604,14 @@ export class Lane {
   }
 
   private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
-    const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness) : this.o.harness;
+    const adapter = this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness;
     if (this.session && adapter !== this.adapter) {
-      // The turn names another harness: end this binding, the next one opens below.
+      // The turn names another harness (or the same one in a new process: its model changed, PL-4): end this binding, the next one opens below.
       const old = this.session;
       this.session = undefined;
-      this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: `switching harness ${this.adapter.id} → ${adapter.id}` } });
-      await old.close(`switching to harness ${adapter.id}`).catch(() => undefined);
+      const same = adapter.id === this.adapter.id;
+      this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: same ? `reopening harness ${adapter.id} on the same session: its model or effort changed` : `switching harness ${this.adapter.id} → ${adapter.id}` } });
+      await old.close(same ? `reopening harness ${adapter.id}` : `switching to harness ${adapter.id}`).catch(() => undefined);
     }
     if (this.session && this.capsAssumed) {
       // Stand-in caps (`probe`'s `assumed`): asked again each turn until the harness can say.
@@ -1709,7 +1713,7 @@ export class Lane {
         // The away gate (docs/design/host-executor §9.3): the harness this turn would run on takes
         // no turn now (its machine is not connected): the batch goes back to the head of the queue
         // as it was, never opened, started or rejected; the queue starts again when it is ready.
-        const av = (this.o.harnessFor ? this.o.harnessFor(run.harness) : this.o.harness).availability;
+        const av = (this.o.harnessFor ? this.o.harnessFor(run.harness, run) : this.o.harness).availability;
         if (av && av.state() === 'away') {
           this.turn = undefined;
           this.queue.unshift(...batch);
@@ -2048,7 +2052,8 @@ export class Lane {
         }
         return;
       case 'session.placed':
-        // The daemon's own record of where it placed the session (PL-6): an adapter (a bridge, an executor's relay) never writes it.
+      case 'config.changed':
+        // The daemon's own records of where it placed the session (PL-6) and of a run-config change (PL-4): an adapter (a bridge, an executor's relay) never writes them.
         return;
       default:
         this.emitHarness(e, gen);

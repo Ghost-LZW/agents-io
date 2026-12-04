@@ -58,6 +58,8 @@ export const claudeTuiCaps: HarnessCaps = {
   resume: true,
   switchModelMidSession: false,
   switchProfileMidSession: false,
+  // The terminal's own: changed there.
+  switchEffortMidSession: false,
 };
 
 export class ClaudeTuiHarness implements HarnessAdapter {

@@ -173,6 +173,14 @@ export interface HarnessAdapter {
    */
   readonly attach?: 'join' | 'takeover';
   /**
+   * Static (feature `session.config`, INVARIANTS PL-4): `false` when `open({ resume })` attaches to
+   * the native session as it is and does not apply the run's model or effort (Persona: the Hub
+   * session keeps its own). The host then never reopens a session for a new model
+   * (`SessionCaps.modelSwitch` `none` where the harness does not switch in-process). Absent: a
+   * resumed open applies the run.
+   */
+  readonly resumeAppliesRun?: boolean;
+  /**
    * Hand a session to the harness's own terminal UI (`attach: 'takeover'`, decision 15). The host
    * has released the session's binding (its lane was idle) and chosen the native session the
    * terminal runs on: the session's own on this instance when it has one (`resume`), else a new

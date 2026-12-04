@@ -26,7 +26,7 @@ const decl = (o: Partial<ObserveDeclaration>): ObserveDeclaration => ({ input: '
 describe('session caps derivation', () => {
   it('a session that is not observed: input full, the probed steer, interrupt, approvals, questions and resume, the queue cancellable; what the daemon honours for compact, plan and the terminal UI #CL-1', () => {
     const c = deriveSessionCaps({ probed, compact: true, plan: false, tui: 'takeover', available: 'ready' });
-    expect(c).toEqual({ input: 'full', readOnly: false, observed: false, steer: 'tool_boundary', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: true, compact: true, plan: false, tui: 'takeover', available: 'ready' });
+    expect(c).toEqual({ input: 'full', readOnly: false, observed: false, steer: 'tool_boundary', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: true, compact: true, plan: false, tui: 'takeover', available: 'ready', modelSwitch: 'turn' });
     expect(errors(SessionCaps, c)).toEqual([]);
     expect(capsColumn(c)).toBe('can steer,stop,queue');
     expect(capsLine(c)).toBe('can: steer at tool boundaries, stop, approvals, questions, compact, terminal UI');
@@ -34,7 +34,8 @@ describe('session caps derivation', () => {
 
   it('what the daemon cannot tell is left out: no compact, plan, tui or available given, none said #CL-1', () => {
     const c = deriveSessionCaps({ probed: { ...probed, steer: 'none', interrupt: false } });
-    expect(Object.keys(c).sort()).toEqual(['approvals', 'cancelQueued', 'input', 'interrupt', 'observed', 'questions', 'readOnly', 'resume', 'steer']);
+    // `modelSwitch` follows from `switchModelMidSession`, always probed; `effortSwitch` only when the harness says (feature session.config).
+    expect(Object.keys(c).sort()).toEqual(['approvals', 'cancelQueued', 'input', 'interrupt', 'modelSwitch', 'observed', 'questions', 'readOnly', 'resume', 'steer']);
     expect(capsColumn(c)).toBe('can queue');
     expect(capsLine(c)).toBe('can: approvals, questions; cannot: steer (queued instead), stop');
   });
@@ -59,6 +60,31 @@ describe('session caps derivation', () => {
     expect(future).not.toHaveProperty('readOnly');
     expect(future).not.toHaveProperty('cancelQueued');
     expect(errors(SessionCaps, future)).toEqual([]);
+  });
+
+  it('how a model or effort change applies: turn where the harness switches in-process, reopen where it resumes and the daemon can reopen it, else none; observed, read-only and taken-over sessions none; effort as the harness says, levels only when declared #PL-4 #CL-1', () => {
+    // Claude Code / Codex: in-process, per turn; Claude Code's levels.
+    const cc = deriveSessionCaps({ probed: { ...probed, switchEffortMidSession: true, efforts: ['low', 'high'] }, reopen: true });
+    expect(cc).toMatchObject({ modelSwitch: 'turn', effortSwitch: 'turn', efforts: ['low', 'high'] });
+    expect(errors(SessionCaps, cc)).toEqual([]);
+    // ACP: the model per turn (its model config option); no effort.
+    expect(deriveSessionCaps({ probed: { ...probed, switchModelMidSession: true, switchEffortMidSession: false }, reopen: true })).toMatchObject({ modelSwitch: 'turn', effortSwitch: 'none' });
+    // No in-process switch, resumes: reopen where the daemon can reopen it (a local instance whose resumed open applies the run), none elsewhere.
+    const fixed = { ...probed, switchModelMidSession: false, switchEffortMidSession: false };
+    expect(deriveSessionCaps({ probed: fixed, reopen: true })).toMatchObject({ modelSwitch: 'reopen', effortSwitch: 'none' });
+    expect(deriveSessionCaps({ probed: fixed, reopen: false })).toMatchObject({ modelSwitch: 'none' });
+    expect(deriveSessionCaps({ probed: { ...fixed, resume: false }, reopen: true })).toMatchObject({ modelSwitch: 'none' });
+    // A harness that does not say about effort: with its model where that reopens (the reopen takes the effort too), else left out (an older executor's inventory), never guessed.
+    const { switchEffortMidSession: _s, ...unsaid } = fixed;
+    expect(deriveSessionCaps({ probed: unsaid, reopen: true })).toMatchObject({ modelSwitch: 'reopen', effortSwitch: 'reopen' });
+    expect(deriveSessionCaps({ probed: unsaid, reopen: false })).not.toHaveProperty('effortSwitch');
+    expect(deriveSessionCaps({ probed })).not.toHaveProperty('effortSwitch');
+    expect(deriveSessionCaps({ probed })).not.toHaveProperty('efforts');
+    // An observed terminal agent, and a session its terminal UI holds: changed there.
+    const observed = deriveSessionCaps({ probed: { ...observeProbe, switchEffortMidSession: true, efforts: ['low'] }, observe: decl({}), reopen: true });
+    expect(observed).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none' });
+    expect(observed).not.toHaveProperty('efforts');
+    expect(deriveSessionCaps({ probed: { ...probed, switchEffortMidSession: true }, takeover: true })).toMatchObject({ modelSwitch: 'none', effortSwitch: 'none' });
   });
 
   it('a session whose machine is away says so: its inputs wait #CL-1', () => {

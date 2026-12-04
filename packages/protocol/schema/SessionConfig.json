@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionConfig",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "model",
+    "modelId",
+    "effort",
+    "mode",
+    "preset",
+    "overridden",
+    "presets",
+    "harness",
+    "caps",
+    "machine"
+  ],
+  "properties": {
+    "model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "modelSource": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "modelId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "effort": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mode": {
+      "anyOf": [
+        {
+          "const": "default",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "type": "string"
+        }
+      ]
+    },
+    "preset": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "overridden": {
+      "type": "boolean"
+    },
+    "presets": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "harness": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "instance",
+        "kind",
+        "plan",
+        "compact"
+      ],
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "plan": {
+          "type": "boolean"
+        },
+        "compact": {
+          "type": "boolean"
+        }
+      }
+    },
+    "caps": {
+      "type": "object",
+      "properties": {
+        "modelSwitch": {
+          "anyOf": [
+            {
+              "const": "turn",
+              "type": "string"
+            },
+            {
+              "const": "reopen",
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "type": "string"
+            }
+          ]
+        },
+        "effortSwitch": {
+          "anyOf": [
+            {
+              "const": "turn",
+              "type": "string"
+            },
+            {
+              "const": "reopen",
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "type": "string"
+            }
+          ]
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "machine": {
+      "type": "string"
+    },
+    "applies": {
+      "anyOf": [
+        {
+          "const": "next_turn",
+          "type": "string"
+        },
+        {
+          "const": "next_turn_reopen",
+          "type": "string"
+        },
+        {
+          "const": "next_turn_new_context",
+          "type": "string"
+        }
+      ]
+    }
+  }
+}

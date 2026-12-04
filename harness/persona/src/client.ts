@@ -13,6 +13,7 @@ export const PERSONA_HARNESS_CAPS: HarnessCaps = {
   resume: true,
   switchModelMidSession: false,
   switchProfileMidSession: false,
+  switchEffortMidSession: false,
 };
 
 export interface PersonaProvenanceChannel {

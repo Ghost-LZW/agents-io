@@ -73,6 +73,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "switchEffortMidSession": {
+          "type": "boolean"
+        },
+        "efforts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },

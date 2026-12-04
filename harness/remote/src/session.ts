@@ -217,7 +217,7 @@ export class RemoteHarness implements HarnessAdapter {
   /** Answered from the machine's last `hello`, also while it is away. */
   async probe(): Promise<{ version: string; caps: HarnessCaps; assumed?: boolean }> {
     // An observed terminal agent: nothing can be done to it from here yet (observe-only §2.5 item 1).
-    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: false, approvals: false, questions: false, resume: false, switchModelMidSession: false, switchProfileMidSession: false } };
+    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: false, approvals: false, questions: false, resume: false, switchModelMidSession: false, switchProfileMidSession: false, switchEffortMidSession: false } };
     const m = this.host.machine(this.o.launch.machine);
     const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
     const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };

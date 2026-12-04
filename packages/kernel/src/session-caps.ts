@@ -14,6 +14,14 @@ export interface SessionCapsSources {
   plan?: boolean;
   tui?: SessionCaps['tui'];
   available?: SessionCaps['available'];
+  /**
+   * Feature `session.config` (PL-4): the daemon can reopen the session's harness on the same native
+   * session for a new model (a local instance, not a module's agent: the per-settings adapter), so a
+   * harness that cannot switch in-process but resumes says `reopen`.
+   */
+  reopen?: boolean;
+  /** A harness's own terminal UI holds the session now (`tui.attach` takeover): its model is changed there. */
+  takeover?: boolean;
 }
 
 const INPUT: Record<string, SessionCaps['input']> = { none: 'none', pane: 'limited', native: 'full' };
@@ -40,8 +48,23 @@ export function deriveSessionCaps(s: SessionCapsSources): SessionCaps {
     ...(s.plan !== undefined ? { plan: s.plan && readOnly !== true } : {}),
     ...(s.tui !== undefined ? { tui: s.tui } : {}),
     ...(s.available !== undefined ? { available: s.available } : {}),
+    ...runConfigCaps(s, o !== undefined || readOnly === true || s.takeover === true),
   };
   return caps;
+}
+
+/**
+ * How a model or effort change applies (feature `session.config`, PL-4): `turn` where the harness
+ * switches in-process, `reopen` where it resumes and the daemon can reopen it, else `none`; an
+ * observed, read-only or taken-over session `none`. Effort: as the harness says (`turn`, or `none`
+ * when it says it has none); a harness that does not say goes with its model where that reopens
+ * (`reopen`: the reopen takes the effort too), else it is left out. `efforts` as declared.
+ */
+function runConfigCaps(s: SessionCapsSources, frozen: boolean): Pick<SessionCaps, 'modelSwitch' | 'effortSwitch' | 'efforts'> {
+  const p = s.probed;
+  const modelSwitch = frozen ? 'none' : p.switchModelMidSession ? 'turn' : s.reopen === true && p.resume ? 'reopen' : 'none';
+  const effortSwitch = frozen ? 'none' : p.switchEffortMidSession === true ? 'turn' : p.switchEffortMidSession === false ? 'none' : modelSwitch === 'reopen' ? 'reopen' : undefined;
+  return { modelSwitch, ...(effortSwitch !== undefined ? { effortSwitch } : {}), ...(p.efforts !== undefined && !frozen ? { efforts: [...p.efforts] } : {}) };
 }
 
 /**

@@ -3,7 +3,8 @@
 > Status: design (2026-12-05), revised after review. Increment 1 (§6 item 1, placement) is built:
 > see the as-built notes under §1.5. Increment 2 (§6 item 2, create with agents-io's own config)
 > is built: see the as-built notes under §2.6. Step 1a of §5 (a pane, read only, from the CLI) is
-> built: see the as-built notes under §5.6. The rest is not implemented. Written against
+> built: see the as-built notes under §5.6. Increment 5 (§7 item 5, run config) is built except
+> the remote reopen: see the as-built notes under §3.5. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -1086,6 +1087,91 @@ flat model fields), `control` and `runConfig.set` answered by the same function,
 `aio effort`. Then the reopen path: the per-digest launch adapter on `local` (model and effort in the
 key for harnesses without `switchModelMidSession`), `place.check` `process` and `reopen_needed`
 handling for remote, which need §2.6 step 2 for catalog names.
+
+**As built (increment 5, run config, 2026-12-05).** As above (docs/HOSTS.md §4.22; INVARIANTS
+PL-4), local reopen included, with these differences:
+
+- **Not built: the remote reopen.** `place.check` has no `process` answer and turns no
+  `reopen_needed`: both need the model-source resolver (§2.6 step 2) to know a name's process
+  settings on that machine. A session on another machine takes its caps from the executor's
+  inventory: `switchModelMidSession` true is `turn`, false is `none` (refused), never `reopen`.
+  Config names (presets, `instance:`, `id:`) on a remote session switch per turn as before.
+- `efforts` and the effort flag are `HarnessCaps.efforts` / `.switchEffortMidSession` (beside
+  `HarnessCaps.models`), not a static `HarnessAdapter.efforts`: caps already reach the host through
+  every probe path (in process, bridges, an executor's inventory) without new wrappers.
+  `switchEffortMidSession` absent is **left out** (`effortSwitch` not said, a change taken), not
+  `none`: an older executor's inventory says nothing, and its sessions' `/effort` kept working
+  (CL-1). Adapters that cannot (ACP, the Claude TUI, persona, observed) say `false` explicitly.
+  Where the model reopens (`reopen`) and the harness does not say about effort, `effortSwitch` is
+  `reopen` too: an effort change alone reopens, and its answer says `next_turn_reopen`.
+- ACP declares `switchModelMidSession: true`: it already passes each turn's model to the agent's
+  model config option (`session/set_config_option`; an agent without one gets one notice and runs
+  its own). So `/model` on an ACP session never restarts its process and works without
+  `loadSession`.
+- `modelSwitch: "reopen"` is for an instance of this daemon (in its config, not `remote`, not
+  `@<machine>/<target>`, not a module's agent) whose probe says `switchModelMidSession: false` and
+  `resume: true`, and whose adapter does not say `resumeAppliesRun: false` (new optional static
+  `HarnessAdapter` member: Persona's resume attaches to the Hub session as it is and ignores the
+  run's model, so a Persona session says `none`). The digest is not an adapter cache key: the lane's `harnessFor(name, run)` gets the
+  turn's run, and the gateway answers the same adapter under another object identity (a `Proxy`,
+  same id) when the model or effort differs from what the binding opened with, so the lane's
+  existing switch closes and reopens with `resume` (`resumeFor` unchanged). One `runtime_restart`
+  notice says "reopening harness X on the same session". Caps not probed yet at the first open: the
+  first turn's settings are remembered and a later change reopens once caps say so.
+- **The one function** is `Gateway.changeRun` over `KernelRunOverrides` (what is set, the checks,
+  the flag and `config.changed` in one transaction); `runConfigChange` turns a frame's name into
+  overrides (`resolveName` on the session's machine), checks `Policy.control` (`set_model` for a
+  model, mode or `newContext`; `set_effort` for an effort) and the non-owner grant, then calls it.
+  `session.config.set`, `control`, `KernelContext.runConfig.change` and the chat's `/model` and
+  `/effort` go through `runConfigChange`; `runConfig.set` (the chat's `/preset`, `/plan`, `/bypass`,
+  `/model instance:`, `/model default`) calls `changeRun` directly.
+- **Who may** (§3 does not say): the create rule. A caller that is not the owner is limited by the
+  agent's `sessionParams.models` (absent: no `model` or `effort`, `launch_not_allowed`; a list: the
+  names as written; `"*"`: listed names, no free `id:`); `null` (back to the agent's own) and `mode`
+  need no grant. `Policy.control` first (`forbidden`).
+- `model_other_harness` only once the session has a native session (`session.bound` in its index):
+  before that there is no context to lose. Also for another instance **of the same kind** that has
+  no native session of this host session yet (it would start the conversation anew;
+  `detail.kind` equals `detail.sessionKind`, `detail.harness` names it); one that has a native
+  session resumes it and needs no `newContext`. `KernelContext.runConfig.set` without `newContext` keeps
+  taking another kind, as it always did (additive: existing module callers do not break); the
+  frame and `change` default to `false`. `applies` on a change of instance (any kind) is
+  `next_turn_reopen` when that instance has a native session of this host session already (it
+  resumes that one), else `next_turn_new_context`.
+- Plan mode on a harness without it is `unsupported` on the frame and `change`; `runConfig.set`
+  still stores it (the harness ignores it), as before.
+- `SessionConfig.model` is the name chosen, else the agent's run's model id (no `modelSource`),
+  else null; `modelId` is the id the next turn passes (not what the harness last reported:
+  `placement.modelId` says that). `presets` are `KernelPreset`s (`harness`, `kind` too).
+- Chat: no **Start fresh with it** button (a command's reply is text only): the reply says
+  `/model <name> --new`. A bare listed name now resolves as listed (a preset of another kind needs
+  `--new`); a bare unlisted one is an id, said in the reply. `/preset`, `/model preset:`,
+  `/model instance:` across kinds switch as before (their reply already says the contexts are not
+  shared); `/model default` clears only the model id (a preset set here stays), as before, while
+  the frame's `model: null` clears the chosen name, preset and id.
+- A change that changes nothing (the stored overrides equal) writes nothing: no flag, no
+  `config.changed`; it answers `applies: "next_turn"`. persona-runtime sets the mode on every
+  message: without this every message wrote one more durable event. persona-runtime also catches
+  a refusal (`effort_unknown`, `unsupported`): it drops the effort and sets the rest, the message
+  goes on (before, an unknown effort was dropped by the harness; now the check refuses it).
+- The checks use the caps of the instance the next turn runs on: the session's own when bound to
+  it, else that instance's latest probe by any lane (`capsKnown`); while it was never probed nothing
+  is checked and `caps` is `{}` (not guessed).
+- `lenient` (a bare unlisted name taken as a model id) is the owner's only: a caller that is not the
+  owner never gets a free `id:` through it, whatever its grant.
+- `control set_model` / `set_effort` on an unknown session answer `not_found` and write nothing (as
+  the frame). A key whose log has only `config.changed` does not count as existing for
+  `session.create`'s `session_exists` (like `topic.changed`). `aio model` on a session that has not
+  run yet is `not_found` too (the frame's rule); the chat's `/model` works before the first message.
+- `config.changed.by` is the principal id; `module:<id>` when a module calls `runConfig.set`
+  without an `origin`. `session.create` writes one with `session.placed` when a model or effort was
+  chosen (none otherwise). It is not folded into the session index: placement reads `run:<key>`
+  (§1.2.2's rule), and `config.changed` never places a session (excluded like `topic.changed`).
+- `control set_model` / `set_effort`: `arg` absent or empty clears; the answer is `SessionConfig`
+  with `applies` (was `unsupported`); no lane is opened for them.
+- CLI exit codes for `aio model` / `aio effort`: 65 for a refused value and for `unsupported`,
+  `not_found`, `model_other_harness`, `effort_unknown`; 77 for `forbidden` / `unauthorized`; 69 no
+  daemon or one without `session.config`.
 
 ## 4. Earlier sessions: listing and opening (`sessions.past`)
 

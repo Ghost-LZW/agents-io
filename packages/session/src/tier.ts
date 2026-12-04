@@ -29,6 +29,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'render.anchor',
   // Feature `session.placement`: where the session runs (no content), so a card client re-reads it.
   'session.placed',
+  // Feature `session.config`: what the next turns run was changed (names only), so every client follows.
+  'config.changed',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

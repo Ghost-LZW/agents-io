@@ -25,6 +25,7 @@ import type {
   KernelLaneHarness,
   KernelOutcome,
   KernelPreset,
+  KernelRunConfigChange,
   KernelRunOverrides,
   KernelScheduleResult,
   KernelSendResult,
@@ -50,6 +51,8 @@ import type {
   Placement,
   PlacementMachine,
   SessionCreateAnswer,
+  SessionConfig,
+  SessionConfigSet,
   SessionCreateArgs,
   Policy,
   RenderedMessage,
@@ -1124,8 +1127,12 @@ export interface KernelBackend {
   laneHarness(sessionKey: string, module: string): KernelLaneHarness | undefined;
   /** What a session's next turn runs, and what is set for it (`KernelContext.runConfig`). */
   sessionRun(sessionKey: string): KernelSessionRun;
-  /** Throws for a preset the module providing named run defaults does not give. */
-  setSessionRun(sessionKey: string, o: KernelRunOverrides): void;
+  /** Throws for a preset the module providing named run defaults does not give, and for what `session.config.set` refuses (with its `code`); `by` goes in `config.changed`. */
+  setSessionRun(sessionKey: string, o: KernelRunOverrides, by: string): void;
+  /** `KernelContext.runConfig.config`: the `session.config` frame's answer. */
+  sessionConfig(sessionKey: string): SessionConfig;
+  /** `KernelContext.runConfig.change`: the `session.config.set` frame, as `origin`. */
+  changeSessionConfig(sessionKey: string, set: SessionConfigSet & { lenient?: boolean }, origin: Origin): Promise<KernelRunConfigChange>;
   presets(): KernelPreset[];
   offering(cap: 'plan' | 'ownerProfileSwitch'): string[];
   channelFor(route: { channel: string; account: string }): ChannelAdapter | undefined;
@@ -1352,7 +1359,12 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
     },
     runConfig: {
       get: (sessionKey) => live().sessionRun(sessionKey),
-      set: (sessionKey, o) => live().setSessionRun(sessionKey, runOverrides(id, o)),
+      set: (sessionKey, o, origin) => live().setSessionRun(sessionKey, runOverrides(id, o), typeof origin?.principal?.id === 'string' ? origin.principal.id : `module:${id}`),
+      config: (sessionKey) => live().sessionConfig(sessionKey),
+      change: (sessionKey, set, origin) => {
+        if (!isObject(set)) throw new Error(`module ${id}: runConfig.change takes an object`);
+        return live().changeSessionConfig(sessionKey, set, origin);
+      },
       presets: () => live().presets(),
       offering: (cap) => {
         if (cap !== 'plan' && cap !== 'ownerProfileSwitch') throw new Error(`module ${id}: runConfig.offering: ${JSON.stringify(cap)} is neither plan nor ownerProfileSwitch`);
@@ -1426,6 +1438,7 @@ function runOverrides(id: string, o: KernelRunOverrides): KernelRunOverrides {
     out[k] = v === null || nonEmpty(v) ? v : bad(k, 'a non-empty string or null');
   }
   if (o.mode !== undefined) out.mode = o.mode === 'default' || o.mode === 'plan' ? o.mode : bad('mode', '"default" or "plan"');
+  if (o.newContext !== undefined) out.newContext = typeof o.newContext === 'boolean' ? o.newContext : bad('newContext', 'a boolean');
   if (o.profile !== undefined) out.profile = o.profile === null || o.profile === 'bypass' || o.profile === 'restricted' ? o.profile : bad('profile', '"bypass", "restricted" or null');
   if (o.named !== undefined) {
     const n = o.named;

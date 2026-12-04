@@ -131,7 +131,7 @@ describe('run-config chat commands', () => {
     const raw = { agents: { helper: { harness: 'claude-code' }, coder: { harness: 'claude-code', model: 'sonnet' } }, defaultAgent: 'helper' };
     const on = await deployment(raw, { dir });
     await on.turn('hi');
-    expect(await on.say('/model opus')).toBe('model opus from the next turn.');
+    expect(await on.say('/model opus')).toBe('model opus from the next turn (not a listed model name; passed to claude-code as its model id).');
     await on.stop();
 
     const off = await deployment({ ...raw, ownerCommands: { enabled: false } }, { dir });

@@ -1,4 +1,4 @@
-import type { KernelContext, KernelSessionRun, ModuleCommandDef, ModuleCommandHandler, ModuleManifest } from '@agents-io/protocol';
+import type { KernelContext, KernelRunConfigChange, KernelSessionRun, ModuleCommandDef, ModuleCommandHandler, ModuleManifest, RunConfigApplies } from '@agents-io/protocol';
 import { FIXED_SESSION, modelLines } from '@agents-io/kernel';
 
 /*
@@ -15,7 +15,13 @@ import { FIXED_SESSION, modelLines } from '@agents-io/kernel';
  * `/switch`, `/tui`). The presets are the presets module's (`presets.ts`: named run defaults,
  * `ModuleManifest.runDefaults`): `/preset` lists them and sets one through `runConfig`
  * (`presets()`, `set`), which asks that module what a name gives; in a build without it there are
- * none. Every reply is as it was when the kernel answered these commands (CT-2).
+ * none. Every reply is as it was when the kernel answered these commands (CT-2), but what feature
+ * `session.config` adds: `/model <name>` and `/effort <level>` go through the function the
+ * `session.config.set` frame goes through (`runConfig.change`: the same name gives the same result,
+ * a refusal is said instead of storing what would never apply), a bare name that is not listed is
+ * passed as a model id and the reply says so, a name of another harness kind needs `--new`, and the
+ * reply says when it applies (PL-4). `/preset`, `/plan`, `/bypass` and `/model instance:` set through
+ * `runConfig.set` as the owner, which checks the same and writes the same `config.changed`.
  */
 
 /** The `ownerCommands` section of the config file: only `enabled` (the daemon's). */
@@ -30,7 +36,7 @@ export type OwnerCommandsConfig = Record<string, never>;
 const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'agent', help: '/agent [name] — which agent this chat talks to; with a name, switch (new turns go to its current topic)', helpBefore: 'tui' },
   { name: 'preset', help: '/preset [name] — list the presets (harness, model, effort), or switch this session to one from the next turn (/preset default to undo)', helpBefore: 'tui' },
-  { name: 'model', aliases: ['effort'], help: '/model [name], /effort [level] — show, or set for this session from the next turn (/model default to undo); /model list [--on <machine>]: the names there', helpBefore: 'tui' },
+  { name: 'model', aliases: ['effort'], help: '/model [name] [--new], /effort [level] — show, or set for this session from the next turn (/model default to undo; --new: a model of another harness, in a new conversation); /model list [--on <machine>]: the names there', helpBefore: 'tui' },
   { name: 'plan', help: '/plan [on|off] — show or set Codex Plan mode from the next turn', helpBefore: 'tui' },
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
@@ -70,6 +76,33 @@ const onlyOn = (command: string, names: string[], kind: string) =>
 
 const ok = (reply: string) => ({ ok: true, reply });
 const no = (reply: string) => ({ ok: false, reply });
+
+/** When a change applies (`applies`), as the reply says it: `from the next turn` and what happens then. */
+const whenLine = (applies: RunConfigApplies, kind: string) =>
+  applies === 'next_turn_reopen' ? `from the next turn, restarting ${kind} on the same conversation` : applies === 'next_turn_new_context' ? `from the next turn, in a new ${kind} conversation` : 'from the next turn';
+
+/** A refused `/model` or `/effort` (`runConfig.change`): one line; another harness kind says how to take it anyway. */
+function refused(r: Extract<KernelRunConfigChange, { ok: false }>, name: string): { ok: boolean; reply: string } {
+  if (r.code === 'model_other_harness') {
+    const kind = String(r.detail?.kind ?? 'another harness');
+    // The same kind on another instance, which has no conversation of this session.
+    if (r.detail?.sessionKind === r.detail?.kind)
+      return no(`Not set: ${name} runs on ${String(r.detail?.harness ?? 'another instance')}, which does not have this conversation. /model ${name} --new starts it fresh, in a new ${kind} conversation.`);
+    return no(`Not set: ${name} runs on ${kind}; this session runs ${String(r.detail?.sessionKind ?? 'another')}, whose conversation ${kind} cannot continue. /model ${name} --new starts it fresh, in a new ${kind} conversation.`);
+  }
+  return no(`Not set: ${r.message}`);
+}
+
+/** `Models here: preset:fast, instance:cc (/model list)`, or nothing when there are none or the list fails. */
+async function modelsHere(k: KernelContext, sessionKey: string): Promise<string> {
+  try {
+    const a = await k.models.list(k.sessions.known(sessionKey) ? { sessionKey } : {});
+    const names = a.models.filter((m) => m.ready).map((m) => m.name);
+    return names.length ? `\nModels here: ${names.join(', ')} (/model list)` : '';
+  } catch {
+    return '';
+  }
+}
 
 /**
  * `/model list [--on <machine>]`: the model names a machine knows (`KernelContext.models.list`):
@@ -121,7 +154,7 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       // A preset brings its own model and effort: what /model and /effort set here goes with the old one.
       // A session created on a machine stays there (PL-3): a preset that would move it is refused.
       try {
-        k.runConfig.set(key, { preset: args === 'default' ? null : args, model: null, effort: null });
+        k.runConfig.set(key, { preset: args === 'default' ? null : args, model: null, effort: null }, c.origin);
       } catch (e) {
         return no(`Not set: ${(e as Error).message}`);
       }
@@ -139,13 +172,13 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       const listing = name === 'model' ? /^list(?:\s+--on\s+(\S+))?$/.exec(args) : null;
       if (listing) return modelList(k, key, listing[1]);
       const cur = k.runConfig.get(key);
-      if (!args) return ok(`${name === 'model' ? `model ${cur.model ?? '(harness default)'}` : `effort ${cur.effort ?? '(default)'}`} on ${cur.harness}${cur.overridden ? ' (set here)' : ''}`);
+      if (!args) return ok(`${name === 'model' ? `model ${cur.model ?? '(harness default)'}` : `effort ${cur.effort ?? '(default)'}`} on ${cur.harness}${cur.overridden ? ' (set here)' : ''}${name === 'model' ? await modelsHere(k, key) : ''}`);
       // A name as `/model list` shows it: `preset:<p>` is `/preset <p>`; `instance:<i>` runs that instance with its own model; `id:<x>` is the id `x`.
       if (name === 'model' && args.startsWith('preset:')) return handlers.preset!(c);
       if (name === 'model' && args.startsWith('instance:')) {
         if (args === 'instance:') return no('Usage: /model instance:<name> (/model list shows them)');
         try {
-          k.runConfig.set(key, { named: { name: args, source: 'instance' }, preset: null, model: null, effort: null });
+          k.runConfig.set(key, { named: { name: args, source: 'instance' }, preset: null, model: null, effort: null }, c.origin);
         } catch (e) {
           return no(`Not set: ${(e as Error).message}`);
         }
@@ -153,11 +186,27 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
         const moved = next.harness !== cur.harness ? ` The harness changes (${cur.harness} → ${next.harness}); each keeps its own context. /new starts a clean topic.` : '';
         return ok(`${args} from the next turn: ${runLine(next)}.${moved}`);
       }
-      const raw = name === 'model' && args.startsWith('id:') ? args.slice(3) : args;
-      if (!raw) return no('Usage: /model id:<model id>');
-      const value = raw === 'default' && raw === args ? null : raw;
-      k.runConfig.set(key, name === 'model' ? { model: value } : { effort: value });
-      return ok(value === null ? `${name} back to the agent's default from the next turn.` : `${name} ${value} from the next turn.`);
+      // `--new` (feature `session.config`): a model of another harness kind, in a new conversation of that kind.
+      const fresh = name === 'model' && /\s--new$/.test(args);
+      const given = fresh ? args.replace(/\s+--new$/, '') : args;
+      if (name === 'model' && given === 'id:') return no('Usage: /model id:<model id>');
+      // `/model default`: the model id set here goes (a preset set here stays), as before.
+      if (given === 'default') {
+        try {
+          k.runConfig.set(key, name === 'model' ? { model: null } : { effort: null }, c.origin);
+        } catch (e) {
+          return no(`Not set: ${(e as Error).message}`);
+        }
+        return ok(`${name} back to the agent's default from the next turn.`);
+      }
+      // The function the session.config.set frame goes through: the same name gives the same result; a bare unlisted name is a model id.
+      const r = await k.runConfig.change(key, name === 'model' ? { model: given, lenient: true, ...(fresh ? { newContext: true } : {}) } : { effort: given }, c.origin);
+      if (!r.ok) return refused(r, given);
+      const v = r.value;
+      const when = whenLine(v.applies, v.harness.kind);
+      if (name === 'effort') return ok(`effort ${given} ${when}.`);
+      if (v.modelSource === 'id' || v.modelSource === undefined) return ok(`model ${v.modelId ?? given} ${when}${r.takenAsId ? ` (not a listed model name; passed to ${v.harness.kind} as its model id)` : ''}.`);
+      return ok(`${given} ${when}: ${runLine(k.runConfig.get(key))}.`);
     },
     plan: async (c) => {
       const { args, sessionKey: key } = c;
@@ -165,7 +214,11 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       if (!cur.plan) return no(onlyOn('/plan', k.runConfig.offering('plan'), cur.kind));
       if (!args) return ok(`Plan mode ${cur.mode === 'plan' ? 'on' : 'off'} for this session.`);
       if (args !== 'on' && args !== 'off') return no('Usage: /plan [on|off]');
-      k.runConfig.set(key, { mode: args === 'on' ? 'plan' : 'default' });
+      try {
+        k.runConfig.set(key, { mode: args === 'on' ? 'plan' : 'default' }, c.origin);
+      } catch (e) {
+        return no(`Not set: ${(e as Error).message}`);
+      }
       return ok(`Plan mode ${args} from the next turn.`);
     },
     bypass: async (c) => {
@@ -174,7 +227,11 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       if (!cur.ownerProfileSwitch) return no(onlyOn('/bypass', k.runConfig.offering('ownerProfileSwitch'), cur.kind));
       if (!args) return ok(`Bypass ${cur.profile ?? 'default'} for owner turns in this session.`);
       if (args !== 'on' && args !== 'off' && args !== 'default') return no('Usage: /bypass [on|off|default]');
-      k.runConfig.set(key, { profile: args === 'default' ? null : args === 'on' ? 'bypass' : 'restricted' });
+      try {
+        k.runConfig.set(key, { profile: args === 'default' ? null : args === 'on' ? 'bypass' : 'restricted' }, c.origin);
+      } catch (e) {
+        return no(`Not set: ${(e as Error).message}`);
+      }
       return ok(args === 'default' ? 'Bypass back to the agent policy from the next turn.' : `Bypass ${args} for owner turns from the next turn.`);
     },
     compact: async (c) => {

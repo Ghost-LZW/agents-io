@@ -68,6 +68,8 @@ export const PERSONA_DECLARATIONS: HarnessDeclarations = {
  */
 export class PersonaHarness implements HarnessAdapter {
   readonly id: string;
+  /** A resume attaches to the Hub session as it is (`resolveTarget`): only a new launch takes the run's model and effort. */
+  readonly resumeAppliesRun = false;
   readonly adopts = true;
   readonly sessionEnv: SessionEnvSupport = PERSONA_SESSION_ENV_REFUSED;
   readonly displayName?: string;

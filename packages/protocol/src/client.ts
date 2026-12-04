@@ -169,6 +169,22 @@ const ModelsQueryFields = {
 export const ModelsQuery = Type.Object(ModelsQueryFields);
 export type ModelsQuery = Static<typeof ModelsQuery>;
 
+/**
+ * What `session.config.set` changes (feature `session.config`): a value sets it, `null` goes back to
+ * the agent's own, a key not given stays. `model` is a model name as `session.create` takes it
+ * (`preset:`, `instance:`, `id:`, bare), resolved on the session's machine now: a wrong one is
+ * refused now, not at the next turn. `newContext`: a name of another harness kind is taken, on a new
+ * native session of that kind (else `model_other_harness`).
+ */
+const SessionConfigSetFields = {
+  model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 256 }), Type.Null()])),
+  effort: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()])),
+  mode: Type.Optional(Type.Union([Type.Literal('default'), Type.Literal('plan')])),
+  newContext: Type.Optional(Type.Boolean()),
+};
+export const SessionConfigSet = Type.Object(SessionConfigSetFields);
+export type SessionConfigSet = Static<typeof SessionConfigSet>;
+
 /** Client → server. Every request carries `id`; the server answers with a `result` frame of the same id. */
 export const ClientFrame = Type.Union([
   /** `opId`: honoured on `input` and `interrupt` commands (`OpId`). */
@@ -208,6 +224,24 @@ export const ClientFrame = Type.Union([
    * `local`, or the session's machine with `sessionKey`. Value: `ModelsAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('models'), id: Type.String(), ...ModelsQueryFields }),
+  /**
+   * What a session's next turn runs and what can be changed (feature `session.config`, docs/HOSTS.md
+   * §4.22; INVARIANTS PL-4). Value: `SessionConfig`. Owner and host connections; a backend key
+   * `forbidden`; an unknown session `not_found`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.config'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }),
+  /**
+   * Change a session's model, effort or mode from its next turn, never inside one (feature
+   * `session.config`, PL-4; `SessionConfigSet`). The same function answers `control` `set_model` /
+   * `set_effort`, `KernelContext.runConfig.set` and the chat's `/model`, `/effort`, `/preset`, `/plan`;
+   * each change writes `config.changed`. Value: `SessionConfig` with `applies`. Errors: `unsupported`
+   * (the session's caps say `none`), `model_unknown`, `model_unavailable`, `model_other_harness`
+   * (`detail.kind`, `detail.sessionKind`), `machine_mismatch`, `harness_unavailable`, `effort_unknown`
+   * (`detail.efforts`), `forbidden` (`Policy.control`), `launch_not_allowed` (a caller that is not the
+   * owner: the agent's `sessionParams.models`), `not_found`. `opId` (required): the same `opId` again
+   * answers the kept answer.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.config.set'), id: Type.String(), opId: OpId, sessionKey: Type.String({ minLength: 1 }), ...SessionConfigSetFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -294,6 +328,9 @@ export const TuiAttach = Type.Object({
 });
 export type TuiAttach = Static<typeof TuiAttach>;
 
+/** How a run-config change applies (`SessionCaps.modelSwitch`, `.effortSwitch`). */
+const SwitchCap = Type.Union([Type.Literal('turn'), Type.Literal('reopen'), Type.Literal('none')]);
+
 /**
  * What a session can do (feature `session.caps`, INVARIANTS CL-1): derived by the daemon from what
  * the harness, its executor and an observed session's declaration say, never from the harness's
@@ -328,6 +365,16 @@ export const SessionCaps = Type.Object({
   tui: Type.Optional(Type.Union([Type.Literal('join'), Type.Literal('takeover'), Type.Literal('none')])),
   /** `away`: its machine is not connected; inputs wait in the queue. */
   available: Type.Optional(Type.Union([Type.Literal('ready'), Type.Literal('away')])),
+  /**
+   * Feature `session.config` (INVARIANTS PL-4): how a change to a model of the same harness kind
+   * applies. `turn`: from the next turn in the same harness process; `reopen`: the next turn reopens
+   * the harness on the same native session first (`resume`); `none`: a change is refused `unsupported`.
+   */
+  modelSwitch: Type.Optional(SwitchCap),
+  /** The same for the effort (`turn`, `none`; `reopen` where the harness does not say and its model change reopens; absent: the harness does not say). */
+  effortSwitch: Type.Optional(SwitchCap),
+  /** The effort levels the harness takes, when it declares them (another is `effort_unknown`). */
+  efforts: Type.Optional(Type.Array(Type.String())),
 });
 export type SessionCaps = Static<typeof SessionCaps>;
 
@@ -504,6 +551,45 @@ export const ModelsAnswer = Type.Object({
 });
 export type ModelsAnswer = Static<typeof ModelsAnswer>;
 
+/** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
+export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
+export type RunConfigApplies = Static<typeof RunConfigApplies>;
+
+/**
+ * `session.config`'s answer (and `session.config.set`'s, with `applies`): what the session's next
+ * turn runs. `model`: the name chosen for the session (`modelSource`: `preset`, `instance`, `id`;
+ * `profile` the preset it came from), else the model id the agent's own run gives (no `modelSource`),
+ * null: the harness's default; `modelId`: the model id the next turn passes to the harness; `effort`
+ * and `mode` as the next turn runs them; `preset` the one set here, else the agent's; `overridden`:
+ * something is set for the session; `presets` the presets there are; `harness` the instance the next
+ * turn runs on and what it honours; `caps` the run-config part of `SessionCaps` (left out while not
+ * known); `machine` where it runs (it never moves, PL-3).
+ */
+export const SessionConfig = Type.Object(
+  {
+    model: Type.Union([Type.String(), Type.Null()]),
+    modelSource: Type.Optional(Type.String()),
+    profile: Type.Optional(Type.String()),
+    modelId: Type.Union([Type.String(), Type.Null()]),
+    effort: Type.Union([Type.String(), Type.Null()]),
+    mode: Type.Union([Type.Literal('default'), Type.Literal('plan')]),
+    preset: Type.Union([Type.String(), Type.Null()]),
+    overridden: Type.Boolean(),
+    presets: Type.Array(
+      Type.Object(
+        { name: Type.String(), harness: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()), description: Type.Optional(Type.String()) },
+        { additionalProperties: true },
+      ),
+    ),
+    harness: Type.Object({ instance: Type.String(), kind: Type.String(), plan: Type.Boolean(), compact: Type.Boolean() }, { additionalProperties: true }),
+    caps: Type.Object({ modelSwitch: Type.Optional(SwitchCap), effortSwitch: Type.Optional(SwitchCap), efforts: Type.Optional(Type.Array(Type.String())) }),
+    machine: Type.String(),
+    applies: Type.Optional(RunConfigApplies),
+  },
+  { additionalProperties: true },
+);
+export type SessionConfig = Static<typeof SessionConfig>;
+
 
 export const SessionInfo = Type.Object({
   sessionKey: Type.String(),
@@ -568,7 +654,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -581,5 +667,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
