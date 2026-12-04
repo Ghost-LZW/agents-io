@@ -240,6 +240,44 @@ export interface HarnessAdapter {
    * `input.rejected`. Absent: today's behaviour, `startTurn` dispatches.
    */
   readonly dispatch?: 'durable';
+  /**
+   * Whether a new turn can be handed over now (a harness on another machine: is that machine
+   * connected, docs/design/host-executor §9.3). While it says `away` the session layer keeps the
+   * queue as it is: no open, no `startTurn`, no `start_failed`; it records one `notice` (code
+   * `executor_away`, `awayNotice`) per away period, the first input queued in it carrying its
+   * reply route, and starts the queue again when `on` reports `ready`. A queued input waits at
+   * most `expireAfterMs` (absent: forever), then it is rejected `executor_away_expired` with its
+   * reply route. A running turn is not touched. Absent: always ready.
+   */
+  readonly availability?: HarnessAvailability;
+  /**
+   * Static, like `adopts`: inputs queued for this adapter's sessions survive a host restart,
+   * graceful (`detach`: the queue is not rejected) or not (the next host does not reject them
+   * `host_restarted`): the session layer records each queued input with its record
+   * (`input.admitted.input`) and the next host rebuilds the queue from the log, attempt counts
+   * included (`Lane.restoreQueued`). For a harness on another machine, whose input waits on the
+   * host until that machine is back (§9.4). Only meaningful with `detach`.
+   */
+  readonly keepsQueue?: boolean;
+}
+
+/** `HarnessAdapter.availability`: whether the harness takes a new turn now, and when that changes. */
+export interface HarnessAvailability {
+  state(): 'ready' | 'away';
+  /** When the current away period began (its identity: one notice per period); undefined while ready. */
+  since(): number | undefined;
+  /** Called on every change of `state`; returns the unsubscribe. */
+  on(cb: (state: 'ready' | 'away') => void): () => void;
+  /**
+   * When the current away period's notice may be recorded (ms since the epoch): a harness expected
+   * back soon (the host just started, or is stopping) is not reported offline before; the queue is
+   * held all the same. `Infinity`: not in this process. Absent: at once.
+   */
+  noticeAt?(): number;
+  /** The text of the `executor_away` notice and of what the sender is told ("box-a is offline…"). */
+  awayNotice(): string;
+  /** How long a queued input waits while away before it is rejected `executor_away_expired`; absent: no limit. */
+  readonly expireAfterMs?: number;
 }
 
 /** A command that starts a harness's terminal UI attached to a running session. */

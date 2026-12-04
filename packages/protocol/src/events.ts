@@ -285,9 +285,19 @@ export const Body = Type.Union([
       Type.Literal('run_stopping'),
       /** An observed terminal agent's session ended for good (it exited, or was forgotten): written by the host (observe-only §2.5). */
       Type.Literal('session_ended'),
+      /**
+       * The harness's machine is not connected: the queue waits for it (docs/design/host-executor §9.3),
+       * written by the session layer once per away period; never an executor's own (the proxy rewrites it).
+       */
+      Type.Literal('executor_away'),
       Type.Literal('other'),
     ]),
     message: Type.String(),
+    /**
+     * The sender to tell as well (`executor_away`: the first input queued in the away period): a
+     * renderer that owns the route sends `message` there once, as it does for `input.rejected`.
+     */
+    replyRoute: Type.Optional(ReplyRoute),
   }),
   T('delivery.settled', {
     operationId: Type.String(),

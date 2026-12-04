@@ -47,7 +47,7 @@ const routeName = (e: { method: string; path: string }) => `${e.method} ${e.path
 
 /** Whose an admin contribution is: a channel type's or a harness kind's, and its name. */
 export interface AdminOwner {
-  readonly owner: 'channel type' | 'harness kind';
+  readonly owner: 'channel type' | 'harness kind' | 'feature module';
   /** The type or kind (a module channel file's descriptor: what `ChannelRegistryOptions.admins` names it). */
   readonly name: string;
 }

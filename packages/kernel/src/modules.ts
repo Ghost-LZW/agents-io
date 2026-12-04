@@ -17,6 +17,7 @@ import type {
   InboundItem,
   InputRecord,
   InputSource,
+  AdminContribution,
   KernelContext,
   KernelDatabase,
   KernelHold,
@@ -64,6 +65,7 @@ import { KERNEL_TOOL_NAMES, moduleToolInput, type ModuleTools } from '@agents-io
 import { FinalFiringError, OWNER_LABEL } from '@agents-io/session';
 import { CommandTable, KERNEL_COMMAND_NAMES, type ModuleCommand } from './commands.js';
 import { ConfigError } from './config-error.js';
+import { badAdmin } from './admin-contributions.js';
 import { BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE, BLOBS_READ_FEATURE, FEATURES } from './host.js';
 import type { RunDefaultsProvider } from './run-defaults.js';
 import { TokenError } from './token.js';
@@ -261,7 +263,12 @@ function badManifest(m: ModuleManifest<any>): string | undefined {
     }
   }
   if (m.runDefaults !== undefined && (!isObject(m.runDefaults) || !isFn(m.runDefaults.names) || !isFn(m.runDefaults.resolve))) return 'runDefaults must be { names, resolve }, both functions';
-  if (m.admin !== undefined) return 'admin (an AdminContribution) is not served for feature modules yet';
+  if (m.admin !== undefined) {
+    const bad = badAdmin(m.admin);
+    if (bad) return bad;
+    // Its routes are served (each handler gets the module's kernel context, `AdminContext.kernel`); console keys and `mount` not yet.
+    if (m.admin.console !== undefined || m.admin.mount !== undefined) return 'admin: a feature module contributes routes and schemas only (console keys and mount are not served for feature modules yet)';
+  }
   if (m.cli !== undefined) {
     if (!isObject(m.cli)) return 'cli must map command names to commands';
     for (const [name, c] of Object.entries(m.cli as Record<string, unknown>)) {
@@ -496,6 +503,8 @@ interface Running {
   enabled: boolean;
   config: unknown;
   instance?: ModuleInstance;
+  /** The kernel context its setup got (its admin routes' handlers get it too). */
+  kernel?: KernelContext;
   started: boolean;
 }
 
@@ -594,8 +603,10 @@ export class ModuleHost {
       if (!m.enabled) continue;
       const id = m.r.manifest.id;
       let instance: ModuleInstance;
+      const ctx = kernel(id);
+      m.kernel = ctx;
       try {
-        instance = await m.r.manifest.setup(kernel(id), m.config);
+        instance = await m.r.manifest.setup(ctx, m.config);
       } catch (e) {
         throw new ConfigError(`module ${id}: setup failed: ${(e as Error).message}`);
       }
@@ -951,6 +962,18 @@ export class ModuleHost {
 
   private active(): Running[] {
     return this.all.filter((m) => m.instance !== undefined);
+  }
+
+  /** Whether the module `id` is on in the config and was set up (`HarnessKernel.moduleOn`): still true while it stops. */
+  isOn(id: string): boolean {
+    return this.all.some((m) => m.r.manifest.id === id && m.instance !== undefined);
+  }
+
+  /** The admin contributions of the modules that are on (`ModuleManifest.admin`: routes), each with its kernel context, in registration order. */
+  adminContributions(): { id: string; admin: AdminContribution; kernel: KernelContext }[] {
+    return this.active()
+      .filter((m) => m.r.manifest.admin !== undefined && m.kernel !== undefined)
+      .map((m) => ({ id: m.r.manifest.id, admin: m.r.manifest.admin!, kernel: m.kernel! }));
   }
 }
 
