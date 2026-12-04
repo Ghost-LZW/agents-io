@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ExecJoinPending",
+  "type": "object",
+  "required": [
+    "machineId",
+    "hostId",
+    "state"
+  ],
+  "properties": {
+    "machineId": {
+      "pattern": "^m_[a-z2-7]{20}$",
+      "type": "string"
+    },
+    "hostId": {
+      "pattern": "^h_[a-z2-7]{16}$",
+      "type": "string"
+    },
+    "state": {
+      "const": "pending",
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    }
+  }
+}

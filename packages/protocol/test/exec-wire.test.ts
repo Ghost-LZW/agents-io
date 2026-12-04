@@ -1,0 +1,235 @@
+import { describe, expect, it } from 'vitest';
+import {
+  EXEC_CLOSE,
+  EXEC_ERRORS,
+  EXEC_EXECUTOR_FRAMES,
+  EXEC_HOST_FRAMES,
+  EXEC_JOIN_REFUSALS,
+  ExecBye,
+  ExecEv,
+  ExecExecutorFrame,
+  ExecHello,
+  ExecHostFrame,
+  ExecJoinGranted,
+  ExecJoinPending,
+  ExecJoinRefused,
+  ExecJoinRequest,
+  ExecMachineToken,
+  ExecOpenCmd,
+  ExecPing,
+  ExecPong,
+  ExecResume,
+  ExecStartTurnCmd,
+  ExecWelcome,
+  check,
+  errors,
+  execCid,
+  execError,
+  execInviteLink,
+  execMachineToken,
+  execRefusedField,
+  execSrc,
+  parseExecBearer,
+  parseExecInviteLink,
+  parseExecMachineToken,
+  parseExecSrc,
+} from '../src/index.js';
+import * as wire from '../src/exec-wire.js';
+
+// Ids of the right shapes (§2.2): base32 lowercase without padding; secrets base64url.
+const b32 = (n: number, c = 'a') => c.repeat(n);
+const hostId = `h_${b32(16)}`;
+const machineId = `m_${b32(20, 'q')}`;
+const bid = `b_${b32(26, 'b')}`;
+const esid = `e_${b32(26, 'e')}`;
+const jid = `j_${b32(26, 'j')}`;
+const instanceId = `i_${b32(26, 'i')}`;
+// 43 base64url characters, with `_` and `-` in them (the parser must not split on `_`).
+const secret = 'Ab_-9z'.repeat(7) + 'Q';
+const token = `aiom_${machineId}_${secret}`;
+const dialToken = `aiod_${'x_Y-'.repeat(10)}abc`;
+const code = `aioi_${b32(26, 'k')}`;
+
+const caps = {
+  steer: 'native', interrupt: true, approvals: true, questions: true, tokenDeltas: true, cancelQueued: false,
+  injectWithoutTurn: false, resume: true, switchModelMidSession: true, switchProfileMidSession: true,
+};
+const welcome = {
+  t: 'welcome', v: 1, hostId, hostEpoch: 42, linkEpoch: 7,
+  limits: { maxFrame: 2097152, window: { events: 512, bytes: 8388608 } }, features: ['blobs', 'mcp', 'fs'],
+};
+const hello = {
+  t: 'hello', jid, instanceId, syncN: 118,
+  exec: { impl: 'aio-exec', version: '0.1.0', features: [] },
+  inventory: [{ name: 'claude', kind: 'claude-code', version: '2.1.3', mode: 'drive', caps, declares: { adopts: false }, methods: [] }],
+  defaults: { cwd: '~/work' },
+  buffer: { state: 'ok', unackedBytes: 0 },
+  bindings: [{ bid, esid, gen: 7, lastX: 1312, ackX: 1300, he: 41, floorN: 12, maxN: 19, turns: [{ turnId: 'turn_7a', n: 18, state: 'running' }] }],
+};
+const envelope = { t: 'cmd', n: 18, bid, gen: 8, esid, he: 42 };
+const startTurn = { ...envelope, cid: execCid.startTurn('turn_7a'), op: 'startTurn', turnId: 'turn_7a', inputs: [], run: { harness: 'claude-a', model: 'm', profile: 'default' } };
+const open = { ...envelope, cid: execCid.open(bid, 42, 8), op: 'open', harness: 'claude', run: { harness: 'claude-a', model: 'm', profile: 'bypass' } };
+
+describe('executor link frames (docs/design/host-executor §3–§5)', () => {
+  it('welcome names the host and carries no signature; hello, resume, ack, rack, ev, res and the commands validate #PR-1', () => {
+    expect(errors(ExecWelcome, welcome)).toEqual([]);
+    expect(check(ExecWelcome, { ...welcome, hostId: undefined })).toBe(false);
+    expect(check(ExecWelcome, { ...welcome, hostId: 'h_short' })).toBe(false);
+    expect(check(ExecWelcome, { ...welcome, v: 2 })).toBe(false);
+    // An unknown field is ignored (a newer host), as on every frame.
+    expect(check(ExecWelcome, { ...welcome, sig: 'x' })).toBe(true);
+
+    expect(errors(ExecHello, hello)).toEqual([]);
+    expect(check(ExecHello, { ...hello, jid: 'j_x' })).toBe(false);
+    const resume = { t: 'resume', acks: { [bid]: 1290 }, racks: { [bid]: 17 }, bindings: { [bid]: 'keep' }, jidKnown: true, syncN: 119 };
+    expect(errors(ExecResume, resume)).toEqual([]);
+    expect(check(ExecResume, { ...resume, bindings: { [bid]: 'drop' } })).toBe(false);
+
+    const ev = { t: 'ev', bid, esid, gen: 8, x: 1313, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'hi' } } };
+    expect(errors(ExecEv, ev)).toEqual([]);
+    expect(check(ExecEv, { ...ev, x: 0 })).toBe(false);
+
+    expect(errors(ExecStartTurnCmd, startTurn)).toEqual([]);
+    expect(errors(ExecOpenCmd, open)).toEqual([]);
+    expect(check(ExecStartTurnCmd, { ...startTurn, he: 0 })).toBe(false);
+    expect(check(ExecOpenCmd, { ...open, bid: 'b_1' })).toBe(false);
+
+    for (const f of [welcome, resume, { t: 'ack', a: { [bid]: 3 } }, { t: 'rack', r: { [bid]: 2 } }, startTurn, open, { t: 'ping', ts: 1 }, { t: 'pong', ts: 1 }, { t: 'bye', reason: 'host_stopping' }]) {
+      expect(errors(ExecHostFrame, f)).toEqual([]);
+    }
+    const res = { t: 'res', cid: 't:turn_7a', ok: false, error: execError('cwd_missing', 'no such directory: ~/work/x') };
+    for (const f of [hello, ev, res, { t: 'ping', ts: 2 }, { t: 'pong', ts: 2 }, { t: 'bye', reason: 'stale_host_epoch', seen: 43 }]) {
+      expect(errors(ExecExecutorFrame, f)).toEqual([]);
+    }
+  });
+
+  it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
+    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'ping', 'pong', 'bye']);
+    expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
+    expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
+    expect(EXEC_CLOSE).toEqual({ protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
+    expect(wire.EXEC_PATH).toBe('/executor');
+  });
+
+  it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {
+    expect(check(ExecPing, { t: 'ping', ts: 1764800000000 })).toBe(true);
+    expect(check(ExecPing, { t: 'ping' })).toBe(false);
+    expect(check(ExecPong, { t: 'pong', ts: -1 })).toBe(false);
+    expect(check(ExecBye, { t: 'bye', reason: 'stale_host_epoch', seen: 43 })).toBe(true);
+    // A reason the other side does not know still parses: it is a plain close.
+    expect(check(ExecBye, { t: 'bye', reason: 'something_newer' })).toBe(true);
+    expect(check(ExecBye, { t: 'bye', reason: 'stale_host_epoch', seen: 0 })).toBe(false);
+    expect(wire.EXEC_BYE_REASONS).toEqual(['host_stopping', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch']);
+  });
+
+  it('error codes: cwd_missing and resume_missing added, resume_refused gone; resume_missing is retryable #PR-1', () => {
+    expect(Object.keys(EXEC_ERRORS)).toEqual(expect.arrayContaining(['cwd_refused', 'cwd_missing', 'resume_missing', 'profile_refused', 'field_refused', 'harness_unknown']));
+    expect(EXEC_ERRORS).not.toHaveProperty('resume_refused');
+    expect(execError('resume_missing', 'x')).toEqual({ code: 'resume_missing', message: 'x', retryable: true });
+    expect(execError('cwd_missing', 'x').retryable).toBe(false);
+    expect(execError('cwd_refused', 'x').retryable).toBe(false);
+  });
+
+  it('open and startTurn are closed lists: a field outside them, in run or in options is refused by name #PR-1 #HX-2', () => {
+    expect(execRefusedField(open)).toBeUndefined();
+    expect(execRefusedField(startTurn)).toBeUndefined();
+    expect(execRefusedField({ ...open, env: { A: '1' } })).toBe('env');
+    expect(execRefusedField({ ...open, mcp: { url: 'http://h', token: 't' } })).toBe('mcp');
+    expect(execRefusedField({ ...open, options: { sdk: {} } })).toBe('options.sdk');
+    expect(execRefusedField({ ...open, options: { profiles: {} } })).toBe('options.profiles');
+    expect(execRefusedField({ ...open, options: { mcpServers: {} } })).toBe('options.mcpServers');
+    expect(execRefusedField({ ...startTurn, run: { profile: 'x', env: {} } })).toBe('run.env');
+    expect(execRefusedField({ ...startTurn, cwd: '/' })).toBe('cwd');
+    // `run.mode` is a host field (§4.7).
+    expect(execRefusedField({ ...open, run: { mode: 'plan' } })).toBeUndefined();
+    // Other ops ignore unknown fields, like every frame.
+    expect(execRefusedField({ ...envelope, cid: 'i:turn_7a', op: 'interrupt', turnId: 'turn_7a', extra: 1 })).toBeUndefined();
+  });
+
+  it('src cursors round-trip and refuse anything else #PR-1 #HX-7', () => {
+    const src = execSrc(jid, bid, 1313);
+    expect(parseExecSrc(src)).toEqual({ jid, bid, x: 1313 });
+    expect(parseExecSrc(`${jid}:${bid}:0`)).toBeUndefined();
+    expect(parseExecSrc(`${jid}:${bid}:01`)).toBeUndefined();
+    expect(parseExecSrc(`${jid}:${bid}:99999999999999999999`)).toBeUndefined();
+    expect(parseExecSrc(`x:${bid}:1`)).toBeUndefined();
+  });
+});
+
+describe('enrollment: invite link, join, machine token (docs/design/host-executor §4.1, §4.2)', () => {
+  it('the machine token parses by fixed lengths, with _ inside both parts #PR-1 #HX-1', () => {
+    expect(parseExecMachineToken(token)).toEqual({ machineId, secret });
+    expect(check(ExecMachineToken, token)).toBe(true);
+    // A machine id containing base32 and the secret containing `_`: never split on `_`.
+    const m2 = `m_ab2c${b32(16, 'z')}`;
+    const t2 = execMachineToken(m2, `_${'a'.repeat(41)}_`);
+    expect(parseExecMachineToken(t2)).toEqual({ machineId: m2, secret: `_${'a'.repeat(41)}_` });
+    for (const bad of [
+      '',
+      `aiom_${machineId}_${secret}x`,           // secret too long
+      `aiom_${machineId}_${secret.slice(1)}`,   // too short
+      `aiom_${machineId}${secret}`,             // no separator
+      `aiom_m_${b32(19)}_${secret}`,             // machine id too short
+      `aiom_M_${b32(20)}_${secret}`,             // upper case
+      `aiom_${machineId}_${secret.slice(1)}=`,  // padding
+      `aiod_${'a'.repeat(43)}`,                  // a dial token
+      ` ${token}`,
+      `${token}\n`,
+    ]) {
+      expect(parseExecMachineToken(bad)).toBeUndefined();
+      expect(check(ExecMachineToken, bad)).toBe(false);
+    }
+    expect(() => execMachineToken(machineId, 'short')).toThrow();
+    expect(() => execMachineToken('m_x', secret)).toThrow();
+  });
+
+  it('the bearer header gives the token; nothing else does #PR-1 #HX-1', () => {
+    expect(parseExecBearer(`Bearer ${token}`)).toBe(token);
+    expect(parseExecBearer(`bearer ${token}`)).toBe(token);
+    expect(parseExecBearer(undefined)).toBeUndefined();
+    expect(parseExecBearer(`Basic ${token}`)).toBeUndefined();
+    expect(parseExecBearer('Bearer ')).toBeUndefined();
+    expect(parseExecBearer(`Bearer ${token} extra`)).toBeUndefined();
+  });
+
+  it('an invite link carries the host address and the code, and parses back #PR-1', () => {
+    const link = execInviteLink('http://host.example:7443/', code);
+    expect(link).toBe(`http://host.example:7443/executor/join/${code}`);
+    expect(parseExecInviteLink(link)).toEqual({ joinUrl: link, code });
+    // TLS and a path prefix behind a reverse proxy; query and fragment are dropped.
+    const behind = execInviteLink('https://proxy.example/aio', code);
+    expect(parseExecInviteLink(`${behind}?x=1#y`)).toEqual({ joinUrl: behind, code });
+    for (const bad of [
+      'not a url',
+      `ftp://host.example/executor/join/${code}`,
+      `http://host.example/executor/join/aioi_short`,
+      `http://host.example/executor/${code}`,
+      `http://user:pw@host.example/executor/join/${code}`,
+    ]) {
+      expect(parseExecInviteLink(bad)).toBeUndefined();
+    }
+  });
+
+  it('the join request and every answer validate; refusals map to their statuses #PR-1', () => {
+    const req = { joinNonce: 'Ab_-'.repeat(5) + 'xy', hostname: 'box-a', os: 'darwin', exec: { version: '0.1.0' }, harnesses: ['claude', 'codex'] };
+    expect(errors(ExecJoinRequest, req)).toEqual([]);
+    expect(check(ExecJoinRequest, { ...req, joinNonce: 'short' })).toBe(false);
+    expect(check(ExecJoinRequest, { ...req, harnesses: undefined })).toBe(false);
+
+    expect(errors(ExecJoinPending, { machineId, hostId, state: 'pending' })).toEqual([]);
+    expect(check(ExecJoinPending, { machineId, hostId, state: 'approved' })).toBe(false);
+
+    const granted = { machineId, hostId, wsUrl: 'ws://host.example:7443/executor', token, dialToken };
+    expect(errors(ExecJoinGranted, granted)).toEqual([]);
+    expect(check(ExecJoinGranted, { ...granted, wsUrl: 'http://host.example:7443/executor' })).toBe(false);
+    expect(check(ExecJoinGranted, { ...granted, token: 'aiom_x' })).toBe(false);
+    expect(check(ExecJoinGranted, { ...granted, dialToken: token })).toBe(false);
+
+    expect(errors(ExecJoinRefused, { error: { code: 'code_used', message: 'another machine holds this invite' } })).toEqual([]);
+    expect(EXEC_JOIN_REFUSALS).toEqual({ unknown_code: 404, code_used: 409, expired: 410, rejected: 403 });
+    expect(wire.EXEC_JOIN.inviteTtlMs).toBe(7 * 24 * 3600 * 1000);
+    expect(check(wire.ExecInviteCode, code)).toBe(true);
+    expect(check(wire.ExecInviteCode, code.toUpperCase())).toBe(false);
+  });
+});

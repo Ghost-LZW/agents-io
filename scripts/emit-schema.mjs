@@ -36,6 +36,8 @@ const names = [
   // Blobs over the host protocol (PB-6; HOSTS §4.13)
   'HostBlobStatResult', 'HostBlobGetResult', 'HostBlobPutResult',
   'AdminBackends', 'AdminBackendKeyRequest', 'AdminBackendKeyResult', 'AdminBackendForgetResult',
+  // The executor link and its join endpoint (docs/design/host-executor §4.1, §5)
+  'ExecHostFrame', 'ExecExecutorFrame', 'ExecJoinRequest', 'ExecJoinPending', 'ExecJoinGranted', 'ExecJoinRefused',
 ];
 /** Modules whose admin contribution declares schemas, and where they go. */
 const modules = [
