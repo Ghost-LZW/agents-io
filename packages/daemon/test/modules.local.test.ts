@@ -727,7 +727,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
 
     await w.chat.inject({ sender: alice, text: '/help' });
     const help = (await until(() => replies(w.chat).find((t) => t.startsWith('/help — this list')))).split('\n');
-    expect(help.slice(-5)).toEqual(['/fourth, /iv — say it', '/tui — how to open this session in the harness’s own terminal UI', "/first — say first's greeting", "/second — say second's greeting", "/third — say third's greeting"]);
+    expect(help.slice(-7)).toEqual(['/fourth, /iv — say it', '/tui — how to open this session in the harness’s own terminal UI', '/run <agent> <text> — start a task run; its card shows up here and you are told here when it ends', '/waits [stop|resume <id>] — the runs and sessions you wait on, your unread notices; stop or resume one', "/first — say first's greeting", "/second — say second's greeting", "/third — say third's greeting"]);
     await w.chat.inject({ sender: alice, text: '/iv now' });
     await until(() => replies(w.chat).includes('fourth as /iv now'));
     await w.chat.inject({ sender: alice, text: '/fourth' });

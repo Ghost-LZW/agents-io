@@ -422,6 +422,27 @@ const KernelFile = Type.Object(
      */
     topics: Type.Optional(Type.Object({ parkedIdleMs: Type.Optional(Type.Number({ minimum: 0 })) }, Closed)),
     /**
+     * Waits (docs/design/waited-on §11.2; every key optional). `person.route`: where a person
+     * waiter with no route of its own is told besides their feed: `owner` (default; an owner in
+     * their DM with the deployment, anyone else the feed only) or `none` (the feed only).
+     * `rate.perChild`: channel notices per (waiter, child) in a window before they fold into one
+     * digest line with a Stop notices button (default 10 per 15 min).
+     */
+    waits: Type.Optional(
+      Type.Object(
+        {
+          person: Type.Optional(Type.Object({ route: Type.Optional(Type.Union([Type.Literal('owner'), Type.Literal('none')])) }, Closed)),
+          rate: Type.Optional(
+            Type.Object(
+              { perChild: Type.Optional(Type.Object({ count: Type.Integer({ minimum: 1 }), windowMs: Type.Integer({ minimum: 1000 }) }, Closed)) },
+              Closed,
+            ),
+          ),
+        },
+        Closed,
+      ),
+    ),
+    /**
      * Timeouts of the host's `resolve` / `review` / `outbound` / `external` / `front` callouts (a host opts in with
      * `host.hello { callouts: [...] }`; `route` callouts use the rule's own timeout).
      * Defaults 3000 / 15000 / 2000 / 2000 / 1500 ms.
@@ -818,6 +839,8 @@ export interface Config {
   outputTools: boolean;
   /** How long a parked topic's lane stays open while idle (0: until the daemon stops). */
   topics: { parkedIdleMs: number };
+  /** The `waits` section with its defaults (docs/design/waited-on §11.2). */
+  waits?: { personRoute: 'owner' | 'none'; rate: { perChild: { count: number; windowMs: number } } };
   /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
   hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number; frontTimeoutMs: number };
   local: { principal: Principal; session: string };
@@ -1278,6 +1301,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry, tenant),
     outputTools,
     topics: { parkedIdleMs: c.topics?.parkedIdleMs ?? DEFAULT_PARKED_IDLE_MS },
+    waits: { personRoute: c.waits?.person?.route ?? 'owner', rate: { perChild: c.waits?.rate?.perChild ?? { count: 10, windowMs: 900_000 } } },
     hostCallouts: {
       resolveTimeoutMs: c.hostCallouts?.resolve?.timeoutMs ?? 3000,
       reviewTimeoutMs: c.hostCallouts?.review?.timeoutMs ?? 15_000,

@@ -1,29 +1,35 @@
 import type { Wait, WaitEvent, WaitNotice } from '@agents-io/protocol';
+import { waitNoticeLine } from '@agents-io/session';
 
 /*
  * How the terminal shows waits and notices (`aio wait`, `aio notify`, `aio wait list`, `/waits` in
  * `aio attach`). A notice's `lastText` is the child's own words: shown, never interpreted.
  */
 
-const oneLine = (s: string, n: number) => {
-  const t = s.replace(/\s+/g, ' ').trim();
-  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
-};
-
-/** One line: `run:r_42 (dev) finished: completed. Done: …`. */
+/**
+ * One line (`run:r_42 (dev) finished: completed. Done: …`, the same line a chat gets), and for a
+ * child that needs you, a second line saying how to answer from here.
+ */
 export function formatNotice(n: WaitNotice, o: { time?: boolean; textChars?: number } = {}): string {
-  const b = n.block;
-  const who = `${b.child.sessionKey}${b.child.agent !== undefined ? ` (${b.child.agent})` : ''}`;
-  const what =
-    n.event === 'finished'
-      ? `finished: ${b.status ?? 'ended'}${b.exitCode !== undefined && b.exitCode !== 0 ? ` (exit ${b.exitCode})` : ''}`
-      : n.event === 'turn'
-        ? `turn ${b.status ?? 'completed'}`
-        : 'needs you';
-  const error = b.error ? ` [${b.error.code}${b.error.message ? `: ${oneLine(b.error.message, 200)}` : ''}]` : '';
-  const text = b.lastText ? ` ${oneLine(b.lastText, o.textChars ?? 400)}` : '';
   const time = o.time ? `${new Date(n.at).toLocaleTimeString()}  ` : '';
-  return `${time}${who} ${what}${error}.${text}`;
+  const line = `${time}${waitNoticeLine(n, o.textChars ?? 400)}`;
+  const hint = n.event === 'needs_you' ? answerHint(n) : undefined;
+  return hint ? `${line}\n  ${hint}` : line;
+}
+
+/** How to answer a child's request from a terminal (`aio answer`), or where it can be answered. */
+function answerHint(n: WaitNotice): string | undefined {
+  const r = n.block.request;
+  if (!r) return n.block.state === 'stalled' ? `(look at it where it runs: aio attach --session ${n.child})` : undefined;
+  // Asked of someone else (a chat identity that is not you): `aio answer` would be refused.
+  if (!r.answerable) return '(asked of someone else: answered on its card where it was asked)';
+  const head = `aio answer ${n.child} ${r.requestId}`;
+  if (r.kind === 'question' || r.kind === 'elicitation') {
+    const q = r.questions?.[0];
+    if (q?.options?.length && (r.questions?.length ?? 0) <= 1) return `${head} --choose 1${q.multiSelect ? '[,2…]' : ''}   (or --text "…")`;
+    return `${head} --text "…"`;
+  }
+  return `${head} --allow | --deny [why]`;
 }
 
 /** `aio wait`'s exit code for the notice it ends on: 0 completed, 1 failed (or anything else), 10 needs you. */

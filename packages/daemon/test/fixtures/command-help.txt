@@ -12,3 +12,5 @@
 /bypass [on|off|default] — show or set Codex permissions for owner turns
 /compact — compact the harness context (Claude Code)
 /tui — how to open this session in the harness’s own terminal UI
+/run <agent> <text> — start a task run; its card shows up here and you are told here when it ends
+/waits [stop|resume <id>] — the runs and sessions you wait on, your unread notices; stop or resume one

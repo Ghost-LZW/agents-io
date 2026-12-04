@@ -2,6 +2,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import {
   PROTOCOL_VERSION,
+  routeKey,
   type ContentBlock,
   type InputRecord,
   type Origin,
@@ -77,8 +78,10 @@ export interface RunDeps {
   /**
    * Feature `waits`: register `run.start.upstream` as the run's wait (`runWaitId`) before its lane
    * opens. Refused, the run is refused too and nothing runs. Without it `upstream` is refused `unsupported`.
+   * A `route` in the answer (a person waiter told on a channel) renders the run's turn there too,
+   * as one more observe route (never the input's reply route).
    */
-  registerWait?(o: { runId: string; sessionKey: string; upstream: Waiter; waitFor?: WaitEvent[]; answerBy?: 'person' | 'upstream'; origin: Origin }): { ok: true; id: string; created: boolean } | { ok: false; code: string; message: string };
+  registerWait?(o: { runId: string; sessionKey: string; upstream: Waiter; waitFor?: WaitEvent[]; answerBy?: 'person' | 'upstream'; origin: Origin }): { ok: true; id: string; created: boolean; route?: ReplyRoute } | { ok: false; code: string; message: string };
   /** The run's wait id, when it has one. */
   waitOf?(runId: string): string | undefined;
   /** Forget the wait this request registered: the run's lane did not open. */
@@ -99,7 +102,8 @@ interface ActiveRun {
   dispose(): Promise<void>;
   sub: Subscription;
   listeners: Set<Peer>;
-  observe: ReplyRoute[];
+  /** Routes the turn is mirrored on: `observe.routes` past the first, and the person waiter's route. */
+  mirrors: ReplyRoute[];
   timer?: ReturnType<typeof setTimeout>;
   started: boolean;
   /** Set once the run ends: settles when its run.ended has been sent. */
@@ -194,12 +198,12 @@ export class Runs {
     if (!f.input.length) return fail('empty_input', 'run.start needs input');
 
     // WN-1: the waiter is registered before the run's lane opens and its input is queued, or nothing runs.
-    let wait: { id: string; created: boolean } | undefined;
+    let wait: { id: string; created: boolean; route?: ReplyRoute } | undefined;
     if (f.upstream !== undefined) {
       if (!this.d.registerWait) return fail('unsupported', 'this daemon has no waits: run.start upstream is not supported');
       const r = this.d.registerWait({ runId: f.runId, sessionKey, upstream: f.upstream, ...(f.waitFor ? { waitFor: f.waitFor } : {}), ...(f.answerBy ? { answerBy: f.answerBy } : {}), origin });
       if (!r.ok) return fail(r.code, r.message);
-      wait = { id: r.id, created: r.created };
+      wait = { id: r.id, created: r.created, ...(r.route ? { route: r.route } : {}) };
     }
     const turnId = `turn_run_${randomSuffix()}`;
     let built: { lane: Lane; dispose(): Promise<void> };
@@ -210,6 +214,8 @@ export class Runs {
       return fail('harness_unavailable', (e as Error).message);
     }
     const observe = f.observe?.routes ?? [];
+    // The waiter's route (WN-7): one rendering of the run's turn there, unless an observe route is it already.
+    const mirrors = [...observe.slice(1), ...(wait?.route && !observe.some((r) => routeKey(r) === routeKey(wait!.route!)) ? [wait.route] : [])];
     const input: InputRecord = {
       inputId: f.inputId ?? `in_run_${randomSuffix()}`,
       origin,
@@ -235,7 +241,7 @@ export class Runs {
       dispose: built.dispose,
       sub,
       listeners: new Set([peer]),
-      observe,
+      mirrors,
       started: false,
       origin,
     };
@@ -435,7 +441,7 @@ export class Runs {
       run.started = true;
       run.turnId = b.turnId;
       // More observers than the input's reply route: the compositors render the turn there too.
-      for (const route of run.observe.slice(1)) {
+      for (const route of run.mirrors) {
         // The lane writes it: a mirror in an outbound.scoped host's scope is checked (U20).
         run.lane.mirror(b.turnId, route);
       }
