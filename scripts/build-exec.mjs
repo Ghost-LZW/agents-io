@@ -67,11 +67,23 @@ const has = (cmd, args = ['--version']) => {
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 async function download(url, file) {
-  const res = await fetch(url, { redirect: 'follow' });
-  if (!res.ok) fail(`GET ${url}: ${res.status} ${res.statusText}`);
-  const part = `${file}.part`;
-  writeFileSync(part, Buffer.from(await res.arrayBuffer()));
-  renameSync(part, file);
+  // A connection kept alive from an earlier download can be closed by the server while a target
+  // compiles (a minute with signing): the next fetch on it fails at once. Retry on a new one.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, { redirect: 'follow' });
+      if (!res.ok) fail(`GET ${url}: ${res.status} ${res.statusText}`);
+      const part = `${file}.part`;
+      writeFileSync(part, Buffer.from(await res.arrayBuffer()));
+      renameSync(part, file);
+      return;
+    } catch (err) {
+      const why = err instanceof Error ? `${err.message}${err.cause instanceof Error ? ` (${err.cause.message})` : ''}` : String(err);
+      if (attempt >= 3) fail(`GET ${url}: ${why}`);
+      say(`GET ${url} failed (${why}); trying again`);
+      await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
+  }
 }
 
 /** The runtime of one target from the pinned bun release, verified; its path. */
@@ -147,11 +159,14 @@ async function main() {
   mkdirSync(out, { recursive: true });
   const assets = [];
 
+  // Every runtime first, then the compiles: no download waits behind a compile.
+  const runtimes = {};
+  for (const target of targets) runtimes[target] = await runtime(target, cache);
   for (const target of targets) {
     const dir = join(out, target);
     mkdirSync(dir, { recursive: true });
     const bin = join(dir, 'aio-exec');
-    const exe = await runtime(target, cache);
+    const exe = runtimes[target];
     say(`compiling ${target}`);
     run('bun', [
       'build',
