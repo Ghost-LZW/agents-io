@@ -143,6 +143,8 @@ describe('an ACP agent as a harness', () => {
     const a = await start(dir, { agent: acp(dir) });
     await a.say('first', (r) => r.includes('echo:'));
     const key = a.key();
+    // The channel's reply can be out before the turn's last events are in the log: wait for them.
+    await until(() => a.log().some((e) => e.body.t === 'turn.completed'), 10_000);
     const native = (a.log().find((e) => e.body.t === 'session.bound')!.body as { nativeId: string }).nativeId;
     const firstAnswer = (a.log().filter((e) => e.body.t === 'text.snapshot').at(-1)!.body as { text: string }).text;
     await a.chat.inject({ ...dm, sender: alice, text: 'slow' });
