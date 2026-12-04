@@ -156,6 +156,11 @@ export const Body = Type.Union([
       }),
     ),
   }),
+  /**
+   * Files changed and their added / removed line counts (never their content). Claude Code and Codex:
+   * every file the turn changed so far, sent whole after each change that moves a count (the last one is the turn's);
+   * ACP: the files of one tool call (`itemId`).
+   */
   T('diff.updated', {
     files: Type.Array(Type.Object({ path: Type.String(), added: Type.Number(), removed: Type.Number() })),
   }),
@@ -205,7 +210,11 @@ export const Body = Type.Union([
       elevated: Type.Optional(Type.Boolean()),
     }),
     detailRef: Type.Optional(Type.String()),
-    /** Short preview of the tool input (command line, file path…). */
+    /**
+     * What is approved, as text: the command line, a file's path with the head of what is written or a
+     * small `-old` / `+new` diff, a plan as written… Multi-line; at most a few KiB per input field, a
+     * plan up to 32 KiB (Claude Code). Withheld like `title` (docs/HOSTS.md).
+     */
     inputPreview: Type.Optional(Type.String()),
     questions: Type.Optional(Type.Array(RequestQuestion)),
     /** Harness-native "always allow" / amendment suggestions, passed back via Decision. */
