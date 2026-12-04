@@ -87,9 +87,13 @@ const PRESETS = { id: 'presets', origin: 'builtin', enabled: true };
 /** The owner's run-config commands as a file without their section resolves them, and in `GET /api/status` `modules`: on. */
 const OWNER_COMMANDS_RESOLVED = { id: 'owner-commands', enabled: true, config: {} };
 const OWNER_COMMANDS = { id: 'owner-commands', origin: 'builtin', enabled: true };
-/** The north projections (G9) as a file without their sections resolves them, and in `GET /api/status` `modules`: off. */
-const NORTH_RESOLVED = [{ id: 'acp-server', enabled: false }, { id: 'ag-ui', enabled: false }];
-const NORTH = [{ id: 'acp-server', origin: 'builtin', enabled: false }, { id: 'ag-ui', origin: 'builtin', enabled: false }];
+/**
+ * The north projections (G9), then the native dispatch and the Persona runtime, as a file
+ * without their sections resolves them, and in `GET /api/status` `modules`: off, in this order, before the external MCP endpoint.
+ */
+const OFF_BY_DEFAULT = ['acp-server', 'ag-ui', 'native-dispatch', 'persona-runtime'];
+const NORTH_RESOLVED = OFF_BY_DEFAULT.map((id) => ({ id, enabled: false }));
+const NORTH = OFF_BY_DEFAULT.map((id) => ({ id, origin: 'builtin', enabled: false }));
 
 const resolve = (raw: Record<string, unknown>, moduleRegistry?: ModuleRegistry) => resolveConfig(raw, { env: {}, baseDir: '/base', cwd: '/work', ...(moduleRegistry ? { moduleRegistry } : {}) });
 
@@ -104,9 +108,9 @@ const thrown = (f: () => unknown): string => {
 
 describe('the module registry', () => {
   it('the built-in ones are the topic titles and the watch, live and topic tools, on by default, the stranger approval, off by default, the presets and the owner\'s run-config commands, on, the north projections (ACP server, AG-UI endpoint), off, and the external MCP endpoint, off: their sections are in ConfigFile where externalMcp always was (presets where it was before it was a module\'s); an empty registry has no modules', () => {
-    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['external-mcp', 'builtin']]);
+    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['external-mcp', 'builtin']]);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
-    expect(Object.keys(ConfigFile.properties).slice(-12)).toEqual(['host', 'topicTitles', 'watchTools', 'scheduleTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'externalMcp', 'local']);
+    expect(Object.keys(ConfigFile.properties).slice(-14)).toEqual(['host', 'topicTitles', 'watchTools', 'scheduleTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'externalMcp', 'local']);
     // The presets' section is where it was in the file before it was a module's: after harness, before agents.
     const keys = Object.keys(ConfigFile.properties);
     expect(keys.slice(keys.indexOf('harness'), keys.indexOf('harness') + 3)).toEqual(['harness', 'presets', 'agents']);
