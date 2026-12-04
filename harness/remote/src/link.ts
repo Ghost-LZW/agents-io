@@ -1,5 +1,5 @@
 import type WebSocket from 'ws';
-import { check, EXEC_CLOSE, EXEC_LIMITS, ExecBye, ExecEv, ExecHello, ExecPing, ExecPong, ExecRes, type ExecHostFrame } from '@agents-io/protocol';
+import { check, EXEC_CLOSE, EXEC_LIMITS, ExecBye, ExecEv, ExecHello, ExecObservedFrame, ExecPing, ExecPong, ExecRes, type ExecHostFrame } from '@agents-io/protocol';
 import type { ExecutorHost, LinkHandle } from './host.js';
 
 /*
@@ -104,6 +104,10 @@ export class HostLink implements LinkHandle {
       case 'res':
         if (!this.live || !check(ExecRes, f)) return this.close(EXEC_CLOSE.protocol, 'bad res');
         return this.host.answer(this, f);
+      case 'observed':
+        // The executor's terminal agents (observe-only §2.5): metadata only; a list that fails its schema is ignored.
+        if (this.live && check(ExecObservedFrame, f)) this.host.observed(this, f);
+        return;
       case 'ping':
         if (check(ExecPing, f)) this.send({ t: 'pong', ts: f.ts });
         return;

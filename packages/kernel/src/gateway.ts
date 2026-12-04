@@ -12,6 +12,7 @@ import {
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
+  type ObserveDeclaration,
   type OverviewReadResult,
   type AdminSession,
   type AdminSessions,
@@ -424,6 +425,9 @@ async function within(p: Promise<unknown> | undefined, ms: number): Promise<void
   clearTimeout(t);
 }
 
+/** A name `agents.provide` takes: as an agent name in the config. */
+const INSTANCE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
 /**
  * Everything in one process: channels → Ingress → one Lane per session (created on
  * demand, harness opened on the first turn) → Hub, and per (session, channel) a
@@ -530,6 +534,10 @@ export class Gateway {
   private readonly embedderBuilt = new WeakSet<HarnessAdapter>();
   /** Adapters of configured agents (their cwd and instructions over the instance's). */
   private readonly agentAdapters = new Map<string, HarnessAdapter>();
+  /** Agents modules provide (`agents.provide`), by name: not in the config, on the module's adapter. */
+  private readonly moduleAgents = new Map<string, { agent: AgentConfig; adapter: HarnessAdapter }>();
+  /** `lanes.open`'s `resume`, per session: the native session a lane's first open resumes when its log names none. */
+  readonly moduleResume = new Map<string, string>();
   private readonly lanes = new Map<string, Lane>();
   /** The last turns' provenance of lanes closed recently (bounded): deliveries that start or settle after the close still index it. */
   private readonly closedProvenance = new Map<string, TurnProvenance>();
@@ -1051,7 +1059,9 @@ export class Gateway {
       setConversationAgent: (conversation, agent) => gw().router.setConversationAgent(conversation, agent),
       record: (e) => gw().router.record(e),
       hasLane: (key) => gw().lanes.has(key),
+      provideAgent: (name, adapter) => gw().provideAgent(name, adapter),
       openLane: async (key, agent, opts) => {
+        if (opts?.resume !== undefined) gw().moduleResume.set(key, opts.resume);
         if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
         if (opts?.env) gw().setSessionEnv(key, opts.env);
         if (opts?.disallowedTools !== undefined) gw().setSessionDisallowedTools(key, opts.disallowedTools);
@@ -1912,7 +1922,10 @@ export class Gateway {
     const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
     const adapterCache = new Map<string, HarnessAdapter>();
     const moduleOwned: HarnessAdapter[] = [];
+    const provided = this.moduleAgents.get(agent.name);
     const wrapAdapter = (name: string): HarnessAdapter => {
+      // A module's agent runs on its own adapter, whatever a turn's run names.
+      if (provided && provided.agent === agent) return provided.adapter;
       const cached = adapterCache.get(name);
       if (cached) return cached;
       let base = launched ? launched.adapter(name) : this.agentHarness(agent, name);
@@ -1955,7 +1968,7 @@ export class Gateway {
         this.takeovers.get(sessionKey)?.instance === name
           ? this.takeovers.get(sessionKey)!.takeover.harness
           : wrapAdapter(name),
-      resumeFor: (id) => this.nativeIdOf(sessionKey, id),
+      resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
@@ -1973,6 +1986,7 @@ export class Gateway {
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
+      ...(provided ? { observable: true } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -2007,6 +2021,11 @@ export class Gateway {
     const c = this.o.config;
     const usable = (n: string | undefined) => (n !== undefined && c.agents[n]?.mode === 'interactive' ? c.agents[n] : undefined);
     const pinned = this.records.agentOf(sessionKey);
+    // A module's agent (`agents.provide`): named, or its sessions' key prefix; never pinned (it is not in the config).
+    if (pinned === undefined) {
+      const provided = (wanted !== undefined ? this.moduleAgents.get(wanted) : undefined) ?? [...this.moduleAgents.values()].find((m) => sessionKey.startsWith(`${m.agent.name}:`));
+      if (provided) return provided.agent;
+    }
     if (pinned !== undefined) {
       const recorded = usable(pinned);
       if (recorded) return recorded;
@@ -2327,6 +2346,17 @@ export class Gateway {
       this.agentAdapters.set(key, a);
     }
     return a;
+  }
+
+  /**
+   * A module's agent (`KernelContext.agents.provide`): its sessions run on `adapter` with the
+   * deployment's policy, no profile, instructions or tools; not a chat agent. Refused when the config
+   * has an agent of that name.
+   */
+  provideAgent(name: string, adapter: HarnessAdapter): void {
+    if (!INSTANCE_NAME_RE.test(name)) throw new Error(`agents.provide: ${JSON.stringify(name)} is not an agent name`);
+    if (this.o.config.agents[name]) throw new Error(`agents.provide: the config has an agent named ${name}; a module cannot provide one with that name`);
+    this.moduleAgents.set(name, { agent: { name, harness: adapter.id, mode: 'interactive', tools: false, configured: false }, adapter });
   }
 
   /** Configured agents plan their own harness, model, effort and (when set) profile; the policy's profile otherwise. */
@@ -5219,8 +5249,31 @@ ${a.summary}` }],
         live: this.lanes.has(sessionKey),
         ...(launch ? { launch: launchView(launch) } : {}),
         ...(s.attention ? { attention: s.attention } : {}),
+        ...this.observedInfo(sessionKey),
       };
     });
+  }
+
+  /**
+   * `SessionInfo.observed` of a module agent's session (an adopted terminal agent, observe-only
+   * §2.5): from its latest `session.bound` that carries `observe`. Other sessions' logs are not read.
+   */
+  private observedInfo(sessionKey: string): Pick<SessionInfo, 'observed'> {
+    if (![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return {};
+    let found: { nativeId: string; observe: ObserveDeclaration } | undefined;
+    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t === 'session.bound' && e.body.observe) found = { nativeId: e.body.nativeId, observe: e.body.observe };
+    if (!found) return {};
+    const o = found.observe;
+    const slash = found.nativeId.indexOf('/');
+    return {
+      observed: {
+        machine: slash > 0 ? found.nativeId.slice(0, slash) : '',
+        input: o.input,
+        ...(o.where !== undefined ? { where: o.where } : {}),
+        ...(o.pane !== undefined ? { pane: o.pane } : {}),
+        ...(o.note !== undefined ? { note: o.note } : {}),
+      },
+    };
   }
 
   /**

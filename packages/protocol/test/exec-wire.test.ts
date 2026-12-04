@@ -105,11 +105,23 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
     expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'observed', 'ping', 'pong', 'bye']);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
     expect(EXEC_CLOSE).toEqual({ protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
     expect(wire.EXEC_PATH).toBe('/executor');
+  });
+
+  it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 64; the new error codes #PR-1', () => {
+    const entry = { ref: 'd_abc', harness: 'observe-claude', kind: 'claude-code', nativeId: '5b1e', bound: true, live: true, startedAt: 1, cwd: '~/src/app', where: { mux: 'herdr', server: 'default', pane: 'w1:p1' }, state: 'requires_action', input: 'none' };
+    expect(errors(ExecExecutorFrame, { t: 'observed', rev: 3, list: [entry, { ...entry, bound: false, nativeId: undefined, note: 'two claude in ~/x' }] })).toEqual([]);
+    expect(check(ExecExecutorFrame, { t: 'observed', rev: 3, list: Array.from({ length: 65 }, () => entry) })).toBe(false);
+    expect(check(wire.ExecHello, { t: 'hello' })).toBe(false);
+    expect(wire.EXEC_OBSERVED_LIMITS).toEqual({ maxEntries: 64, minMs: 2000 });
+    expect(wire.OBSERVED_STATES).toEqual(['running', 'idle', 'requires_action', 'unknown']);
+    expect(wire.EXEC_ERRORS.observe_gone.retryable).toBe(false);
+    expect(wire.EXEC_ERRORS.input_unavailable.retryable).toBe(false);
+    expect(wire.EXEC_UNKNOWN_OUTCOME_CODES).toContain('process_exited');
   });
 
   it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {

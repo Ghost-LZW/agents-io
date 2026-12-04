@@ -5,6 +5,7 @@ import { encodeFrame, PROTOCOL_VERSION, type KernelContext, type KernelOutcome, 
 import { EnrollError, type MachineView } from './enroll.js';
 import { ExecutorHost } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
+import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §3, §4.1): off unless the config has
@@ -15,6 +16,10 @@ import { ExecutorListener, type ListenerOptions } from './listener.js';
  *
  * Not yet (§12.3 (3)): the approve/reject card on the owner's route (`onAction`) and the console
  * buttons, `revoke`, `rename`, `aio session move-machine`, TLS, the dialer for machines that listen.
+ *
+ * Terminal agents (docs/design/observe-only §2.3, §8.1): it provides the agent `observe`, keeps the
+ * machines' `observed` lists, answers `aio observe [follow|adopt|forget]`, and reopens the adopted
+ * sessions at start (`observe.ts`).
  */
 
 export const EXECUTORS_MODULE_ID = 'executors';
@@ -62,6 +67,11 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
       options: { approved: 'boolean' },
       run: (a) => executorCli(a),
     },
+    observe: {
+      usage: "[--machine <m>] | follow <#|ref> | adopt <#|ref> | forget <session>   (claude sessions started by hand on an executor's machine: list them, follow one read only)",
+      options: { machine: 'string' },
+      run: (a) => observeCli(a, (socket, cmd) => ask(socket, cmd)),
+    },
   },
   setup: (kernel, cfg) => executorsInstance(kernel, cfg),
 };
@@ -88,6 +98,14 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       url = cfg.publicUrl ?? `http://${hostname()}:${a.port}`;
       host.publicUrl = url;
       kernel.log('info', `executors: listening on ${a.address}:${a.port}; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+      // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
+      const h = host;
+      try {
+        kernel.agents.provide?.(OBSERVE_AGENT, observeAdapter(kernel, () => h));
+        reopenAdopted(kernel, h);
+      } catch (e) {
+        kernel.log('warn', `executors: terminal agents cannot be followed here: ${(e as Error).message}`);
+      }
     },
     stop: async () => {
       host?.stop();
@@ -95,16 +113,42 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       await listener?.close();
     },
     status: () => (host ? { url, ...host.status() } : undefined),
-    connect: (hello: unknown): KernelOutcome => {
+    connect: (hello: unknown): KernelOutcome | Promise<KernelOutcome> => {
       if (!host || kernel.stopping()) return { ok: false, code: 'unavailable', message: 'the executors module is not running' };
-      try {
-        return { ok: true, value: command(host, hello) };
-      } catch (e) {
+      const refused = (e: unknown): KernelOutcome => {
         if (e instanceof EnrollError) return { ok: false, code: e.code, message: e.message };
         throw e;
+      };
+      try {
+        const op = (hello as { op?: unknown } | null)?.op;
+        if (op === 'observed' || op === 'adopt' || op === 'forget') return observeCommand(kernel, host, observeArgs(hello)).then((value): KernelOutcome => ({ ok: true, value }), refused);
+        return { ok: true, value: command(host, hello) };
+      } catch (e) {
+        return refused(e);
       }
     },
   };
+}
+
+/** An `aio observe` command as the socket brought it (unchecked JSON). */
+function observeArgs(raw: unknown): ObserveCommand {
+  const c = (raw ?? {}) as Record<string, unknown>;
+  const s = (k: string) => (typeof c[k] === 'string' && c[k] !== '' ? (c[k] as string) : undefined);
+  const machine = s('machine');
+  switch (c.op) {
+    case 'observed':
+      return { op: 'observed', ...(machine ? { machine } : {}) };
+    case 'adopt': {
+      const ref = s('ref');
+      if (!ref) throw new EnrollError('invalid', 'adopt: which terminal agent (ref)');
+      return { op: 'adopt', ref, ...(machine ? { machine } : {}) };
+    }
+    default: {
+      const session = s('session');
+      if (!session) throw new EnrollError('invalid', 'forget: which session');
+      return { op: 'forget', session };
+    }
+  }
 }
 
 function command(host: ExecutorHost, raw: unknown): unknown {
@@ -185,7 +229,7 @@ function render(cmd: ExecutorCommand, v: unknown): string {
 }
 
 /** Send one command over the daemon's socket and read the answer. */
-export function ask(socket: string, cmd: ExecutorCommand): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
+export function ask(socket: string, cmd: ExecutorCommand | ObserveCommand): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
   return new Promise((resolve) => {
     const sock = createConnection(socket);
     let buf = '';

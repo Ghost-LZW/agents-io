@@ -109,6 +109,11 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
   if (refused) return refuse(refused);
   const inst = instanceOf(cfg, cmd.harness);
   if (!inst.ok) return inst;
+  if (inst.value.mode === 'observe') {
+    // Adopting a terminal agent (observe-only §2.2): it runs where the person started it; `run` is a placeholder; `resume` names it.
+    if (cmd.resume === undefined) return refuse(execError('observe_gone', `${cmd.harness} adopts a terminal agent a person started here: give its conversation id (resume) from the observed list`));
+    return { ok: true, value: { instance: inst.value, args: { cwd: '/', run: runFor(cmd.run, inst.value), resume: cmd.resume } } };
+  }
   const cwd = resolveCwd(cmd.cwd, cfg);
   if (!cwd.ok) return cwd;
   const instance = inst.value;

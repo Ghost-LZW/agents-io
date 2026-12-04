@@ -5,6 +5,7 @@ import { basename, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { base32 } from '../ids.js';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from './bind.js';
+import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 
 /*
  * Discovery of terminal agents a person started by hand (docs/design/observe-only §3.1, §3.2):
@@ -20,7 +21,13 @@ import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding
  *     multiplexer and the first terminal say where it runs;
  *   - transcripts are found by name and `stat`ed; read (a few header lines) only when binding needs it.
  *
- * Increment 1a: Claude Code only; no panes, no `lsof` (cwd from the registry).
+ *   - herdr, read directly (§3.2 step 2a, increment 1c): only when a listed process has a `herdr`
+ *     ancestor, the machine's `herdr` binary says which server and pane it runs in (its pane's shell
+ *     pid on the process's ancestor chain), herdr's state of its agent, and the session herdr's
+ *     integration saw there (an explicit id below the registry's). herdr that does not answer leaves
+ *     the process in a bare `herdr` pane, with a note.
+ *
+ * Claude Code only; no tmux panes, no `lsof` (cwd from the registry).
  */
 
 export interface PsRow {
@@ -152,6 +159,9 @@ const ROOTS = new Set(['launchd', 'init', 'systemd', 'kernel_task']);
 
 export interface Where {
   mux: string;
+  /** In a herdr pane the executor bound: the herdr server's session name and the pane id (§2.5). */
+  server?: string;
+  pane?: string;
   terminal?: string;
 }
 
@@ -237,6 +247,7 @@ export function defaultClaudeConfigDirs(env: Readonly<Record<string, string | un
 export interface ObservedEntry {
   /** Stable while the process lives: `d_` + base32 of a hash of its owner key. */
   ref: string;
+  /** The observe instance that adopts it (`open.harness`). */
   harness: 'observe-claude';
   kind: 'claude-code';
   nativeId?: string;
@@ -247,7 +258,8 @@ export interface ObservedEntry {
   /** With the home shortened to `~`. */
   cwd?: string;
   where: Where;
-  state: 'running' | 'idle' | 'unknown';
+  /** In a herdr pane herdr's `agent_status` (`blocked` → `requires_action`), else the registry's status. */
+  state: 'running' | 'idle' | 'requires_action' | 'unknown';
   input: 'none';
   note?: string;
 }
@@ -261,6 +273,8 @@ export interface ObservedLocal {
   /** The bound transcript (realpath). */
   path?: string;
   cwd?: string;
+  /** Its herdr pane, when herdr answered and one matched (its status only when herdr detected the agent there). */
+  herdr?: HerdrMatch;
 }
 
 export interface DiscoverOptions {
@@ -274,6 +288,12 @@ export interface DiscoverOptions {
   /** `claude-code:<nativeId>` of sessions agents-io runs itself (its own driven bindings). */
   excluded?: () => Iterable<string>;
   now?: () => number;
+  /** `observe.herdr`: `auto` (default: ask the machine's herdr when a listed process runs under one) or `off`. */
+  herdr?: 'auto' | 'off';
+  /** `observe.herdrPath` (default `herdr` on PATH). */
+  herdrPath?: string;
+  /** Tests: how the herdr binary is run. */
+  herdrExec?: HerdrExec;
 }
 
 export const refOf = (owner: string): string => `d_${base32(createHash('sha256').update(owner).digest()).slice(0, 10)}`;
@@ -285,8 +305,25 @@ export const fileKeyOf = (nativeId: string, path: string): string =>
 const HEADER_BYTES = 64 * 1024;
 const HEADER_LINES = 24;
 
+/** herdr's `agent_status` as an `observed` state (§3.1): `idle` and `done` are both ready for input. */
+export function herdrState(status: string | undefined): ObservedEntry['state'] | undefined {
+  switch (status) {
+    case 'working':
+      return 'running';
+    case 'idle':
+    case 'done':
+      return 'idle';
+    case 'blocked':
+      return 'requires_action';
+    default:
+      return undefined;
+  }
+}
+
 export class Discovery {
   readonly binder = new Binder();
+  /** The machine's herdr, unless `observe.herdr` is `off`. */
+  readonly herdr: HerdrClient | undefined;
   private readonly dirs: string[];
   private readonly home: string;
   private readonly roots: string[];
@@ -299,16 +336,56 @@ export class Discovery {
     this.home = o.home ?? homedir();
     this.dirs = [...(o.claudeConfigDirs ?? defaultClaudeConfigDirs(process.env, this.home))];
     this.roots = (o.cwdRoots ?? ['/']).map((r) => resolve(r));
+    this.herdr = o.herdr === 'off' ? undefined : new HerdrClient({ ...(o.herdrPath ? { path: o.herdrPath } : {}), ...(o.herdrExec ? { exec: o.herdrExec } : {}) });
+  }
+
+  /** The config dirs it reads (for a transcript found by id alone). */
+  get configDirs(): readonly string[] {
+    return this.dirs;
+  }
+
+  /**
+   * The transcript of a Claude conversation by its id alone (a session whose terminal agent exited
+   * while the executor was down: its rest is drained, §3.4): `<dir>/projects/*\/<id>.jsonl`.
+   */
+  findTranscript(nativeId: string): string | undefined {
+    if (!SESSION_ID.test(nativeId)) return undefined;
+    for (const dir of this.dirs) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(join(dir, 'projects'));
+      } catch {}
+      for (const s of names) {
+        const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
+        if (f) return f;
+      }
+    }
+    return undefined;
   }
 
   /** The last list if it is younger than `maxAgeMs`, else a new scan. */
-  snapshot(maxAgeMs = 4000): ObservedLocal[] {
+  async snapshot(maxAgeMs = 4000): Promise<ObservedLocal[]> {
     const now = (this.o.now ?? Date.now)();
     if (this.last && now - this.last.at < maxAgeMs) return this.last.list;
     return this.scan();
   }
 
-  scan(): ObservedLocal[] {
+  private scanning: Promise<ObservedLocal[]> | undefined;
+
+  /**
+   * List the terminal agents now. Asynchronous only for herdr (its calls never hold the event loop);
+   * one scan at a time: a caller during a scan gets that scan's list.
+   */
+  scan(): Promise<ObservedLocal[]> {
+    if (this.scanning) return this.scanning;
+    const p = this.scanOnce().finally(() => {
+      if (this.scanning === p) this.scanning = undefined;
+    });
+    this.scanning = p;
+    return p;
+  }
+
+  private async scanOnce(): Promise<ObservedLocal[]> {
     const now = (this.o.now ?? Date.now)();
     const uid = this.o.uid ?? process.getuid?.();
     if (uid === undefined) throw new Error('this platform has no user id to list processes by');
@@ -316,12 +393,13 @@ export class Discovery {
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
-    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string }>();
-    for (const row of rows) {
-      if (row.tty === null) continue; // a scripted or driven run
-      const kind = harnessOf(row.command);
-      if (!kind) continue;
-      const anc = ancestry(row, byPid);
+    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; herdr?: HerdrMatch; herdrSilent?: boolean }>();
+    // The terminal agents, and for those in a herdr pane, herdr's word on which pane (§3.2 step 2a).
+    const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
+    const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
+    const herdr = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
+    for (const { row, anc } of agents) {
+      const kind = harnessOf(row.command)!;
       if (anc.parentSame) continue; // the outermost one only
       const owner = `pid:${row.pid}:${row.startSec}`;
       const found = this.registry(row.pid, row.startSec);
@@ -331,6 +409,9 @@ export class Discovery {
       if (anc.agentsIo) p.agentsIo = true;
       const hint = argvSessionId(row.command);
       if (hint) p.argvId = hint;
+      const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
+      // herdr's integration saw the session in that pane: explicit, below a live registry file (§3.3 rules 1, 5).
+      const herdrId = pane?.session ? this.herdrSessionId(pane.session) : undefined;
       if (reg) {
         if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
         else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
@@ -343,6 +424,8 @@ export class Discovery {
         if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
           p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
         }
+      } else if (herdrId) {
+        p.explicitId = herdrId;
       } else {
         p.note = found
           ? "its registry file is from another process (stale): can't tell which conversation is its"
@@ -355,7 +438,9 @@ export class Discovery {
         p.unlisted = 'its working directory is outside cwdRoots';
       }
       procs.push(p);
-      meta.set(owner, { row, where: anc.where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}) });
+      const where: Where = pane ? { mux: 'herdr', server: pane.server, pane: pane.pane, ...(anc.where.terminal ? { terminal: anc.where.terminal } : {}) } : anc.where;
+      const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
+      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
     const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? []);
     const list: ObservedLocal[] = [];
@@ -364,6 +449,11 @@ export class Discovery {
       if (!b || !b.listed) continue;
       const m = meta.get(p.owner)!;
       const status = m.reg?.status;
+      const registryState: ObservedEntry['state'] = status === 'busy' || status === 'shell' ? 'running' : status === 'idle' ? 'idle' : 'unknown';
+      // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
+      const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
+      const silent = m.herdrSilent ? (herdr?.answered ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
+      const note = b.bound ? silent : [b.note, silent].filter(Boolean).join('; ');
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
         harness: 'observe-claude',
@@ -374,16 +464,30 @@ export class Discovery {
         startedAt: p.startSec * 1000,
         ...(p.cwd ? { cwd: this.short(p.cwd) } : {}),
         where: m.where,
-        state: status === 'busy' || status === 'shell' ? 'running' : status === 'idle' ? 'idle' : 'unknown',
+        state,
         input: 'none',
-        ...(b.bound ? {} : { note: b.note }),
+        ...(note ? { note } : {}),
       };
-      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}) });
+      list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
     this.outside = outside;
     this.last = { at: now, list };
     return list;
+  }
+
+  /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */
+  private herdrSessionId(s: { kind: 'id' | 'path'; value: string }): string | undefined {
+    if (s.kind === 'id') return SESSION_ID.test(s.value) ? s.value : undefined;
+    let real: string;
+    try {
+      real = realpathSync(s.value);
+    } catch {
+      return undefined;
+    }
+    if (!real.endsWith('.jsonl') || !this.dirs.some((d) => real.startsWith(join(d, 'projects') + sep))) return undefined;
+    const id = basename(real).slice(0, -'.jsonl'.length);
+    return SESSION_ID.test(id) ? id : undefined;
   }
 
   private inRoots(cwd: string, real: string | undefined): boolean {
@@ -500,6 +604,18 @@ export class Discovery {
       },
     };
   }
+}
+
+/** A pid and its ancestors in the snapshot, nearest first (at most 30 steps). */
+function chainOf(pid: number, byPid: ReadonlyMap<number, PsRow>): number[] {
+  const out: number[] = [];
+  let p = byPid.get(pid);
+  for (let i = 0; p && i < 31; i++) {
+    out.push(p.pid);
+    if (p.ppid === p.pid) break;
+    p = byPid.get(p.ppid);
+  }
+  return out;
 }
 
 /** The realpath of `p` when it is a file (gone between the two calls: none). */

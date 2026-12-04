@@ -211,7 +211,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(harnessOf('node --max-old-space-size=4096 /opt/claude-code/node_modules/@anthropic-ai/claude-code/cli.js')).toBe('claude-code');
   });
 
-  it('lists hand-started Claude Code bound by its registry; stale registry files, no tty, inner processes, SDK runs and agents-io children are not explicit or not listed', () => {
+  it('lists hand-started Claude Code bound by its registry; stale registry files, no tty, inner processes, SDK runs and agents-io children are not explicit or not listed', async () => {
     const base = tmp();
     const c = claudeDir(base);
     const app = join(base, 'app');
@@ -234,7 +234,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     c.registry(109, { sessionId: 's-9', cwd: '/elsewhere', procStartSec: T + 9 });
     c.transcript(app, 's-1', [{ type: 'user', message: { content: 'hi' }, uuid: 'u1' }]);
     const d = new Discovery({ claudeConfigDirs: [c.dir], ps: () => psText(fakes), home: base, cwdRoots: [base] });
-    const list = d.scan();
+    const list = await d.scan();
     expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.state, l.entry.note ?? ''])).toEqual([
       [101, true, 's-1', 'running', ''],
       [104, false, '-', 'unknown', "its registry file is from another process (stale): can't tell which conversation is its"],
@@ -245,10 +245,10 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(list[0]!.entry).toMatchObject({ harness: 'observe-claude', kind: 'claude-code', cwd: '~/app', input: 'none', live: true, startedAt: (T + 1) * 1000 });
     expect(list[0]!.entry.ref).toMatch(/^d_[a-z2-7]{10}$/);
     // The ref is stable across scans while the process lives.
-    expect(d.scan()[0]!.entry.ref).toBe(list[0]!.entry.ref);
+    expect((await d.scan())[0]!.entry.ref).toBe(list[0]!.entry.ref);
   });
 
-  it('with several config dirs, the registry file whose start matches wins over a stale one in an earlier dir; a live one without an id is not guessed', () => {
+  it('with several config dirs, the registry file whose start matches wins over a stale one in an earlier dir; a live one without an id is not guessed', async () => {
     const base = tmp();
     const old = claudeDir(join(base, 'a'));
     const cur = claudeDir(join(base, 'b'));
@@ -264,7 +264,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     const reg = cur.registry(202, { sessionId: 'x', cwd: app, procStartSec: T + 2 });
     writeFileSync(reg, JSON.stringify({ ...JSON.parse(readFileSync(reg, 'utf8')), sessionId: undefined }));
     cur.transcript(app, 'k-fits', [{ type: 'user', message: { content: 'hi' }, uuid: 'u2' }]); // would be a unique candidate for 202
-    const list = new Discovery({ claudeConfigDirs: [old.dir, cur.dir], ps: () => psText(fakes), home: base, cwdRoots: [base] }).scan();
+    const list = await new Discovery({ claudeConfigDirs: [old.dir, cur.dir], ps: () => psText(fakes), home: base, cwdRoots: [base] }).scan();
     expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.note ?? ''])).toEqual([
       [201, true, 's-live', ''],
       [202, false, '-', "its registry file names no session id: can't tell which conversation is its"],

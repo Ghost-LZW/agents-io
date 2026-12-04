@@ -44,7 +44,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.config!.defaultEnabled).toBe(false);
     expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
     expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
-    expect(Object.keys(executorsModule.cli!)).toEqual(['executor']);
+    expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'observe']);
   });
 
   it('invite, join over HTTP, approve and list through the commands aio executor sends', async () => {

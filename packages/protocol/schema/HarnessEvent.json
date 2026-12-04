@@ -1531,6 +1531,55 @@
             },
             "nativeId": {
               "type": "string"
+            },
+            "observe": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "input",
+                "answers",
+                "interrupt",
+                "fidelity"
+              ],
+              "properties": {
+                "input": {
+                  "type": "string"
+                },
+                "answers": {
+                  "type": "string"
+                },
+                "interrupt": {
+                  "type": "string"
+                },
+                "fidelity": {
+                  "type": "string"
+                },
+                "where": {
+                  "type": "string"
+                },
+                "pane": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "required": [
+                    "mux",
+                    "id"
+                  ],
+                  "properties": {
+                    "mux": {
+                      "type": "string"
+                    },
+                    "server": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "note": {
+                  "type": "string"
+                }
+              }
             }
           }
         },
@@ -2337,6 +2386,10 @@
                 },
                 {
                   "const": "run_stopping",
+                  "type": "string"
+                },
+                {
+                  "const": "session_ended",
                   "type": "string"
                 },
                 {

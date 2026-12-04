@@ -167,7 +167,7 @@ beforeAll(async () => {
   mkdirSync(work);
   record = join(execBase, 'record.jsonl');
   configPath = join(execBase, 'config.json');
-  writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record } } }, cwdRoots: [work], defaultCwd: work }));
+  writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record } } }, cwdRoots: [work], defaultCwd: work, observe: { enabled: false } }));
 }, 90_000);
 
 afterAll(async () => {

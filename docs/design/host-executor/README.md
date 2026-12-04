@@ -770,10 +770,13 @@ This amends RS-6 for remote-pinned sessions only (Q2, adopted: function first).
 
 ### 11.1 Phase 3: observe-only executor mode
 
-- `hello.inventory[].mode: "observe"` plus `hello.observed[]`: native sessions the executor sees passively (`{nativeId, harness, cwd, startedAt, live, input:"none"|"native-queue"}`), parsed from transcripts or terminal panes.
-- A new executor frame `{"t":"announce","esid":"…","harness":"claude","native":{"nativeId":"…","cwd":"…"}}` proposes a session; the host maps it to a key such as `observe:<machineId>/<native>`, pins the machine, and answers `cmd open {observe:true}`. The executor config says which harnesses are observed (all installed ones by default), and the host caps announcements per machine.
-- Turns started outside the host carry executor-minted `turnId`s prefixed `o:`; the lane accepts them only on observe sessions (an HC-1 relaxation scoped to that mode). `startTurn` answers `observe_only`; with `native-queue`, input goes as `cmd deliver` through native dispatch (`docs/NATIVE-DISPATCH.md`) and its outcome is `queued_native`, never a host-owned turn. `respond` is unavailable.
-- Journal, cursor, acks, resume: unchanged.
+Designed and being built in `docs/design/observe-only/` (increments 1a-1c built 2026-12-04), which
+supersedes the sketch that stood here: the `announce` frame is replaced by the executor's `observed`
+list (metadata only) plus a host `open` with `resume` on an observe instance (`mode: "observe"`);
+`cmd deliver` by the existing `startTurn` (a later increment, through the terminal's pane); `o:` turn
+ids are admitted by a proxy filter rule on observe bindings, not by a lane relaxation. The wire
+additions are listed in observe-only §2.5 and in `exec-wire.ts`. Journal, cursor, acks and resume
+are unchanged; each observe event's transcript cursor rides in its own journal record.
 
 ### 11.2 Phase 4: tenants in the host
 

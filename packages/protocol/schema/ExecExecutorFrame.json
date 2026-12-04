@@ -370,6 +370,90 @@
               }
             }
           }
+        },
+        "observed": {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "ref",
+              "harness",
+              "kind",
+              "bound",
+              "live",
+              "startedAt",
+              "where",
+              "state",
+              "input"
+            ],
+            "properties": {
+              "ref": {
+                "minLength": 1,
+                "maxLength": 64,
+                "type": "string"
+              },
+              "harness": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "nativeId": {
+                "type": "string"
+              },
+              "bound": {
+                "type": "boolean"
+              },
+              "live": {
+                "type": "boolean"
+              },
+              "startedAt": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "where": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "mux"
+                ],
+                "properties": {
+                  "mux": {
+                    "type": "string"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "pane": {
+                    "type": "string"
+                  },
+                  "terminal": {
+                    "type": "string"
+                  }
+                }
+              },
+              "state": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "observedRev": {
+          "minimum": 0,
+          "type": "integer"
         }
       }
     },
@@ -1935,6 +2019,55 @@
                     },
                     "nativeId": {
                       "type": "string"
+                    },
+                    "observe": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "input",
+                        "answers",
+                        "interrupt",
+                        "fidelity"
+                      ],
+                      "properties": {
+                        "input": {
+                          "type": "string"
+                        },
+                        "answers": {
+                          "type": "string"
+                        },
+                        "interrupt": {
+                          "type": "string"
+                        },
+                        "fidelity": {
+                          "type": "string"
+                        },
+                        "where": {
+                          "type": "string"
+                        },
+                        "pane": {
+                          "additionalProperties": true,
+                          "type": "object",
+                          "required": [
+                            "mux",
+                            "id"
+                          ],
+                          "properties": {
+                            "mux": {
+                              "type": "string"
+                            },
+                            "server": {
+                              "type": "string"
+                            },
+                            "id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "note": {
+                          "type": "string"
+                        }
+                      }
                     }
                   }
                 },
@@ -2744,6 +2877,10 @@
                           "type": "string"
                         },
                         {
+                          "const": "session_ended",
+                          "type": "string"
+                        },
+                        {
                           "const": "other",
                           "type": "string"
                         }
@@ -3174,6 +3311,104 @@
             },
             "retryable": {
               "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "rev",
+        "list"
+      ],
+      "properties": {
+        "t": {
+          "const": "observed",
+          "type": "string"
+        },
+        "rev": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "list": {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "ref",
+              "harness",
+              "kind",
+              "bound",
+              "live",
+              "startedAt",
+              "where",
+              "state",
+              "input"
+            ],
+            "properties": {
+              "ref": {
+                "minLength": 1,
+                "maxLength": 64,
+                "type": "string"
+              },
+              "harness": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "nativeId": {
+                "type": "string"
+              },
+              "bound": {
+                "type": "boolean"
+              },
+              "live": {
+                "type": "boolean"
+              },
+              "startedAt": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "where": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "mux"
+                ],
+                "properties": {
+                  "mux": {
+                    "type": "string"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "pane": {
+                    "type": "string"
+                  },
+                  "terminal": {
+                    "type": "string"
+                  }
+                }
+              },
+              "state": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
             }
           }
         }

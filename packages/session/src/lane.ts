@@ -14,6 +14,7 @@ import {
   type LiveStartArgs,
   type LiveTurnContext,
   type LoopGuardTrip,
+  type ObserveDeclaration,
   type Origin,
   type OutboundKind,
   type ReplyRoute,
@@ -108,6 +109,12 @@ export interface LaneOptions {
   context?: { maxItems?: number; maxChars?: number };
   /** Tee of raw harness events (conformance checks, debugging). */
   onHarnessEvent?: (e: HarnessEvent) => void;
+  /**
+   * The session may be an adopted terminal agent (docs/design/observe-only §5.5; a module's agent):
+   * admission reads its latest `session.bound.observe` from the log at the first input. Without it
+   * only a `session.bound.observe` the harness sends while the lane is open counts.
+   */
+  observable?: boolean;
   /**
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
@@ -1098,6 +1105,13 @@ export class Lane {
     if (this.known.has(input.inputId)) return { ok: true, disposition: 'duplicate' };
     this.known.add(input.inputId);
     this.notePerson(input);
+    // An observed terminal agent (docs/design/observe-only §5.5): typed input only where it takes any, and only from an owner.
+    const refused = await this.observedRefusal(input);
+    if (refused !== undefined) {
+      const r = { ok: false, reason: refused } as const;
+      this.decide({ body: { t: 'input.rejected', inputIds: [input.inputId], reason: refused, ...(input.replyRoute ? { replyRoute: input.replyRoute } : {}) } }, r, decided);
+      return r;
+    }
     // The single loop checkpoint: every path that starts or joins a turn (queue, steer, interrupt) comes here.
     const trip = this.guard?.check(input);
     if (trip && !trip.wouldLimit) return this.guarded(input, trip, decided);
@@ -1124,6 +1138,39 @@ export class Lane {
       }
     }
     return this.enqueue(input, decided);
+  }
+
+  /**
+   * The latest `session.bound.observe` of this session (an adopted terminal agent), read from the
+   * log once and then kept from the harness's events; `null` for any other session.
+   */
+  private observeDecl: ObserveDeclaration | null | undefined;
+
+  private observeDeclaration(): ObserveDeclaration | null {
+    if (this.observeDecl === undefined) {
+      this.observeDecl = null;
+      if (this.o.observable) for (const e of this.o.hub.log.read(this.sessionKey, 0)) if (e.body.t === 'session.bound' && e.body.observe) this.observeDecl = e.body.observe;
+    }
+    return this.observeDecl;
+  }
+
+  /**
+   * Why typed input to an observed terminal agent is refused (observe-only §5.5): `read_only: <note>`
+   * while it takes none (`input: "none"`), `terminal_owner_only` for anyone but an owner (an observed
+   * session is someone's own terminal). Undefined: admitted as for any session.
+   */
+  private async observedRefusal(input: InputRecord): Promise<string | undefined> {
+    const o = this.observeDeclaration();
+    if (!o) return undefined;
+    if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
+    let owner = false;
+    try {
+      // Without a turn, `control` allows exactly the owners.
+      owner = (await this.policy.control({ sessionKey: this.sessionKey, op: 'interrupt', origin: input.origin })) === 'allow';
+    } catch {
+      owner = false;
+    }
+    return owner ? undefined : 'terminal_owner_only';
   }
 
   /**
@@ -1706,6 +1753,7 @@ export class Lane {
   private onHarnessEvent(e: HarnessEvent, gen: number): void | Promise<void> {
     const b = e.body;
     const t = this.turn;
+    if (b.t === 'session.bound' && b.observe) this.observeDecl = b.observe;
     switch (b.t) {
       case 'live.handoff':
         return this.onHandoff(e, b, gen);
@@ -1957,6 +2005,20 @@ export class Lane {
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
     // Harnesses replay pending requests after a reconnect; the original is still waiting on its resolver.
     if (this.requests.has(b.requestId)) return;
+    // An observed terminal agent that takes no answers from here (docs/design/observe-only §6, herdr's
+    // `blocked`): its request is answered in its terminal only. Not the policy's: it waits, shown as
+    // needing a person (nobody here can resolve it), with no deadline, until the harness resolves it
+    // or its turn ends; never denied for want of someone to ask.
+    const observed = this.observeDeclaration();
+    if (observed && observed.answers === 'none') {
+      const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
+      const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience) };
+      this.requests.set(b.requestId, p);
+      this.resolved.delete(b.requestId);
+      this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+      this.refreshState();
+      return;
+    }
     const ctx = this.context(e.turnId);
     const owner = this.turn?.owner ?? null;
     let resolver: Resolver;

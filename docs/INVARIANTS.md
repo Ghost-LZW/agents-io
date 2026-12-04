@@ -61,6 +61,7 @@
 > 2026-11-25（评审后）：PB-7 的只读连接从“数量不限”改为有界：每条只读连接至多 4 个在等的长轮询、每个后端至多 32 条说过 hello 的只读连接，超出的答 `busy`（每个等待者在每次入队时都被唤醒重读队列，原先一把只读钥匙可以让每次入队变慢到任意程度）；读写钥匙与宿主 token 的连接不变。PB-3 / PB-7 的注意写明回退窗口：旧版本不删、不作废只读钥匙，回退前先 `aio backend revoke <id> --read`。RS-1 的表补上只读钥匙那张表与两条测试。本次改动挪动了行号的 `文件:行号` 引用（`host.ts`、`gateway.ts`、`records.ts`、`cli.ts`、`local-server.ts`、`host-queue.ts`）按改后的代码更正。
 > 2026-11-25：后端自己发出的消息的回声（`docs/design/persona-backend/` §3.6）：新增 PB-8。凭后端钥匙 `deliver` 的消息没有 turn，不在 ID-8 的出站索引里，经通道回来时原先按那个账号发的普通消息路由，可能进发它的后端的队列（后端回自己的话，成环），也可能命中 `dispatch` 规则开一轮。现在按 `(channel, 消息 id)` 在出站记录里认出它：盖章为本部署自己的（`origin.self`，不带主体），带 `to` 指向发它的后端的规则一律跳过（`explain` 里记 `rejected.code: "own_echo"`，整条解释带 `echoOf`），别的规则照 ID-5 对待回流（要 `includeSelf` 才命中，`dispatch` 降为 `context`）；回声先于投递记录到达时分两步：那个会话的入站先短等进行中的后端投递结算（一次投递合计至多 `backendEchoWaitMs`，缺省 2 秒，只在等了能认出来的地方等），过了之后对别的规则按普通消息放行，但给正在发送的那个后端的队列条目搁置到它的投递结算，结算后是它自己的回声就丢弃、不是就入队（`HostQueue.defer`，持久）。ID-5、ID-8、EX-1、RS-1、IN-7 随之各加一句。协议多两个可选字段 `RouteExplanation.echoOf { backends, late? }`、`RouteExplanation.deferred { backends }` 和 `matched[].rejected.code` 的一个值 `own_echo`。没有配置后端的部署、宿主 token 的 `deliver`、谁都没发过的消息都不变。原有测试只改了一处夹具：`backends.test.ts` 的一条测试在后端发过 `m1`、`m2` 之后又注入同名 id 的入站消息（假通道给发出的消息编号 m1、m2…），按 PB-8 那是回声，入站 id 改名为 `in-1`、`in-2`，断言不变。`gateway.ts`、`ingress.ts`、`router.ts`、`host-queue.ts` 里被这次改动挪动的行号引用按改后的代码更正。
 > 2026-12-04：观察模式第 1a 增量（`docs/design/observe-only/` §11）：执行端 `aio-exec observe` 只读地列出本机手动启动的 Claude Code、跟读其中一个的会话记录。新增 §12b 观察（OV）的 OV-1（只读会话记录与注册文件，从不读凭据、key 文件、设置与进程环境）、OV-2（不跨会话猜测）；OV-3 到 OV-8 随让它们成立的增量加入。没有改线协议、协议包和宿主。
+> 2026-12-04：观察模式第 1b、1c 增量（`docs/design/observe-only/` §11）：经执行端链路把终端里的 agent 收进宿主（`aio observe`、`aio observe adopt|follow|forget`），以及执行端直接读本机 herdr（服务器、窗格、agent 状态，轮询，不订阅）。新增 OV-3（不碰那个 agent）、OV-6（重放不重复）、OV-8（只有收进来的会话才有内容过链路）、OV-9（窗格事实第一手）、OV-10（不提供原始终端）；OV-4、OV-5、OV-7 随输入、菜单与驱动会话的拒绝加入。线协议、事件、`SessionInfo` 与内核接口的改动都是追加的（设计 §2.5，`docs/HOSTS.md`）。评审后：OV-3 加上宿主 lane 对只读观察会话上请求的处理（不交给 policy、不计时、不自动拒绝，只等执行端或那一轮结束）；OV-6 的游标多带属主进程和开着的无选项请求（重开时进程还在就等它，不当作已退出；无选项请求按 herdr 的 `state_change_seq` 命名，重启后不重开也不漏关），会话记录在一轮中途被重写时不重复发这一轮已发的条目；执行端读 herdr 改为异步、整次扫描有时限。
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
 
 ## 0. 怎么读
@@ -1203,7 +1204,7 @@
 
 ## 12b. 观察（OV）
 
-有人在终端里手动启动的 harness，由执行端 `aio-exec` 只读地发现、绑定和解析（`docs/design/observe-only`）。第 1a 增量只有 Claude Code、只在执行端本机（`aio-exec observe [--follow <ref>] [--json]`），不经链路；OV-3 到 OV-8 在让它们成立的增量里加入。
+有人在终端里手动启动的 harness，由执行端 `aio-exec` 只读地发现、绑定和解析（`docs/design/observe-only`）。第 1a 增量只有 Claude Code、只在执行端本机（`aio-exec observe [--follow <ref>] [--json]`），不经链路；第 1b 增量经链路收进宿主（`aio observe`、`aio observe adopt|follow|forget`，宿主会话 `observe:<machineId>/<nativeId>`，代理 agent `observe`），第 1c 增量直接读本机 herdr。OV-4、OV-5、OV-7 在让它们成立的增量里加入。
 
 ### OV-1 只读会话记录，从不读凭据
 
@@ -1219,6 +1220,43 @@
 - **实现**：`packages/executor/src/observe/bind.ts` `Binder.round`、`guess`、`claim`、`drop`；`packages/executor/src/observe/discover.ts` `Discovery.scan`、`Discovery.registry`（注册文件的 `procStart` 按 UTC 与 `ps` 的启动时间比对，差一秒以内）。
 - **测试**：标签 `#OV-2`；`packages/executor/test/observe/observe.test.ts` "an explicit id held by a live process is final: with its file missing it stays unbound, never replaced by a guess, and no one else guesses its id"、"without an explicit id, exactly one candidate and exactly one process in its window bind; two of either bind nothing"、"claims are exclusive: an explicit id takes its file back from a guess; a retired path is never claimed by a guess again"。
 - **状态**：有测试。
+
+### OV-3 不碰那个 agent
+
+- **承诺**：观察者从不写 harness 的文件，不给那个进程发信号（只有 `kill(pid, 0)` 看它还在不在），不启动、不恢复它，也不往它的终端发任何字节：观察实例的能力全是 `false`，`startTurn` 答 `input_unavailable`（"read only: …"），`interrupt` 与 `respond` 什么都不做；读 herdr 只用 `session list`、`agent list`、`pane list`、`pane process-info`，没有 `pane read`、`send-*`、`agent prompt`。会话的 `session.bound.observe` 写明 `input: "none"`，宿主的通道层据此拒收打字（OV-3 之外的那一半见 §5.5 的 `read_only:`）；声明 `answers: "none"` 时，宿主的 lane 对它的请求（herdr `blocked` 开的无选项请求）不交给 policy：`resolver` 是一个没有人的 `human`（这里谁都答不了，显示为需要人处理），不计时、不自动拒绝，只等执行端的 `request.resolved` 或那一轮结束。
+- **实现**：`packages/executor/src/observe/session.ts` `ObserveHarness`、`ObserveSession.startTurn` / `interrupt` / `respond`、`OBSERVE_CAPS`；`packages/executor/src/observe/herdr.ts` `HerdrClient`；`packages/session/src/lane.ts` `observedRefusal`、`openRequest`。
+- **测试**：标签 `#OV-3`；`packages/executor/test/observe/session.local.test.ts` "sends the last turn with a cursor on every event, then what the terminal writes; typed input is refused, read only"；`packages/session/test/observed-admission.local.test.ts` "a choiceless request on a read-only observed session (herdr blocked) waits for the terminal under the default policy: no auto deny, no deadline, needs a person"；`packages/executor/test/observe/herdr.local.test.ts` "an adopted session: session.bound carries the pane; blocked opens one choiceless request, resolved when it ends; a deny sends nothing; a pane move re-emits session.bound"。
+- **状态**：有测试（只读阶段；有输入路径之后由 OV-4、OV-5 接着守）。
+
+### OV-6 重放不重复
+
+- **承诺**：观察会话从会话记录得出的每个事件，都在同一条 `ev` 日志记录里带着它来自的游标（`turnStart`：开启当前这一轮的那一行的字节偏移，轮与轮之间是第一行没读的；`n`：从那里起已发出的事件数）；执行端重启、或者同一个原生 id 换了 `bid` 重新收进来时，从最后一个游标的 `turnStart` 用新的解析器重读，丢掉游标以内的事件，所以每个事件只发一次；游标不过链路（`native.obs` 在写日志时挪进记录、发送前去掉）。观察会话在执行端启动时、宿主 `resume` 保留它时自己重开，不靠下一条 `startTurn`。id 由原生 id 确定，不用字节偏移。游标还记着那个 agent 的进程（`owner`，`pid:<pid>:<start>`）和当时开着的无选项请求：重开时它不在列表里、或在列表里却暂时没绑定（扫描失败、注册文件正在重写、执行端停机期间的 `/clear`），只要进程还在就等下一次扫描，换了对话就像 `/clear` 一样跟过去；只有进程不在了才读完记录、结束。会话记录在一轮中途被重写（`lost`）时从最后一轮开头重读，这一轮已经发过的（`onceKey`）不再发。
+- **实现**：`packages/executor/src/observe/session.ts` `ObserveSession.line` / `signal` / `out` / `open` / `prime` / `look` / `drain`；`packages/executor/src/bindings.ts` `onEvent`、`emit`、`reopenObserved`；`packages/executor/src/journal.ts`（`ev.obs`、`BindingState.obs`、`obsCursors`、`end`）；`packages/executor/src/observe/parse-claude.ts` `prime`。
+- **测试**：标签 `#OV-6`；`packages/executor/test/observe/session.local.test.ts` "reopened from any event’s cursor, it sends exactly the events after it, never one twice"、"reopened after a restart whose first scan failed: it waits for the process, never takes it for exited"、"reopened while its process is not bound (a registry file being rewritten), then after a `/clear` it missed: it waits, then follows the new conversation"、"the transcript rewritten mid-turn: its last turn is read again, nothing of it is sent twice"；`packages/executor/test/observe/herdr.local.test.ts` "reopened while still blocked: no second request; reopened after it ended: the open one is resolved"；`packages/executor/test/observe.e2e.test.ts` "executor SIGKILL mid-turn: it reopens the binding by itself and the turn completes with no duplicate rows"。
+- **状态**：有测试。
+- **注意**：日志被清空或回滚（`jidKnown: false`）时，打开着的那一轮的条目可能重复一次（与第 2 阶段相同的取舍）。herdr `blocked` 开的无选项请求不在会话记录里：它的 id 是 `b:<fileKey>:<turnId 或 idle:偏移>:s<state_change_seq>`，同一段 blocked 在执行端重启后 id 不变；重启时仍 blocked 的，游标里记着它，不再开第二个；重启前开着、重启后已不 blocked 的，重开后发 `request.resolved` 关掉。没有 `state_change_seq` 的 herdr 退回本进程的计数，重启后同一轮可能重用一个已经结束的 id。
+
+### OV-8 只有收进来的会话才有内容过链路
+
+- **承诺**：`hello.observed` 和 `observed` 帧只带元数据（ref、种类、原生 id、是否绑定、启动时间、`~` 缩写的 cwd、在哪里、状态、输入、一行原因），从不带标题（Claude 注册文件的 `name`、herdr 的 `title` / `terminal_title*`）或对话里的任何东西，至多 64 条、绑定的在前；会话记录的内容只有在宿主对它发了 `open`（`aio observe adopt|follow`）之后才过链路。
+- **实现**：`packages/executor/src/observe/discover.ts` `Discovery.scan`（`ObservedEntry`）；`packages/executor/src/observe/observer.ts` `Observer.entries`；`packages/executor/src/bindings.ts` `hello`、`sendObserved`；`harness/remote/src/host.ts` `observed`、`observedLists`。
+- **测试**：标签 `#OV-8`；`packages/executor/test/observe.e2e.test.ts` "aio observe lists it; aio observe adopt 1 brings its turn, tools and answer into the host session; typed input is refused read only"（收进来之前宿主日志里什么都没有、列表里没有对话内容）；`packages/executor/test/observe/herdr.local.test.ts` "binds a pane by its shell pid on the agent’s ancestor chain (an editor holding the foreground does not matter), with server and pane id; no title, no foreground argv"。
+- **状态**：有测试。
+
+### OV-9 窗格事实第一手
+
+- **承诺**：一个窗格里是哪个会话、agent 的状态，只来自执行端自己运行本机的 `herdr`（`observe.herdrPath`，默认 PATH 上的 `herdr`）：`session list --json` 列出在跑的服务器，每个服务器（命名的用 `--session <name>`）`agent list`、需要时 `pane list`，窗格的 `revision` 变了才 `pane process-info`；按窗格 shell 的 pid 在 agent 进程的祖先链上对上（不是前台进程）。从不用 `--machine` 或 `--remote`，从不经显示工具的节点、hub 或任何转发它的程序；herdr 不在、不回答时，那个进程当作裸终端（`input: "none"`，附「herdr did not answer」），不报错。不同服务器上相同的窗格 id 各算各的。
+- **实现**：`packages/executor/src/observe/herdr.ts` `HerdrClient.run`（拒绝 `--machine` / `--remote`）、`servers`、`agents`、`panes`、`shellPid`、`scan`；`packages/executor/src/observe/discover.ts` `Discovery.scan`、`herdrState`、`herdrSessionId`。
+- **测试**：标签 `#OV-9`；`packages/executor/test/observe/herdr.local.test.ts`（假 `herdr` 程序记下每次的 argv）"binds a pane by its shell pid on the agent’s ancestor chain (an editor holding the foreground does not matter), with server and pane id; no title, no foreground argv"、"two servers with the same pane id stay apart; an agent herdr has not detected gets its pane through pane list, without herdr state"、"herdr missing or failing: no error, a bare herdr pane, input none, with the note"。
+- **状态**：有测试。
+- **注意**：设计里窗格的属主键用 herdr 的 `terminal_id`（待核对它在 `pane move` 后是否不变）；现在用的是设计给的退路 `pid:<pid>:<start>`：同一个进程换了窗格 id 仍是同一个属主，`session.bound` 带新的窗格重发。
+
+### OV-10 不提供原始终端
+
+- **承诺**：agents-io 不读、不转发窗格的屏幕字节，不提供实时终端流或 herdr 的窗格树，也不做按键直通；第 1c 增量连屏幕都不读。它只公开绑定的窗格（`where` 与 `session.bound.observe.pane`、`SessionInfo.observed.pane`：herdr 服务器名加窗格 id），让显示工具把自己的实时终端按 `(server, id)` 与这个会话对上。
+- **实现**：`packages/executor/src/observe/session.ts` `declarationOf`；`packages/executor/src/observe/herdr.ts`（没有读屏与发键的方法）；`packages/kernel/src/gateway.ts` `observedInfo`。
+- **测试**：标签 `#OV-10`；`packages/executor/test/observe/herdr.local.test.ts` "binds a pane by its shell pid on the agent’s ancestor chain (an editor holding the foreground does not matter), with server and pane id; no title, no foreground argv"、"an adopted session: session.bound carries the pane; blocked opens one choiceless request, resolved when it ends; a deny sends nothing; a pane move re-emits session.bound"。
+- **状态**：有测试（只读阶段；屏幕在第 5 增量只在执行端上读来理解，仍不过链路）。
 
 ---
 

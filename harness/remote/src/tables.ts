@@ -10,6 +10,12 @@ import type { KernelDatabase } from '@agents-io/protocol';
  * (`approved_at`, `approved_by`) and the nonces a Reject turned away (`rejected_json`), because a
  * re-join invite of a machine that is already approved is approved on its own; machines carry
  * `link_epoch`.
+ *
+ * Observe-only (docs/design/observe-only §2.3): `module_executors_observed` keeps each machine's last
+ * list of terminal agents (shown while it is away, "last seen"); `module_executors_observe` the
+ * sessions adopted from them (`observe:<machineId>/<nativeId>`): the machine, its observe instance,
+ * the native ids it had (a `/clear` adds one), who adopted it and when, and when it ended (the
+ * terminal agent exited) or was forgotten.
  */
 
 export const TENANT = '';
@@ -40,6 +46,13 @@ CREATE TABLE IF NOT EXISTS module_executors_outbox (
   PRIMARY KEY (bid, n), UNIQUE (bid, cid));
 CREATE TABLE IF NOT EXISTS module_executors_cursors (
   bid TEXT PRIMARY KEY, jid TEXT, applied_x INTEGER NOT NULL DEFAULT 0, log_seq INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS module_executors_observed (
+  tenant TEXT NOT NULL, machine_id TEXT NOT NULL, rev INTEGER NOT NULL, list_json TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, machine_id));
+CREATE TABLE IF NOT EXISTS module_executors_observe (
+  tenant TEXT NOT NULL, session_key TEXT NOT NULL, machine_id TEXT NOT NULL, harness TEXT NOT NULL, native_ids TEXT NOT NULL,
+  adopted_by TEXT, adopted_at INTEGER NOT NULL, ended_at INTEGER, forgotten_at INTEGER,
+  PRIMARY KEY (tenant, session_key));
 `;
 
 const created = new WeakSet<KernelDatabase>();
@@ -124,4 +137,16 @@ export interface CursorRow {
   applied_x: number;
   log_seq: number;
   at: number;
+}
+
+export interface ObserveRow {
+  tenant: string;
+  session_key: string;
+  machine_id: string;
+  harness: string;
+  native_ids: string;
+  adopted_by: string | null;
+  adopted_at: number;
+  ended_at: number | null;
+  forgotten_at: number | null;
 }

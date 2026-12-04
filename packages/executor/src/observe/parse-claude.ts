@@ -209,6 +209,22 @@ export class ClaudeTranscriptParser {
     return this.out;
   }
 
+  /**
+   * A line before where reading starts (a reopen, §4.6): only the state that crosses turns (the
+   * terminal's mode, the last model, whether turns end on `turn_duration`) is taken from it; it
+   * emits nothing, so the events read after it are the ones a parser that read everything gives.
+   */
+  prime(value: unknown): void {
+    const v = value as Line | null;
+    if (!v || typeof v !== 'object' || v.isSidechain === true) return;
+    if (v.type === 'system' && v.subtype === 'turn_duration') this.timed = true;
+    else if (v.type === 'permission-mode' && typeof v.permissionMode === 'string') this.mode = v.permissionMode;
+    else if (v.type === 'user' && typeof v.permissionMode === 'string' && classifyUser(v).k === 'open') this.mode = v.permissionMode;
+    else if (v.type === 'assistant' && typeof v.message?.model === 'string' && v.message.model && v.message.model !== '<synthetic>') this.model = v.message.model;
+    // What a turn start reports as `previous` is what the terminal was in before it.
+    if (this.mode !== undefined && v.type === 'user' && classifyUser(v).k === 'open') this.reported = this.mode;
+  }
+
   /** The plan line found before the opening (§4.2): only its plan, outside any turn. */
   plan(value: unknown): HarnessEvent[] {
     this.out = [];
@@ -453,4 +469,36 @@ function sumUsage(per: Map<string, Record<string, unknown>>): Record<string, num
   const sum: Record<string, number> = {};
   for (const u of per.values()) for (const [k, n] of Object.entries(u)) if (typeof n === 'number') sum[k] = (sum[k] ?? 0) + n;
   return sum;
+}
+
+/**
+ * What makes an event the same one when a turn is read again (ids are deterministic, §4.7): a
+ * rewritten transcript is read again from its last turn's start, by the CLI's `--follow` and by an
+ * adopted session alike.
+ */
+export function onceKey(e: HarnessEvent): string | undefined {
+  const b = e.body;
+  const turn = e.turnId ?? '';
+  switch (b.t) {
+    case 'turn.started':
+    case 'turn.completed':
+      return `${b.t}:${b.turnId}`;
+    case 'item.started':
+    case 'item.completed':
+      return `${b.t}:${b.item.itemId}`;
+    case 'text.snapshot':
+      // The turn's text only grows: its length tells two snapshots of one turn apart.
+      return `${b.t}:${turn}:${b.final ? 'final' : b.text.length}`;
+    case 'usage':
+      return `${b.t}:${turn}`;
+    case 'permission.mode':
+      // At a turn's start and at each tightening within it: one mode once per turn.
+      return `${b.t}:${turn}:${b.mode}`;
+    case 'plan.updated':
+      return `${b.t}:${turn}:${JSON.stringify(b.steps)}`;
+    case 'notice':
+      return `${b.t}:${turn}:${e.ts}:${b.message}`;
+    default:
+      return undefined;
+  }
 }

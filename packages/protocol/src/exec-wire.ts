@@ -23,6 +23,12 @@ import { HarnessDeclares } from './wire.js';
  * request and its answers, the machine token), `welcome`/`hello`/`resume`, acks, events, results,
  * `ping`/`pong`/`bye`, and the commands `open`, `startTurn`, `interrupt`, `close`. `steer`,
  * `respond`, blobs, MCP and gaps are added with the steps that implement them.
+ *
+ * Observe-only (docs/design/observe-only §2.5, increments 1b and 1c), additive: inventory `mode:
+ * "observe"`, `hello.observed` and the `observed` frame (terminal agents, metadata only), `open` with
+ * `resume` on an observe instance to adopt one, the error codes `observe_gone` and
+ * `input_unavailable`, the unknown-outcome code `process_exited`. Its sessions' `session.bound`
+ * carries `observe` (`events.ts`).
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -276,7 +282,11 @@ export const ExecInventoryEntry = Type.Object({
   /** The adapter kind behind it. */
   kind: Type.String({ minLength: 1 }),
   version: Type.String(),
-  /** `drive` today; a string so a later mode does not fail an older host's check. */
+  /**
+   * `drive`, or `observe` (docs/design/observe-only §2.2): an instance that adopts a terminal agent a
+   * person started by hand (`open` with `resume`), never starts one; its caps are all false. A string
+   * so a later mode does not fail an older host's check.
+   */
   mode: Type.String(),
   caps: HarnessCaps,
   declares: HarnessDeclares,
@@ -318,6 +328,60 @@ export const ExecHelloBinding = Type.Object({
 });
 export type ExecHelloBinding = Static<typeof ExecHelloBinding>;
 
+/**
+ * The state of a terminal agent in the `observed` lists (docs/design/observe-only §2.5): the
+ * `session.state` names. In a herdr pane it is herdr's `agent_status` (`blocked` → `requires_action`).
+ */
+export const OBSERVED_STATES = ['running', 'idle', 'requires_action', 'unknown'] as const;
+export type ObservedState = (typeof OBSERVED_STATES)[number];
+
+/**
+ * Where a terminal agent runs: the multiplexer (`herdr`, `tmux`, … or `none`) and, in a pane the
+ * executor bound, its server (herdr's session name; the tmux socket) and pane id in the
+ * multiplexer's own names (pane ids are unique only per server); the terminal program (`ssh`,
+ * `iTerm2`, …). A display joins its own live terminal of that pane to the session by `(server, pane)`.
+ */
+export const ExecObservedWhere = Type.Object(
+  { mux: Type.String(), server: Type.Optional(Type.String()), pane: Type.Optional(Type.String()), terminal: Type.Optional(Type.String()) },
+  { additionalProperties: true },
+);
+export type ExecObservedWhere = Static<typeof ExecObservedWhere>;
+
+/**
+ * One terminal agent the executor sees (`hello.observed`, the `observed` frame): metadata only, never
+ * a title or anything else from the conversation (OV-8). `ref` is stable while the process lives;
+ * `harness` is the observe instance an `open` names to adopt it (with `resume: nativeId`), possible
+ * only when `bound`; `cwd` has the home shortened to `~`; `note` says in one line why it is unbound.
+ */
+export const ExecObserved = Type.Object(
+  {
+    ref: Type.String({ minLength: 1, maxLength: 64 }),
+    harness: Type.String({ minLength: 1 }),
+    kind: Type.String({ minLength: 1 }),
+    nativeId: Type.Optional(Type.String()),
+    bound: Type.Boolean(),
+    live: Type.Boolean(),
+    startedAt: Count,
+    cwd: Type.Optional(Type.String()),
+    where: ExecObservedWhere,
+    state: Type.String(),
+    input: Type.String(),
+    note: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ExecObserved = Static<typeof ExecObserved>;
+
+/** At most this many entries in one list, bound (and adopted) entries first; at most one list per `minMs`. */
+export const EXEC_OBSERVED_LIMITS = { maxEntries: 64, minMs: 2_000 } as const;
+
+/**
+ * Executor → host, whenever its list of terminal agents changed (at most every 2 s): the whole list
+ * each time, `rev` rising per executor process. The host keeps the last one per machine.
+ */
+export const ExecObservedFrame = Type.Object({ t: Type.Literal('observed'), rev: Count, list: Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries }) });
+export type ExecObservedFrame = Static<typeof ExecObservedFrame>;
+
 /** Executor → host, first frame after `welcome`. */
 export const ExecHello = Type.Object({
   t: Type.Literal('hello'),
@@ -330,6 +394,10 @@ export const ExecHello = Type.Object({
   defaults: Type.Object({ cwd: Type.Optional(Type.String()) }),
   buffer: Type.Object({ state: Type.Union([Type.Literal('ok'), Type.Literal('full')]), unackedBytes: Count }),
   bindings: Type.Array(ExecHelloBinding),
+  /** The terminal agents the executor sees now (observe-only §2.5; absent from an executor without observe instances). */
+  observed: Type.Optional(Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries })),
+  /** The `rev` of `observed`. */
+  observedRev: Type.Optional(Count),
 });
 export type ExecHello = Static<typeof ExecHello>;
 
@@ -427,6 +495,10 @@ export const EXEC_ERRORS = {
   unknown: { retryable: false },
   /** The command failed its schema. */
   bad_command: { retryable: false },
+  /** Observe: the terminal agent exited, or no live terminal agent holds that native id (observe-only §2.5). */
+  observe_gone: { retryable: false },
+  /** Observe: no way to type into that terminal agent now (read only). */
+  input_unavailable: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -435,7 +507,7 @@ export function execError(code: ExecErrorCode, message: string): ExecError {
 }
 
 /** The `error.code` of a turn whose outcome is unknown (§8.1), as far as this increment detects them. */
-export const EXEC_UNKNOWN_OUTCOME_CODES = ['executor_restarted', 'adapter_timeout', 'executor_reset'] as const;
+export const EXEC_UNKNOWN_OUTCOME_CODES = ['executor_restarted', 'adapter_timeout', 'executor_reset', 'process_exited'] as const;
 
 /** Fields every command carries (§5.1). `gen` is the lane generation; `esid` is sent when the host knows the compute binding. */
 const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>
@@ -462,7 +534,11 @@ export const ExecOpenCmd = cmd('open', {
   harness: Type.String({ minLength: 1 }),
   /** Absent: the executor config's `defaultCwd`. `~` is expanded, then the path and its realpath are checked against `cwdRoots`. */
   cwd: Type.Optional(Type.String({ minLength: 1 })),
-  /** A native id without the host's machine prefix: any native session of that harness on this machine, including one started in a terminal there. */
+  /**
+   * A native id without the host's machine prefix: any native session of that harness on this machine,
+   * including one started in a terminal there. On an observe instance it is required: the terminal
+   * agent to adopt (its `observed` entry's `nativeId`); `run` is then a placeholder the instance ignores.
+   */
   resume: Type.Optional(Type.String({ minLength: 1 })),
   /** `profile` is a name looked up in the instance's own profiles; `harness` is the host's instance name and is not used. */
   run: RunSpec,
@@ -582,12 +658,12 @@ export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowed
 /** Every frame type the host sends; the executor ignores others. */
 export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'observed', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
 export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecObservedFrame, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

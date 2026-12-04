@@ -2,6 +2,7 @@ import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jso
 import {
   EXEC_ERRORS,
   EXEC_LIMITS,
+  EXEC_OBSERVED_LIMITS,
   execError,
   type ExecAck,
   type ExecBye,
@@ -24,8 +25,10 @@ import {
 } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
-import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord } from './journal.js';
+import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
+import type { Observer } from './observe/observer.js';
+import { isObsCursor, OBSERVE_CURSOR_OPTION } from './observe/session.js';
 
 /*
  * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
@@ -34,6 +37,13 @@ import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody }
  * durable events numbered gaplessly per binding, journaled, then sent within the host's window.
  * It knows no sockets: a link attaches, gets frames through `send`, and detaches when it drops; a
  * drop never touches a session (§7.2).
+ *
+ * Observe instances (docs/design/observe-only §2.2, §4.6) run behind the same path: their inventory
+ * entries say `mode: "observe"`; `hello.observed` and the `observed` frame carry the executor's list
+ * of terminal agents (at most one frame per 2 s); an `open` of one gets the last transcript cursor
+ * this journal has for its native id; each event's cursor (`native.obs`) goes into its `ev` record
+ * and never on the wire; every observe binding is reopened at start and on a host's `resume`, from
+ * its last cursor, since a read-only session gets no `startTurn` that would rebuild it.
  */
 
 export const EXEC_IMPL_VERSION = '0.1.0';
@@ -88,6 +98,8 @@ export interface HostRuntimeOptions {
   /** Tests: shorter adapter deadlines. */
   adapterDeadlineMs?: { open: number; other: number };
   busyHoldMs?: number;
+  /** The executor's terminal agents (observe-only), when observing is on. */
+  observer?: Observer;
 }
 
 export class HostRuntime {
@@ -122,6 +134,12 @@ export class HostRuntime {
   private readonly outQ: ExecExecutorFrame[] = [];
   private flushScheduled = false;
   private stopped = false;
+  private readonly observer: Observer | undefined;
+  /** The `observed` rev this link has; a newer one goes out at most every `EXEC_OBSERVED_LIMITS.minMs`. */
+  private sentRev = -1;
+  private observedTimer: NodeJS.Timeout | undefined;
+  private lastObservedAt = 0;
+  private unwatch: (() => void) | undefined;
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -132,6 +150,53 @@ export class HostRuntime {
     this.deadlines = o.adapterDeadlineMs ?? EXEC_LIMITS.adapterDeadlineMs;
     this.busyHoldMs = o.busyHoldMs ?? EXEC_LIMITS.busyHoldMs;
     for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
+    this.observer = o.observer;
+    this.unwatch = this.observer?.onChange(() => this.sendObserved());
+  }
+
+  // ---- observe (docs/design/observe-only §2.5, §4.6) ----------------------
+
+  private isObserve(harness: string): boolean {
+    return this.cfg.instances.get(harness)?.mode === 'observe';
+  }
+
+  /** The `observed` frame when the list changed since this link last had it, at most every 2 s. */
+  private sendObserved(): void {
+    const link = this.link;
+    if (!link || !this.synced || !this.observer || this.observer.rev === this.sentRev || this.observedTimer) return;
+    const wait = this.lastObservedAt + EXEC_OBSERVED_LIMITS.minMs - Date.now();
+    if (wait > 0) {
+      this.observedTimer = setTimeout(() => {
+        this.observedTimer = undefined;
+        this.sendObserved();
+      }, wait);
+      this.observedTimer.unref();
+      return;
+    }
+    this.lastObservedAt = Date.now();
+    this.sentRev = this.observer.rev;
+    link.send({ t: 'observed', rev: this.observer.rev, list: this.observer.entries() });
+  }
+
+  /**
+   * Reopen the observe bindings whose sessions are not open in this process (at start, and on a
+   * host's `resume` that keeps them): from the last cursor, so nothing is sent twice. One that cannot
+   * be reopened (its terminal agent exited and its transcript is gone) ends with `closed`.
+   */
+  async reopenObserved(): Promise<void> {
+    for (const b of [...this.journal.bindings.values()]) {
+      if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid) || b.nativeId === undefined) continue;
+      const inst = this.cfg.instances.get(b.harness)!;
+      const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
+      const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, ...(cursor ? { options: { [OBSERVE_CURSOR_OPTION]: cursor } } : {}) });
+      if (opened.ok) {
+        this.opened(b);
+        continue;
+      }
+      this.log('warn', `observed session ${b.bid} could not be reopened: ${opened.error.message}`);
+      this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
+    }
+    this.flushNow();
   }
 
   /**
@@ -222,6 +287,8 @@ export class HostRuntime {
     }
     this.synced = true;
     this.pump();
+    this.sendObserved();
+    void this.reopenObserved().catch((e: unknown) => this.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   }
 
   ack(a: ExecAck): void {
@@ -257,6 +324,8 @@ export class HostRuntime {
 
   /** Stop: close every session (their turns end; the next start settles any left open). */
   async stop(): Promise<void> {
+    this.unwatch?.();
+    clearTimeout(this.observedTimer);
     await Promise.all([...this.servers.values()].map((s) => s.server.stop().catch(() => undefined)));
     // What the sessions said as they closed is journaled; anything later is not.
     await new Promise((r) => setImmediate(r));
@@ -293,7 +362,16 @@ export class HostRuntime {
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
       bindings,
+      ...(this.observer ? { observed: this.observedNow(), observedRev: this.observer.rev } : {}),
     };
+  }
+
+  /** The list `hello` carries: this link has it from then on. */
+  private observedNow() {
+    const list = this.observer!.entries();
+    this.sentRev = this.observer!.rev;
+    this.lastObservedAt = Date.now();
+    return list;
   }
 
   /** What the config offers, probed once per process; an instance that cannot start is left out (and logged). */
@@ -308,7 +386,7 @@ export class HostRuntime {
       }
       try {
         const p = await this.served(inst).probe;
-        out.push({ name: inst.name, kind: inst.kind, version: p.version, mode: 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
+        out.push({ name: inst.name, kind: inst.kind, version: p.version, mode: inst.mode ?? 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
       } catch (err) {
         complete = false;
         this.log('warn', `harness ${inst.name} is not offered: ${err instanceof Error ? err.message : String(err)}`);
@@ -355,6 +433,8 @@ export class HostRuntime {
       case 'close': {
         if (!b) return { t: 'res', cid: c.cid, ok: true };
         await this.closeLive(b.bid, c.reason);
+        // A terminal agent the host stopped following is not reopened at the next start.
+        if (this.isObserve(b.harness)) this.journal.append({ k: 'end', bid: b.bid });
         return this.result(b, c, { ok: true });
       }
     }
@@ -373,7 +453,13 @@ export class HostRuntime {
     }
     if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
     if (!live && this.live.size >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
-    const opened = await this.openSession(c.bid, c.gen, plan.value.instance, plan.value.args);
+    let args = plan.value.args;
+    if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
+      // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
+      const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
+      if (cursor) args = { ...args, options: { [OBSERVE_CURSOR_OPTION]: cursor } };
+    }
+    const opened = await this.openSession(c.bid, c.gen, plan.value.instance, args);
     if (!opened.ok) return fail(opened.error);
     const esid = randomId('e');
     this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
@@ -562,7 +648,12 @@ export class HostRuntime {
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
     if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
-    this.emit(b, ev);
+    // An observe session's transcript cursor goes into the record, never on the wire (§4.6).
+    const obs = (ev.native as { obs?: unknown } | undefined)?.obs;
+    if (obs !== undefined) {
+      const { native: _native, ...rest } = ev;
+      this.emit(b, rest as HarnessEvent, undefined, isObsCursor(obs) ? obs : undefined);
+    } else this.emit(b, ev);
     if (ev.body.t === 'turn.completed') this.wake(bid);
   }
 
@@ -575,6 +666,8 @@ export class HostRuntime {
     const b = this.journal.bindings.get(bid);
     if (!b || this.live.get(bid)?.instance !== instance) return;
     this.live.delete(bid);
+    // An observed terminal agent exited: its session drained the transcript and ended its own turn (§3.4).
+    const reason = this.isObserve(instance) ? 'the terminal agent exited' : undefined;
     for (const t of [...b.turns.values()].filter(isOpen)) {
       this.emit(b, {
         ts: Date.now(),
@@ -585,13 +678,13 @@ export class HostRuntime {
         body: { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'harness_closed', retryable: false, message: 'the harness on this machine exited while this turn ran; it may have done part of the work; it is not rerun' } },
       });
     }
-    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the harness session on this machine ended' } }, { reason: 'harness exited' });
+    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: reason ?? 'the harness session on this machine ended' } }, { reason: reason ?? 'harness exited' });
     this.wake(bid);
   }
 
   /** Number, journal and queue one durable event of a binding (sent after the next fsync). */
-  private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }): void {
-    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}) });
+  private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }, obs?: ObsRecordCursor): void {
+    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}), ...(obs ? { obs } : {}) });
     this.scheduleFlush();
   }
 

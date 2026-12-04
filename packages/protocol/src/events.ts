@@ -59,6 +59,34 @@ const TurnStatus = Type.Union([
   Type.Literal('ambiguous'),
 ]);
 
+/**
+ * The pane an observed session runs in, in the multiplexer's own names (`server`: the herdr session
+ * name, or the tmux socket; `id`: the pane id), so a display joins its own live terminal of that pane
+ * to this session by `(server, id)` (observe-only §2.5, §9).
+ */
+export const ObservePane = Type.Object({ mux: Type.String(), server: Type.Optional(Type.String()), id: Type.String() }, { additionalProperties: true });
+export type ObservePane = Static<typeof ObservePane>;
+
+/**
+ * What an observed session (a terminal agent adopted through an executor) offers: `input` `none` |
+ * `pane` | `native`; `answers` `none` | `screen` | `native`; `interrupt` `none` | `keys` | `native`;
+ * `fidelity` `transcript` | `appserver`; `where` one line; `pane` when it runs in a pane; `note` the
+ * line a client shows (e.g. why it is read only).
+ */
+export const ObserveDeclaration = Type.Object(
+  {
+    input: Type.String(),
+    answers: Type.String(),
+    interrupt: Type.String(),
+    fidelity: Type.String(),
+    where: Type.Optional(Type.String()),
+    pane: Type.Optional(ObservePane),
+    note: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ObserveDeclaration = Static<typeof ObserveDeclaration>;
+
 /** Event bodies. Unknown harness events go through `native` (full tier only). */
 export const Body = Type.Union([
   T('session.state', {
@@ -172,7 +200,11 @@ export const Body = Type.Union([
     files: Type.Array(Type.Object({ path: Type.String(), added: Type.Number(), removed: Type.Number() })),
   }),
   /** The harness's own session/thread id became known (persist it for resume). */
-  T('session.bound', { nativeId: Type.String() }),
+  /**
+   * `observe` (docs/design/observe-only §2.5): the session is a terminal agent a person started by
+   * hand, adopted through an executor; what agents-io can do in it. Re-emitted when it changes.
+   */
+  T('session.bound', { nativeId: Type.String(), observe: Type.Optional(ObserveDeclaration) }),
   /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
@@ -251,6 +283,8 @@ export const Body = Type.Union([
       Type.Literal('run_timeout'),
       /** The daemon is stopping while a task run goes; the run is interrupted and ends `interrupted` with `daemon_stopping`. */
       Type.Literal('run_stopping'),
+      /** An observed terminal agent's session ended for good (it exited, or was forgotten): written by the host (observe-only §2.5). */
+      Type.Literal('session_ended'),
       Type.Literal('other'),
     ]),
     message: Type.String(),

@@ -8,3 +8,4 @@ export * from './listener.js';
 export * from './session.js';
 export * from './module.js';
 export * from './feature.js';
+export * from './observe.js';

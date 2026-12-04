@@ -16,6 +16,11 @@ import type { OpenBody } from './open-args.js';
  * ended here without an event: its session was closed by the host), `ack` and `rack` (hints: the
  * authoritative values come with `resume`), `sync`, `epoch`, `forget`.
  *
+ * An observe session's `ev` carries `obs`, the transcript cursor its event came from
+ * (docs/design/observe-only §4.6), in the same record, so the cursor and its event are journaled
+ * together. The journal keeps each binding's last one (its reopen point at start) and the last one
+ * per native id (a re-follow under a new `bid` continues from it), across `forget` and segments.
+ *
  * Not yet (later steps of §12.3): compaction (segments are never deleted, so `floorN` stays 0),
  * the byte bounds and the overflow order of §6.5, `child` records.
  */
@@ -28,7 +33,7 @@ export type JournalRecord =
   | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
-  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string } }
+  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string }; obs?: ObsRecordCursor }
   | { k: 'intent'; bid: string; cid: string; n: number; turnId: string; inst: string }
   | { k: 'res'; bid: string; cid: string; n: number; ok: boolean; value?: unknown; error?: ExecError }
   | { k: 'ack'; bid: string; x: number }
@@ -36,9 +41,23 @@ export type JournalRecord =
   | { k: 'turn'; bid: string; turnId: string; state: 'lost' }
   | { k: 'sync'; syncN: number }
   | { k: 'epoch'; he: number }
-  | { k: 'forget'; bid: string };
+  | { k: 'forget'; bid: string }
+  /** An observe binding the host closed: never reopened at start (a new `bind` opens it again). */
+  | { k: 'end'; bid: string };
 
 export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
+
+/** An observe event's transcript cursor (`observe/session.ts` `ObsCursor`). */
+export interface ObsRecordCursor {
+  nativeId: string;
+  fileKey: string;
+  turnStart: number;
+  n: number;
+  /** The terminal agent's process (`pid:<pid>:<start>`). */
+  owner?: string;
+  /** The choiceless request open then. */
+  blocked?: { requestId: string; turnId?: string };
+}
 export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
 
 /** What the journal knows of one turn. `intent`: journaled, no answer yet. */
@@ -71,6 +90,10 @@ export interface BindingState {
   maxN: number;
   /** Durable events not yet acked, in `x` order. */
   events: EvRecord[];
+  /** An observe binding's last transcript cursor (its reopen point). */
+  obs?: ObsRecordCursor;
+  /** Its session ended by itself (the last event carried `closed`): not reopened at start; a new `bind` clears it. */
+  ended?: boolean;
   /** Command results by `cid`. */
   results: Map<string, ResRecord>;
   turns: Map<string, TurnRecord>;
@@ -81,6 +104,8 @@ const UNKNOWN_CODES = new Set(['executor_restarted', 'adapter_timeout', 'executo
 
 export class Journal {
   readonly bindings = new Map<string, BindingState>();
+  /** The last observe cursor per `<harness>:<nativeId>`, whatever binding read it (kept across `forget`). */
+  readonly obsCursors = new Map<string, ObsRecordCursor>();
   jid = '';
   syncN = 0;
   /** The highest `hostEpoch` this journal has seen; lower ones are refused (§4.4). */
@@ -210,6 +235,7 @@ export class Journal {
         if (b) {
           Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });
           if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
+          delete b.ended;
         } else
           this.bindings.set(rec.bid, {
             bid: rec.bid,
@@ -247,6 +273,11 @@ export class Journal {
       case 'ev': {
         b.lastX = Math.max(b.lastX, rec.x);
         if (rec.x > b.ackX) b.events.push(rec);
+        if (rec.obs) {
+          b.obs = rec.obs;
+          this.obsCursors.set(`${b.harness}:${rec.obs.nativeId}`, rec.obs);
+        }
+        if (rec.closed) b.ended = true;
         const body = rec.e.body;
         if (body.t === 'turn.started' || body.t === 'turn.adopted') {
           const t = b.turns.get(body.turnId);
@@ -282,6 +313,9 @@ export class Journal {
         if (t && isOpen(t)) t.state = rec.state;
         return;
       }
+      case 'end':
+        b.ended = true;
+        return;
     }
   }
 }
