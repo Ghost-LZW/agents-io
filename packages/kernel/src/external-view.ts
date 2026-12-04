@@ -3,7 +3,8 @@ import { passes, withholding, withholdingFold } from '@agents-io/session';
 
 /*
  * A session's events as a reader outside the daemon may see them while they come (the north
- * projections, core-slimming G9): U20 (INVARIANTS DL-7) for a live stream. Nothing of a checked turn
+ * projections, core-slimming G9, and any module through `KernelContext.subscribeExternal`): U20
+ * (INVARIANTS DL-7) for a live stream. Nothing of a checked turn
  * reaches the reader before its answer is past the host's exit check: an event `withholding` withholds
  * waits, and so does everything after it (the order stays the log's), until the check releases it;
  * one held for good is dropped (its text never reaches the reader). Withheld ephemeral events (text
@@ -13,6 +14,9 @@ import { passes, withholding, withholdingFold } from '@agents-io/session';
  * after that what is withheld is folded in as the durable events come (`withholdingFold`), so an
  * ephemeral event (a text delta) is decided without reading the log.
  */
+
+/** What the gate reads of the kernel: a session's log, and its events as they come (`KernelContext.events` / `subscribe`). */
+export type ExternalSource = Pick<KernelContext, 'events' | 'subscribe'>;
 
 /** Events that a checked turn may make withheld (`withholding`); every other kind never is. */
 const MAY_WITHHOLD = new Set<string>(['text.delta', 'text.snapshot', 'item.started', 'item.completed', 'item.progress', 'headline', 'native', 'request.opened', 'input.admitted']);
@@ -30,7 +34,7 @@ function checks(e: SessionEvent): boolean {
  * ones are left out, and so are `internal` ones: what the live view never gives
  * (`KernelContext.subscribe`'s default visibility), a replay does not either.
  */
-export function replay(k: KernelContext, sessionKey: string, fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
+export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
   const all = k.events(sessionKey, 0);
   const head = all.at(-1)?.seq ?? 0;
   const from = all.filter((e) => e.seq > fromSeq && passes(e, 'full'));
@@ -63,13 +67,18 @@ export class ExternalView implements AsyncIterable<SessionEvent> {
    * the reader read them (`replay`), given once released, before what comes after.
    */
   constructor(
-    private readonly k: KernelContext,
+    private readonly k: ExternalSource,
     private readonly sessionKey: string,
     o: { fromSeq?: number; waiting?: readonly SessionEvent[] } = {},
   ) {
     this.read();
     this.waiting.push(...(o.waiting ?? []));
     this.sub = k.subscribe(sessionKey, o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {});
+  }
+
+  /** Live ephemeral events the reader lost by reading too slowly (`KernelSubscription.dropped`). */
+  get dropped(): number {
+    return this.sub.dropped;
   }
 
   close(): void {

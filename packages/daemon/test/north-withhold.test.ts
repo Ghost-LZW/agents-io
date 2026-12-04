@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { client as acpClient, methods, ndJsonStream, type SessionNotification } from '@agentclientprotocol/sdk';
-import type { KernelContext, SessionEvent } from '@agents-io/protocol';
+import type { KernelContext, ModuleManifest, SessionEvent } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
-import type { LocalClient } from '@agents-io/kernel';
+import { ExternalView, ModuleRegistry, type LocalClient } from '@agents-io/kernel';
 import { Hub, MemorySessionLog, type EventDraft } from '@agents-io/session';
 import { acpPipe } from '../src/acp-server.js';
-import { ExternalView } from '../src/external-view.js';
+import { builtinModules } from '../src/bundle.js';
 import { cleanups, daemon, tmp, until, type World } from './helpers.js';
 
 /*
@@ -104,6 +104,75 @@ describe('north projections and the exit check (U20)', () => {
     await new Promise((r) => setTimeout(r, 150));
     expect(acpText()).toBe(`warm${SECRET}`);
     expect(sse.split(SECRET).length - 1).toBe(1);
+  });
+});
+
+describe('the U20 gate for a module of someone else\'s (KernelContext.subscribeExternal)', () => {
+  it('a module that shows a session to a reader outside the daemon gets, through the kernel, a checked turn\'s answer only once it is past the check (whole, no deltas) and a held one never: live and replayed alike, while the log itself has both; without a check, events come as they are logged #DL-7', async () => {
+    const seen: { k?: KernelContext } = {};
+    // As a plugin a config file names: nothing but the public contract, origin `module`.
+    const probe: ModuleManifest = { id: 'probe', kind: 'feature', needs: ['kernel:subscribeExternal'], setup: (k) => ((seen.k = k), {}) };
+    const w = await daemon({ script, moduleRegistry: new ModuleRegistry([...builtinModules.modules, { manifest: probe, origin: 'module' }], { fields: Object.fromEntries(builtinModules.fields) }) });
+    const k = seen.k!;
+    const h: LocalClient = await w.client();
+    await h.hello({ token: w.gw.token, name: 'lb', callouts: ['route', 'outbound.scoped'], outboundScope: { routes: [] } } as never);
+    let release: ((v: unknown) => void) | undefined;
+    let verdict: unknown = { verdict: 'allow' };
+    h.onRequest('policy', (f) => {
+      if ((f as { hook: string }).hook !== 'outbound') return { on: 'dispatch' };
+      return new Promise((r) => (release = () => r(verdict)));
+    });
+    const texts = (es: readonly SessionEvent[]) => es.flatMap((e) => (e.body.t === 'text.snapshot' ? [e.body.text] : e.body.t === 'text.delta' ? [e.body.delta] : []));
+    const completed = () => w.gw.hub.log.read(KEY, 0).filter((e) => e.body.t === 'turn.completed').length;
+
+    // Before anything is logged: the head is 0, nothing is replayed, and events come as they are logged.
+    const sub = k.subscribeExternal(KEY);
+    cleanups.push(() => sub.close());
+    expect({ head: sub.head, replayed: sub.replayed }).toEqual({ head: 0, replayed: [] });
+    const got: SessionEvent[] = [];
+    void (async () => {
+      for await (const e of sub) got.push(e);
+    })();
+    await say(w, 'om_0', 'warm up');
+    await until(() => texts(got).includes('warm'));
+
+    // The host's scope takes g1 in: the next turn is checked. Its answer waits, live and in a replay; the log has it.
+    expect(await h.exchange({ type: 'host.outboundScope', routes: [{ channel: 'fake', account: 'default', conversationId: 'g1' }] })).toMatchObject({ ok: true });
+    release = undefined;
+    await say(w, 'om_1', 'tell us');
+    await until(() => completed() === 2 && release);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(texts(got)).toEqual(['warm']);
+    expect(texts(k.events(KEY))).toContain(SECRET);
+    const waiting = k.subscribeExternal(KEY, { fromSeq: 0 });
+    cleanups.push(() => waiting.close());
+    expect(texts(waiting.replayed)).toEqual(['warm']);
+    expect(waiting.head).toBe(w.gw.hub.log.head(KEY));
+    const late: SessionEvent[] = [];
+    void (async () => {
+      for await (const e of waiting) late.push(e);
+    })();
+    release!(undefined);
+    // Released whole, from the final text (the delta was not kept), to the one that read live and the one that replayed.
+    await until(() => texts(got).includes(SECRET) && texts(late).includes(SECRET));
+    expect(texts(got)).toEqual(['warm', SECRET]);
+    expect(texts(late)).toEqual([SECRET]);
+    expect(got.map((e) => e.seq)).toEqual([...got.map((e) => e.seq)].sort((a, b) => a - b));
+
+    // A held answer never comes: not live, not in a later replay.
+    verdict = { verdict: 'hold' };
+    release = undefined;
+    await say(w, 'om_2', 'and again');
+    await until(() => completed() === 3 && release);
+    release!(undefined);
+    await until(() => w.gw.hub.log.read(KEY, 0).some((e) => e.body.t === 'delivery.settled' && e.body.result === 'held'));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(texts(got)).toEqual(['warm', SECRET]);
+    const after = k.subscribeExternal(KEY, { fromSeq: 0 });
+    after.close();
+    expect(texts(after.replayed)).toEqual(['warm', SECRET]);
+    expect(texts(k.events(KEY)).filter((t) => t === SECRET)).toHaveLength(2);
+    expect(() => k.subscribeExternal(KEY, { fromSeq: -1 })).toThrow(/module probe: subscribeExternal: fromSeq must be a seq/);
   });
 });
 

@@ -18,8 +18,8 @@ import {
   type TurnContext,
 } from '@agents-io/protocol';
 import { PROTOCOL_VERSION, RequestError, agent, methods, type AgentContext, type ClientCapabilities, type ContentBlock, type SessionUpdate } from '@agentclientprotocol/sdk';
+import { ExternalView, replay } from '@agents-io/kernel';
 import { AcpProjection, permissionDecision, questionDecision, type AcpOut } from './acp-projection.js';
-import { ExternalView, replay } from './external-view.js';
 import {
   PeerRefusal,
   PeerTokens,

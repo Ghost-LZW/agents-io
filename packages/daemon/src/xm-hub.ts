@@ -3,7 +3,7 @@ import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type { BodyOf, ContentBlock, InputRecord, KernelContext, ModuleManifest, ModuleResolveContext, Origin, Resolver, SessionEvent, TurnContext } from '@agents-io/protocol';
 import { LaneUnavailableError } from '@agents-io/session';
 import { isLoopback } from '@agents-io/host-mcp';
-import { ExternalView, replay } from './external-view.js';
+import { ExternalView, replay } from '@agents-io/kernel';
 import { PeerRefusal, RateWindow, checkText, hostAllows, mayInput, mayRead, newOwnSession, ownPrefix, peerOrigin, peerVia, resolvePeerClients, type PeerClient } from './peers.js';
 import { toXmEvent, type XmSessionEvent } from './xm-hub-projection.js';
 
