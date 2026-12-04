@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionCreateArgs, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionConfigSet, type SessionCreateArgs, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -65,6 +65,10 @@ export interface LocalHost {
   createSession?(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
   modelsAnswer?(q: ModelsQuery): Outcome;
+  /** Feature `session.config`: the `session.config` frame's answer; without it the frame (and `session.config.set`) is `unsupported`. */
+  sessionConfigAnswer?(sessionKey: string): Outcome;
+  /** Feature `session.config`: the `session.config.set` frame (once per principal and `opId`). */
+  setSessionConfig?(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
   removeWatch(by: Origin, id: string): Promise<RemoveWatchResult>;
   listWatches(filter?: string | WatchListFilter): Watch[];
@@ -413,6 +417,16 @@ export class FrameConn implements Peer {
         return this.result(f.id, this.host.modelsAnswer(q));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.config' || f.type === 'session.config.set') {
+      if (!this.host.sessionConfigAnswer || !this.host.setSessionConfig) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
+      try {
+        if (f.type === 'session.config') return this.result(f.id, this.host.sessionConfigAnswer(f.sessionKey));
+        const { v: _v, type: _t, id: _i, ...args } = f;
+        return this.result(f.id, { ...(await this.host.setSessionConfig(args, this.origin(f.sessionKey))), opId: f.opId });
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.type === 'session.config.set' ? { opId: f.opId } : {}) });
       }
     }
     if (f.type === 'module.connect') return this.onModuleConnect(f);

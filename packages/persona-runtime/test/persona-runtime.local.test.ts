@@ -192,6 +192,7 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
   const commands: Array<{ cmd: ClientCommand; origin: Origin }> = [];
   const blobs: Array<{ mime: string; size: number }> = [];
   const runConfigs: Array<{ sessionKey: string; o: unknown }> = [];
+  let runConfigRefusal: ((o: unknown) => string | undefined) | undefined;
   const instructionsMap = new Map<string, string | null>();
   const subscribers = new Map<string, { push: (ev: SessionEvent) => void; closed: boolean }>();
   const logs: Array<{ level: string; msg: string }> = [];
@@ -379,6 +380,8 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
     runConfig: {
       get: () => ({ harness: 'h', kind: 'k', plan: true, ownerProfileSwitch: true, overridden: false }),
       set: (sessionKey: string, o: unknown) => {
+        const code = runConfigRefusal?.(o);
+        if (code) throw Object.assign(new Error(`refused: ${code}`), { code });
         runConfigs.push({ sessionKey, o });
       },
       presets: () => [],
@@ -402,6 +405,9 @@ function createRealisticFakeKernel(opts: RealisticFakeKernelOptions = {}) {
     inputRecords,
     setNextInputOverride: (r: typeof nextInputOverride) => {
       nextInputOverride = r;
+    },
+    setRunConfigRefusal: (f: typeof runConfigRefusal) => {
+      runConfigRefusal = f;
     },
   };
 }
@@ -1003,6 +1009,13 @@ describe('PersonaRuntime with caps.assistant', () => {
       effort: 'high',
     });
     expect(mRes).toEqual({ ok: true, permission_mode: 'acceptEdits', effort: 'high' });
+    // A run-config refusal (feature session.config: an effort the harness does not take) drops the effort, never the call.
+    fk.setRunConfigRefusal((o) => ((o as { effort?: string }).effort === 'ultra' ? 'effort_unknown' : undefined));
+    const setsBefore = fk.runConfigs.length;
+    expect((await node.peer!.call<{ ok: boolean }>('session.modes', { session_id: 'sup-1', permission_mode: 'acceptEdits', effort: 'ultra' })).ok).toBe(true);
+    expect(fk.runConfigs.slice(setsBefore).map((r) => r.o)).toEqual([{ mode: 'default', profile: null }]);
+    expect(fk.logs.some((l) => l.msg.includes('effort_unknown'))).toBe(true);
+    fk.setRunConfigRefusal(undefined);
     expect(
       inst.hooks?.resolver?.(
         { sessionKey: 'persona-rt:sup-1' } as never,

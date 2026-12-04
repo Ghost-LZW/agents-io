@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, SessionCreateAnswer, SessionCreateArgs, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -717,7 +717,19 @@ export interface KernelRunOverrides {
    * `model` without it clears it.
    */
   named?: KernelNamedModel | null;
+  /**
+   * Feature `session.config` (PL-4): a change to another harness kind (or to another instance of
+   * the same kind that has no native session of it) on a session that has a native session
+   * already. `true`: taken, on a new native session of that kind (the host session and its
+   * log go on); `false`: refused `model_other_harness`; absent: taken, as before this flag.
+   */
+  newContext?: boolean;
 }
+
+/** What `KernelContext.runConfig.change` answers: the session's `session.config` after the change, with when it applies. */
+export type KernelRunConfigChange =
+  | { ok: true; value: SessionConfig & { applies: RunConfigApplies }; takenAsId?: boolean }
+  | { ok: false; code: string; message: string; detail?: Record<string, unknown> };
 
 /** A model name as chosen for a session (`KernelRunOverrides.named`). */
 export interface KernelNamedModel {
@@ -1125,8 +1137,22 @@ export interface KernelContext {
    */
   readonly runConfig: {
     get(sessionKey: string): KernelSessionRun;
-    /** From the session's next turn. */
-    set(sessionKey: string, o: KernelRunOverrides): void;
+    /**
+     * From the session's next turn (PL-4), through the function `session.config.set` goes through:
+     * the session's caps (`unsupported`), the effort levels (`effort_unknown`), its place (PL-3:
+     * `machine_mismatch`, `harness_unavailable`, `model_unknown`) and `newContext` are checked, a
+     * refusal throws an error with that `code`; each change writes `config.changed`, `by` the
+     * principal of `origin` when given, else `module:<id>` (the same values again: nothing written).
+     */
+    set(sessionKey: string, o: KernelRunOverrides, origin?: Origin): void;
+    /** Feature `session.config`: the `session.config` frame's answer for a session. */
+    config(sessionKey: string): SessionConfig;
+    /**
+     * Feature `session.config`: the `session.config.set` frame, as `origin` (`Policy.control`; one that
+     * is not the owner: the agent's `sessionParams.models`), with its answers and codes. `lenient` (the
+     * chat's `/model`; the owner only): a bare name that is not listed is taken as a model id (`takenAsId`).
+     */
+    change(sessionKey: string, set: SessionConfigSet & { lenient?: boolean }, origin: Origin): Promise<KernelRunConfigChange>;
     /** The presets the module providing named run defaults gives, in its order (none without one that is on). */
     presets(): KernelPreset[];
     /**

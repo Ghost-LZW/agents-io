@@ -71,6 +71,13 @@ local ends (as the local principal)
                                                                        77 not allowed; a relative --cwd is this machine's)
   aio models    [--on <machine>] [--kind <k>] [--session <key>] [--json]
                                                                       (the model names a machine knows: presets, its instances; --model takes them)
+  aio model     [<name> | default] [--new-context] [--session <key>] [--json]
+  aio effort    [<level> | default] [--session <key>] [--json]
+                                                                      (without a value: what the session's next turn runs and the names
+                                                                       there; with one: set from the next turn, and when it applies;
+                                                                       --new-context: a model of another harness, in a new conversation;
+                                                                       65 refused (its code first: model_unknown, model_other_harness,
+                                                                       effort_unknown, unsupported, …), 69 no daemon or an older one)
   aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
@@ -168,6 +175,7 @@ export function parseCli(argv: string[]): CliArgs {
         wait: { type: 'boolean' },
         notify: { type: 'boolean' },
         detach: { type: 'boolean' },
+        'new-context': { type: 'boolean' },
         on: { type: 'string' },
         kind: { type: 'string' },
         for: { type: 'string' },
@@ -716,6 +724,67 @@ async function placeRefusal(client: LocalClient, e: CommandError, cmd: string, f
 export function newCwd(cwd: string | undefined, on: string | undefined, base: string = process.cwd()): string | undefined {
   if (cwd === undefined || cwd === '' || cwd.startsWith('/') || cwd === '~' || cwd.startsWith('~/')) return cwd;
   return on === undefined || on === 'local' ? resolve(base, cwd) : cwd;
+}
+
+/** When a run-config change applies, as `aio model` / `aio effort` and the chat say it. */
+function appliesLine(applies: string | undefined, kind: string): string {
+  return applies === 'next_turn_reopen' ? `from the next turn, restarting ${kind} on the same conversation` : applies === 'next_turn_new_context' ? `from the next turn, in a new ${kind} conversation` : 'from the next turn';
+}
+
+/**
+ * `aio model [<name> | default] [--new-context]` and `aio effort [<level> | default]` (feature
+ * `session.config`): without a value, what the session's next turn runs and how a change applies,
+ * then (`aio model`) the names on its machine; with one, `session.config.set` (`default`: back to
+ * the agent's own) and the line saying when it applies. Exit codes: 0, 65 refused (the code first on
+ * stderr), 69 no daemon or one without `session.config`, 77 not allowed (`forbidden`, `unauthorized`), 2 a value the frame refused.
+ */
+async function runConfigCmd(a: CliArgs, what: 'model' | 'effort'): Promise<number> {
+  const value = a.rest.join(' ').trim();
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const sessionKey = str(a, 'session') ?? config(a, { channels: false }).local.session;
+    try {
+      if (!value) {
+        const v = await client.sessionConfig(sessionKey);
+        if (a.values.json) {
+          console.log(JSON.stringify(v, null, 2));
+          return 0;
+        }
+        const sw = what === 'model' ? v.caps.modelSwitch : v.caps.effortSwitch;
+        const how = sw === 'turn' ? 'changes apply from the next turn' : sw === 'reopen' ? `changes reopen ${v.harness.kind} on the same conversation at the next turn` : sw === 'none' ? 'cannot be changed on this session' : undefined;
+        if (what === 'model') console.log(`model ${v.model ?? '(harness default)'}${v.modelSource ? ` (${v.modelSource})` : ''}${v.modelId && v.modelId !== v.model ? ` · id ${v.modelId}` : ''} on ${v.harness.instance} (${v.harness.kind}) · ${v.machine}${v.overridden ? ' · set here' : ''}${how ? ` · ${how}` : ''}`);
+        else console.log(`effort ${v.effort ?? '(default)'} on ${v.harness.instance} (${v.harness.kind})${v.caps.efforts ? ` · levels ${v.caps.efforts.join(', ')}` : ''}${how ? ` · ${how}` : ''}`);
+        if (what === 'model') {
+          const m = await client.models({ sessionKey }).catch(() => undefined);
+          if (m?.models.length) for (const l of modelLines(m.models)) console.log(`  ${l}`);
+        }
+        return 0;
+      }
+      const set = what === 'model' ? { model: value === 'default' ? null : value, ...(a.values['new-context'] ? { newContext: true } : {}) } : { effort: value === 'default' ? null : value };
+      const v = (await client.setSessionConfig(sessionKey, set)) as Awaited<ReturnType<LocalClient['setSessionConfig']>> & { applies?: string };
+      if (a.values.json) {
+        console.log(JSON.stringify(v, null, 2));
+        return 0;
+      }
+      const shown = what === 'model' ? (value === 'default' ? "the agent's own" : `${v.model ?? value}${v.modelId && v.modelId !== v.model ? ` (${v.modelId})` : ''}`) : value === 'default' ? "the agent's default" : value;
+      console.log(`${what} ${shown} ${appliesLine(v.applies, v.harness.kind)}`);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      // CommandError's message starts with its code.
+      if (e.code === 'forbidden') {
+        console.error(e.message);
+        return 77;
+      }
+      if (e.code === 'unsupported' || e.code === 'not_found' || e.code === 'model_other_harness' || e.code === 'effort_unknown') {
+        console.error(e.message);
+        return 65;
+      }
+      return await placeRefusal(client, e, what, 'session.config');
+    }
+  } finally {
+    client.close();
+  }
 }
 
 /**
@@ -1843,7 +1912,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

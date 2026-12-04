@@ -31,5 +31,13 @@ export const HarnessCaps = Type.Object({
   /** false: a profile change needs the session reopened (new generation). */
   switchProfileMidSession: Type.Boolean(),
   models: Type.Optional(Type.Array(Type.String())),
+  /**
+   * Newer (feature `session.config`): the turn's `run.effort` applies per turn in the same process
+   * (`SessionCaps.effortSwitch: "turn"`); false: it does not apply (`"none"`); absent: not said (left out, or
+   * `"reopen"` where a model change reopens the session: the reopen takes the effort too).
+   */
+  switchEffortMidSession: Type.Optional(Type.Boolean()),
+  /** Newer (feature `session.config`): the effort levels the harness takes (`SessionCaps.efforts`); absent: any. */
+  efforts: Type.Optional(Type.Array(Type.String())),
 });
 export type HarnessCaps = Static<typeof HarnessCaps>;

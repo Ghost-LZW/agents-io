@@ -303,8 +303,11 @@ export class AcpHarness implements HarnessAdapter {
         cancelQueued: false,
         injectWithoutTurn: false,
         resume: a.loadSession === true,
-        switchModelMidSession: false,
+        // Each turn's `run.model` goes to the agent's model config option (`session/set_config_option`, `applyModel`).
+        switchModelMidSession: true,
         switchProfileMidSession: true,
+        // An ACP agent has no effort setting this adapter passes on.
+        switchEffortMidSession: false,
       },
     };
   }

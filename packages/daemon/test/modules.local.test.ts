@@ -361,7 +361,7 @@ const KERNEL_HELLO = [
   'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
   'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
   'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -371,7 +371,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
       'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
       'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane',
+      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);
@@ -784,6 +784,14 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const runs = () => w.gw.hub.log.read(key, 0).flatMap((e) => (e.body.t === 'turn.started' ? [e.body.run] : []));
     await until(() => runs().length === 2);
     expect(runs()[1]).toMatchObject({ harness: 'claude-code', model: 'm2', effort: 'low', mode: 'plan', profile: 'bypass' });
+    // Feature session.config: each set is logged (config.changed, by the module), and runConfig.change / config answer as the frames do.
+    const changed = () => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'config.changed');
+    expect(changed().at(-1)!.body).toMatchObject({ preset: 'quick', modelId: 'm2', mode: 'plan', applies: 'next_turn', by: 'module:probe' });
+    expect(k.runConfig.config(key)).toMatchObject({ modelId: 'm2', effort: 'low', preset: 'quick', harness: { instance: 'claude-code' } });
+    expect(await k.runConfig.change(key, { model: 'nope' }, { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' })).toMatchObject({ ok: false, code: 'model_unknown' });
+    expect(await k.runConfig.change(key, { model: 'nope', lenient: true }, { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' })).toMatchObject({ ok: true, takenAsId: true, value: { modelId: 'nope' } });
+    expect(changed().at(-1)!.body).toMatchObject({ modelId: 'nope', by: 'fake:alice' });
+    k.runConfig.set(key, { model: 'm2' });
     k.runConfig.set(key, { preset: null, model: null, profile: null });
     expect(k.runConfig.get(key)).toEqual({ harness: 'claude-code', kind: 'claude-code', compact: '/squash', plan: false, ownerProfileSwitch: false, model: 'haiku', mode: 'plan', overridden: true });
 

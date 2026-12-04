@@ -89,6 +89,44 @@
           "type": "string"
         }
       ]
+    },
+    "modelSwitch": {
+      "anyOf": [
+        {
+          "const": "turn",
+          "type": "string"
+        },
+        {
+          "const": "reopen",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        }
+      ]
+    },
+    "effortSwitch": {
+      "anyOf": [
+        {
+          "const": "turn",
+          "type": "string"
+        },
+        {
+          "const": "reopen",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        }
+      ]
+    },
+    "efforts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

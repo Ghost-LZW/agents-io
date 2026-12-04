@@ -63,7 +63,8 @@ export const LIVE_NOTIFICATIONS = [
  * - injectWithoutTurn: `thread/inject_items` (HarnessSession.inject);
  * - switchProfileMidSession: `turn/start` approvalPolicy/sandboxPolicy overrides;
  * - resume: `thread/resume`;
- * - switchModelMidSession: `turn/start.model` overrides per turn.
+ * - switchModelMidSession: `turn/start.model` overrides per turn;
+ * - switchEffortMidSession: `turn/start` `reasoning_effort` per turn (any level the model takes: no `efforts`).
  */
 export const CODEX_CAPS: HarnessCaps = {
   steer: 'native',
@@ -76,4 +77,5 @@ export const CODEX_CAPS: HarnessCaps = {
   resume: true,
   switchModelMidSession: true,
   switchProfileMidSession: true,
+  switchEffortMidSession: true,
 };

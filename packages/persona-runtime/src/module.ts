@@ -8,6 +8,7 @@ import type {
   ContentBlock,
   Decision,
   KernelContext,
+  KernelRunOverrides,
   KernelSubscription,
   ModuleManifest,
   ModuleToolDef,
@@ -180,25 +181,45 @@ function applyRunMode(
   effort?: string,
 ): void {
   const effortPatch = effort && effort.trim() ? { effort: effort.trim() } : {};
+  const set = (o: KernelRunOverrides): void => setRunConfig(kernel, sessionKey, o);
   if (origin === 'inbox') {
     const clamped = clampInboxMode(mode);
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'restricted', ...effortPatch });
+    set({ mode: 'default', profile: 'restricted', ...effortPatch });
     void clamped;
     return;
   }
   if (!mode) {
-    if (effort && effort.trim()) kernel.runConfig.set(sessionKey, effortPatch);
+    if (effort && effort.trim()) set(effortPatch);
     return;
   }
   const m = mode.trim().toLowerCase();
   if (m === 'plan') {
-    kernel.runConfig.set(sessionKey, { mode: 'plan', profile: 'restricted', ...effortPatch });
+    set({ mode: 'plan', profile: 'restricted', ...effortPatch });
   } else if (m === 'bypass' || m === 'bypasspermissions' || m === 'bypass_permissions') {
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: 'bypass', ...effortPatch });
+    set({ mode: 'default', profile: 'bypass', ...effortPatch });
   } else if (m === 'default' || m === 'acceptedits' || m === 'accept_edits' || m === 'auto') {
-    kernel.runConfig.set(sessionKey, { mode: 'default', profile: null, ...effortPatch });
+    set({ mode: 'default', profile: null, ...effortPatch });
   } else if (effort && effort.trim()) {
-    kernel.runConfig.set(sessionKey, effortPatch);
+    set(effortPatch);
+  }
+}
+
+/**
+ * `runConfig.set`, never failing the message it comes with: a refusal (feature `session.config`:
+ * an effort the harness does not take, `effort_unknown`, or has none, `unsupported`) drops the
+ * effort and sets the rest; any other refusal (a session whose terminal holds it, a read-only one)
+ * leaves its run config as it is. Logged, the message goes on.
+ */
+function setRunConfig(kernel: KernelContext, sessionKey: string, o: KernelRunOverrides): void {
+  try {
+    kernel.runConfig.set(sessionKey, o);
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code !== 'string') throw err;
+    kernel.log('warn', `${sessionKey}: run config ${JSON.stringify(o)} not set (${code}): ${(err as Error).message}`);
+    if (o.effort === undefined || (code !== 'effort_unknown' && code !== 'unsupported')) return;
+    const { effort: _dropped, ...rest } = o;
+    if (Object.keys(rest).length) setRunConfig(kernel, sessionKey, rest);
   }
 }
 

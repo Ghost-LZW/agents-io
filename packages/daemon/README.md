@@ -1015,6 +1015,14 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   `pane_unsupported` first on stderr). A tab that did not start exits 70 after the key (the session
   stays; the machine's message says whether the next message tries again or a new session is
   needed). The first message is text only. None of the three: headless, as before.
+- `aio model [<name> | default] [--new-context] [--session <key>]` and `aio effort [<level> |
+  default] [--session <key>]` (feature `session.config`, docs/HOSTS.md §4.22): without a value, what
+  the session's next turn runs and whether a change applies per turn, by reopening the harness on
+  the same conversation, or not at all; with one, it is checked now and applies from the next turn
+  (the line says when; `--new-context` takes a model of another harness, in a new conversation).
+  Exit codes: 65 a refused value (`model_unknown`, `model_other_harness`, `effort_unknown`,
+  `unsupported`, …), 69 no daemon (or one too old), 77 not allowed. The chat's `/model` and
+  `/effort` go through the same function and write the same `config.changed` event.
 - `aio attach` prints what the session can do under its first line (`can: steer at tool
   boundaries, stop, approvals`, what it cannot after `; cannot:`; `read only: <why>`), again when it
   changes; `/help` leaves out `/steer` where it cannot work and offers only `/interrupt --clear` where the

@@ -7,7 +7,7 @@
 /topics, /switch <n> — list topics, go back to one
 /agent [name] — which agent this chat talks to; with a name, switch (new turns go to its current topic)
 /preset [name] — list the presets (harness, model, effort), or switch this session to one from the next turn (/preset default to undo)
-/model [name], /effort [level] — show, or set for this session from the next turn (/model default to undo); /model list [--on <machine>]: the names there
+/model [name] [--new], /effort [level] — show, or set for this session from the next turn (/model default to undo; --new: a model of another harness, in a new conversation); /model list [--on <machine>]: the names there
 /plan [on|off] — show or set Codex Plan mode from the next turn
 /bypass [on|off|default] — show or set Codex permissions for owner turns
 /compact — compact the harness context (Claude Code)

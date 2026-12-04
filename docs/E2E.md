@@ -321,7 +321,7 @@ export AIO_ACP_COMMAND=/tmp/acp-agents/node_modules/.bin/claude-agent-acp CLAUDE
 - Outbox 存储在内存：重启后不记得已投递的 operationId，compositor 也不 `reconcile` 旧卡片、不接管被 adopt 的 turn 的卡片。
 - 邮件通道的 `MailStore`（IMAP 检查点）在内存：重启后从当前位置重新建基线。
 - 本地 socket 上所有连接都是同一个本地主体；没有每连接鉴权。
-- `control` 命令（set_model 等）lane 尚未实现，返回 `unsupported`。
+- `control` 命令的 `reset`、`resume_interrupted` lane 尚未实现，返回 `unsupported`（`set_model`、`set_effort` 改下一轮的模型与 effort，HOSTS.md §4.22）。
 - 没有 host MCP 工具（reply/send_file），agent 只能通过本轮回复路由输出。
-- 默认策略每轮都选 `defaultHarness`；按输入换实例要自己写 `Policy.plan`（本地端/通道还没有"切实例"命令，`control set_model` 也未实现）。
+- 默认策略每轮都选 `defaultHarness`；按输入换实例要自己写 `Policy.plan`（给一个会话换实例或模型用 `/preset`、`/model`、`aio model` 或帧 `session.config.set`，HOSTS.md §4.22）。
 - 新 `configDir` / `CODEX_HOME` 是空的登录态：claude 报 `Not logged in · Please run /login`，codex 报 401，需要在该目录里各自登录一次（`CLAUDE_CONFIG_DIR=… claude` 后 `/login`；`CODEX_HOME=… codex login`），或给实例配 API key / 网关的 `env`。

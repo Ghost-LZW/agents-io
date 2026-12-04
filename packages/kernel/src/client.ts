@@ -57,6 +57,8 @@ import {
   type Watch,
   type WatchDraft,
   type WatchListFilter,
+  type SessionConfig,
+  type SessionConfigSet,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
 import type { ClientCommand, ServerFrame, SessionInfo } from './frames.js';
@@ -268,6 +270,24 @@ export class LocalClient {
     const r = (await this.request({ type: 'models', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as ModelsAnswer;
+  }
+
+  /** What a session's next turn runs and what can be changed (`session.config`, feature `session.config`). */
+  async sessionConfig(sessionKey: string): Promise<SessionConfig> {
+    const r = (await this.request({ type: 'session.config', sessionKey })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionConfig;
+  }
+
+  /**
+   * Change a session's model, effort or mode from its next turn (`session.config.set`, feature
+   * `session.config`): `opId` (default: a new UUID) makes a retry answer the first change. A refusal
+   * throws a `CommandError` with its code and `detail`.
+   */
+  async setSessionConfig(sessionKey: string, set: SessionConfigSet & { opId?: string }): Promise<SessionConfig> {
+    const r = (await this.request({ type: 'session.config.set', sessionKey, ...set, opId: set.opId ?? randomUUID() })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionConfig;
   }
 
   async sessions(): Promise<SessionInfo[]> {

@@ -351,7 +351,8 @@ const AgentEntry = Type.Object(
            * the model source lists (every `instance:<x>` on a granted machine, with its options, env
            * and credentials; never a free `id:`). With it such a caller may also choose `effort`, and
            * a `harness` that is the one it runs anyway or a listed `instance:<harness>`. Absent: none
-           * of them (`launch_not_allowed`).
+           * of them (`launch_not_allowed`). The same names and `effort` bound what it may set later
+           * (`session.config.set`, feature `session.config`); going back to the agent's own needs none.
            */
           models: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
         },

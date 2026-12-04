@@ -34,6 +34,9 @@ export const claudeCodeCaps: HarnessCaps = {
   switchModelMidSession: true,
   // Tool-list changes need a new CLI process; permission-mode-only changes do not.
   switchProfileMidSession: false,
+  // `applyFlagSettings({ effortLevel })` per turn (session.ts), at these levels.
+  switchEffortMidSession: true,
+  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 
 /**

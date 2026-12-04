@@ -1626,6 +1626,102 @@
         {
           "type": "object",
           "required": [
+            "t",
+            "model",
+            "modelId",
+            "effort",
+            "mode",
+            "preset",
+            "applies",
+            "by"
+          ],
+          "properties": {
+            "t": {
+              "const": "config.changed",
+              "type": "string"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "modelSource": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "modelId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effort": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "anyOf": [
+                {
+                  "const": "default",
+                  "type": "string"
+                },
+                {
+                  "const": "plan",
+                  "type": "string"
+                }
+              ]
+            },
+            "preset": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "applies": {
+              "anyOf": [
+                {
+                  "const": "next_turn",
+                  "type": "string"
+                },
+                {
+                  "const": "next_turn_reopen",
+                  "type": "string"
+                },
+                {
+                  "const": "next_turn_new_context",
+                  "type": "string"
+                }
+              ]
+            },
+            "by": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
             "t"
           ],
           "properties": {

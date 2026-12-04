@@ -86,6 +86,7 @@ export const OBSERVE_CAPS: HarnessCaps = {
   resume: false,
   switchModelMidSession: false,
   switchProfileMidSession: false,
+  switchEffortMidSession: false,
 };
 
 export const OBSERVE_VERSION = 'observe-1';

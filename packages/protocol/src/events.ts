@@ -232,6 +232,27 @@ export const Body = Type.Union([
     title: Type.Optional(Type.String()),
   }),
   /**
+   * What the session's next turns run was changed (feature `session.config`, INVARIANTS PL-4): by
+   * `session.config.set`, `control` `set_model` / `set_effort`, `KernelContext.runConfig.set` or the
+   * chat's `/model`, `/effort`, `/preset`, `/plan`, `/bypass`; once per change, written by the daemon
+   * (never by a harness: the lane drops one an adapter sends). What it says is what the session's
+   * `session.config` says after it: the model name as chosen (`model`, `modelSource`, `profile`; null:
+   * the agent's own), the model id the next turn passes (`modelId`; null: the harness's default), the
+   * effort and mode, the preset, when it applies (`applies`) and who changed it (`by`: a principal
+   * id, or `module:<id>`). Names only, never settings; no content, never withheld.
+   */
+  T('config.changed', {
+    model: Type.Union([Type.String(), Type.Null()]),
+    modelSource: Type.Optional(Type.String()),
+    profile: Type.Optional(Type.String()),
+    modelId: Type.Union([Type.String(), Type.Null()]),
+    effort: Type.Union([Type.String(), Type.Null()]),
+    mode: Type.Union([Type.Literal('default'), Type.Literal('plan')]),
+    preset: Type.Union([Type.String(), Type.Null()]),
+    applies: Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]),
+    by: Type.String(),
+  }),
+  /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).
