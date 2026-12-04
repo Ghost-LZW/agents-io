@@ -19,6 +19,10 @@
 //                  its `may` list lacks (the composition root, `root`, may also depend on modules); and
 //                  a module package in a core package's `devDependencies` but the root's (its tests run
 //                  without modules)
+// A `plugin` package is a module nothing in the workspace registers: a daemon loads it only when its
+// config file names it. So no package's `may` list makes it importable but an example's (`*`), the
+// composition root's bundle may not import it, and no core package may depend on it, the root
+// included, not even in `devDependencies`. Its own src is held to its `may` list like a module's.
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -119,11 +123,16 @@ function loadClassification() {
     if (spec.bundle?.length && !spec.root) throw new Error(`${dir}: only the composition root (root: true) has bundle files`);
     pkgs.set(dir, { dir, name: pj.name, json: pj, ...spec, root: spec.root === true, bundle: new Set((spec.bundle ?? []).map((f) => `${dir}/${f}`)) });
   }
+  // A plugin is reached through a config file only: listing one in a `may` would make it part of a build.
+  for (const p of pkgs.values()) {
+    const plugin = p.may.find((d) => pkgs.get(d)?.role === 'plugin');
+    if (plugin) throw new Error(`${p.dir}: may lists the plugin ${plugin}; a plugin is loaded from a config file, never imported by a workspace package`);
+  }
   const roots = [...pkgs.values()].filter((p) => p.root).map((p) => p.dir);
   if (roots.length > 1) throw new Error(`more than one composition root (root: true): ${roots.join(', ')}`);
   const byName = new Map([...pkgs.values()].map((p) => [p.name, p]));
   // Every workspace package must be classified, so a new one cannot slip past.
-  for (const group of ['packages', 'harness', 'channel', 'examples']) {
+  for (const group of ['packages', 'harness', 'channel', 'plugin', 'examples']) {
     let names = [];
     try {
       names = readdirSync(join(root, group));
@@ -162,7 +171,7 @@ function count() {
         if (!target || target === pkg) continue;
         const allowed =
           field === 'devDependencies'
-            ? !(pkg.role === 'core' && !pkg.root && target.role === 'module')
+            ? !(pkg.role === 'core' && ((!pkg.root && target.role === 'module') || target.role === 'plugin'))
             : pkg.may.includes('*') || pkg.may.includes(target.dir) || (pkg.root && target.role === 'module');
         if (!allowed) bump(manifest, `dep:${name}`);
       }
