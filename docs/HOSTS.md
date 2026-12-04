@@ -635,21 +635,26 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 
 实现说明：`aio exec` 把 `exec` 之后的一切原样交给执行端自己的程序 `aio-exec`（包 `@agents-io/executor`，依赖保持精简，守护进程不依赖它）：先找与守护进程装在一起的执行端包，再找 `PATH` 上的 `aio-exec`，两者都没有时打印一行装法并以 2 退出。平台允许时（`process.execve`，Windows 以外）`aio` 在同一个进程里变成执行端，信号只到一次、不留下进程；否则作为子进程运行，参数、终端、退出码照传，信号照转（在终端里按 Ctrl-C，执行端直接收到，不重复转发；SIGTERM 总是转发）。执行端的包没有 `aio` 这个 bin，否则两个包都装时与守护进程的 `aio` 冲突；只装执行端的机器上，上面那个链接就是 `aio`，程序以 `aio` 的名字启动时自己回答 `aio exec …`，别的命令只打印一段说明这台机器只有执行端的帮助。
 
-### 4.15 等待与通知：派出去的工作做完时有人知道（feature `waits`；INVARIANTS WN-1、WN-2、WN-8）
+### 4.15 等待与通知：派出去的工作做完时有人知道（feature `waits`；INVARIANTS WN-1、WN-2、WN-6、WN-7、WN-8）
 
-方案见 `docs/design/waited-on/`。这一版是第 1 增量：等待者是**人**，告知写进这个人的 feed（`aio notify`、`aio wait` 读它），不需要显示端、不需要渠道。会话等待者（排队的系统输入）、渠道上的告知、`needs_you` 在以后的增量。
+方案见 `docs/design/waited-on/`。这一版是第 1、2 增量：等待者是**人**，告知写进这个人的 feed（`aio notify`、`aio wait` 读它），不需要显示端、不需要渠道；有路由时另在渠道上告知（主人的私聊缺省，见下）。会话等待者（排队的系统输入）在以后的增量。
 
 - **先看 feature。** 没有 `waits` 的守护进程不认这些帧（`invalid_frame`），并且**忽略** `run.start` 的 `upstream`、照常运行、没有等待者。所以宿主先看 `host.hello` 的 `features` 有没有 `waits`，再发 `upstream`。
 - **`run.start` 的新字段**（都可选）：`upstream: Waiter`（`{ "person": "<主体 id>", "route"?: <路由> | "owner" | "none" }`；`{ "session": "<键>" }` 这一版答 `unsupported`，不跑），`waitFor: ["needs_you" | "turn" | "finished", …]`（缺省三个都要；运行只有 `finished`），`answerBy: "person" | "upstream"`（缺省 `person`，这一版只记下）。等待 `wt_run_<runId>` 在运行的 lane 打开之前登记，登记不了整个请求被拒、什么都不跑（`unsupported`、`forbidden`、`limit`）；答复多一个 `wait: "wt_run_<runId>"`。同一个 runId 再发不建第二个等待（第一次的 `upstream` 为准），答复照样带 `wait`。`"me"` 不是合法的 `upstream`：宿主要写出主体 id。
 - **运行的结局**：任务运行结束时，日志末尾、任何清理之前多一条 `notice { code: "session_ended", visibility: "operators" }`；人等待者的 feed 行在 `run.ended` 发出之前已经写好。更早版本结束、没有这条的运行，被等待时补写。
 - **客户端帧**（本地 socket 的连接以本地的人身份；宿主连接也能发，以 `host:<名>` 身份）：
-  - `wait.add { child: { sessionKey }, waiter?, until?, events?, answerBy? }` → `Wait`。`waiter` 缺省是这条连接的人（只有人的连接有缺省，宿主要写出来）；`until` 缺省：`run:` 子会话 `end`，其他 `turn`（登记时在跑的那一轮或下一轮），`{ inputId }` 是收下这条输入的那一轮（先登记、再发输入：`aio input --notify`）。只有主人与宿主能让别人当等待者。`run:` 子会话从没跑过答 `not_found`；运行已经结束的照样能登记，马上得到它怎么结束的。
+  - `wait.add { child: { sessionKey }, waiter?, until?, events?, answerBy? }` → `Wait`。`waiter` 缺省是这条连接的人、`route: "none"`（只记 feed；只有人的连接有缺省，宿主要写出来）；`until` 缺省：`run:` 子会话 `end`，其他 `turn`（登记时在跑的那一轮或下一轮），`{ inputId }` 是收下这条输入的那一轮（先登记、再发输入：`aio input --notify`）。只有主人与宿主能让别人当等待者、给等待者写路由；别人只能等自己、只记 feed（写了路由对象答 `forbidden`），并且只能等自己能操作的会话（`Policy.control`，不能的答 `forbidden`）。`run:` 子会话从没跑过答 `not_found`；运行已经结束的照样能登记，马上得到它怎么结束的。
   - `wait.remove { waitId }`（停止，`state: "stopped"`，可恢复）、`wait.resume { waitId }`（从游标恢复，期间发生的这时告知；`done` 的答 `bad_state`）→ `Wait`；等待者本人、主人、宿主、登记它的可以做。
   - `wait.list { child?, waiter? }` → `Wait[]`（已结束的留 7 天；还有未读行的留到读了为止）。
   - `notices.read { after?, all?, wait?, limit?, waitMs? }` → `{ person, notices: WaitNotice[], unread }`：这条连接的人的 feed，缺省只给未读，按 `seq` 从旧到新；`waitMs`（≤ 60000）没有时等那么久（长轮询，对应设计里的 `notices.follow`）。读不标已读。
   - `notices.ack { upTo?, wait? }` → `{ acked }`：标为已读。
 - **一行 feed**（`WaitNotice`）：`seq`、`at`、`wait`、`eventId`（`turn:<子>:<turnId>`、`ended:<子>:<seq>`、`rejected:<子>:<inputId>`）、`event`（`turn` / `finished`）、`child`、`final`（等待随它结束）、`read`、`block`：`{ event: "turn.completed" | "agent.finished", wait, child: { sessionKey, agent? }, turnId?, status?, exitCode?, error?, lastText? }`。`lastText` 是子会话回答的末尾（至多 1000 字），是它的输出，不可信。每个 `(wait, eventId)` 恰好一行，跨重启也是（WN-2）。读过的行在读了 7 天后删掉，未读的留到读了为止。
-- 类型在 `packages/protocol/src/wait.ts`（`Wait`、`Waiter`、`WaitEvent`、`WaitNotice`、`NoticesReadResult`）。
+- **`needs_you`（第 2 增量，只加不改）**：子会话的 `request.opened` 的 resolver 是 `human` 时是 `needs_you`（`eventId` `needs_you:<子>:<requestId>`，读到时已经结算的不告知）；被观察的子会话（`observe:` 键）的 `session.state stalled` 也是（`needs_you:<子>:stalled:<seq>`）。`block.event` 是 `agent.needs_you`，多三个可选字段：`request`（`{ requestId, kind, title, expiresAt?, questions?, answerable }`，至多 8 个问题、每个至多 8 个选项；`answerable` 是等待者本人在请求 resolver 的 `principals` 里，也就是它能答；停滞时是 `null`）、`state`（`"stalled"`）、`message`（停滞前最后一条 notice）。`needs_you` 不结束等待（`final: false`）。宿主若按 `event` 分支，未知的 `needs_you` 行照旧可以跳过。
+- **人等待者的路由（第 2 增量）**：`route` 不写时按配置 `waits.person.route`（缺省 `"owner"`：等待者是主人时推到主人的私聊，主人还没私聊过就只记 feed；别人只记 feed；`"none"` 只记 feed）。有路由时：子会话被覆盖的那一轮在那里由轮次镜像渲染一次（`run.start` 的等待：这个路由加进运行的镜像路由，不当回复路由；别的会话：读到 `turn.started` 时 `turn.delivery_added { reason: "mirror" }`），等待结束时经 outbox 发一行（`notice`，操作 id `wait:<waitId>:<eventId>`），每样至多一次（WN-7）。同一个人等同一个子会话的渠道通知在 `waits.rate.perChild` 窗口里超出的折成一行摘要，带按钮 `wait:<waitId>:stop`。
+- **问题改问等待者（第 2 增量）**：策略链（含宿主的 `resolve` 回调）对一个被等待的子会话的问题答 `auto` 拒绝时，守护进程改成 `{ kind: "human", principals: [等待者…（主人等待者再加所有主人）], routes: [等待者的路由…] }`；别的答复不变（WN-6）。宿主答 `human` 的不受影响。
+- **按钮与聊天命令（第 2 增量）**：动作 id `wait:<waitId>:stop`、`wait:<waitId>:resume` 归内核（与 `req:` 一样），主人与等待者本人能点；内核聊天命令 `/run <agent> <文字>`（这样起的运行的 `run.ended` 不发给宿主：它不是宿主起的，`run.ended` 的接收者只是起它的连接，聊天那边由等待告知）与 `/waits [stop|resume <id>]`。模块不能再注册名为 `run`、`waits` 的聊天命令（内核命令）。
+- **配置段 `waits`**（都可选）：`{ "person": { "route": "owner" | "none" }, "rate": { "perChild": { "count": 10, "windowMs": 900000 } } }`。
+- 类型在 `packages/protocol/src/wait.ts`（`Wait`、`Waiter`、`WaitEvent`、`WaitNotice`、`WaitNoticeBlock`、`NoticesReadResult`、`waitActionId`、`parseWaitActionId`）。
 
 ### 4.16 租户：一个宿主为几个人服务（feature `tenants`；INVARIANTS TN-1、TN-3 到 TN-6）
 
@@ -677,7 +682,8 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 |---|---|
 | `aio run --agent <name> --run-id <id> --cwd <dir> [--env K=V…] [--preset/--model/--effort/--profile …] [--input-id <id>] [--correlation <id>] -- <指令>` | `run.start`，阻塞到 `run.ended`，以 `exitCode` 退出；有 feature `waits` 时带只记 feed 的人等待者（`upstream: { person: <本地的人>, route: "none" }`），打印结局后把那一行标为已读；这个人的活跃等待已满（`limit`）时不带等待照常运行，多一行提示（§4.15） |
 | `aio run … --detach -- <指令>` | `run.start` 带 `upstream: { person: <本地的人> }`，马上返回；`aio wait <runId>`、`aio notify` 告诉你结果。运行已经在跑、你还不是它的等待者时，另发 `wait.add` 给你登记一个。没有 feature `waits` 的守护进程上拒绝（退出码 69），等待已满退出码 75 |
-| `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner]` / `aio wait list \| remove <id> \| resume <id>` / `aio notify [--all] [--follow]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15） |
+| `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner]` / `aio wait list \| remove <id> \| resume <id>` / `aio notify [--all] [--follow]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15）；`aio wait` 遇到 `needs_you` 退出 10 |
+| `aio answer <会话键 \| runId> <requestId> (--allow \| --deny [理由] \| --choose 1[,2] \| --text <答案>)` | 本地客户端 `command { type: "resolve" }`，以本地的人身份（与 `aio attach` 的 `/approve`、`/deny` 相同）；`--choose` 按编号取问题选项的标签（`;` 分隔多个问题），读子会话日志里那条 `request.opened` |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio tail --consumer <name>` / `aio ack --consumer <name> <cursor>` | §2.1 拉取 |
 | `aio bindings put < table.json` | `bindings.put` |

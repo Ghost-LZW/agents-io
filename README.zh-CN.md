@@ -83,7 +83,7 @@ node packages/daemon/dist/cli.js serve &
 node packages/daemon/dist/cli.js input --wait "hello"
 ```
 
-先打印这条输入的 id 和 `new_turn`，再打印 `echo: hello`。输入被拒时 `input --wait` 打印原因并以 1 退出。`node packages/daemon/dist/cli.js attach` 可以在同一个会话里交互：输入一行就发一句，`/help` 列出终端的命令，Ctrl-D 退出。想把活派出去、不守着终端、做完时被告知（`aio run --detach`、`aio wait`、`aio notify`），见 [docs/CHANNELS.md](docs/CHANNELS.md) §4 的“派出去，被告知”。停掉守护进程：
+先打印这条输入的 id 和 `new_turn`，再打印 `echo: hello`。输入被拒时 `input --wait` 打印原因并以 1 退出。`node packages/daemon/dist/cli.js attach` 可以在同一个会话里交互：输入一行就发一句，`/help` 列出终端的命令，Ctrl-D 退出。想把活派出去、不守着终端、做完时被告知（`aio run --detach`、`aio wait`、`aio notify`），见 [docs/CHANNELS.md](docs/CHANNELS.md) §4 的“派出去，被告知”；只有一个飞书聊天时用 `/run <agent> <文字>` 和 `/waits`（同一文档 §2）。停掉守护进程：
 
 <!-- quickstart -->
 ```sh
