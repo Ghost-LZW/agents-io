@@ -86,6 +86,17 @@ export interface ControlArgs {
   op: 'interrupt' | 'cancel_queue' | 'set_model' | 'set_effort' | 'reset' | 'resume_interrupted';
   origin: Origin;
   turn?: TurnContext;
+  /**
+   * `set_model` / `set_effort` only (feature `session.config`, HOSTS §4.22): the one principal that
+   * holds the session, as the kernel reads it, absent when nobody but the owner does. Every turn
+   * the session's log has had is that principal's, and it created the session (`session.create`,
+   * its place record's `creator`) or has had at least one turn there. A turn of anyone else (the
+   * owner, another principal, a turn without an owner such as one its terminal started, an adopted
+   * turn whose start is not in the log) or a trimmed log gives nobody. Not computed for an owner's
+   * call. The default policy lets the holder change the session's run config; a deployment's policy
+   * decides for itself.
+   */
+  holder?: string;
 }
 
 /** What `Policy.resolve` gets besides the request and the turn. */

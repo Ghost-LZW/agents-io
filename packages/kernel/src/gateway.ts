@@ -383,6 +383,9 @@ const CREATE_UNDECIDED: ReadonlySet<string> = new Set(['machine_away', 'timeout'
 /** How long a pane-hosted create waits for its start (the machine's start timeout, 30 s by default, plus the tab and the shell). */
 const PANE_CREATE_WAIT_MS = 60_000;
 
+/** How many events `sessionHolder` reads back at a time looking at a session's turns. */
+const HOLDER_SCAN = 256;
+
 const namedInstance = (o: RunOverride): string | undefined => (o.named?.source === 'instance' ? o.named.name.replace(/^instance:/, '') : undefined);
 
 /**
@@ -5442,7 +5445,11 @@ ${a.summary}` }],
     const ops: ('set_model' | 'set_effort')[] = [];
     if (set.model !== undefined || set.mode !== undefined || set.newContext !== undefined) ops.push('set_model');
     if (set.effort !== undefined) ops.push('set_effort');
-    for (const op of ops) if ((await this.policy.control({ sessionKey: key, op, origin })) !== 'allow') return refusal('forbidden', `${op} on ${key} is not allowed for ${origin.principal?.id ?? 'this caller'}`, { op });
+    // Who holds the session, for a non-owner's call only (the owner needs none; the scan reads the log).
+    const owners = this.ownerPrincipals();
+    const ownerCall = (origin.principal?.labels ?? []).includes(OWNER_LABEL) || (!!origin.principal && owners.includes(origin.principal.id));
+    const holder = ops.length && !ownerCall ? this.sessionHolder(key, owners) : undefined;
+    for (const op of ops) if ((await this.policy.control({ sessionKey: key, op, origin, ...(holder ? { holder } : {}) })) !== 'allow') return refusal('forbidden', `${op} on ${key} is not allowed for ${origin.principal?.id ?? 'this caller'}`, { op });
     let agent: AgentConfig;
     try {
       agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
@@ -5500,6 +5507,35 @@ ${a.summary}` }],
       if (err.code === undefined) throw e;
       return refusal(err.code, err.message, err.detail);
     }
+  }
+
+  /**
+   * Who holds a session (`ControlArgs.holder`, for `set_model` / `set_effort`): the one principal
+   * every turn in its log was started for (`turn.started.owner`), that created it
+   * (`PlaceRecord.creator`) or has had a turn there. Nobody when any turn was another's, had no
+   * owner, or was adopted without its start in the log, when the holder would be an owner, or when
+   * the log was trimmed (earlier turns are unknown). Read back from the head, stopping at the
+   * first turn that rules it out (the owner's chat: its latest owner turn).
+   */
+  private sessionHolder(key: string, owners: readonly string[]): string | undefined {
+    const log = this.hub.log;
+    if (log.floor(key) > 0) return undefined;
+    let holder = this.placeRecord(key)?.creator;
+    const adopted = new Set<string>();
+    for (let to = log.head(key); to > 0; to -= HOLDER_SCAN) {
+      const from = Math.max(0, to - HOLDER_SCAN);
+      const events = log.read(key, from, to - from).filter((e) => e.seq <= to);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const b = events[i]!.body;
+        if (b.t === 'turn.adopted') adopted.add(b.turnId);
+        else if (b.t === 'turn.started') {
+          adopted.delete(b.turnId);
+          if (b.owner === undefined || (holder !== undefined && b.owner !== holder)) return undefined;
+          holder = b.owner;
+        }
+      }
+    }
+    return adopted.size === 0 && holder !== undefined && !owners.includes(holder) ? holder : undefined;
   }
 
   /**
@@ -6354,7 +6390,9 @@ ${a.summary}` }],
       if (this.isOurSession(sessionKey)) return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
     }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
-    if (created) this.applyPlace(sessionKey, by !== undefined ? { ...plan!, place: { ...plan!.place, by } } : plan!, args.title, principal);
+    // Who created it is kept with its place (`PlaceRecord.creator`): it holds the session (`ControlArgs.holder`) while every turn there is its own.
+    const creator = origin.principal?.id;
+    if (created) this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
     const checked = plan ? plan.checked : prior?.unchecked !== true;
     let input: SessionCreateAnswer['input'];
     if (args.input) {
