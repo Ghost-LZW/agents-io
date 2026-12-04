@@ -105,6 +105,19 @@ CI 在干净的环境里照原样跑这段快速上手（`pnpm standalone:check`
 
 守护进程依次找 `--config <路径>`、`$AIO_CONFIG`（上面 export 过的话先 unset）、`./aio.config.json`。一个配置文件都没有时，它运行 Claude Code、不开通道。配置、命令行和宿主协议见[守护进程的 README](packages/daemon/README.md)（英文）。[`packages/daemon/aio.config.example.json`](packages/daemon/aio.config.example.json) 是更完整的例子，但不能原样运行：它的 `lark-bot` 通道要 `LARK_APP_ID` 和 `LARK_APP_SECRET`，`bridge` 通道要 `python3`，而且 `cwd` 是相对这个文件的路径。
 
+### 另一台机器：执行器
+
+会话的 agent 可以跑在另一台机器上（同事的笔记本、一台服务器），守护进程留在原处。在宿主上，
+`aio executor invite <名字>` 打印一个邀请链接；在另一台机器上，一条命令装好执行器并加入（不要
+Node.js，不要 sudo；macOS 和 Linux，x64 和 arm64）：
+
+```sh
+curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
+```
+
+之后在那台机器上都是 `aio exec …`（`aio exec run`、`aio exec status`、`aio exec --help`）。宿主一侧见
+[守护进程的 README](packages/daemon/README.md#executors-a-harness-on-another-machine-remote)（英文）。
+
 ### 测试
 
 ```sh

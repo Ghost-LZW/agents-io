@@ -107,6 +107,20 @@ Write your own `aio.config.json` with a real harness as the default, for example
 
 The daemon reads `--config <path>`, then `$AIO_CONFIG` (unset it if you exported it above), then `./aio.config.json`. With no config file at all it runs Claude Code with no channels. The [daemon's README](packages/daemon/README.md) covers the configuration, the CLI and the host protocol. [`packages/daemon/aio.config.example.json`](packages/daemon/aio.config.example.json) is a fuller example, but it does not run as is: its `lark-bot` channel needs `LARK_APP_ID` and `LARK_APP_SECRET`, and its `bridge` channel needs `python3` and a `cwd` that is relative to the file.
 
+### Another machine: the executor
+
+A session's agent can run on another machine (a teammate's laptop, a server) while the daemon stays
+where it is. On the host, `aio executor invite <name>` prints an invite link; on the other machine,
+one command installs the executor and joins (no Node.js, no sudo; macOS and Linux, x64 and arm64):
+
+```sh
+curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
+```
+
+After that, everything there is `aio exec …` (`aio exec run`, `aio exec status`, `aio exec --help`).
+The [daemon's README](packages/daemon/README.md#executors-a-harness-on-another-machine-remote) covers
+the host side.
+
 ### Tests
 
 ```sh

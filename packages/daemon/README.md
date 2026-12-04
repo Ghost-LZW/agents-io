@@ -698,10 +698,29 @@ never its sign-in, and sends nothing anywhere; following from the host comes lat
 (`docs/design/observe-only/`). A terminal started with another `CLAUDE_CONFIG_DIR` is seen when
 `aio exec observe` runs with the same one.
 
-On box-a everything is `aio exec <op> …` (`join`, `run`, `status`, `observe`; `aio exec --help`
-lists the options). A machine with only the executor needs no daemon package: install
-`@agents-io/executor` (or build `packages/executor` in a clone), then, only if no `aio` is on its
-`PATH` yet, make `aio` a link to the executor's program file, `dist/main.js`, in a directory on `PATH`:
+To install the executor on box-a and join in one go (no Node.js, no sudo; macOS and Linux, x64 and
+arm64), run there:
+
+```sh
+curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
+```
+
+On box-a everything is then `aio exec <op> …` (`join`, `run`, `status`, `observe`; `aio exec --help`
+lists the options). Running the line again updates the executor; restart `aio exec run` between turns
+(a turn in flight when it stops is settled ambiguous, never rerun).
+
+What the line does (`scripts/install-exec.sh`, attached to each `exec-v*` release with the binaries
+and `SHA256SUMS`; design: `docs/design/executor-packaging/`): it picks the build for the machine's
+OS and CPU, checks its sha256, writes `aio-exec` (one file: the executor with its Claude Code and
+Codex adapters and the bun runtime) to `~/.local/bin` (`AIO_EXEC_BIN_DIR`), and makes `aio` there a
+hard link to it, unless another `aio` is already on `PATH` (left alone; if it is the daemon's, its
+`aio exec` runs this executor only when no `@agents-io/executor` package is installed next to the
+daemon, which it would run first, and `~/.local/bin` is on `PATH`). `claude` and `codex` stay the
+machine's own installs and sign-ins.
+
+From source instead (developers; needs Node.js 24): install `@agents-io/executor` (or build
+`packages/executor` in a clone), then, only if no `aio` is on its `PATH` yet, make `aio` a link to
+the executor's program file, `dist/main.js`, in a directory on `PATH`:
 
 ```sh
 # from a clone (after pnpm install && pnpm build):
