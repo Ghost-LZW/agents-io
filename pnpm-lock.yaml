@@ -340,6 +340,31 @@ importers:
         specifier: workspace:*
         version: link:../testkit
 
+  packages/executor:
+    dependencies:
+      '@agents-io/harness-claude-code':
+        specifier: workspace:*
+        version: link:../../harness/claude-code
+      '@agents-io/harness-codex':
+        specifier: workspace:*
+        version: link:../../harness/codex
+      '@agents-io/harness-jsonl-bridge':
+        specifier: workspace:*
+        version: link:../../harness/jsonl-bridge
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
   packages/host-mcp:
     dependencies:
       '@agents-io/protocol':

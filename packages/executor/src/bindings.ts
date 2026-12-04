@@ -1,0 +1,705 @@
+import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
+import {
+  EXEC_ERRORS,
+  EXEC_LIMITS,
+  execError,
+  type ExecAck,
+  type ExecBye,
+  type ExecCmd,
+  type ExecError,
+  type ExecEv,
+  type ExecExecutorFrame,
+  type ExecHello,
+  type ExecHelloBinding,
+  type ExecInventoryEntry,
+  type ExecOpenCmd,
+  type ExecRack,
+  type ExecRes,
+  type ExecResume,
+  type ExecStartTurnCmd,
+  type ExecWelcome,
+  type HarnessEvent,
+  type HarnessOpenArgs,
+  type ProbeResult,
+} from '@agents-io/protocol';
+import type { ExecutorConfig, Instance } from './config.js';
+import { randomId } from './ids.js';
+import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord } from './journal.js';
+import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
+
+/*
+ * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
+ * commands applied at most once through the journal, the harness sessions behind them on
+ * `HarnessServer` (one per harness instance, the session key is the opaque `bid`), and their
+ * durable events numbered gaplessly per binding, journaled, then sent within the host's window.
+ * It knows no sockets: a link attaches, gets frames through `send`, and detaches when it drops; a
+ * drop never touches a session (§7.2).
+ */
+
+export const EXEC_IMPL_VERSION = '0.1.0';
+
+export type ExecLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
+
+/** What a link gives the host runtime. */
+export interface LinkPort {
+  send(frame: ExecExecutorFrame): void;
+  /** End the link (a protocol error, a stale host). */
+  close(code: number, reason: string): void;
+}
+
+/** Bodies that are control (class A, §6.1); other durable bodies are content (class B). */
+const CLASS_A = new Set(['session.bound', 'turn.started', 'turn.adopted', 'turn.completed', 'turn.delivery_added', 'input.consumed', 'request.opened', 'request.resolved', 'usage', 'notice']);
+
+const classOf = (e: HarnessEvent): EventClass => (CLASS_A.has(e.body.t) ? 'A' : 'B');
+
+class Timeout extends Error {}
+
+function bounded<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Timeout(`no answer in ${ms} ms`)), ms)))]).finally(() => clearTimeout(timer));
+}
+
+/** An adapter's error as a command error: its own code when it is one of ours, else `fallback`. */
+function adapterError(err: unknown, fallback: keyof typeof EXEC_ERRORS): ExecError {
+  const code = (err as { code?: unknown } | null)?.code;
+  const message = err instanceof Error ? err.message : String(err);
+  return typeof code === 'string' && code in EXEC_ERRORS ? execError(code as keyof typeof EXEC_ERRORS, message) : execError(fallback, message);
+}
+
+interface Served {
+  instance: string;
+  server: HarnessServer;
+  probe: Promise<ProbeResult>;
+}
+
+interface Live {
+  instance: string;
+  /** Turns asked to stop whose `turn.completed` has not come yet. */
+  interrupting: Set<string>;
+}
+
+export interface HostRuntimeOptions {
+  hostId: string;
+  journal: Journal;
+  config: ExecutorConfig;
+  log: ExecLog;
+  /** This process (`hello.instanceId`). */
+  instanceId?: string;
+  /** Tests: shorter adapter deadlines. */
+  adapterDeadlineMs?: { open: number; other: number };
+  busyHoldMs?: number;
+}
+
+export class HostRuntime {
+  readonly hostId: string;
+  readonly journal: Journal;
+  readonly instanceId: string;
+  private readonly cfg: ExecutorConfig;
+  private readonly log: ExecLog;
+  private readonly deadlines: { open: number; other: number };
+  private readonly busyHoldMs: number;
+  private readonly servers = new Map<string, Served>();
+  /** Bindings whose harness session is open in this process. */
+  private readonly live = new Map<string, Live>();
+  /** Per binding: its commands run one after another, in the order they came (the host sends them in `n` order). */
+  private readonly chains = new Map<string, Promise<void>>();
+  private readonly turnWaiters = new Map<string, Array<() => void>>();
+  /** Events of a binding whose open has not been answered yet: emitted once its `bind` record is written. */
+  private readonly opening = new Map<string, HarnessEvent[]>();
+  private inventoryCache: ExecInventoryEntry[] | undefined;
+
+  // The attached link and what it has been sent.
+  private link: LinkPort | undefined;
+  private synced = false;
+  private window: { events: number; bytes: number } = { ...EXEC_LIMITS.window };
+  /** Per binding: the highest `x` sent on this link. */
+  private readonly sentX = new Map<string, number>();
+  /** Per binding: the highest `x` known to be on disk. */
+  private readonly durableX = new Map<string, number>();
+  /** Per binding: the `lastX` `hello` reported; its resent commands wait until the replay reached it (§5.2). */
+  private readonly replayTo = new Map<string, number>();
+  private replayWaiters: Array<{ bid: string; done: () => void }> = [];
+  private readonly outQ: ExecExecutorFrame[] = [];
+  private flushScheduled = false;
+  private stopped = false;
+
+  constructor(o: HostRuntimeOptions) {
+    this.hostId = o.hostId;
+    this.journal = o.journal;
+    this.cfg = o.config;
+    this.log = o.log;
+    this.instanceId = o.instanceId ?? randomId('i');
+    this.deadlines = o.adapterDeadlineMs ?? EXEC_LIMITS.adapterDeadlineMs;
+    this.busyHoldMs = o.busyHoldMs ?? EXEC_LIMITS.busyHoldMs;
+    for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
+  }
+
+  /**
+   * At start after a crash or an upgrade (§7.2): the harness sessions died with the process, so
+   * every turn the journal shows started (an intent) and not ended gets `turn.completed ambiguous
+   * executor_restarted`, journaled as class A. Its binding is rebuilt with `resume` on the next
+   * command. Nothing is ever started again.
+   */
+  settleOrphans(): void {
+    for (const b of this.journal.bindings.values()) {
+      for (const t of b.turns.values()) {
+        if (t.state !== 'intent' && t.state !== 'accepted' && t.state !== 'running') continue;
+        if (t.inst === this.instanceId) continue;
+        this.emit(b, {
+          ts: Date.now(),
+          turnId: t.turnId,
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: {
+            t: 'turn.completed',
+            turnId: t.turnId,
+            status: 'ambiguous',
+            error: { code: 'executor_restarted', retryable: false, message: 'the executor restarted while this turn was running; it may have done part of the work; it is not rerun' },
+          },
+        });
+      }
+    }
+    this.flushNow();
+  }
+
+  // ---- link lifecycle -----------------------------------------------------
+
+  /** A link authenticated: `welcome` is the first frame. Answers whether to go on (and sends `hello`), or a `bye`. */
+  async welcome(link: LinkPort, w: ExecWelcome): Promise<boolean> {
+    if (w.hostId !== this.hostId) {
+      this.log('error', `the host at this address is ${w.hostId}, not ${this.hostId} that this machine joined; check the url in the executor config`);
+      link.close(4400, 'wrong host');
+      return false;
+    }
+    if (w.hostEpoch < this.journal.seenEpoch) {
+      const bye: ExecBye = { t: 'bye', reason: 'stale_host_epoch', seen: this.journal.seenEpoch };
+      link.send(bye);
+      link.close(1000, 'stale_host_epoch');
+      return false;
+    }
+    if (w.hostEpoch > this.journal.seenEpoch) this.journal.append({ k: 'epoch', he: w.hostEpoch }, true);
+    this.link = link;
+    this.synced = false;
+    this.window = { ...w.limits.window };
+    this.sentX.clear();
+    this.replayTo.clear();
+    link.send(await this.hello());
+    return true;
+  }
+
+  /** The link dropped. Sessions go on; their events go to the journal and wait (§7.2). */
+  detach(link: LinkPort): void {
+    if (this.link !== link) return;
+    this.link = undefined;
+    this.synced = false;
+    this.outQ.length = 0;
+    // Commands waiting for a replay on this link run when the next link's replay catches up.
+  }
+
+  /** `resume` (§5.2): store `syncN` first, trim to the host's cursors, close what it no longer has, then replay. */
+  async resume(r: ExecResume): Promise<void> {
+    this.journal.append({ k: 'sync', syncN: r.syncN }, true);
+    for (const [bid, verdict] of Object.entries(r.bindings)) {
+      if (verdict !== 'close' || !this.journal.bindings.has(bid)) continue;
+      await this.closeLive(bid, 'the host no longer has this session');
+      this.journal.append({ k: 'forget', bid }, true);
+      this.sentX.delete(bid);
+      this.durableX.delete(bid);
+    }
+    for (const b of this.journal.bindings.values()) {
+      const acked = r.acks[b.bid] ?? 0;
+      if (acked > b.ackX) this.journal.append({ k: 'ack', bid: b.bid, x: acked });
+      if (acked > b.lastX) {
+        // The host has more of this binding than the journal (it was rolled back): new events continue above the host's.
+        this.log('warn', `binding ${b.bid}: the host has events up to ${acked}, this journal only to ${b.lastX}`);
+        b.lastX = acked;
+      }
+      if (acked < b.ackX) this.log('warn', `binding ${b.bid}: the host asks for events from ${acked + 1}, already trimmed to ${b.ackX}`);
+      this.sentX.set(b.bid, Math.max(acked, b.ackX));
+      const rack = r.racks[b.bid];
+      if (rack !== undefined && rack > b.rackN) this.journal.append({ k: 'rack', bid: b.bid, n: rack });
+    }
+    this.synced = true;
+    this.pump();
+  }
+
+  ack(a: ExecAck): void {
+    for (const [bid, x] of Object.entries(a.a)) {
+      const b = this.journal.bindings.get(bid);
+      if (b && x > b.ackX) this.journal.append({ k: 'ack', bid, x: Math.min(x, b.lastX) });
+    }
+    this.pump();
+  }
+
+  rack(r: ExecRack): void {
+    for (const [bid, n] of Object.entries(r.r)) {
+      const b = this.journal.bindings.get(bid);
+      if (b && n > b.rackN) this.journal.append({ k: 'rack', bid, n });
+    }
+  }
+
+  /** A host command: answered through the link once its result is journaled and fsynced. */
+  command(c: ExecCmd): void {
+    const prev = this.chains.get(c.bid) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.replayed(c.bid))
+      .then(() => this.run(c))
+      .then((res) => this.answer(res))
+      .catch((err: unknown) => this.log('error', `command ${c.cid}: ${err instanceof Error ? err.stack : String(err)}`));
+    this.chains.set(c.bid, next);
+  }
+
+  /** A command that failed its schema: answered, never journaled. */
+  badCommand(cid: string, message: string): void {
+    this.answer({ t: 'res', cid, ok: false, error: execError('bad_command', message) });
+  }
+
+  /** Stop: close every session (their turns end; the next start settles any left open). */
+  async stop(): Promise<void> {
+    await Promise.all([...this.servers.values()].map((s) => s.server.stop().catch(() => undefined)));
+    // What the sessions said as they closed is journaled; anything later is not.
+    await new Promise((r) => setImmediate(r));
+    this.stopped = true;
+    this.flushNow();
+  }
+
+  // ---- hello --------------------------------------------------------------
+
+  async hello(): Promise<ExecHello> {
+    const bindings: ExecHelloBinding[] = [...this.journal.bindings.values()].map((b) => {
+      this.replayTo.set(b.bid, b.lastX);
+      return {
+        bid: b.bid,
+        esid: b.esid,
+        gen: b.gen,
+        lastX: b.lastX,
+        ackX: b.ackX,
+        he: b.he,
+        ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
+        floorN: b.floorN,
+        maxN: b.maxN,
+        // Open turns, and those whose result the host has not recorded yet (`rack`): the rest it knows, so `hello` stays small.
+        turns: [...b.turns.values()].filter((t) => t.n > b.floorN && (isOpen(t) || t.n > b.rackN)).map((t) => ({ turnId: t.turnId, n: t.n, state: Journal.helloState(t, this.instanceId) })),
+      };
+    });
+    return {
+      t: 'hello',
+      jid: this.journal.jid,
+      instanceId: this.instanceId,
+      syncN: this.journal.syncN,
+      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [] },
+      inventory: await this.inventory(),
+      defaults: { cwd: this.cfg.defaultCwd },
+      buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
+      bindings,
+    };
+  }
+
+  /** What the config offers, probed once per process; an instance that cannot start is left out (and logged). */
+  private async inventory(): Promise<ExecInventoryEntry[]> {
+    if (this.inventoryCache) return this.inventoryCache;
+    const out: ExecInventoryEntry[] = [];
+    let complete = true;
+    for (const inst of this.cfg.instances.values()) {
+      if (inst.unavailable) {
+        this.log('warn', `harness ${inst.name} is not offered: ${inst.unavailable}`);
+        continue;
+      }
+      try {
+        const p = await this.served(inst).probe;
+        out.push({ name: inst.name, kind: inst.kind, version: p.version, mode: 'drive', caps: p.caps, declares: p.declares ?? {}, methods: p.methods ?? [] });
+      } catch (err) {
+        complete = false;
+        this.log('warn', `harness ${inst.name} is not offered: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (complete) this.inventoryCache = out;
+    return out;
+  }
+
+  // ---- commands -----------------------------------------------------------
+
+  private async run(c: ExecCmd): Promise<ExecRes | undefined> {
+    const b = this.journal.bindings.get(c.bid);
+    // (1) A result already journaled answers every copy of the command (§5.3).
+    const stored = b?.results.get(c.cid);
+    if (stored) return { t: 'res', cid: c.cid, ok: stored.ok, ...(stored.ok ? { value: stored.value } : { error: stored.error! }), replayed: true };
+    if (c.he < this.journal.seenEpoch) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_host_epoch', `host epoch ${c.he} is older than ${this.journal.seenEpoch}`) };
+    if (b) {
+      // An intent with no result: an earlier process's, or this one's whose result could not be
+      // journaled (a binding's commands run one at a time, so a copy never overlaps its first run).
+      // It may have run; never again.
+      const orphan = [...b.turns.values()].find((t) => t.cid === c.cid);
+      if (orphan) return this.result(b, c, c.op === 'startTurn' ? { ok: true, value: { state: 'unknown' } } : { ok: false, error: execError('unknown', 'this command was started before and its result is not known; it is not run again') });
+      if (c.n <= b.floorN) return this.result(b, c, { ok: false, error: execError('unknown', `command ${c.n} is below this journal's floor ${b.floorN}`) });
+    }
+    switch (c.op) {
+      case 'open':
+        return this.open(c, b);
+      case 'startTurn':
+        return this.startTurn(c, b);
+      case 'interrupt': {
+        if (!b) return { t: 'res', cid: c.cid, ok: true, value: { state: 'not_running' } };
+        const live = this.live.get(b.bid);
+        const t = b.turns.get(c.turnId);
+        if (!live || !t || (t.state !== 'accepted' && t.state !== 'running' && t.state !== 'intent')) return this.result(b, c, { ok: true, value: { state: 'not_running' } });
+        live.interrupting.add(c.turnId);
+        try {
+          await bounded(this.dispatch(live.instance, { type: 'interrupt', sessionKey: b.bid, turnId: c.turnId }), this.deadlines.other);
+        } catch (err) {
+          this.log('warn', `interrupt ${c.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return this.result(b, c, { ok: true, value: { state: 'interrupting' } });
+      }
+      case 'close': {
+        if (!b) return { t: 'res', cid: c.cid, ok: true };
+        await this.closeLive(b.bid, c.reason);
+        return this.result(b, c, { ok: true });
+      }
+    }
+  }
+
+  private async open(c: ExecOpenCmd, b: BindingState | undefined): Promise<ExecRes> {
+    const fail = (error: ExecError) => (b ? this.result(b, c, { ok: false, error }) : ({ t: 'res', cid: c.cid, ok: false, error } as ExecRes));
+    if (b && c.gen < b.gen) return fail(execError('stale_gen', `generation ${c.gen} is older than ${b.gen}`));
+    const plan = planOpen(c, this.cfg);
+    if (!plan.ok) return fail(plan.error);
+    const live = b && this.live.get(b.bid);
+    // The live compute binding, named by its esid: rebind it to the new generation (§5.3).
+    if (b && live && c.esid === b.esid && live.instance === plan.value.instance.name) {
+      this.journal.append({ k: 'gen', bid: b.bid, gen: c.gen, he: c.he });
+      return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}) } });
+    }
+    if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
+    if (!live && this.live.size >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
+    const opened = await this.openSession(c.bid, c.gen, plan.value.instance, plan.value.args);
+    if (!opened.ok) return fail(opened.error);
+    const esid = randomId('e');
+    this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
+    const nb = this.journal.bindings.get(c.bid)!;
+    if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
+    if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
+    this.opened(nb);
+    return this.result(nb, c, { ok: true, value: { esid, mode: b ? 'rebuilt' : 'opened', ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) } });
+  }
+
+  /** Open the binding's harness session (replacing any older one of the bid), bounded by the open deadline. */
+  private async openSession(
+    bid: string,
+    gen: number,
+    instance: Instance,
+    args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
+  ): Promise<{ ok: true; nativeId?: string } | { ok: false; error: ExecError }> {
+    const old = this.live.get(bid);
+    if (old && old.instance !== instance.name) await this.closeLive(bid, 'reopened on another harness');
+    this.live.delete(bid);
+    const request = { type: 'open', sessionKey: bid, generation: gen, ...args } as HarnessServerRequest;
+    this.opening.set(bid, []);
+    try {
+      const value = (await bounded(this.dispatch(instance.name, request, instance), this.deadlines.open)) as { nativeId?: string };
+      this.live.set(bid, { instance: instance.name, interrupting: new Set() });
+      return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}) };
+    } catch (err) {
+      this.opening.delete(bid);
+      if (err instanceof Timeout) {
+        // Whatever it opens late is closed, so nothing runs that the host does not know of.
+        void this.dispatch(instance.name, { type: 'close', sessionKey: bid, reason: 'open timed out' }).catch(() => undefined);
+        return { ok: false, error: execError('start_failed', `the harness did not open within ${this.deadlines.open} ms`) };
+      }
+      return { ok: false, error: adapterError(err, 'start_failed') };
+    }
+  }
+
+  /** `startTurn` in the order of §5.3: stored answer, checks, busy, intent (fsync), the harness call, the result. */
+  private async startTurn(c: ExecStartTurnCmd, b: BindingState | undefined): Promise<ExecRes> {
+    if (!b) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_binding', `no binding ${c.bid} on this machine; open it first`) };
+    if (c.esid !== undefined && c.esid !== b.esid) return this.result(b, c, { ok: false, error: execError('stale_binding', `the binding's harness session is ${b.esid}, not ${c.esid}`) });
+    if (c.gen < b.gen) return this.result(b, c, { ok: false, error: execError('stale_gen', `generation ${c.gen} is older than ${b.gen}`) });
+    const inst = instanceOf(this.cfg, b.harness);
+    if (!inst.ok) return this.result(b, c, { ok: false, error: inst.error });
+    const refused = refusedField(c, inst.value);
+    if (refused) return this.result(b, c, { ok: false, error: refused });
+    const run = c.run ? runFor(c.run, inst.value) : undefined;
+
+    // (3) One turn at a time: a turn still ending is waited for (bounded), a running one is `busy`.
+    const running = [...b.turns.values()].find((t) => t.turnId !== c.turnId && isOpen(t));
+    if (running) {
+      const live = this.live.get(b.bid);
+      if (!live?.interrupting.has(running.turnId) || !(await this.turnEnds(b.bid, running.turnId, this.busyHoldMs)))
+        return this.result(b, c, { ok: false, error: execError('busy', `turn ${running.turnId} is still running on this binding`) });
+    }
+
+    // A binding whose harness is not open in this process (the executor restarted, or it timed out) is rebuilt with `resume` first.
+    if (!this.live.has(b.bid)) {
+      const rebuilt = await this.rebuild(b, c.he);
+      if (!rebuilt.ok) return this.result(b, c, { ok: false, error: rebuilt.error });
+    }
+    const live = this.live.get(b.bid)!;
+
+    // (4) The intent is on disk before the harness hears of the turn: a crash after this point can never lead to a second run.
+    this.journal.append({ k: 'intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
+    // (5) The harness call, bounded.
+    try {
+      await bounded(this.dispatch(live.instance, { type: 'startTurn', sessionKey: b.bid, turnId: c.turnId, inputs: c.inputs, ...(run ? { run } : {}) }), this.deadlines.other);
+    } catch (err) {
+      if (err instanceof Timeout) {
+        // Past the deadline the outcome is unknown (§5.3): the session is closed and rebuilt on the next command.
+        this.log('warn', `turn ${c.turnId}: the harness did not accept it within ${this.deadlines.other} ms; outcome unknown`);
+        await this.closeLive(b.bid, 'adapter timeout');
+        this.emit(b, {
+          ts: Date.now(),
+          turnId: c.turnId,
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: { t: 'turn.completed', turnId: c.turnId, status: 'ambiguous', error: { code: 'adapter_timeout', retryable: false, message: 'the harness did not answer in time; it may have started this turn; it is not rerun' } },
+        });
+        return this.result(b, c, { ok: true, value: { state: 'unknown' } });
+      }
+      return this.result(b, c, { ok: false, error: adapterError(err, 'start_failed') });
+    }
+    // (6) Journaled, then answered.
+    return this.result(b, c, { ok: true, value: { state: 'accepted' } });
+  }
+
+  /** Reopen a binding's harness from what its last `open` asked for, resuming its native session. */
+  private async rebuild(b: BindingState, he: number): Promise<{ ok: true } | { ok: false; error: ExecError }> {
+    const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
+    const plan = planOpen(body, this.cfg);
+    if (!plan.ok) return plan;
+    if (this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    const opened = await this.openSession(b.bid, b.gen, plan.value.instance, plan.value.args);
+    if (!opened.ok) return opened;
+    const esid = randomId('e');
+    const nativeId = opened.nativeId ?? b.nativeId;
+    this.journal.append({ k: 'bind', bid: b.bid, esid, gen: b.gen, he: Math.max(b.he, he), harness: b.harness, open: b.open, ...(nativeId !== undefined ? { nativeId } : {}) });
+    // The new compute binding is announced before any event of it (§5.3); every `ev` carries its esid too.
+    if (nativeId !== undefined) this.emit(b, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId } });
+    this.opened(b);
+    return { ok: true };
+  }
+
+  /** What the session said while it opened (a `turn.adopted`), now under its binding's new esid. */
+  private opened(b: BindingState): void {
+    const held = this.opening.get(b.bid) ?? [];
+    this.opening.delete(b.bid);
+    for (const ev of held) this.onEvent(this.live.get(b.bid)?.instance ?? b.harness, b.bid, ev);
+  }
+
+  /**
+   * Close a binding's harness session on the host's word (or to replace it). A turn it leaves open
+   * ends here with a `turn` record (no event: the host closed the session and settles its own
+   * turns), so the binding is not `busy` when it is opened again.
+   */
+  private async closeLive(bid: string, reason: string): Promise<void> {
+    const live = this.live.get(bid);
+    if (!live) return;
+    this.live.delete(bid);
+    try {
+      await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: bid, reason }), this.deadlines.other);
+    } catch (err) {
+      this.log('warn', `close ${bid}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const b = this.journal.bindings.get(bid);
+    if (b) for (const t of b.turns.values()) if (isOpen(t)) this.journal.append({ k: 'turn', bid, turnId: t.turnId, state: 'lost' });
+  }
+
+  /** Journal a command's result (fsynced at the next flush, before it is sent) and make the answer. */
+  private result(b: BindingState, c: ExecCmd, r: { ok: true; value?: unknown } | { ok: false; error: ExecError }): ExecRes {
+    const rec: JournalRecord = r.ok
+      ? { k: 'res', bid: b.bid, cid: c.cid, n: c.n, ok: true, ...(r.value !== undefined ? { value: r.value } : {}) }
+      : { k: 'res', bid: b.bid, cid: c.cid, n: c.n, ok: false, error: r.error };
+    this.journal.append(rec);
+    return r.ok ? { t: 'res', cid: c.cid, ok: true, ...(r.value !== undefined ? { value: r.value } : {}) } : { t: 'res', cid: c.cid, ok: false, error: r.error };
+  }
+
+  private answer(res: ExecRes | undefined): void {
+    if (!res || !this.link) return;
+    this.outQ.push(res);
+    this.scheduleFlush();
+  }
+
+  // ---- harness servers and their events -----------------------------------
+
+  private served(inst: Instance): Served {
+    let s = this.servers.get(inst.name);
+    if (s) return s;
+    const server = new HarnessServer(inst.adapter(this.log), {
+      event: (key, _gen, ev) => this.onEvent(inst.name, key, ev),
+      nativeId: (key, nativeId) => {
+        // While a binding opens, its native id comes with the open's answer (the `bind` record).
+        const b = this.journal.bindings.get(key);
+        if (b && !this.opening.has(key) && b.nativeId !== nativeId) this.journal.append({ k: 'native', bid: key, nativeId });
+      },
+      closed: (key) => this.onClosed(inst.name, key),
+      log: (level, msg, data) => this.log(level, `${inst.name}: ${msg}`, data),
+      fatal: (err) => this.log('error', `${inst.name}: the harness could not be made: ${err instanceof Error ? err.message : String(err)}`),
+    });
+    const probe = bounded(server.dispatch({ type: 'probe' }) as Promise<ProbeResult>, this.deadlines.open);
+    probe.catch(() => this.servers.delete(inst.name));
+    s = { instance: inst.name, server, probe };
+    this.servers.set(inst.name, s);
+    return s;
+  }
+
+  private async dispatch(instanceName: string, req: HarnessServerRequest, inst?: Instance): Promise<unknown> {
+    const i = inst ?? this.cfg.instances.get(instanceName);
+    if (!i) throw Object.assign(new Error(`no harness ${instanceName}`), { code: 'harness_unknown' });
+    const s = this.served(i);
+    await s.probe;
+    return s.server.dispatch(req);
+  }
+
+  private onEvent(instance: string, bid: string, ev: HarnessEvent): void {
+    if (this.stopped) return;
+    const held = this.opening.get(bid);
+    if (held) return void held.push(ev);
+    const b = this.journal.bindings.get(bid);
+    if (!b) return;
+    const live = this.live.get(bid);
+    if (live && live.instance !== instance) return;
+    // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
+    if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
+    if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
+    this.emit(b, ev);
+    if (ev.body.t === 'turn.completed') this.wake(bid);
+  }
+
+  /**
+   * The harness session ended by itself (it crashed, or exited): a turn it leaves open ends
+   * `ambiguous harness_closed` (it may have done part of the work), then its last durable event
+   * says the session is gone (`closed`), and the next command rebuilds it.
+   */
+  private onClosed(instance: string, bid: string): void {
+    const b = this.journal.bindings.get(bid);
+    if (!b || this.live.get(bid)?.instance !== instance) return;
+    this.live.delete(bid);
+    for (const t of [...b.turns.values()].filter(isOpen)) {
+      this.emit(b, {
+        ts: Date.now(),
+        turnId: t.turnId,
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'harness_closed', retryable: false, message: 'the harness on this machine exited while this turn ran; it may have done part of the work; it is not rerun' } },
+      });
+    }
+    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the harness session on this machine ended' } }, { reason: 'harness exited' });
+    this.wake(bid);
+  }
+
+  /** Number, journal and queue one durable event of a binding (sent after the next fsync). */
+  private emit(b: BindingState, e: HarnessEvent, closed?: { reason: string }): void {
+    this.journal.append({ k: 'ev', bid: b.bid, esid: b.esid, gen: b.gen, x: b.lastX + 1, cls: classOf(e), e, ...(closed ? { closed } : {}) });
+    this.scheduleFlush();
+  }
+
+  // ---- sending ------------------------------------------------------------
+
+  private scheduleFlush(): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    setImmediate(() => this.flushNow());
+  }
+
+  /** fsync what was appended, then send: durable events (within the window), then the answers, in order. */
+  private flushNow(): void {
+    this.flushScheduled = false;
+    this.journal.sync();
+    for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
+    this.pump();
+    const link = this.link;
+    const q = this.outQ.splice(0);
+    if (link) for (const f of q) link.send(f);
+  }
+
+  /** Send journaled, fsynced events above what this link has sent, binding by binding, while the window allows. */
+  private pump(): void {
+    const link = this.link;
+    if (!link || !this.synced) return;
+    let inflightEvents = 0;
+    let inflightBytes = 0;
+    for (const b of this.journal.bindings.values()) {
+      const sent = this.sentX.get(b.bid) ?? b.ackX;
+      for (const e of b.events) {
+        if (e.x > sent) break;
+        inflightEvents += 1;
+        inflightBytes += eventBytes(e);
+      }
+    }
+    for (const b of this.journal.bindings.values()) {
+      let sent = this.sentX.get(b.bid) ?? b.ackX;
+      const durable = this.durableX.get(b.bid) ?? 0;
+      for (const e of b.events) {
+        if (e.x <= sent) continue;
+        if (e.x > durable) break;
+        const bytes = eventBytes(e);
+        if (inflightEvents >= this.window.events || (inflightBytes + bytes > this.window.bytes && inflightEvents > 0)) break;
+        link.send(evFrame(e));
+        sent = e.x;
+        inflightEvents += 1;
+        inflightBytes += bytes;
+      }
+      this.sentX.set(b.bid, sent);
+    }
+    this.checkReplays();
+  }
+
+  /** Resolves when this link's replay of the binding reached the `lastX` its `hello` reported (§5.2). */
+  private replayed(bid: string): Promise<void> {
+    if (this.replayCaughtUp(bid)) return Promise.resolve();
+    return new Promise((done) => this.replayWaiters.push({ bid, done }));
+  }
+
+  private replayCaughtUp(bid: string): boolean {
+    if (!this.synced) return false;
+    const to = this.replayTo.get(bid);
+    return to === undefined || (this.sentX.get(bid) ?? 0) >= to;
+  }
+
+  private checkReplays(): void {
+    if (!this.replayWaiters.length) return;
+    const waiting = this.replayWaiters;
+    this.replayWaiters = [];
+    for (const w of waiting) {
+      if (this.replayCaughtUp(w.bid) || !this.journal.bindings.has(w.bid)) w.done();
+      else this.replayWaiters.push(w);
+    }
+  }
+
+  private turnEnds(bid: string, turnId: string, ms: number): Promise<boolean> {
+    const ended = () => {
+      const t = this.journal.bindings.get(bid)?.turns.get(turnId);
+      return !t || t.state === 'completed' || t.state === 'lost';
+    };
+    if (ended()) return Promise.resolve(true);
+    return new Promise((done) => {
+      const timer = setTimeout(() => finish(), ms);
+      const finish = () => {
+        if (!ended() && Date.now() < deadline) return void this.waitTurn(bid, finish);
+        clearTimeout(timer);
+        done(ended());
+      };
+      const deadline = Date.now() + ms;
+      this.waitTurn(bid, finish);
+    });
+  }
+
+  private waitTurn(bid: string, cb: () => void): void {
+    const list = this.turnWaiters.get(bid) ?? [];
+    list.push(cb);
+    this.turnWaiters.set(bid, list);
+  }
+
+  private wake(bid: string): void {
+    const list = this.turnWaiters.get(bid);
+    if (!list) return;
+    this.turnWaiters.delete(bid);
+    for (const cb of list) cb();
+  }
+}
+
+function evFrame(e: EvRecord): ExecEv {
+  return { t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: e.e, ...(e.closed ? { closed: e.closed } : {}) };
+}

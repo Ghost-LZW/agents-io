@@ -1,0 +1,292 @@
+import { closeSync, fsyncSync, ftruncateSync, openSync, readdirSync, readFileSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { ensurePrivateDir, type ExecError, type ExecTurnState, type HarnessEvent } from '@agents-io/protocol';
+import { randomId } from './ids.js';
+import type { OpenBody } from './open-args.js';
+
+/*
+ * The executor's journal for one host (docs/design/host-executor §6.5): append-only JSONL segments
+ * `seg-<n>.jsonl`, plain so another implementation reads the same files. It holds what at-most-once
+ * and replay need, and nothing else: the binding records, every intent (fsynced before the harness
+ * is called), every command result until the host's `rack` covers it, every durable event until the
+ * host's `ack` covers it, the last `syncN` and the highest `hostEpoch` seen. At start the segments
+ * are scanned to rebuild that state; a record cut short by a crash is dropped.
+ *
+ * Records (`k`): `jid`, `bind`, `gen` (a rebind), `native`, `ev`, `intent`, `res`, `turn` (a turn
+ * ended here without an event: its session was closed by the host), `ack` and `rack` (hints: the
+ * authoritative values come with `resume`), `sync`, `epoch`, `forget`.
+ *
+ * Not yet (later steps of §12.3): compaction (segments are never deleted, so `floorN` stays 0),
+ * the byte bounds and the overflow order of §6.5, `child` records.
+ */
+
+/** Event classes (§6.1): A is never dropped and is fsynced before it is sent; B is fsynced (batched) before it is sent. Ephemeral events never reach the journal. */
+export type EventClass = 'A' | 'B';
+
+export type JournalRecord =
+  | { k: 'jid'; jid: string; at: number }
+  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string }
+  | { k: 'gen'; bid: string; gen: number; he: number }
+  | { k: 'native'; bid: string; nativeId: string }
+  | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string } }
+  | { k: 'intent'; bid: string; cid: string; n: number; turnId: string; inst: string }
+  | { k: 'res'; bid: string; cid: string; n: number; ok: boolean; value?: unknown; error?: ExecError }
+  | { k: 'ack'; bid: string; x: number }
+  | { k: 'rack'; bid: string; n: number }
+  | { k: 'turn'; bid: string; turnId: string; state: 'lost' }
+  | { k: 'sync'; syncN: number }
+  | { k: 'epoch'; he: number }
+  | { k: 'forget'; bid: string };
+
+export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
+export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
+
+/** What the journal knows of one turn. `intent`: journaled, no answer yet. */
+export interface TurnRecord {
+  turnId: string;
+  cid: string;
+  n: number;
+  /** The process (`instanceId`) that journaled the intent. */
+  inst: string;
+  state: 'intent' | 'accepted' | 'running' | 'completed' | 'lost';
+}
+
+export interface BindingState {
+  bid: string;
+  esid: string;
+  gen: number;
+  he: number;
+  harness: string;
+  open: OpenBody;
+  nativeId?: string;
+  /** The highest event sequence journaled. */
+  lastX: number;
+  /** Every event at or below it is in the host's log (the last `ack` seen). */
+  ackX: number;
+  /** Every result at or below it is recorded on the host (the last `rack` seen). */
+  rackN: number;
+  /** Results at or below it were compacted (never, yet). */
+  floorN: number;
+  /** The highest command number journaled. */
+  maxN: number;
+  /** Durable events not yet acked, in `x` order. */
+  events: EvRecord[];
+  /** Command results by `cid`. */
+  results: Map<string, ResRecord>;
+  turns: Map<string, TurnRecord>;
+}
+
+const SEGMENT_MAX = 16 * 1024 * 1024;
+const UNKNOWN_CODES = new Set(['executor_restarted', 'adapter_timeout', 'executor_reset']);
+
+export class Journal {
+  readonly bindings = new Map<string, BindingState>();
+  jid = '';
+  syncN = 0;
+  /** The highest `hostEpoch` this journal has seen; lower ones are refused (§4.4). */
+  seenEpoch = 0;
+  private fd = -1;
+  private seg = 0;
+  private size = 0;
+  private dirty = false;
+
+  private constructor(private readonly dir: string) {}
+
+  /** Open (or create) the journal in `dir`: scan every segment, drop a torn last record, append from there. */
+  static open(dir: string): Journal {
+    ensurePrivateDir(dir, 'journal directory');
+    const j = new Journal(dir);
+    const segs = readdirSync(dir)
+      .map((n) => /^seg-(\d+)\.jsonl$/.exec(n))
+      .filter((m): m is RegExpExecArray => m !== null)
+      .map((m) => Number(m[1]))
+      .sort((a, b) => a - b);
+    for (const n of segs) {
+      const path = j.segPath(n);
+      const text = readFileSync(path, 'utf8');
+      const end = text.lastIndexOf('\n') + 1;
+      for (const line of text.slice(0, end).split('\n')) {
+        if (!line) continue;
+        let rec: JournalRecord;
+        try {
+          rec = JSON.parse(line) as JournalRecord;
+        } catch {
+          continue;
+        }
+        j.apply(rec);
+      }
+      if (n === segs[segs.length - 1]) {
+        j.seg = n;
+        j.fd = openSync(path, 'r+');
+        // A record a crash cut short is dropped, so the next one starts on its own line.
+        if (end < Buffer.byteLength(text)) {
+          const keep = Buffer.byteLength(text.slice(0, end));
+          ftruncateSync(j.fd, keep);
+          fsyncSync(j.fd);
+        }
+        j.size = Buffer.byteLength(text.slice(0, end));
+      }
+    }
+    if (j.fd < 0) j.rotate();
+    if (!j.jid) j.append({ k: 'jid', jid: randomId('j'), at: Date.now() }, true);
+    return j;
+  }
+
+  /** Append a record; `sync` fsyncs before returning (an intent: before the harness is called). */
+  append(rec: JournalRecord, sync = false): void {
+    const line = Buffer.from(JSON.stringify(rec) + '\n');
+    if (this.size + line.length > SEGMENT_MAX && this.size > 0) {
+      this.sync();
+      this.rotate();
+    }
+    writeSync(this.fd, line, 0, line.length, this.size);
+    this.size += line.length;
+    this.dirty = true;
+    this.apply(rec);
+    if (sync) this.sync();
+  }
+
+  /** Make every appended record durable. */
+  sync(): void {
+    if (!this.dirty) return;
+    fsyncSync(this.fd);
+    this.dirty = false;
+  }
+
+  close(): void {
+    if (this.fd < 0) return;
+    this.sync();
+    closeSync(this.fd);
+    this.fd = -1;
+  }
+
+  /** Bytes of durable events not yet acked, over every binding (`hello.buffer`). */
+  unackedBytes(): number {
+    let n = 0;
+    for (const b of this.bindings.values()) for (const e of b.events) n += eventBytes(e);
+    return n;
+  }
+
+  /** A turn's state as `hello` reports it: `intent` splits by whether this process wrote it (§5.2). */
+  static helloState(t: TurnRecord, inst: string): ExecTurnState {
+    if (t.state === 'intent') return t.inst === inst ? 'intent-inflight' : 'intent-orphaned';
+    return t.state;
+  }
+
+  private segPath(n: number): string {
+    return join(this.dir, `seg-${String(n).padStart(6, '0')}.jsonl`);
+  }
+
+  private rotate(): void {
+    if (this.fd >= 0) closeSync(this.fd);
+    this.seg += 1;
+    this.fd = openSync(this.segPath(this.seg), 'wx', 0o600);
+    this.size = 0;
+    // The new name is durable before anything relies on it.
+    const dfd = openSync(this.dir, 'r');
+    try {
+      fsyncSync(dfd);
+    } catch {
+      // Some filesystems refuse fsync on a directory.
+    } finally {
+      closeSync(dfd);
+    }
+  }
+
+  /** The one reducer: scan and append both go through it, so the state is the same either way. */
+  private apply(rec: JournalRecord): void {
+    switch (rec.k) {
+      case 'jid':
+        this.jid ||= rec.jid;
+        return;
+      case 'sync':
+        this.syncN = Math.max(this.syncN, rec.syncN);
+        return;
+      case 'epoch':
+        this.seenEpoch = Math.max(this.seenEpoch, rec.he);
+        return;
+      case 'bind': {
+        const b = this.bindings.get(rec.bid);
+        if (b) {
+          Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });
+          if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
+        } else
+          this.bindings.set(rec.bid, {
+            bid: rec.bid,
+            esid: rec.esid,
+            gen: rec.gen,
+            he: rec.he,
+            harness: rec.harness,
+            open: rec.open,
+            ...(rec.nativeId !== undefined ? { nativeId: rec.nativeId } : {}),
+            lastX: 0,
+            ackX: 0,
+            rackN: 0,
+            floorN: 0,
+            maxN: 0,
+            events: [],
+            results: new Map(),
+            turns: new Map(),
+          });
+        return;
+      }
+      case 'forget':
+        this.bindings.delete(rec.bid);
+        return;
+    }
+    const b = this.bindings.get(rec.bid);
+    if (!b) return;
+    switch (rec.k) {
+      case 'gen':
+        b.gen = rec.gen;
+        b.he = rec.he;
+        return;
+      case 'native':
+        b.nativeId = rec.nativeId;
+        return;
+      case 'ev': {
+        b.lastX = Math.max(b.lastX, rec.x);
+        if (rec.x > b.ackX) b.events.push(rec);
+        const body = rec.e.body;
+        if (body.t === 'turn.started' || body.t === 'turn.adopted') {
+          const t = b.turns.get(body.turnId);
+          if (t && t.state !== 'completed' && t.state !== 'lost') t.state = 'running';
+        } else if (body.t === 'turn.completed') {
+          const t = b.turns.get(body.turnId);
+          if (t) t.state = body.status === 'ambiguous' && UNKNOWN_CODES.has(body.error?.code ?? '') ? 'lost' : 'completed';
+        }
+        return;
+      }
+      case 'intent':
+        b.maxN = Math.max(b.maxN, rec.n);
+        b.turns.set(rec.turnId, { turnId: rec.turnId, cid: rec.cid, n: rec.n, inst: rec.inst, state: 'intent' });
+        return;
+      case 'res': {
+        b.maxN = Math.max(b.maxN, rec.n);
+        b.results.set(rec.cid, rec);
+        const t = [...b.turns.values()].find((x) => x.cid === rec.cid);
+        if (t && t.state === 'intent') t.state = rec.ok && (rec.value as { state?: string } | undefined)?.state === 'accepted' ? 'accepted' : rec.ok ? 'lost' : 'completed';
+        return;
+      }
+      case 'ack':
+        if (rec.x > b.ackX) {
+          b.ackX = rec.x;
+          b.events = b.events.filter((e) => e.x > rec.x);
+        }
+        return;
+      case 'rack':
+        b.rackN = Math.max(b.rackN, rec.n);
+        return;
+      case 'turn': {
+        const t = b.turns.get(rec.turnId);
+        if (t && isOpen(t)) t.state = rec.state;
+        return;
+      }
+    }
+  }
+}
+
+/** A turn the journal shows started and not ended. */
+export const isOpen = (t: TurnRecord): boolean => t.state === 'intent' || t.state === 'accepted' || t.state === 'running';
+
+export const eventBytes = (e: EvRecord): number => JSON.stringify(e.e).length;

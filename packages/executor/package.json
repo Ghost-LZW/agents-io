@@ -1,0 +1,18 @@
+{
+  "name": "@agents-io/executor",
+  "version": "0.1.0",
+  "description": "aio-exec: drives harnesses on one machine for a session host that runs elsewhere (docs/design/host-executor)",
+  "type": "module",
+  "bin": { "aio-exec": "./dist/main.js" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/harness-claude-code": "workspace:*",
+    "@agents-io/harness-codex": "workspace:*",
+    "@agents-io/harness-jsonl-bridge": "workspace:*",
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": { "@types/ws": "^8.18.2" }
+}
