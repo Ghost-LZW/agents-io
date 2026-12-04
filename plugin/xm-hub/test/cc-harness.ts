@@ -292,10 +292,12 @@ async function approval(t: CcTurn, text: string): Promise<void> {
   const arg = text.slice(text.indexOf(' ') + 1).trim();
   const tool = write ? 'Write' : 'Bash';
   const path = `/work/${arg}`;
-  const input = write ? { file_path: path, content: 'Rivers run.\n' } : { command: arg, description: 'Run what was asked' };
-  const inputPreview = write ? `${arg}\n+Rivers run.` : `${arg}\n# Run what was asked`;
-  say(t, write ? 'I will write the file.' : 'I will run it.');
   const itemId = t.toolId();
+  // Claude Code words a new description for every call, even of the same command.
+  const description = `Run what was asked (${itemId})`;
+  const input = write ? { file_path: path, content: 'Rivers run.\n' } : { command: arg, description };
+  const inputPreview = write ? `${arg}\n+Rivers run.` : `${arg}\n# ${description}`;
+  say(t, write ? 'I will write the file.' : 'I will run it.');
   const item = { itemId, type: write ? ('file_change' as const) : ('command' as const), title: `${tool}: ${write ? path : arg}`, status: 'running' as const, inputSummary: write ? path : arg };
   t.emit({ t: 'item.started', item }, { itemId });
   const requestId = randomUUID();

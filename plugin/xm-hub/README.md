@@ -122,7 +122,8 @@ label and is none of the owners):
   settings file on disk, or a mode that stops asking about every edit; Codex an amendment to its
   exec policy). The plugin keeps the "always" itself, in memory: the same call asked again in the
   same session is allowed without asking (`request.resolved` by `auto`). The same call is, for
-  Claude Code, the same tool with exactly the same input (a shell command the same wherever the
+  Claude Code, the same tool with exactly the same input (for a shell command, the model's prose
+  `description` aside: it words one anew for every call; and the same command wherever the
   shell's directory is by then: a `cd` earlier in the session moves it), and for Codex the same
   command in the same directory (and network host). It holds for every hub user of the session:
   it is allowed before anyone is asked. Each "always" kept, and each request it allows, is a line

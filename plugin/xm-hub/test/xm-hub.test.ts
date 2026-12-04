@@ -97,6 +97,8 @@ describe('xm hub provider: a chat from a hub client', () => {
 
     expect(await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'hello xm', mode: 'queue' })).toEqual({ inputId: 'm-1' });
     await hub.got(A, 'turn.completed');
+    // The session's idle state is its own frame, after the turn's end.
+    await hub.got(A, 'session.state', 2);
     const events = hub.session(A);
     // The two deltas the harness streamed together go out as one (held for a moment, `PassingWindow`).
     expect(types(events).filter((t, i, all) => t !== 'text.delta' || all[i - 1] !== 'text.delta')).toEqual(['input.admitted', 'turn.started', 'session.state', 'headline', 'text.delta', 'text.snapshot', 'turn.completed', 'session.state']);

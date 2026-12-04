@@ -102,11 +102,19 @@ describe('xm hub provider: with a Claude Code shaped harness', () => {
     await hub.got(A, 'turn.completed', 2);
   });
 
-  it('what a call is: Claude Code\'s tool and exact input (keys in any order), Codex\'s command, directory and network host (not the ids of the turn); nothing else, and never a question', () => {
+  it('what a call is: Claude Code\'s tool and exact input but a shell command\'s prose description (keys in any order), Codex\'s command, directory and network host (not the ids of the turn); nothing else, and never a question', () => {
     const req = (kind: BodyOf<'request.opened'>['kind'], allowedDecisions = ['allow_once', 'allow_session', 'deny']): BodyOf<'request.opened'> => ({ t: 'request.opened', requestId: 'r', kind, title: 't', risk: {}, allowedDecisions, allowAlways: true, defaultDeny: false });
     const cc = callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test', description: 'Test' } })!;
     expect(cc).toEqual({ id: expect.any(String), tool: 'Bash' });
     expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { description: 'Test', command: 'make test' }, suggestions: [] })!.id).toBe(cc.id);
+    // The model words each call's description anew (a real run: "Create a.txt", then "Create a.txt again"): not part of the call.
+    expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test', description: 'Test again' } })!.id).toBe(cc.id);
+    expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test' } })!.id).toBe(cc.id);
+    expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test', description: 'Test', run_in_background: true } })!.id).not.toBe(cc.id);
+    expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test', description: 'Test', dangerouslyDisableSandbox: true } })!.id).not.toBe(cc.id);
+    // Only a shell call's description is prose: an MCP tool's may be what it writes.
+    const mcp = (d: string) => callOf(req('tool_approval'), { toolName: 'mcp__tracker__create_issue', input: { title: 'X', description: d } })!.id;
+    expect(mcp('one')).not.toBe(mcp('two'));
     expect(callOf(req('tool_approval'), { toolName: 'Bash', input: { command: 'make test ', description: 'Test' } })!.id).not.toBe(cc.id);
     expect(callOf(req('file_change'), { toolName: 'Bash', input: { command: 'make test', description: 'Test' } })!.id).not.toBe(cc.id);
     const codex = (params: Record<string, unknown>) => ({ method: 'item/commandExecution/requestApproval', params: { threadId: 'th', turnId: 'tu', itemId: 'i1', startedAtMs: 1, environmentId: null, kind: 'exec', command: 'make test', cwd: '/w', ...params } });

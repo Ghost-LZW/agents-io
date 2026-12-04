@@ -7,7 +7,7 @@ import type { BodyOf, KernelContext } from '@agents-io/protocol';
  * `allowSessionAs: "allow_once"`: a client's `allow_session` reaches the harness as a plain allow,
  * so none of the harness's own suggestions is applied (Claude Code offers a rule for a settings
  * file on disk, or a mode that stops asking about every edit). What the client meant is kept here
- * instead: the same call (the same tool with exactly the same input) asked again in the same
+ * instead: the same call (the same tool with the same input) asked again in the same
  * session is allowed without asking.
  *
  * In memory only, per session and per harness binding (the log's `generation`): forgotten when the
@@ -18,7 +18,7 @@ import type { BodyOf, KernelContext } from '@agents-io/protocol';
  * (Claude Code's shell keeps the directory a `cd` moved it to), as the CLI's own rules have it.
  *
  * What the harness says the call is: Claude Code its tool and exact input (`native.toolName`,
- * `native.input`); Codex a command approval's command, directory and network host. Anything else is
+ * `native.input`; a shell command's prose `description` aside); Codex a command approval's command, directory and network host. Anything else is
  * never remembered: "always" is then allow once.
  */
 
@@ -44,13 +44,27 @@ function canonical(v: unknown): unknown {
 
 const CODEX_COMMAND = 'item/commandExecution/requestApproval';
 
+/**
+ * Fields of a shell call that say why, not what: Claude Code's model writes a new `description` for
+ * every call of the same command ("Create a.txt", then "Create a.txt again"), and it never changes
+ * what runs. Only for these tools: another tool's `description` (an MCP tool's) may be what it
+ * writes. Nothing else is left out (a timeout, the background flag, the sandbox switch stay).
+ */
+const PROSE_FIELDS: Record<string, ReadonlySet<string>> = {
+  Bash: new Set(['description']),
+  PowerShell: new Set(['description']),
+};
+
 /** The tool and its input as the harness gives them with the request (`native`), or undefined. */
 function toolOf(native: unknown): { tool: string; input: object } | undefined {
   if (!native || typeof native !== 'object') return undefined;
   const n = native as { toolName?: unknown; input?: unknown; method?: unknown; params?: unknown };
   // Claude Code: `{ toolName, input, suggestions, … }`.
   if (typeof n.toolName === 'string' && n.toolName) {
-    return n.input && typeof n.input === 'object' && !Array.isArray(n.input) ? { tool: n.toolName, input: n.input } : undefined;
+    if (!n.input || typeof n.input !== 'object' || Array.isArray(n.input)) return undefined;
+    const prose = PROSE_FIELDS[n.toolName];
+    const input = prose ? Object.fromEntries(Object.entries(n.input).filter(([k]) => !prose.has(k))) : n.input;
+    return { tool: n.toolName, input };
   }
   // Codex: the JSON-RPC request. A command: what runs, where, and the network host it asks for (not the ids of this turn).
   if (n.method === CODEX_COMMAND && n.params && typeof n.params === 'object') {

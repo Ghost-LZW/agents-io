@@ -29,7 +29,7 @@ describe('xm hub provider: what a Claude Code turn sends a hub client', () => {
       title: 'Bash: rm -rf build',
       risk: { writes: true, elevated: true },
       // What is approved, as the adapter writes it for a person: the command whole and what it says it does.
-      inputPreview: 'rm -rf build\n# Run what was asked',
+      inputPreview: expect.stringMatching(/^rm -rf build\n# Run what was asked \(/),
       allowedDecisions: ['allow_once', 'allow_session', 'deny'],
       allowAlways: true,
       defaultDeny: false,
