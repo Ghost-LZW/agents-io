@@ -290,8 +290,8 @@ describe('config', () => {
     const { backends: _none, ...plain } = resolve({});
     const { backends, ...withBackends } = resolve({ backends: { alpha: { note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }] }, 'beta.2_x-y': { history: true } } });
     expect(backends).toEqual({
-      alpha: { id: 'alpha', note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }], history: false },
-      'beta.2_x-y': { id: 'beta.2_x-y', routes: [], history: true },
+      alpha: { id: 'alpha', note: 'mine', routes: [{ channel: 'fake', account: 'default', conversationId: 'c1' }], history: false, scopes: false, overview: false },
+      'beta.2_x-y': { id: 'beta.2_x-y', routes: [], history: true, scopes: false, overview: false },
     });
     expect({ ...withBackends, timeZone: '' }).toEqual({ ...plain, timeZone: '' });
 
