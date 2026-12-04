@@ -2,7 +2,7 @@ import { createServer, type Socket } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { cleanups, until } from './helpers.js';
-import { A, B, FakeXmHub, TOKEN, chat, done, settle, status, timing, types, world } from './xm-hub-helpers.js';
+import { A, B, FakeXmHub, TOKEN, chat, done, log, settle, status, timing, types, world } from './xm-hub-helpers.js';
 
 /*
  * The xm hub provider's connection and subscriptions as clients and the hub come and go (the
@@ -179,7 +179,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
     expect(Date.now() - t0).toBeLessThan(1000);
   });
 
-  it('an event larger than one frame of the hub is not sent (the size counted in bytes, not characters): the connection stays, and the rest of the turn still comes', async () => {
+  it('an event larger than one frame of the hub (the size counted in bytes, not characters) goes out shortened under its own seq, never skipped: the connection stays, and the rest of the turn still comes', async () => {
     const { w, hub, lines } = await world();
     const local = await w.client();
     await local.input('S1', 'short');
@@ -190,7 +190,14 @@ describe('xm hub provider: clients and the connection come and go', () => {
     await done(w, 'S1', 2);
     await until(() => hub.session(A).filter((e) => e.body.t === 'turn.completed').length === 2);
     expect(lines.some((l) => l.includes('over the hub\'s frame limit; not sent'))).toBe(true);
-    expect(hub.session(A).filter((e) => e.body.t === 'input.admitted')).toHaveLength(1);
+    // The message is there, its text cut short, at the seq the log has it: the client's chat and head stay the log's.
+    const inputs = hub.session(A).filter((e) => e.body.t === 'input.admitted');
+    expect(inputs).toHaveLength(2);
+    const big = inputs[1]!.body.input as { content: { text: string }[] };
+    expect(big.content[0]!.text.endsWith('…[truncated]')).toBe(true);
+    expect(big.content[0]!.text.length).toBeLessThan(300_000);
+    expect(inputs[1]!.seq).toBe(log(w, 'S1').findLast((e) => e.body.t === 'input.admitted')!.seq);
+    expect(String(hub.session(A).findLast((e) => e.body.t === 'text.snapshot')!.body.text)).toMatch(/^echo: \u4e2d+…\[truncated\]$/);
     // The stand-in hub closes a connection that sends more than 4 MiB, as the hub does: it did not.
     expect(hub.hellos).toHaveLength(1);
     expect(status(w).connected).toBe(true);

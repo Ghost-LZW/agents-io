@@ -109,8 +109,28 @@ label and is none of the owners):
   chat channel) answers `forbidden` (CT-1).
 - `session.resolve` answers a request only when its resolver names the settings' principal
   (RQ-1); with `approvals: true` that is every approval of a turn started from the hub alone. A
-  request asked of someone else is still shown, with no decision to choose (`allowedDecisions: []`),
-  and an answer to it is refused `not_eligible`.
+  request asked of someone else is still shown, with no decision to choose (`allowedDecisions: []`)
+  and without its `inputPreview`, and an answer to it is refused `not_eligible`.
+- A request the hub's clients may answer carries what it approves as the harness writes it
+  (`inputPreview`): Claude Code's is the command whole, a write's path and the head of what it
+  writes, an edit's old and new text, an MCP tool's arguments (each up to about 4 KiB), or a plan
+  (up to 32 KiB). Whatever secret is in a command or in a file being written is in it, and every
+  holder of a client token reads it.
+- "Always allow" (`allow_session`) from a hub client never becomes a rule of the harness's own.
+  The resolver the hub's clients answer says `allowSessionAs: "allow_once"`, so the harness is
+  told a plain allow and applies none of its own suggestions (Claude Code offers a rule for a
+  settings file on disk, or a mode that stops asking about every edit; Codex an amendment to its
+  exec policy). The plugin keeps the "always" itself, in memory: the same call asked again in the
+  same session is allowed without asking (`request.resolved` by `auto`). The same call is, for
+  Claude Code, the same tool with exactly the same input (a shell command the same wherever the
+  shell's directory is by then: a `cd` earlier in the session moves it), and for Codex the same
+  command in the same directory (and network host). It holds for every hub user of the session:
+  it is allowed before anyone is asked. Each "always" kept, and each request it allows, is a line
+  in the daemon's log (session, request id, tool). It is forgotten, which is also how it is taken
+  back, when the daemon or the plugin restarts and when the session's harness session is opened
+  anew (a reset, another harness, a terminal taking it over). A request whose harness does not
+  say what it runs is allowed once. The request's `resolver.note` says which of the two "always"
+  means.
 
 Give out the hub's client tokens with that in mind, and keep `scopes` as narrow as the use needs.
 
@@ -147,12 +167,28 @@ the seq of the durable event before it), and most bodies pass through. What is l
   specs (working directories, instructions), resolvers (only a human resolver's `note` is kept),
   usage reports, harness-native suggestions and decisions. A body is rebuilt from a fixed list of
   fields, so a field added to the session protocol later is not sent until it is added there.
+- A denial's message: not in `request.resolved` (only `{ kind: "deny" }`), and not as the result
+  of the step it declined (a `declined` item carries no `result`; the harness hands the message to
+  the model as that result). The model may still repeat it in its own answer, which is sent.
+- `text.delta` of the main answer and its reasoning only: not a subagent's own text (an event
+  with `parentItemId`), nor a command's output stream.
 - Bodies sent: `session.state`, `input.admitted` (text; other content as a placeholder such as
   `[image name]`), `input.rejected`, `input.cancelled`, `turn.started`, `turn.adopted`,
   `turn.completed`, `text.delta`, `text.snapshot` (the answer's), `item.started`,
-  `item.completed`, `item.progress`, `plan.updated`, `headline`, `request.opened`,
-  `request.resolved` (the decision's kind; a question's answers unless the question is secret),
-  `notice`, `model.fallback`.
+  `item.completed`, `item.progress`, `plan.updated`, `headline`, `request.opened` (with its
+  `inputPreview` only when a hub client may answer it: section 2), `request.resolved` (the
+  decision's kind; a question's answers unless the question is secret), `notice`,
+  `model.fallback`. Not `diff.updated` (a turn's files and their line counts).
+- Live `text.delta` and `item.progress` are held for about 60 ms and go out together: consecutive
+  deltas of one turn and stream as one (their text joined, the seq of the last), of a step's
+  progress only the latest. Any other event sends what is held first, so the order is the log's
+  and a passing event still carries the seq of the durable event before it.
+- An event over the hub's frame limit is not skipped: it goes out under its own seq with its text
+  cut short (the first 256 Ki characters, then `…[truncated]`) and what it means kept: an answer's
+  or a message's text, a turn's error message, a request's title and `inputPreview`, a step's
+  title, summary and result preview, a progress line, a headline, a notice. One that is still too
+  large, or that its text does not make large (a plan of many steps, a question's options), goes
+  out as `notice { code: "too_large" }`. Either is a line in the daemon's log.
 - A turn whose answer waits for a host's exit check (U20, INVARIANTS DL-7) reaches the hub only once
   it is past the check; a held one never does. The plugin reads every session through the kernel's
   gate for a reader outside the daemon (`KernelContext.subscribeExternal`), never the raw log.
@@ -169,13 +205,13 @@ waiting for good).
 
 | Method | What the daemon does |
 | --- | --- |
-| `sessions.list` | The sessions in scope, latest activity first: `{ id, title?, state, head }`. `title` is a topic's title, or the one given to `session.create`. The same value goes out on the `sessions` stream when a turn starts or ends, a session is created, or the connection is new. |
+| `sessions.list` | The sessions in scope, latest activity first: `{ id, title?, state, head }`. `title` is a topic's title, the one given to `session.create`, or for a session created without one the first line (at most 40 characters) of the first message from the hub the session takes once it has none: a command (`/…`) names nothing, and a message the session took and later dropped (cancelled, rejected) still named it. `head` is the session log's last seq, which may be past the last event a client is ever sent. The same value goes out on the `sessions` stream when what a client shows of it (`id`, `title`, `state`) changes: a turn starts or ends, a session is created, a client writes, the connection is new, and, for sessions nobody subscribes to, within about 2 s of a change of state (while connected, the listed sessions' logs are looked at every 2 s for one; the whole list, which reads every session's log, only then and every 60 s, for sessions new meanwhile). A change of `head` alone is not announced. |
 | `session.create {title?}` | A new session with `agent`; `forbidden` without one. It is the only way a session is made from the hub: a key nobody was given (whatever it looks like) answers `not_found` to every other method. |
-| `session.subscribe {session, fromSeq?}` | Answers `{ head }`, then sends the durable events after `fromSeq` (at most the last `replayMaxEvents`), then live ones, to the asking client only. Subscribing again replaces the client's subscription to that session. |
+| `session.subscribe {session, fromSeq?}` | Answers `{ head }`, then sends the durable events after `fromSeq` (at most the last `replayMaxEvents`), then live ones, to the asking client only. `head` is the seq of the last event the replay sends (nothing to send: `fromSeq`, at most the log's head): the log may hold more after it that no client is sent, and nothing waits for them. When the replay was cut to `replayMaxEvents`, the answer also has `from` (the seq of the last event left out) and `truncated: true`: what the client may read in (`fromSeq`, `from`] is not sent; a client that does not know these fields draws the chat from `from` on. Subscribing again replaces the client's subscription to that session. |
 | `session.unsubscribe {session}` | Ends it. A `gone` frame ends all of a client's; a dropped hub connection ends everyone's. |
 | `session.input {session, inputId, text, mode?}` | Queues the text (`mode`: `queue`, `steer`, `interrupt`). Answers `{ inputId }`. |
 | `session.interrupt {session}` | Stops the running turn if the hub started it; nothing running is not an error. |
-| `session.resolve {session, requestId, decision}` | `allow_once`, `allow_session`, `deny` (with `message`), or `answer` with `answers` for a question. |
+| `session.resolve {session, requestId, decision}` | `allow_once`, `allow_session` (kept by the plugin for the session, never by the harness: section 2), `deny` (with `message`), or `answer` with `answers` for a question. |
 
 Errors carry a `code`: `invalid`, `not_found`, `forbidden`, `denied` (a host's `external` callout,
 the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rate_limited`,
@@ -187,7 +223,9 @@ the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rat
   the token is not a provider's is logged as an error.
 - When the connection drops, every subscription ends and the daemon dials again: after `minMs`,
   then twice as long each time up to `maxMs`; a connection that held for 30 s starts over from
-  `minMs`. Clients subscribe again from the seq they have, so nothing is lost or drawn twice.
+  `minMs`. Clients subscribe again from the seq they have, and nothing is drawn twice. Nothing is
+  lost unless more than `replayMaxEvents` events came meanwhile: then the answer says so (`from`,
+  `truncated`, section 4), and the events before `from` are not sent.
 - A hub that is away, or one that answers 401, never fails the daemon's start: it is logged once
   per distinct failure and retried (a rejected token every `maxMs`).
 - The daemon pings the hub every 30 s, as xm's own peers do. A hub that does not answer within 15 s
@@ -196,7 +234,8 @@ the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rat
   in 20 s, a connection with no `welcome` in 10 s, and a hub that stops reading (16 MB unsent).
   Status and the feature list say `connected` only between a `welcome` and that.
 - A frame over the hub's size limit (4 MiB, counted in bytes) is not sent (logged): the hub would
-  close the connection for it. A request whose answer is that large is answered `too_large`.
+  close the connection for it. A session event that large goes out shortened under its own seq
+  (section 3); a request whose answer is that large is answered `too_large`.
 - A replay goes out in bursts of 50 events with a short pause. The hub keeps at most 1024 frames
   for a client that is slow to read and drops the client past that, and a provider cannot see that
   queue: the default `replayMaxEvents` (500) stays under it whatever the client's speed. A larger
@@ -215,8 +254,8 @@ Only `@agents-io/protocol` (types), through the `KernelContext` its `setup` is g
 | Open a session, queue an input, interrupt, resolve | `lanes.open` / `input` / `command`, as a peer origin |
 | The input's routing record (`aio explain`) | `router.record` |
 | The host's say on a write | `host.heldBy` / `answers` / `external` (`endpoint`: the module's id) |
-| Approvals asked of the hub's clients | `ModuleHooks.resolver` |
-| Announce the session list after a turn | `ModuleHooks.onTurnCompleted` |
+| Approvals asked of the hub's clients, and the calls they allowed "always" (from the request and its `native`; the harness binding from the log's `generation`) | `ModuleHooks.resolver`, `events` / `head` |
+| Announce the session list after a turn, and when an unsubscribed session's state changes (its head, then the events since) | `ModuleHooks.onTurnCompleted`, `head` / `events` |
 | Titles and the keys `session.create` gave out, across restarts | `records` |
 | Status, feature, log | `ModuleInstance.status` / `features`, `log` |
 

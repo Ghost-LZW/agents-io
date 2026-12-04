@@ -3,6 +3,8 @@ import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type { BodyOf, ContentBlock, InputRecord, KernelContext, KernelExternalSubscription, ModuleManifest, ModuleResolveContext, Origin, Resolver, SessionEvent, TurnContext } from '@agents-io/protocol';
 import { CLIENT, ENDPOINT, OWN_PREFIX, PeerRefusal, RateWindow, VIA, checkText, hostAllows, isLoopback, mayInput, mayRead, newOwnSession, peerOrigin, resolveHubPeer, type HubPeer } from './peer.js';
 import { toXmEvent, type XmSessionEvent } from './projection.js';
+import { HubAlways, alwaysNote, callOf } from './always.js';
+import { PassingWindow } from './passing.js';
 
 /*
  * The xm hub provider (north): this daemon's sessions as an xm provider. xm is a thin multi-client
@@ -49,9 +51,15 @@ const ISSUED_MAX = 500;
  * often the hub is asked whether it is there, and how long it has to answer (as xm's own peers do);
  * `closeWaitMs`: how long a goodbye waits for the hub's; `stableMs`: a connection that lasted this
  * long was a good one (the next retry starts from the shortest wait again); `maxBufferedBytes`:
- * unsent bytes at which the hub is taken as not reading.
+ * unsent bytes at which the hub is taken as not reading; `passingMs`: how long a subscription's
+ * live text deltas and progress are held to go out together (`PassingWindow`; 0: each at once);
+ * `listEveryMs`: how often, while connected, the listed sessions' logs are looked at for a change
+ * of state no client subscribes to (`watch`); `listAllEveryMs`: how often the whole list is read
+ * again anyway (a session new meanwhile).
  */
-export const xmHubTiming = { dialMs: 20_000, helloMs: 10_000, pingEveryMs: 30_000, pingWaitMs: 15_000, closeWaitMs: 2_000, stableMs: 30_000, maxBufferedBytes: 16 * 1024 * 1024 };
+export const xmHubTiming = { dialMs: 20_000, helloMs: 10_000, pingEveryMs: 30_000, pingWaitMs: 15_000, closeWaitMs: 2_000, stableMs: 30_000, maxBufferedBytes: 16 * 1024 * 1024, passingMs: 60, listEveryMs: 2_000, listAllEveryMs: 60_000 };
+/** The events that change a session's `state` in the list (the log's fold). */
+const STATE_EVENTS = new Set(['session.state', 'turn.started', 'turn.adopted', 'turn.completed']);
 /** How long after a change the session list is announced (changes close together are one announcement). */
 const ANNOUNCE_DELAY_MS = 200;
 /** The id of an input an xm client sent, in the session's log: the client's own id after this prefix. */
@@ -175,10 +183,11 @@ export const xmHubModule: ModuleManifest<XmHubConfig> = {
   setup: (kernel, cfg) => {
     let link: XmHubLink | undefined;
     const principal = cfg.client.principal.id;
+    const always = new HubAlways(kernel);
     return {
       start: async () => {
         if (kernel.host.isToken(cfg.client.token)) throw new Error('token: its variable holds the host token; give the hub provider a token of its own');
-        link = new XmHubLink(kernel, cfg);
+        link = new XmHubLink(kernel, cfg, always);
         link.start();
       },
       features: () => (link?.connected ? [FEATURE] : []),
@@ -188,16 +197,23 @@ export const xmHubModule: ModuleManifest<XmHubConfig> = {
         ...(cfg.approvals
           ? {
               // The hub's clients are asked the requests of the turns they alone started (never a bypass turn's: the policy allows those).
-              resolver: (ctx: TurnContext): Resolver | undefined => {
+              resolver: (ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown): Resolver | undefined => {
                 if (ctx.run.profile === 'bypass' || !ctx.inputs.length) return undefined;
                 if (!ctx.inputs.every((i) => i.origin.kind === 'peer' && i.origin.adapter === ENDPOINT && i.origin.principal?.id === principal)) return undefined;
-                return { kind: 'human', principals: [principal], routes: [] };
+                // A call a client allowed "always" in this session is not asked again (`always.ts`).
+                const call = req ? callOf(req, native) : undefined;
+                if (call && req && always.allows(ctx.sessionKey, req.requestId, call)) return { kind: 'auto', decision: { kind: 'allow_once' } };
+                if (call && req) always.asking(ctx.sessionKey, req.requestId, call);
+                // "Always" is the plugin's to keep: the harness gets a plain allow, never a rule of its own to write.
+                const note = req?.allowedDecisions.includes('allow_session') ? { note: alwaysNote(call) } : {};
+                return { kind: 'human', principals: [principal], routes: [], allowSessionAs: 'allow_once', ...note };
               },
             }
           : {}),
       },
       stop: async () => {
         await link?.stop();
+        always.clear();
       },
     };
   },
@@ -289,12 +305,18 @@ export class XmHubLink {
   constructor(
     private readonly k: KernelContext,
     private readonly cfg: XmHubConfig,
+    always?: HubAlways,
   ) {
-    this.provider = new XmProvider(k, cfg, {
-      connected: () => this.connected,
-      event: (to, stream, data) => this.send({ type: 'event', ...(to !== undefined ? { to } : {}), stream, data }),
-      drained: () => this.drained(),
-    });
+    this.provider = new XmProvider(
+      k,
+      cfg,
+      {
+        connected: () => this.connected,
+        event: (to, stream, data) => this.send({ type: 'event', ...(to !== undefined ? { to } : {}), stream, data }),
+        drained: () => this.drained(),
+      },
+      always,
+    );
   }
 
   get connected(): boolean {
@@ -537,6 +559,12 @@ export class XmProvider {
   private readonly subs = new Map<string, Map<string, Subscription>>();
   private readonly inputs = new RateWindow();
   private announceTimer: NodeJS.Timeout | undefined;
+  /** Looks at the listed sessions now and then while connected (`watch`). */
+  private listTimer: NodeJS.Timeout | undefined;
+  /** The sessions of the list last read, and the seq each log was looked at up to (`watch`). */
+  private watched = new Map<string, number>();
+  /** When the whole list was last read for an announcement. */
+  private listedAt = 0;
   private announced = '';
   /** Session key and request id → the ids of the request's secret questions. */
   private readonly secrets = new Map<string, ReadonlySet<string>>();
@@ -545,6 +573,8 @@ export class XmProvider {
     private readonly k: KernelContext,
     private readonly cfg: XmHubConfig,
     private readonly out: { connected(): boolean; event(to: string | undefined, stream: string, data: unknown): 'sent' | 'too_large' | 'closed'; drained(): Promise<void> },
+    /** The calls the hub's clients allowed "always" (`always.ts`); none: an answer `allow_session` is kept nowhere. */
+    private readonly always?: HubAlways,
   ) {
     this.c = cfg.client;
     this.origin = peerOrigin(this.c);
@@ -565,17 +595,30 @@ export class XmProvider {
     }
     if (from === undefined) {
       if (this.announceTimer) clearTimeout(this.announceTimer);
+      clearInterval(this.listTimer);
       this.announceTimer = undefined;
+      this.listTimer = undefined;
       this.announced = '';
+      this.watched.clear();
     }
   }
 
   /**
    * The session list may have changed: tell every client, unless it reads the same as the last one
    * told (`force`: tell them anyway, the connection is new).
+   *
+   * Besides the changes this side sees (a turn ends, a session is created, a client's input, an
+   * event of a subscribed session), a session nobody subscribes to changes too (a turn started
+   * from a chat channel, a request waiting on someone), and a client's list shows it: `watch`.
    */
   touch(force = false): void {
-    if (force) this.announced = '';
+    if (force) {
+      this.announced = '';
+      if (!this.listTimer) {
+        this.listTimer = setInterval(() => this.watch(), xmHubTiming.listEveryMs);
+        this.listTimer.unref();
+      }
+    }
     // Nobody to tell while the hub is away (the list is told anew when it is back).
     if (this.announceTimer || !this.out.connected()) return;
     this.announceTimer = setTimeout(() => {
@@ -587,11 +630,36 @@ export class XmProvider {
       } catch {
         return; // The daemon is stopping.
       }
-      const text = JSON.stringify(sessions);
+      this.watched = new Map(sessions.map((s) => [s.id, s.head ?? 0]));
+      this.listedAt = Date.now();
+      // What a client shows of the list; not `head`, which moves with every event a session logs (most of them never sent).
+      const text = JSON.stringify(sessions.map((s) => [s.id, s.title ?? null, s.state ?? null]));
       if (text === this.announced) return;
       if (this.out.event(undefined, 'sessions', { sessions }) === 'sent') this.announced = text;
     }, ANNOUNCE_DELAY_MS);
     this.announceTimer.unref();
+  }
+
+  /**
+   * Every `listEveryMs` while connected: has a session of the list last read changed its state? The
+   * daemon's list reads every session's whole log, so it is not read on a timer: each listed
+   * session's head is looked at (cheap), and only the events logged since it was last looked at
+   * (`session.state`, a turn starting or ending: what a client's list shows). The list is read and
+   * announced again when one did, and every `listAllEveryMs` anyway, for sessions new since.
+   */
+  private watch(): void {
+    if (this.announceTimer || !this.out.connected()) return;
+    if (Date.now() - this.listedAt >= xmHubTiming.listAllEveryMs) return this.touch();
+    try {
+      for (const [key, seen] of this.watched) {
+        const head = this.k.head(key);
+        if (head === seen) continue;
+        this.watched.set(key, head);
+        if (head < seen || this.k.events(key, seen).some((e) => STATE_EVENTS.has(e.body.t))) return this.touch();
+      }
+    } catch {
+      // The daemon is stopping.
+    }
   }
 
   /**
@@ -659,15 +727,27 @@ export class XmProvider {
     const s = newOwnSession(this.c);
     await this.open(s.key, s.agent);
     const title = (p.title as string | undefined)?.trim().slice(0, 200);
-    if (title) {
-      // The newest 500: a session that never got a message is gone at the next start, and its title with it then.
-      const known = Object.entries(this.titles()).filter(([key]) => this.k.sessions.known(key));
-      this.k.records.set('titles', JSON.stringify(Object.fromEntries([...known, [s.key, title]].slice(-500))));
-    }
+    if (title) this.setTitle(s.key, title);
     // Remembered as issued here: only such a session is opened again once the daemon no longer runs it.
     this.k.records.set('issued', JSON.stringify([...this.issued(), s.key].slice(-ISSUED_MAX)));
     this.touch();
     return { session: s.key };
+  }
+
+  private setTitle(key: string, title: string): void {
+    // The newest 500: a session that never got a message is gone at the next start, and its title with it then.
+    const known = Object.entries(this.titles()).filter(([k]) => k !== key && this.k.sessions.known(k));
+    this.k.records.set('titles', JSON.stringify(Object.fromEntries([...known, [key, title]].slice(-500))));
+  }
+
+  /**
+   * A session the hub created without a title is named after its first message (its first line,
+   * short, as the daemon names a topic): a client's list would show only its key otherwise.
+   */
+  private autoTitle(key: string, text: string): void {
+    if (!key.startsWith(OWN_PREFIX) || this.titles()[key] !== undefined) return;
+    const title = titleFrom(text);
+    if (title) this.setTitle(key, title);
   }
 
   /** The keys `session.create` gave out (the newest `ISSUED_MAX`). */
@@ -713,7 +793,16 @@ export class XmProvider {
 
   // ---- subscriptions -------------------------------------------------------------------------
 
-  private subscribe(from: string, p: Record<string, unknown>): { head: number } {
+  /**
+   * `head`: the seq of the last event the replay sends (none sent: `fromSeq`, at most the log's
+   * head). Not the log's head: the log holds events no client is sent (a harness's own, after the
+   * last one shown), and a client that waited for that seq would wait for good. Events that come
+   * live carry the seq of the log as ever, so a passing one may carry a seq above it.
+   * `from` and `truncated: true` (only then): the replay was cut to the last `replayMaxEvents`;
+   * what the client may read in (`fromSeq`, `from`] is not sent. A client that ignores them draws
+   * the chat from `from` on, as before.
+   */
+  private subscribe(from: string, p: Record<string, unknown>): { head: number; from?: number; truncated?: true } {
     const { key } = this.session(p, 'session.subscribe', 'read');
     const fromSeq = p.fromSeq ?? 0;
     if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw invalid('session.subscribe: fromSeq is a seq (an integer, 0 or more)');
@@ -727,30 +816,54 @@ export class XmProvider {
     if (!m) this.subs.set(from, (m = new Map()));
     m.set(key, sub);
     // The last of what the client is given (mapped first: the log holds much a client never gets).
-    const shown = view.replayed.flatMap((e) => this.project(e) ?? []).slice(-this.cfg.limits.replayMaxEvents);
+    const all = view.replayed.flatMap((e) => this.project(e) ?? []);
+    const shown = all.slice(-this.cfg.limits.replayMaxEvents);
+    const cut = all.length - shown.length;
     // After this request's answer: the client learns the head, then gets the events.
     setImmediate(() => void this.pump(from, sub, shown));
-    return { head: view.head };
+    return { head: shown.at(-1)?.seq ?? Math.min(fromSeq, view.head), ...(cut > 0 ? { from: all[cut - 1]!.seq, truncated: true as const } : {}) };
   }
 
   private async pump(to: string, sub: Subscription, shown: XmSessionEvent[]): Promise<void> {
+    const passing = new PassingWindow(xmHubTiming.passingMs, (x) => {
+      if (!sub.closed) this.deliver(to, x);
+    });
     try {
       for (let i = 0; i < shown.length && !sub.closed; i++) {
-        this.out.event(to, 'session', shown[i]!);
+        this.deliver(to, shown[i]!);
         if (i % REPLAY_BURST === REPLAY_BURST - 1) await this.out.drained();
       }
       for await (const e of sub.view) {
         if (sub.closed) break;
         const x = this.project(e);
         if (!x) continue;
-        this.out.event(to, 'session', x);
+        if (passing.take(x)) continue;
+        passing.flush();
+        this.deliver(to, x);
         if (e.body.t === 'session.state' || e.body.t === 'turn.started') this.touch();
       }
     } catch (e) {
       if (!sub.closed) this.k.log('warn', `xm hub: a subscription ended: ${(e as Error).message}`);
     } finally {
+      passing.drop();
       end(sub);
     }
+  }
+
+  /**
+   * One event to one client. One over the hub's frame limit is not skipped: its stand-in goes with
+   * the same seq (its text cut short, else a notice that it was left out), so the client's chat
+   * and the seq it subscribes again from stay the log's.
+   */
+  private deliver(to: string, x: XmSessionEvent): void {
+    if (this.out.event(to, 'session', x) !== 'too_large') return;
+    const short = shortened(x);
+    if (short && this.out.event(to, 'session', short) !== 'too_large') {
+      this.k.log('info', `xm hub: the ${x.body.t} event at seq ${x.seq} of session ${x.session} went out with its text cut short`);
+      return;
+    }
+    this.k.log('info', `xm hub: the ${x.body.t} event at seq ${x.seq} of session ${x.session} went out as a too_large notice`);
+    this.out.event(to, 'session', { ...x, body: { t: 'notice', code: 'too_large', message: `a ${x.body.t} event too large to send was left out` } });
   }
 
   /** The event as the hub's clients get it, if they do. */
@@ -840,7 +953,7 @@ export class XmProvider {
       // no `input.admitted` ever reaches the client for it, so an ok here would leave its message "sending" for good.
       const first = this.k.events(s.key, 0).findLast((e) => e.body.t === 'input.admitted' && e.body.inputId === inputId);
       if (first?.body.t === 'input.admitted' && first.body.disposition === 'observe_only') throw guardRefusal();
-    }
+    } else this.autoTitle(s.key, p.text);
     this.touch();
     return { inputId: clientId };
   }
@@ -866,8 +979,78 @@ export class XmProvider {
     // The lane checks who may answer (RQ-1): only a request asked of the hub's principal is taken.
     const r = await this.k.lanes.command({ type: 'resolve', sessionKey: key, requestId, decision }, this.origin);
     if (!r.ok) throw new XmError(r.code === 'unknown_request' ? 'not_found' : r.code, r.code === 'not_eligible' ? 'this request is not asked of the hub\'s clients' : r.code === 'unknown_request' ? 'that request is not open' : r.message);
+    // The harness was told allow once (the resolver's `allowSessionAs`): "always" is kept here, for this session.
+    if (decision.kind === 'allow_session') this.always?.granted(key, requestId);
     return {};
   }
+}
+
+/** A title from a message: its first line, at most `max` characters; none for a command (`/…`). As the daemon titles a topic from its first message. */
+export function titleFrom(text: string, max = 40): string | undefined {
+  const line = text.split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find(Boolean);
+  if (!line || line.startsWith('/')) return undefined;
+  return line.length > max ? `${whole(line, max - 1)}…` : line;
+}
+
+/** The first `n` UTF-16 units of `s`, never half a surrogate pair (an emoji cut in two shows as a replacement character). */
+function whole(s: string, n: number): string {
+  const t = s.slice(0, n);
+  return /[\ud800-\udbff]$/.test(t) ? t.slice(0, -1) : t;
+}
+
+/** How much of a text an event too large to send keeps (characters: at most 6 bytes each once in JSON, well under a frame). */
+const SHORT_CHARS = 256 * 1024;
+const TRUNCATED = '…[truncated]';
+
+function cutText(s: string): string {
+  return s.length <= SHORT_CHARS ? s : `${whole(s, SHORT_CHARS)}${TRUNCATED}`;
+}
+
+/** Each of an object's string fields named in `keys` cut short (the others as they are). */
+function cutFields<T extends Record<string, unknown>>(o: T, keys: string[]): T {
+  const out: Record<string, unknown> = { ...o };
+  for (const k of keys) if (typeof out[k] === 'string') out[k] = cutText(out[k] as string);
+  return out as T;
+}
+
+/**
+ * An event too large to send with its text cut short, when it is text that makes it large; undefined
+ * otherwise. What the event means stays: a turn's end with its error, a request with its decisions,
+ * a step with its status.
+ */
+function shortened(x: XmSessionEvent): XmSessionEvent | undefined {
+  const b = x.body;
+  const body = ((): XmSessionEvent['body'] | undefined => {
+    switch (b.t) {
+      case 'text.snapshot':
+        return cutFields(b, ['text']);
+      case 'text.delta':
+        return cutFields(b, ['delta']);
+      case 'input.admitted': {
+        const input = b.input as { inputId: string; content: { type: 'text'; text: string }[] };
+        return { ...b, input: { ...input, content: input.content.map((c) => cutFields(c, ['text'])) } };
+      }
+      case 'turn.completed':
+        return b.error && typeof b.error === 'object' ? { ...b, error: cutFields(b.error as Record<string, unknown>, ['message']) } : undefined;
+      case 'request.opened':
+        return cutFields(b, ['title', 'inputPreview']);
+      case 'item.started':
+      case 'item.completed': {
+        const item = cutFields(b.item as Record<string, unknown>, ['title', 'inputSummary']);
+        const r = item.result as { preview?: unknown; truncated?: unknown } | undefined;
+        if (r && typeof r === 'object') item.result = { ...cutFields(r, ['preview']), truncated: r.truncated === true || (typeof r.preview === 'string' && r.preview.length > SHORT_CHARS) };
+        return { ...b, item };
+      }
+      case 'item.progress':
+      case 'headline':
+        return cutFields(b, ['text']);
+      case 'notice':
+        return cutFields(b, ['message']);
+      default:
+        return undefined;
+    }
+  })();
+  return body && { ...x, body };
 }
 
 const guardRefusal = () =>

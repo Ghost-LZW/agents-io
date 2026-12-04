@@ -98,11 +98,12 @@ describe('xm hub provider: a chat from a hub client', () => {
     expect(await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'hello xm', mode: 'queue' })).toEqual({ inputId: 'm-1' });
     await hub.got(A, 'turn.completed');
     const events = hub.session(A);
-    expect(types(events)).toEqual(['input.admitted', 'turn.started', 'session.state', 'headline', 'text.delta', 'text.delta', 'text.snapshot', 'turn.completed', 'session.state']);
+    // The two deltas the harness streamed together go out as one (held for a moment, `PassingWindow`).
+    expect(types(events).filter((t, i, all) => t !== 'text.delta' || all[i - 1] !== 'text.delta')).toEqual(['input.admitted', 'turn.started', 'session.state', 'headline', 'text.delta', 'text.snapshot', 'turn.completed', 'session.state']);
     // The client's own id, so it finds the message it already shows.
     expect(events[0]!.body).toEqual({ t: 'input.admitted', inputId: 'm-1', disposition: 'new_turn', input: { inputId: 'm-1', content: [{ type: 'text', text: 'hello xm' }] } });
     expect(events[1]!.body).toMatchObject({ t: 'turn.started', inputIds: ['m-1'] });
-    expect(events.filter((e) => e.body.t === 'text.delta').map((e) => e.body.delta)).toEqual(['echo: ', 'hello xm']);
+    expect(events.filter((e) => e.body.t === 'text.delta').map((e) => e.body.delta).join('')).toBe('echo: hello xm');
     expect(events.find((e) => e.body.t === 'text.snapshot')!.body).toEqual({ t: 'text.snapshot', text: 'echo: hello xm', final: true });
     expect(events.at(-1)!.body).toEqual({ t: 'session.state', state: 'idle' });
     // The event shape of the xm protocol, and nothing else: seq as the session log's (a passing event carries the seq before it).
@@ -122,8 +123,8 @@ describe('xm hub provider: a chat from a hub client', () => {
     expect(i!.origin).toEqual({ kind: 'peer', principal: { id: 'external:xm-hub', labels: ['external'] }, evidence: 'device_only', via: 'xm-hub:hub', adapter: 'xm-hub' });
     expect(i!.cause).toEqual({ peer: 'xm-hub:hub', basis: 'none' });
     expect(w.gw.explain('xm:m-1')).toMatchObject({ ok: true, value: { matched: [{ bindingId: 'xm-hub:hub', agent: 'dev', sessionKey: session }], principal: 'external:xm-hub' } });
-    // The list says where the session is now.
-    await until(() => hub.lists().at(-1)?.[0]?.head === log(w, session).at(-1)!.seq);
+    // sessions.list says where the session is now (the announced list does not follow a change of head alone).
+    await settle();
     expect(await hub.ask(B, 'sessions.list')).toEqual({ sessions: [{ id: session, title: 'Trip', state: 'idle', head: log(w, session).at(-1)!.seq }] });
   });
 
@@ -195,6 +196,8 @@ describe('xm hub provider: a chat from a hub client', () => {
     await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'tool please' });
     const opened = await hub.got(A, 'request.opened');
     expect(opened.body).toMatchObject({ kind: 'tool_approval', title: 'Run a command', allowedDecisions: [], allowAlways: false });
+    // What is approved, as written, is for whoever decides it: the title says what is asked.
+    expect(opened.body).not.toHaveProperty('inputPreview');
     const requestId = opened.body.requestId as string;
     const refused = await hub.req(A, 'session.resolve', { session, requestId, decision: { kind: 'allow_once' } });
     expect(refused).toEqual({ ok: false, error: { code: 'not_eligible', message: 'this request is not asked of the hub\'s clients' } });
@@ -487,8 +490,11 @@ describe('xm hub provider: the mapping', () => {
     expect(toXmEvent(ev({ t: 'input.rejected', inputIds: ['in-1'], reason: 'lane_closed', replyRoute: route }), opts)!.body).toEqual({ t: 'input.rejected', inputIds: ['in-1'], reason: 'lane_closed' });
     const req = { t: 'request.opened' as const, requestId: 'r1', kind: 'question' as const, title: 'Which?', risk: {}, questions: [{ id: 'q', text: 'Which?', options: [{ label: 'a' }] }], suggestions: { x: 1 }, detailRef: 'blob:d', allowedDecisions: ['answer', 'deny', 'native'], allowAlways: true, defaultDeny: false, resolver: { kind: 'human' as const, principals: ['lark:ou_1'], routes: ['lark:bot:oc_1'] } };
     expect(toXmEvent(ev(req, { audience: 'approval' }), opts)!.body).toEqual({ t: 'request.opened', requestId: 'r1', kind: 'question', title: 'Which?', risk: {}, questions: [{ id: 'q', text: 'Which?', options: [{ label: 'a' }] }], allowedDecisions: ['answer', 'deny'], allowAlways: true, defaultDeny: false });
-    // One the hub's clients may not answer: shown, with nothing to choose.
+    // One the hub's clients may not answer: shown, with nothing to choose and without what it approves as written.
     expect(toXmEvent(ev(req, { audience: 'approval' }), { mayResolve: () => false })!.body).toMatchObject({ allowedDecisions: [], allowAlways: false });
+    const command = { t: 'request.opened' as const, requestId: 'r2', kind: 'tool_approval' as const, title: 'Bash: rm -rf build', risk: {}, inputPreview: 'rm -rf build\n# Clean up', allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: false, resolver: req.resolver };
+    expect(toXmEvent(ev(command, { audience: 'approval' }), opts)!.body.inputPreview).toBe('rm -rf build\n# Clean up');
+    expect(toXmEvent(ev(command, { audience: 'approval' }), { mayResolve: () => false })!.body).not.toHaveProperty('inputPreview');
     // The line written for whoever is asked is carried; an answer only for a request known to have no secret in it, and then never a secret one.
     expect(toXmEvent(ev({ ...req, resolver: { ...req.resolver, note: 'Asked because it writes outside the workspace' } }, { audience: 'approval' }), opts)!.body.resolver).toEqual({ note: 'Asked because it writes outside the workspace' });
     const answered = ev({ t: 'request.resolved', requestId: 'r1', decision: { kind: 'answer', answers: { q: 'blue', pw: 'a secret' } }, by: { kind: 'human', id: 'lark:ou_1' } });
