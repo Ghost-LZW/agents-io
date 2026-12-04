@@ -380,8 +380,8 @@ function collectStructuredCandidates(value: unknown, depth: number, out: string[
 }
 
 /**
- * Check whether structured native tool input, `blockedPath`, `preview`, or `title` references a
- * restricted path under `inbox_policy.deny_read_paths`.
+ * Check whether structured native tool input, `blockedPath`, `preview` (only when the input is not
+ * structured), or `title` references a restricted path under `inbox_policy.deny_read_paths`.
  */
 export function matchesDenyReadPaths(
   preview: string | undefined,
@@ -408,7 +408,10 @@ export function matchesDenyReadPaths(
     }
   }
 
-  const text = [preview ?? '', title ?? ''].join(' ').trim();
+  // A harness that gives the tool's input structured (Claude Code's `native.input`) has said every path it
+  // names, above: its preview is for a person (the head of what is written, a diff, a plan), and its words are no paths.
+  const structured = isRecord(native) && isRecord(native.input);
+  const text = [structured ? '' : (preview ?? ''), title ?? ''].join(' ').trim();
   if (text) {
     for (const tok of text.split(/[\s=]+/)) {
       if (tok) candidates.push(tok);
@@ -469,10 +472,14 @@ function isShellRequest(req: BodyOf<'request.opened'>, native?: unknown): boolea
   return /^(bash|shell|command)\s*:/i.test(req.title);
 }
 
-function extractCommandPreview(req: BodyOf<'request.opened'>, native?: unknown): string | undefined {
+/** The command line a shell request runs, for the command gate (rule 1); undefined when it is not a shell's. */
+export function extractCommandPreview(req: BodyOf<'request.opened'>, native?: unknown): string | undefined {
   if (isRecord(native) && isRecord(native.input) && typeof native.input.command === 'string' && native.input.command.trim()) {
     return native.input.command;
   }
+  // A tool the harness names that is not a shell (Claude Code's `native.toolName`): its preview is no command line
+  // (a plan, what is written, an MCP tool's fields), and a word in it is no command run.
+  if (isRecord(native) && typeof native.toolName === 'string' && native.toolName.trim() && !isShellRequest(req, native)) return undefined;
   if (req.inputPreview && req.inputPreview.trim()) return req.inputPreview;
   const colonIdx = req.title.indexOf(':');
   if (colonIdx >= 0 && /^(bash|shell|command)$/i.test(req.title.slice(0, colonIdx).trim())) {
