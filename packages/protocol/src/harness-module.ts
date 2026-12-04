@@ -119,6 +119,12 @@ export interface HarnessKernel {
 export interface HarnessModule<L = unknown> {
   /** The `use` that selects it, and `HarnessInstance.kind`. Never `module`. */
   readonly kind: string;
+  /**
+   * The kind may run in a tenant of a shared host (docs/design/tenants §2.5, TN-3; default false):
+   * it runs nothing on the host itself (the `remote` kind: its harnesses run on the tenant's
+   * machines). Without it only the host's own config and tenants in `tenants.local` may use it.
+   */
+  readonly tenantSafe?: boolean;
   /** The entry's own keys, beside the common ones; the host closes the object (an unknown key is a config error). */
   readonly schema: TObject;
   /**

@@ -651,6 +651,26 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 - **一行 feed**（`WaitNotice`）：`seq`、`at`、`wait`、`eventId`（`turn:<子>:<turnId>`、`ended:<子>:<seq>`、`rejected:<子>:<inputId>`）、`event`（`turn` / `finished`）、`child`、`final`（等待随它结束）、`read`、`block`：`{ event: "turn.completed" | "agent.finished", wait, child: { sessionKey, agent? }, turnId?, status?, exitCode?, error?, lastText? }`。`lastText` 是子会话回答的末尾（至多 1000 字），是它的输出，不可信。每个 `(wait, eventId)` 恰好一行，跨重启也是（WN-2）。读过的行在读了 7 天后删掉，未读的留到读了为止。
 - 类型在 `packages/protocol/src/wait.ts`（`Wait`、`Waiter`、`WaitEvent`、`WaitNotice`、`NoticesReadResult`）。
 
+### 4.16 租户：一个宿主为几个人服务（feature `tenants`；INVARIANTS TN-1、TN-3 到 TN-6）
+
+宿主自己的配置有 `tenants` 段时（`{ "dir"?: <目录，缺省 <dataDir>/tenants>, "local"?: [<名字>…] }`；没有这一段就什么都不变，TN-5），`aio serve` 先照旧启动宿主自己的内核（默认租户），再按名字顺序为 `<dir>/<name>/` 里每个租户各启动一个内核：各自的日志、blob、socket（`<dir>/<name>/run/aio.sock`）与宿主 token，HQ-6、HQ-7 等按租户各自成立。租户的配置有哪些不能写、`env:` 只读它自己的 `.env.live`，见 INVARIANTS TN-3；一个平台账号（飞书应用、邮箱）只属于一个租户，见 TN-6。设计：`docs/design/tenants/`（本节是第 T1 增量）。
+
+- `host.hello` 的结果多一个可选的 `tenant`：连的是某个租户的 socket 时是它的名字；宿主自己的与独立的家没有这个字段。
+- 宿主自己的 socket（默认租户的宿主 token；后端钥匙不行，PB-1）多四个帧，在宿主有 `tenants` 段时 `features` 里有 `tenants`（`aio serve` 运行中第一次 `aio tenant add` 加上这一段后，也从下一次 hello 起有）：
+
+| 帧 | 字段 | 结果 |
+|---|---|---|
+| `tenant.list` | — | `{ tenants: TenantView[] }`：默认租户（`name: ""`）在前，然后每个租户目录 |
+| `tenant.apply` | `name` | `{ tenant: TenantView, action }`：重读那个目录；没在跑（新的、停下的、失败的）就启动（`started`），通道之外的配置或 `tenants.local` 变了就只重启它（`restarted`），否则热生效它的通道（`channels`，CF-2），什么都没变是 `unchanged`。在跑的租户先解析新文件：解析不了（JSON 错、TN-3 拒绝……）或通道没能热生效时答 `invalid`，它的内核照旧运行 |
+| `tenant.stop` | `name` | 同上，`action` 是 `stopped`（原来在跑）或 `unchanged`：只停它的内核，在 `tenant.json` 里记下，守护进程重启后也不启动，直到 `tenant.apply` |
+| `tenant.remove` | `name`, `purge?` | `{ name, removed: "moved" \| "purged", to? }`：停下它，释放它的平台账号，把目录移到 `<dir>/.removed/<name>-<时间>/`（`purge`：删掉） |
+
+`TenantView` 是 `{ name, title?, state: "running" | "stopped" | "failed", reason?, local, owners, channels }`：`owners` 是它配置里主人的个数，`channels` 是 `<type> (<account>)`，因为账号被别的租户持有而没启动的那个后面跟 `: account held by another tenant`；从不带秘密、路径或通道设置。名字不合法、不存在或宿主没有 `tenants` 段时答 `invalid`（`tenants` 段在租户运行时被删掉：还在跑的那些照样出现在 `tenant.list` 里，`tenant.stop`、`tenant.remove` 仍然作用于它们，`tenant.apply` 答 `invalid`）；`accounts.json` 读不出来时不丢任何认领：要认领账号的通道都不启动（`account registry unreadable …`），`tenant.remove` 在移动任何东西之前答 `invalid`；守护进程正在停止时 `tenant.apply`、`tenant.stop`、`tenant.remove` 答 `stopping`；四个帧与启动时开租户的那一步排成一队，一个租户永远只有一个内核；租户自己的 socket 上这四个帧答 `unsupported`。
+
+命令行：`aio tenant add <name> [--title T] [--owner <channel>:<id> …] [--machine <名>]`（建 `<dir>/<name>/`：0700，`aio.config.json` 里 `"dataDir": "."` 和一个跑在它自己机器上的 `remote` harness，空的 `.env.live` 0600；宿主配置还没有 `tenants` 段时加上空的一段；守护进程在跑就 `tenant.apply`）、`aio tenant list [--json]`、`aio tenant stop|start <name>`、`aio tenant remove <name> [--purge]`；守护进程没在跑时这些命令只改文件（`stop`/`start` 只改 `tenant.json` 里的标记）；守护进程在跑而宿主 token 打不开它时是“未授权”（退出码 77），从不当作没在跑去改文件。第一次 `add` 给宿主配置加 `tenants` 段时写到符号链接指向的文件，保留它的权限与排版。其他所有命令加全局的 `--tenant <name>`（或 `AIO_TENANT`）就作用于那个租户：它的配置、socket 与 token，模块命令拿到的环境只有它的 `.env.live`（`tenants.local` 里的租户还有进程环境）；`--config` 仍指宿主自己的配置（从那里找租户目录），`--env-file`、`--socket` 不能与 `--tenant` 同用，`$AIO_SOCKET` 不跟。
+
+第 T1 增量之外（设计 §10）：租户的执行端挂在宿主共享的执行端监听上（T2；在那之前只有 `tenants.local` 里的租户能打开 `executors`）、`/claim` 与 `aio owners`（T2）、租户控制台（T3）、限额（T4）、密封值与目录源（C1 起）。
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -668,6 +688,7 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 | `aio backend list` / `key <id> [--read]` / `rotate <id> [--read]` / `revoke <id> [--read]` / `forget <id>` | `backends.list` / `backends.key`（`issue`、`rotate`、`revoke`；`--read` 是 `access: "read"`，只读钥匙）/ `backends.forget`（§4.12）。钥匙单独一行打到 stdout，只出现这一次 |
 | `aio replay --input <inputId> [--times N]` | `test.replay`（测试入口，§4.3；只在 `AIO_TEST_HOOKS=1` 时可用） |
 | `aio fault [list] \| drop-response --channel <id> [--account <a>] [--conversation <c>] --next <N> \| clear` | `test.fault`（同上） |
+| `aio tenant list [--json]` / `aio tenant add\|stop\|start\|remove <name>` | `tenant.list` / `tenant.apply`、`tenant.stop`、`tenant.remove`（§4.15）；`add` 先建目录 |
 | `aio acp --client <名> [--token-file <路径>] [--session <键>]` | 不是宿主命令：编辑器或 t3code 起它当 ACP agent（§4.11），以 `acpServer` 的一个客户端的身份经 `module.connect` 连 socket |
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。

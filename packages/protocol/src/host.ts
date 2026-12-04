@@ -776,7 +776,22 @@ export type ScopesChannels = Static<typeof ScopesChannels>;
 export const OverviewRead = Type.Object({ ...Req('overview.read') });
 export type OverviewRead = Static<typeof OverviewRead>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead]);
+/**
+ * Tenants (feature `tenants`, docs/design/tenants §3.1): the tenants a shared host serves, by name.
+ * Only on the host's own socket (the default tenant's) with its host token; never a backend key's.
+ */
+export const TENANT_NAME = '^[a-z0-9][a-z0-9-]{0,31}$';
+const TenantName = Type.String({ pattern: TENANT_NAME });
+/** `tenant.list`: the default tenant (name `""`) and every tenant directory. */
+export const TenantList = Type.Object({ ...Req('tenant.list') });
+/** `tenant.apply`: read a tenant's directory again and run it: start it (also a stopped one), restart it when more than its channels changed, else apply its channels live. */
+export const TenantApply = Type.Object({ ...Req('tenant.apply'), name: TenantName });
+/** `tenant.stop`: stop one tenant's kernel (the others go on); it stays stopped until `tenant.apply`, across restarts too. */
+export const TenantStop = Type.Object({ ...Req('tenant.stop'), name: TenantName });
+/** `tenant.remove`: stop it, release its platform accounts (TN-6), move its directory to `<tenants dir>/.removed/` (`purge`: delete it). */
+export const TenantRemove = Type.Object({ ...Req('tenant.remove'), name: TenantName, purge: Type.Optional(Type.Boolean()) });
+
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1031,7 +1046,7 @@ export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1081,6 +1096,8 @@ export const HostHelloResult = Type.Object({
    * the key's level. A daemon that does not send `access` has read-write keys only.
    */
   backend: Type.Optional(Type.Object({ id: Type.String(), access: Type.Optional(BackendAccess) })),
+  /** The tenant this daemon socket belongs to on a shared host (docs/design/tenants §4.2); absent for the host's own (the default tenant) and a standalone home. */
+  tenant: Type.Optional(Type.String()),
 });
 export type HostHelloResult = Static<typeof HostHelloResult>;
 
@@ -1569,6 +1586,33 @@ export const OverviewReadResult = Type.Object({
 });
 export type OverviewReadResult = Static<typeof OverviewReadResult>;
 
+/** A tenant as `tenant.list` shows it: never a secret, a path or a channel's settings. */
+export const TenantView = Type.Object({
+  /** `""`: the default tenant (the host's own home). */
+  name: Type.String(),
+  title: Type.Optional(Type.String()),
+  state: Type.Union([Type.Literal('running'), Type.Literal('stopped'), Type.Literal('failed')]),
+  /** `failed`: why (a config error, a start that threw). */
+  reason: Type.Optional(Type.String()),
+  /** In `tenants.local`: trusted like the operator (TN-3 lifted). */
+  local: Type.Boolean(),
+  /** How many owners its config names. */
+  owners: Type.Number(),
+  /** Its channels as `<type> (<account>)`; one refused for its platform account says so (TN-6). */
+  channels: Type.Array(Type.String()),
+});
+export type TenantView = Static<typeof TenantView>;
+export const TenantListResult = Type.Object({ tenants: Type.Array(TenantView) });
+export type TenantListResult = Static<typeof TenantListResult>;
+/** `tenant.apply` / `tenant.stop`: the tenant now, and what was done. */
+export const TenantApplyResult = Type.Object({
+  tenant: TenantView,
+  action: Type.Union([Type.Literal('started'), Type.Literal('restarted'), Type.Literal('channels'), Type.Literal('stopped'), Type.Literal('unchanged')]),
+});
+export type TenantApplyResult = Static<typeof TenantApplyResult>;
+export const TenantRemoveResult = Type.Object({ name: Type.String(), removed: Type.Union([Type.Literal('moved'), Type.Literal('purged')]), to: Type.Optional(Type.String()) });
+export type TenantRemoveResult = Static<typeof TenantRemoveResult>;
+
 /** Result value schema per host request type. */
 export const HOST_RESULT_VALUES = {
   'host.hello': HostHelloResult,
@@ -1604,4 +1648,8 @@ export const HOST_RESULT_VALUES = {
   'scopes.list': ScopesListResult,
   'scopes.channels': ScopesChannelsResult,
   'overview.read': OverviewReadResult,
+  'tenant.list': TenantListResult,
+  'tenant.apply': TenantApplyResult,
+  'tenant.stop': TenantApplyResult,
+  'tenant.remove': TenantRemoveResult,
 } as const satisfies Record<(typeof HOST_REQUEST_FRAME_TYPES)[number], TSchema>;

@@ -28,6 +28,12 @@ export interface ChannelResolveContext {
   path(p: string): string;
   /** Fail the config with this message. Messages name keys and variables, never values. */
   fail(msg: string): never;
+  /**
+   * The tenant whose config this is (docs/design/tenants §2.5); absent for a host's own config.
+   * For a tenant not trusted like the operator (`local: false`) `env` holds that tenant's own env
+   * file only and `path` fails the config (TN-3).
+   */
+  tenant?: { readonly name: string; readonly local: boolean };
 }
 
 /** One entry of a type, for `ChannelModule.validateAll`. */
@@ -121,6 +127,19 @@ export interface ChannelModule<E = Record<string, unknown>, R = E> {
    * `:`, `.`, `/` or spaces).
    */
   readonly type: string;
+  /**
+   * The type may run in a tenant of a shared host (docs/design/tenants §2.5, TN-3; default false):
+   * its adapters spawn no process, bind no listener, read no host path and drive nothing of the
+   * host's own. Without it a tenant's config may not name the type (unless the tenant is in
+   * `tenants.local`).
+   */
+  readonly tenantSafe?: boolean;
+  /**
+   * The platform account an entry connects as, when it names one (a Lark app: `<domain>:<appId>`;
+   * a mailbox): what the host's account registry claims for one tenant (TN-6). Not a secret.
+   * Undefined: the entry is not claimed.
+   */
+  platformAccount?(entry: R): string | undefined;
   /**
    * The channel ids (`ChannelAdapter.id`) its adapters use, when fixed (`lark-bot`, `mail`):
    * reserved, so no entry of another type (a bridge's `id`, a module's adapter) may use them.
