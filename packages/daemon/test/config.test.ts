@@ -259,6 +259,13 @@ describe('config', () => {
       expect(resolve({ agents: { dev: { harness: 'claude-code', sessionParams: { cwdRoots: [], envKeys: [] } } } }).agents.dev!.sessionParams).toEqual({ cwdRoots: [], envKeys: [], envPathRoots: {} });
     });
 
+    it('machines and models (what a caller that is not the owner may choose at session.create): names or "*", absent when not set #FC-4', () => {
+      const c = resolve({ agents: { dev: { harness: 'claude-code', sessionParams: { cwdRoots: [], envKeys: [], machines: ['box-a', 'box-a'], models: '*' } } } });
+      expect(c.agents.dev!.sessionParams).toEqual({ cwdRoots: [], envKeys: [], envPathRoots: {}, machines: ['box-a'], models: '*' });
+      expect(bad({ cwdRoots: [], envKeys: [], machines: 'box-a' })).toMatch(/invalid config/);
+      expect(bad({ cwdRoots: [], envKeys: [], models: [''] })).toMatch(/invalid config/);
+    });
+
     it('CLAUDE_CONFIG_DIR / CODEX_HOME in envKeys need envPathRoots #FC-4', () => {
       expect(bad({ cwdRoots: [], envKeys: ['CLAUDE_CONFIG_DIR'] })).toMatch(/CLAUDE_CONFIG_DIR is in envKeys.*envPathRoots\.CLAUDE_CONFIG_DIR/);
       expect(bad({ cwdRoots: [], envKeys: ['CODEX_HOME'] })).toMatch(/CODEX_HOME is in envKeys/);

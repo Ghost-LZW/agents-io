@@ -183,7 +183,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, type IndexRow } from './session-index.js';
-import { checkLocalCwd, createdInputId, createdSessionKey, modelEntries, parsePlace, parsePlacedInstance, placeFlag, placedInstance, refusal, resolveName, type ConfigName, type CreateRefusal, type PlaceRecord } from './session-create.js';
+import { checkLocalCwd, createdBy, createdInputId, createdSessionKey, modelEntries, parsePlace, parsePlacedInstance, placeFlag, placedInstance, refusal, resolveName, type ConfigName, type CreateRefusal, type PlaceRecord } from './session-create.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -6010,19 +6010,37 @@ ${a.summary}` }],
   }
 
   private async createOnce(args: SessionCreateArgs & { opId: string }, origin: Origin, principal: string): Promise<Outcome> {
+    // A key the caller names: any key `session.prepare`, an input or `lanes.open` may open, so every caller that may create may name it; never a task run's.
+    const named = args.sessionKey;
+    if (named !== undefined && (typeof named !== 'string' || !named || named.startsWith('run:'))) return refusal('invalid_frame', `${JSON.stringify(named)} is not a key a session is created under (run:… keys are task runs', run.start makes them)`, { sessionKey: named });
     const agent = this.createAgent(args.agent);
     if (!agent.ok) return agent;
-    const sessionKey = createdSessionKey(agent.agent.name, principal, args.opId);
-    // A retry after a crash (the receipt is kept once the first message is in): the session the first attempt made, as it was placed.
-    const prior = this.sessionExists(sessionKey) ? this.placeRecord(sessionKey) : undefined;
+    const sessionKey = named ?? createdSessionKey(agent.agent.name, principal, args.opId);
+    // An agent not in the config gets no agent row, so a named key must lead back to it (not by a module's or another agent's prefix).
+    if (named !== undefined && !agent.agent.configured) {
+      let runs: string | undefined;
+      try {
+        runs = this.pickAgent(named, undefined).name;
+      } catch {
+        runs = undefined;
+      }
+      if (runs !== agent.agent.name) return refusal('invalid_frame', `${named} would run agent ${runs ?? '(none)'}, not ${agent.agent.name}; name a key without another agent's prefix`, { sessionKey: named, agent: runs ?? null });
+    }
+    const by = named !== undefined ? createdBy(principal, args.opId) : undefined;
+    // A retry after a crash (the receipt is kept once the first message is in): the session the first attempt made, as it was placed;
+    // under a named key only one this principal made with this opId.
+    const kept = this.sessionExists(sessionKey) ? this.placeRecord(sessionKey) : undefined;
+    const prior = kept && kept.by === by ? kept : undefined;
     let plan: PlacePlan | undefined;
     if (!prior) {
       const r = await this.placePlan(args, origin, agent.agent);
       if (!r.ok) return r;
       plan = r;
+      // Someone else's (a named key, or the key this create mints opened by another caller): never placed over, never sent into.
+      if (this.isOurSession(sessionKey)) return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
     }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
-    if (created) this.applyPlace(sessionKey, plan!, args.title);
+    if (created) this.applyPlace(sessionKey, by !== undefined ? { ...plan!, place: { ...plan!.place, by } } : plan!, args.title);
     const checked = plan ? plan.checked : prior?.unchecked !== true;
     let input: SessionCreateAnswer['input'];
     if (args.input) {
@@ -6049,9 +6067,13 @@ ${a.summary}` }],
    * agent (`no_agent`), machine (`machine_unknown`, `machine_away`), directory (`cwd_refused`; on
    * another machine by its executor, `place.check`, unchecked when it is too old to answer), the
    * harness there (`harness_unavailable`: of the model's kind, else the agent's), the model name
-   * (`model_unknown`, `model_unavailable`). Writes nothing. A host connection (not the owner) may
-   * only place on this machine, in a directory within the agent's `sessionParams`, on the agent's
-   * own harness and model (`launch_not_allowed` for `harness`, `model`, `effort`).
+   * (`model_unknown`, `model_unavailable`). Writes nothing. A caller that is not the owner (a host
+   * connection, a module's own principal) has what the agent's `sessionParams` grants: the machines
+   * of `machines` (absent: this machine only, in a directory within `cwdRoots`; another machine's
+   * directory its executor checks), the names of `models` (`"*"`: every name the source lists, not
+   * a free `id:`; every `instance:`) and with `models` also `effort` and `harness` (with a list:
+   * the instance the create runs without naming one, or a granted `instance:<harness>`); else
+   * `launch_not_allowed` (`detail.fields`, `.machine`).
    */
   private async placePlan(args: SessionCreateArgs, origin: Origin, agent: AgentConfig): Promise<PlacePlan | CreateRefusal> {
     const c = this.o.config;
@@ -6061,10 +6083,17 @@ ${a.summary}` }],
     const agentPlace = this.placeFor(`s:${agent.name}:`, agent.harness);
     const agentKind = agentPlace ? agentPlace.kind : agentInst?.kind;
     const machine = args.machine ?? agentPlace?.machine ?? LOCAL_MACHINE;
-    if (!owner && machine !== LOCAL_MACHINE) return refusal('launch_not_allowed', `only the owner places a session on another machine (${machine})`, { machine });
-    // A host chooses where in the agent's `sessionParams`, never what runs (another instance's options, env and credentials; any model id).
+    // What a caller that is not the owner may choose: the agent's `sessionParams` grant (session-launch §5.2), fail closed.
+    const grant = agent.configured ? agent.sessionParams : undefined;
+    const granted = (list: string[] | '*' | undefined, x: string) => list === '*' || (list?.includes(x) ?? false);
+    if (!owner && machine !== LOCAL_MACHINE && !granted(grant?.machines, machine))
+      return refusal('launch_not_allowed', `only the owner places a session of agent ${agent.name} on ${machine} (its sessionParams.machines ${Array.isArray(grant?.machines) ? `are ${grant.machines.join(', ') || 'none'}` : 'is not set'})`, { machine, fields: ['machine'] });
+    // Without `models` it chooses where, never what runs (another instance's options, env and credentials; any model id).
     const chosen = (['harness', 'model', 'effort'] as const).filter((k) => args[k] !== undefined);
-    if (!owner && chosen.length) return refusal('launch_not_allowed', `only the owner chooses ${chosen.join(', ')} for a new session (a host's runs on agent ${agent.name}'s own)`, { fields: chosen });
+    if (!owner && chosen.length && grant?.models === undefined) return refusal('launch_not_allowed', `only the owner chooses ${chosen.join(', ')} for a new session (agent ${agent.name}'s sessionParams.models is not set: it runs its own)`, { fields: chosen });
+    // `"*"`: the names the model source lists; a free `id:` only when named in the list.
+    if (!owner && args.model !== undefined && (grant!.models === '*' ? args.model.startsWith('id:') : !grant!.models!.includes(args.model)))
+      return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the model ${args.model}${grant!.models === '*' ? ' (only names the model source lists)' : ` (it grants ${grant!.models!.join(', ') || 'none'})`}`, { fields: ['model'], model: args.model });
     const machines = this.machines();
     const m = machines.find((x) => x.name === machine);
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
@@ -6073,27 +6102,36 @@ ${a.summary}` }],
     const model = args.model !== undefined ? resolveName(args.model, machine, this.configNames(machine)) : undefined;
     const modelKind = model?.ok ? model.kind : undefined;
     // The harness there, decided now, refused after the directory (the order a person reads them in).
-    const wantKind = modelKind ?? (args.harness !== undefined ? undefined : agentKind);
     // This machine's are its config's instances (what `harness()` builds), never the local executor's targets.
     const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined);
     const kinds = [...new Set(targets.map((t) => t.kind))];
     const noHarness = (why: string, extra: Record<string, unknown> = {}) => refusal('harness_unavailable', `${why} on ${machine} (it drives ${kinds.join(', ') || 'nothing'})`, { machine, kinds, ...extra });
+    // Without a named harness: the model's instance, the preset's, else the agent's own (of the wanted kind).
+    const usual = (): { target: string; kind: string } | CreateRefusal => {
+      if (model?.ok && model.instance !== undefined) return targets.find((x) => x.target === model.instance) ?? noHarness(`no instance ${model.instance}`, { harness: model.instance });
+      if (local && model?.ok && model.preset !== undefined) {
+        const inst = c.harnesses[this.namedRuns.get(model.preset)?.harness ?? ''];
+        return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
+      }
+      const want = modelKind ?? agentKind;
+      const own = local ? (agentPlace ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : undefined;
+      const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
+      // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
+      if (own !== undefined && !mine) return noHarness(`agent ${agent.name}'s instance ${own} is not available`, { harness: own });
+      if (mine && (want === undefined || mine.kind === want)) return mine;
+      return targets.find((x) => want === undefined || x.kind === want) ?? noHarness(`no ${want ?? ''} instance`.replace('  ', ' '));
+    };
     let harness: { target: string; kind: string } | CreateRefusal;
     if (args.harness !== undefined) {
       const t = targets.find((x) => x.target === args.harness);
       harness = !t ? noHarness(`no instance ${args.harness}`, { harness: args.harness }) : modelKind !== undefined && t.kind !== modelKind ? noHarness(`${args.harness} is ${t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness }) : t;
-    } else if (model?.ok && model.instance !== undefined) {
-      harness = targets.find((x) => x.target === model.instance) ?? noHarness(`no instance ${model.instance}`, { harness: model.instance });
-    } else if (local && model?.ok && model.preset !== undefined) {
-      const inst = c.harnesses[this.namedRuns.get(model.preset)?.harness ?? ''];
-      harness = inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
-    } else {
-      const own = local ? (agentPlace ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : undefined;
-      const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
-      // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
-      if (own !== undefined && !mine) harness = noHarness(`agent ${agent.name}'s instance ${own} is not available`, { harness: own });
-      else if (mine && (wantKind === undefined || mine.kind === wantKind)) harness = mine;
-      else harness = targets.find((x) => wantKind === undefined || x.kind === wantKind) ?? noHarness(`no ${wantKind ?? ''} instance`.replace('  ', ' '));
+    } else harness = usual();
+    // A granted list of names: a named harness only when it is the one this create runs without it (the agent's own, the granted
+    // model's), or a granted `instance:<harness>`; never another instance's options, env and credentials. `"*"` lists every instance.
+    if (!owner && args.harness !== undefined && Array.isArray(grant?.models) && 'target' in harness && !grant.models.includes(`instance:${args.harness}`)) {
+      const u = usual();
+      if (!('target' in u) || u.target !== args.harness)
+        return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the instance ${args.harness}${'target' in u ? ` (this create runs on ${u.target} without it)` : ''}; name instance:${args.harness} there`, { fields: ['harness'], harness: args.harness });
     }
     // The directory, on the machine that will run the harness.
     let checked = true;

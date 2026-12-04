@@ -821,8 +821,8 @@ PL-3, PL-5), with these differences:
 
 - The feature is named `session.create.place` (with `models`), not `session.create`.
 - The frame is `{ opId, agent?, machine?, cwd?, harness?, model?, effort?, title?, input? }`:
-  `opId` is required; there is no `sessionKey` (no `session_exists`) and no `whenAway` (an away
-  machine is always `machine_away`; nothing is queued at create). The key is minted from the
+  `opId` is required; there is no `whenAway` (an away machine is always `machine_away`; nothing
+  is queued at create). `sessionKey` came after (below). The key is minted from the
   principal and `opId` (`s:<agent>:<12 base32>`), and so is the first input's id, so a retry after
   a crash between the writes and the kept answer finds the first session (`created: false`) and a
   duplicate input. A first message that is not taken leaves the session created and answers
@@ -836,8 +836,8 @@ PL-3, PL-5), with these differences:
 - The owner's directory on this machine: any existing directory after `~` expansion and realpath
   that can be read and entered (§8's recommendation; `unreadable` as the executor says it). A host
   connection may create on this machine only, within the agent's `sessionParams.cwdRoots`, and
-  may not choose `harness`, `model` or `effort` (`launch_not_allowed`, `detail.fields`): a host
-  chooses where, never what runs, until `sessionParams.machines` / `.models` exist.
+  may not choose `harness`, `model` or `effort` (`launch_not_allowed`, `detail.fields`), unless
+  the agent's `sessionParams.machines` / `.models` grant it (below).
 - The key is minted once the agent is known; when a session with a `place:` row is already there
   (a retry after a crash, before the receipt was kept), nothing is checked again: `created: false`,
   `checked` as the first time said (`place.unchecked`), the first input sent again with its fixed
@@ -888,6 +888,42 @@ PL-3, PL-5), with these differences:
   said in the reply (the topic runs where its agent runs), never thrown.
 - `runConfig.set`'s "another machine" is an instance whose sessions run elsewhere: `remote`, or an
   adapter with `placeOf` (the same test `machines` and `models` use).
+
+**As built (who may, and `sessionKey`, after increment 2, 2026-12-05).** §2.2's "Who may" and step 5,
+for any caller that is not the owner: a host connection, or a display's plugin calling
+`KernelContext.sessions.create` as its own principal (`external:<name>`). Differences from §2.2:
+
+- The grant is the agent's `sessionParams` (session-launch §5.2): `machines: string[] | "*"`
+  (absent: this machine only; another machine named or defaulted is `launch_not_allowed`,
+  `detail.machine`, `detail.fields: ["machine"]`) and `models: string[] | "*"`. **`models` absent
+  refuses** every `model`, `effort` and `harness` (`launch_not_allowed`, `detail.fields`), as
+  before: fail closed, not §2.2's absent-is-`"*"`. A name is matched as given (`fast` and
+  `preset:fast` are two names); `"*"` is every name the model source lists, every
+  `instance:<x>` on every granted machine included (with that instance's options, env and
+  credentials), never a free `id:<model id>` (list `id:<x>` to allow one); a name outside the grant is `launch_not_allowed`
+  with `detail.model`, before `model_unknown`. With `models`, `effort` and `harness` are allowed;
+  `harness` with a model must be of the model's kind (`harness_unavailable`, unchanged); with a
+  listed grant, `harness` must be the instance the create runs on without naming one (the agent's
+  own, or the granted model's) or `instance:<harness>` must be listed, an `id:` model included,
+  else `launch_not_allowed` (`detail.harness`). No `sessionParams`: unchanged. `panes` is not added (§5.6).
+- The directory of a non-owner: on this machine within `sessionParams.cwdRoots` (unchanged); on a
+  granted other machine its executor's own roots (`place.check`, the checks `open` makes), not
+  `cwdRoots`. An executor's `cwdRoots` default to `/`: granting a machine gives the caller the
+  owner's directory reach there (an executor too old for `place.check` is not asked: `checked:
+  false`, refused only at `open`).
+- `sessionKey` (optional, frame and `KernelContext`): who may name which key is the rule the daemon
+  already applies to that caller when a key opens a session: `session.prepare` (host connections),
+  an input (`command`), `lanes.open` (modules) open any key but a task run's, so any caller that
+  may create may name any key but `run:…` (`invalid_frame`, `detail.sessionKey`); the owner too.
+  A key that is a session already (its log, lane, agent or launch) is `session_exists`
+  (`detail.sessionKey`), checked after every other value (step 5), nothing written; kept against
+  the `opId` (PR-3), so the same `opId` again is the kept answer. A retry after a crash (no receipt
+  kept) finds the session only for the same principal and `opId` (the place record keeps `by`, a
+  hash of both); anyone else's create is `session_exists`. A minted key someone else opened first
+  (an input) is `session_exists` too, never placed over or sent into. An agent without an agent
+  row (the unconfigured default) may only name a key that leads back to it: one a module's or
+  another agent's prefix would claim is `invalid_frame` (`detail.agent`). The first input's id is
+  derived from the key, as for a minted one.
 
 ## 3. Reading and changing a session's model and effort (`session.config`)
 

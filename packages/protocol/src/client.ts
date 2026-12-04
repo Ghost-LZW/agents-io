@@ -139,6 +139,12 @@ const SessionCreateFields = {
   effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   /** Shown with the session (`session.placed.title`). */
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+  /**
+   * The new session's key (any key but a task run's `run:…`, the same keys `session.prepare` and an
+   * input may open); absent: minted, `s:<agent>:<12 base32>`. A key that is already a session is
+   * refused `session_exists` (`detail.sessionKey`), unless the same `opId` comes again.
+   */
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
   /** The first message, sent through the normal input path once the session is created. */
   input: Type.Optional(Type.Object({ content: Type.Array(ContentBlock, { minItems: 1 }) })),
 };
@@ -179,11 +185,13 @@ export const ClientFrame = Type.Union([
    * (feature `session.create.place`, docs/HOSTS.md §4.20; INVARIANTS PL-3, PL-5). Every field but
    * `opId` is optional: the default agent, its configured place, its directory, its model. Each
    * value is checked, in this order, before anything is written: `no_agent`, `machine_unknown`,
-   * `machine_away`, `cwd_refused`, `harness_unavailable`, `model_unknown`, `model_unavailable`
-   * (the error's `detail` names the value and what there is instead). `opId` (`OpId`, required):
-   * the same `opId` again answers the kept answer, so a retried create never makes two sessions.
-   * Value: `SessionCreateAnswer`. Owner connections place anywhere; a host connection only on
-   * this machine within the agent's `sessionParams`; a backend key `forbidden`.
+   * `machine_away`, `cwd_refused`, `harness_unavailable`, `model_unknown`, `model_unavailable`,
+   * then `session_exists` for a given `sessionKey` (the error's `detail` names the value and what
+   * there is instead). `opId` (`OpId`, required): the same `opId` again answers the kept answer,
+   * so a retried create never makes two sessions. Value: `SessionCreateAnswer`. Owner connections
+   * place anywhere; a host connection as the agent's `sessionParams` grants: `machines` (absent:
+   * this machine only, in `cwdRoots`), `models` (absent: no `model`, `effort` or `harness`), else
+   * `launch_not_allowed` (`detail.fields`, `detail.machine`); a backend key `forbidden`.
    */
   Type.Object({ v: V, type: Type.Literal('session.create'), id: Type.String(), opId: OpId, ...SessionCreateFields }),
   /**

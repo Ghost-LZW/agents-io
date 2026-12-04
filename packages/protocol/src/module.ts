@@ -838,8 +838,12 @@ export interface KernelContext {
     agentOf(sessionKey: string): string | undefined;
     /**
      * `session.create` (feature `session.create.place`), with the same arguments, answers and codes
-     * as the frame, as `origin` (an owner's: any machine, cwd and model; another's: this machine,
-     * within the agent's `sessionParams`). `opId` makes a retry answer the first create.
+     * as the frame, as `origin` (an owner's: any machine, cwd and model; another's, e.g. a display's
+     * plugin acting as its own `external:<name>` principal: what the agent's `sessionParams` grants,
+     * `machines` and `models`, else this machine within `cwdRoots` and the agent's own model).
+     * `sessionKey` puts the session under a key of the caller's own (a plugin's key prefix, as
+     * `lanes.open` takes); one already a session is `session_exists`. `opId` makes a retry answer
+     * the first create.
      */
     create(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
