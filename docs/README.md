@@ -2,7 +2,7 @@
 
 agents-io 的 agent IO 层（多端输入 / 多端输出 / 过程可见 / 可扩展 gateway，runtime 直接用 Claude Code 与 Codex）调研、方案与评审。
 
-**先读：[POSITIONING.md](POSITIONING.md)**：仓库定位与边界。agents-io 是输入输出基建，只提供机制；信任、审批、模型选择等策略通过钩子交给宿主（如 x-work-os）。§9 说明它在众多 agent 框架之间的位置：各框架共用的会话 IO 运行时。
+**先读：[POSITIONING.md](POSITIONING.md)**：仓库定位与边界。agents-io 是输入输出基建，只提供机制；信任、审批、模型选择等策略通过钩子交给宿主（使用 agents-io 的系统，例如你自己的服务）。§9 说明它在众多 agent 框架之间的位置：各框架共用的会话 IO 运行时。
 
 **方向：[ROADMAP.md](ROADMAP.md)**：要解决的问题、核心原则（决定 12）、agent 之间通信的能力清单与路线。判断新功能是否跑偏先读这里。
 
