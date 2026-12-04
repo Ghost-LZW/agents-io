@@ -168,7 +168,7 @@ export interface IngressOptions {
    * line, nothing made) or to answer `/new --on` alone (the machines), else `apply`, which pins
    * the new topic's session there and says where in one line. Absent: the flags are refused.
    */
-  placeTopic?: (a: { agent: string; origin: Origin; flags: NewTopicFlags }) => Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }>;
+  placeTopic?: (a: { agent: string; origin: Origin; flags: NewTopicFlags; title?: string }) => Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }>;
   /**
    * One line added to inputs routed to a conversation's current topic
    * (`channelContext.topicTools`), telling the model how to move between topics, e.g.
@@ -897,7 +897,8 @@ export class Ingress {
       else if (Object.keys(parsed.flags).length) {
         if (!this.o.placeTopic) refused = 'This daemon does not place sessions (/new takes a title only here).';
         else {
-          const r = await this.o.placeTopic({ agent, origin, flags: parsed.flags });
+          // The topic's title (a herdr tab's label when it runs in one).
+          const r = await this.o.placeTopic({ agent, origin, flags: parsed.flags, ...(parsed.title ? { title: parsed.title } : {}) });
           if ('reply' in r) {
             refused = r.reply;
             listed = r.listed === true;
@@ -1015,30 +1016,44 @@ export function applyPlaced(placed: { apply(sessionKey: string): string }, sessi
   }
 }
 
-/** `/new`'s placement flags (feature `session.create.place`); `on: ""` is `--on` without a machine (list them). */
+/**
+ * `/new`'s placement flags (feature `session.create.place`); `on: ""` is `--on` without a machine (list them).
+ * `pane` (feature `session.pane`): `--pane` true, `--pane-required` `"required"`, `--headless` false.
+ */
 export interface NewTopicFlags {
   on?: string;
   cwd?: string;
   harness?: string;
   model?: string;
   effort?: string;
+  pane?: boolean | 'required';
 }
 
-const NEW_FLAGS: Record<string, keyof NewTopicFlags> = { '--on': 'on', '--cwd': 'cwd', '--harness': 'harness', '--model': 'model', '--effort': 'effort' };
+const NEW_FLAGS: Record<string, Exclude<keyof NewTopicFlags, 'pane'>> = { '--on': 'on', '--cwd': 'cwd', '--harness': 'harness', '--model': 'model', '--effort': 'effort' };
+/** The flags without a value: where the new topic's agent runs its terminal UI (feature `session.pane`). */
+const PANE_FLAGS: Record<string, boolean | 'required'> = { '--pane': true, '--pane-required': 'required', '--headless': false };
+const NEW_USAGE = '/new [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--pane | --pane-required | --headless] [title]';
 
 /**
  * `/new`'s argument: its flags first (`--on <machine>`, `--cwd <dir>`, `--harness <target>`,
- * `--model <name>`, `--effort <e>`, each once, in any order), then the title. `--on` alone (the
- * last word) asks for the machines. An unknown `--flag` before the title is refused, so a typo is
- * never taken for a title.
+ * `--model <name>`, `--effort <e>`, each once, and at most one of `--pane`, `--pane-required`,
+ * `--headless`, in any order), then the title. `--on` alone (the last word, or before a flag
+ * without a value) asks for the machines. An unknown `--flag` before the title is refused, so a
+ * typo is never taken for a title.
  */
 export function parseNewFlags(arg: string | undefined): { flags: NewTopicFlags; title?: string } | { error: string } {
   const words = (arg ?? '').split(' ').filter(Boolean);
   const flags: NewTopicFlags = {};
   let i = 0;
   for (; i < words.length && words[i]!.startsWith('--'); i++) {
+    const pane = PANE_FLAGS[words[i]!];
+    if (pane !== undefined) {
+      if (flags.pane !== undefined) return { error: 'Give one of --pane, --pane-required, --headless.' };
+      flags.pane = pane;
+      continue;
+    }
     const name = NEW_FLAGS[words[i]!];
-    if (!name) return { error: `Unknown flag ${words[i]}. /new [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [title]` };
+    if (!name) return { error: `Unknown flag ${words[i]}. ${NEW_USAGE}` };
     if (flags[name] !== undefined) return { error: `${words[i]} is given twice.` };
     const value = words[i + 1];
     if (value === undefined || value.startsWith('--')) {

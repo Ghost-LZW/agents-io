@@ -81,6 +81,8 @@ describe('a harness whose terminal UI takes the session over', () => {
     await expect(w.client.tuiAttach()).rejects.toMatchObject({ code: 'conflict' });
     const status = (r: string) => r.startsWith('session ');
     expect(await w.say('/status', status)).toContain('a terminal UI holds this session');
+    // Feature `session.pane` (Placement.hosting): its terminal UI runs it now, in a person's terminal.
+    expect(w.gw.placement('main')).toMatchObject({ hosting: 'terminal', observed: false });
     expect(await w.say('how is the build?', (r) => r.endsWith('build?'))).toBe('terminal: how is the build?');
     expect(w.rec.headless.sessions).toHaveLength(0);
 
@@ -91,6 +93,7 @@ describe('a harness whose terminal UI takes the session over', () => {
     expect(w.rec.headless.sessions).toHaveLength(1);
     expect(w.rec.headless.sessions[0]!.args.resume).toBe(t.nativeId);
     expect(await w.say('/status', status)).not.toContain('a terminal UI holds this session');
+    expect(w.gw.placement('main')).toMatchObject({ hosting: 'headless' });
 
     // The next attach releases that binding and resumes the same native session.
     const again = (await w.client.tuiAttach()) as TuiAttach;

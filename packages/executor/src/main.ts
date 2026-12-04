@@ -4,7 +4,7 @@ import { basename, delimiter, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { ExecLog } from './bindings.js';
-import { readConfigFile } from './config.js';
+import { readConfigFile, writePaneDefault } from './config.js';
 import { runExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
@@ -18,6 +18,8 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *   aio-exec status                          which hosts, and whether this machine has their token
  *   aio-exec observe [--follow <ref>] [--json]  the terminal agents started by hand here, and the
  *                                            parsed events of one (docs/design/observe-only §8.1)
+ *   aio-exec pane default [pane|headless]    what a create that names this machine and says no pane
+ *                                            gets (docs/design/session-placement §5.3): show, or set
  *   aio-exec pane-launch --socket <path> <id>  internal: the launcher the executor types into a new
  *                                            herdr tab (docs/design/session-placement §5.2 step 4)
  *
@@ -39,7 +41,7 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]   [--state <dir>] [--config <file>] [--verbose]`;
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless]   [--state <dir>] [--config <file>] [--verbose]`;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
   const USAGE = usage(prog);
@@ -98,6 +100,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
   }
   if (cmd === 'run') return serve(stateDir, configPath, log, env);
+  if (cmd === 'pane') return paneCommand(prog, configPath, rest);
   if (cmd === 'observe') {
     // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
     const { observeCommand } = await import('./observe/cli.js');
@@ -119,6 +122,41 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
 }
 
 /**
+ * `pane default [pane|headless]` (docs/design/session-placement §5.3, step 1b): what a create that
+ * names this machine and says no pane gets, for a client that declares `session.pane` (the CLI, the
+ * chat). Without a value it says the current one. Written into this machine's executor config; the
+ * running executor tells its hosts at its next connection.
+ */
+function paneCommand(prog: string, configPath: string, rest: string[]): number {
+  const [sub, value, ...more] = rest;
+  if (sub !== 'default' || more.length || (value !== undefined && value !== 'pane' && value !== 'headless')) return (process.stderr.write(`usage: ${prog} pane default [pane|headless]\n`), 2);
+  // Reached through the daemon's `aio exec`: the daemon is installed here, and if `aio serve` runs here, its own
+  // executor (`executors.local`) is configured from aio's config, which this file is not.
+  const viaDaemon = prog.startsWith('aio exec');
+  const serveNote = `${prog}: for the machine aio serve runs on (local), set executors.local.pane.default in aio's config instead; aio serve writes its own executor's config at every start\n`;
+  try {
+    if (value === undefined) {
+      const file = readConfigFile(configPath);
+      process.stdout.write(`${file.pane?.default ?? 'headless'}${file.pane?.default === undefined ? ' (not set)' : ''}\n`);
+      if (viaDaemon) process.stderr.write(serveNote);
+      return 0;
+    }
+    writePaneDefault(configPath, value);
+  } catch (e) {
+    process.stderr.write(`${prog}: ${e instanceof Error ? e.message : String(e)}\n`);
+    if (viaDaemon) process.stderr.write(serveNote);
+    return 1;
+  }
+  if (viaDaemon) process.stderr.write(serveNote);
+  process.stdout.write(
+    value === 'pane'
+      ? `a create that names this machine and says neither --pane nor --headless now runs in a new herdr tab here when herdr runs (read only from clients until pane input lands); the hosts hear it at the next connection (restart ${prog} run to say it now)\n`
+      : `a create that names this machine runs headless unless it says --pane; the hosts hear it at the next connection (restart ${prog} run to say it now)\n`,
+  );
+  return 0;
+}
+
+/**
  * Test-only (the observe e2e, docs/design/observe-only §12): `AIO_EXEC_OBSERVE_PS` names a file of
  * `ps` output read instead of running `ps`; `AIO_EXEC_OBSERVE_SCAN_MS` shortens the 4 s scan.
  */
@@ -129,15 +167,36 @@ function observeTestHooks(env: NodeJS.ProcessEnv) {
   return { ...(ps ? { ps: () => readFileSync(ps, 'utf8') } : {}), ...(scan > 0 ? { scanMs: scan, pace: { scanMs: scan, runningMs: 100, idleMs: 200 } } : {}) };
 }
 
-/** Run until SIGINT or SIGTERM. */
+/**
+ * Set by `aio serve` for the executor it starts on its own machine (`executors.local`): `stdin` (a
+ * pipe from the daemon) — `run` stops when it closes, so a daemon that died (SIGKILL) leaves no
+ * executor behind holding the state directory. Removed before anything is started, so no harness
+ * inherits it.
+ */
+export const EXEC_PARENT_ENV = 'AIO_EXEC_WITH_PARENT';
+
+/** Run until SIGINT or SIGTERM (or, under `aio serve`, until its pipe on stdin closes). */
 async function serve(stateDir: string, configPath: string, log: ExecLog, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const withParent = env[EXEC_PARENT_ENV] === 'stdin';
+  delete env[EXEC_PARENT_ENV];
+  delete process.env[EXEC_PARENT_ENV];
   const hooks = observeTestHooks(env);
   const exec = await runExecutor({ stateDir, configPath, log, ...(hooks ? { observe: hooks } : {}) });
   log('info', `serving ${[...exec.runtimes.keys()].join(', ')}`);
   await new Promise<void>((done) => {
-    const stop = () => void exec.stop().then(done);
+    let stopping = false;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      void exec.stop().then(done);
+    };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
+    if (withParent) {
+      process.stdin.on('end', () => (log('info', 'the daemon that started this executor is gone: stopping'), stop()));
+      process.stdin.on('error', stop);
+      process.stdin.resume();
+    }
   });
   return 0;
 }
@@ -161,6 +220,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
   aio exec run                                 serve the hosts this machine joined
   aio exec status                              which hosts, and whether this machine has their token
   aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
+  aio exec pane default [pane|headless]        whether a session created here without --pane or
+                                               --headless opens in a new herdr tab (default headless)
   aio exec --help                              the options`;
 
 /** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */

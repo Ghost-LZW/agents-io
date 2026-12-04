@@ -126,6 +126,44 @@ export class Enrollment {
     return { link: execInviteLink(publicUrl, code), machineId: m.machine_id, expiresAt, rejoin };
   }
 
+  /**
+   * The host's own machine (`executors.local`, docs/design/session-placement §5.3): its row made
+   * approved without an invite or a join (its executor is the host's child on the same machine),
+   * and a fresh token for it, written by the host into the child's state (0600). Undefined when the
+   * owner revoked it: a revoked `local` stays off.
+   */
+  localMachine(name: string, hostname: string): { machineId: string; token: string } | undefined {
+    const now = this.now();
+    let m = this.machineByName(name);
+    if (m && (m.state === 'revoked' || m.revoked_at !== null)) return undefined;
+    if (!m) {
+      this.db.prepare("INSERT INTO module_executors_machines (tenant, machine_id, name, state, created_at, approved_at, approved_by, hostname) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?)").run(TENANT, newMachineId(), name, now, now, 'aio serve (this machine)', hostname);
+      m = this.machineByName(name)!;
+      this.o.audit?.(m.machine_id, 'approved', { name, by: 'aio serve (this machine)', hostname, local: true });
+    } else if (m.state !== 'approved') {
+      this.db.prepare("UPDATE module_executors_machines SET state = 'approved', approved_at = COALESCE(approved_at, ?), approved_by = COALESCE(approved_by, ?), hostname = ? WHERE tenant = ? AND machine_id = ?").run(now, 'aio serve (this machine)', hostname, TENANT, m.machine_id);
+    }
+    const token = execMachineToken(m.machine_id, newSecret());
+    this.db
+      .prepare('INSERT INTO module_executors_tokens (machine_id, token_hash, dial_token, issued_at) VALUES (?, ?, ?, ?) ON CONFLICT (machine_id) DO UPDATE SET token_hash = excluded.token_hash, dial_token = excluded.dial_token, issued_at = excluded.issued_at')
+      .run(m.machine_id, sha256(token), `aiod_${newSecret()}`, now);
+    return { machineId: m.machine_id, token };
+  }
+
+  /**
+   * `aio executor approve local` after the owner revoked it (`executors.local`): the host's own
+   * machine is approved again, with no invite or join (its executor is the host's child); its token
+   * is minted at the child's next start. Undefined when that row is not revoked.
+   */
+  reenableLocal(name: string, hostname: string, by?: string): { machineId: string; hostname: string } | undefined {
+    const m = this.machineByName(name);
+    if (!m || (m.state !== 'revoked' && m.revoked_at === null)) return undefined;
+    const now = this.now();
+    this.db.prepare("UPDATE module_executors_machines SET state = 'approved', approved_at = ?, approved_by = ?, hostname = ?, revoked_at = NULL WHERE tenant = ? AND machine_id = ?").run(now, by ?? null, hostname, TENANT, m.machine_id);
+    this.o.audit?.(m.machine_id, 'approved', { name, by: by ?? null, hostname, local: true });
+    return { machineId: m.machine_id, hostname };
+  }
+
   /** The owner's one tap: the newest join of `name`'s invites that waits gets its token at its next poll. */
   approve(name: string, by?: string): { machineId: string; hostname?: string; address?: string } {
     const { m, inv } = this.waiting(name);

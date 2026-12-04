@@ -6,8 +6,8 @@ import { paneLaunch } from '../../src/pane/launch.js';
 
 /*
  * An in-process herdr for the pane tests (docs/design/session-placement §5.5): never the machine's
- * own herdr. It answers `session list`, `tab create`, `pane process-info`, `pane run` and `agent
- * list` from its state; a `pane run` line starts the launcher in this process (its "shell" is this
+ * own herdr. It answers `session list`, `tab create`, `pane process-info`, `pane run`, `agent
+ * list` and `pane list` from its state; a `pane run` line starts the launcher in this process (its "shell" is this
  * process, so the launcher's pid is the pane's shell pid), with a test `execve` that stands for the
  * harness: it records what it was given and writes the Claude registry file and transcript a real
  * Claude Code would.
@@ -33,6 +33,10 @@ export interface FakeHerdrState {
   /** Panes herdr reports `blocked` (a startup screen, a menu). */
   blocked: Set<string>;
   tabs: { server: string; cwd: string; label: string; pane: string }[];
+  /** Each tab's terminal id → its pane id now (`pane list`); a test moves a pane by giving its terminal another id. */
+  terminals: Record<string, string>;
+  /** Every verb asked (the first two words), in order. */
+  verbs: string[];
   lines: { pane: string; line: string }[];
   /** What the launcher gets as its pane's environment (the person's rc files may set more). */
   paneEnv: Record<string, string>;
@@ -56,6 +60,8 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     shellPid: process.pid,
     blocked: new Set(),
     tabs: [],
+    terminals: {},
+    verbs: [],
     lines: [],
     paneEnv: { TERM: 'xterm-test', LANG: 'C.UTF-8', ANTHROPIC_MODEL: 'from-an-rc-file', CLAUDE_CONFIG_DIR: '/from/an/rc/file', HTTPS_PROXY: 'http://rc-proxy' },
     stub: () => undefined,
@@ -69,12 +75,14 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     const args = argv[0] === '--session' ? argv.slice(2) : [...argv];
     const server = argv[0] === '--session' ? argv[1]! : 'default';
     const verb = args.slice(0, 2).join(' ');
+    state.verbs.push(verb);
     if (verb === 'session list') return state.running ? ok({ sessions: state.servers.map((s) => ({ name: s.name, default: s.default, running: true })) }) : { ok: false, missing: false, timedOut: false };
     if (!state.running) return { ok: false, missing: false, timedOut: false };
     switch (verb) {
       case 'tab create': {
         const pane = `w1:p${n++}`;
         state.tabs.push({ server, cwd: args[args.indexOf('--cwd') + 1]!, label: args[args.indexOf('--label') + 1]!, pane });
+        state.terminals[`term-${n}`] = pane;
         if (state.tabTimeout) return { ok: false, missing: false, timedOut: true };
         return ok({ id: '1', result: { tab: { tab_id: `w1:t${n}` }, root_pane: { pane_id: pane, terminal_id: `term-${n}` } } });
       }
@@ -93,6 +101,8 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
       }
       case 'agent list':
         return ok({ id: '1', result: { agents: [...state.blocked].map((p) => ({ pane_id: p, agent: 'claude', agent_status: 'blocked' })) } });
+      case 'pane list':
+        return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal })) } });
       default:
         return { ok: false, missing: false, timedOut: false };
     }

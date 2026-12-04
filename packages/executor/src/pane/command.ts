@@ -9,12 +9,15 @@ import { findOnPath, type Instance } from '../config.js';
  * only (step 1a):
  *
  *   claude --session-id <uuid> [--model <id>] [--effort <level>] --permission-mode <m>
+ *          [--settings …] [--setting-sources …] [--plugin-dir …] [--add-dir …]
  *          [--disallowedTools …] [--append-system-prompt <instructions>] [-- <first message>]
  *
  * The uuid is the executor's, minted before the process starts. No hooks, no bridge, no host MCP.
  * The environment is what the headless adapter would get here: the executor's own, the instance's
- * `env` over it, its `configDir` as `CLAUDE_CONFIG_DIR`, with the parent-session markers unset (as
- * `aio tui` does). The effort goes as `--effort` when it is a level Claude Code takes (as the
+ * `env` over it (a `null` one removed), its `configDir` as `CLAUDE_CONFIG_DIR`, with the
+ * parent-session markers unset (as `aio tui` does). Its `settings`, `settingSources`, `plugins` and
+ * `additionalDirectories` go as the CLI's own flags, as the headless adapter passes them (not in the
+ * isolated posture); its `mcpServers`, `skills` and `extraArgs` are not given to the terminal UI yet. The effort goes as `--effort` when it is a level Claude Code takes (as the
  * headless session checks it); another is left out and named in `note`.
  */
 
@@ -56,10 +59,14 @@ const coded = (code: string, message: string, detail?: Record<string, unknown>) 
 
 /** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
 export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
-  const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string };
+  const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string; settings?: string | Record<string, unknown>; settingSources?: string[]; plugins?: string[]; additionalDirectories?: string[] };
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) if (v !== undefined) env[k] = v;
-  for (const [k, v] of Object.entries(inst.env)) if (v !== undefined) env[k] = v;
+  // The instance's `env` over it; a variable it sets to `null` is removed, as the headless adapter removes it.
+  for (const [k, v] of Object.entries(inst.env)) {
+    if (v !== undefined) env[k] = v;
+    else delete env[k];
+  }
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
   const isolated = a.isolatedPosture === true;
   if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
@@ -70,6 +77,17 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   const model = a.run.model || undefined;
   const mode = isolated ? 'default' : permissionModeFor(raw, model);
   const disallowed = [...new Set([...(raw.disallowedTools ?? []), ...(a.disallowedTools ?? []), ...(isolated ? ISOLATED_DISALLOWED_TOOLS : [])])];
+  // The instance's flag-layer settings, setting sources, plugin and extra directories, as the headless
+  // adapter gives them (none in the isolated posture); its `"env:NAME"` settings are already in `env`.
+  const dirs = isolated ? [] : [...new Set([...(launch.additionalDirectories ?? []), ...((raw as { additionalDirectories?: string[] }).additionalDirectories ?? [])])];
+  const layered = isolated
+    ? []
+    : [
+        ...(launch.settings !== undefined ? ['--settings', typeof launch.settings === 'string' ? launch.settings : JSON.stringify(launch.settings)] : []),
+        ...(launch.settingSources ? ['--setting-sources', launch.settingSources.join(',')] : []),
+        ...(launch.plugins ?? []).flatMap((p) => ['--plugin-dir', p]),
+        ...dirs.flatMap((d) => ['--add-dir', d]),
+      ];
   const argv = [
     file,
     '--session-id',
@@ -78,6 +96,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     ...(isEffort(a.run.effort) ? ['--effort', a.run.effort] : []),
     '--permission-mode',
     mode,
+    ...layered,
     ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
     ...(a.instructions ? ['--append-system-prompt', a.instructions] : []),
     ...(a.prompt ? ['--', a.prompt] : []),

@@ -289,8 +289,10 @@ export const ExecInventoryEntry = Type.Object({
   version: Type.String(),
   /**
    * `drive`, or `observe` (docs/design/observe-only §2.2): an instance that adopts a terminal agent a
-   * person started by hand (`open` with `resume`), never starts one; its caps are all false. A string
-   * so a later mode does not fail an older host's check.
+   * person started by hand (`open` with `resume`), never starts one; its caps are all false; or
+   * `pane` (docs/design/session-placement §5.3, step 1b): a pane-only instance, which takes an `open`
+   * only with `pane` (its terminal UI in a new herdr tab, never headless), as the host's own machine
+   * (`local`) offers its instances. A string so a later mode does not fail an older host's check.
    */
   mode: Type.String(),
   caps: HarnessCaps,
@@ -387,6 +389,25 @@ export const EXEC_OBSERVED_LIMITS = { maxEntries: 64, minMs: 2_000 } as const;
 export const ExecObservedFrame = Type.Object({ t: Type.Literal('observed'), rev: Count, list: Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries }) });
 export type ExecObservedFrame = Static<typeof ExecObservedFrame>;
 
+/**
+ * Feature `pane` (docs/design/session-placement §5.3, step 1b): whether this machine can start an
+ * agent in a new herdr tab, as the executor saw it when it said `hello`: `state` (`ready`,
+ * `not_running`, `not_installed`, `off`), the herdr `servers` running then, its `pane.default`
+ * (`pane` | `headless`: what a create that names this machine and says no `pane` gets, for a client
+ * that declared `session.pane`; built-in `headless` until pane input lands) and the `kinds` that may
+ * run in a pane. A create asks again (`place.check` with `pane`), so a stale `state` never decides one.
+ */
+export const ExecPaneInfo = Type.Object(
+  {
+    state: Type.String(),
+    servers: Type.Optional(Type.Array(Type.String())),
+    default: Type.Union([Type.Literal('pane'), Type.Literal('headless')]),
+    kinds: Type.Array(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ExecPaneInfo = Static<typeof ExecPaneInfo>;
+
 /** Executor → host, first frame after `welcome`. */
 export const ExecHello = Type.Object({
   t: Type.Literal('hello'),
@@ -403,6 +424,8 @@ export const ExecHello = Type.Object({
   observed: Type.Optional(Type.Array(ExecObserved, { maxItems: EXEC_OBSERVED_LIMITS.maxEntries })),
   /** The `rev` of `observed`. */
   observedRev: Type.Optional(Count),
+  /** Feature `pane`: whether it can start an agent in a new herdr tab now (`ExecPaneInfo`); absent from an executor without the feature. */
+  pane: Type.Optional(ExecPaneInfo),
 });
 export type ExecHello = Static<typeof ExecHello>;
 

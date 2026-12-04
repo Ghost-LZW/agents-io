@@ -699,6 +699,29 @@ rejected), also across a restart or upgrade of the daemon, and run when it is ba
 `executors` section a `remote` instance refuses to open, and nothing waits. Not
 yet: TLS on the listener, the host dialing a machine that listens.
 
+**Agents in a new herdr tab** (docs/HOSTS.md §4.21): `aio new --on box-a --pane "Fix the README"`
+(or the chat's `/new --on box-a --pane Fix the README`) runs Claude Code's own terminal UI in a new
+herdr tab on box-a, with the session's model and an id the executor chose; its first message is the
+prompt, its turns show here, and it is read only from here (type in that tab). Without herdr there
+it runs headless and says why (`--pane-required` refuses instead). Neither flag: that machine's
+default, `headless` unless its owner ran `aio exec pane default pane` there. A caller that is not
+the owner (a host connection, a display's plugin) needs the agent's `sessionParams.panes: true`.
+On this machine (`local`), turn on the host's own executor:
+
+```json
+"executors": { "local": true }
+```
+
+`aio serve` then starts `aio-exec` here over loopback (approved by itself, its files under
+`<dataDir>/local-exec/`, stopped when the daemon stops or dies), with one pane-only instance per
+Claude Code instance of this config (same name, executable, config dir, settings, env, model;
+`env:NAME` values from `.env.live` resolve there too); `aio new --pane "…"` opens the tab through it,
+and a create without `--pane` still runs in the daemon. `{ "local": { "pane": { "default": "pane" },
+"observe": false } }` sets its default and keeps it from listing this machine's terminal agents
+(`aio exec pane default` is for other machines). `aio sessions` shows `· pane herdr w1:p3` while the
+agent runs there, `aio executor list` `pane: herdr ready (default headless)`. `aio executor revoke
+local` turns it off and `aio executor approve local` back on.
+
 On any machine with the executor, `aio exec observe` lists the Claude Code sessions someone started by
 hand in a terminal there (bound to their conversation, or unbound with the reason), and
 `aio exec observe --follow <ref>` prints one's turns, tools and answers as they happen (`--json`:
@@ -714,7 +737,7 @@ arm64), run there:
 curl -fsSL https://github.com/<this repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
 ```
 
-On box-a everything is then `aio exec <op> …` (`join`, `run`, `status`, `observe`; `aio exec --help`
+On box-a everything is then `aio exec <op> …` (`join`, `run`, `status`, `observe`, `pane default`; `aio exec --help`
 lists the options). Running the line again updates the executor; restart `aio exec run` between turns
 (a turn in flight when it stops is settled ambiguous, never rerun).
 

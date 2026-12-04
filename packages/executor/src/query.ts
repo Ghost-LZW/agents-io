@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { EXEC_QUERY_OPS, type ExecQuery, type ExecQueryError, type ExecQueryResult } from '@agents-io/protocol';
-import type { ExecutorConfig, Instance } from './config.js';
+import { EXEC_QUERY_OPS, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult } from '@agents-io/protocol';
+import { readPaneDefault, type ExecutorConfig, type Instance, type PaneSettings } from './config.js';
 import { resolveCwd } from './open-args.js';
 import type { PaneHerdr } from './pane/herdr.js';
 
@@ -50,6 +50,19 @@ export async function paneCheck(args: Record<string, unknown>, kind: string | un
 }
 
 /**
+ * What `hello` says of panes here (feature `pane`, `ExecHello.pane`, session-placement §5.3 step
+ * 1b): herdr's state and servers now (`session list` only), the kinds that may run in a pane, and
+ * `pane.default` as the config file says it now (`aio exec pane default` takes effect at the next
+ * connection, without a restart).
+ */
+export async function paneInfo(s: PaneSettings, herdr: PaneHerdr, configPath?: string): Promise<ExecPaneInfo> {
+  const d = (configPath !== undefined ? readPaneDefault(configPath) : undefined) ?? s.default;
+  if (s.herdr === 'off') return { state: 'off', default: d, kinds: [...s.kinds] };
+  const r = await herdr.servers();
+  return { state: r.state, ...(r.state === 'ready' ? { servers: r.servers } : {}), default: d, kinds: [...s.kinds] };
+}
+
+/**
  * `place.check { cwd?, target?, kind? }`: the directory first (absent: the config's `defaultCwd`),
  * `cwd_refused` with `detail.reason` and the path as sent; then the instance: `target` when named
  * (an instance that drives, of `kind` when both are given), else the first driven instance of
@@ -62,7 +75,8 @@ export function placeCheck(args: Record<string, unknown>, cfg: ExecutorConfig): 
   if (!cwd.ok) return { ok: false, error: no('cwd_refused', cwd.error.message, { reason: cwd.reason ?? 'outside_roots', path: sent ?? cfg.defaultCwd }) };
   const target = str('target');
   const kind = str('kind');
-  const driven = [...cfg.instances.values()].filter((i) => (i.mode ?? 'drive') === 'drive' && !i.unavailable);
+  // A pane-only instance (session-placement §5.3) answers only a check that asks for a pane.
+  const driven = [...cfg.instances.values()].filter((i) => ((i.mode ?? 'drive') === 'drive' || (i.mode === 'pane' && args.pane === true)) && !i.unavailable);
   const kinds = [...new Set(driven.map((i) => i.kind))];
   let inst: Instance | undefined;
   if (target !== undefined) {

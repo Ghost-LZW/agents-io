@@ -29,7 +29,7 @@ import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
-import { answerQuery, shortenHome } from './query.js';
+import { answerQuery, paneInfo, shortenHome } from './query.js';
 import type { Observer } from './observe/observer.js';
 import { isObsCursor, OBSERVE_CURSOR_OPTION } from './observe/session.js';
 import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './pane/session.js';
@@ -427,6 +427,7 @@ export class HostRuntime {
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
       bindings,
       ...(this.observer ? { observed: this.observedNow(), observedRev: this.observer.rev } : {}),
+      ...(this.paneDeps ? { pane: await paneInfo(this.paneDeps.settings, this.paneDeps.herdr, this.cfg.path) } : {}),
     };
   }
 

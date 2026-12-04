@@ -355,6 +355,14 @@ const AgentEntry = Type.Object(
            * (`session.config.set`, feature `session.config`); going back to the agent's own needs none.
            */
           models: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
+          /**
+           * Whether a caller that is not the owner (a host connection, a display's plugin through
+           * `KernelContext.sessions.create`) may have this agent's new session run its harness's own
+           * terminal UI in a new herdr tab (`session.create`'s `pane`, docs/HOSTS.md §4.21). Absent or
+           * false: its `pane: true` runs headless (`paneSkipped`, reason `not_allowed`) and
+           * `pane: "required"` is refused `launch_not_allowed`.
+           */
+          panes: Type.Optional(Type.Boolean()),
         },
         Closed,
       ),
@@ -802,6 +810,8 @@ export interface SessionParams {
   machines?: string[] | '*';
   /** The model names a non-owner may choose at `session.create` (and with them `effort`, `harness`); absent: none. */
   models?: string[] | '*';
+  /** A non-owner's `session.create` may ask for a new herdr tab (`pane`); absent: false. */
+  panes?: boolean;
 }
 
 export interface Config {
@@ -1751,7 +1761,7 @@ function resolveSessionParams(p: NonNullable<AgentEntry['sessionParams']>, where
     if (p.envKeys.includes(k) && !envPathRoots[k]) fail(`${where}: ${k} is in envKeys, so envPathRoots.${k} must say under which roots its value may point`);
   }
   const grant = (k: 'machines' | 'models') => (p[k] === undefined ? {} : { [k]: p[k] === '*' ? '*' : [...new Set(p[k])] });
-  return { cwdRoots: p.cwdRoots.map(path), envKeys: [...p.envKeys], envPathRoots, ...grant('machines'), ...grant('models') };
+  return { cwdRoots: p.cwdRoots.map(path), envKeys: [...p.envKeys], envPathRoots, ...grant('machines'), ...grant('models'), ...(p.panes === true ? { panes: true } : {}) };
 }
 
 type AgentEntry = Static<typeof AgentEntry>;

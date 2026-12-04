@@ -463,6 +463,44 @@
         "observedRev": {
           "minimum": 0,
           "type": "integer"
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "state",
+            "default",
+            "kinds"
+          ],
+          "properties": {
+            "state": {
+              "type": "string"
+            },
+            "servers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "const": "pane",
+                  "type": "string"
+                },
+                {
+                  "const": "headless",
+                  "type": "string"
+                }
+              ]
+            },
+            "kinds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },

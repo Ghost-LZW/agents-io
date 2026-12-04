@@ -1,7 +1,8 @@
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ClientResultFrame, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type ModuleManifest, type ObserveDeclaration, type PlacementMachine } from '@agents-io/protocol';
+import { ClientResultFrame, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type ObserveDeclaration, type Origin, type PlacementMachine, type PlacementPane } from '@agents-io/protocol';
 import { FakeHarness } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry } from '@agents-io/kernel';
+import { FEATURES, ModuleRegistry, placementColumn, whereLine } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { paneColumn } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
@@ -27,9 +28,14 @@ const raw = () => ({
 type Mode = 'started' | 'waiting' | 'fail';
 const PANE = { mux: 'herdr', server: 'default', id: 'w1:p3' };
 
-/** `box-a`, with herdr there or not (`herdr`), an executor that opens panes or an older one (`features`). */
-function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off'; mode?: Mode; kinds?: string[] } = {}) {
+/**
+ * `box-a`, with herdr there or not (`herdr`), an executor that opens panes or an older one
+ * (`features`), what its hello said of panes (`pane`, with its `pane.default`); `name: "local"`:
+ * the host's own local executor child (pane-only instances, so no driven instance listed).
+ */
+function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off'; mode?: Mode; kinds?: string[]; pane?: PlacementPane; name?: string; state?: 'ready' | 'away' } = {}) {
   const asked: Record<string, unknown>[] = [];
+  let kernel: KernelContext | undefined;
   const opened: { args: HarnessOpenArgs; pane: { label?: string } | undefined }[] = [];
   const mode = o.mode ?? 'started';
   // The executor's pane session as the host sees it: session.bound with the pane (read only), then the first turn's answer.
@@ -42,21 +48,23 @@ function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off';
     const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
     t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
   });
+  const local = o.name === 'local';
   const machine: PlacementMachine = {
-    name: 'box-a',
-    self: false,
-    hostname: 'box-a.example',
-    state: 'ready',
-    kinds: o.kinds ?? ['claude-code'],
+    name: o.name ?? 'box-a',
+    self: local,
+    hostname: local ? 'this-host' : 'box-a.example',
+    state: o.state ?? 'ready',
+    kinds: local ? [] : (o.kinds ?? ['claude-code']),
     defaultCwd: '~',
     features: o.features ?? ['query', 'pane'],
-    instances: (o.kinds ?? ['claude-code']).map((k) => ({ target: k === 'codex' ? 'cx' : 'claude', kind: k })),
+    instances: local ? [] : (o.kinds ?? ['claude-code']).map((k) => ({ target: k === 'codex' ? 'cx' : 'claude', kind: k })),
+    ...(o.pane ? { pane: o.pane } : {}),
     observed: [],
   };
   const module: ModuleManifest = {
     id: 'box',
     kind: 'feature',
-    setup: () => ({
+    setup: (k) => ((kernel = k), {
       placement: {
         machines: () => [machine],
         adapterFor: (m: string, target: string, x: { cwdOf(key: string): string | undefined; paneOf?(key: string): { label?: string } | undefined }): HarnessAdapter => ({
@@ -68,19 +76,20 @@ function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off';
             if (pane && mode === 'fail') throw Object.assign(new Error("box-a: the new tab's shell never reached its prompt; the tab herdr w1:p3 stays open: close it when you have read it"), { code: 'pane_start_failed' });
             return fake.open(args);
           },
-          placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target, kind: machine.instances![0]!.kind, ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
+          placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: machine.hostname!, target, kind: machine.instances![0]?.kind ?? 'claude-code', ...(local ? { self: true } : {}), ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
         }),
         query: async (_m: string, _op: 'place.check', args: Record<string, unknown>) => {
           asked.push(args);
           // As an executor answers it: the kinds it runs in panes first (Claude Code in step 1a), then its herdr.
           if (args.pane === true && args.kind !== 'claude-code') throw Object.assign(new Error(`${String(args.kind)} cannot run in a pane on this machine (pane.kinds: claude-code)`), { code: 'pane_unsupported', detail: { reason: 'kind', kind: args.kind } });
           if (args.pane === true && (o.herdr ?? 'ready') !== 'ready') throw Object.assign(new Error('herdr is not running on this machine'), { code: 'herdr_unavailable', detail: { reason: o.herdr, cwd: '~/src/app' } });
-          return { cwd: '~/src/app', target: machine.instances![0]!.target, kind: machine.instances![0]!.kind, ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}) };
+          const target = local ? String(args.target) : machine.instances![0]!.target;
+          return { cwd: '~/src/app', target, kind: local ? String(args.kind) : machine.instances![0]!.kind, ...(args.pane === true ? { pane: { state: 'ready', server: 'default' } } : {}) };
         },
       },
     }),
   };
-  return { module, asked, opened };
+  return { module, asked, opened, machine, fake, kernel: () => kernel! };
 }
 
 async function frame(c: { exchange(f: Record<string, unknown>): Promise<ClientResultFrame> }, f: Record<string, unknown>): Promise<ClientResultFrame> {
@@ -210,5 +219,183 @@ describe('session.create with pane', () => {
     expect(paneColumn({ hosting: 'pane', paneStart: { state: 'pending' } })).toBe('  in a new herdr tab with the first message');
     expect(paneColumn({ hosting: 'headless', paneSkipped: { reason: 'not_running', message: 'herdr is not running on box-c; started headless' } })).toBe('  headless (herdr is not running on box-c)');
     expect(paneColumn({})).toBe('');
+  });
+});
+
+const OWNER: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' };
+const READY: PlacementPane = { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] };
+
+describe('session.pane step 1b: placement, the default, the grant, local, chat', () => {
+  it('placement says hosting and the pane; aio sessions shows "· pane herdr w1:p3", /status "in herdr w1:p3 (started by agents-io)"; a headless one says headless #PL-9', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const a = await c.createSession({ machine: 'box-a', model: 'id:claude-fast-1', pane: true, input: hi });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    const p = w.gw.sessions().find((s) => s.sessionKey === a.sessionKey)!.placement!;
+    expect(p).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE, observed: false });
+    expect(placementColumn(p)).toBe('box-a:~/src/app claude-code claude-fast-1 · pane herdr w1:p3');
+    expect(whereLine(p)).toMatch(/^Where: box-a ~\/src\/app · claude-code \(claude\).* · in herdr w1:p3 \(started by agents-io\)$/);
+    const listed = await cli(['sessions', '--socket', w.config.socketPath]);
+    expect(listed.out.split('\n').find((l) => l.startsWith(a.sessionKey))).toContain('· pane herdr w1:p3');
+    // Before its tab opened: in a pane, none said (PL-1).
+    const pending = await c.createSession({ machine: 'box-a', pane: true });
+    expect(w.gw.placement(pending.sessionKey)).toMatchObject({ hosting: 'pane' });
+    expect(w.gw.placement(pending.sessionKey)).not.toHaveProperty('pane');
+    expect(placementColumn(w.gw.placement(pending.sessionKey)!)).toMatch(/ · pane \(not running\)$/);
+    expect(whereLine(w.gw.placement(pending.sessionKey)!)).toMatch(/ · in a herdr tab \(not running\)$/);
+    // Its terminal UI exited (the binding ended by itself): the pane it had is no longer said; herdr may give its id to another tab.
+    box.fake.sessions.find((s) => s.args.sessionKey === a.sessionKey)!.queue.close();
+    await until(() => w.gw.placement(a.sessionKey)!.pane === undefined);
+    expect(placementColumn(w.gw.placement(a.sessionKey)!)).toBe('box-a:~/src/app claude-code claude-fast-1 · pane (not running)');
+    const plain = await c.createSession({ machine: 'box-a' });
+    expect(w.gw.placement(plain.sessionKey)).toMatchObject({ hosting: 'headless' });
+    expect(placementColumn(w.gw.placement(plain.sessionKey)!)).not.toContain('pane');
+  });
+
+  it('pane.default: a client that declares session.pane and names the machine gets that machine\'s default (pane: a tab; headless: headless, the answer says so); one that does not declare it, or names no machine, gets headless and none of the new fields; a default never fails a create #PL-9', async () => {
+    const box = boxA({ pane: { ...READY, default: 'pane' } });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const c = await w.client();
+    const machines = (await frame(c, { type: 'machines' })).value as { machines: PlacementMachine[] };
+    expect(machines.machines.find((m) => m.name === 'box-a')!.pane).toEqual({ ...READY, default: 'pane' });
+    const d = (await frame(c, { type: 'session.create', opId: 'd-1', machine: 'box-a', declares: ['session.pane'], input: hi })).value as SessionCreateAnswer;
+    expect(d).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
+    expect(box.opened.at(-1)!.pane).toEqual({ label: 'coder' });
+    // Not declared: headless, no new field, herdr not asked.
+    const asked = box.asked.filter((q) => q.pane === true).length;
+    const opens = box.opened.length;
+    const n = (await frame(c, { type: 'session.create', opId: 'd-2', machine: 'box-a', input: hi })).value as SessionCreateAnswer;
+    for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(n).not.toHaveProperty(k);
+    await until(() => box.opened.length > opens);
+    expect(box.opened.at(-1)!.pane).toBeUndefined();
+    // No machine named: the agent's place, headless, no new field.
+    const none = (await frame(c, { type: 'session.create', opId: 'd-3', declares: ['session.pane'] })).value as SessionCreateAnswer;
+    for (const k of ['hosting', 'paneStart', 'paneSkipped']) expect(none).not.toHaveProperty(k);
+    // --headless wins over the default.
+    expect((await frame(c, { type: 'session.create', opId: 'd-4', machine: 'box-a', declares: ['session.pane'], pane: false })).value).toMatchObject({ hosting: 'headless' });
+    expect(box.asked.filter((q) => q.pane === true).length).toBe(asked);
+    // aio new declares it: no flag on such a machine opens a tab.
+    const cliNew = await cli(['new', '--socket', w.config.socketPath, '--on', 'box-a', 'hi']);
+    expect(cliNew.code, cliNew.err).toBe(0);
+    expect(cliNew.out.split('\n')[0]).toMatch(/ {2}in herdr w1:p3 \(new tab\)$/);
+
+    // The default pane where herdr is down: headless and why, never a refusal.
+    const down = boxA({ herdr: 'not_running', pane: { ...READY, state: 'not_running', default: 'pane' } });
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, down.module]) });
+    const c2 = await w2.client();
+    expect((await frame(c2, { type: 'session.create', opId: 'x-1', machine: 'box-a', declares: ['session.pane'] })).value).toMatchObject({ created: true, hosting: 'headless', paneSkipped: { reason: 'not_running' } });
+    const quiet = await cli(['new', '--socket', w2.config.socketPath, '--on', 'box-a', '--detach', 'x']);
+    expect(quiet.out.split('\n')[0]).toMatch(/ {2}headless \(box-a: herdr is not running on this machine\)$/);
+
+    // The built-in default (headless): the declared client hears headless, nothing skipped, herdr not asked.
+    const plain = boxA({ pane: READY });
+    const w3 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, plain.module]) });
+    const h = (await frame(await w3.client(), { type: 'session.create', opId: 'h-1', machine: 'box-a', declares: ['session.pane'] })).value as SessionCreateAnswer;
+    expect(h.hosting).toBe('headless');
+    expect(h).not.toHaveProperty('paneSkipped');
+    expect(plain.asked.some((q) => q.pane === true)).toBe(false);
+    const q = await cli(['new', '--socket', w3.config.socketPath, '--on', 'box-a', '--detach', 'x']);
+    expect(q.out.split('\n')[0]).not.toMatch(/headless/);
+   }, 30_000);
+
+  it('a caller that is not the owner: with sessionParams.panes a pane (a host connection, a display\'s plugin through KernelContext.sessions.create); without it pane: true is headless with paneSkipped not_allowed and "required" is launch_not_allowed #PL-9', async () => {
+    const grant = (panes?: boolean) => ({ ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], ...(panes !== undefined ? { panes } : {}) } } } });
+    const no = boxA();
+    const w = await daemon({ raw: grant(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, no.module]) });
+    const h = await w.host();
+    const soft = (await frame(h, { type: 'session.create', opId: 'n-1', machine: 'box-a', pane: true, input: hi })).value as SessionCreateAnswer;
+    expect(soft).toMatchObject({ hosting: 'headless', paneSkipped: { reason: 'not_allowed', message: expect.stringContaining('sessionParams.panes') } });
+    expect(no.opened.at(-1)?.pane).toBeUndefined();
+    expect((await frame(h, { type: 'session.create', opId: 'n-2', machine: 'box-a', pane: 'required' })).error).toMatchObject({ code: 'launch_not_allowed', detail: { fields: ['pane'], reason: 'not_allowed' } });
+    expect(await no.kernel().sessions.create({ opId: 'n-3', machine: 'box-a', pane: true }, DISPLAY)).toMatchObject({ ok: true, value: { hosting: 'headless', paneSkipped: { reason: 'not_allowed' } } });
+    expect(no.asked.some((q) => q.pane === true)).toBe(false);
+
+    const yes = boxA();
+    const w2 = await daemon({ raw: grant(true), moduleRegistry: new ModuleRegistry([...builtinModules.modules, yes.module]) });
+    const h2 = await w2.host();
+    expect((await frame(h2, { type: 'session.create', opId: 'y-1', machine: 'box-a', pane: 'required', input: hi })).value).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
+    const k = await yes.kernel().sessions.create({ opId: 'y-2', sessionKey: 'display:x', machine: 'box-a', pane: true, input: hi }, DISPLAY);
+    expect(k).toMatchObject({ ok: true, value: { sessionKey: 'display:x', hosting: 'pane', paneStart: { state: 'started' } } });
+    expect(yes.opened.filter((x) => x.pane)).toHaveLength(2);
+    // The owner needs no grant.
+    expect(await yes.kernel().sessions.create({ opId: 'y-3', machine: 'box-a', pane: true }, OWNER)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
+  });
+
+  it('local: a create on this machine in a tab goes to the local executor child\'s pane-only instance of the same name (@local/cc), checked there in the directory a lane would open in; without the child "required" is pane_unsupported local and true runs in this process; the same create works from local and from another machine #PL-9', async () => {
+    const child = boxA({ name: 'local', pane: READY });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, child.module]) });
+    const c = await w.client();
+    expect(w.gw.machines()[0]).toMatchObject({ name: 'local', self: true, pane: READY });
+    const a = await c.createSession({ pane: true, title: 'Here', input: hi });
+    expect(a).toMatchObject({ hosting: 'pane', paneStart: { state: 'started', pane: PANE } });
+    expect(child.asked).toEqual([{ cwd: join(w.dir, 'work'), target: 'cc', kind: 'claude-code', pane: true }]);
+    expect(child.opened.at(-1)!.pane).toEqual({ label: 'Here' });
+    expect(child.opened.at(-1)!.args.cwd).toBe(join(w.dir, 'work'));
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    const p = w.gw.placement(a.sessionKey)!;
+    expect(p).toMatchObject({ machine: 'local', self: true, hosting: 'pane', pane: PANE, harness: { instance: '@local/cc', target: 'cc', kind: 'claude-code' } });
+    expect(w.gw.hub.log.read(a.sessionKey, 0).find((e) => e.body.t === 'turn.started')!.body).toMatchObject({ run: { harness: '@local/cc' } });
+    // Read only from here, as on any machine.
+    await expect(c.input(a.sessionKey, 'more')).rejects.toMatchObject({ code: 'read_only: type in herdr w1:p3; input from here comes next' });
+    // A headless create on local stays in this process.
+    const headless = await c.createSession({ machine: 'local', input: hi });
+    expect(w.gw.placement(headless.sessionKey)).toMatchObject({ machine: 'local', hosting: 'headless', harness: { instance: 'cc' } });
+    // The same create from a chat.
+    const alice = { channelUserId: 'alice', evidence: 'platform_signed' as const };
+    await w.chat.inject({ sender: alice, text: 'hi' });
+    const replies = () => w.chat.sent.map((x) => x.edits.at(-1)?.text ?? x.msg.text ?? '');
+    const before = w.chat.sent.length;
+    await w.chat.inject({ sender: alice, text: '/new --on local --pane Fix it' });
+    expect(await until(() => replies().slice(before).find((t) => t.startsWith('New topic')))).toMatch(/It runs on local in ~?.* · claude-code · in a new herdr tab on local with your next message/);
+
+    // No child: "required" refused, true runs here and says why.
+    const w2 = await daemon({ raw: raw() });
+    const c2 = await w2.client();
+    expect(await frame(c2, { type: 'session.create', opId: 'l-1', pane: 'required' })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'local' }, message: expect.stringContaining('local executor') } });
+    const soft = await c2.createSession({ pane: true });
+    expect(soft).toMatchObject({ hosting: 'headless', paneSkipped: { reason: 'local' } });
+    expect(w2.gw.placement(soft.sessionKey)).toMatchObject({ machine: 'local', hosting: 'headless', harness: { instance: 'cc' } });
+    // The child there, herdr not: headless here, and why.
+    const down = boxA({ name: 'local', herdr: 'not_running', pane: { ...READY, state: 'not_running' } });
+    const w3 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, down.module]) });
+    const s3 = await (await w3.client()).createSession({ pane: true });
+    expect(s3).toMatchObject({ hosting: 'headless', paneSkipped: { reason: 'not_running' } });
+    expect(w3.gw.placement(s3.sessionKey)).toMatchObject({ harness: { instance: 'cc' } });
+  });
+
+  it('chat: /new --on box-a --pane opens the topic\'s session in a new tab with the next message, said in the reply; /status names the tab; --on lists "pane: herdr"; two pane flags are refused #PL-9', async () => {
+    const box = boxA({ pane: READY });
+    const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const alice = { channelUserId: 'alice', evidence: 'platform_signed' as const };
+    const replies = () => w.chat.sent.map((x) => x.edits.at(-1)?.text ?? x.msg.text ?? '');
+    const say = async (text: string, pick: (t: string) => boolean) => {
+      const before = w.chat.sent.length;
+      await w.chat.inject({ sender: alice, text });
+      return until(() => replies().slice(before).find(pick));
+    };
+    await w.chat.inject({ sender: alice, text: 'hi' });
+    await until(() => w.gw.sessions().some((x) => x.state === 'idle' && x.head > 0));
+    expect((await say('/new --on', (t) => t.startsWith('Machines:'))).split('\n').find((l) => l.startsWith('- box-a'))).toMatch(/ · pane: herdr$/);
+    expect(await say('/new --on box-a --pane --headless x', (t) => t.startsWith('Give one'))).toBe('Give one of --pane, --pane-required, --headless.');
+    const reply = await say('/new --on box-a --pane Fix it', (t) => t.startsWith('New topic'));
+    expect(reply).toBe('New topic: Fix it. It runs on box-a in ~/src/app · claude-code · in a new herdr tab on box-a with your next message (read only from here: type in that tab). Your next message starts it; /topics lists the earlier ones.');
+    const t = w.gw.topics.list({ conversation: 'fake:default:c1' }).find((x) => x.state === 'current')!;
+    await w.chat.inject({ sender: alice, text: 'hello' });
+    await until(() => w.gw.hub.log.read(t.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    // The tab's label is the topic's title.
+    expect(box.opened.at(-1)!.pane).toEqual({ label: 'Fix it' });
+    expect(w.gw.placement(t.sessionKey)).toMatchObject({ hosting: 'pane', pane: PANE });
+    expect(await say('/status', (x) => x.includes('Where:'))).toContain('· in herdr w1:p3 (started by agents-io)');
+    // herdr down: the reply says headless and why.
+    const down = boxA({ herdr: 'not_running', pane: { ...READY, state: 'not_running' } });
+    const w2 = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, down.module]) });
+    await w2.chat.inject({ sender: alice, text: 'hi' });
+    await until(() => w2.gw.sessions().some((x) => x.state === 'idle' && x.head > 0));
+    const before = w2.chat.sent.length;
+    await w2.chat.inject({ sender: alice, text: '/new --on box-a --pane Later' });
+    const r2 = await until(() => w2.chat.sent.slice(before).map((x) => x.edits.at(-1)?.text ?? x.msg.text ?? '').find((x) => x.startsWith('New topic')));
+    expect(r2).toContain('· headless (box-a: herdr is not running on this machine)');
   });
 });

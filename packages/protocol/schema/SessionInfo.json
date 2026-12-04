@@ -415,6 +415,22 @@
             }
           }
         },
+        "hosting": {
+          "anyOf": [
+            {
+              "const": "headless",
+              "type": "string"
+            },
+            {
+              "const": "pane",
+              "type": "string"
+            },
+            {
+              "const": "terminal",
+              "type": "string"
+            }
+          ]
+        },
         "harness": {
           "type": "object",
           "required": [

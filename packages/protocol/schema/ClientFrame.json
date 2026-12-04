@@ -818,6 +818,15 @@
               "type": "string"
             }
           ]
+        },
+        "declares": {
+          "maxItems": 16,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "maxLength": 64,
+            "type": "string"
+          }
         }
       }
     },

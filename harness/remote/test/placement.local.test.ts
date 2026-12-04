@@ -1,7 +1,12 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ExecInventoryEntry, ExecObserved, HarnessCaps, KernelContext, KernelOutcome } from '@agents-io/protocol';
-import { executorsInstance, placementMachines } from '../src/feature.js';
+import { executorsInstance, executorsModule, placementMachines } from '../src/feature.js';
+import { LocalChild } from '../src/local.js';
 import { observeSessionKey } from '../src/host.js';
 import { observeAdapter } from '../src/observe.js';
 import { RemoteHarness } from '../src/session.js';
@@ -113,5 +118,165 @@ describe('session placement on the executors side', () => {
     expect(inst.connect({ op: 'invite', name: 'box-a' })).toMatchObject({ ok: true });
     // Invited, not approved: no machine a session can run on yet.
     expect(inst.placement.machines()).toEqual([]);
+  });
+});
+
+describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9', () => {
+  it('machines: a machine whose executor opens herdr tabs lists pane from its last hello (state, servers, its pane.default, kinds); aio executor list says it; one without the feature lists none', async () => {
+    const h = newHost();
+    const a = await enrolled(h.host, 'box-a');
+    const b = await enrolled(h.host, 'box-b', 'm'.repeat(22));
+    const pane = { state: 'ready', servers: ['default'], default: 'pane' as const, kinds: ['claude-code'] };
+    new FakeLink(h.host, a.machineId).connect(hello({ inventory: [inv('claude', 'claude-code')], exec: { impl: 'aio-exec', version: '0.1.0', features: ['query', 'pane'] }, pane }));
+    // A pane said without the feature is not taken.
+    new FakeLink(h.host, b.machineId).connect(hello({ inventory: [inv('claude', 'claude-code')], exec: { impl: 'aio-exec', version: '0.1.0', features: ['query'] }, pane }));
+    const list = placementMachines(h.host);
+    expect(list[0]!.pane).toEqual({ mux: 'herdr', ...pane });
+    expect(list[1]).not.toHaveProperty('pane');
+  });
+
+  it('executors.local: the host\'s own machine is approved without a join, its token and config written 0600 for the child: one pane-only instance per Claude Code instance of the same name, its pane section; the child runs aio-exec run with them, and is stopped with the module; a revoked local stays off', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-local-exec-'));
+    const resolved = executorsModule.config!.resolve(
+      { local: { pane: { default: 'pane' } } },
+      {
+        where: 'executors',
+        env: {},
+        substitute: (v: unknown) => v,
+        path: (p: string) => (p.startsWith('/') ? p : join('/cfg', p)),
+        valueAt: (d: string) => (d === 'dataDir' ? dir : d === 'harnesses' ? { cc: { use: 'claude-code', executable: 'bin/claude', configDir: '/c', env: { K: 'env:KEY' }, run: { model: 'm1', other: 1 } }, cx: { use: 'codex' }, box: { use: 'remote', machine: 'b', target: 't' } } : undefined),
+        harnesses: ['cc', 'cx', 'box'],
+        fail: (m: string) => {
+          throw new Error(m);
+        },
+      },
+    );
+    expect(resolved.local).toEqual({ dir: join(dir, 'local-exec'), instances: { cc: { use: 'claude-code', mode: 'pane', executable: '/cfg/bin/claude', configDir: '/c', env: { K: 'env:KEY' }, run: { model: 'm1' } } }, pane: { default: 'pane' } });
+
+    const db = new DatabaseSync(':memory:');
+    const log = new FakeLog();
+    const lines: string[] = [];
+    const k = { id: 'executors', log: (_l: string, m: string) => lines.push(m), db, events: (key: string, from?: number) => log.events(key, from ?? 0), appendNative: () => {}, stopping: () => false } as unknown as KernelContext;
+    const spawned: { command: string; args: string[] }[] = [];
+    const killed: string[] = [];
+    const fakeSpawn = ((command: string, args: string[]) => {
+      spawned.push({ command, args });
+      const child = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null as number | null, signalCode: null as string | null, stderr: null, kill: (sig: string) => (killed.push(sig), setTimeout(() => child.emit('exit', null, sig), 5), true) });
+      return child;
+    }) as never;
+    const inst = executorsInstance(k, { ...resolved, listen: { host: '0.0.0.0', port: 0 } }, { pollMs: 50 }, { program: () => ({ command: '/usr/bin/node', args: ['/opt/aio-exec/main.js'] }), spawn: fakeSpawn });
+    await inst.start();
+    expect(spawned).toHaveLength(1);
+    const [cmd] = spawned;
+    expect(cmd!.command).toBe('/usr/bin/node');
+    const stateDir = join(dir, 'local-exec', 'state');
+    const configPath = join(dir, 'local-exec', 'config.json');
+    expect(cmd!.args).toEqual(['/opt/aio-exec/main.js', 'run', '--state', stateDir, '--config', configPath]);
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    const hostId = Object.keys(config.hosts)[0]!;
+    expect(config).toMatchObject({ hosts: { [hostId]: { url: expect.stringMatching(/^ws:\/\/127\.0\.0\.1:\d+\/executor$/) } }, harnesses: resolved.local!.instances, cwdRoots: ['/'], defaultCwd: '~', pane: { default: 'pane' } });
+    expect(statSync(configPath).mode & 0o777).toBe(0o600);
+    const token = join(stateDir, 'hosts', hostId, 'token');
+    expect(statSync(token).mode & 0o777).toBe(0o600);
+    // The token the child holds is the one the host checks; local is approved, never invited.
+    expect(inst.connect({ op: 'list' })).toMatchObject({ ok: true, value: [expect.objectContaining({ name: 'local', state: 'approved' })] });
+    const { ExecutorHost } = await import('../src/host.js');
+    const host = ExecutorHost.of(db as never, { events: () => [] });
+    expect(host.enroll.authenticate(`Bearer ${readFileSync(token, 'utf8')}`)).toMatchObject({ ok: true, machine: { name: 'local' } });
+    await inst.stop();
+    expect(killed).toEqual(['SIGTERM']);
+
+    // Revoked by the owner: it stays off at the next start.
+    host.enroll.revoke('local');
+    const again = executorsInstance(k, { ...resolved, listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 }, { program: () => ({ command: 'x', args: [] }), spawn: fakeSpawn });
+    await again.start();
+    cleanup.push(() => again.stop());
+    expect(spawned).toHaveLength(1);
+    expect(lines.some((l) => l.includes('revoked') && l.includes('aio executor approve local'))).toBe(true);
+    // aio executor approve local lets it in again and starts it now, with a fresh token.
+    expect(again.connect({ op: 'approve', name: 'local' })).toMatchObject({ ok: true, value: { local: 'started' } });
+    expect(spawned).toHaveLength(2);
+    expect(host.enroll.authenticate(`Bearer ${readFileSync(token, 'utf8')}`)).toMatchObject({ ok: true, machine: { name: 'local', state: 'approved' } });
+    // Revoking it stops the running child at once.
+    expect(again.connect({ op: 'revoke', name: 'local' })).toMatchObject({ ok: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(killed).toEqual(['SIGTERM', 'SIGTERM']);
+    // Without a program (aio-exec not installed): one line, nothing started.
+    const none = executorsInstance(k, { ...resolved, local: { ...resolved.local!, dir: join(dir, 'other') }, listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 50 }, { program: () => undefined, spawn: fakeSpawn });
+    await none.start();
+    cleanup.push(() => none.stop());
+    expect(lines.some((l) => l.includes('not installed'))).toBe(true);
+  });
+
+  it('executors.local takes what the headless session of the same name gets: settings, plugins, directories and env (a null kept to unset there, env:NAME kept as a reference, a variable only the env file has given to the child\'s environment); the older harness block and no block give claude-code #PL-9', () => {
+    const resolve = (o: { harnesses?: unknown; harness?: unknown; names: string[]; env: Record<string, string> }) =>
+      executorsModule.config!.resolve(
+        { local: true },
+        {
+          where: 'executors',
+          env: o.env,
+          substitute: (v: unknown) => v,
+          path: (p: string) => (p.startsWith('/') ? p : join('/cfg', p)),
+          valueAt: (d: string) => (d === 'dataDir' ? '/data' : d === 'harnesses' ? o.harnesses : d === 'harness' ? o.harness : undefined),
+          harnesses: o.names,
+          fail: (m: string) => {
+            throw new Error(m);
+          },
+        },
+      ).local!;
+    const named = resolve({
+      harnesses: { cc: { use: 'claude-code', executable: 'claude', settings: { env: { TOKEN: 'env:AIO_T_TOKEN' } }, settingSources: ['user'], plugins: ['p'], additionalDirectories: ['/d'], extraArgs: { x: null }, env: { GONE: null, K: 'env:AIO_T_FILE', L: 'lit', P: 'env:PATH' } } },
+      names: ['cc'],
+      env: { AIO_T_FILE: 'from-file', AIO_T_TOKEN: 'tok', ...(process.env.PATH ? { PATH: process.env.PATH } : {}) },
+    });
+    expect(named.instances).toEqual({
+      cc: { use: 'claude-code', mode: 'pane', executable: 'claude', settings: { env: { TOKEN: 'env:AIO_T_TOKEN' } }, settingSources: ['user'], plugins: ['/cfg/p'], additionalDirectories: ['/d'], extraArgs: { x: null }, env: { GONE: null, K: 'env:AIO_T_FILE', L: 'lit', P: 'env:PATH' } },
+    });
+    // Only what the daemon's own environment lacks; no value is written to the config.
+    expect(named.childEnv).toEqual({ AIO_T_FILE: 'from-file', AIO_T_TOKEN: 'tok' });
+    // The older block: its claude-code section, with the env-file keys its headless session gets.
+    const legacy = resolve({ harness: { 'claude-code': { claudePath: 'bin/claude', run: { model: 'm2' } } }, names: ['claude-code'], env: { ANTHROPIC_BASE_URL_AIO_T: 'https://gw', OTHER_AIO_T: 'x' } });
+    expect(legacy.instances).toEqual({ 'claude-code': { use: 'claude-code', mode: 'pane', executable: '/cfg/bin/claude', run: { model: 'm2' } } });
+    expect(legacy.childEnv).toEqual({ ANTHROPIC_BASE_URL_AIO_T: 'https://gw' });
+    // No block at all: Claude Code is the default kind.
+    expect(resolve({ names: ['claude-code'], env: {} }).instances).toEqual({ 'claude-code': { use: 'claude-code', mode: 'pane' } });
+    expect(resolve({ harness: { use: 'codex' }, names: ['codex'], env: {} }).instances).toEqual({});
+  });
+
+  it('the local child: started with its env-file variables and a stdin pipe it stops with; quick exits double the delay, a run that lasted starts it over; another aio-exec holding its state is not raced #PL-9', async () => {
+    vi.useFakeTimers();
+    cleanup.push(() => vi.useRealTimers());
+    const dir = mkdtempSync(join(tmpdir(), 'aio-local-child-'));
+    const lines: string[] = [];
+    const children: (EventEmitter & { stderr: EventEmitter })[] = [];
+    const opts: { stdio?: unknown; env?: Record<string, string> }[] = [];
+    const fakeSpawn = ((_c: string, _a: string[], o: { stdio?: unknown; env?: Record<string, string> }) => {
+      opts.push(o);
+      const stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+      const child = Object.assign(new EventEmitter(), { pid: 1, exitCode: null, signalCode: null, stdin: null, stderr, kill: () => true });
+      children.push(child);
+      return child;
+    }) as never;
+    const host = { hostId: 'h_aaaaaaaaaaaaaaaa', enroll: { localMachine: () => ({ machineId: 'm_x', token: 'aiom_x' }) } } as never;
+    const c = new LocalChild({ dir, instances: {}, childEnv: { AIO_T_FILE: 'v' } }, { program: () => ({ command: 'node', args: [] }), spawn: fakeSpawn, restartMs: 1000, stableMs: 60_000 }, (_l, m) => lines.push(m));
+    expect(c.start(host, { host: '127.0.0.1', port: 1 })).toBe(true);
+    expect(opts[0]).toMatchObject({ stdio: ['pipe', 'ignore', 'pipe'], env: { AIO_T_FILE: 'v', AIO_EXEC_WITH_PARENT: 'stdin' } });
+    const delays = () => lines.filter((l) => l.includes('starting it again')).map((l) => /in (\d+) s/.exec(l)![1]);
+    children[0]!.emit('exit', 1, null);
+    vi.advanceTimersByTime(1000);
+    children[1]!.emit('exit', 1, null);
+    vi.advanceTimersByTime(2000);
+    expect(children).toHaveLength(3);
+    vi.advanceTimersByTime(61_000);
+    children[2]!.emit('exit', 1, null);
+    expect(delays()).toEqual(['1', '2', '1']);
+    vi.advanceTimersByTime(1000);
+    // Its state directory is another aio-exec's: said once, not started again.
+    children[3]!.stderr.emit('data', 'aio exec (local): another executor (pid 77) uses /x/state\n');
+    children[3]!.emit('exit', 1, null);
+    vi.advanceTimersByTime(120_000);
+    expect(children).toHaveLength(4);
+    expect(lines.some((l) => l.includes('another aio-exec (pid 77) already runs'))).toBe(true);
+    await c.stop();
   });
 });

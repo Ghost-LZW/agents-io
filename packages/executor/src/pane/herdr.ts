@@ -7,7 +7,9 @@ import type { HerdrStatus } from '../observe/herdr.js';
  * (`observe/herdr.ts`), and asks only this: which servers run (`session list --json`), a new tab
  * (`tab create --cwd --label --no-focus`, with its own timeout and never retried: an error or a
  * timeout does not prove that nothing opened), the new pane's shell (`pane process-info`), the one
- * launch line into that pane (`pane run`), and herdr's state of the agent there (`agent list`).
+ * launch line into that pane (`pane run`), herdr's state of the agent there (`agent list`), and
+ * where that pane is now (`pane list`, by its terminal id: a pane moved to another workspace gets a
+ * new pane id, step 1b).
  *
  * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
  * `--focus`, so no tab or pane is ever moved, resized, split, focused or closed, and herdr is never
@@ -35,7 +37,7 @@ export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
   });
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list']);
+const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list']);
 /** Flags it never passes, whatever the verb. */
 const NEVER = new Set(['--env', '--machine', '--remote', '--focus']);
 
@@ -141,6 +143,18 @@ export class PaneHerdr {
   }
 
   /**
+   * Whether herdr answers here and which servers run (the `hello`'s `pane`, step 1b): `ready` with
+   * their names, else why not (`not_installed`, `not_running`). Reads `session list` only.
+   */
+  async servers(): Promise<{ state: 'ready'; servers: string[] } | { state: 'not_installed' | 'not_running' }> {
+    const r = await this.run(undefined, ['session', 'list', '--json'], this.readMs);
+    if (!r.ok) return { state: r.missing ? 'not_installed' : 'not_running' };
+    const v = resultOf(r.stdout);
+    const running = Array.isArray(v?.sessions) ? (v!.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => str(s.name)!) : [];
+    return running.length ? { state: 'ready', servers: running } : { state: 'not_running' };
+  }
+
+  /**
    * Step 2: a new tab, never focused, in `cwd`, labelled. An error or a timeout may still have
    * opened one: the caller never asks again for the same open.
    */
@@ -175,6 +189,19 @@ export class PaneHerdr {
   async paneRun(server: PaneServer, pane: string, line: string): Promise<boolean> {
     const r = await this.run(server, ['pane', 'run', pane, line], this.runMs);
     return r.ok;
+  }
+
+  /**
+   * The pane id the terminal `terminal` has now (`pane list`; step 1b): a pane moved to another
+   * workspace gets a new id and keeps its terminal. Undefined when herdr did not answer or does not
+   * list that terminal (it is gone, or herdr lists no terminal ids).
+   */
+  async paneOfTerminal(server: PaneServer, terminal: string): Promise<string | undefined> {
+    const r = await this.run(server, ['pane', 'list'], this.readMs);
+    if (!r.ok) return undefined;
+    const v = resultOf(r.stdout);
+    const panes = Array.isArray(v?.panes) ? (v!.panes as Json[]) : [];
+    return str(panes.find((p) => str(p?.terminal_id) === terminal)?.pane_id);
   }
 
   /** herdr's state of the agent it detected in `pane` (`agent list`), when it detected one. */

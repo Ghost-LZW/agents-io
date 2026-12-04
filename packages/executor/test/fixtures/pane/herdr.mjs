@@ -1,7 +1,8 @@
 // A fake `herdr` for the pane e2e (docs/design/session-placement §5.5): never the machine's own.
 // State in the JSON file $FAKE_HERDR_STATE (one call per process). `tab create` starts a pane: a
 // "shell" (pane-shell.mjs) in the tab's directory with herdr's variables and what a person's rc
-// files might set; `pane run` hands it the line; `pane process-info` reports it at its prompt.
+// files might set; `pane run` hands it the line; `pane process-info` reports it at its prompt;
+// `pane list` gives each tab's pane with its terminal.
 import { spawn } from 'node:child_process';
 import { mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -62,7 +63,7 @@ switch (verb) {
     delete env.FAKE_HERDR_STATE;
     const child = spawn(process.execPath, [join(here, 'pane-shell.mjs'), join(dirname(file), `pane-${n}.line`)], { cwd, env, detached: true, stdio: ['ignore', log, log] });
     child.unref();
-    state.panes = [...(state.panes ?? []), { pane, server, cwd, label, shellPid: child.pid }];
+    state.panes = [...(state.panes ?? []), { pane, server, cwd, label, shellPid: child.pid, terminal: `term-${n}` }];
     out({ id: '1', result: { tab: { tab_id: `w1:t${n}` }, root_pane: { pane_id: pane, terminal_id: `term-${n}` } } });
     done();
   }
@@ -82,6 +83,9 @@ switch (verb) {
   }
   case 'agent list':
     out({ id: '1', result: { agents: [] } });
+    done();
+  case 'pane list':
+    out({ id: '1', result: { panes: (state.panes ?? []).map((p) => ({ pane_id: p.pane, terminal_id: p.terminal })) } });
     done();
   default:
     done(2);
