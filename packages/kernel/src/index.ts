@@ -22,6 +22,7 @@ export * from './token.js';
 export { capsColumn, capsLine, deriveSessionCaps, type SessionCapsSources } from './session-caps.js';
 export { LOCAL_MACHINE, paneText, placementColumn, shortenHome, whereLine } from './placement.js';
 export { createdSessionKey, modelLines } from './session-create.js';
+export { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, pastPartialLine, pastState, pastWhen } from './sessions-past.js';
 export { SessionIndex, type IndexRow, type IndexSources } from './session-index.js';
 export { FrameConn, LocalServer, type FrameTransport, type HostFrames, type LocalHost, type Peer } from './local-server.js';
 // The console's seam: what the gateway gives the console API (`@agents-io/console`) and takes of it.

@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -862,6 +862,15 @@ export interface KernelContext {
      * the first create.
      */
     create(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `sessions.past` (feature `sessions.past`), with the same query, answer and codes as the frame,
+     * as `origin`: an owner's or a host's lists every session this daemon hosted and the harnesses'
+     * own sessions on this machine (with their titles); any other principal (a display's plugin as
+     * its own `external:<name>`) only the hosted sessions it holds (`ControlArgs.holder`: it created
+     * the session, or every turn there was its own), with `partial` saying the native ones are
+     * `not_allowed`.
+     */
+    past(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {

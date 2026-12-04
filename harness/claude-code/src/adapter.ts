@@ -2,7 +2,8 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, HarnessTakeover, HarnessTakeoverArgs } from '@agents-io/protocol';
+import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, HarnessTakeover, HarnessTakeoverArgs, NativePast, PastCursor, PastQuery } from '@agents-io/protocol';
+import { claudeConfigDirOf, claudePastSessions } from './past.js';
 import { blobResolvers } from './media.js';
 import { AsyncQueue } from './queue.js';
 import { ClaudeCodeSession, defaultProfile, isEffort, permissionModeFor } from './session.js';
@@ -178,6 +179,14 @@ export class ClaudeCodeHarness implements HarnessAdapter {
   takeover(a: HarnessTakeoverArgs): Promise<HarnessTakeover> {
     const executable = this.config.tuiCommand ?? this.config.claudePath;
     return claudeTuiTakeover(a, { ...(executable ? { executable } : {}), ...(this.config.configDir ? { configDir: this.config.configDir } : {}) });
+  }
+
+  /**
+   * Claude Code's own earlier sessions in this instance's config dir (`HarnessAdapter.pastSessions`,
+   * feature `sessions.past`): listed from the transcripts' first and last lines, never their body.
+   */
+  pastSessions(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }> {
+    return claudePastSessions(claudeConfigDirOf(this.config), q);
   }
 
   private claudePath(): string {

@@ -10,8 +10,12 @@ import type {
   HarnessOpenArgs,
   HarnessSession,
   NativeClient,
+  NativePast,
+  PastCursor,
+  PastQuery,
   SessionEnvSupport,
 } from '@agents-io/protocol';
+import { codexHomeOf, codexPastSessions } from './past.js';
 import type { ClientInfo } from './generated/ClientInfo.js';
 import type { InitializeParams } from './generated/InitializeParams.js';
 import type { InitializeResponse } from './generated/InitializeResponse.js';
@@ -566,6 +570,14 @@ export class CodexHarness implements HarnessAdapter {
       args: ['-c', 'check_for_update_on_startup=false', '--remote', `unix://${realpathSync(socket)}`, 'resume', nativeId],
       ...(home ? { env: { CODEX_HOME: home } } : {}),
     };
+  }
+
+  /**
+   * Codex's own earlier sessions in this instance's home (`HarnessAdapter.pastSessions`, feature
+   * `sessions.past`): listed from `session_index.jsonl` and each rollout's first lines, never their body.
+   */
+  pastSessions(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }> {
+    return codexPastSessions(codexHomeOf(this.opts), q);
   }
 
   async probe(): Promise<{ version: string; caps: HarnessCaps }> {

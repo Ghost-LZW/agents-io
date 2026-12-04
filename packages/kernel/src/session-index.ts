@@ -16,6 +16,12 @@ import type { ObserveDeclaration, ObservePane, SessionEvent } from '@agents-io/p
  *   a missing row is built, and a row a fold failed on (`dirty`) is built again from its log.
  * - Never deleted: a log trimmed by retention keeps its row, and a rebuild only fills rows that are
  *   missing or dirty (a dirty one keeps what only it still knows: what the trimmed part said).
+ * - For listing earlier sessions (feature `sessions.past`, §4.2): when the session began and last
+ *   changed (its first and latest durable event), what `session.placed` said (agent, machine, kind,
+ *   title), the first line of its first input and every native id it was ever bound to (a harness
+ *   may bind a session to a new native id mid-way; the listing lists each of them once, as hosted). A database from before these columns gets them
+ *   added at open and filled by one scan of each log (a trimmed log: from what is left); `listed_seq`
+ *   says how far they are folded, so a row an older daemon moved on (after a rollback) is caught up too.
  */
 
 /** One row of the index. */
@@ -37,6 +43,14 @@ export interface IndexRow {
    */
   modelId?: string;
   modelHarness?: string;
+  /** Feature `sessions.past`: what `session.placed` said (the latest), when it began and last changed (epoch ms), the first line of its first input (80 characters). */
+  agent?: string;
+  machine?: string;
+  kind?: string;
+  title?: string;
+  firstLine?: string;
+  createdAt?: number;
+  lastAt?: number;
   /** The last durable seq folded in. */
   seq: number;
   /** `session.placed` was written (or the row was built from a log that had run): none is written again. */
@@ -62,13 +76,24 @@ const DDL = `CREATE TABLE IF NOT EXISTS session_index (
   model_id TEXT, model_harness TEXT, model_planned TEXT, seq INTEGER NOT NULL DEFAULT 0, placed INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID`;
 
+/** Columns added for listing earlier sessions (feature `sessions.past`): added to an older table at open, then filled from the logs. */
+const LISTING_COLUMNS = ['agent TEXT', 'machine TEXT', 'kind TEXT', 'title TEXT', 'first_line TEXT', 'created_at INTEGER', 'last_at INTEGER', 'bound_json TEXT', 'listed_seq INTEGER'] as const;
+
+/** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
+export interface IndexPosition {
+  lastAt: number;
+  sessionKey: string;
+}
+
+const FIRST_LINE_MAX = 80;
+
 type Raw = Record<string, string | number | null>;
 
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
-const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned']] as const;
+const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line']] as const;
 
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop', StatementSync>;
+  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -77,14 +102,28 @@ export class SessionIndex {
   ) {
     const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index'").get() !== undefined;
     this.db.exec(DDL);
+    // A table from before the listing columns: they are added, and filled from the logs below.
+    const have = new Set((this.db.prepare('PRAGMA table_info(session_index)').all() as { name: string }[]).map((c) => c.name));
+    const missing = LISTING_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
+    for (const c of missing) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    // The listing's order (`page`), without a scan and sort of the whole table.
+    this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
       // Every durable event: the row exists and its seq moves on.
       touch: this.db.prepare('INSERT INTO session_index (session_key, seq) VALUES (?, ?) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq)'),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
+      // Every durable event's time: the first is when the session began, the latest when it last changed.
+      times: this.db.prepare(
+        'UPDATE session_index SET created_at = CASE WHEN ?1 IS NULL THEN created_at ELSE MIN(COALESCE(created_at, ?1), ?1) END, last_at = CASE WHEN ?1 IS NULL THEN last_at ELSE MAX(COALESCE(last_at, ?1), ?1) END, listed_seq = MAX(COALESCE(listed_seq, 0), ?3) WHERE session_key = ?2',
+      ),
+      page: this.db.prepare(
+        'SELECT session_key FROM session_index WHERE last_at IS NOT NULL AND (?1 IS NULL OR last_at < ?1 OR (last_at = ?1 AND session_key > ?2)) ORDER BY last_at DESC, session_key ASC LIMIT ?3',
+      ),
+      natives: this.db.prepare('SELECT session_key, machine, natives_json, observe_native, bound_json FROM session_index WHERE natives_json IS NOT NULL OR observe_native IS NOT NULL OR bound_json IS NOT NULL'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -103,7 +142,7 @@ export class SessionIndex {
    * or dirty row (built), and a row behind its head (caught up from its seq). One read of each log at most.
    */
   private build(fresh: boolean): void {
-    const have = new Map((this.q.all.all() as { session_key: string; seq: number; dirty: number }[]).map((r) => [r.session_key, r]));
+    const have = new Map((this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null }[]).map((r) => [r.session_key, r]));
     const heads = this.src.heads();
     for (const [key, head] of heads) {
       const row = have.get(key);
@@ -112,7 +151,12 @@ export class SessionIndex {
       try {
         if (row !== undefined && !fresh) {
           if (row.dirty) this.rebuild(key);
-          else if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
+          else {
+            // The listing columns of a row from before them (or one an older daemon moved on): from where they stopped, up to where the row is.
+            const listed = row.listed_seq ?? 0;
+            if (listed < row.seq) for (const e of this.src.read(key, listed)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldListing(e);
+            if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
+          }
         } else this.buildRow(key);
         this.db.exec('RELEASE session_index_row');
       } catch (e) {
@@ -149,7 +193,13 @@ export class SessionIndex {
     for (const group of KEPT_GROUPS) if (group.every((c) => now[c] === null) && group.some((c) => old[c] !== null)) for (const c of group) sets[c] = old[c] ?? null;
     const natives = { ...(parse<Record<string, string>>(old.natives_json) ?? {}), ...(parse<Record<string, string>>(now.natives_json) ?? {}) };
     if (Object.keys(natives).length) sets.natives_json = JSON.stringify(natives);
+    // Every native id it was bound to: the old row's and the log's.
+    const bound = [...new Set([...(parse<string[]>(old.bound_json) ?? []), ...(parse<string[]>(now.bound_json) ?? [])])];
+    if (bound.length) sets.bound_json = JSON.stringify(bound);
     if (old.placed === 1) sets.placed = 1;
+    // When it began: the earlier of the two (a trimmed log's first event is later than the session's).
+    if (typeof old.created_at === 'number' && (typeof now.created_at !== 'number' || old.created_at < now.created_at)) sets.created_at = old.created_at;
+    if (typeof old.last_at === 'number' && (typeof now.last_at !== 'number' || old.last_at > now.last_at)) sets.last_at = old.last_at;
     this.update(key, sets);
   }
 
@@ -186,6 +236,7 @@ export class SessionIndex {
   private foldOne(e: SessionEvent): void {
     const key = e.sessionKey;
     this.q.touch.run(key, e.seq);
+    this.foldListing(e);
     const b = e.body;
     switch (b.t) {
       case 'session.placed':
@@ -229,6 +280,54 @@ export class SessionIndex {
     }
   }
 
+  /**
+   * What a listing of earlier sessions reads of one event (feature `sessions.past`): its time, what
+   * `session.placed` says (the latest wins), and the first line of the first input a turn was asked
+   * for (not one kept only as context). Folding the same event again changes nothing.
+   */
+  private foldListing(e: SessionEvent): void {
+    const key = e.sessionKey;
+    this.q.times.run(typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null, key, e.seq);
+    const b = e.body;
+    if (b.t === 'session.placed') {
+      const sets: Record<string, string> = { machine: b.machine };
+      if (b.agent !== undefined) sets.agent = b.agent;
+      if (b.kind !== undefined) sets.kind = b.kind;
+      if (b.title !== undefined) sets.title = b.title;
+      this.update(key, sets);
+    } else if (b.t === 'session.bound') {
+      // Kept, never replaced: an earlier native id of the session is still its own.
+      const bound = parse<string[]>(this.raw(key)?.bound_json) ?? [];
+      if (!bound.includes(b.nativeId)) this.update(key, { bound_json: JSON.stringify([...bound, b.nativeId]) });
+    } else if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input) {
+      const r = this.raw(key);
+      if (r?.first_line !== null && r?.first_line !== undefined) return;
+      const text = b.input.content.flatMap((c) => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : [])).join('\n');
+      const line = firstLine(text);
+      if (line !== undefined) this.update(key, { first_line: line });
+    }
+  }
+
+  /**
+   * Sessions newest first (feature `sessions.past`): by when they last changed, then by key, after
+   * `before`, at most `limit`. Sessions with no event (prepared, never opened) are not listed.
+   */
+  page(before: IndexPosition | undefined, limit: number): string[] {
+    return (this.q.page.all(before?.lastAt ?? null, before?.sessionKey ?? '', limit) as { session_key: string }[]).map((r) => r.session_key);
+  }
+
+  /**
+   * Every session's native ids, each it was ever bound to, and where `session.placed` last said it
+   * ran (feature `sessions.past`: a native session a hosted one was bound to is listed once, as hosted).
+   */
+  natives(): { sessionKey: string; machine?: string; nativeIds: string[] }[] {
+    return (this.q.natives.all() as { session_key: string; machine: string | null; natives_json: string | null; observe_native: string | null; bound_json: string | null }[]).map((r) => ({
+      sessionKey: r.session_key,
+      ...(r.machine ? { machine: r.machine } : {}),
+      nativeIds: [...new Set([...(parse<string[]>(r.bound_json) ?? []), ...Object.values(parse<Record<string, string>>(r.natives_json) ?? {}), ...(r.observe_native ? [r.observe_native] : [])])],
+    }));
+  }
+
   get(key: string): IndexRow | undefined {
     const r = this.raw(key);
     if (!r) return undefined;
@@ -243,6 +342,13 @@ export class SessionIndex {
     put('pane', parse<ObservePane>(r.pane_json));
     put('modelId', s('model_id'));
     put('modelHarness', s('model_harness'));
+    put('agent', s('agent'));
+    put('machine', s('machine'));
+    put('kind', s('kind'));
+    put('title', s('title'));
+    put('firstLine', s('first_line'));
+    put('createdAt', typeof r.created_at === 'number' ? r.created_at : undefined);
+    put('lastAt', typeof r.last_at === 'number' ? r.last_at : undefined);
     return out;
   }
 
@@ -258,6 +364,17 @@ export class SessionIndex {
     if (!st) this.setters.set(sql, (st = this.db.prepare(sql)));
     st.run(...cols.map((c) => sets[c]!), key);
   }
+}
+
+/** The first non-empty line of a text, collapsed and cut to 80 characters. */
+export function firstLine(text: string): string | undefined {
+  const line = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!line) return undefined;
+  const t = line.replace(/\s+/g, ' ');
+  return t.length > FIRST_LINE_MAX ? `${t.slice(0, FIRST_LINE_MAX - 1)}…` : t;
 }
 
 function parse<T>(v: string | number | null | undefined): T | undefined {

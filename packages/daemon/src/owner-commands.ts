@@ -1,5 +1,6 @@
-import type { KernelContext, KernelRunConfigChange, KernelSessionRun, ModuleCommandDef, ModuleCommandHandler, ModuleManifest, RunConfigApplies } from '@agents-io/protocol';
-import { FIXED_SESSION, modelLines } from '@agents-io/kernel';
+import type { KernelContext, KernelRunConfigChange, KernelSessionRun, ModuleCommandCall, ModuleCommandDef, ModuleCommandHandler, ModuleManifest, RunConfigApplies, SessionsPastQuery } from '@agents-io/protocol';
+import { FIXED_SESSION, modelLines, pastPartialLine, pastWhen } from '@agents-io/kernel';
+import { OWNER_LABEL } from '@agents-io/session';
 
 /*
  * The owner's run-config chat commands, as a built-in feature module (core-slimming G6 step 5;
@@ -21,7 +22,9 @@ import { FIXED_SESSION, modelLines } from '@agents-io/kernel';
  * a refusal is said instead of storing what would never apply), a bare name that is not listed is
  * passed as a model id and the reply says so, a name of another harness kind needs `--new`, and the
  * reply says when it applies (PL-4). `/preset`, `/plan`, `/bypass` and `/model instance:` set through
- * `runConfig.set` as the owner, which checks the same and writes the same `config.changed`.
+ * `runConfig.set` as the owner, which checks the same and writes the same `config.changed`. `/past`
+ * (feature `sessions.past`) lists earlier sessions, hosted and this machine's harnesses' own, for an
+ * owner in a one-to-one chat only (their titles are other conversations' content).
  */
 
 /** The `ownerCommands` section of the config file: only `enabled` (the daemon's). */
@@ -40,6 +43,7 @@ const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'plan', help: '/plan [on|off] — show or set Codex Plan mode from the next turn', helpBefore: 'tui' },
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
+  { name: 'past', help: '/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)', helpBefore: 'tui' },
 ];
 
 export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
@@ -120,9 +124,57 @@ async function modelList(k: KernelContext, sessionKey: string, machine: string |
   }
 }
 
+/** `/past`'s flags (`--on`, `--cwd`, `--under`, `--agent`, `--kind`, `--before`), or what was wrong. */
+export function pastQuery(args: string): SessionsPastQuery | string {
+  const words = args.split(/\s+/).filter(Boolean);
+  const q: SessionsPastQuery = { limit: 10 };
+  const take: Record<string, 'machine' | 'cwd' | 'agent' | 'kind' | 'before'> = { '--on': 'machine', '--cwd': 'cwd', '--agent': 'agent', '--kind': 'kind', '--before': 'before' };
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === '--under') q.under = true;
+    else if (take[w] !== undefined) {
+      const v = words[++i];
+      if (v === undefined || v.startsWith('--')) return `${w} needs a value`;
+      q[take[w]] = take[w] === 'agent' ? v.replace(/^@/, '') : v;
+    } else return `unknown ${w} (/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>])`;
+  }
+  if (q.under && q.cwd === undefined) return '--under goes with --cwd';
+  return q;
+}
+
+/**
+ * `/past` (feature `sessions.past`): earlier sessions, ten a page, one line each (when, title, where,
+ * what it is), then how to page on. Only an owner in a one-to-one chat: the titles are other
+ * conversations' content (elsewhere one line says where it works). Listing only: opening one comes later.
+ */
+async function pastList(k: KernelContext, c: ModuleCommandCall) {
+  const owner = (c.origin.principal?.labels ?? []).includes(OWNER_LABEL);
+  if (!owner || c.env.conversation.kind !== 'dm') return no('/past works for an owner in a one-to-one chat with me (it shows the titles of other conversations).');
+  const q = pastQuery(c.args);
+  if (typeof q === 'string') return no(`Usage: ${q}`);
+  const r = await k.sessions.past(q, c.origin);
+  if (!r.ok) return no(`No list: ${r.message}`);
+  const now = Date.now();
+  const lines = r.value.sessions.map((e, i) => {
+    const where = `${e.machine}${e.cwd ? ` ${e.cwd}` : ''}`;
+    const what = e.hosted ? `${e.hosted.agent ? `${e.hosted.agent}, ` : ''}${e.hosted.state}` : 'not hosted';
+    return `${i + 1}. ${pastWhen(e.lastAt, now)} · ${e.title ?? '(no title)'} · ${where} · ${e.kind ?? '?'} (${what})`;
+  });
+  const flags = c.args.replace(/\s*--before\s+\S+/, '').trim();
+  return ok(
+    [
+      lines.length ? (q.before ? 'Earlier sessions (continued):' : 'Earlier sessions, newest first:') : q.before ? 'No more earlier sessions.' : 'No earlier sessions.',
+      ...lines,
+      ...(r.value.partial ?? []).map((p) => `(${pastPartialLine(p)})`),
+      ...(r.value.next ? [`Earlier: /past ${flags ? `${flags} ` : ''}--before ${r.value.next}`] : []),
+    ].join('\n'),
+  );
+}
+
 /** The handlers, by command name (`/effort` is `model`'s alias). */
 function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHandler> {
   const handlers: Record<string, ModuleCommandHandler> = {
+    past: (c) => pastList(k, c),
     agent: async (c) => {
       const agents = k.agents.names();
       if (!c.args) return ok(`This chat talks to ${c.agent ?? '(default)'}. Agents: ${agents.join(', ')}`);

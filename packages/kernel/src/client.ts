@@ -59,6 +59,8 @@ import {
   type WatchListFilter,
   type SessionConfig,
   type SessionConfigSet,
+  type SessionsPastAnswer,
+  type SessionsPastQuery,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
 import type { ClientCommand, ServerFrame, SessionInfo } from './frames.js';
@@ -288,6 +290,17 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.config.set', sessionKey, ...set, opId: set.opId ?? randomUUID() })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionConfig;
+  }
+
+  /**
+   * Earlier sessions, newest first (`sessions.past`, feature `sessions.past`): hosted and this
+   * machine's harnesses' own; `next` is the next page's `before`. A refusal throws a `CommandError`
+   * with its code and `detail`.
+   */
+  async sessionsPast(q: SessionsPastQuery = {}): Promise<SessionsPastAnswer> {
+    const r = (await this.request({ type: 'sessions.past', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionsPastAnswer;
   }
 
   async sessions(): Promise<SessionInfo[]> {

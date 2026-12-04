@@ -965,6 +965,60 @@
       "required": [
         "v",
         "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "sessions.past",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "machine": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "cwd": {
+          "minLength": 1,
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "under": {
+          "type": "boolean"
+        },
+        "agent": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "before": {
+          "minLength": 1,
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 100,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
         "id",
         "watch"
       ],

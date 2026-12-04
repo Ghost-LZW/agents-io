@@ -143,4 +143,65 @@ describe('session index', () => {
     const fourth = new SessionIndex(db, sources(log));
     expect(fourth.get('s')).toMatchObject({ cwd: '~/a', natives: { cc: 'n1' }, modelId: 'm9', seq: 13, placed: true });
   });
+
+  it('keeps what a listing of earlier sessions reads: when a session began and last changed, what session.placed said, the first line of its first input; pages newest first; a table from before these columns gets them from the logs #PL-6 #PL-10', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const input = (text: string, disposition: 'new_turn' | 'observe_only' = 'new_turn') =>
+      ({ t: 'input.admitted', inputId: `i${text.length}`, disposition, input: { inputId: 'i', origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text }], replyRoute: null } }) as HarnessEvent['body'];
+    const add = (key: string, ts: number, body: HarnessEvent['body']) => idx.fold(log.append(key, { ...ev(ts, body), harness: 'cc' }));
+    add('a', 100, { t: 'session.placed', agent: 'coder', machine: 'local', cwd: '~/a', kind: 'claude-code', instance: 'cc', title: 'Fix the README' });
+    add('a', 110, input('context only', 'observe_only'));
+    add('a', 120, input('\n  Make it   shorter\nsecond line'));
+    add('a', 130, input('a later one'));
+    add('b', 50, input('x'.repeat(200)));
+    add('c', 300, { t: 'notice', code: 'other', message: 'y' });
+    expect(idx.get('a')).toMatchObject({ agent: 'coder', machine: 'local', kind: 'claude-code', title: 'Fix the README', firstLine: 'Make it shorter', createdAt: 100, lastAt: 130 });
+    expect(idx.get('b')!.firstLine).toHaveLength(80);
+    expect(idx.page(undefined, 10)).toEqual(['c', 'a', 'b']);
+    expect(idx.page({ lastAt: 130, sessionKey: 'a' }, 10)).toEqual(['b']);
+    expect(idx.page(undefined, 1)).toEqual(['c']);
+    add('b', 300, { t: 'notice', code: 'other', message: 'y' });
+    // The same time: by key.
+    expect(idx.page(undefined, 10)).toEqual(['b', 'c', 'a']);
+    expect(idx.page({ lastAt: 300, sessionKey: 'b' }, 10)).toEqual(['c', 'a']);
+    // A build from the log gives the same.
+    const built = new SessionIndex(new DatabaseSync(':memory:'), sources(log));
+    for (const k of ['a', 'b', 'c']) expect({ ...built.get(k), placed: true }).toEqual({ ...idx.get(k), placed: true });
+    // A database from before the columns: they are added and filled from the logs, and rows behind are caught up.
+    db.exec('DROP INDEX session_index_listing; ALTER TABLE session_index DROP COLUMN bound_json; ALTER TABLE session_index DROP COLUMN agent; ALTER TABLE session_index DROP COLUMN machine; ALTER TABLE session_index DROP COLUMN kind; ALTER TABLE session_index DROP COLUMN title; ALTER TABLE session_index DROP COLUMN first_line; ALTER TABLE session_index DROP COLUMN created_at; ALTER TABLE session_index DROP COLUMN last_at; ALTER TABLE session_index DROP COLUMN listed_seq');
+    log.append('a', { ...ev(400, { t: 'notice', code: 'other', message: 'y' }), harness: 'cc' });
+    const again = new SessionIndex(db, sources(log));
+    expect(again.get('a')).toMatchObject({ agent: 'coder', title: 'Fix the README', firstLine: 'Make it shorter', createdAt: 100, lastAt: 400, seq: 5 });
+    expect(again.page(undefined, 10)).toEqual(['a', 'b', 'c']);
+    expect(again.natives()).toEqual([]);
+    // After a rollback an older daemon folds on without these columns (the row's seq moves, they do not): the next open catches them up.
+    const e = log.append('c', { ...ev(500, input('late')), harness: 'cc' });
+    db.prepare('UPDATE session_index SET seq = ? WHERE session_key = ?').run(e.seq, 'c');
+    const fifth = new SessionIndex(db, sources(log));
+    expect(fifth.get('c')).toMatchObject({ firstLine: 'late', createdAt: 300, lastAt: 500 });
+    expect(fifth.page(undefined, 1)).toEqual(['c']);
+  });
+
+  it('keeps every native id a session was bound to (a harness may bind a new one mid-way), the earlier ones too, across a build and a rebuild #PL-6 #PL-10', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, ts: number, body: HarnessEvent['body']) => idx.fold(log.append(key, { ...ev(ts, body), harness: 'cc' }));
+    add('s', 100, { t: 'session.placed', machine: 'local', cwd: '~/a', kind: 'claude-code', instance: 'cc' });
+    add('s', 110, { t: 'session.bound', nativeId: 'n1' });
+    add('s', 120, { t: 'session.bound', nativeId: 'n2' });
+    add('s', 130, { t: 'session.bound', nativeId: 'n1' });
+    expect(idx.get('s')!.natives).toEqual({ cc: 'n1' });
+    expect(idx.natives()).toEqual([{ sessionKey: 's', machine: 'local', nativeIds: ['n1', 'n2'] }]);
+    const built = new SessionIndex(new DatabaseSync(':memory:'), sources(log));
+    expect(built.natives()).toEqual(idx.natives());
+    // A dirty row of a trimmed log keeps the ids only it still knows.
+    const trimmed = new MemorySessionLog();
+    trimmed.append('s', { ...ev(140, { t: 'session.bound', nativeId: 'n3' }), harness: 'cc' });
+    db.prepare('UPDATE session_index SET dirty = 1').run();
+    const again = new SessionIndex(db, sources(trimmed));
+    expect(again.natives()[0]!.nativeIds.sort()).toEqual(['n1', 'n2', 'n3']);
+  });
 });

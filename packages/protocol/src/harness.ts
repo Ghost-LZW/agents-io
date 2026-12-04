@@ -130,6 +130,43 @@ export interface HarnessPlace {
   self?: boolean;
 }
 
+/**
+ * A position in a listing of earlier sessions (`HarnessAdapter.pastSessions`, feature
+ * `sessions.past`): the listing is newest first by `lastAt`, then by `id` ascending; `before` asks
+ * for what comes after this position in that order (exclusive).
+ */
+export interface PastCursor {
+  lastAt: number;
+  id: string;
+}
+
+/** What `HarnessAdapter.pastSessions` lists: sessions in `cwd` (with `under`, also in its subdirectories), at most `limit`. */
+export interface PastQuery {
+  /** An absolute directory of the adapter's machine; absent: every directory. */
+  cwd?: string;
+  under?: boolean;
+  before?: PastCursor;
+  limit: number;
+}
+
+/**
+ * One earlier session of a harness, as its own files on its machine say (feature `sessions.past`):
+ * metadata and a title only, never a transcript's body. `cwd` absolute, as the file says (the host
+ * shortens the home, PL-1). `title`: the harness's own title when it wrote one (`native`), else the
+ * first line of the first message a person typed, 80 characters (`first_message`). `lastAt`: the
+ * file's last change (epoch ms, whole), the listing's order; `bytes`: the transcript's size.
+ */
+export interface NativePast {
+  nativeId: string;
+  kind: string;
+  cwd?: string;
+  title?: string;
+  titleSource?: 'native' | 'first_message';
+  createdAt?: number;
+  lastAt: number;
+  bytes?: number;
+}
+
 export type SteerResult = 'steered' | 'stale' | 'not_steerable' | 'no_active_turn' | 'unsupported';
 
 /** Every `SteerResult` (what a bridged harness's `steer` may answer). */
@@ -158,6 +195,16 @@ export interface HarnessAdapter {
    * know the session. An adapter without it runs on the host's machine.
    */
   placeOf?(sessionKey: string): HarnessPlace | undefined;
+  /**
+   * The harness's own earlier sessions on this machine, from its own session files (feature
+   * `sessions.past`, docs/design/session-placement §4.2): the ones in its config dir or home, newest
+   * first (`PastCursor`'s order), at most `q.limit`, after `q.before`; `next` when more may follow
+   * (the position of the last one given). Reads only what a listing needs (each listed file's start
+   * and end, at most 64 KiB each), never a transcript's body; side chains and subagents are left
+   * out. The host calls it for its in-process instances on its own machine; a bridged or remote
+   * adapter has none.
+   */
+  pastSessions?(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }>;
   /**
    * How to start the harness's own terminal UI as another client of an open session
    * (decision 15), when the harness has several clients per session (Codex: `--remote` on
