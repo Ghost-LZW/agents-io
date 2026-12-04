@@ -46,6 +46,8 @@ export type StrangersConfig = Record<string, never>;
 export const strangersModule: ModuleManifest<StrangersConfig> = {
   id: 'strangers',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:db', 'kernel:router', 'kernel:owner', 'kernel:ownerRoute', 'kernel:send', 'kernel:channelFor', 'kernel:redispatch'],
   config: {
     section: 'strangers',

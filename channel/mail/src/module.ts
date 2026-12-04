@@ -13,6 +13,14 @@ export type MailChannelEntry = { type: 'mail'; config: Record<string, unknown> }
 
 export const mailChannelModule: ChannelModule<MailChannelEntry> = {
   type: 'mail',
+  // Outbound IMAP/SMTP connections, nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
+  // One mailbox, one tenant (TN-6): its IMAP login at its server, lower-cased (mail servers match both
+  // without case, so `OPS@corp.com` at `IMAP.corp.com` is the same mailbox as `ops@corp.com` at `imap.corp.com`).
+  platformAccount: (e) => {
+    const imap = (e.config as { imap?: { host?: unknown; auth?: { user?: unknown } } }).imap;
+    return typeof imap?.host === 'string' && typeof imap.auth?.user === 'string' ? `${imap.auth.user.trim()}@${imap.host.trim().replace(/\.$/, '')}`.toLowerCase() : undefined;
+  },
   ids: ['mail'],
   entry: {
     /** IMAP/SMTP mail: a MailChannelConfig (use "env:NAME" for passwords). */

@@ -141,7 +141,24 @@ export interface HostServiceDeps {
   pushRetryMs?: number;
   /** U20: an `outbound.scoped` host declared or replaced its scope (lives in scope now are left). */
   onScope?: () => void;
+  /** The tenant this kernel serves on a shared host (`host.hello`'s `tenant`); absent for the host's own. */
+  tenant?: string;
+  /**
+   * `tenant.list` / `tenant.apply` / `tenant.stop` / `tenant.remove` (docs/design/tenants §3.1): the
+   * supervisor's, on the host's own kernel only. Absent: the frames answer `unsupported`; feature
+   * `tenants` is advertised while `enabled()` says so (a host with a `tenants` section).
+   */
+  tenants?: TenantFrames;
 }
+
+/** What a supervisor of tenants answers on the host's own socket (`HostServiceDeps.tenants`). */
+export interface TenantFrames {
+  enabled(): boolean;
+  handle(f: Extract<HostRequestFrame, { type: 'tenant.list' | 'tenant.apply' | 'tenant.stop' | 'tenant.remove' }>): Promise<Outcome>;
+}
+
+/** The feature `tenant.*` frames come with (docs/design/tenants §9). */
+export const TENANTS_FEATURE = 'tenants';
 
 /** Origin of what a host connection sends (client frames, run inputs). */
 export function hostOrigin(name: string): Origin {
@@ -411,6 +428,12 @@ export class HostService implements HostFrames {
         if (!channels) return fail('not_found', `unknown scope ${JSON.stringify(f.scope)}`);
         return ok({ scope: f.scope, channels });
       }
+      // Tenants: the host token of the host's own kernel (a backend key never gets here, PB-1).
+      case 'tenant.list':
+      case 'tenant.apply':
+      case 'tenant.stop':
+      case 'tenant.remove':
+        return this.d.tenants ? this.d.tenants.handle(f) : fail('unsupported', 'this daemon serves no tenants (a tenant\'s own kernel, or not `aio serve`)');
       case 'overview.read': {
         if (this.d.overview) return this.d.overview();
         const scopes = this.d.router.listAgentScopes();
@@ -706,7 +729,8 @@ export class HostService implements HostFrames {
       bindings: { version: st?.table.version ?? null, active: st?.active ?? false, ...(st?.suspended ? { suspended: st.suspended } : {}) },
       ...(f.consumer !== undefined ? { inbound: { consumer: f.consumer, acked: this.d.queue.cursor(f.consumer), head: this.d.queue.head() } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
-      features: [...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)), ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []), ...(this.d.moduleFeatures?.() ?? [])],
+      features: [...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)), ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []), ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []), ...(this.d.moduleFeatures?.() ?? [])],
+      ...(this.d.tenant !== undefined ? { tenant: this.d.tenant } : {}),
       ...(f.callouts !== undefined ? { callouts: role ? [...hooks] : [] } : {}),
       ...(role && hooks.has('outbound.scoped') ? { outboundScope: { revision: this.outboundScope()!.revision, routes: this.outboundScope()!.routes.length } } : {}),
       ...(f.optIn !== undefined ? { optIn: role ? [...optIn] : [] } : {}),

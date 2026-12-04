@@ -80,6 +80,13 @@ export interface ModuleResolveContext {
   readonly harnesses: readonly string[];
   /** Fail the config with this message. Messages name keys and variables, never values. */
   fail(msg: string): never;
+  /**
+   * The tenant whose config this is (docs/design/tenants §2.5); absent for a host's own config.
+   * For a tenant not trusted like the operator (`local: false`) `env` holds that tenant's own env
+   * file only, `path` fails the config, and a key the host sets for tenants (a listener's address)
+   * is the module's to refuse (TN-3).
+   */
+  readonly tenant?: { readonly name: string; readonly local: boolean };
 }
 
 /**
@@ -508,6 +515,13 @@ export interface ModuleManifest<C = unknown> {
   /** Unique among the host's modules: lower-case ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit (`tools.watch`). */
   readonly id: string;
   readonly kind: ModuleKind;
+  /**
+   * It may be on in a tenant of a shared host (docs/design/tenants §2.5, TN-3; default false): it
+   * spawns no process, binds no listener (or only the one the host gives tenants), reads no host
+   * path and drives nothing of the host's own (its native sessions, its sign-ins). Without it a
+   * tenant's config may not turn it on (unless the tenant is in `tenants.local`).
+   */
+  readonly tenantSafe?: boolean;
   /**
    * What it needs: `module:<id>` (another registered module, on whenever this one is: a config
    * error otherwise) or `kernel:<capability>` (one of `KernelContext`'s members, e.g.

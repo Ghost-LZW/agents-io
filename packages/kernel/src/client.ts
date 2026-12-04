@@ -21,6 +21,9 @@ import {
   type SessionCompactResult,
   type SessionPrewarmResult,
   type TestFaultResult,
+  type TenantApplyResult,
+  type TenantListResult,
+  type TenantRemoveResult,
   type TestReplayResult,
   type DeliverUpdateResult,
   type ConversationCreateResult,
@@ -386,6 +389,26 @@ export class LocalClient {
   /** Open a known session's harness without a turn, ahead of input (`session.prewarm`). */
   sessionPrewarm(o: { sessionKey: string }): Promise<SessionPrewarmResult> {
     return this.call('session.prewarm', o);
+  }
+
+  /** The tenants of a shared host (feature `tenants`; the host's own socket and token). */
+  tenantList(): Promise<TenantListResult> {
+    return this.call('tenant.list');
+  }
+
+  /** Read a tenant's directory again and run it (start, restart, or apply its channels live). */
+  tenantApply(name: string): Promise<TenantApplyResult> {
+    return this.call('tenant.apply', { name });
+  }
+
+  /** Stop one tenant's kernel; it stays stopped until `tenantApply`. */
+  tenantStop(name: string): Promise<TenantApplyResult> {
+    return this.call('tenant.stop', { name });
+  }
+
+  /** Stop a tenant, release its accounts, move (`purge`: delete) its directory. */
+  tenantRemove(name: string, purge = false): Promise<TenantRemoveResult> {
+    return this.call('tenant.remove', { name, ...(purge ? { purge: true } : {}) });
   }
 
   /** Test hook (feature `test.hooks`): hand a channel message accepted earlier to the gateway again, `times` times. */

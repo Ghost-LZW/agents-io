@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/TenantRemoveResult",
+  "type": "object",
+  "required": [
+    "name",
+    "removed"
+  ],
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "removed": {
+      "anyOf": [
+        {
+          "const": "moved",
+          "type": "string"
+        },
+        {
+          "const": "purged",
+          "type": "string"
+        }
+      ]
+    },
+    "to": {
+      "type": "string"
+    }
+  }
+}

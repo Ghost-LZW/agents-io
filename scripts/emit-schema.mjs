@@ -40,6 +40,8 @@ const names = [
   'AdminBackends', 'AdminBackendKeyRequest', 'AdminBackendKeyResult', 'AdminBackendForgetResult',
   // The executor link and its join endpoint (docs/design/host-executor §4.1, §5)
   'ExecHostFrame', 'ExecExecutorFrame', 'ExecJoinRequest', 'ExecJoinPending', 'ExecJoinGranted', 'ExecJoinRefused',
+  // Tenants: the `tenant.*` frames' results (docs/design/tenants; HOSTS §4.15)
+  'TenantView', 'TenantListResult', 'TenantApplyResult', 'TenantRemoveResult',
 ];
 /** Modules whose admin contribution declares schemas, and where they go. */
 const modules = [

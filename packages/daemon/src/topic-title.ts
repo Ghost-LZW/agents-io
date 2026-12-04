@@ -29,6 +29,8 @@ export type TopicTitleConfig = Record<string, never>;
 export const topicTitleModule: ModuleManifest<TopicTitleConfig> = {
   id: 'topic-title',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:events', 'kernel:topics', 'kernel:lanes', 'kernel:stopping'],
   config: {
     section: 'topicTitles',

@@ -39,6 +39,8 @@ const COMMANDS: readonly ModuleCommandDef[] = [
 export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
   id: 'owner-commands',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:runConfig', 'kernel:agents', 'kernel:router'],
   config: {
     section: 'ownerCommands',

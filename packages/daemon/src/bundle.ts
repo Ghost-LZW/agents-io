@@ -38,6 +38,9 @@ import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
  * `launchAliases` (deprecated, one release): the `HarnessInstance` fields their launch settings
  * were under before `launch`.
  */
+/** The harness a new tenant's first machine runs (`aio tenant add`: `harnesses.main.target`), by the executor's name for it: the kind's. */
+export const DEFAULT_REMOTE_TARGET = claudeCodeHarnessModule.kind;
+
 export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, codexHarnessModule, bridgeHarnessModule, acpHarnessModule, personaHarnessModule, remoteHarnessModule], {
   launchAliases: { [claudeCodeHarnessModule.kind]: 'claude', [codexHarnessModule.kind]: 'codex' },
 });

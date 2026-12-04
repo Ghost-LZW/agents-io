@@ -61,6 +61,8 @@ const PRESET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const presetsModule: ModuleManifest<PresetsConfig> = {
   id: 'presets',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   config: {
     section: 'presets',
     schema: {},

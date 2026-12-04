@@ -114,6 +114,14 @@ export interface ConfigStoreOptions {
    * the registries above lack is an error: the start would refuse it.
    */
   importModules?: ImportConfigModules;
+  /**
+   * The file is a tenant's home (docs/design/tenants §2.5): `env:` references resolve from its own
+   * env file (next to it, never found up from `cwd`); a tenant not in `tenants.local` never reads
+   * the process env (`env` given is taken as its environment), never has a module file imported,
+   * and every document is checked against TN-3 (`tenantRefusals`) before anything else, so a
+   * refused one is not written (`validate`, `put`, `resolveImported`, `updateValidated`).
+   */
+  tenant?: { readonly name: string; readonly local: boolean };
 }
 
 export type PutOutcome =

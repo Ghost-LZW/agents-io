@@ -63,6 +63,7 @@
 > 2026-12-04：观察模式第 1a 增量（`docs/design/observe-only/` §11）：执行端 `aio-exec observe` 只读地列出本机手动启动的 Claude Code、跟读其中一个的会话记录。新增 §12b 观察（OV）的 OV-1（只读会话记录与注册文件，从不读凭据、key 文件、设置与进程环境）、OV-2（不跨会话猜测）；OV-3 到 OV-8 随让它们成立的增量加入。没有改线协议、协议包和宿主。
 > 2026-12-04：观察模式第 1b、1c 增量（`docs/design/observe-only/` §11）：经执行端链路把终端里的 agent 收进宿主（`aio observe`、`aio observe adopt|follow|forget`），以及执行端直接读本机 herdr（服务器、窗格、agent 状态，轮询，不订阅）。新增 OV-3（不碰那个 agent）、OV-6（重放不重复）、OV-8（只有收进来的会话才有内容过链路）、OV-9（窗格事实第一手）、OV-10（不提供原始终端）；OV-4、OV-5、OV-7 随输入、菜单与驱动会话的拒绝加入。线协议、事件、`SessionInfo` 与内核接口的改动都是追加的（设计 §2.5，`docs/HOSTS.md`）。评审后：OV-3 加上宿主 lane 对只读观察会话上请求的处理（不交给 policy、不计时、不自动拒绝，只等执行端或那一轮结束）；OV-6 的游标多带属主进程和开着的无选项请求（重开时进程还在就等它，不当作已退出；无选项请求按 herdr 的 `state_change_seq` 命名，重启后不重开也不漏关），会话记录在一轮中途被重写时不重复发这一轮已发的条目；执行端读 herdr 改为异步、整次扫描有时限。
 > 2026-12-04：等待与通知第 1 增量（`docs/design/waited-on/` §14 第 1 项：只有终端也完整）：新增 §14b 等待与通知（WN）的 WN-1（CLI 路径：经 `run.start {upstream}` 与 `wait.add` 建的等待在第一条输入排队前已在，否则不跑、不发）、WN-2（人等待者：已提交日志里的 `turn` / `finished` 跨重启到达，恰好一条 feed 行）、WN-8（终端：每个等待都能列出、停止、恢复）。协议只加不改：`run.start` 的 `upstream`、`waitFor`、`answerBy` 与答复的 `wait`，客户端帧 `wait.add` / `wait.remove` / `wait.resume` / `wait.list` / `notices.read` / `notices.ack`，`notice.code` 的 `session_ended`，feature `waits`。任务运行结束时日志末尾多一条 `notice { code: "session_ended" }`（`visibility: operators`），别的不变。评审后：未读的 feed 行不随 7 天清理删掉（WN-2）；阻塞的 `aio run` 不因等待上限跑不了；`aio input --notify` 的输入被拒时等待停掉；`aio wait`、`aio notify --follow` 遇到守护进程重启时重连接着等，退出码 69（没有守护进程或没有 `waits`）、75（`limit`）与 1（失败）分开（WN-1、WN-8）。
+> 2026-12-05：租户第 T1 增量（`docs/design/tenants/` §10）：一个宿主进程里每个租户一个内核，租户目录、`aio tenant add|list|stop|start|remove`、`--tenant` / `AIO_TENANT`、内置模块的 `tenantSafe` 标记、账号登记表。新增 §12c 租户（TN）的 TN-1（只到这一个租户：本 T1 只守 CLI 的 socket 与 token）、TN-3（共享宿主不跑租户的代码，每条解析配置的路径都守）、TN-4（一个租户的失败只是它自己的）、TN-5（没有租户就什么都不变）、TN-6（一个平台账号只属于一个租户，先到者保留）；TN-2 随共享的执行端与控制台监听（T2、T3）加入。线协议的改动都是追加的：`tenant.list` / `tenant.apply` / `tenant.stop` / `tenant.remove` 四个宿主帧（特性 `tenants`）、`host.hello` 结果的 `tenant`（`docs/HOSTS.md` §4.15）。
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
 
 ## 0. 怎么读
@@ -1275,6 +1276,48 @@
 - **实现**：`packages/executor/src/observe/session.ts` `declarationOf`；`packages/executor/src/observe/herdr.ts`（没有读屏与发键的方法）；`packages/kernel/src/gateway.ts` `observedInfo`。
 - **测试**：标签 `#OV-10`；`packages/executor/test/observe/herdr.local.test.ts` "binds a pane by its shell pid on the agent’s ancestor chain (an editor holding the foreground does not matter), with server and pane id; no title, no foreground argv"、"an adopted session: session.bound carries the pane; blocked opens one choiceless request, resolved when it ends; a deny sends nothing; a pane move re-emits session.bound"。
 - **状态**：有测试（只读阶段；屏幕在第 5 增量只在执行端上读来理解，仍不过链路）。
+
+---
+
+## 12c. 租户（TN）
+
+一个宿主为几个人服务（`docs/design/tenants`）：默认租户是宿主自己的家（原来的一切），其他每个租户是 `<tenants.dir>/<name>/` 下一个完整的家，在同一个守护进程里各跑一个内核（`Gateway`）。隔离靠不共享对象：各自的 SQLite 文件、blob 目录、socket、token、模块实例。第 T1 增量只有监督者、租户目录、CLI、`tenantSafe` 与账号登记表；共享的执行端监听与租户控制台在 T2、T3（TN-2 随它们加入）。
+
+### TN-1 只到这一个租户：它自己的 socket 与 token
+
+- **承诺**：一个租户的内核不持有别的租户的任何对象（文件、目录、socket、token 都是它自己的）；`aio --tenant <name> <命令>`（或 `AIO_TENANT`）用这个租户的配置、它目录里的 socket 与 token，`$AIO_SOCKET`（宿主的）不跟，`--env-file`、`--socket` 与 `--tenant` 同用即拒绝；没有这个租户就失败，不落回宿主。
+- **实现**：`packages/daemon/src/tenants.ts` `Tenants.startKernel`（每个租户一次 `Gateway.start`，`dataDir: "."`）；`packages/daemon/src/cli.ts` `takeTenant`、`findTenant`、`loadOptions`、`socketOf`、`cliEnv`。
+- **测试**：标签 `#TN-1`；`packages/daemon/test/tenants.test.ts` "`aio --tenant <name>` (or AIO_TENANT) reaches that tenant's kernel with its own token, never the host's socket"。
+- **状态**：部分覆盖（CLI 的路径；输入、会话、监听、blob 在两个租户之间互不可见的测试随 T2 的端到端一起加）。
+
+### TN-3 共享宿主不跑租户的代码
+
+- **承诺**：不在 `tenants.local` 里的租户，它的配置在每条解析路径上（启动的 `loadConfig` / `resolveConfig` 与各模块的 `resolve`、控制台配置库的 `validate` / `PUT` / `resolveImported` / `updateValidated`、管理贡献的 `AdminContext.env`、带 `--tenant` 的模块命令）都拒绝：`modules`、宿主路径（`logPath`、`socketPath`、`blobs.dir`、`host.tokenFile`、`cwd`、agent 的 `cwd` / `instructionsFile` / `sessionParams`，以及模块与通道经 `ctx.path` 要的任何路径）、`dataDir` 不是 `"."`、`console`、没有 `tenantSafe` 的通道类型（`bridge`、`provider`、`http-webhook`、`persona`、`module`）、harness 种类（除 `remote` 外都在宿主上跑，没写 `harnesses` 时的缺省实例也算）与功能模块（`native-dispatch`、`externalMcp`、`agUi`、`acpServer`、`personaRuntime`，以及缺省开着却没标的第三方模块）、`executors.listen` / `publicUrl`（宿主设；T2 之前租户不能开 `executors`）；错误说出键名，从不带值。`env:` 只读这个租户自己的 `.env.live`（配置旁边那个，不往上找），从不读进程环境；`AGENTS_IO_OWNERS` 只加给默认租户。拒绝在原样文档上先做，什么都不导入：被拒的文档不写入。`tenants` 在任何租户的配置里都拒绝。`tenants.local` 里的租户这些都放开（仍然只读自己的 env 文件加进程环境，仍不读 `AGENTS_IO_OWNERS`）。
+- **实现**：`packages/kernel/src/config.ts` `tenantRefusals`、`tenantPath`、`resolveConfig`（`ResolveContext.tenant`：先拒绝，再查缺省实例与开着的模块）、`loadConfig`（`LoadOptions.tenant`：`findEnvFile` 的 `pinned`，env 只取文件）、`tenantEnv`；`packages/console/src/console-config.ts` `ConfigStore.refusals`、`registriesOf`、`env`；`packages/kernel/src/gateway.ts`（租户的配置库不给 `importModules`；`adminEnv`）；`harness/remote/src/feature.ts` `executorsModule.config.resolve`；标记：`ChannelModule.tenantSafe`、`HarnessModule.tenantSafe`、`ModuleManifest.tenantSafe`（`channel/lark-bot`、`channel/mail`、`harness/remote` 的 `remote` 与 `executors`、`packages/daemon/src` 里只做内核逻辑的功能模块）。
+- **测试**：标签 `#TN-3`；`packages/daemon/test/tenants.test.ts` "%s is refused, naming the key; a tenant in tenants.local may write it"（参数化，每个键一条）、"`tenants` is the host's own: refused in any tenant's config, local too"、"the harness a file without `harnesses` gets runs on the host: refused; so is a module on by default or a channel type that is not tenantSafe"、"env: never the process env and never a parent directory's env file; AGENTS_IO_OWNERS is the host's only"、"PUT /api/config and validate refuse a process variable and a modules entry, writing nothing; live apply imports no module file"、"admin contributions get the tenant's own env file, never the process env; the store gets no module import"、"mark lark-bot, mail, the remote kind and kernel-logic feature modules tenantSafe, and nothing that spawns, binds or drives the host's sessions"。
+- **状态**：有测试。
+- **注意**：同一进程里的内核之间没有操作系统沙箱：`tenants.local` 里的租户与运营者同等可信；非 local 租户的通道仍在宿主的网络里（邮件服务器名可以指向内网地址）。T1 里租户没有自己的控制台（T3），所以 `AdminContext.env` 只在嵌入者打开控制台时用得到；飞书建机器人的子进程在租户里只拿到租户的 env（没有 `PATH`），留给 T3。
+
+### TN-4 一个租户的失败只是它自己的
+
+- **承诺**：一个租户的配置被拒绝或解析失败、内核启动时抛错，它在 `aio tenant list` 与日志里是 `failed: <原因>`，默认租户和其他租户照常运行；在跑的租户的配置改坏了，`tenant.apply` 答 `invalid`，它的内核照旧运行；一个租户永远只有一个内核（启动时开租户与 `tenant.*` 排成一队，停止开始后不再启动任何内核）；宿主配置的 `tenants` 段在租户运行时被删掉，还在跑的内核照样列出、可停、可移除；停一个租户只停它的内核，停下的租户在 `tenant.json` 里记着，守护进程重启后也不启动，直到 `aio tenant start`；改好后 `tenant.apply` 把它启动。
+- **实现**：`packages/daemon/src/tenants.ts` `Tenants.attach`、`startKernel`（按名字顺序，捕获每个的错误）、`stop`、`apply`、`stopAll`（SIGTERM 时并行，每个按自己的 RS-8 上限）。
+- **测试**：标签 `#TN-4`；`packages/daemon/test/tenants.test.ts` "a refused config and a start that throws are failed with the reason; the others serve; stopping one leaves the others"、"a tenant.apply sent while the tenants start at boot waits for them: one kernel, never two; once stopping, nothing starts"、"an edit beyond its channels restarts that tenant alone; one that does not resolve leaves it running as before"、"the tenants section taken out while tenants run: those running are still listed and can be stopped or removed; none starts"。
+- **状态**：部分覆盖（限额与注入故障在 T4）。
+
+### TN-5 没有租户就什么都不变
+
+- **承诺**：配置没有 `tenants` 段时，不建租户目录，不写登记表，不认领任何账号，`host.hello` 的特性与没有监督者的网关一模一样（没有 `tenants`，没有 `tenant`），`aio serve` 不多打一行，`tenant.list` 只有宿主自己，`tenant.apply` 回答没有租户；路径、socket、控制台、`/help` 与已有命令的输出不变。有 `tenants` 段时宿主的 hello 多 `tenants` 特性；租户自己的内核在 hello 里说出它是谁，不应答 `tenant.*`。
+- **实现**：`packages/daemon/src/tenants.ts` `Tenants.refresh`、`claimFor`、`attach`；`packages/kernel/src/host.ts` `HostService.hello`（`tenants?.enabled()`、`tenant`）；`packages/daemon/src/cli.ts` `serve`。
+- **测试**：标签 `#TN-5`；`packages/daemon/test/tenants.test.ts` "no `tenants` section: no tenants directory, no registry file, no `tenants` feature, no `tenant` in hello, nothing claimed; tenant.list is the host alone"、"with tenants: the host advertises `tenants`; a tenant's kernel says which it is and serves no tenant frames"。
+- **状态**：有测试。
+
+### TN-6 一个平台账号只属于一个租户，先到者保留
+
+- **承诺**：每个通道启动前（启动时与每次热生效）按它的平台账号（`ChannelModule.platformAccount`：飞书是 `<domain>:<appId>`，邮件是 IMAP 登录名与服务器）在监督者的登记表（`<tenants.dir>/accounts.json`，0600）里认领；别的租户持有的账号只拒绝新来的那一个通道（"account held by another tenant"），持有者照常运行，新来者的其他通道照常启动；默认租户最先启动，所以先认领；一个租户去掉通道或被移除时释放它的账号。登记表读不出来时不丢任何认领、不重写它：要认领账号的通道都不启动，移除租户在动目录之前就拒绝。邮件账号不分大小写。
+- **实现**：`packages/daemon/src/tenants.ts` `AccountRegistry.claim`、`release`、`Tenants.claimFor`；`packages/kernel/src/gateway.ts` `claimAccounts`（`GatewayOptions.claimAccounts`，`startChannels` 与 `applyChannelsNow` 在启动通道前调用）、`refusedAccounts`；`channel/lark-bot/src/module.ts`、`channel/mail/src/module.ts` `platformAccount`。
+- **测试**：标签 `#TN-6`；`packages/daemon/test/tenants.test.ts` "the same lark app in two tenants: the holder keeps it, the newcomer is refused at boot and on a live apply; the host claims first; removal releases"、"an unreadable accounts.json drops no claim: every channel that claims an account is refused, nothing is rewritten, remove refuses before moving"、"a mailbox is one account whatever the case of its login and its server"。
+- **状态**：部分覆盖（控制台卡片与目录源的热添加在 T3、C2）。
 
 ---
 

@@ -25,6 +25,8 @@ const nonEmpty = (v: unknown) => v !== undefined && v !== null && (typeof v !== 
 
 export const remoteHarnessModule: HarnessModule<RemoteLaunch> = {
   kind: 'remote',
+  // Its harnesses run on the machines' executors, never on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   schema: Instance,
   declares: { sessionEnv: REMOTE_SESSION_ENV },
   needsKernel: true,

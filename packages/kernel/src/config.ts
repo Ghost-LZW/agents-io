@@ -24,7 +24,7 @@ import {
   type RunSpec,
 } from '@agents-io/protocol';
 import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
-import { NO_REGISTRIES } from './core.js';
+import { NO_REGISTRIES, type Registries } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
 import type { ChannelRegistry } from './channel-registry.js';
 import { BACKEND_ID } from './backends.js';
@@ -366,6 +366,9 @@ export type ModuleFileEntry = Static<typeof ModuleFileEntry>;
  * The config file's own keys (the kernel's), with no harness kind or channel type registered:
  * `configFileSchema` puts a registry's in their places and adds its modules' sections.
  */
+/** A tenant's name: lower-case letters, digits and `-`, at most 32; `default` is the host's own. */
+export const TENANT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 const KernelFile = Type.Object(
   {
     /** State directory (default ~/.agents-io/aio). Relative paths are relative to the config file. */
@@ -577,6 +580,22 @@ const KernelFile = Type.Object(
       ),
     ),
     host: Type.Optional(Type.Object({ tokenFile: Type.Optional(Type.String()) }, Closed)),
+    /**
+     * Tenants (docs/design/tenants): this host serves other people too, each from a directory of its
+     * own (`aio tenant add`). Only in the host's own config. `dir`: the tenants directory (default
+     * `<dataDir>/tenants`; relative paths are relative to the config file). `local`: tenants
+     * trusted like the operator (their config may name modules, host paths and every kind; TN-3).
+     * Absent: no tenants, nothing changes (TN-5).
+     */
+    tenants: Type.Optional(
+      Type.Object(
+        {
+          dir: Type.Optional(Type.String({ minLength: 1 })),
+          local: Type.Optional(Type.Array(Type.String({ pattern: TENANT_NAME.source }))),
+        },
+        Closed,
+      ),
+    ),
     /** Who local socket clients are. */
     local: Type.Optional(
       Type.Object(
@@ -822,6 +841,26 @@ export interface Config {
   moduleEntries?: ModuleEntryRef[];
   /** Where this config came from (loadConfig): the file (it may not exist) and the env file found for it. */
   source?: { path: string; envFile?: string };
+  /** The tenant this config is the home of on a shared host (`ResolveContext.tenant`); absent for the host's own. */
+  tenant?: TenantContext;
+  /** `tenants` (the host's own config only): where tenant directories are and which are trusted like the operator. */
+  tenants?: TenantsSettings;
+}
+
+/** The tenant a config is the home of (docs/design/tenants §2): its name and whether it is in `tenants.local`. */
+export interface TenantContext {
+  readonly name: string;
+  /** Trusted like the operator: TN-3 does not apply (modules, host paths, every kind; the process env too). */
+  readonly local: boolean;
+}
+
+
+/** `tenants` resolved (docs/design/tenants §2.3). */
+export interface TenantsSettings {
+  /** The tenants directory (default `<dataDir>/tenants`; relative: to the config file). */
+  dir: string;
+  /** Tenants trusted like the operator (TN-3 lifted). */
+  local: string[];
 }
 
 /** One configured backend (`backends.<id>`). */
@@ -951,7 +990,7 @@ const PROXY_ENV = /^(HTTPS?_PROXY|NO_PROXY)$/;
  * add owners. Our own file with loose permissions is an error rather than silently ignored.
  * An explicit `envFile` is taken as given.
  */
-export function findEnvFile(o: { envFile?: string; configDir?: string; cwd?: string; uid?: number }): string | undefined {
+export function findEnvFile(o: { envFile?: string; configDir?: string; cwd?: string; uid?: number; pinned?: boolean }): string | undefined {
   if (o.envFile) return o.envFile;
   const uid = o.uid ?? process.getuid?.();
   const usable = (dir: string): boolean => {
@@ -964,6 +1003,8 @@ export function findEnvFile(o: { envFile?: string; configDir?: string; cwd?: str
     return true;
   };
   if (o.configDir && usable(o.configDir)) return join(o.configDir, '.env.live');
+  // A tenant's (`pinned`): the one next to its config or none, never another directory's (TN-3).
+  if (o.pinned) return undefined;
   for (let d = resolve(o.cwd ?? process.cwd()); ; d = dirname(d)) {
     if (usable(d)) return join(d, '.env.live');
     if (dirname(d) === d) return undefined;
@@ -987,6 +1028,18 @@ export interface LoadOptions {
   channelRegistry?: ChannelRegistry;
   /** The feature modules whose config sections the file may have (default none; `@agents-io/daemon`'s: the built-in ones); give `Gateway.start` the same. */
   moduleRegistry?: ModuleRegistry;
+  /**
+   * The config is a tenant's home (docs/design/tenants §2.5): its env file is the `.env.live` next
+   * to it or none (never found up from `cwd`); a tenant not in `tenants.local` reads that file only,
+   * never the process env; `AGENTS_IO_OWNERS` is not read; TN-3 applies (`ResolveContext.tenant`).
+   */
+  tenant?: TenantContext;
+}
+
+/** A tenant's environment: its own env file (`.env.live` next to its config) only, or nothing (TN-3). */
+export function tenantEnv(envFile: string | undefined): Record<string, string> {
+  if (!envFile || !existsSync(envFile)) return {};
+  return loadEnvFile(envFile);
 }
 
 /**
@@ -1012,11 +1065,13 @@ export function readConfigFile(o: Pick<LoadOptions, 'path' | 'env' | 'cwd'> = {}
 
 export function loadConfig(o: LoadOptions = {}): Config {
   const procEnv = o.env ?? process.env;
-  const cwd = o.cwd ?? process.cwd();
   const { path, raw } = readConfigFile(o);
-  const envPath = findEnvFile({ envFile: o.envFile, configDir: dirname(path), cwd });
+  // A tenant's paths are its directory's, whatever directory the command runs in.
+  const cwd = o.cwd ?? (o.tenant ? dirname(path) : process.cwd());
+  const envPath = findEnvFile({ envFile: o.envFile, configDir: dirname(path), cwd, ...(o.tenant ? { pinned: true } : {}) });
   const fileEnv = envPath ? loadEnvFile(envPath) : {};
-  const env: Record<string, string | undefined> = { ...fileEnv, ...procEnv };
+  // TN-3: the process env holds the operator's secrets; a tenant not trusted like the operator never reads it.
+  const env: Record<string, string | undefined> = o.tenant && !o.tenant.local ? { ...fileEnv } : { ...fileEnv, ...procEnv };
   const c = resolveConfig(raw, {
     env,
     fileEnv,
@@ -1027,8 +1082,11 @@ export function loadConfig(o: LoadOptions = {}): Config {
     ...(o.harnessRegistry ? { harnessRegistry: o.harnessRegistry } : {}),
     ...(o.channelRegistry ? { channelRegistry: o.channelRegistry } : {}),
     ...(o.moduleRegistry ? { moduleRegistry: o.moduleRegistry } : {}),
+    ...(o.tenant ? { tenant: o.tenant } : {}),
   });
-  return { ...c, source: { path, ...(envPath ? { envFile: resolve(cwd, envPath) } : {}) } };
+  // A tenant's env file is where it would be even before it exists: provisioning writes there, never elsewhere.
+  const envFile = envPath ? resolve(cwd, envPath) : o.tenant ? join(dirname(path), '.env.live') : undefined;
+  return { ...c, source: { path, ...(envFile ? { envFile } : {}) } };
 }
 
 export interface ResolveContext {
@@ -1045,6 +1103,85 @@ export interface ResolveContext {
   channelRegistry?: ChannelRegistry;
   /** The feature modules whose config sections the file may have (default none; `@agents-io/daemon`'s: the built-in ones); give `Gateway.start` the same. */
   moduleRegistry?: ModuleRegistry;
+  /**
+   * The config is a tenant's home on a shared host (docs/design/tenants §2.5). Its `dataDir`
+   * defaults to its own directory (`baseDir`), it has no `tenants`, and `AGENTS_IO_OWNERS` is not
+   * read. Not `local`: TN-3 (`tenantRefusals` on the file as written, before anything else; then
+   * no host path, no harness kind and no module that is not `tenantSafe`). `env` is the caller's
+   * to give: the tenant's own env file only (`loadConfig` does).
+   */
+  tenant?: TenantContext;
+}
+
+/**
+ * TN-3 (docs/design/tenants §2.5): what the file as written says that a tenant may not, one message
+ * per key, naming it (never a value). For a tenant in `tenants.local` only `tenants` (the host's own
+ * config has them). Reads the registries' `tenantSafe` marks; imports nothing.
+ */
+export function tenantRefusals(raw: unknown, tenant: TenantContext, regs: Partial<Registries> = {}): string[] {
+  if (!isRecord(raw)) return [];
+  const out: string[] = [];
+  if (raw.tenants !== undefined) out.push(`tenants: only the host's own config has tenants (this is tenant ${tenant.name}'s)`);
+  if (tenant.local) return out;
+  const channels = regs.channelRegistry ?? NO_REGISTRIES.channelRegistry;
+  const kinds = regs.harnessRegistry ?? NO_REGISTRIES.harnessRegistry;
+  const modules = regs.moduleRegistry ?? NO_REGISTRIES.moduleRegistry;
+  const refuse = (key: string, what: string) => out.push(`${key}: ${what} (TN-3: tenant ${tenant.name} is not in tenants.local)`);
+  const hostPath = 'a path on the host; a tenant\'s files are in its directory';
+  if (raw.modules !== undefined) refuse('modules', 'a tenant runs no module code of its own');
+  if (raw.dataDir !== undefined && raw.dataDir !== '.') refuse('dataDir', 'a tenant\'s data stays in its directory ("dataDir": ".")');
+  for (const k of ['logPath', 'socketPath', 'cwd']) if (raw[k] !== undefined) refuse(k, hostPath);
+  if (isRecord(raw.blobs) && raw.blobs.dir !== undefined) refuse('blobs.dir', hostPath);
+  if (isRecord(raw.host) && raw.host.tokenFile !== undefined) refuse('host.tokenFile', hostPath);
+  if (raw.console !== undefined) refuse('console', 'the host sets a tenant\'s console');
+  if (Array.isArray(raw.channels)) {
+    raw.channels.forEach((e, i) => {
+      const type = isRecord(e) ? e.type : undefined;
+      if (typeof type !== 'string') return;
+      const m = channels.get(type);
+      if (type === 'module' || (m && m.tenantSafe !== true)) refuse(`channels[${i}].type`, `channel type${quotable(type)} is not tenantSafe (it spawns a process, binds a listener or loads code on the host)`);
+    });
+  }
+  if (raw.harness !== undefined) refuse('harness', 'the older harness block runs on the host; give `harnesses` of a tenantSafe kind (remote)');
+  if (isRecord(raw.harnesses)) {
+    for (const [name, e] of Object.entries(raw.harnesses)) {
+      const use = isRecord(e) ? e.use : undefined;
+      if (typeof use !== 'string') continue;
+      const kind = use === 'module' ? undefined : kinds.get(use);
+      if (use === 'module' || (kind && kind.tenantSafe !== true)) refuse(`harnesses.${name}.use`, `harness kind${quotable(use)} runs on the host (not tenantSafe); a tenant's harnesses run on its machines (remote)`);
+    }
+  }
+  if (isRecord(raw.agents)) {
+    for (const [name, a] of Object.entries(raw.agents)) {
+      if (!isRecord(a)) continue;
+      for (const k of ['cwd', 'instructionsFile', 'sessionParams']) if (a[k] !== undefined) refuse(`agents.${name}.${k}`, hostPath);
+    }
+  }
+  for (const r of modules.modules) {
+    const m = r.manifest as ModuleManifest<unknown>;
+    if (m.tenantSafe === true || !m.config) continue;
+    for (const key of [m.config.section, ...(m.config.aliases ?? [])]) if (at(raw, key) !== undefined) refuse(key, `module ${m.id} is not tenantSafe`);
+  }
+  return out;
+}
+
+/**
+ * `tenants` of a host's own config file as written (`raw`, of the file in `baseDir`), resolved as
+ * `resolveConfig` does (`Config.tenants`); undefined without the section. Reads nothing else, so
+ * the CLI finds the tenants directory without resolving the whole file.
+ */
+export function tenantsSettings(raw: unknown, baseDir: string): TenantsSettings | undefined {
+  if (!isRecord(raw) || !isRecord(raw.tenants)) return undefined;
+  const path = configPath(baseDir);
+  const dataDir = path(typeof raw.dataDir === 'string' ? raw.dataDir : join(homedir(), '.agents-io', 'aio'));
+  const t = raw.tenants;
+  return { dir: typeof t.dir === 'string' ? path(t.dir) : join(dataDir, 'tenants'), local: Array.isArray(t.local) ? t.local.filter((x): x is string => typeof x === 'string') : [] };
+}
+
+/** A path a tenant not trusted like the operator writes: refused (TN-3), naming where. */
+function tenantPath(tenant: TenantContext | undefined, where: string, path: (p: string) => string): (p: string) => string {
+  if (!tenant || tenant.local) return path;
+  return () => fail(`${where}: a path on the host (TN-3: tenant ${tenant.name} is not in tenants.local)`);
 }
 
 /** Paths from a config file in `baseDir`: `~` is the home directory, a relative one is relative to `baseDir`. */
@@ -1072,6 +1209,13 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const registry = ctx.harnessRegistry ?? NO_REGISTRIES.harnessRegistry;
   const channelRegistry = ctx.channelRegistry ?? NO_REGISTRIES.channelRegistry;
   const moduleRegistry = ctx.moduleRegistry ?? NO_REGISTRIES.moduleRegistry;
+  const tenant = ctx.tenant;
+  // TN-3 first, on the file as written: before its schema, so a refused key is named as refused.
+  if (tenant) {
+    const refused = tenantRefusals(raw, tenant, { harnessRegistry: registry, channelRegistry, moduleRegistry });
+    if (refused.length) throw new ConfigError(`refused: ${refused.slice(0, 5).join('; ')}`);
+  }
+  const untrusted = tenant !== undefined && !tenant.local;
   const schema = configFileSchema(registry, channelRegistry, moduleRegistry);
   const errs = errors(schema, raw);
   if (errs.length) throw new ConfigError(`invalid config: ${[...errs.slice(0, 5), ...unregistered(raw, schema, registry, channelRegistry)].join('; ')}`);
@@ -1080,10 +1224,19 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const path = configPath(ctx.baseDir);
 
   const warnings: string[] = [];
-  const dataDir = path(c.dataDir ?? join(homedir(), '.agents-io', 'aio'));
-  const { harnesses, defaultHarness } = resolveHarnesses(c, ctx, path, registry);
+  // A tenant's data is in its own directory unless it says otherwise (a tenant in tenants.local may).
+  const dataDir = path(c.dataDir ?? (tenant ? '.' : join(homedir(), '.agents-io', 'aio')));
+  const { harnesses, defaultHarness } = resolveHarnesses(c, ctx, tenantPath(tenant, 'harnesses', path), registry);
+  if (untrusted) {
+    // TN-3: also the instance a file without `harnesses` gets by default (the first kind's).
+    for (const i of Object.values(harnesses))
+      if (registry.get(i.kind)?.tenantSafe !== true)
+        fail(`${c.harnesses ? `harnesses.${i.name}` : 'harnesses'}: ${c.harnesses ? 'its kind' : `none configured, and the default (${i.kind})`} runs on the host (TN-3: tenant ${tenant.name} is not in tenants.local); give a harness of a tenantSafe kind (remote)`);
+  }
 
-  const owners = [...(c.policy?.owners ?? []), ...(env.AGENTS_IO_OWNERS ?? '').split(',').map((s) => s.trim()).filter(Boolean)];
+  // AGENTS_IO_OWNERS adds owners to the host's own config only, never a tenant's.
+  const envOwners = tenant ? [] : (env.AGENTS_IO_OWNERS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const owners = [...(c.policy?.owners ?? []), ...envOwners];
   const ownerSessionKey = c.policy?.ownerSessionKey;
   // Off unless asked for (principle 2, decision 13: the default was true before 2026-10-11).
   const outputTools = c.outputTools ?? false;
@@ -1094,12 +1247,16 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   // the one providing named run defaults (the presets): the agents name them, so its settings resolve
   // now, where the kernel resolved its presets before they were a module's.
   const switches = moduleSwitches(raw as Record<string, unknown>, listed);
-  const settings = { raw: raw as Record<string, unknown>, env, path, harnesses: Object.keys(harnesses) };
+  if (untrusted) {
+    // TN-3: a module on by default is on in a tenant too, so it must be tenantSafe as well.
+    for (const x of switches) if (x.enabled && x.m.tenantSafe !== true) fail(`${x.where ?? x.m.config?.section ?? x.id}: module ${x.id} is on and is not tenantSafe (TN-3: tenant ${tenant.name} is not in tenants.local)`);
+  }
+  const settings = { raw: raw as Record<string, unknown>, env, path, harnesses: Object.keys(harnesses), ...(tenant ? { tenant } : {}) };
   const provided = moduleSettings(switches.filter((x) => x.m.runDefaults), settings);
   const runDefaults = new NamedRuns(runDefaultsProvider(listed, switches, provided), (n) => Object.hasOwn(harnesses, n));
   runDefaults.check();
   const catalog = toolCatalog(listed, switches, entries.some((e) => !moduleRegistry.fromEntry(e)));
-  const { agents, defaultAgent } = resolveAgents(c, harnesses, runDefaults, defaultHarness, outputTools, path, registry.configDirKeys(), catalog);
+  const { agents, defaultAgent } = resolveAgents(c, harnesses, runDefaults, defaultHarness, outputTools, tenantPath(tenant, 'agents', path), registry.configDirKeys(), catalog);
   const identities = c.identities ?? [];
   const localSession = c.local?.session ?? ownerSessionKey ?? 'local:main';
   const table: BindingTable | undefined = c.bindings ? { version: 'config', bindings: c.bindings, identities: [] } : undefined;
@@ -1118,7 +1275,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     defaultAgent,
     ...(table ? { table } : {}),
     identities,
-    channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry),
+    channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry, tenant),
     outputTools,
     topics: { parkedIdleMs: c.topics?.parkedIdleMs ?? DEFAULT_PARKED_IDLE_MS },
     hostCallouts: {
@@ -1154,6 +1311,8 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     console: resolveConsole(c.console, registry, channelRegistry),
     host: c.host?.tokenFile !== undefined ? { tokenFile: path(c.host.tokenFile) } : {},
     backends,
+    ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
+    ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
   };
   // After everything else, where the external MCP endpoint's settings were resolved before it was a
   // module: a file with several mistakes fails on the one it always did (the presets' resolved above).
@@ -1361,7 +1520,7 @@ function moduleSwitches(raw: Record<string, unknown>, listed: readonly ListedMod
  */
 function moduleSettings(
   switches: readonly ModuleSwitch[],
-  o: { raw: Record<string, unknown>; env: Record<string, string | undefined>; path: (p: string) => string; harnesses: readonly string[] },
+  o: { raw: Record<string, unknown>; env: Record<string, string | undefined>; path: (p: string) => string; harnesses: readonly string[]; tenant?: TenantContext },
   done: readonly ResolvedModule[] = [],
 ): ResolvedModule[] {
   return switches.map((x): ResolvedModule => {
@@ -1375,10 +1534,11 @@ function moduleSettings(
       ...(x.alias !== undefined ? { alias: x.alias } : {}),
       env: o.env,
       substitute: (v, w) => substituteEnv(v, o.env, w),
-      path: o.path,
+      path: tenantPath(o.tenant, x.where!, o.path),
       valueAt: (dotted) => structuredClone(at(o.raw, dotted)),
       harnesses: [...o.harnesses],
       fail: (msg) => fail(msg),
+      ...(o.tenant ? { tenant: o.tenant } : {}),
     });
     return { id: x.id, enabled: true, config };
   });
@@ -1753,12 +1913,13 @@ export const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * then each type's rules across its entries (`validateAll`, in registration order): e.g. the
  * lark-bot rules of decision 8, and one bridge program per channel id.
  */
-function resolveChannels(entries: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry): ResolvedChannel[] {
+function resolveChannels(entries: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry, tenant?: TenantContext): ResolvedChannel[] {
   const substitute = (v: unknown, where: string) => substituteEnv(v, env, where);
   const out = entries.map((ch, index): ResolvedChannel => {
     // The file schema admits only registered types.
     const m = registry.get(ch.type)!;
-    const ctx: ChannelResolveContext = { index, where: `channels[${index}]`, env, substitute, path, fail };
+    const where = `channels[${index}]`;
+    const ctx: ChannelResolveContext = { index, where, env, substitute, path: tenantPath(tenant, where, path), fail, ...(tenant ? { tenant } : {}) };
     // The host's keys stay as written (its `evidence` grant above all, ID-3 / ID-4): only the type's own keys come from its module.
     const own = Object.entries((m.resolve(ch, ctx) ?? {}) as Record<string, unknown>).filter(([k]) => !HOST_CHANNEL_KEYS.has(k));
     return { ...ch, ...Object.fromEntries(own), account: ch.account ?? 'default' } as ResolvedChannel;
