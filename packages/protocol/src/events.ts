@@ -146,7 +146,14 @@ export const Body = Type.Union([
   /** Cumulative text; idempotent, safe to drop intermediate ones. */
   T('text.snapshot', { text: Type.String(), final: Type.Boolean() }),
   T('item.started', { item: ItemSummary }),
-  T('item.completed', { item: ItemSummary }),
+  T('item.completed', {
+    item: ItemSummary,
+    /**
+     * The item did not really end here: the rest of it was lost (an executor's buffer dropped it,
+     * docs/design/host-executor §6.5), and this closes it so every started item ends.
+     */
+    truncated: Type.Optional(Type.Literal(true)),
+  }),
   T('item.progress', { itemId: Type.String(), text: Type.Optional(Type.String()), elapsedMs: Type.Optional(Type.Number()) }),
   T('plan.updated', {
     steps: Type.Array(
@@ -338,6 +345,12 @@ export const HarnessEvent = Type.Object({
   body: Body,
   /** Raw harness event, only forwarded to `full` tier. */
   native: Type.Optional(Type.Unknown()),
+  /**
+   * Where the event came from, as an opaque cursor its adapter can find again after a restart
+   * (an executor's `<jid>:<bid>:<x>`, docs/design/host-executor §6.3). Set by the adapter, never by
+   * what it relays; written into the event's own log row, so the cursor commits with the event.
+   */
+  src: Type.Optional(Type.String()),
 });
 export type HarnessEvent = Static<typeof HarnessEvent>;
 

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ExecJoinRequest",
+  "type": "object",
+  "required": [
+    "joinNonce",
+    "hostname",
+    "os",
+    "exec",
+    "harnesses"
+  ],
+  "properties": {
+    "joinNonce": {
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "type": "string"
+    },
+    "hostname": {
+      "maxLength": 255,
+      "type": "string"
+    },
+    "os": {
+      "maxLength": 64,
+      "type": "string"
+    },
+    "exec": {
+      "type": "object",
+      "required": [
+        "version"
+      ],
+      "properties": {
+        "version": {
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    "harnesses": {
+      "maxItems": 64,
+      "type": "array",
+      "items": {
+        "maxLength": 64,
+        "type": "string"
+      }
+    }
+  }
+}

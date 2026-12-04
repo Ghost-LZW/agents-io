@@ -1,6 +1,8 @@
 import type { TObject } from '@sinclair/typebox';
 import type { AdminContribution } from './admin-module.js';
+import type { SessionEvent } from './events.js';
 import type { HarnessAdapter, HarnessFactoryInit } from './harness.js';
+import type { KernelDatabase } from './module.js';
 
 /*
  * A harness kind as a module (core-slimming G3): its config shape, defaults and construction,
@@ -70,6 +72,26 @@ export interface HarnessModuleInit<L = unknown> extends HarnessFactoryInit {
   env: Readonly<Record<string, string | undefined>>;
   /** The instance's `profiles`: profile name → harness-native settings. */
   profiles: Readonly<Record<string, Record<string, unknown>>>;
+  /** What the host hands a kind that declares `needsKernel`; absent for every other kind. */
+  kernel?: HarnessKernel;
+}
+
+/**
+ * The host's records a harness kind that declares `HarnessModule.needsKernel` reaches (a harness on
+ * another machine, docs/design/host-executor §12.2): the session log's database, so what the adapter
+ * records commits in the same transaction as the log rows it goes with (`HarnessSession.prepareTurn`),
+ * and a synchronous read of a session's log, so the adapter can check what the log already holds.
+ * Usable from `create` on, also before the host's feature modules start.
+ */
+export interface HarnessKernel {
+  /**
+   * The session log's database, shared with the host and its feature modules (the same object their
+   * `KernelContext.db` is): name tables `module_<id>_…` and create them on first use. Never read or
+   * change another's tables.
+   */
+  readonly db: KernelDatabase;
+  /** A session's durable log events with `seq > fromSeq` (default 0), oldest first. */
+  events(sessionKey: string, fromSeq?: number): SessionEvent[];
 }
 
 /**
@@ -156,6 +178,13 @@ export interface HarnessModule<L = unknown> {
    * them. A registered kind's only (see above); served whether or not the config has an instance of it.
    */
   readonly admin?: AdminContribution;
+  /**
+   * Its adapters keep records in the host's own database and read sessions' logs: `create` gets
+   * `init.kernel` (`HarnessKernel`). For a kind whose dispatch is a database row that must commit
+   * with the log (a harness on another machine, docs/design/host-executor §6.2). A registered
+   * kind's only, as `admin`: a third-party module (`use: "module"`) gets no `kernel`.
+   */
+  readonly needsKernel?: boolean;
   /** The adapter of one instance (or of a task run on it, its env joined to the instance's). Starts nothing: its first `probe` or `open` does. */
   create(init: HarnessModuleInit<L>): HarnessAdapter;
 }

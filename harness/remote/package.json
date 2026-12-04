@@ -1,0 +1,16 @@
+{
+  "name": "@agents-io/harness-remote",
+  "version": "0.1.0",
+  "description": "agents-io harness kind `remote` and feature module `executors`: sessions whose harness runs on another machine, driven by an executor (aio-exec) over one WebSocket (docs/design/host-executor)",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}

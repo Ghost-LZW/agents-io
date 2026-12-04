@@ -1,0 +1,129 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import { EXEC_SUBPROTOCOL, parseExecSrc, type HarnessEvent, type InputRecord } from '@agents-io/protocol';
+import { join as execJoin } from '../../../packages/executor/src/join.js';
+import { runExecutor } from '../../../packages/executor/src/executor.js';
+import { ExecutorListener } from '../src/listener.js';
+import { RemoteHarness } from '../src/session.js';
+import { newHost, tmp } from './helpers.js';
+
+/*
+ * The host's listener, enrollment and proxy against the real executor (`aio-exec`, in process)
+ * over a loopback WebSocket, driving the bridge's fake harness program: invite, join, approve,
+ * the token at the upgrade, an open built from the executor's config, one turn whose events reach
+ * the log with their cursor, acked (docs/design/host-executor §4, §5, §6.3, §6.7).
+ */
+
+const root = join(import.meta.dirname, '..', '..', '..');
+const loader = ['--experimental-transform-types', '--disable-warning=ExperimentalWarning', '--import', join(root, 'scripts', 'source-loader.mjs')];
+const fakeHarness = join(root, 'harness', 'jsonl-bridge', 'test', 'fixtures', 'fake_harness.mjs');
+const KEY = 'chat:remote';
+
+let cleanup: Array<() => Promise<unknown> | unknown> = [];
+afterEach(async () => {
+  for (const c of cleanup.reverse()) await c();
+  cleanup = [];
+});
+
+const input = (inputId: string, text: string): InputRecord => ({ inputId, origin: { kind: 'human', principal: null, evidence: 'none', via: 'test', adapter: 'test' }, content: [{ type: 'text', text }], replyRoute: null, channelContext: {} });
+
+async function waitFor<T>(pred: () => T | undefined | false, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const v = pred();
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** The answer to an upgrade: its HTTP status when refused, `open` when it went through. */
+function dial(url: string, headers: Record<string, string>, protocols: string[] = [EXEC_SUBPROTOCOL]): Promise<number | 'open'> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url, protocols, { headers, perMessageDeflate: false });
+    ws.on('unexpected-response', (_req, res) => {
+      resolve(res.statusCode ?? 0);
+      ws.terminate();
+    });
+    ws.on('open', () => {
+      resolve('open');
+      ws.terminate();
+    });
+    ws.on('error', () => undefined);
+  });
+}
+
+describe('remote harness over a real link (host-executor §4, §5, §6)', () => {
+  it('enrolls a machine by invite, join and approve, refuses wrong tokens at the upgrade, and runs a turn there', async () => {
+    const h = newHost();
+    h.host.ackDelayMs = 10;
+    const listener = new ExecutorListener(h.host, { host: '127.0.0.1', port: 0, pollMs: 200 });
+    const a = await listener.listen();
+    cleanup.push(() => listener.close());
+    h.host.publicUrl = `http://127.0.0.1:${a.port}`;
+    const wsUrl = `ws://127.0.0.1:${a.port}/executor`;
+
+    // The executor's machine: the bridge's fake harness as `fake`, roots at its own work dir.
+    const base = tmp();
+    const stateDir = join(base, 'state');
+    const work = join(base, 'work');
+    mkdirSync(work);
+    const record = join(base, 'record.jsonl');
+    const configPath = join(base, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ hosts: {}, harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record } } }, cwdRoots: [work], defaultCwd: work }));
+    const logs: string[] = [];
+    const log = (level: string, msg: string) => void logs.push(`${level}: ${msg}`);
+
+    const { link } = h.host.enroll.invite('box-a');
+    const joining = execJoin(link, { stateDir, configPath, log, hostname: 'box-a.lan', pollTimeoutMs: 5_000, retryMs: { min: 20, max: 50 } });
+    await waitFor(() => h.host.enroll.list()[0]?.state === 'pending');
+    h.host.enroll.approve('box-a', 'owner');
+    const joined = await joining;
+    expect(joined).toMatchObject({ hostId: h.host.hostId, already: false });
+
+    // Refused at the upgrade, before any frame: no token, a wrong one, no subprotocol.
+    expect(await dial(wsUrl, {})).toBe(401);
+    expect(await dial(wsUrl, { authorization: `Bearer aiom_${joined.machineId}_${'W'.repeat(43)}` })).toBe(401);
+    expect(h.audits.filter((x) => x.what === 'token_refused')).toHaveLength(2);
+
+    const exec = await runExecutor({ stateDir, configPath, log, timers: { backoffMinMs: 20, backoffMaxMs: 100, refusedMs: 200 } });
+    cleanup.push(() => exec.stop());
+    await waitFor(() => h.host.isLive(joined.machineId));
+    expect(h.audits.some((x) => x.what === 'connected')).toBe(true);
+
+    const harness = new RemoteHarness({ name: 'claude-a', launch: { machine: 'box-a', target: 'fake' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0) }, log });
+    expect((await harness.probe()).caps.steer).toBe('none');
+    // What the lane would send: a host cwd and the host's MCP endpoint, neither of which may reach the machine.
+    const session = await harness.open({ sessionKey: KEY, generation: 1, cwd: '/host/only', run: { harness: 'claude-a', model: 'm', profile: 'default' }, mcp: { url: 'http://127.0.0.1:1/mcp', token: 'host-secret' } });
+    const rows: HarnessEvent[] = [];
+    const consuming = (async () => {
+      for await (const e of session.events) rows.push(h.log.append(KEY, e));
+    })();
+    await session.startTurn('t1', [input('in_1', 'hello')], { harness: 'claude-a', model: 'm', profile: 'default' });
+    await waitFor(() => rows.find((e) => e.body.t === 'turn.completed'));
+
+    const calls = (await import('node:fs')).readFileSync(record, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, any>);
+    const opened = calls.find((c) => c.call === 'open')!;
+    expect(opened).toMatchObject({ cwd: work, mcp: false, run: { harness: 'fake', model: 'm', profile: 'default' } });
+    expect(JSON.stringify(opened)).not.toContain('host-secret');
+    expect(calls.filter((c) => c.call === 'startTurn')).toHaveLength(1);
+
+    // Every executor event's row carries its cursor, gapless; the native id names the machine.
+    const xs = rows.filter((e) => e.src).map((e) => parseExecSrc(e.src!)!.x);
+    expect(xs.length).toBeGreaterThan(2);
+    expect(xs).toEqual(xs.map((_, i) => xs[0]! + i));
+    expect(rows.map((e) => e.body.t)).toEqual(expect.arrayContaining(['turn.started', 'turn.completed']));
+    expect(session.nativeId()?.startsWith(`${joined.machineId}/`)).toBe(true);
+
+    // Acked up to the last committed row; the turn's row is done.
+    await waitFor(() => (h.db.prepare('SELECT applied_x FROM module_executors_cursors').get() as { applied_x: number } | undefined)?.applied_x === xs.at(-1));
+    expect(h.db.prepare('SELECT op, state FROM module_executors_outbox ORDER BY n').all()).toEqual([
+      { op: 'open', state: 'done' },
+      { op: 'startTurn', state: 'done' },
+    ]);
+    await session.close('test');
+    await consuming;
+  }, 30_000);
+});

@@ -1,0 +1,244 @@
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { Type, type Static } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
+import { ExecHostId, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
+import { expandHome } from './paths.js';
+
+/*
+ * The executor config (docs/design/host-executor §4.7): what runs on this machine. The host only
+ * names a harness instance and a working directory; binaries, config dirs, env values, profiles and
+ * sign-ins live here and never cross the wire. Instances are built by each kind's own
+ * `HarnessModule` (`resolve`, then `create`), as the daemon builds them, without the kernel.
+ */
+
+export class ConfigError extends Error {
+  override name = 'ConfigError';
+}
+
+/** The keys every instance has, beside its kind's own. */
+const COMMON_KEYS = ['use', 'env', 'run', 'profiles', 'options'] as const;
+
+const InstanceEntry = Type.Object({
+  use: Type.String({ minLength: 1 }),
+  /** The instance's environment over the executor's; `"env:NAME"` resolves against the executor's own environment. */
+  env: Type.Optional(Type.Record(Type.String(), Type.String())),
+  /** Defaults for what the host leaves out of `run`. */
+  run: Type.Optional(Type.Object({ model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()) }, { additionalProperties: false })),
+  /** Profile name → harness-native settings. A name not listed falls back to the adapter's own default for it (§4.7). */
+  profiles: Type.Optional(Type.Record(Type.String(), Type.Record(Type.String(), Type.Unknown()))),
+  /** Adapter options set here, on this machine (never by the host). */
+  options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+});
+
+export const ExecutorConfigSchema = Type.Object(
+  {
+    /** The hosts this executor serves, by `hostId`: where it dials. Written by `aio-exec join`. */
+    hosts: Type.Record(Type.String(), Type.Object({ url: Type.String({ pattern: '^wss?://' }) }, { additionalProperties: false })),
+    harnesses: Type.Record(Type.String({ minLength: 1 }), Type.Object({ use: Type.String({ minLength: 1 }) })),
+    /** A host's cwd (and its realpath) must be under one of these. */
+    cwdRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+    /** The cwd of an `open` that sends none. */
+    defaultCwd: Type.Optional(Type.String({ minLength: 1 })),
+    /** Environment for every instance; `"env:NAME"` resolves here, never sent. */
+    env: Type.Optional(Type.Record(Type.String(), Type.String())),
+    limits: Type.Optional(
+      Type.Object({ maxBindings: Type.Optional(Type.Integer({ minimum: 1 })), maxConcurrentHarnesses: Type.Optional(Type.Integer({ minimum: 1 })) }),
+    ),
+    // `journal` (byte bounds), `blobCacheMax` and `mcpRelay` (§4.7) come with what they control (§12.3 (4), (5)); until then the closed schema refuses them.
+  },
+  { additionalProperties: false },
+);
+export type ExecutorConfigFile = Static<typeof ExecutorConfigSchema>;
+
+/** The harness kinds this executor can run, loaded on first use (so a bridge-only machine never loads an SDK). */
+const KINDS: Record<string, () => Promise<HarnessModule<any>>> = {
+  bridge: async () => (await import('@agents-io/harness-jsonl-bridge')).bridgeHarnessModule,
+  'claude-code': async () => (await import('@agents-io/harness-claude-code')).claudeCodeHarnessModule,
+  codex: async () => (await import('@agents-io/harness-codex')).codexHarnessModule,
+};
+
+/** The programs `aio-exec join` looks for on PATH, and the instance it writes for each (§4.7). */
+export const DISCOVERABLE: readonly { name: string; bin: string; use: string }[] = [
+  { name: 'claude', bin: 'claude', use: 'claude-code' },
+  { name: 'codex', bin: 'codex', use: 'codex' },
+];
+
+export function findOnPath(bin: string, path: string | undefined): string | undefined {
+  for (const dir of (path ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const p = join(dir, bin);
+    try {
+      if (statSync(p).isFile()) {
+        accessSync(p, constants.X_OK);
+        return p;
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
+/** The installed harnesses a starter config lists: name → entry. */
+export function discoverHarnesses(path: string | undefined = process.env.PATH): Record<string, { use: string }> {
+  return Object.fromEntries(DISCOVERABLE.filter((d) => findOnPath(d.bin, path)).map((d) => [d.name, { use: d.use }]));
+}
+
+/** One harness instance of the config, resolved; its adapter is built on first use. */
+export interface Instance {
+  name: string;
+  kind: string;
+  module: HarnessModule<any>;
+  /** Why it cannot run now (a missing variable), naming keys and variables, never values. */
+  unavailable?: string;
+  env: Record<string, string | undefined>;
+  profiles: Record<string, Record<string, unknown>>;
+  options: Record<string, unknown>;
+  run: { model?: string; effort?: string };
+  /** The adapter, built once. */
+  adapter(log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void): HarnessAdapter;
+}
+
+export interface ExecutorConfig {
+  path: string;
+  hosts: Record<string, { url: string }>;
+  instances: Map<string, Instance>;
+  /** Absolute, `~` expanded, normalized. */
+  cwdRoots: string[];
+  /** As written (`~` is expanded when used). */
+  defaultCwd: string;
+  maxBindings: number;
+  maxConcurrentHarnesses: number;
+}
+
+export function readConfigFile(path: string): ExecutorConfigFile {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    throw new ConfigError(err.code === 'ENOENT' ? `no executor config at ${path}: run \`aio-exec join <invite link>\` first` : `${path}: ${err.message}`);
+  }
+  if (!Value.Check(ExecutorConfigSchema, raw)) {
+    const first = [...Value.Errors(ExecutorConfigSchema, raw)][0];
+    throw new ConfigError(`${path}: ${first ? `${first.path || '/'} ${first.message}` : 'invalid'}`);
+  }
+  for (const id of Object.keys(raw.hosts)) if (!Value.Check(ExecHostId, id)) throw new ConfigError(`${path}: hosts.${id} is not a host id`);
+  return raw;
+}
+
+/** Read the config and resolve every instance (kinds load here). `env` is the executor's own environment. */
+export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env): Promise<ExecutorConfig> {
+  const file = readConfigFile(path);
+  const base = dirname(path);
+  const fromConfig = (p: string) => {
+    const e = expandHome(p);
+    return isAbsolute(e) ? resolve(e) : resolve(base, e);
+  };
+  const instances = new Map<string, Instance>();
+  for (const [name, entry] of Object.entries(file.harnesses)) instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig));
+  return {
+    path,
+    hosts: file.hosts,
+    instances,
+    cwdRoots: (file.cwdRoots ?? ['/']).map((r) => resolve(expandHome(r))),
+    defaultCwd: file.defaultCwd ?? '~',
+    maxBindings: file.limits?.maxBindings ?? 32,
+    maxConcurrentHarnesses: file.limits?.maxConcurrentHarnesses ?? 4,
+  };
+}
+
+async function resolveInstance(
+  name: string,
+  entry: Record<string, unknown>,
+  file: ExecutorConfigFile,
+  procEnv: Readonly<Record<string, string | undefined>>,
+  path: (p: string) => string,
+): Promise<Instance> {
+  const where = `harnesses.${name}`;
+  const fail = (msg: string): never => {
+    throw new ConfigError(msg);
+  };
+  if (!Value.Check(InstanceEntry, entry)) {
+    const first = [...Value.Errors(InstanceEntry, entry)][0];
+    fail(`${where}${first?.path ?? ''}: ${first?.message ?? 'invalid'}`);
+  }
+  const common = entry as Static<typeof InstanceEntry>;
+  const load = KINDS[common.use];
+  if (!load) fail(`${where}.use: unknown kind "${common.use}" (this executor runs ${Object.keys(KINDS).join(', ')})`);
+  const module = await load!();
+  // The kind's own keys, closed as the daemon closes them.
+  const own = Object.fromEntries(Object.entries(entry).filter(([k]) => !(COMMON_KEYS as readonly string[]).includes(k)));
+  const known = Object.keys(module.schema.properties ?? {});
+  const stray = Object.keys(own).find((k) => !known.includes(k));
+  if (stray) fail(`${where}.${stray}: not a key of a ${common.use} instance`);
+  if (!Value.Check(module.schema, own)) {
+    const first = [...Value.Errors(module.schema, own)][0];
+    fail(`${where}${first?.path ?? ''}: ${first?.message ?? 'invalid'}`);
+  }
+
+  // `"env:NAME"` against this machine's environment; a missing one makes the instance unavailable.
+  const missing: string[] = [];
+  const env: Record<string, string | undefined> = {};
+  const setEnv = (vars: Record<string, string> | undefined, at: string) => {
+    for (const [k, v] of Object.entries(vars ?? {})) {
+      if (!v.startsWith('env:')) env[k] = v;
+      else if (procEnv[v.slice(4)] !== undefined) env[k] = procEnv[v.slice(4)];
+      else missing.push(`${at}.${k} (${v.slice(4)} is not set)`);
+    }
+  };
+  setEnv(file.env, 'env');
+  setEnv(common.env, `${where}.env`);
+  const ctx: HarnessResolveContext = {
+    name,
+    where,
+    env,
+    path,
+    secrets: {
+      value: (n, at) => {
+        const v = procEnv[n];
+        if (v === undefined) missing.push(`${at} (${n} is not set)`);
+        return v;
+      },
+      toChild: (k, v, at) => {
+        if (env[k] !== undefined && env[k] !== v) fail(`${at}: ${where}.env sets ${k} differently`);
+        env[k] = v;
+      },
+    },
+    fail,
+  };
+  const resolved = module.resolve ? module.resolve(own, ctx) : { launch: own };
+  const unavailable = resolved.unavailable ?? (missing.length ? `missing: ${missing.join(', ')}` : undefined);
+  const profiles = common.profiles ?? {};
+  let adapter: HarnessAdapter | undefined;
+  return {
+    name,
+    kind: common.use,
+    module,
+    ...(unavailable ? { unavailable } : {}),
+    env,
+    profiles,
+    options: common.options ?? {},
+    run: common.run ?? {},
+    adapter(log) {
+      adapter ??= module.create({
+        name,
+        config: undefined,
+        launch: resolved.launch,
+        env,
+        profiles,
+        log: (level, msg, data) => log(level, `${name}: ${msg}`, data),
+        harness: (other) => {
+          throw new ConfigError(`${where}: another instance (${other}) is not reachable from an executor instance`);
+        },
+      });
+      return adapter;
+    },
+  };
+}
+
+/** The starter config `aio-exec join` writes for a fresh machine (§4.7): it opens sessions with no edits. */
+export function starterConfig(hostId: string, url: string, harnesses: Record<string, { use: string }>): ExecutorConfigFile {
+  return { hosts: { [hostId]: { url } }, harnesses, cwdRoots: ['/'], defaultCwd: '~' };
+}
+
+export const configExists = (path: string): boolean => existsSync(path);

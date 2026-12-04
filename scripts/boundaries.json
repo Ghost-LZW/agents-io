@@ -1,5 +1,5 @@
 {
-  "$comment": "Classification for scripts/boundaries.mjs (docs/design/core-slimming §6). role: core = the kernel every host gets; module = an adapter the kernel reaches only through protocol interfaces; test = test support, never imported by production code; example = may import anything. `may` lists the workspace packages (by directory) a package's src may import and its package.json may depend on. plugin = a module nothing in the workspace registers: a daemon loads it only through its config file (a `modules` entry), so no `may` list may name it, the composition root's bundle may not import it and no core package may depend on it, not even for its tests. `root: true` marks the composition root, the one core package that registers the built-in modules: it may depend on module packages, and its `bundle` files (no other package has any) may import them.",
+  "$comment": "Classification for scripts/boundaries.mjs (docs/design/core-slimming §6). role: core = the kernel every host gets; module = an adapter the kernel reaches only through protocol interfaces; test = test support, never imported by production code; example = may import anything; program = a standalone program outside the daemon (the executor, aio-exec): it may import protocol and the harness module packages it runs, never kernel or session. `may` lists the workspace packages (by directory) a package's src may import and its package.json may depend on. plugin = a module nothing in the workspace registers: a daemon loads it only through its config file (a `modules` entry), so no `may` list may name it, the composition root's bundle may not import it and no core package may depend on it, not even for its tests. `root: true` marks the composition root, the one core package that registers the built-in modules: it may depend on module packages, and its `bundle` files (no other package has any) may import them.",
   "packages": {
     "packages/protocol": { "role": "core", "may": [] },
     "packages/native-dispatch": { "role": "module", "may": ["packages/protocol"] },
@@ -19,11 +19,16 @@
       "role": "test",
       "may": ["packages/protocol", "packages/session", "packages/host-mcp", "packages/daemon", "packages/testkit", "harness/codex"]
     },
+    "packages/executor": {
+      "role": "program",
+      "may": ["packages/protocol", "harness/jsonl-bridge", "harness/claude-code", "harness/codex"]
+    },
     "harness/acp": { "role": "module", "may": ["packages/protocol"] },
     "harness/claude-code": { "role": "module", "may": ["packages/protocol"] },
     "harness/codex": { "role": "module", "may": ["packages/protocol"] },
     "harness/jsonl-bridge": { "role": "module", "may": ["packages/protocol"] },
     "harness/persona": { "role": "module", "may": ["packages/protocol"] },
+    "harness/remote": { "role": "module", "may": ["packages/protocol"] },
     "channel/http-webhook": { "role": "module", "may": ["packages/protocol"] },
     "channel/lark-bot": { "role": "module", "may": ["packages/protocol"] },
     "channel/mail": { "role": "module", "may": ["packages/protocol"] },

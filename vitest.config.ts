@@ -31,6 +31,7 @@ const alias = [
   { find: /^@agents-io\/harness-codex$/, replacement: src('harness/codex') },
   { find: /^@agents-io\/harness-jsonl-bridge$/, replacement: src('harness/jsonl-bridge') },
   { find: /^@agents-io\/harness-persona$/, replacement: src('harness/persona') },
+  { find: /^@agents-io\/harness-remote$/, replacement: src('harness/remote') },
 ];
 
 export default defineConfig({

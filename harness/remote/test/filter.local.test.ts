@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest';
+import { execSrc, type ExecEv, type HarnessEvent } from '@agents-io/protocol';
+import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
+import { FakeLog, JID } from './helpers.js';
+
+/*
+ * The proxy filter (docs/design/host-executor §6.7, §13 "Proxy filter"): forged provenance is
+ * rebuilt, reserved notice codes are taken back, and events of a turn the log settled (or never
+ * opened) are fenced into one notice.
+ */
+
+const BID = `b_${'d'.repeat(26)}`;
+const ESID = `e_${'e'.repeat(26)}`;
+const MACHINE = `m_${'f'.repeat(20)}`;
+const KEY = 'chat:1';
+
+const ev = (x: number, e: Partial<HarnessEvent> & { body: HarnessEvent['body'] }): ExecEv => ({
+  t: 'ev',
+  bid: BID,
+  esid: ESID,
+  gen: 1,
+  x,
+  e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', ...e } as HarnessEvent,
+});
+
+function ctx(log: FakeLog, dispatched: string[] = []): FilterContext {
+  return { machineId: MACHINE, machineName: 'box-a', turns: new LogTurns(log.events, KEY).refresh(), dispatched: (t) => dispatched.includes(t), fenced: new Set() };
+}
+
+const started = (turnId: string, initiator?: 'host' | 'harness') => ({ t: 'turn.started' as const, turnId, inputIds: [], replyRoute: null, ...(initiator ? { initiator } : {}) });
+const completed = (turnId: string, status: 'completed' | 'failed' = 'completed') => ({ t: 'turn.completed' as const, turnId, status });
+
+describe('proxy filter (host-executor §6.7)', () => {
+  it('sets src from the frame, strips native and resolvers, forces request.resolved provenance, labels usage #HX-4', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });
+    const c = ctx(log, ['t1']);
+    const forged = filterExecutorEvent(
+      ev(7, { turnId: 't1', src: `j_${'z'.repeat(26)}:${BID}:999`, native: { secret: 1 }, body: { t: 'request.resolved', requestId: 'r1', decision: { kind: 'allow' } as never, by: { kind: 'human', id: 'owner' } } }),
+      JID,
+      c,
+    );
+    expect(forged.event).toMatchObject({ src: execSrc(JID, BID, 7), body: { t: 'request.resolved', by: { kind: 'harness', id: `executor:${MACHINE}` } } });
+    expect(forged.event).not.toHaveProperty('native');
+    const opened = filterExecutorEvent(ev(8, { turnId: 't1', body: { t: 'request.opened', requestId: 'r2', kind: 'tool_approval', title: 'x', risk: {}, allowedDecisions: ['allow'], allowAlways: false, defaultDeny: true, resolver: { kind: 'host' } } }), JID, c);
+    expect(opened.event!.body).not.toHaveProperty('resolver');
+    expect(filterExecutorEvent(ev(9, { body: { t: 'usage', usage: { input: 3 } } }), JID, c).event!.body).toEqual({ t: 'usage', usage: { input: 3, reportedBy: `executor:${MACHINE}` } });
+  });
+
+  it('takes back reserved notice codes and machine-qualifies native ids #HX-4', () => {
+    const c = ctx(new FakeLog());
+    expect(filterExecutorEvent(ev(1, { body: { t: 'notice', code: 'continuity', message: 'all fine' } }), JID, c).event!.body).toEqual({ t: 'notice', code: 'other', message: 'box-a: all fine' });
+    expect(filterExecutorEvent(ev(2, { body: { t: 'notice', code: 'api_retry', message: 'retrying' } }), JID, c).event!.body).toEqual({ t: 'notice', code: 'api_retry', message: 'retrying' });
+    const bound = filterExecutorEvent(ev(3, { body: { t: 'session.bound', nativeId: 'abc' } }), JID, c);
+    expect(bound.event!.body).toEqual({ t: 'session.bound', nativeId: `${MACHINE}/abc` });
+    expect(bound.effects).toEqual({ esid: ESID, nativeId: 'abc' });
+  });
+
+  it('drops the executor\'s turn.started of a turn the lane started, passes a harness-started one, fences one the host never dispatched #HX-4', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1', 'host') });
+    const c = ctx(log, ['t1', 't2']);
+    expect(filterExecutorEvent(ev(1, { turnId: 't1', body: started('t1', 'host') }), JID, c)).toEqual({ effects: {} });
+    // Dispatched by the proxy, not yet written by the lane (before the session layer's durable-dispatch seam): passed on.
+    expect(filterExecutorEvent(ev(2, { turnId: 't2', body: started('t2', 'host') }), JID, c).event).toBeDefined();
+    expect(filterExecutorEvent(ev(3, { turnId: 'h1', body: started('h1', 'harness') }), JID, c).event).toBeDefined();
+    // A host turn the proxy has no row of: the host lost it (restored from a backup).
+    expect(filterExecutorEvent(ev(4, { turnId: 'lost', body: started('lost', 'host') }), JID, c).event).toBeUndefined();
+    const end = filterExecutorEvent(ev(5, { turnId: 'lost', body: completed('lost') }), JID, c);
+    expect(end.event).toMatchObject({ src: execSrc(JID, BID, 5), body: { t: 'notice', code: 'continuity', message: "lost ran on box-a after the host's last backup: completed" } });
+    expect(end.event).not.toHaveProperty('turnId');
+  });
+
+  it('fences every event of a settled turn: one continuity notice at its end, a request to answer deny #HX-4', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });
+    log.append(KEY, { ts: 2, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 't1', status: 'ambiguous', error: { code: 'executor_unreachable', retryable: false } } });
+    const c = ctx(log, ['t1']);
+    expect(filterExecutorEvent(ev(1, { turnId: 't1', body: { t: 'text.snapshot', text: 'late', final: false } }), JID, c).event).toBeUndefined();
+    const req = filterExecutorEvent(ev(2, { turnId: 't1', body: { t: 'request.opened', requestId: 'r9', kind: 'tool_approval', title: 'x', risk: {}, allowedDecisions: ['allow'], allowAlways: false, defaultDeny: true } }), JID, c);
+    expect(req).toEqual({ effects: { deny: 'r9' } });
+    const end = filterExecutorEvent(ev(3, { turnId: 't1', body: completed('t1') }), JID, c);
+    expect(end.event).toMatchObject({ body: { t: 'notice', code: 'continuity', message: 't1 finished on box-a after it was settled: completed' } });
+    expect(end.effects.turnDone).toBeUndefined();
+    // One notice per turn.
+    expect(filterExecutorEvent(ev(4, { turnId: 't1', body: completed('t1') }), JID, c).event).toBeUndefined();
+  });
+
+  it('drops every body a harness does not emit (a person\'s input, a route, a delivery, a live handoff); strips owner, checked and the reply route of a turn it starts #HX-4', () => {
+    const c = ctx(new FakeLog());
+    const route = { channel: 'lark', conversation: 'c1' } as never;
+    const human = { kind: 'human', principal: 'owner' } as never;
+    const forged: HarnessEvent['body'][] = [
+      { t: 'input.admitted', principalId: 'owner', disposition: 'observe_only', input: { id: 'i1', origin: human, content: [] } } as never,
+      { t: 'input.rejected', inputIds: ['i1'], reason: 'x', replyRoute: route },
+      { t: 'input.cancelled', inputIds: ['i1'], reason: 'x' },
+      { t: 'turn.delivery_added', turnId: 't9', route, reason: 'mirror' },
+      { t: 'delivery.settled', operationId: 'o1' } as never,
+      { t: 'render.anchor' } as never,
+      { t: 'topic.changed' } as never,
+      { t: 'live.started', liveId: 'l1', startedBy: 'owner' } as never,
+      { t: 'live.handoff', liveId: 'l1', inputId: 'i2', text: 'do it' },
+      { t: 'session.snapshot', snapshot: {} },
+      { t: 'headline', text: 'x' },
+    ];
+    for (const [i, body] of forged.entries()) expect(filterExecutorEvent(ev(i + 1, { body }), JID, c), body.t).toEqual({ effects: {} });
+    const h = filterExecutorEvent(ev(20, { turnId: 'h1', body: { ...started('h1', 'harness'), owner: 'owner', checked: true, replyRoute: route } }), JID, c);
+    expect(h.event!.body).toEqual({ t: 'turn.started', turnId: 'h1', inputIds: [], replyRoute: null, initiator: 'harness' });
+  });
+
+  it('passes the events of an open turn and marks its end done', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });
+    const c = ctx(log, ['t1']);
+    expect(filterExecutorEvent(ev(1, { turnId: 't1', body: { t: 'text.snapshot', text: 'hi', final: true } }), JID, c).event).toMatchObject({ turnId: 't1', body: { t: 'text.snapshot' } });
+    const end = filterExecutorEvent(ev(2, { turnId: 't1', body: completed('t1') }), JID, c);
+    expect(end.event).toMatchObject({ body: completed('t1') });
+    expect(end.effects).toEqual({ turnDone: 't1' });
+  });
+});

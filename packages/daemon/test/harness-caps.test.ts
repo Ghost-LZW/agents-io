@@ -5,6 +5,7 @@ import type { HarnessAdapter } from '@agents-io/protocol';
 import { ClaudeCodeHarness, claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { CodexHarness, codexHarnessModule } from '@agents-io/harness-codex';
 import { PersonaHarness } from '@agents-io/harness-persona';
+import { RemoteHarness } from '@agents-io/harness-remote';
 import { FakeChannel } from '@agents-io/testkit';
 import { builtinHarnesses } from '../src/bundle.js';
 import { HarnessRegistry } from '@agents-io/kernel';
@@ -31,11 +32,12 @@ describe('harness capabilities', () => {
   });
 
   it('each built-in kind declares without an adapter what its adapters declare (the names /plan and /bypass give when no configured instance has them) #CT-2', () => {
-    expect(builtinHarnesses.kinds).toEqual(['claude-code', 'codex', 'bridge', 'acp', 'persona']);
+    expect(builtinHarnesses.kinds).toEqual(['claude-code', 'codex', 'bridge', 'acp', 'persona', 'remote']);
     const adapters: Record<string, HarnessAdapter> = {
       'claude-code': new ClaudeCodeHarness({ claudePath: '/nonexistent' }),
       codex: new CodexHarness({ bin: '/nonexistent', transport: { kind: 'stdio' } }),
       persona: new PersonaHarness({ baseUrl: 'http://127.0.0.1:1', token: 'test' }),
+      remote: new RemoteHarness({ name: 'remote-a', launch: { machine: 'box-a', target: 'claude' }, log: () => {} }),
     };
     for (const m of builtinHarnesses.modules) {
       for (const [k, v] of Object.entries(m.declares ?? {})) expect((adapters[m.kind] as unknown as Record<string, unknown>)[k], `${m.kind} ${k}`).toEqual(v);

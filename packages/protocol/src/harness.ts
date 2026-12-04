@@ -229,6 +229,17 @@ export interface HarnessAdapter {
    * say so too).
    */
   ownProcess?(o: { env: Record<string, string>; cwd?: string }): HarnessAdapter;
+  /**
+   * Static: `'durable'` means a turn is dispatched by recording it, not by a call that waits for
+   * the harness (a harness on another machine, docs/design/host-executor §6.2). For such an adapter
+   * the session layer writes `turn.started{initiator:'host'}` itself and calls the session's
+   * `prepareTurn` in the same log transaction, so "the turn is open" and "the dispatch is recorded"
+   * commit together; `startTurn` then only wakes the sender and never waits on the network. The
+   * adapter drops the harness's own `turn.started` for such turns. Once that `turn.started` has
+   * committed, every failure ends the turn (`turn.completed{status:'failed'}`), never only an
+   * `input.rejected`. Absent: today's behaviour, `startTurn` dispatches.
+   */
+  readonly dispatch?: 'durable';
 }
 
 /** A command that starts a harness's terminal UI attached to a running session. */
@@ -309,6 +320,14 @@ export interface HarnessSession {
   workerPid?(): number | undefined;
   /** Start a turn. Must only be called when idle; the session layer owns the queue. */
   startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void>;
+  /**
+   * Record the dispatch of a turn, synchronously, inside the session layer's log transaction that
+   * also appends the turn's `turn.started` (only on an adapter declaring `dispatch: 'durable'`). It
+   * must write to the log's own database and nothing else (no I/O that can outlive a rollback): if
+   * the transaction rolls back, the dispatch never happened. A throw rolls it back too. The same
+   * turn's `startTurn` follows once it committed.
+   */
+  prepareTurn?(turnId: string, inputs: InputRecord[], run?: RunSpec): void;
   steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;
   cancelQueued?(inputIds: string[]): Promise<void>;
   /** Add context without starting a turn (caps.injectWithoutTurn). */

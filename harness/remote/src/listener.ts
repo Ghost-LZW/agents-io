@@ -1,0 +1,182 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import { WebSocketServer } from 'ws';
+import { check, EXEC_LIMITS, EXEC_PATH, EXEC_SUBPROTOCOL, EXEC_UPGRADE_STATUS, ExecJoinRequest } from '@agents-io/protocol';
+import type { ExecutorHost } from './host.js';
+import { HostLink, type LinkTimers } from './link.js';
+
+/*
+ * The executors' listener (docs/design/host-executor §3, §4.1): one HTTP server for the join
+ * endpoint (`POST …/executor/join/<code>`, long-polled) and the link (`/executor`, upgraded to a
+ * WebSocket once the machine token in its `Authorization` header checks out). A refused upgrade
+ * is an HTTP status and nothing else: 401 unknown or wrong token, 403 revoked, 429 too many
+ * attempts from one address. Logs name machine ids, never tokens.
+ *
+ * Not yet (§12.3 (3)): TLS of its own (`executors.tls`; behind a TLS-terminating proxy it works as is).
+ */
+
+/** At most this many upgrades of one address in progress at once. */
+const MAX_UPGRADES_PER_ADDRESS = 4;
+/** Refused upgrades of one address within a minute before it is answered 429 for the rest of that minute. */
+const MAX_FAILURES_PER_MINUTE = 10;
+const MAX_JOIN_BODY = 16 * 1024;
+
+export interface ListenerOptions {
+  host: string;
+  port: number;
+  /** Tests: a shorter join long-poll and link timers. */
+  pollMs?: number;
+  linkTimers?: Partial<LinkTimers>;
+}
+
+export class ExecutorListener {
+  private server: Server | undefined;
+  private readonly wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: EXEC_LIMITS.maxFrame,
+    handleProtocols: (p) => (p.has(EXEC_SUBPROTOCOL) ? EXEC_SUBPROTOCOL : false),
+  });
+  private readonly upgrading = new Map<string, number>();
+  private readonly failures = new Map<string, number[]>();
+  private readonly joins = new Set<AbortController>();
+  readonly links = new Set<HostLink>();
+
+  constructor(
+    private readonly host: ExecutorHost,
+    private readonly o: ListenerOptions,
+  ) {}
+
+  /** Listen; answers the bound address (`port: 0` picks one). */
+  async listen(): Promise<AddressInfo> {
+    const server = createServer((req, res) => void this.request(req, res));
+    server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => this.upgrade(req, socket, head));
+    server.headersTimeout = EXEC_LIMITS.handshakeMs;
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(this.o.port, this.o.host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    this.server = server;
+    return server.address() as AddressInfo;
+  }
+
+  async close(): Promise<void> {
+    for (const c of this.joins) c.abort();
+    for (const l of [...this.links]) l.close(1001, 'host stopping');
+    this.wss.close();
+    const s = this.server;
+    this.server = undefined;
+    if (!s) return;
+    s.closeAllConnections();
+    await new Promise<void>((r) => s.close(() => r()));
+  }
+
+  // ---- join (§4.1) --------------------------------------------------------------
+
+  private async request(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const path = (req.url ?? '/').split('?')[0]!;
+    const m = /\/executor\/join\/(aioi_[a-z2-7]{26})$/.exec(path);
+    if (!m) return answer(res, 404, { error: { code: 'not_found', message: 'not found' } });
+    if (req.method !== 'POST') return answer(res, 405, { error: { code: 'method', message: 'POST the join request to the invite link' } });
+    let body: unknown;
+    try {
+      body = JSON.parse(await readBody(req, MAX_JOIN_BODY));
+    } catch {
+      return answer(res, 400, { error: { code: 'bad_request', message: 'the join request is not JSON (or too large)' } });
+    }
+    if (!check(ExecJoinRequest, body)) return answer(res, 400, { error: { code: 'bad_request', message: 'not a join request' } });
+    const ac = new AbortController();
+    this.joins.add(ac);
+    res.on('close', () => ac.abort());
+    try {
+      const a = await this.host.enroll.join(m[1]!, body, addressOf(req), { signal: ac.signal, ...(this.o.pollMs !== undefined ? { pollMs: this.o.pollMs } : {}) });
+      answer(res, a.status, a.body);
+    } catch (e) {
+      this.host.log('error', `join failed: ${e instanceof Error ? e.message : String(e)}`);
+      answer(res, 500, { error: { code: 'internal', message: 'internal error' } });
+    } finally {
+      this.joins.delete(ac);
+    }
+  }
+
+  // ---- the link's upgrade (§3) ----------------------------------------------------
+
+  private upgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    const address = addressOf(req);
+    const path = (req.url ?? '/').split('?')[0]!;
+    if (!path.endsWith(EXEC_PATH)) return refuse(socket, 404);
+    if (this.host.conflict) return refuse(socket, 503);
+    const now = Date.now();
+    const recent = (this.failures.get(address) ?? []).filter((t) => now - t < 60_000);
+    if (recent.length >= MAX_FAILURES_PER_MINUTE || (this.upgrading.get(address) ?? 0) >= MAX_UPGRADES_PER_ADDRESS) return refuse(socket, EXEC_UPGRADE_STATUS.rateLimited);
+    const auth = this.host.enroll.authenticate(req.headers.authorization);
+    if (!auth.ok) {
+      this.failures.set(address, [...recent, now]);
+      this.host.audit(auth.machineId ?? '', 'token_refused', { address, status: auth.status });
+      if (auth.machineId) this.host.log('warn', `refused a link of machine ${auth.machineId} from ${address}: ${auth.status === 403 ? 'revoked' : 'wrong token'}`);
+      return refuse(socket, auth.status);
+    }
+    const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((s) => s.trim());
+    if (!offered.includes(EXEC_SUBPROTOCOL)) return refuse(socket, 400);
+    this.upgrading.set(address, (this.upgrading.get(address) ?? 0) + 1);
+    let counted = true;
+    const done = () => {
+      if (!counted) return;
+      counted = false;
+      const k = (this.upgrading.get(address) ?? 1) - 1;
+      if (k > 0) this.upgrading.set(address, k);
+      else this.upgrading.delete(address);
+    };
+    socket.once('close', done);
+    socket.setTimeout(EXEC_LIMITS.handshakeMs, () => socket.destroy());
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      done();
+      socket.setTimeout(0);
+      if (this.host.conflict) return ws.close(1013, 'epoch_conflict');
+      const link = new HostLink(ws, auth.machine.machine_id, this.host, address, this.o.linkTimers);
+      this.links.add(link);
+      ws.on('close', () => this.links.delete(link));
+    });
+  }
+}
+
+function addressOf(req: IncomingMessage): string {
+  return req.socket.remoteAddress ?? 'unknown';
+}
+
+function answer(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), 'cache-control': 'no-store' });
+  res.end(text);
+}
+
+const REASONS: Record<number, string> = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 429: 'Too Many Requests', 503: 'Service Unavailable' };
+
+/** Refuse an upgrade with a bare status: nothing else is revealed. */
+function refuse(socket: Socket, status: number): void {
+  if (socket.destroyed) return;
+  socket.end(`HTTP/1.1 ${status} ${REASONS[status] ?? 'Error'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  setTimeout(() => socket.destroy(), 1_000).unref();
+}
+
+function readBody(req: IncomingMessage, max: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > max) {
+        reject(new Error('too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}

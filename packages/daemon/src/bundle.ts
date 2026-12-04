@@ -9,6 +9,7 @@ import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { codexHarnessModule } from '@agents-io/harness-codex';
 import { bridgeHarnessModule } from '@agents-io/harness-jsonl-bridge';
 import { personaHarnessModule } from '@agents-io/harness-persona';
+import { executorsModule, remoteHarnessModule, type ExecutorsSection } from '@agents-io/harness-remote';
 import { ChannelRegistry, HarnessRegistry, ModuleRegistry, moduleChannelModule, type ModuleChannelEntry, type ModuleChannelSettings } from '@agents-io/kernel';
 import { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection } from '@agents-io/native-dispatch';
 import { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection } from '@agents-io/persona-runtime';
@@ -32,10 +33,12 @@ import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
  * harness in another process, any language, over JSONL stdio (`use: "bridge"`), which says what it
  * declares in its hello, so its instances are probed at start (`HarnessModule.probeAtStart`). Then
  * any Agent Client Protocol agent (`use: "acp"`, core-slimming G9), started on its first turn.
+ * Then Persona, and `remote`: a harness on another machine, driven by that machine's executor
+ * (`aio-exec`, docs/design/host-executor), which needs the `executors` feature module to connect.
  * `launchAliases` (deprecated, one release): the `HarnessInstance` fields their launch settings
  * were under before `launch`.
  */
-export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, codexHarnessModule, bridgeHarnessModule, acpHarnessModule, personaHarnessModule], {
+export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, codexHarnessModule, bridgeHarnessModule, acpHarnessModule, personaHarnessModule, remoteHarnessModule], {
   launchAliases: { [claudeCodeHarnessModule.kind]: 'claude', [codexHarnessModule.kind]: 'codex' },
 });
 
@@ -79,7 +82,9 @@ export const builtinChannels = new ChannelRegistry(
  * which asks the presets module what a preset gives. Then the north projections (core-slimming
  * G9), each off unless its section is in the file: the ACP server (`acpServer`; editors and t3code
  * reach a session through `aio acp`, the command it adds to the CLI) and the AG-UI endpoint (`agUi`;
- * web UIs, over HTTP and SSE). The external MCP endpoint (off unless its
+ * web UIs, over HTTP and SSE). Then the executors (`executors`, off unless its section is in the
+ * file): the listener remote harnesses' machines connect to, their enrollment and `aio executor`.
+ * The external MCP endpoint (off unless its
  * section `externalMcp` is in the file) is the
  * last: it starts after everything else and stops first, so no external write comes in while the
  * rest stops; a module added later goes before it. Its settings and status stay where they were
@@ -88,7 +93,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -112,6 +117,7 @@ export interface BuiltinModuleSections {
   agUi?: AgUiSection;
   nativeDispatch?: NativeDispatchSection;
   personaRuntime?: PersonaRuntimeSection;
+  executors?: ExecutorsSection;
   externalMcp?: ExternalMcpSection;
 }
 
@@ -140,6 +146,9 @@ export { DEFAULT_AG_UI_PORT, type AgUiConfig, type AgUiSection } from './ag-ui.j
 export { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection };
 /** The Persona runtime module (`personaRuntime`: exposes agents-io sessions on Persona's `runtime.sock`). */
 export { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection };
+
+/** The executors' section and settings (`executors`: the listener for remote harnesses' machines, `aio executor`). */
+export { executorsModule, remoteHarnessModule, type ExecutorsConfig, type ExecutorsSection } from '@agents-io/harness-remote';
 
 /** The external MCP endpoint's settings and their parts (`Config.externalMcp`, deprecated: `Config.modules`). */
 export { DEFAULT_EXTERNAL_MCP_PORT, type ExternalMcpClient, type ExternalMcpConfig, type ExternalMcpSection } from './external-mcp.js';

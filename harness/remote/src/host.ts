@@ -1,0 +1,729 @@
+import {
+  EXEC_CLOSE,
+  EXEC_LIMITS,
+  EXEC_VERSION,
+  parseExecSrc,
+  type ExecEv,
+  type ExecHello,
+  type ExecHostFrame,
+  type ExecInventoryEntry,
+  type ExecRes,
+  type ExecResume,
+  type HarnessEvent,
+  type KernelDatabase,
+  type SessionEvent,
+} from '@agents-io/protocol';
+import { Enrollment } from './enroll.js';
+import { LogTurns } from './filter.js';
+import { newBid, newHostId } from './ids.js';
+import { ensureTables, TENANT, type CursorRow, type MachineRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
+
+/*
+ * The session host's side of its executors (docs/design/host-executor §4.4, §5, §6.3, §7.1), one
+ * per log database: shared by the harness kind `remote` (its sessions, from the first `open`) and
+ * the feature module `executors` (its listener, from its `start`), which both reach it through the
+ * database they are given (`ExecutorHost.of`), so neither needs a module-level singleton.
+ *
+ * It owns the outbox (commands numbered `n` per binding, sent in that order, resent with the same
+ * `cid` when the executor provably never got them), the cursors (the highest event `x` per binding
+ * whose log row is committed, read back from the rows' `src`), the links (one live per machine)
+ * and the SYNC that a `hello` starts.
+ *
+ * First increment (§12.3): acks, racks and `welcome` follow a plain commit (no durability barrier
+ * yet), so the guarantees hold against a process crash, not a power loss (§6.3).
+ */
+
+export type HostLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
+
+/** What the host needs of one live link (`HostLink`). */
+export interface LinkHandle {
+  readonly machineId: string;
+  readonly instanceId: string | undefined;
+  /** The `jid` of the executor's journal (from its `hello`). */
+  readonly jid: string | undefined;
+  /** `resume` sent: commands may go out. */
+  readonly live: boolean;
+  send(frame: ExecHostFrame): void;
+  close(code: number, reason: string): void;
+}
+
+/** Where a binding's events wait until its session pulls them. */
+type Item = { ev: ExecEv; jid: string } | { own: HarnessEvent };
+
+/** A session attached to a binding (`RemoteSession`), as the host drives it. */
+export interface BindingSession {
+  /** New items queued for it. */
+  wake(): void;
+  /** The host has no compute binding for it any more (the executor's journal was reset): end the stream once what is queued was pulled. */
+  lost(reason: string): void;
+  /** A newer session took the binding (the lane opened it again): end the stream now, leaving the queue to the newer one. */
+  end(): void;
+}
+
+/** One binding (session × instance on one machine) as this process tracks it. */
+export interface Route {
+  readonly bid: string;
+  readonly sessionKey: string;
+  readonly machineId: string;
+  session?: BindingSession;
+  readonly queue: Item[];
+  /** The highest `x` received on the current link (hole detection). */
+  recvX: number;
+  /** The highest `x` handed to the lane in this process, and under which journal. */
+  pulledX: number;
+  pulledJid: string | undefined;
+  /** `x` values the proxy dropped (never logged): they count as applied once everything below them is. */
+  readonly dropped: Set<number>;
+  /** The cursor: the journal and the highest applied `x` of it. */
+  jid: string | undefined;
+  appliedX: number;
+  /** The log `seq` the cursor was last read up to. */
+  logSeq: number;
+  esid: string | undefined;
+  nativeId: string | undefined;
+}
+
+export interface ExecutorHostOptions {
+  log?: HostLog;
+  /** A session's durable log events after `fromSeq` (the kernel's read). */
+  events?: (sessionKey: string, fromSeq: number) => SessionEvent[];
+}
+
+/** An error the host's harness kind throws, with a code the session layer reports. */
+export class RemoteError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable = false,
+  ) {
+    super(message);
+  }
+}
+
+const hosts = new WeakMap<KernelDatabase, ExecutorHost>();
+
+export class ExecutorHost {
+  /** The host of this database, created on first use (this process's `hostEpoch` is raised then). */
+  static of(db: KernelDatabase, o: ExecutorHostOptions = {}): ExecutorHost {
+    let h = hosts.get(db);
+    if (!h) {
+      h = new ExecutorHost(db, o);
+      hosts.set(db, h);
+    }
+    if (o.events && !h.events) h.events = o.events;
+    if (o.log && h.log === noLog) h.log = o.log;
+    return h;
+  }
+
+  readonly hostId: string;
+  /** This process's epoch, committed before any `welcome` (§4.4). */
+  hostEpoch: number;
+  readonly enroll: Enrollment;
+  log: HostLog = noLog;
+  audit: (machineId: string, what: string, data: Record<string, unknown>) => void = () => {};
+  /** Where invite links point (`executors.publicUrl`); set by the feature module while it listens. */
+  publicUrl: string | undefined;
+  /** A newer host process owns this database, or the epoch was raised too often: serve no executor (§4.4). */
+  conflict: string | undefined;
+  /** Limits sent in `welcome` (tests lower them). */
+  limits = { maxFrame: EXEC_LIMITS.maxFrame, window: { ...EXEC_LIMITS.window } };
+  /** How long acks and racks are batched. */
+  ackDelayMs = 50;
+
+  private events: ExecutorHostOptions['events'];
+  private readonly links = new Map<string, LinkHandle>();
+  private readonly routes = new Map<string, Route>();
+  private readonly waiters = new Map<string, Set<(r: ExecRes) => void>>();
+  private readonly dirtyAcks = new Set<string>();
+  private readonly dirtyRacks = new Set<string>();
+  /** Per session: which turns its log has settled (read incrementally). */
+  private readonly logTurns = new Map<string, LogTurns>();
+  private flushTimer: NodeJS.Timeout | undefined;
+  private pumpQueued = false;
+  private raises: number[] = [];
+
+  private constructor(
+    private readonly db: KernelDatabase,
+    o: ExecutorHostOptions,
+  ) {
+    if (o.log) this.log = o.log;
+    this.events = o.events;
+    ensureTables(db);
+    this.hostId = this.hostIdentity();
+    this.hostEpoch = this.raiseEpoch();
+    this.enroll = new Enrollment(db, { hostId: () => this.hostId, publicUrl: () => this.publicUrl, audit: (m, w, d) => this.audit(m, w, d) });
+  }
+
+  // ---- identity and epoch (§2.2, §4.4) ----------------------------------------
+
+  private hostIdentity(): string {
+    this.db.prepare('INSERT OR IGNORE INTO module_executors_host (k, v) VALUES (?, ?)').run('hostId', newHostId());
+    return (this.db.prepare('SELECT v FROM module_executors_host WHERE k = ?').get('hostId') as { v: string }).v;
+  }
+
+  private storedEpoch(): number {
+    const r = this.db.prepare('SELECT v FROM module_executors_host WHERE k = ?').get('hostEpoch') as { v: string } | undefined;
+    return r ? Number(r.v) : 0;
+  }
+
+  /** Compare-and-set the stored epoch from `from` to `to`; false when another process changed it first. */
+  private casEpoch(from: number, to: number): boolean {
+    if (from === 0) {
+      const r = this.db.prepare('INSERT OR IGNORE INTO module_executors_host (k, v) VALUES (?, ?)').run('hostEpoch', String(to)) as { changes?: number | bigint };
+      return Number(r.changes ?? 0) === 1;
+    }
+    const r = this.db.prepare('UPDATE module_executors_host SET v = ? WHERE k = ? AND v = ?').run(String(to), 'hostEpoch', String(from)) as { changes?: number | bigint };
+    return Number(r.changes ?? 0) === 1;
+  }
+
+  /** +1 per process start, by compare-and-set. */
+  private raiseEpoch(): number {
+    for (;;) {
+      const cur = this.storedEpoch();
+      if (this.casEpoch(cur, cur + 1)) return cur + 1;
+    }
+  }
+
+  /**
+   * An executor has seen a higher epoch than this process's (`bye{stale_host_epoch, seen}`). The
+   * stored epoch still this process's own: the database was restored from a backup, so raise it
+   * above `seen` (once, by compare-and-set) and let the executor reconnect. Higher: a newer process
+   * owns the database; stop serving executors and never raise. Three raises within 60 s: stop too.
+   */
+  staleEpoch(seen: number): void {
+    const stored = this.storedEpoch();
+    if (stored !== this.hostEpoch) return this.stopServing(`epoch_conflict: a newer host process (epoch ${stored}) uses this database`);
+    const now = Date.now();
+    this.raises = [...this.raises.filter((t) => now - t < 60_000), now];
+    if (this.raises.length >= 3) return this.stopServing('epoch_conflict: the host epoch was raised three times within 60 s');
+    if (seen < this.hostEpoch) return;
+    if (!this.casEpoch(stored, seen + 1)) return this.stopServing('epoch_conflict: another host process changed the epoch');
+    this.log('warn', `an executor had seen host epoch ${seen}, above this host's ${stored} (restored from a backup?); raised to ${seen + 1}`);
+    this.hostEpoch = seen + 1;
+  }
+
+  private stopServing(why: string): void {
+    if (this.conflict) return;
+    this.conflict = why;
+    this.log('error', `${why}; this host serves no executor until it restarts`);
+    for (const l of [...this.links.values()]) l.close(1000, 'epoch_conflict');
+  }
+
+  // ---- machines, pins, routes (§9.2) --------------------------------------------
+
+  machine(name: string): MachineRow | undefined {
+    return this.enroll.machineByName(name);
+  }
+
+  isLive(machineId: string): boolean {
+    return this.links.get(machineId)?.live === true;
+  }
+
+  /** The cached inventory entry `target` of a machine (from its last `hello`). */
+  inventory(machineId: string, target: string): ExecInventoryEntry | undefined {
+    const r = this.db.prepare('SELECT inventory_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as { inventory_json: string | null } | undefined;
+    const inv = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
+    return inv.find((i) => i.name === target);
+  }
+
+  /**
+   * The binding of (session, instance), pinned to its machine at the first open (first value wins,
+   * §9.2): an open whose instance now names another machine fails `machine_mismatch`.
+   */
+  pin(sessionKey: string, instance: string, machine: MachineRow): SessionRow {
+    this.db
+      .prepare('INSERT OR IGNORE INTO module_executors_sessions (tenant, session_key, instance, machine_id, bid, pinned_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(TENANT, sessionKey, instance, machine.machine_id, newBid(), Date.now());
+    const row = this.db.prepare('SELECT * FROM module_executors_sessions WHERE tenant = ? AND session_key = ? AND instance = ?').get(TENANT, sessionKey, instance) as unknown as SessionRow;
+    if (row.machine_id !== machine.machine_id) {
+      const pinned = this.enroll.machineById(row.machine_id)?.name ?? row.machine_id;
+      throw new RemoteError('machine_mismatch', `session ${sessionKey} runs on machine ${pinned}, not ${machine.name}; it stays on the machine it started on`);
+    }
+    return row;
+  }
+
+  private sessionByBid(bid: string): SessionRow | undefined {
+    return this.db.prepare('SELECT * FROM module_executors_sessions WHERE bid = ?').get(bid) as SessionRow | undefined;
+  }
+
+  /** The route of a binding this host knows, created on first use (its cursor recovered from the log). */
+  route(bid: string): Route | undefined {
+    let r = this.routes.get(bid);
+    if (r) return r;
+    const row = this.sessionByBid(bid);
+    if (!row) return undefined;
+    const c = this.db.prepare('SELECT * FROM module_executors_cursors WHERE bid = ?').get(bid) as CursorRow | undefined;
+    r = {
+      bid,
+      sessionKey: row.session_key,
+      machineId: row.machine_id,
+      queue: [],
+      recvX: 0,
+      pulledX: 0,
+      pulledJid: undefined,
+      dropped: new Set(),
+      jid: c?.jid ?? undefined,
+      appliedX: c?.applied_x ?? 0,
+      logSeq: c?.log_seq ?? 0,
+      esid: row.esid ?? undefined,
+      nativeId: row.native_id ?? undefined,
+    };
+    this.routes.set(bid, r);
+    // Cursor recovery (§6.3): the log rows carry their `src`; the checkpoint may be behind them.
+    this.readApplied(r);
+    r.recvX = r.appliedX;
+    return r;
+  }
+
+  attach(bid: string, s: BindingSession): Route {
+    const r = this.route(bid)!;
+    if (r.session && r.session !== s) r.session.end();
+    r.session = s;
+    if (r.queue.length) s.wake();
+    return r;
+  }
+
+  detach(bid: string, s: BindingSession): void {
+    const r = this.routes.get(bid);
+    if (r?.session === s) r.session = undefined;
+  }
+
+  /** The binding's compute binding changed (an `open` answer, a `session.bound`). */
+  setBinding(bid: string, o: { esid?: string; nativeId?: string }): void {
+    const r = this.route(bid);
+    if (!r) return;
+    if (o.esid !== undefined) r.esid = o.esid;
+    if (o.nativeId !== undefined) r.nativeId = o.nativeId;
+    this.db.prepare('UPDATE module_executors_sessions SET esid = COALESCE(?, esid), native_id = COALESCE(?, native_id) WHERE bid = ?').run(o.esid ?? null, o.nativeId ?? null, bid);
+  }
+
+  // ---- the outbox (§5.3, §7.1) ---------------------------------------------------
+
+  /**
+   * Record a command (synchronous: it may run inside the session layer's log transaction, §6.2).
+   * The same `cid` again is the same command: nothing new is recorded. Sent by `pump`.
+   */
+  enqueue(bid: string, op: string, cid: string, body: Record<string, unknown>, turnId?: string): void {
+    if (this.db.prepare('SELECT 1 FROM module_executors_outbox WHERE bid = ? AND cid = ?').get(bid, cid)) return;
+    const n = ((this.db.prepare('SELECT MAX(n) AS n FROM module_executors_outbox WHERE bid = ?').get(bid) as { n: number | null }).n ?? 0) + 1;
+    this.db
+      .prepare('INSERT INTO module_executors_outbox (bid, n, cid, op, turn_id, state, body_json, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(bid, n, cid, op, turnId ?? null, 'queued', JSON.stringify(body), Date.now());
+  }
+
+  hasCommand(bid: string, cid: string): boolean {
+    return this.db.prepare('SELECT 1 FROM module_executors_outbox WHERE bid = ? AND cid = ?').get(bid, cid) !== undefined;
+  }
+
+  private setState(bid: string, n: number, state: OutboxState, result?: unknown): void {
+    this.db.prepare('UPDATE module_executors_outbox SET state = ?, result_json = COALESCE(?, result_json), at = ? WHERE bid = ? AND n = ?').run(state, result === undefined ? null : JSON.stringify(result), Date.now(), bid, n);
+  }
+
+  /** A host-dispatched turn's `turn.completed` reached the lane: its row is done. */
+  turnDone(bid: string, turnId: string): void {
+    this.db.prepare("UPDATE module_executors_outbox SET state = 'done', at = ? WHERE bid = ? AND op = 'startTurn' AND turn_id = ? AND state IN ('sent', 'accepted')").run(Date.now(), bid, turnId);
+  }
+
+  /** Send what is queued, soon (after the current transaction, if any, has committed). */
+  pump(): void {
+    if (this.pumpQueued) return;
+    this.pumpQueued = true;
+    queueMicrotask(() => {
+      this.pumpQueued = false;
+      for (const l of this.links.values()) if (l.live) this.sendQueued(l);
+    });
+  }
+
+  private sendQueued(link: LinkHandle): void {
+    const rows = this.db
+      .prepare("SELECT o.* FROM module_executors_outbox o JOIN module_executors_sessions s ON s.bid = o.bid WHERE s.machine_id = ? AND o.state = 'queued' ORDER BY o.bid, o.n")
+      .all(link.machineId) as unknown as OutboxRow[];
+    const inFlight = new Map<string, number>();
+    for (const row of rows) {
+      if (this.abandon(row)) continue;
+      let k = inFlight.get(row.bid);
+      if (k === undefined) {
+        k = (this.db.prepare("SELECT COUNT(*) AS k FROM module_executors_outbox WHERE bid = ? AND state = 'sent'").get(row.bid) as { k: number }).k;
+      }
+      // Commands of one binding go in `n` order: a later one waits while the window is full.
+      if (k >= EXEC_LIMITS.maxUnansweredPerBinding) {
+        inFlight.set(row.bid, Number.POSITIVE_INFINITY);
+        continue;
+      }
+      inFlight.set(row.bid, k + 1);
+      this.setState(row.bid, row.n, 'sent');
+      this.send(link, row);
+    }
+  }
+
+  private send(link: LinkHandle, row: OutboxRow): void {
+    const body = JSON.parse(row.body_json) as Record<string, unknown>;
+    link.send({ t: 'cmd', cid: row.cid, n: row.n, op: row.op, bid: row.bid, he: this.hostEpoch, ...body } as ExecHostFrame);
+    this.audit(link.machineId, 'command', { cid: row.cid, op: row.op, bid: row.bid });
+  }
+
+  /**
+   * A `startTurn` the executor never received whose turn the log has already settled (the host
+   * restarted while the machine was away, or the start failed after `turn.started` committed): it
+   * is never sent, so a turn the person was told ended cannot run afterwards. Only for rows the
+   * executor provably never got (`queued`, or `sent` and not listed at SYNC).
+   */
+  private abandon(row: OutboxRow): boolean {
+    if (row.op !== 'startTurn' || !row.turn_id || !this.events) return false;
+    const r = this.routes.get(row.bid) ?? this.route(row.bid);
+    if (!r) return false;
+    let turns = this.logTurns.get(r.sessionKey);
+    if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events, r.sessionKey)));
+    if (turns.refresh().settled(row.turn_id) === undefined) return false;
+    this.setState(row.bid, row.n, 'abandoned');
+    return true;
+  }
+
+  /** The executor's answer to `cid`, or undefined after `ms` (the command stays sent: resent at the next SYNC, never rerun). */
+  result(cid: string, ms: number): Promise<ExecRes | undefined> {
+    return new Promise((resolve) => {
+      const set = this.waiters.get(cid) ?? new Set();
+      this.waiters.set(cid, set);
+      const done = (r: ExecRes | undefined) => {
+        clearTimeout(timer);
+        set.delete(fn);
+        if (!set.size) this.waiters.delete(cid);
+        resolve(r);
+      };
+      const fn = (r: ExecRes) => done(r);
+      const timer = setTimeout(() => done(undefined), ms);
+      set.add(fn);
+    });
+  }
+
+  /**
+   * Every result of the binding up to this `n` is recorded (`rack`): the executor may compact them.
+   * A turn marked `accepted` from what `hello` said, with no answer of its own yet, holds it back.
+   */
+  private rackOf(bid: string): number {
+    const open = (
+      this.db.prepare("SELECT MIN(n) AS n FROM module_executors_outbox WHERE bid = ? AND (state IN ('queued', 'sent') OR (state = 'accepted' AND result_json IS NULL))").get(bid) as { n: number | null }
+    ).n;
+    if (open !== null) return open - 1;
+    return (this.db.prepare('SELECT MAX(n) AS n FROM module_executors_outbox WHERE bid = ?').get(bid) as { n: number | null }).n ?? 0;
+  }
+
+  // ---- links (§3, §4.4) -------------------------------------------------------------
+
+  /** A link authenticated as `machineId`: it supersedes an older one; answers its `welcome`. */
+  register(link: LinkHandle): ExecHostFrame {
+    const old = this.links.get(link.machineId);
+    if (old && old !== link) {
+      this.audit(link.machineId, 'superseded', {});
+      old.close(EXEC_CLOSE.superseded, 'superseded');
+    }
+    this.links.set(link.machineId, link);
+    this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
+    const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
+    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [] };
+  }
+
+  /** The link is gone: the machine is away; its sessions stay open (§7.1). */
+  unregister(link: LinkHandle): void {
+    if (this.links.get(link.machineId) !== link) return;
+    this.links.delete(link.machineId);
+    this.db.prepare('UPDATE module_executors_machines SET last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
+    for (const r of this.routes.values()) {
+      if (r.machineId !== link.machineId) continue;
+      // Not pulled yet: the next link's replay brings them again, from the acked cursor.
+      for (let i = r.queue.length - 1; i >= 0; i--) if ('ev' in r.queue[i]!) r.queue.splice(i, 1);
+    }
+  }
+
+  /** Close every link (`bye{host_stopping}`); nothing on the executor is closed or interrupted. */
+  stop(): void {
+    clearTimeout(this.flushTimer);
+    this.flush();
+    for (const l of [...this.links.values()]) {
+      l.send({ t: 'bye', reason: 'host_stopping' });
+      l.close(1000, 'host stopping');
+    }
+  }
+
+  // ---- SYNC (§7.1) -----------------------------------------------------------------
+
+  /**
+   * The executor's `hello`: check every binding it names against the link's machine, decide
+   * whether its journal is the one the host last synced with, settle or resend each outstanding
+   * command, answer `resume`, then send in `n` order. Returns false when the link was closed.
+   */
+  sync(link: LinkHandle, hello: ExecHello): ExecResume | undefined {
+    const machineId = link.machineId;
+    const m = this.enroll.machineById(machineId);
+    if (!m) {
+      link.close(EXEC_CLOSE.revoked, 'unknown machine');
+      return undefined;
+    }
+    // (0) HX-auth: a binding of another machine closes the link before anything changes.
+    const listed = new Map<string, ExecHello['bindings'][number]>();
+    const verdicts: Record<string, 'keep' | 'close'> = {};
+    for (const b of hello.bindings) {
+      const row = this.sessionByBid(b.bid);
+      if (!row) {
+        verdicts[b.bid] = 'close';
+        continue;
+      }
+      if (row.machine_id !== machineId || row.tenant !== TENANT) {
+        this.bidMismatch(link, b.bid);
+        return undefined;
+      }
+      verdicts[b.bid] = 'keep';
+      listed.set(b.bid, b);
+    }
+    this.db.prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(JSON.stringify(hello.inventory), Date.now(), Date.now(), TENANT, machineId);
+
+    const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, machineId) as { bid: string }[]).map((r) => r.bid);
+    const routes = bids.map((bid) => this.route(bid)!);
+    for (const r of routes) this.readApplied(r);
+    // (1) Wiped or rolled back: another journal, an older `syncN`, or a binding behind the host's cursor.
+    const reset =
+      routes.some((r) => r.jid !== undefined && r.jid !== hello.jid) ||
+      // The host stores `hello.syncN + 1` before `resume`; a `resume` that never arrived leaves the
+      // executor one behind, so only a value below the last one the executor itself reported is a rollback.
+      hello.syncN < m.sync_n - 1 ||
+      routes.some((r) => {
+        const b = listed.get(r.bid);
+        return b !== undefined && r.jid === hello.jid && b.lastX < r.appliedX;
+      });
+    const resend: OutboxRow[] = [];
+    if (reset) {
+      this.log('warn', `machine ${m.name}: its executor's journal is not the one this host last synced with (wiped, reinstalled or restored); turns in flight there end with an unknown outcome`);
+      for (const r of routes) {
+        for (const row of this.rows(r.bid, ['sent', 'accepted'])) this.lose(r, row, 'executor_reset', `the executor on ${m.name} lost its journal while this ran; it may have done part of the work; it is not rerun`);
+        // The journal can replay no lower than its own trim point: the cursor starts there, so the replay has no hole.
+        this.setCursor(r, hello.jid, listed.get(r.bid)?.ackX ?? 0);
+        r.recvX = r.appliedX;
+        r.pulledX = r.appliedX;
+        r.pulledJid = hello.jid;
+        r.dropped.clear();
+        // Its compute binding is gone with the journal: the session ends and opens again (with `resume`) on its next turn.
+        if (!listed.has(r.bid)) r.session?.lost(`the executor on ${m.name} no longer has this session`);
+      }
+    } else {
+      // (2)-(4) Per outbox row past `queued`, by what the executor reports (§7.1 table).
+      for (const r of routes) {
+        if (r.jid === undefined) this.setCursor(r, hello.jid, r.appliedX);
+        r.recvX = r.appliedX;
+        const b = listed.get(r.bid);
+        for (const row of this.rows(r.bid, ['sent', 'accepted'])) {
+          if (row.op !== 'startTurn') {
+            if (row.state === 'sent') resend.push(row);
+            continue;
+          }
+          const t = b?.turns.find((x) => x.turnId === row.turn_id);
+          if (!t) {
+            if (row.state === 'accepted') continue;
+            if (b && row.n <= b.floorN) this.lose(r, row, 'executor_reset', `the executor on ${m.name} has no record of this turn; it may have run; it is not rerun`);
+            else if (!this.abandon(row)) resend.push(row); // provably never received: the first execution
+          } else if (t.state === 'intent-inflight') {
+            resend.push(row);
+          } else {
+            // `intent-orphaned`, `lost`: the executor's replay carries the ambiguous end; else the events follow.
+            if (row.state === 'sent') this.setState(row.bid, row.n, 'accepted');
+          }
+        }
+      }
+    }
+    // (5) Store `syncN` + 1, then `resume`.
+    const syncN = hello.syncN + 1;
+    this.db.prepare('UPDATE module_executors_machines SET sync_n = ? WHERE tenant = ? AND machine_id = ?').run(syncN, TENANT, machineId);
+    const acks: Record<string, number> = {};
+    const racks: Record<string, number> = {};
+    for (const bid of listed.keys()) {
+      const r = this.routes.get(bid)!;
+      acks[bid] = r.appliedX;
+      racks[bid] = this.rackOf(bid);
+    }
+    const resume: ExecResume = { t: 'resume', acks, racks, bindings: verdicts, jidKnown: !reset, syncN };
+    link.send(resume);
+    resend.sort((a, b) => (a.bid === b.bid ? a.n - b.n : a.bid < b.bid ? -1 : 1));
+    for (const row of resend) this.send(link, row);
+    return resume;
+  }
+
+  private rows(bid: string, states: OutboxState[]): OutboxRow[] {
+    return this.db
+      .prepare(`SELECT * FROM module_executors_outbox WHERE bid = ? AND state IN (${states.map(() => '?').join(', ')}) ORDER BY n`)
+      .all(bid, ...states) as unknown as OutboxRow[];
+  }
+
+  /** A command whose outcome cannot be learned: its row is `lost`, a turn ends `ambiguous` (§8). */
+  private lose(r: Route, row: OutboxRow, code: string, message: string): void {
+    this.setState(row.bid, row.n, 'lost');
+    if (row.op === 'startTurn' && row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'ambiguous', error: { code, retryable: false, message } } });
+  }
+
+  /** An event the proxy itself writes into a binding's stream (it goes through the turn fence too). */
+  own(r: Route, e: HarnessEvent): void {
+    r.queue.push({ own: e });
+    r.session?.wake();
+  }
+
+  private bidMismatch(link: LinkHandle, bid: string): void {
+    this.audit(link.machineId, 'bid_mismatch', { bid });
+    this.log('warn', `machine ${link.machineId} named a binding of another machine; link closed`);
+    link.close(EXEC_CLOSE.protocol, 'bid_mismatch');
+  }
+
+  // ---- executor frames ------------------------------------------------------------
+
+  /** One durable event: checked against the link, deduplicated against the cursor, queued for its session. */
+  event(link: LinkHandle, ev: ExecEv): void {
+    const row = this.sessionByBid(ev.bid);
+    if (!row) return; // a binding the host does not have: `resume` told the executor to close it
+    if (row.machine_id !== link.machineId || row.tenant !== TENANT) return this.bidMismatch(link, ev.bid);
+    const r = this.route(ev.bid)!;
+    // A binding first opened after this link's SYNC: its cursor starts on this link's journal.
+    if (r.jid === undefined) this.setCursor(r, link.jid!, r.appliedX);
+    if (ev.x <= r.appliedX) {
+      this.dirtyAcks.add(r.bid);
+      this.scheduleFlush();
+      return;
+    }
+    if (ev.x <= r.recvX) return; // a duplicate on this link
+    if (ev.x > r.recvX + 1) {
+      // A hole (§6.3): not applied; the next link's `resume` asks again from the cursor.
+      this.log('warn', `binding ${ev.bid}: event ${ev.x} after ${r.recvX}; the link is reset to replay from the cursor`);
+      link.close(EXEC_CLOSE.protocol, 'event hole');
+      return;
+    }
+    r.recvX = ev.x;
+    r.queue.push({ ev, jid: link.jid! });
+    r.session?.wake();
+  }
+
+  /** A command's answer: recorded on its row, then racked; the proxy's session hears it. */
+  answer(link: LinkHandle, res: ExecRes): void {
+    const row = this.db
+      .prepare('SELECT o.* FROM module_executors_outbox o JOIN module_executors_sessions s ON s.bid = o.bid WHERE o.cid = ? AND s.machine_id = ?')
+      .get(res.cid, link.machineId) as OutboxRow | undefined;
+    if (!row) return;
+    const r = this.route(row.bid)!;
+    const value = res.value as Record<string, unknown> | undefined;
+    // A copy answered again (`replayed`) after the row moved on changes nothing.
+    if (row.state === 'queued' || row.state === 'sent') {
+      if (!res.ok) {
+        this.setState(row.bid, row.n, 'failed', { error: res.error });
+        // An open sent while nobody waited (the machine was away then): the session has no harness there; it ends, and the next turn opens again.
+        if (row.op === 'open') r.session?.lost(`the executor refused to open the session: ${res.error?.message ?? res.error?.code ?? 'refused'}`);
+        if (row.op === 'startTurn' && row.turn_id) {
+          const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
+          this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: err.code, retryable: err.retryable, message: err.message } } });
+        }
+      } else if (row.op === 'startTurn' && value?.state === 'unknown') {
+        this.lose(r, row, 'executor_restarted', 'the executor restarted while this turn was starting; it may have done part of the work; it is not rerun');
+      } else {
+        this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
+        if (row.op === 'open' && value) this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+      }
+    }
+    this.dirtyRacks.add(row.bid);
+    this.scheduleFlush();
+    for (const w of [...(this.waiters.get(res.cid) ?? [])]) w(res);
+  }
+
+  // ---- acks (§6.3) -------------------------------------------------------------------
+
+  /** The lane pulled past an event of this binding: ack what the log now holds. */
+  handled(bid: string): void {
+    this.dirtyAcks.add(bid);
+    this.scheduleFlush();
+  }
+
+  /** An event the proxy dropped: it counts as applied once everything below it is. */
+  droppedX(bid: string, x: number): void {
+    const r = this.routes.get(bid);
+    if (r && x > r.appliedX) r.dropped.add(x);
+    this.handled(bid);
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      this.flush();
+    }, this.ackDelayMs);
+  }
+
+  /** Send the batched acks (from the log's committed `src`) and racks, per machine. */
+  flush(): void {
+    const acks = new Map<string, Record<string, number>>();
+    const racks = new Map<string, Record<string, number>>();
+    for (const bid of this.dirtyAcks) {
+      const r = this.routes.get(bid);
+      if (!r) continue;
+      this.readApplied(r);
+      (acks.get(r.machineId) ?? acks.set(r.machineId, {}).get(r.machineId)!)[bid] = r.appliedX;
+    }
+    for (const bid of this.dirtyRacks) {
+      const r = this.routes.get(bid);
+      if (!r) continue;
+      (racks.get(r.machineId) ?? racks.set(r.machineId, {}).get(r.machineId)!)[bid] = this.rackOf(bid);
+    }
+    this.dirtyAcks.clear();
+    this.dirtyRacks.clear();
+    for (const [m, a] of acks) {
+      const l = this.links.get(m);
+      if (l?.live) l.send({ t: 'ack', a });
+    }
+    for (const [m, a] of racks) {
+      const l = this.links.get(m);
+      if (l?.live) l.send({ t: 'rack', r: a });
+    }
+  }
+
+  /**
+   * The cursor from the log (§6.3): the highest `x` of the binding's current journal among the
+   * session's log rows since the checkpoint, extended over the `x` values the proxy dropped. Pulled
+   * is not committed (the lane swallows a failed write), so only what the log holds counts.
+   */
+  private readApplied(r: Route): void {
+    let applied = r.appliedX;
+    let seq = r.logSeq;
+    if (this.events && r.jid !== undefined) {
+      for (const e of this.events(r.sessionKey, r.logSeq)) {
+        seq = Math.max(seq, e.seq);
+        const p = e.src !== undefined ? parseExecSrc(e.src) : undefined;
+        if (p && p.bid === r.bid && p.jid === r.jid && p.x > applied) applied = p.x;
+      }
+    }
+    while (r.dropped.has(applied + 1)) applied += 1;
+    for (const x of r.dropped) if (x <= applied) r.dropped.delete(x);
+    if (applied !== r.appliedX || seq !== r.logSeq) {
+      r.appliedX = applied;
+      r.logSeq = seq;
+      this.writeCursor(r);
+    }
+  }
+
+  private setCursor(r: Route, jid: string, appliedX: number): void {
+    r.jid = jid;
+    r.appliedX = appliedX;
+    // A new journal: rows written under the old one never count again.
+    if (this.events) r.logSeq = Math.max(r.logSeq, ...this.events(r.sessionKey, r.logSeq).map((e) => e.seq));
+    this.writeCursor(r);
+  }
+
+  private writeCursor(r: Route): void {
+    this.db
+      .prepare('INSERT INTO module_executors_cursors (bid, jid, applied_x, log_seq, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (bid) DO UPDATE SET jid = excluded.jid, applied_x = excluded.applied_x, log_seq = excluded.log_seq, at = excluded.at')
+      .run(r.bid, r.jid ?? null, r.appliedX, r.logSeq, Date.now());
+  }
+
+  /** What `status()` shows. */
+  status(): Record<string, unknown> {
+    return {
+      hostId: this.hostId,
+      hostEpoch: this.hostEpoch,
+      ...(this.conflict ? { conflict: this.conflict } : {}),
+      machines: this.enroll.list().map((m) => ({ ...m, live: this.isLive(m.machineId) })),
+    };
+  }
+}
+
+const noLog: HostLog = () => {};

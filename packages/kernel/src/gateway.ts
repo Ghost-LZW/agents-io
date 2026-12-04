@@ -45,6 +45,7 @@ import {
   type LoopGuardTrip,
   type HarnessDeclarations,
   type HarnessFactoryInit,
+  type HarnessKernel,
   type HarnessTakeover,
   type HarnessTakeoverArgs,
   type Origin,
@@ -1676,10 +1677,31 @@ export class Gateway {
       return own;
     }
     if (inst.kind === EMBEDDED_HARNESS && !this.harnessRegistry.get(inst.kind)) throw new ConfigError(`harness instance ${inst.name} stands for the embedder's adapter (no harness kind is registered): pass it to Gateway.start (GatewayOptions.harness or buildHarness)`);
-    if (inst.kind !== 'module') return buildHarness(inst, this.harnessBlobs, { registry: this.harnessRegistry, log: this.instanceLog(inst.name), harness: (name) => this.otherInstance(name) });
+    if (inst.kind !== 'module')
+      return buildHarness(inst, this.harnessBlobs, {
+        registry: this.harnessRegistry,
+        log: this.instanceLog(inst.name),
+        harness: (name) => this.otherInstance(name),
+        kernel: this.harnessKernel(),
+      });
     const a = this.moduleAdapters.get(inst.name);
     if (!a) throw new Error(inst.unavailable ? `harness instance ${inst.name} is unavailable: ${inst.unavailable}` : `harness instance ${inst.name}: its module was not loaded`);
     return new InstanceHarness(inst, a);
+  }
+
+  /**
+   * What a kind that keeps records with the log gets (`HarnessModule.needsKernel`): the log's
+   * database and a read of a session's log, late-bound (an instance may be built while the gateway
+   * is being constructed, before its records are).
+   */
+  private harnessKernel(): HarnessKernel {
+    const gw = this;
+    return {
+      get db() {
+        return gw.records.db;
+      },
+      events: (key, fromSeq) => gw.hub.log.read(key, fromSeq ?? 0),
+    };
   }
 
   /** The daemon log as an instance's adapter gets it (`HarnessFactoryInit.log`). */
@@ -5486,6 +5508,11 @@ abstract class WrappedHarness {
   get attach(): 'join' | 'takeover' | undefined {
     return this.inner.attach;
   }
+
+  /** A wrapper dispatches as what it wraps (`HarnessAdapter.dispatch`): the lane reads it to write `turn.started` with the dispatch. */
+  get dispatch(): 'durable' | undefined {
+    return this.inner.dispatch;
+  }
 }
 
 class LaunchEnvHarness extends WrappedHarness implements HarnessAdapter {
@@ -5690,7 +5717,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
 export function buildHarness(
   i: HarnessInstance,
   blobs?: BlobAccess,
-  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness'] } = {},
+  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness']; kernel?: HarnessKernel } = {},
 ): InstanceHarness {
   if (i.unavailable) throw new Error(`harness instance ${i.name} is unavailable: ${i.unavailable}`);
   if (i.kind === 'module') throw new Error(`harness instance ${i.name} is a module harness; the gateway loads it at start`);
@@ -5710,6 +5737,8 @@ export function buildHarness(
     launch: i.launch,
     env: i.env,
     profiles: i.profiles,
+    // Only a kind that declares it gets the host's records (`HarnessModule.needsKernel`).
+    ...(kind.needsKernel === true && o.kernel ? { kernel: o.kernel } : {}),
   });
   return new InstanceHarness(i, adapter, undefined, undefined, kind.profilesInOpen === true);
 }

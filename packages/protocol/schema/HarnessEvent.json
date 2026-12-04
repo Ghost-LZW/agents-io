@@ -1410,6 +1410,10 @@
                   }
                 }
               }
+            },
+            "truncated": {
+              "const": true,
+              "type": "boolean"
             }
           }
         },
@@ -2708,6 +2712,9 @@
         }
       ]
     },
-    "native": {}
+    "native": {},
+    "src": {
+      "type": "string"
+    }
   }
 }

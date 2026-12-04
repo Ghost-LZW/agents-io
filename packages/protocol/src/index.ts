@@ -12,6 +12,8 @@ export * from './harness-module.js';
 export * from './channel-module.js';
 export * from './policy.js';
 export * from './wire.js';
+export * from './exec-wire.js';
+export * from './keyfile.js';
 export * from './client.js';
 export * from './host.js';
 export * from './watch.js';

@@ -60,8 +60,8 @@ const message = (f: () => unknown) => {
 };
 
 describe('harness registry', () => {
-  it('the built-in registry is Claude Code then Codex, the bridge, ACP and Persona, and ConfigFile is its schema', () => {
-    expect(builtinHarnesses.kinds).toEqual(['claude-code', 'codex', 'bridge', 'acp', 'persona']);
+  it('the built-in registry is Claude Code then Codex, the bridge, ACP, Persona and remote, and ConfigFile is its schema', () => {
+    expect(builtinHarnesses.kinds).toEqual(['claude-code', 'codex', 'bridge', 'acp', 'persona', 'remote']);
     expect(builtinHarnesses.defaultKind).toBe('claude-code');
     expect(builtinHarnesses.configDirKeys()).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);

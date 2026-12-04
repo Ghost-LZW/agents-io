@@ -1,0 +1,256 @@
+import WebSocket from 'ws';
+import {
+  check,
+  EXEC_CLOSE,
+  EXEC_LIMITS,
+  EXEC_SUBPROTOCOL,
+  EXEC_UPGRADE_STATUS,
+  ExecAck,
+  ExecBye,
+  ExecCmd,
+  ExecPing,
+  ExecRack,
+  ExecResume,
+  ExecWelcome,
+  type ExecExecutorFrame,
+} from '@agents-io/protocol';
+import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
+
+/*
+ * The executor's side of the link (docs/design/host-executor §3, §4.4, §7.2): it dials the host
+ * with its machine token in the upgrade's `Authorization` header, waits for `welcome`, sends
+ * `hello`, applies `resume`, then serves commands. A drop changes nothing on the machine: the
+ * sessions run on and their events wait in the journal; the link dials again with backoff
+ * (0.5 s doubling to 60 s, ±20 %, reset after 60 s connected). A refused token (401) or a revoked
+ * machine (403, close 4403) slows that to every 5 minutes with one log line. The token is read
+ * from its file at every dial, so a `join` with a new link while this runs is picked up at the next
+ * connection. It says when it is connected and when it lost the host, and once per new reason why
+ * it cannot connect. The token never appears in a log line.
+ *
+ * Not yet (later steps of §12.3): `--listen` (the host dials, §4.3), closing a revoked host's
+ * bindings, `wss://` with a pinned certificate (plain `wss://` works through Node's own TLS).
+ */
+
+export interface DialerOptions {
+  url: string;
+  /** The machine token, or how to read it (at every dial). */
+  token: string | (() => string);
+  runtime: HostRuntime;
+  log: ExecLog;
+  /** Tests: shorter timers. */
+  timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number }>;
+}
+
+type State = 'offline' | 'auth' | 'sync' | 'live' | 'stopped';
+
+export class Dialer {
+  private state: State = 'offline';
+  private ws: WebSocket | undefined;
+  private retry: NodeJS.Timeout | undefined;
+  private failures = 0;
+  private refusedLogged = false;
+  private connectedAt = 0;
+  /** What was last said about the connection: connected, or the last reason it failed. */
+  private said: string | undefined;
+  private readonly t: Required<NonNullable<DialerOptions['timers']>>;
+
+  constructor(private readonly o: DialerOptions) {
+    this.t = {
+      backoffMinMs: 500,
+      backoffMaxMs: 60_000,
+      refusedMs: 5 * 60_000,
+      stableMs: 60_000,
+      silenceMs: EXEC_LIMITS.silenceMs,
+      pingMs: EXEC_LIMITS.pingMs,
+      appPingMs: EXEC_LIMITS.appPingMs,
+      ...o.timers,
+    };
+  }
+
+  get status(): State {
+    return this.state;
+  }
+
+  start(): void {
+    if (this.state === 'stopped') return;
+    this.dial();
+  }
+
+  /** Close the link (with `bye`) and stop dialing. */
+  async stop(): Promise<void> {
+    this.state = 'stopped';
+    clearTimeout(this.retry);
+    const ws = this.ws;
+    if (!ws) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ t: 'bye', reason: 'executor_stopping' } satisfies ExecBye));
+      ws.close(1000, 'executor_stopping');
+    } else ws.terminate();
+    await new Promise<void>((done) => {
+      if (ws.readyState === WebSocket.CLOSED) return done();
+      const timer = setTimeout(() => (ws.terminate(), done()), 2000);
+      ws.once('close', () => (clearTimeout(timer), done()));
+    });
+  }
+
+  /** Say `what` once (until something else was said). */
+  private say(level: 'info' | 'warn', what: string): void {
+    if (this.said === what) return;
+    this.said = what;
+    this.o.log(level, what);
+  }
+
+  private dial(): void {
+    this.state = 'auth';
+    let token: string;
+    try {
+      token = typeof this.o.token === 'function' ? this.o.token() : this.o.token;
+    } catch (err) {
+      this.say('warn', `cannot read this machine's token for ${this.o.url} (${err instanceof Error ? err.message : String(err)}): join again with an invite link (\`aio-exec join <link>\`)`);
+      this.state = 'offline';
+      return this.schedule(this.t.refusedMs);
+    }
+    const ws = new WebSocket(this.o.url, [EXEC_SUBPROTOCOL], {
+      headers: { Authorization: `Bearer ${token}` },
+      perMessageDeflate: false,
+      followRedirects: false,
+      handshakeTimeout: EXEC_LIMITS.handshakeMs,
+      maxPayload: EXEC_LIMITS.maxFrame,
+    });
+    this.ws = ws;
+    let refused: number | undefined;
+    let netError: string | undefined;
+    let wentLive = false;
+    // Frames are handled one after another (`welcome` waits for `hello`, `resume` before any command).
+    let inbox: Promise<void> = Promise.resolve();
+    let silence: NodeJS.Timeout | undefined;
+    let ping: NodeJS.Timeout | undefined;
+    let appPing: NodeJS.Timeout | undefined;
+    const heard = () => {
+      clearTimeout(silence);
+      silence = setTimeout(() => {
+        this.o.log('warn', `no word from the host for ${this.t.silenceMs} ms; reconnecting`);
+        ws.terminate();
+      }, this.t.silenceMs);
+    };
+    const port: LinkPort = {
+      send: (f: ExecExecutorFrame) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
+      },
+      close: (code, reason) => ws.close(code, reason),
+    };
+
+    ws.on('upgrade', (res) => res.socket.setKeepAlive(true, 15_000));
+    ws.on('unexpected-response', (_req, res) => {
+      refused = res.statusCode;
+      res.resume();
+      ws.terminate();
+    });
+    ws.on('open', () => {
+      this.connectedAt = Date.now();
+      heard();
+      ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.ping(), this.t.pingMs);
+      appPing = setInterval(() => port.send({ t: 'ping', ts: Date.now() }), this.t.appPingMs);
+    });
+    ws.on('ping', heard);
+    ws.on('pong', heard);
+    ws.on('message', (data, isBinary) => {
+      heard();
+      if (isBinary) return;
+      let f: unknown;
+      try {
+        f = JSON.parse(data.toString());
+      } catch {
+        return void ws.close(EXEC_CLOSE.protocol, 'not JSON');
+      }
+      inbox = inbox
+        .then(() => (this.ws === ws ? this.onFrame(ws, port, f) : undefined))
+        .catch((err: unknown) => {
+          this.o.log('error', `link: ${err instanceof Error ? err.message : String(err)}`);
+          ws.close(EXEC_CLOSE.protocol, 'executor error');
+        });
+    });
+    ws.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      netError = code ?? err.message;
+      if (refused === undefined) this.o.log('debug', `link: ${err.message}`);
+    });
+    ws.on('close', (code) => {
+      clearTimeout(silence);
+      clearInterval(ping);
+      clearInterval(appPing);
+      this.o.runtime.detach(port);
+      if (this.ws === ws) this.ws = undefined;
+      wentLive = wentLive || this.state === 'live';
+      if (this.state === 'stopped') return;
+      this.state = 'offline';
+      if (wentLive) this.say('info', `lost the host at ${this.o.url}; reconnecting`);
+      else if (refused === 404) this.say('warn', `no executor endpoint at ${this.o.url} (404): check the url in the executor config`);
+      else if (refused === 503) this.say('warn', `the host at ${this.o.url} serves no executors right now (503); trying again`);
+      else if (refused === 429) this.say('warn', `the host at ${this.o.url} turns away too many attempts (429); trying again`);
+      else if (refused !== undefined && refused !== EXEC_UPGRADE_STATUS.tokenRefused && refused !== EXEC_UPGRADE_STATUS.revoked) this.say('warn', `the host at ${this.o.url} answered ${refused}; trying again`);
+      else if (refused === undefined && code !== EXEC_CLOSE.revoked) this.say('warn', `cannot reach the host at ${this.o.url} (${netError ?? `closed ${code}`}); trying again`);
+      const tokenRefused = refused === EXEC_UPGRADE_STATUS.tokenRefused || refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked;
+      if (tokenRefused) {
+        if (!this.refusedLogged) this.o.log('error', 'the host refused this machine\'s token: join again with a new invite link (`aio-exec join <link>`)');
+        this.refusedLogged = true;
+        return this.schedule(this.t.refusedMs);
+      }
+      this.refusedLogged = false;
+      if (this.connectedAt && Date.now() - this.connectedAt >= this.t.stableMs) this.failures = 0;
+      this.connectedAt = 0;
+      const base = Math.min(this.t.backoffMaxMs, this.t.backoffMinMs * 2 ** this.failures);
+      this.failures += 1;
+      this.schedule(base * (0.8 + Math.random() * 0.4));
+    });
+  }
+
+  private schedule(ms: number): void {
+    clearTimeout(this.retry);
+    this.retry = setTimeout(() => this.dial(), ms);
+  }
+
+  private async onFrame(ws: WebSocket, port: LinkPort, f: unknown): Promise<void> {
+    const t = typeof f === 'object' && f !== null ? (f as { t?: unknown }).t : undefined;
+    const rt = this.o.runtime;
+    if (this.state === 'auth') {
+      // Nothing is sent before `welcome`; anything else first is a protocol error.
+      if (t !== 'welcome' || !check(ExecWelcome, f)) return void ws.close(EXEC_CLOSE.protocol, 'welcome expected');
+      if (await rt.welcome(port, f)) this.state = 'sync';
+      return;
+    }
+    switch (t) {
+      case 'resume':
+        if (this.state !== 'sync' || !check(ExecResume, f)) return void ws.close(EXEC_CLOSE.protocol, 'bad resume');
+        await rt.resume(f);
+        this.state = 'live';
+        this.say('info', `connected to ${this.o.url}`);
+        return;
+      case 'cmd': {
+        if (this.state !== 'live') return void ws.close(EXEC_CLOSE.protocol, 'command before resume');
+        if (!check(ExecCmd, f)) {
+          const cid = (f as { cid?: unknown }).cid;
+          if (typeof cid === 'string' && cid) rt.badCommand(cid, 'the command does not match its schema');
+          return;
+        }
+        rt.command(f);
+        return;
+      }
+      case 'ack':
+        if (check(ExecAck, f)) rt.ack(f);
+        return;
+      case 'rack':
+        if (check(ExecRack, f)) rt.rack(f);
+        return;
+      case 'ping':
+        if (check(ExecPing, f)) port.send({ t: 'pong', ts: f.ts });
+        return;
+      case 'bye':
+        if (check(ExecBye, f)) this.o.log('info', `the host ends the link: ${f.reason}`);
+        return;
+      default:
+        // Unknown frames (and `pong`) are ignored, so the host can be newer.
+        return;
+    }
+  }
+}

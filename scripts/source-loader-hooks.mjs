@@ -17,6 +17,7 @@ const dirs = {
   'harness-claude-code': 'harness/claude-code',
   'harness-codex': 'harness/codex',
   'harness-jsonl-bridge': 'harness/jsonl-bridge',
+  'harness-remote': 'harness/remote',
 };
 let root = '';
 
