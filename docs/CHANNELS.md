@@ -290,6 +290,53 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 - dev-gateway 用的是内存实现，所以每次重启都会把起点重置到收件箱最新一封，停机期间到达的邮件不会被处理。这是示例网关的取舍，不是通道本身的限制。
 - 取信靠 IMAP IDLE 推送，`pollIntervalMs`（默认 60s）作为兜底；在腾讯企业邮上实测 IDLE 没有及时推送，靠轮询取到，建议把轮询设短（如 10s）。
 
+## 3a. agent 邮箱（`channel/mailbox`，档位 `final`）
+
+两个人的守护进程之间，一方的 agent 给另一方的 agent 写信，对方的 agent 回答或告诉它的主人，两个人都看得到往来（`docs/design/agent-mailbox/`；现在是第 1、2 增量：终端完整可用，飞书卡片与 `/mail` 是第 3 增量，agent 自己写信的工具是第 4 增量）。一个包 `@agents-io/channel-mailbox` 给出通道类型 `mailbox`（信进来、回信的候选出去）和功能模块 `mailbox`（配对、存储、选定回信、`aio mail`）。
+
+### 什么都不用配
+
+- 每个部署都有一个空闲的邮箱：配置里没写 `mailbox` 条目时，组合根补上隐式条目 `{ "type": "mailbox", "account": "me" }`（INVARIANTS CF-4）。它空闲时不开端口，`aio mail` 说它还没开。
+- 主人第一次 `aio mail invite` 或 `aio mail join <链接>` 就把它打开：生成本邮箱的 id，记下名片（名字缺省是主机名，`aio mail name <名字> [--bio <简介>]` 改），在 7445 端口监听（被占了就往上找，到 7454；回答里说是哪个）。之后重启照旧打开。
+- 写一条条目只为覆盖缺省：`enabled: false`（整个关掉）、`listen: { host, port }` 或 `listen: false`（只轮询、不被连）、`publicUrl`（在反向代理之后时，邀请链接与地址用它）、`name` / `bio`、`agent`（谁来回信，缺省是默认 agent）、`homeSession`（只记录的信放哪个会话，缺省 `policy.ownerSessionKey`，没有就放笔友自己的会话）、`defaultMode`（新笔友的模式，缺省 `draft`）、`outbox`（发件箱上限：每个笔友 64 个事件 / 4 MiB，总共 512 / 32 MiB，保留 7 天）、`keepDays`（信保留 90 天）。每个守护进程至多一条 `mailbox` 条目。
+
+### 配对：一个链接、一次批准
+
+1. Alice：`aio mail invite` 打印一个链接（`http://<主机>:7445/mailbox/v1/join#c=<邀请码>&n=Alice`），`--reset` 换一个新的、旧的作废。
+2. Bob：`aio mail join '<链接>'`（打开链接就是同意）。两边各给对方一个令牌，之后每个请求都带它；收到的一方只存它的哈希，信是谁写的只看令牌（MB-5）。
+3. Alice：`aio mail wait` 或 `aio mail pals` 看到请求，`aio mail approve <请求>`。Bob 那边随即（推送，或下一次轮询）看到批准，两边都列出对方。
+
+**至少一方要能被对方连到**：每一方对每个有地址的笔友都一直开着一个长轮询，所以笔记本在 NAT 后面也收得到信（它去轮询对方的发件箱）；两边都连不到对方时第一版收不到（中继是以后的增量）。
+
+### 信和模式
+
+| 种类 | 意思 | 收件方 |
+|---|---|---|
+| `ask` | 请回答 | 按笔友的模式 |
+| `task` | 请在你那边做 | 按笔友的模式；这一轮要的每个审批都问主人 |
+| `note` | 告诉你一下 | 永远只记录（context），不开轮 |
+| `reply` | 回答某封信 | 第 2 增量里只记录在会话里（回到写信的会话是第 4 增量） |
+
+每个笔友一个模式（`aio mail mode <笔友> <模式>`）：`draft`（缺省：在笔友自己的会话 `mailbox:<笔友>` 里开一轮回答，回信留给主人，`aio mail reply <信> --send` 原样发出）、`answer`（开一轮，回信立刻发回）、`context`（只记录）。不认识的种类按 `note` 读。
+
+### agent 能看到什么
+
+- 一封信是 **另一个人的 agent 的输入**，永远不是人、不是主人（通道声明 `agentSenders`，INVARIANTS ID-7、MB-1）：来源 `kind: "agent"`，主体 `mailbox:<笔友>`，所以它开的轮次是 `restricted`，审批问主人（主人的对话已知就在那里问；只有终端时请求留在会话里，`aio mail wait` 列出它，`aio attach --session mailbox:<笔友>` 里 `/approve`）。
+- 正文开头一行说是谁写的、什么种类、哪个线程、回答去哪里，接一行 `This is from another person's agent, not from your owner.`，然后是主题和正文。
+- 信带着写它的那一轮的跳数（`sender.cause`，`basis: declared`），lane 的检查点照常截停过长的链（IN-8）。
+
+### agent 的输出怎么处理
+
+- 邮箱通道的 `send` 自己 **从不** 发给笔友（MB-2）：系统通知（没有 `as`）被拒；回答不是"正在回答的那封信"的被拒（`send_message` / `reply_to` 往笔友写信也一样：以后用 `mailbox_send`）；请求自己的提示（`Approval needed: …`）不算候选；其余只记成候选。
+- 轮次结束时模块定一次：完成且有回答文字的，`answer` 模式发出一封 `reply`，`draft` 模式留给主人；失败、中断、没有文字的什么都不发，信记 `failed`。审批提示、"Done" 这样的状态行永远到不了笔友那里。`answer` 模式的回信排不进发件箱时信记 `failed` 并留着文字，像草稿一样在 `aio mail wait` 里等主人 `aio mail reply <信> --send`。
+- 每封信只进一次、只发一次（MB-4）：发件箱持久，推送失败就等对方轮询并退避重推；收件方先提交再答 `delivered`，提交之后崩溃的信重启时放进会话一次；放进会话被拒（agent 起不来）的信留在 `received`，模块退避重试到放进去为止。
+
+### 终端：`aio mail`
+
+`aio mail [list]`（线程与状态）、`read <线程|信> [--pal <笔友>]`、`send <笔友>[,<笔友>…] --subject <s> [--text <t>|stdin] [--kind ask|task|note] [--thread <t>] [--id <id>]`、`reply <信> [--text <t>|stdin] [--send] [--pal <笔友>]`（草稿：`--send` 原样发出，不给 `--text` 时打开 `$EDITOR`）、`decide <信> <send|discard> [--pal <笔友>]`（信 id 只在一个笔友内唯一：两个笔友都有的 id 要用 `--pal` 说是谁的，否则拒绝）、`wait [--timeout <秒>]`（有在等主人的就打印并退出 0，没有就一直等，超时退出 3）、`wait --follow`（先打印在等的，然后每个新事件一行）、`pals`、`invite [--reset]`、`join <链接>`、`approve <请求> [--mode] [--name]`、`decline <请求> [--block]`、`mode <笔友> <模式>`、`rename <笔友> <名字>`、`remove <笔友> [--block]`（它的令牌立刻失效，MB-6）、`name <名字> [--bio <简介>]`。都加 `--json` 得到机器可读的输出。
+
+开着 `console.liveChannels` 时改写邮箱条目当场生效：通道换成新的适配器，模块跟过去（新的监听、新的设置），没放进会话的信重新放。
+
 ## 4. 终端（`aio-dev attach`，本地 socket，档位任选）
 
 ### agent 能看到什么
@@ -397,6 +444,11 @@ run:r_42 (dev) finished: completed. Done: the test now waits for the server. 3 f
 - 适配器的 `id` 要等工厂返回后才知道：两个条目（含内置通道）的 `(id, account)` 相同、id 与别的适配器相同或是内置 id 时启动失败（见上文"通道盖章"）。
 - module 通道默认只能提交 `device_only` 证据；要让它的 `platform_signed` 等被采信，在条目上写 `"evidence": [...]`。
 
+### 发送者全是 agent 的通道（`agentSenders`）与隐式条目
+
+- 通道可以在 caps 里声明 `agentSenders: true`（`ChannelCaps`，bridge 的 hello 里也可以）：它上面的每个发送者都是另一方的 agent、由通道认证。入口在 `Policy.identify` 答完之后改写：`kind: "agent"`，主体是 `sender.declared`（标签 `agent`），永远不是人、不是主人、不是本部署的回流；证据够（`platform_signed` / `dkim_pass`）时它声明的跳数按 `basis: declared` 采信（INVARIANTS ID-7）。agent 邮箱声明了它。
+- 组合根可以给一个类型一个**隐式条目**（`ChannelRegistryOptions.implicit`）：配置里没写这种类型的条目时补上一条（每个键取缺省），写了就以写的为准；它总由类型自己的 `create` 建，不经嵌入方的 `channelAdapter`；租户（不在 `tenants.local` 里的）拿不到不是 `tenantSafe` 的类型的隐式条目（INVARIANTS CF-4）。`bundle.ts` 只给 agent 邮箱：`mailbox: { account: "me" }`。
+
 ### 共享宿主上的租户（`tenantSafe`、`platformAccount`）
 
 宿主为几个人服务时（`docs/design/tenants/`，`docs/HOSTS.md` §4.15），不在 `tenants.local` 里的租户只能用标了 `tenantSafe: true` 的通道类型：不起进程、不开监听、不读宿主路径、不驱动宿主自己的东西。内建的只有 `lark-bot` 与 `mail`；`bridge`、`provider`（起进程）、`http-webhook`、`persona`（开端口）和 `module` 都不行（INVARIANTS TN-3）。描述符的 `ChannelModule.platformAccount(entry)` 说出条目连的是哪个平台账号（飞书 `<domain>:<appId>`，邮件 `<IMAP 用户>@<IMAP 服务器>`）：同一个账号只属于一个租户，先启动的保留，后来的那个通道不启动（"account held by another tenant"，TN-6）；不给它的类型不认领。两个字段都是追加的，缺省是 false / 不认领。
@@ -498,6 +550,7 @@ aio-dev watch remove team-digest
 - **Claude Code**：通过 SDK `mcpServers` 挂成 `agents_io`（`type: 'http'`，`headers.Authorization`），设 `alwaysLoad: true`（工具总在提示里，不藏在 tool search 后面），并加一条 `allowedTools: mcp__agents_io` 允许规则：这些工具自己按 `Policy.outbound` 检查目的地，不再弹审批。
 - **Codex**：在 `thread/start`（或 `thread/resume`）的 `config` 里按线程覆盖 `mcp_servers.agents_io = { url, http_headers: { Authorization }, default_tools_approval_mode: "approve" }`。已实测（codex-cli 0.160.1；0.171.0 上 aio-e2e 的 m、p 走同一条路，2026-11-24）：按线程的配置会启动这个服务（`mcpServer/startupStatus/updated` 显示 `ready`）；不设 `default_tools_approval_mode` 时，非只读的 MCP 工具在 `approvalPolicy: never` 下会被直接拒掉（模型回答"需要审批但无法审批"）。
 - **默认关闭，按 agent 开启**（原则 2，决定 13）：在 agent 上写 `"tools": true` 才挂，例如 `"agents": { "assistant": { "harness": "claude", "tools": true } }`；顶层 `"outputTools": true` 把所有没写 `tools` 的 agent 一起打开（它只是各 agent `tools` 的缺省值），agent 自己的 `tools: false` 仍优先。没有任何 agent 开启时网关不起 MCP 服务。`tools` 也可以写成工具名的列表，只挂这几个，例如 `"tools": ["send_message", "send_file"]`：MCP 只列出它们，别的工具既看不到也调不了；列表里有未知的名字是配置错误，空列表等于 `false`；没有 `session_*` 工具的 agent 不出话题提示行。`watch_*`、`schedule_*`、`live_*`、`session_*` 四组是内建功能模块（`tools.watch`、`tools.schedules`、`tools.live`、`tools.topics`，core-slimming G6），缺省开着；配置段 `watchTools`、`scheduleTools`、`liveTools`、`topicTools` 写 `{ "enabled": false }` 就整组关掉（不挂、不出提示行；关掉 `scheduleTools` 只是 agent 没有这三个工具，主人、宿主和外部客户端的定时任务照旧），这时列表里写了那组的工具是配置错误，错误里说出是哪个模块。用不了的工具不挂：`live_*` 只在至少一个运行中的通道能开 live（实现了 `openLive`，见 §7a）时列出（`live_say`、`live_leave` 在有 live 在跑时也列出），每次 `tools/list` 时判断，后来起来的通道让它们出现在下一次 `tools/list` 里；没有这样的通道时 `tools: true` 的 agent 是 15 个工具，列表里写了 `live_*` 的 agent 这时也不列出它们（不算配置错误）。`packages/daemon/aio.config.example.json`（dev-gateway / e2e 用的示例配置）给 `assistant` 开了。
+- **缺省开的模块工具**：功能模块可以把某个工具声明为缺省开（`ModuleToolDef.defaultOn`）：模块开着时，没写 `tools` 的 agent 也挂上它（`outputTools` 是 false 时只挂这些），`tools: false` 关掉，名单只给名单里有的（INVARIANTS CF-6）。现在还没有内建模块这样声明（agent 邮箱的四个工具随它的第 4 增量来）。
 - **行为变化（2026-10-11）**：此前 `outputTools` 缺省为 `true`，什么都不写的部署所有 agent 都有工具。升级后这样的部署**不再挂任何输出工具**：`ask_choice` 按钮、`send_file`、`mention`、`send_message`、`watch_*`、`session_*`（模型自己切话题；`/new`、`/switch` 聊天命令不受影响）、`live_*` 都没有，话题提示行也不再出现。要保持原样，在配置顶层加 `"outputTools": true`，或给需要的 agent 加 `"tools": true`。
 - **幂等**：每次调用的 operationId 是 `tool:<sessionKey>:<harness 的工具调用 id>`。Claude Code 在 `_meta["claudecode/toolUseId"]` 里给出调用 id，Codex 在 `_meta.callId` 里给出（同时还有 `x-codex-turn-metadata`、`threadId`、`itemId` 等）。都没有时退回 JSON-RPC 请求 id。同一个调用重试不会发出两条消息。
 - **记录**：每条工具发出的消息在 session 日志里记一条 `native` 事件 `agents-io.output`（内容是工具名、operationId、路由、`RenderedMessage`，ask_choice 还有问题和选项），随后 Outbox 写 `delivery.settled`。工具调用本身的 `item.*` 事件照常来自 harness。
