@@ -38,6 +38,8 @@ const section = (key: string): ModuleConfig<ToolModuleConfig> => ({ section: key
 export const watchToolsModule: ModuleManifest<ToolModuleConfig> = {
   id: 'tools.watch',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:watches'],
   config: section('watchTools'),
   mcpTools: TOOL_GROUP_DEFS.watch,
@@ -51,6 +53,8 @@ export const watchToolsModule: ModuleManifest<ToolModuleConfig> = {
 export const scheduleToolsModule: ModuleManifest<ToolModuleConfig> = {
   id: 'tools.schedules',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:schedules'],
   config: section('scheduleTools'),
   mcpTools: TOOL_GROUP_DEFS.schedules,
@@ -80,6 +84,8 @@ const IN_LIVE_TOOL_NAMES: readonly string[] = LIVE_TOOL_NAMES.filter((n) => n !=
 export const liveToolsModule: ModuleManifest<ToolModuleConfig> = {
   id: 'tools.live',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:live'],
   config: section('liveTools'),
   mcpTools: TOOL_GROUP_DEFS.live,
@@ -101,6 +107,8 @@ export const liveToolsModule: ModuleManifest<ToolModuleConfig> = {
 export const topicToolsModule: ModuleManifest<ToolModuleConfig> = {
   id: 'tools.topics',
   kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
   needs: ['kernel:topics', 'kernel:agents'],
   config: section('topicTools'),
   mcpTools: TOOL_GROUP_DEFS.topics,

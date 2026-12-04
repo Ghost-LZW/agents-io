@@ -361,6 +361,10 @@ run:r_42 (dev) finished: completed. Done: the test now waits for the server. 3 f
 - 适配器的 `id` 要等工厂返回后才知道：两个条目（含内置通道）的 `(id, account)` 相同、id 与别的适配器相同或是内置 id 时启动失败（见上文"通道盖章"）。
 - module 通道默认只能提交 `device_only` 证据；要让它的 `platform_signed` 等被采信，在条目上写 `"evidence": [...]`。
 
+### 共享宿主上的租户（`tenantSafe`、`platformAccount`）
+
+宿主为几个人服务时（`docs/design/tenants/`，`docs/HOSTS.md` §4.15），不在 `tenants.local` 里的租户只能用标了 `tenantSafe: true` 的通道类型：不起进程、不开监听、不读宿主路径、不驱动宿主自己的东西。内建的只有 `lark-bot` 与 `mail`；`bridge`、`provider`（起进程）、`http-webhook`、`persona`（开端口）和 `module` 都不行（INVARIANTS TN-3）。描述符的 `ChannelModule.platformAccount(entry)` 说出条目连的是哪个平台账号（飞书 `<domain>:<appId>`，邮件 `<IMAP 用户>@<IMAP 服务器>`）：同一个账号只属于一个租户，先启动的保留，后来的那个通道不启动（"account held by another tenant"，TN-6）；不给它的类型不认领。两个字段都是追加的，缺省是 false / 不认领。
+
 ## 6. 监听（watch）
 
 ### 是什么

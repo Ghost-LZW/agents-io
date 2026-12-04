@@ -783,6 +783,8 @@ are unchanged; each observe event's transcript cursor rides in its own journal r
 
 ### 11.2 Phase 4: tenants in the host
 
+> Superseded by `docs/design/tenants/` (one kernel per tenant in the host process; the tenant comes from the path prefix the credential arrives under, §4.4 there). Kept as written for the record.
+
 - `tenant` is already in invites (`--tenant`) and a column on invites, machines and sessions. Phase 2 uses `""`.
 - One `hostId` per tenant; one listener serves all tenants: the token names the machine, and the machine row names its tenant, so the link's tenant comes from the token. The display hub's tenant ids map 1:1.
 - Every lookup filters by the tenant of the authenticated link; primary keys already include `tenant` (§9.2); a session binds only to a machine of its own tenant (checked at pin and at open). Per-tenant quotas: machines, bindings, unauthenticated sockets, blob grants and upload bytes, announcements. Audit per tenant.

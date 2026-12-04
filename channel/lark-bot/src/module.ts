@@ -33,6 +33,10 @@ function hasExplicitApp(entry: LarkBotChannelEntry): boolean {
 
 export const larkBotChannelModule: ChannelModule<LarkBotChannelEntry, LarkBotChannelSettings> = {
   type: 'lark-bot',
+  // An outbound connection to Lark, nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
+  // One app, one tenant (TN-6): the app as CF-3 knows it.
+  platformAccount: (e) => `${e.config.domain}:${e.config.appId}`,
   ids: [CHANNEL_ID],
   entry: {
     /**

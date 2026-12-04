@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent } from '@agents-io/protocol';
+import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -16,9 +16,13 @@ import {
   DaemonUnavailable,
   LocalClient,
   TokenError,
+  canonical,
   consoleUrlPath,
   harnessModuleCommands,
+  readConfigFile,
   readTokenFile,
+  tenantEnv,
+  tenantsSettings,
   testHooksFromEnv,
   tokenPath,
   type LoadOptions,
@@ -28,6 +32,7 @@ import { consoleProof } from '@agents-io/console';
 import { builtinHarnesses, builtinModules } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules } from './defaults.js';
 import { formatNotice, formatWait, noticeExitCode, parseWaitEvents } from './wait-format.js';
+import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } from './tenants.js';
 import { WATCH_SPEC_HELP, WatchSpecError, formatWatch, parseDuration, parseWatchSpec } from './watch-spec.js';
 
 const USAGE = `aio: the agents-io daemon and its CLI
@@ -87,6 +92,12 @@ test hooks (fault injection; only when \`aio serve\` runs with AIO_TEST_HOOKS=1,
 console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config \`console\`)
   aio console-link                                                    (prints a one-time login URL, valid 5 min)
 
+tenants (one host serving several people, each a home of their own; docs/design/tenants)
+  aio tenant    add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>]
+                                                                      (makes <tenants dir>/<name>/; starts it when the daemon runs)
+  aio tenant    list [--json] | stop <name> | start <name> | remove <name> [--purge]
+  aio --tenant <name> <command …>                                     (any command against that tenant: its config, socket and env file; or $AIO_TENANT)
+
 executor (this machine runs harnesses for a host elsewhere; docs/HOSTS.md §4.14)
   aio exec      join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
                                                                       (aio exec --help: all of them; hands over to the executor program)
@@ -98,7 +109,7 @@ watch keys: ${WATCH_SPEC_HELP}
 run exit codes: 0 completed, 1 failed, 3 ambiguous, 124 timed out, 130 interrupted
 other exit codes: 1 failed, 2 usage/config error, 69 daemon not running, 77 not authorized
 
-common: --config <aio.config.json> (or $AIO_CONFIG)  --env-file <.env.live>
+common: --config <aio.config.json> (or $AIO_CONFIG)  --env-file <.env.live>  --tenant <name> (or $AIO_TENANT)
         --socket <path> (or $AIO_SOCKET; default from the config)  --name <host name> (default aio-<command>)`;
 
 /** The commands the built-in feature modules add (`ModuleManifest.cli`), for the help. */
@@ -181,6 +192,11 @@ export function parseCli(argv: string[]): CliArgs {
         account: { type: 'string' },
         conversation: { type: 'string' },
         next: { type: 'string' },
+        title: { type: 'string' },
+        owner: { type: 'string', multiple: true },
+        machine: { type: 'string' },
+        json: { type: 'boolean' },
+        purge: { type: 'boolean' },
       },
     });
   } catch (e) {
@@ -206,13 +222,73 @@ function need(a: CliArgs, k: string): string {
   return v;
 }
 
-/** Where the config is and how to read it, from the common options. */
+/**
+ * `--tenant <name>` (or `$AIO_TENANT`): every command runs against that tenant's home
+ * (docs/design/tenants §3.1): its config, its socket, its own env file only. Set by `main`.
+ */
+interface CliTenant {
+  name: string;
+  /** Its `aio.config.json`. */
+  path: string;
+  /** In `tenants.local`: trusted like the operator (TN-3 lifted). */
+  local: boolean;
+}
+let cliTenant: CliTenant | undefined;
+
+/** Where the config is and how to read it, from the common options (with `--tenant`, the tenant's). */
 function loadOptions(a: CliArgs): LoadOptions {
+  if (cliTenant) return { path: cliTenant.path, tenant: { name: cliTenant.name, local: cliTenant.local }, ...(str(a, 'harness') ? { harness: str(a, 'harness') } : {}) };
   return {
     ...(str(a, 'config') ? { path: str(a, 'config') } : {}),
     ...(str(a, 'env-file') ? { envFile: str(a, 'env-file') } : {}),
     ...(str(a, 'harness') ? { harness: str(a, 'harness') } : {}),
   };
+}
+
+/** The environment a command a module or a kind adds gets: for a tenant not in `tenants.local`, its own env file only (TN-3). */
+function cliEnv(): NodeJS.ProcessEnv {
+  if (!cliTenant || cliTenant.local) return process.env;
+  return tenantEnv(join(dirname(cliTenant.path), '.env.live'));
+}
+
+/**
+ * `--tenant <name>` / `--tenant=<name>` (before a `--`), taken out of `argv`: it is everyone's, so
+ * a module's own parser never sees it.
+ */
+export function takeTenant(argv: readonly string[]): { argv: string[]; tenant?: string } {
+  const out: string[] = [];
+  let tenant: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const x = argv[i]!;
+    if (x === '--') {
+      out.push(...argv.slice(i));
+      break;
+    }
+    if (x === '--tenant') {
+      tenant = argv[++i];
+      if (tenant === undefined || tenant.startsWith('-')) throw new ConfigError('--tenant needs a tenant name');
+    } else if (x.startsWith('--tenant=')) tenant = x.slice('--tenant='.length);
+    else out.push(x);
+  }
+  return { argv: out, ...(tenant !== undefined ? { tenant } : {}) };
+}
+
+/**
+ * A tenant's home, found through the host's own config (`--config`, `$AIO_CONFIG`,
+ * `./aio.config.json`): `<tenants.dir>/<name>/aio.config.json`. `default` is the host's own.
+ */
+export function findTenant(name: string, argv: readonly string[], env: NodeJS.ProcessEnv = process.env): CliTenant | undefined {
+  if (name === '' || name === 'default') return undefined;
+  checkTenantName(name);
+  const { values } = parseArgs({ args: [...argv], allowPositionals: true, strict: false, options: { config: { type: 'string' }, 'env-file': { type: 'string' }, socket: { type: 'string' } } });
+  if (typeof values['env-file'] === 'string') throw new ConfigError(`--tenant ${name}: a tenant reads its own env file only (.env.live in its directory); drop --env-file`);
+  if (typeof values.socket === 'string') throw new ConfigError(`--tenant ${name}: a tenant's socket is in its directory; drop --socket`);
+  const { path, raw } = readConfigFile({ ...(typeof values.config === 'string' ? { path: values.config } : {}), env });
+  const s = tenantsSettings(raw, dirname(path));
+  if (!s) throw new ConfigError(`--tenant ${name}: ${path} has no \`tenants\` section (aio tenant add ${name})`);
+  const cfg = tenantConfigPath(s, name);
+  if (!existsSync(cfg)) throw new ConfigError(`--tenant ${name}: no tenant ${name} in ${s.dir} (aio tenant list)`);
+  return { name, path: cfg, local: s.local.includes(name) };
 }
 
 function config(a: CliArgs, extra: Partial<LoadOptions> = {}) {
@@ -221,7 +297,8 @@ function config(a: CliArgs, extra: Partial<LoadOptions> = {}) {
 
 /** The daemon's socket: --socket, $AIO_SOCKET, else the config's `socketPath`. */
 export function socketOf(a: CliArgs, env: NodeJS.ProcessEnv = process.env): string {
-  const s = str(a, 'socket') ?? env.AIO_SOCKET;
+  // A tenant's socket is its config's: $AIO_SOCKET is the host's.
+  const s = str(a, 'socket') ?? (cliTenant ? undefined : env.AIO_SOCKET);
   return s ? resolve(s) : config(a, { channels: false }).socketPath;
 }
 
@@ -273,6 +350,8 @@ async function serve(a: CliArgs): Promise<number> {
   const registries = await loadConfigModules(loadOptions(a));
   const c = config(a, registries);
   const tokenFile = str(a, 'token-file');
+  // The tenants of this host (docs/design/tenants): none without a `tenants` section, and then nothing changes (TN-5).
+  const tenants = new Tenants({ configPath: c.source!.path, registries, ...(testHooksFromEnv(process.env) ? { testHooks: true } : {}) });
   let gw: Gateway;
   try {
     // Test hooks only from the daemon's own environment, never from the config file (SE-6).
@@ -283,6 +362,9 @@ async function serve(a: CliArgs): Promise<number> {
       ...(tokenFile ? { tokenFile: resolve(tokenFile) } : {}),
       ...(testHooksFromEnv(process.env) ? { testHooks: true } : {}),
       logger: (level, msg) => console.error(`[aio] ${level}: ${msg}`),
+      // The default tenant first: its channels' accounts are claimed before any tenant's (TN-6).
+      claimAccounts: tenants.claimFor(''),
+      tenantFrames: tenants,
     });
   } catch (e) {
     // A bad operator token file is a configuration error, not "daemon not running".
@@ -306,23 +388,188 @@ async function serve(a: CliArgs): Promise<number> {
   if (presets.length) console.error(`[aio] presets: ${presets.join(', ')} (/preset <name> in a chat switches its session)`);
   console.error(`[aio] channels: ${c.channels.map((ch) => ch.type).join(', ') || 'none'}; owners: ${c.policy.owners.length}`);
   if (gw.console) console.error(`[aio] console API on ${gw.console.url} (login link: aio console-link)`);
-  await new Promise<void>((done) => {
+  const stopped = new Promise<void>((done) => {
     let stopping = false;
     const stop = (sig: string) => {
       if (stopping) process.exit(130);
       stopping = true;
       console.error(`[aio] ${sig}: stopping (again to force)`);
-      void gw.stop().finally(done);
+      // Every kernel at once, each bounded by its own stop (RS-8 per tenant).
+      void Promise.all([gw.stop(), tenants.stopAll()]).finally(done);
     };
     process.on('SIGINT', () => stop('SIGINT'));
     process.on('SIGTERM', () => stop('SIGTERM'));
   });
+  await tenants.attach(gw);
+  await stopped;
   return 0;
+}
+
+/** The host's own config file for `aio tenant` (`--config`, `$AIO_CONFIG`, `./aio.config.json`): it must exist. */
+function hostConfigFile(a: CliArgs): { path: string; raw: Record<string, unknown> } {
+  const { path, raw } = readConfigFile(str(a, 'config') ? { path: str(a, 'config')! } : {});
+  if (!existsSync(path)) throw new ConfigError(`no config file at ${path}: aio tenant needs the host's own config (--config or $AIO_CONFIG)`);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ConfigError(`${path}: not a JSON object`);
+  return { path, raw: raw as Record<string, unknown> };
+}
+
+/**
+ * The running daemon's `tenant.*` frames, or undefined when it does not run (then `aio tenant`
+ * edits files only). A token that does not open a socket that answers is "not authorized" (77),
+ * never "not running": the files of a live tenant are never edited behind its kernel.
+ */
+async function tenantClient(a: CliArgs): Promise<LocalClient | undefined> {
+  try {
+    return await hostClient(a);
+  } catch (e) {
+    if (e instanceof DaemonUnavailable) return undefined;
+    if (!(e instanceof TokenError)) throw e;
+    let probe: LocalClient;
+    try {
+      probe = await LocalClient.connect(socketOf(a));
+    } catch (c) {
+      if (c instanceof DaemonUnavailable) return undefined;
+      throw c;
+    }
+    probe.close();
+    throw new CommandError('unauthorized', `the daemon runs but its host token does not open it: ${e.message}`);
+  }
+}
+
+/**
+ * The host config with `"tenants": {}` added (the first `aio tenant add`), the rest as written:
+ * inserted before the closing brace, so its formatting stays; JSON.stringify only when that does not parse back.
+ */
+export function withTenantsSection(text: string, raw: Record<string, unknown>): string {
+  const end = text.lastIndexOf('}');
+  if (end >= 0) {
+    const head = text.slice(0, end).replace(/\s+$/, '');
+    const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? '  ';
+    const next = `${head}${head.endsWith('{') ? '' : ','}\n${indent}"tenants": {}\n${text.slice(end)}`;
+    try {
+      if (canonical(JSON.parse(next)) === canonical({ ...raw, tenants: {} })) return next;
+    } catch {
+      // not plain JSON after all: written whole below
+    }
+  }
+  return JSON.stringify({ ...raw, tenants: {} }, null, 2) + '\n';
+}
+
+/** Answer of a `tenant.*` frame, or undefined when the daemon answers it is too old for them. */
+async function tenantFrame<T>(client: LocalClient, call: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof CommandError && e.code === 'unsupported') return undefined;
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
+function tenantLine(t: TenantView): string {
+  const state = t.state === 'failed' ? `failed: ${t.reason ?? ''}` : t.state;
+  const name = t.name === '' ? 'default' : t.name;
+  return [name.padEnd(16), state.padEnd(10), `owners ${t.owners}`.padEnd(10), t.channels.join(', ') || 'no channels', t.local && t.name !== '' ? '(local)' : '', t.title !== undefined ? `"${t.title}"` : ''].filter(Boolean).join('  ');
+}
+
+/** `aio tenant add|list|stop|start|remove` (docs/design/tenants §3.1). */
+async function tenantCmd(a: CliArgs): Promise<number> {
+  const [op, name, ...extra] = a.rest;
+  if (extra.length) throw new ConfigError(`tenant ${op}: unexpected ${extra.join(' ')}`);
+  const need = () => {
+    if (!name) throw new ConfigError(`tenant ${op ?? ''}: give a tenant name`);
+    checkTenantName(name);
+    return name;
+  };
+  switch (op) {
+    case 'add': {
+      const n = need();
+      const host = hostConfigFile(a);
+      if (host.raw.tenants === undefined) {
+        // The first tenant: the host gets its `tenants` section (empty: the defaults). Written where a
+        // symlinked config points, with its mode and its formatting kept.
+        const real = realpathSync(host.path);
+        writeFileAtomic(real, withTenantsSection(readFileSync(real, 'utf8'), host.raw), statSync(real).mode & 0o7777);
+        console.error(`added "tenants": {} to ${host.path}`);
+      }
+      const s = tenantsSettings({ ...host.raw, tenants: host.raw.tenants ?? {} }, dirname(host.path))!;
+      const dir = createTenant(s, n, { ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}), owners: list(a, 'owner'), ...(str(a, 'machine') ? { machine: str(a, 'machine')! } : {}) });
+      console.log(`tenant ${n}: ${dir}`);
+      const client = await tenantClient(a);
+      const r = client ? await tenantFrame(client, () => client.tenantApply(n)) : undefined;
+      if (r) console.log(tenantLine(r.tenant));
+      else console.log(client ? 'the running daemon predates tenants: restart `aio serve` to start it' : 'it starts with `aio serve`');
+      console.error(`next: its bot in ${join(dir, 'aio.config.json')} (channels) with its secrets in ${join(dir, '.env.live')}, then \`aio tenant start ${n}\`; commands for it: aio --tenant ${n} <command>`);
+      return 0;
+    }
+    case 'list':
+    case undefined: {
+      const client = await tenantClient(a);
+      const r = client ? await tenantFrame(client, () => client.tenantList()) : undefined;
+      let tenants: TenantView[];
+      if (r) tenants = r.tenants;
+      else {
+        // The daemon does not run: what the files say.
+        const host = hostConfigFile(a);
+        const s = tenantsSettings(host.raw, dirname(host.path));
+        tenants = [{ name: '', state: 'stopped', local: true, ...fileView(host.path) }];
+        for (const n of s ? tenantNames(s) : []) {
+          const meta = readMeta(tenantDir(s!, n));
+          tenants.push({ name: n, ...(meta.title !== undefined ? { title: meta.title } : {}), state: 'stopped', local: s!.local.includes(n), ...fileView(tenantConfigPath(s!, n)) });
+        }
+      }
+      if (a.values.json) print({ tenants });
+      else for (const t of tenants) console.log(tenantLine(t));
+      return 0;
+    }
+    case 'stop':
+    case 'start': {
+      const n = need();
+      const client = await tenantClient(a);
+      const r = client ? await tenantFrame(client, () => (op === 'stop' ? client.tenantStop(n) : client.tenantApply(n))) : undefined;
+      if (r) {
+        console.log(tenantLine(r.tenant));
+        return r.tenant.state === 'failed' ? 1 : 0;
+      }
+      // The daemon does not run: only the mark it starts by.
+      const host = hostConfigFile(a);
+      const s = tenantsSettings(host.raw, dirname(host.path));
+      if (!s || !existsSync(tenantConfigPath(s, n))) throw new ConfigError(`no tenant ${n}`);
+      const dir = tenantDir(s, n);
+      const meta = readMeta(dir);
+      writeMeta(dir, { ...meta, stopped: op === 'stop' ? true : undefined });
+      console.log(`tenant ${n}: ${op === 'stop' ? 'will not start' : 'starts'} with \`aio serve\``);
+      return 0;
+    }
+    case 'remove': {
+      const n = need();
+      const purge = a.values.purge === true;
+      const client = await tenantClient(a);
+      let r = client ? await tenantFrame(client, () => client.tenantRemove(n, purge)) : undefined;
+      if (!r) {
+        if (client) throw new CommandError('unsupported', 'the running daemon predates tenants: stop it, or restart it, before removing a tenant');
+        const host = hostConfigFile(a);
+        const s = tenantsSettings(host.raw, dirname(host.path));
+        if (!s) throw new ConfigError(`no tenant ${n}: ${host.path} has no \`tenants\` section`);
+        const registry = new AccountRegistry(join(s.dir, ACCOUNTS_FILE));
+        // Refused before anything moves when its claims cannot be released (an unreadable registry, TN-6).
+        registry.claims();
+        r = removeTenantDir(s, n, purge);
+        // Its platform accounts are free again (TN-6).
+        registry.release(n);
+      }
+      console.log(r.removed === 'purged' ? `tenant ${n}: deleted` : `tenant ${n}: moved to ${r.to}`);
+      return 0;
+    }
+    default:
+      throw new ConfigError(`tenant: unknown ${JSON.stringify(op)} (add, list, stop, start, remove)`);
+  }
 }
 
 async function attach(a: CliArgs): Promise<number> {
   const c = config(a, { channels: false });
-  const client = await LocalClient.connect(str(a, 'socket') ?? process.env.AIO_SOCKET ?? c.socketPath);
+  const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
   await runAttach({
     client,
     sessionKey: str(a, 'session') ?? c.local.session,
@@ -344,7 +591,7 @@ async function input(a: CliArgs): Promise<number> {
   const sessionKey = str(a, 'session') ?? c.local.session;
   const limit = str(a, 'timeout');
   const timeoutMs = a.values.wait && limit !== undefined ? parseDuration(limit) : undefined;
-  const client = await LocalClient.connect(str(a, 'socket') ?? process.env.AIO_SOCKET ?? c.socketPath);
+  const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // --notify (WN-1): the wait first, on the input id this command chooses; no wait, no input.
@@ -444,7 +691,7 @@ async function watch(a: CliArgs): Promise<number> {
   const c = config(a, { channels: false });
   const [sub = 'list', ...tokens] = a.rest;
   const session = str(a, 'session');
-  const client = await LocalClient.connect(str(a, 'socket') ?? process.env.AIO_SOCKET ?? c.socketPath);
+  const client = await LocalClient.connect(str(a, 'socket') ?? (cliTenant ? undefined : process.env.AIO_SOCKET) ?? c.socketPath);
   try {
     switch (sub) {
       case 'add': {
@@ -1284,7 +1531,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, attach, tui, input, sessions, watch, wait: waitCmd, notify: notifyCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, sessions, watch, wait: waitCmd, notify: notifyCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
@@ -1292,7 +1539,7 @@ const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, attac
  */
 function kindCommand(a: CliArgs): ((a: CliArgs) => Promise<number>) | undefined {
   const run = builtinHarnesses.cliCommand(a.cmd);
-  return run ? () => run({ argv: a.rest, env: process.env }) : undefined;
+  return run ? () => run({ argv: a.rest, env: cliEnv() }) : undefined;
 }
 
 /**
@@ -1322,7 +1569,7 @@ async function moduleKindCommand(a: CliArgs): Promise<{ run?: (a: CliArgs) => Pr
     found = { instance: inst.name, run };
   }
   const run = found?.run;
-  return run ? { run: () => run({ argv: a.rest, env: process.env }) } : {};
+  return run ? { run: () => run({ argv: a.rest, env: cliEnv() }) } : {};
 }
 
 /** `argv` as CLI args for finding the config only (`--config`, `--env-file`), its other options left alone. */
@@ -1363,7 +1610,7 @@ async function runModuleCommand(name: string, c: ModuleCliCommand, argv: string[
   }
   const positionals = parsed.positionals.slice(1);
   const a: CliArgs = { cmd: name, values, rest: positionals };
-  return c.run({ options: values, positionals, env: process.env, socket: () => socketOf(a) });
+  return c.run({ options: values, positionals, env: cliEnv(), socket: () => socketOf(a) });
 }
 
 /**
@@ -1373,7 +1620,10 @@ async function runModuleCommand(name: string, c: ModuleCliCommand, argv: string[
  */
 async function configModuleCommand(name: string, argv: string[]): Promise<ModuleCliCommand | undefined> {
   let opts: LoadOptions = {};
-  try {
+  // TN-3: a tenant not in tenants.local has no module files of its own, so no commands of theirs.
+  if (cliTenant && !cliTenant.local) return undefined;
+  if (cliTenant) opts = { path: cliTenant.path, tenant: { name: cliTenant.name, local: true } };
+  else try {
     const { values } = parseArgs({ args: argv, allowPositionals: true, strict: false, options: { config: { type: 'string' }, 'env-file': { type: 'string' } } });
     opts = { ...(typeof values.config === 'string' ? { path: values.config } : {}), ...(typeof values['env-file'] === 'string' ? { envFile: values['env-file'] } : {}) };
   } catch {
@@ -1387,11 +1637,22 @@ async function configModuleCommand(name: string, argv: string[]): Promise<Module
   }
 }
 
-export async function main(argv: string[]): Promise<number> {
-  // A feature module's command parses its own options (the CLI's parser does not know them).
-  const name = commandName(argv);
+export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   // The executor's operations: everything after `exec` is its own (options too), handed over as is.
   if (argv[0] === 'exec') return handOver(argv.slice(1));
+  // `--tenant` (or $AIO_TENANT): every command, a module's too, against that tenant's home.
+  const taken = takeTenant(argv);
+  argv = taken.argv;
+  cliTenant = undefined;
+  const first = commandName(argv);
+  const hostOnly = first === 'serve' || first === 'tenant';
+  if (taken.tenant !== undefined && hostOnly && taken.tenant !== 'default')
+    throw new ConfigError(first === 'serve' ? 'aio serve runs the host with all its tenants; to serve one tenant directory alone: aio serve --config <tenant dir>/aio.config.json' : 'aio tenant acts on the host\'s tenants; drop --tenant');
+  // The help needs no tenant.
+  const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
+  if (wanted !== undefined) cliTenant = findTenant(wanted, argv, env);
+  // A feature module's command parses its own options (the CLI's parser does not know them).
+  const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');
   if (name !== undefined && !(name in COMMANDS) && name !== 'help' && name !== 'e2e' && !builtinHarnesses.cliCommand(name)) {
     const c = builtinModules.cliCommand(name)?.command ?? (await configModuleCommand(name, argv));

@@ -761,6 +761,43 @@ frames (`exec-wire.ts`) and `keyfile.ts` (`writePrivateFile`, `readPrivateFile`,
 `ensurePrivateDir`). The instance wrapper forwards `dispatch`. Nothing changes for a deployment
 without a `remote` instance.
 
+## Tenants: one host for several people
+
+A host can serve other people too, each with a home of their own (`docs/design/tenants/`,
+increment T1). The host's own config gets a section:
+
+```jsonc
+"tenants": {
+  "dir": "tenants",     // default <dataDir>/tenants (relative: to this config file)
+  "local": ["alice"]    // tenants trusted like the operator (default none)
+}
+```
+
+`aio tenant add carol [--title T] [--owner lark-bot:ou_… …] [--machine laptop]` makes
+`<dir>/carol/` (0700): `aio.config.json` with `"dataDir": "."`, a `remote` harness on carol's own
+machine and her owners, and an empty `.env.live` (0600); it adds an empty `tenants` section to the
+host's config if there is none, and starts carol at once when the daemon runs. Put carol's bot in
+her `aio.config.json` and its secret in her `.env.live`, then `aio tenant start carol`. Every other
+command takes `--tenant carol` (or `AIO_TENANT=carol`): `aio --tenant carol sessions` reaches
+carol's socket with carol's token. `aio tenant list [--json]`, `stop`, `start`, `remove [--purge]`.
+
+`aio serve` starts the host's own kernel exactly as before, then one kernel per tenant directory,
+in name order, in the same process; a tenant that fails is `failed: <reason>` in the list and the
+others run. Without a `tenants` section nothing changes. A tenant not in `tenants.local` runs no
+code of its own on the host: its config may not name module files, host paths, the console, channel
+types that spawn or listen (`bridge`, `provider`, `http-webhook`, `persona`), harness kinds that run
+on the host, or modules that are not `tenantSafe`; its `"env:NAME"` values come from its own
+`.env.live` only, never the process environment. One Lark app (or mailbox) belongs to one tenant:
+the first to run it keeps it. Its machines (executors) come with increment T2; until then only a
+tenant in `tenants.local` runs turns. Protocol: `docs/HOSTS.md` §4.15; invariants TN-1, TN-3 to TN-6.
+
+For embedders (additive): `ChannelModule.tenantSafe`, `ChannelModule.platformAccount`,
+`HarnessModule.tenantSafe`, `ModuleManifest.tenantSafe`, `ChannelResolveContext.tenant`,
+`ModuleResolveContext.tenant`; in the kernel `LoadOptions.tenant`, `ResolveContext.tenant`,
+`ConfigStoreOptions.tenant`, `GatewayOptions.claimAccounts` and `tenantFrames`, `tenantRefusals`,
+`tenantsSettings`, `tenantEnv`, `Config.tenant` and `Config.tenants`; this package exports the
+supervisor (`Tenants`) and `AccountRegistry`.
+
 ## North projections: sessions as ACP agents and AG-UI streams (core-slimming G9)
 
 Off unless configured. Two built-in feature modules let a standard front end open any session:
@@ -889,6 +926,8 @@ aio backend list | key <id> [--read] | rotate <id> [--read] | revoke <id> [--rea
                                                               (backends and their keys; a key is printed once, on stdout;
                                                                --read: the backend's read key, which only observes)
 aio console-link                                              (one-time console login URL)
+aio tenant add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>] | list [--json] | stop <name> | start <name> | remove <name> [--purge]
+aio --tenant <name> <command …>                               (or $AIO_TENANT: any command against that tenant's home)
 aio acp --client <name> [--token-file <path>] [--session <key>]   (module acp-server: ACP on stdio, for an editor or t3code)
 aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
                                                               (the executor, on a machine that runs harnesses for a host

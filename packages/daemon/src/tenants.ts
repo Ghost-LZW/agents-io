@@ -1,0 +1,585 @@
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import {
+  ConfigError,
+  TENANT_NAME,
+  canonical,
+  readConfigFile,
+  tenantsSettings,
+  type GatewayOptions,
+  type LogFn,
+  type Outcome,
+  type Registries,
+  type TenantContext,
+  type TenantFrames,
+  type TenantsSettings,
+} from '@agents-io/kernel';
+import type { HostRequestFrame, TenantApplyResult, TenantListResult, TenantRemoveResult, TenantView } from '@agents-io/protocol';
+import { DEFAULT_REMOTE_TARGET } from './bundle.js';
+import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
+
+/*
+ * Tenants (docs/design/tenants, increment T1): one agents-io host serving several people. Each
+ * tenant is a complete agents-io home in `<tenants.dir>/<name>/` run as a kernel (`Gateway`) of its
+ * own inside the one daemon process; the default tenant is the host's own home, exactly as without
+ * tenants (TN-5). The supervisor here starts, stops and lists the tenants' kernels, answers the
+ * `tenant.*` host frames on the default tenant's socket, and keeps the account registry (TN-6).
+ * The kernel knows almost nothing of tenants: isolation is separate objects (TN-1), and what a
+ * tenant's config may say is TN-3 (`ResolveContext.tenant`, `tenantRefusals`).
+ */
+
+/** A tenant directory's config file. */
+export const TENANT_CONFIG = 'aio.config.json';
+/** The operator's notes on a tenant (`title`, `stopped`): read by the supervisor and `aio tenant`, never by the tenant's kernel. */
+export const TENANT_META = 'tenant.json';
+/** The account registry, in the tenants directory (TN-6). */
+export const ACCOUNTS_FILE = 'accounts.json';
+/** Where `aio tenant remove` moves a tenant's directory (not a tenant name, so never listed). */
+export const REMOVED_DIR = '.removed';
+/** The longest socket path (`sun_path` is 104 bytes on macOS, 108 on Linux, with its NUL). */
+const MAX_SOCKET_PATH = 103;
+
+/** What `tenant.json` holds. */
+export interface TenantMeta {
+  title?: string;
+  /** `aio tenant stop`: not started until `aio tenant start` (also across daemon restarts). */
+  stopped?: boolean;
+}
+
+/** A tenant's name is valid and not the default tenant's. */
+export function checkTenantName(name: string): void {
+  if (name === 'default') throw new ConfigError('tenant name "default" is the host\'s own (no --tenant)');
+  if (!TENANT_NAME.test(name)) throw new ConfigError(`not a tenant name: lower-case letters, digits and '-', starting with a letter or digit, at most 32`);
+}
+
+export const tenantDir = (s: TenantsSettings, name: string) => join(s.dir, name);
+export const tenantConfigPath = (s: TenantsSettings, name: string) => join(tenantDir(s, name), TENANT_CONFIG);
+
+/** The tenants in `s.dir`, in name order: every directory with a tenant's name and a config file. */
+export function tenantNames(s: TenantsSettings): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(s.dir);
+  } catch {
+    return [];
+  }
+  return entries.filter((n) => TENANT_NAME.test(n) && n !== 'default' && existsSync(join(s.dir, n, TENANT_CONFIG))).sort();
+}
+
+export function readMeta(dir: string): TenantMeta {
+  try {
+    const v = JSON.parse(readFileSync(join(dir, TENANT_META), 'utf8')) as unknown;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const m = v as Record<string, unknown>;
+    return { ...(typeof m.title === 'string' ? { title: m.title } : {}), ...(m.stopped === true ? { stopped: true } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+export function writeMeta(dir: string, meta: TenantMeta): void {
+  writeFileAtomic(join(dir, TENANT_META), JSON.stringify(meta, null, 2) + '\n');
+}
+
+/** Write via a temp file in the same directory, fsync, rename; the file ends up `mode` (0600 by default). */
+export function writeFileAtomic(path: string, text: string, mode = 0o600): void {
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    writeSync(fd, text);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    chmodSync(tmp, mode);
+    renameSync(tmp, path);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // already gone
+    }
+    throw e;
+  }
+}
+
+/** What `aio tenant add` writes. */
+export interface NewTenant {
+  title?: string;
+  /** `policy.owners` (`<channel>:<id>`). */
+  owners?: string[];
+  /** The machine its first harness runs on (`harnesses.main`, kind `remote`; default `laptop`). */
+  machine?: string;
+}
+
+/** The config `aio tenant add` writes: its data in its directory, a harness on its own machine (`remote`), its owners. */
+export function newTenantConfig(o: NewTenant): Record<string, unknown> {
+  return {
+    dataDir: '.',
+    harnesses: { main: { use: 'remote', machine: o.machine ?? 'laptop', target: DEFAULT_REMOTE_TARGET } },
+    ...(o.owners?.length ? { policy: { owners: [...o.owners] } } : {}),
+  };
+}
+
+/**
+ * Make a tenant's directory (0700): its config (`newTenantConfig`, 0600), an empty `.env.live`
+ * (0600: the only env its `"env:NAME"` reads, TN-3) and `tenant.json` with its title. The config is
+ * resolved first, as the tenant's kernel will read it; nothing is written when it does not resolve.
+ */
+export function createTenant(s: TenantsSettings, name: string, o: NewTenant = {}): string {
+  checkTenantName(name);
+  const dir = tenantDir(s, name);
+  if (existsSync(dir)) throw new ConfigError(`tenant ${name} exists (${dir})`);
+  const socket = join(dir, 'run', 'aio.sock');
+  if (Buffer.byteLength(socket) > MAX_SOCKET_PATH) throw new ConfigError(`tenant ${name}: its socket path would be ${Buffer.byteLength(socket)} bytes, over ${MAX_SOCKET_PATH}; use a shorter name or a shorter tenants.dir`);
+  const raw = newTenantConfig(o);
+  mkdirSync(s.dir, { recursive: true, mode: 0o700 });
+  mkdirSync(dir, { mode: 0o700 });
+  try {
+    writeFileAtomic(join(dir, TENANT_CONFIG), JSON.stringify(raw, null, 2) + '\n');
+    // Checked as its kernel will read it (TN-3 and all), before anything else is written.
+    loadConfig({ path: join(dir, TENANT_CONFIG), tenant: { name, local: s.local.includes(name) }, channels: false });
+    writeFileAtomic(join(dir, '.env.live'), '');
+    if (o.title !== undefined) writeMeta(dir, { title: o.title });
+  } catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+  return dir;
+}
+
+/** `aio tenant remove`: move the directory to `<dir>/.removed/<name>-<time>/`, or (`purge`) delete it. */
+export function removeTenantDir(s: TenantsSettings, name: string, purge: boolean, now = new Date()): TenantRemoveResult {
+  checkTenantName(name);
+  const dir = tenantDir(s, name);
+  if (!existsSync(join(dir, TENANT_CONFIG))) throw new ConfigError(`no tenant ${name} in ${s.dir}`);
+  if (purge) {
+    rmSync(dir, { recursive: true, force: true });
+    return { name, removed: 'purged' };
+  }
+  const removed = join(s.dir, REMOVED_DIR);
+  mkdirSync(removed, { recursive: true, mode: 0o700 });
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  let to = join(removed, `${name}-${stamp}`);
+  for (let i = 2; existsSync(to); i++) to = join(removed, `${name}-${stamp}-${i}`);
+  renameSync(dir, to);
+  return { name, removed: 'moved', to };
+}
+
+/** One claim of the account registry: a platform account (`ChannelModule.platformAccount`) of a channel type, and its holder (`""`: the default tenant). */
+export interface AccountClaim {
+  type: string;
+  account: string;
+  tenant: string;
+}
+
+/** The answer a channel gets when another tenant holds its platform account (TN-6). */
+export const ACCOUNT_HELD = 'account held by another tenant';
+/** The answer while `accounts.json` does not read: every claim is refused until it is fixed (TN-6). */
+export const ACCOUNT_UNKNOWN = `account registry unreadable (${ACCOUNTS_FILE} in the tenants directory)`;
+
+/**
+ * TN-6: one platform account (a Lark app, a mailbox) belongs to one tenant, and its first holder
+ * keeps it. `accounts.json` (0600) in the tenants directory; the supervisor is its only writer.
+ */
+export class AccountRegistry {
+  constructor(readonly file: string) {}
+
+  /**
+   * Every claim, in a stable order; none while the file does not exist. A file that does not read
+   * as the registry throws (`ConfigError`): the claims in it are never dropped by a rewrite.
+   */
+  claims(): AccountClaim[] {
+    let text: string;
+    try {
+      text = readFileSync(this.file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new ConfigError(`account registry ${this.file} unreadable: ${(e as Error).message}`);
+    }
+    let v: unknown;
+    try {
+      v = JSON.parse(text);
+    } catch (e) {
+      throw new ConfigError(`account registry ${this.file} unreadable: ${(e as Error).message}`);
+    }
+    const accounts = v && typeof v === 'object' && !Array.isArray(v) ? (v as { accounts?: unknown }).accounts : undefined;
+    const ok = (x: unknown): x is AccountClaim => !!x && typeof x === 'object' && typeof (x as AccountClaim).type === 'string' && typeof (x as AccountClaim).account === 'string' && typeof (x as AccountClaim).tenant === 'string';
+    if (!Array.isArray(accounts) || !accounts.every(ok)) throw new ConfigError(`account registry ${this.file} unreadable: not {"accounts": [{type, account, tenant}…]}`);
+    return accounts;
+  }
+
+  /**
+   * `tenant` runs these channels' accounts now (in config order; undefined: a channel that claims
+   * none): per channel, undefined (held by `tenant` now) or `ACCOUNT_HELD`. The tenant's claims
+   * not in the list are released (it removed those channels).
+   */
+  claim(tenant: string, accounts: ReadonlyArray<{ type: string; account: string } | undefined>): (string | undefined)[] {
+    let all: AccountClaim[];
+    try {
+      all = this.claims();
+    } catch {
+      // Unreadable: nobody's claims are known, so no channel that claims an account starts, and nothing is rewritten.
+      return accounts.map((a) => (a ? ACCOUNT_UNKNOWN : undefined));
+    }
+    const key = (c: { type: string; account: string }) => `${c.type}\0${c.account}`;
+    const others = new Map(all.filter((c) => c.tenant !== tenant).map((c) => [key(c), c]));
+    const mine = new Map<string, AccountClaim>();
+    const answers = accounts.map((a) => {
+      if (!a) return undefined;
+      if (others.has(key(a))) return ACCOUNT_HELD;
+      mine.set(key(a), { type: a.type, account: a.account, tenant });
+      return undefined;
+    });
+    this.write([...others.values(), ...mine.values()], all);
+    return answers;
+  }
+
+  /** `tenant` is removed: its claims go. */
+  release(tenant: string): void {
+    const all = this.claims();
+    this.write(
+      all.filter((c) => c.tenant !== tenant),
+      all,
+    );
+  }
+
+  private write(next: AccountClaim[], before: AccountClaim[]): void {
+    const sorted = [...next].sort((a, b) => (a.type === b.type ? (a.account < b.account ? -1 : 1) : a.type < b.type ? -1 : 1));
+    if (canonical(sorted) === canonical([...before].sort((a, b) => (a.type === b.type ? (a.account < b.account ? -1 : 1) : a.type < b.type ? -1 : 1))) && existsSync(this.file)) return;
+    writeFileAtomic(this.file, JSON.stringify({ v: 1, accounts: sorted }, null, 2) + '\n');
+  }
+}
+
+/** A tenant's config resolved for its kernel (`Tenants.prepare`). */
+interface Prepared {
+  config: Config;
+  registries: Partial<Awaited<ReturnType<typeof loadConfigModules>>>;
+  shape: string;
+}
+
+/** A tenant's kernel as the supervisor holds it. */
+interface Kernel {
+  name: string;
+  state: 'running' | 'stopped' | 'failed';
+  reason?: string;
+  gw?: Gateway;
+  /** Its config as written, without `channels`, when it started: another one restarts it (`tenant.apply`). */
+  shape?: string;
+}
+
+export interface TenantsOptions {
+  /** The host's own config file (the default tenant's): the `tenants` section is read from it again on each `tenant.*` frame. */
+  configPath: string;
+  /** The default tenant's registries (`loadConfigModules`): a tenant in `tenants.local` gets its own the same way. */
+  registries?: Partial<Registries>;
+  /** Log lines of the supervisor (`[aio] …`) and its kernels (`[aio <name>] …`): stderr by default. */
+  print?: (line: string) => void;
+  testHooks?: boolean;
+  /** Start one kernel (default `Gateway.start`; tests). */
+  start?: (o: GatewayOptions) => Promise<Gateway>;
+}
+
+/**
+ * The tenants of one host (docs/design/tenants §2.2, §4.7): the default tenant's gateway is the
+ * daemon's as before; each tenant directory gets a kernel of its own, started in name order after
+ * it. One that fails to resolve or start is `failed: <reason>` and the others run (TN-4).
+ */
+export class Tenants implements TenantFrames {
+  private settings: TenantsSettings | undefined;
+  private registry: AccountRegistry | undefined;
+  private readonly kernels = new Map<string, Kernel>();
+  private host: Gateway | undefined;
+  /** `tenant.*` one at a time. */
+  private queue: Promise<unknown> = Promise.resolve();
+  private stopping = false;
+  /** The last `tenants` section seen: kernels still running after it went from the host config can still be listed, stopped and removed. */
+  private known: TenantsSettings | undefined;
+
+  constructor(private readonly o: TenantsOptions) {
+    this.refresh();
+  }
+
+  private print(line: string): void {
+    (this.o.print ?? ((l: string) => console.error(l)))(line);
+  }
+
+  /** Read `tenants` from the host's config file again; the account registry exists from the first time it is there. */
+  private refresh(): void {
+    let next: TenantsSettings | undefined;
+    try {
+      const { path, raw } = readConfigFile({ path: this.o.configPath });
+      next = tenantsSettings(raw, dirname(path));
+    } catch {
+      next = this.settings;
+    }
+    const first = next !== undefined && this.registry === undefined;
+    this.settings = next;
+    if (next) this.known = next;
+    if (!next) return;
+    if (first || this.registry?.file !== join(next.dir, ACCOUNTS_FILE)) {
+      mkdirSync(next.dir, { recursive: true, mode: 0o700 });
+      this.registry = new AccountRegistry(join(next.dir, ACCOUNTS_FILE));
+      // Turned on while the host ran: its own channels' accounts are claimed before any tenant's (§7).
+      if (this.host) this.registry.claim('', accountsOf(this.host, this.host.config.channels));
+    }
+  }
+
+  /** The host serves tenants (its config has a `tenants` section). */
+  enabled(): boolean {
+    return this.settings !== undefined;
+  }
+
+  /** `GatewayOptions.claimAccounts` of one tenant's kernel (`""`: the default tenant's); claims nothing while the host has no tenants (TN-5). */
+  claimFor(tenant: string): NonNullable<GatewayOptions['claimAccounts']> {
+    return (accounts) => (this.registry ? this.registry.claim(tenant, accounts) : accounts.map(() => undefined));
+  }
+
+  /** `tenant.*` work and the start at boot, one at a time (none sees a kernel half started). */
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const p = this.queue.then(run);
+    this.queue = p.catch(() => undefined);
+    return p;
+  }
+
+  /**
+   * The default tenant's gateway is running: start every tenant not stopped, in name order. Its
+   * socket already answers, so this runs in the `tenant.*` queue: an `aio tenant start` sent now
+   * waits for it and finds the kernel running, never starts a second one.
+   */
+  attach(host: Gateway): Promise<void> {
+    this.host = host;
+    return this.enqueue(() => this.attachNow());
+  }
+
+  private async attachNow(): Promise<void> {
+    const s = this.settings;
+    if (!s) return;
+    for (const name of tenantNames(s)) {
+      if (this.stopping) break;
+      if (readMeta(tenantDir(s, name)).stopped) this.kernels.set(name, { name, state: 'stopped' });
+      else await this.startKernel(name);
+      // Stopped (SIGTERM) while it started: it stops too.
+      if (this.stopping) await this.stopKernel(name);
+    }
+    const states = [...this.kernels.values()].map((k) => `${k.name} ${k.state}${k.reason ? ` (${k.reason})` : ''}`);
+    this.print(`[aio] tenants: ${states.join(', ') || 'none'} (${s.dir})`);
+  }
+
+  private tenantOf(name: string): TenantContext {
+    return { name, local: this.settings?.local.includes(name) === true };
+  }
+
+  /** A tenant's config resolved as its kernel will run it (throws `ConfigError` when it does not resolve). */
+  private async prepare(name: string): Promise<Prepared> {
+    const s = this.settings!;
+    const tenant = this.tenantOf(name);
+    const path = tenantConfigPath(s, name);
+    if (!existsSync(path)) throw new ConfigError(`no tenant ${name} (${path} is missing)`);
+    const shape = shapeOf(readConfigFile({ path }).raw);
+    // TN-3: a tenant not trusted like the operator gets the built-in modules only; one in tenants.local imports its config's like the host does.
+    const registries = tenant.local ? await loadConfigModules({ path, tenant }) : {};
+    const config: Config = loadConfig({ path, tenant, ...registries });
+    // The supervisor sets a tenant's console: none of its own (the tenants' console is increment T3); channels apply live (`tenant.apply`).
+    config.console = { ...config.console, enabled: false, liveChannels: true };
+    return { config, registries, shape };
+  }
+
+  private async startKernel(name: string, prepared?: Prepared): Promise<Kernel> {
+    const log: LogFn = (level, msg) => this.print(`[aio ${name}] ${level}: ${msg}`);
+    let k: Kernel;
+    try {
+      const { config, registries, shape } = prepared ?? (await this.prepare(name));
+      for (const w of config.warnings ?? []) log('warn', w);
+      const start = this.o.start ?? ((o: GatewayOptions) => Gateway.start(o));
+      const gw = await start({
+        config,
+        ...registries,
+        console: false,
+        logger: log,
+        claimAccounts: this.claimFor(name),
+        ...(this.o.testHooks ? { testHooks: true } : {}),
+      });
+      k = { name, state: 'running', gw, shape };
+      log('info', `serving on ${config.socketPath}; channels: ${config.channels.map((c) => c.type).join(', ') || 'none'}; owners: ${config.policy.owners.length}`);
+    } catch (e) {
+      k = { name, state: 'failed', reason: (e as Error).message };
+      log('error', `not started: ${k.reason}`);
+    }
+    this.kernels.set(name, k);
+    return k;
+  }
+
+  private async stopKernel(name: string): Promise<void> {
+    const k = this.kernels.get(name);
+    if (k?.gw) await k.gw.stop().catch((e: Error) => this.print(`[aio ${name}] error: stop: ${e.message}`));
+    this.kernels.set(name, { name, state: 'stopped' });
+  }
+
+  /** Every tenant's kernel (SIGTERM; in parallel, each bounded by its own stop, RS-8). */
+  async stopAll(): Promise<void> {
+    this.stopping = true;
+    await this.queue.catch(() => undefined);
+    await Promise.all([...this.kernels.keys()].map((n) => this.stopKernel(n)));
+  }
+
+  /** A tenant's kernel, when it runs (tests, embedding). */
+  gateway(name: string): Gateway | undefined {
+    return this.kernels.get(name)?.gw;
+  }
+
+  /** `tenant.list`: the default tenant, then each tenant directory (and each kernel still running after the `tenants` section went). */
+  list(): TenantView[] {
+    const out: TenantView[] = [];
+    if (this.host) out.push(viewOf('', this.host, { local: true }));
+    const s = this.settings ?? this.known;
+    if (!s) return out;
+    const running = [...this.kernels.values()].filter((k) => k.gw).map((k) => k.name);
+    const names = new Set(this.settings ? [...tenantNames(s), ...this.kernels.keys()] : running);
+    for (const name of [...names].sort()) {
+      const k = this.kernels.get(name);
+      const meta = readMeta(tenantDir(s, name));
+      const local = s.local.includes(name);
+      if (k?.gw) out.push(viewOf(name, k.gw, { local, ...(meta.title !== undefined ? { title: meta.title } : {}) }));
+      else out.push({ name, ...(meta.title !== undefined ? { title: meta.title } : {}), state: k?.state ?? 'stopped', ...(k?.reason ? { reason: k.reason } : {}), local, ...fileView(tenantConfigPath(s, name)) });
+    }
+    return out;
+  }
+
+  /**
+   * `tenant.apply`: start a tenant (a new one, a stopped or failed one), restart one whose config
+   * changed beyond its channels, else apply its channels live (CF-2: only those restart).
+   */
+  async apply(name: string): Promise<TenantApplyResult> {
+    if (this.stopping) throw new ConfigError('the daemon is stopping');
+    const s = this.need(name);
+    const dir = tenantDir(s, name);
+    if (!existsSync(join(dir, TENANT_CONFIG))) throw new ConfigError(`no tenant ${name} in ${s.dir}`);
+    const meta = readMeta(dir);
+    if (meta.stopped) writeMeta(dir, { ...meta, stopped: undefined });
+    const k = this.kernels.get(name);
+    if (!k?.gw) return { tenant: this.viewOfKernel(await this.startKernel(name)), action: 'started' };
+    // A running tenant: the file is resolved first; one that does not resolve leaves its kernel as it runs.
+    let next: Prepared;
+    try {
+      next = await this.prepare(name);
+    } catch (e) {
+      throw new ConfigError(`tenant ${name}: not applied, it runs as before: ${(e as Error).message}`);
+    }
+    // The trust it runs with changed (tenants.local), or more than its channels: a restart of this tenant only.
+    if (next.shape !== k.shape || k.gw.config.tenant?.local !== this.tenantOf(name).local) {
+      await this.stopKernel(name);
+      return { tenant: this.viewOfKernel(await this.startKernel(name, next)), action: 'restarted' };
+    }
+    const r = await k.gw.applyChannels();
+    if (!r) throw new ConfigError(`tenant ${name}: its channels were not applied (the daemon log says why); it runs as before`);
+    return { tenant: this.viewOfKernel(k), action: r.channels.started.length || r.channels.stopped.length || r.channels.failed?.length ? 'channels' : 'unchanged' };
+  }
+
+  /** `tenant.stop`: stop its kernel; it stays stopped (`tenant.json`) until `tenant.apply`. */
+  async stop(name: string): Promise<TenantApplyResult> {
+    const s = this.need(name, true);
+    const dir = tenantDir(s, name);
+    if (!existsSync(join(dir, TENANT_CONFIG))) throw new ConfigError(`no tenant ${name} in ${s.dir}`);
+    writeMeta(dir, { ...readMeta(dir), stopped: true });
+    const was = this.kernels.get(name)?.state;
+    await this.stopKernel(name);
+    return { tenant: this.viewOfKernel(this.kernels.get(name)!), action: was === 'running' ? 'stopped' : 'unchanged' };
+  }
+
+  /** `tenant.remove`: stop it, release its accounts (TN-6), move (or purge) its directory. */
+  async remove(name: string, purge: boolean): Promise<TenantRemoveResult> {
+    const s = this.need(name, true);
+    // Its claims must be releasable before anything goes (an unreadable registry refuses here, TN-6).
+    this.registry?.claims();
+    await this.stopKernel(name);
+    const r = removeTenantDir(s, name, purge);
+    this.kernels.delete(name);
+    this.registry?.release(name);
+    return r;
+  }
+
+  /** The `tenants` section for acting on `name`; `running`: also when the section went while its kernel runs (stop, remove). */
+  private need(name: string, running = false): TenantsSettings {
+    checkTenantName(name);
+    this.refresh();
+    if (this.settings) return this.settings;
+    if (running && this.known && this.kernels.get(name)?.gw) return this.known;
+    throw new ConfigError(`this host serves no tenants: its config has no \`tenants\` section`);
+  }
+
+  private viewOfKernel(k: Kernel): TenantView {
+    const s = (this.settings ?? this.known)!;
+    const meta = readMeta(tenantDir(s, k.name));
+    const local = s.local.includes(k.name);
+    const title = meta.title !== undefined ? { title: meta.title } : {};
+    if (k.gw) return viewOf(k.name, k.gw, { local, ...title });
+    return { name: k.name, ...title, state: k.state, ...(k.reason ? { reason: k.reason } : {}), local, ...fileView(tenantConfigPath(s, k.name)) };
+  }
+
+  /** The `tenant.*` host frames (the default tenant's host token; HOSTS.md §4.15). */
+  handle(f: Extract<HostRequestFrame, { type: 'tenant.list' | 'tenant.apply' | 'tenant.stop' | 'tenant.remove' }>): Promise<Outcome> {
+    const run = async (): Promise<Outcome> => {
+      try {
+        switch (f.type) {
+          case 'tenant.list':
+            this.refresh();
+            return { ok: true, value: { tenants: this.list() } satisfies TenantListResult };
+          case 'tenant.apply':
+            return { ok: true, value: await this.apply(f.name) };
+          case 'tenant.stop':
+            return { ok: true, value: await this.stop(f.name) };
+          case 'tenant.remove':
+            return { ok: true, value: await this.remove(f.name, f.purge === true) };
+        }
+      } catch (e) {
+        if (e instanceof ConfigError) return { ok: false, code: 'invalid', message: e.message };
+        throw e;
+      }
+    };
+    // Shutting down: nothing starts any more (one queued before the signal is stopped by `stopAll`).
+    if (this.stopping && f.type !== 'tenant.list') return Promise.resolve({ ok: false, code: 'stopping', message: 'the daemon is stopping' });
+    return this.enqueue(run);
+  }
+}
+
+/** The platform accounts of a gateway's channels (`ChannelModule.platformAccount`), for the registry. */
+function accountsOf(gw: Gateway, channels: Config['channels']): ({ type: string; account: string } | undefined)[] {
+  return channels.map((ch) => {
+    const account = gw.channelRegistry.get(ch.type)?.platformAccount?.(ch);
+    return account !== undefined ? { type: ch.type, account } : undefined;
+  });
+}
+
+/** A config as written without `channels`: what a live apply cannot change. */
+function shapeOf(raw: unknown): string {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return canonical(raw);
+  const { channels: _c, ...rest } = raw as Record<string, unknown>;
+  return canonical(rest);
+}
+
+function viewOf(name: string, gw: Gateway, o: { local: boolean; title?: string }): TenantView {
+  const refused = gw.refusedAccounts();
+  const running = gw.config.channels.map((c) => `${c.type} (${c.account})`).filter((c) => !refused.has(c));
+  return {
+    name,
+    ...(o.title !== undefined ? { title: o.title } : {}),
+    state: 'running',
+    local: o.local,
+    owners: gw.config.policy.owners.length,
+    channels: [...running, ...[...refused].map(([ch, why]) => `${ch}: ${why}`)],
+  };
+}
+
+/** Owners and channels of a tenant that does not run, from its file as written. */
+export function fileView(path: string): { owners: number; channels: string[] } {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { policy?: { owners?: unknown }; channels?: unknown };
+    const owners = Array.isArray(raw.policy?.owners) ? raw.policy.owners.length : 0;
+    const channels = Array.isArray(raw.channels) ? raw.channels.map((c: { type?: unknown; account?: unknown }) => `${String(c?.type)} (${typeof c?.account === 'string' ? c.account : 'default'})`) : [];
+    return { owners, channels };
+  } catch {
+    return { owners: 0, channels: [] };
+  }
+}

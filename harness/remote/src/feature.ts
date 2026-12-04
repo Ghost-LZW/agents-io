@@ -105,12 +105,19 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   kind: 'feature',
   needs: ['kernel:db', 'kernel:owner', 'kernel:ownerRoute', 'kernel:send', 'kernel:channelFor'],
   admin: { routes: consoleRoutes },
+  // A tenant's machines join the host's shared executor listener (docs/design/tenants §4.4): the host sets `listen` and `publicUrl`.
+  tenantSafe: true,
   config: {
     section: 'executors',
     schema: Keys,
     defaultEnabled: false,
-    resolve: (raw) => {
+    resolve: (raw, ctx) => {
       const s = (raw ?? {}) as Omit<ExecutorsSection, 'enabled'>;
+      if (ctx.tenant && !ctx.tenant.local) {
+        // TN-3: the listener is the host's. Until the shared one serves tenants (tenants increment T2), a tenant's would be a listener of its own.
+        for (const k of ['listen', 'publicUrl'] as const) if (s[k] !== undefined) ctx.fail(`${ctx.where}.${k}: the host sets a tenant's executor listener (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
+        ctx.fail(`${ctx.where}: a tenant's machines join the host's shared executor listener, which does not serve tenants yet (docs/design/tenants increment T2); until then only a tenant in tenants.local turns executors on`);
+      }
       return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}) };
     },
   },
