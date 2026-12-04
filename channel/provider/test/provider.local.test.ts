@@ -498,6 +498,10 @@ process.stdout.write(JSON.stringify({ type: 'state', cursor: 'safe-cursor-1', st
       const runPromise = adapter.start(ctx);
       await waitFor(() => emitted.length >= 1);
       await waitFor(() => logs.some((l) => l.msg.includes('debug leak check:')));
+      // The state line comes after the inbound one and its cursor is committed when the run ends:
+      // closing before that would leave nothing to check. Wait until it is on disk (main file or WAL).
+      const persisted = () => ['provider.db', 'provider.db-wal'].map((f) => join(stateDir, f)).filter((f) => existsSync(f)).map((f) => readFileSync(f).toString('utf8')).join('');
+      await waitFor(() => persisted().includes('safe-cursor-1'));
       await adapter.close();
       await runPromise;
 
