@@ -31,6 +31,15 @@ import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
  * bindings, `wss://` with a pinned certificate (plain `wss://` works through Node's own TLS).
  */
 
+/**
+ * TCP keepalive on the upgraded connection. Under bun's `ws` layer the `upgrade` response has no
+ * socket (docs/design/executor-packaging §3 #4): then nothing, the link's own pings still find a
+ * dead connection.
+ */
+export function keepAlive(res: { socket?: { setKeepAlive(enable: boolean, delayMs: number): unknown } | null }): void {
+  res.socket?.setKeepAlive(true, 15_000);
+}
+
 export interface DialerOptions {
   url: string;
   /** The machine token, or how to read it (at every dial). */
@@ -140,7 +149,7 @@ export class Dialer {
       close: (code, reason) => ws.close(code, reason),
     };
 
-    ws.on('upgrade', (res) => res.socket.setKeepAlive(true, 15_000));
+    ws.on('upgrade', keepAlive);
     ws.on('unexpected-response', (_req, res) => {
       refused = res.statusCode;
       res.resume();

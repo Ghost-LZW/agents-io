@@ -1,8 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { delimiter, dirname, join } from 'node:path';
+import { accessSync, constants } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, HarnessTakeover, HarnessTakeoverArgs } from '@agents-io/protocol';
 import { blobResolvers } from './media.js';
 import { AsyncQueue } from './queue.js';
@@ -103,9 +102,25 @@ export function findOnPath(bin: string, path = process.env.PATH ?? ''): string |
   return undefined;
 }
 
+/**
+ * Whether the SDK takes `path` for a script to start with a JavaScript runtime rather than a
+ * program to run (its own test: these endings). It then picks bun when it runs under bun, as in the
+ * executor's single-file build, where no bun is installed; the adapter asks for Node instead.
+ */
+export function isScriptPath(path: string): boolean {
+  return /\.(m?js|jsx|tsx?)$/.test(path);
+}
+
+/**
+ * The Claude Agent SDK version this package is built with: the exact version `package.json` pins.
+ * Baked in, not read from `node_modules` at run time: a single-file build of the executor
+ * (docs/design/executor-packaging §3 #2) has no `node_modules`. `test/sdk-version.local.test.ts`
+ * fails when it and the pin (or the installed SDK) differ: bump all three together.
+ */
+export const CLAUDE_AGENT_SDK_VERSION = '0.3.291';
+
 export function readSdkVersion(): string {
-  const entry = createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk');
-  return (JSON.parse(readFileSync(join(dirname(entry), 'package.json'), 'utf8')) as { version: string }).version;
+  return CLAUDE_AGENT_SDK_VERSION;
 }
 
 export function cliVersionOf(path: string, env?: NodeJS.ProcessEnv): Promise<string> {
@@ -348,6 +363,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       return filteredSdkExtra ? { ...safeSdk, extraArgs: filteredSdkExtra } : safeSdk;
     })();
     const filteredConfigExtra = filterExtraArgs(c.extraArgs);
+    const claudePath = this.claudePath();
 
     const sdkOptions: Options = {
       ...(c.settings !== undefined && !isolated ? { settings: c.settings } : {}),
@@ -386,7 +402,10 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       agentProgressSummaries: options.agentProgressSummaries ?? false,
       ...(args.resume ? { resume: args.resume } : { sessionId }),
       ...(Object.keys(mcpServers).length ? { mcpServers } : {}),
-      pathToClaudeCodeExecutable: this.claudePath(),
+      pathToClaudeCodeExecutable: claudePath,
+      // The SDK starts a script path (`.js`, `.mjs`) with bun when it runs under bun, as in the
+      // executor's single-file build, where no bun is installed: such a `claude` runs under Node.
+      ...(isScriptPath(claudePath) && !sdkSpread.executable ? { executable: 'node' as const } : {}),
       env,
       ...(usePidSpawn
         ? {

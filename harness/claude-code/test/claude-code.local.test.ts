@@ -1,14 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import type { BlobAccess } from '@agents-io/protocol';
-import { CLAUDE_IMAGE_MAX_BYTES, blobResolvers, mapAnswers, riskOf } from '../src/index.js';
+import { CLAUDE_IMAGE_MAX_BYTES, ClaudeCodeHarness, blobResolvers, mapAnswers, riskOf } from '../src/index.js';
 import type { PermissionResult } from '../src/types.js';
-import { bodies, collectUntil, input, isTurnCompleted, sdk, type FakeQuery } from './fake-query.js';
+import { bodies, collectUntil, fakeQueryFn, input, isTurnCompleted, sdk, type FakeQuery } from './fake-query.js';
 import { run, setup, uuidOf } from './claude-code-helpers.js';
 
 // Local tier (decision 14): SDK option mapping and helpers with no promise behind them.
 // When one breaks because the behaviour changed on purpose, delete or rewrite it.
 
 describe('open → SDK options', () => {
+  it('a claude that is a script runs under Node, also when the adapter runs under bun (single-file executor)', async () => {
+    const opened = async (claudePath: string, options: Record<string, unknown> = {}) => {
+      const fq = fakeQueryFn();
+      const h = new ClaudeCodeHarness({ query: fq.fn, claudePath, sdkVersion: '0.3.291', cliVersion: async () => '2.1.291' });
+      await h.open({ sessionKey: 's', generation: 1, cwd: '/tmp/x', run, options });
+      return fq.last().options;
+    };
+    expect((await opened('/opt/claude-code/cli.js')).executable).toBe('node');
+    expect((await opened('/opt/claude-code/cli.mjs')).executable).toBe('node');
+    expect((await opened('/usr/local/bin/claude')).executable).toBeUndefined();
+    expect((await opened('/opt/claude-code/cli.js', { sdk: { executable: 'deno' } })).executable).toBe('deno');
+  });
+
   describe('per-session env (args.env)', () => {
     it('without args.env the instance configDir still applies', async () => {
       const { q } = await setup({}, {}, { configDir: '/instance/cfg' });
