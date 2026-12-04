@@ -3,12 +3,30 @@
 // "shell" (pane-shell.mjs) in the tab's directory with herdr's variables and what a person's rc
 // files might set; `pane run` hands it the line; `pane process-info` reports it at its prompt.
 import { spawn } from 'node:child_process';
-import { openSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const file = process.env.FAKE_HERDR_STATE;
 if (!file) process.exit(3);
+// One process at a time reads and writes the state (the executor's own polls run herdr beside the
+// test's calls): a lock directory, as the test's `setHerdr` takes it too.
+const lock = `${file}.lock`;
+const until = Date.now() + 10_000;
+for (;;) {
+  try {
+    mkdirSync(lock);
+    break;
+  } catch {
+    if (Date.now() > until) process.exit(4);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+process.on('exit', () => {
+  try {
+    rmdirSync(lock);
+  } catch {}
+});
 const state = JSON.parse(readFileSync(file, 'utf8'));
 const save = () => writeFileSync(file, JSON.stringify(state, null, 2));
 let argv = process.argv.slice(2);

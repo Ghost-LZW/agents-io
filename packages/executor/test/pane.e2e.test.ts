@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -87,7 +87,25 @@ const live = async () => {
   return r.ok ? (r.value as { name: string; live: boolean }[]).find((m) => m.name === 'box-a') : undefined;
 };
 const herdr = () => JSON.parse(readFileSync(herdrState, 'utf8')) as { running: boolean; tabFail?: boolean; panes?: { pane: string; cwd: string; label: string; shellPid: number }[]; lines?: { pane: string; line: string }[]; calls?: string[][] };
-const setHerdr = (patch: Record<string, unknown>) => writeFileSync(herdrState, JSON.stringify({ ...herdr(), ...patch }));
+/** Changes the fake herdr's state under the lock its processes take (the executor polls herdr meanwhile: a write of theirs must not undo this one). */
+const setHerdr = async (patch: Record<string, unknown>) => {
+  const lock = `${herdrState}.lock`;
+  const until = Date.now() + 10_000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch {
+      if (Date.now() > until) throw new Error('the fake herdr state stayed locked');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+  try {
+    writeFileSync(herdrState, JSON.stringify({ ...herdr(), ...patch }));
+  } finally {
+    rmdirSync(lock);
+  }
+};
 const starts = () => (existsSync(record) ? readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []) as { argv: string[]; env: Record<string, string | null>; pid: number; cwd: string }[];
 const logs = () => `--- daemon ---\n${daemon.out().slice(-3000)}${daemon.err().slice(-3000)}\n--- aio-exec ---\n${exec?.out().slice(-3000) ?? ''}${exec?.err().slice(-3000) ?? ''}\n--- panes ---\n${existsSync(execBase) ? readdirSync(execBase).filter((f) => f.endsWith('.log')).map((f) => readFileSync(join(execBase, f), 'utf8')).join('\n') : ''}`;
 
@@ -228,7 +246,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     const kind = await cli(['new', '--on', 'box-a', '--harness', 'fake', '--pane-required', 'x']);
     expect(kind.code, kind.out + kind.err).toBe(65);
     expect(kind.err).toMatch(/^pane_unsupported: box-a: bridge cannot run in a pane on this machine/);
-    setHerdr({ running: false });
+    await setHerdr({ running: false });
     const down = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane-required', 'x']);
     expect(down.code, down.out + down.err).toBe(65);
     expect(down.err).toMatch(/^herdr_unavailable: box-a: herdr is not running on this machine/);
@@ -239,7 +257,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(soft.out.split('\n')[0]).toMatch(/ {2}headless \(box-a: herdr is not running on this machine\)$/);
     expect(herdr().panes).toHaveLength(1);
 
-    setHerdr({ running: true, tabFail: true });
+    await setHerdr({ running: true, tabFail: true });
     const failed = await cli(['new', '--on', 'box-a', '--model', 'instance:claude', '--pane', 'x']);
     expect(failed.code, failed.out + failed.err + logs()).toBe(70);
     expect(failed.out).toMatch(/^s:default:[a-z2-7]{12} /);
