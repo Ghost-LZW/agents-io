@@ -138,6 +138,10 @@ see `docs/E2E.md` §0). New:
   not read in the file). See "Feature modules". A config resolved without importing them (a
   client reading the file: `aio send`, `aio attach`) loads, an agent's `tools` list then being
   taken as written, but `Gateway.start` refuses it, naming the entry.
+  A package of this kind in this repository lives under `plugin/*`: no other package depends on it
+  (`scripts/boundaries.json` role `plugin`) and it is loaded only through such an entry. An
+  out-of-tree frontend plugin, built in its own repository against `@agents-io/protocol`, is
+  loaded the same way.
 - **Harness instances** (`harnesses.<name>`, `use`: `claude-code`, `codex`, `bridge`, `acp` or
   `module`; see `docs/E2E.md` §0). `claude-code`, `codex`, `bridge` and `acp` are the harness kinds the
   daemon's composition root registers (`src/bundle.ts`): each is a `HarnessModule`
@@ -699,7 +703,7 @@ security review: `docs/design/north-projections/`.
   it gets the run back).
 - The mapping tables are `src/acp-projection.ts` and `src/ag-ui-projection.ts`, pinned by the
   fixtures in `packages/testkit/conformance/projections/` (INVARIANTS PR-4). A checked turn's
-  answer (U20) reaches neither before it is past the host's exit check (`src/external-view.ts`).
+  answer (U20) reaches neither before it is past the host's exit check (`@agents-io/kernel` `external-view.ts`).
 - Status: `acp-server` `{ clients, connections }`, `ag-ui` `{ url, clients }` (while it listens);
   features `acp.server`, `ag-ui`.
 
@@ -1824,3 +1828,23 @@ What changed for embedders with the north projections (core-slimming G9, 2026-11
   and `cliCommands`; `CLI_COMMON_OPTIONS`. Two modules adding the same name fail the registration.
 - The `external` callout's `args` may carry `endpoint` (`acp-server` or `ag-ui`; absent for the
   external MCP endpoint). JSON Schemas: `ClientFrame.json` and `HostEventFrame.json` grew.
+
+What changed for embedders with plugins on the public module contract (2026-12-04):
+
+- `KernelContext` gains `subscribeExternal(sessionKey, { fromSeq? })` (`KernelExternalSubscription`:
+  `head`, `replayed`, then the iteration): a session's events for a reader outside the daemon,
+  through the kernel's U20 gate (DL-7): a checked turn's answer only once it is past the host's exit
+  check, a held one never, `internal` events never. What the built-in north projections did for
+  themselves a module of someone else's now asks of the kernel; `KERNEL_CAPABILITIES` lists it.
+  `KernelBackend` is unchanged (it is built over `events` and `subscribe`). The gate itself
+  (`ExternalView`, `replay`) moved from this package to `@agents-io/kernel` (`external-view.ts`),
+  which exports it.
+- The `external` callout's `args.endpoint` is the id of the feature module that asks, any module's
+  (it was `acp-server` or `ag-ui`): `KernelContext.host.external` refuses an `endpoint` that is not
+  the asking module's own id. JSON Schema: `HostEventFrame.json` (`endpoint`: a string of a module
+  id's shape).
+- No module was added: a frontend plugin is a package of its own that this one does not depend on,
+  loaded from a config file's `modules` entry. `scripts/boundaries.json` has a role for such a
+  package in this repository, `plugin`: no `may` list
+  may name it, the composition root's bundle may not import it, and no core package may depend on
+  it, not even for its tests.
