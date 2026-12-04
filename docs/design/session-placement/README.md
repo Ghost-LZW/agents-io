@@ -1,6 +1,7 @@
 # Where a session runs, on which model, and its earlier sessions: placement, create, run config, past sessions
 
-> Status: design (2026-12-05), revised after review. Nothing here is implemented. Written against
+> Status: design (2026-12-05), revised after review. Increment 1 (§6 item 1, placement) is built:
+> see the as-built notes under §1.5. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -295,6 +296,64 @@ and on `subscribe`, the `machines` frame with `ModulePlacement.machines` (local 
 `pane`, `nativeId`, `modelId` on observed entries), `KernelContext.placement.of` and `.machines`
 (§2.2 "Plugins"), `aio sessions` column, `aio executor list --json`, `/status` line. Then the
 ephemeral `session.placement` event.
+
+**As built (increment 1, 2026-12-05).** As above (docs/HOSTS.md §4.19; INVARIANTS PL-1, PL-6),
+with these differences:
+
+- `ObserveDeclaration.cwd` and `ExecOpenValue.cwd` are not added yet (no executor change in this
+  increment). An observed session's `cwd` comes from its entry in the machine's last `observed`
+  list (`ExecObserved.cwd`, already shortened by the executor); the index also takes a `cwd` an
+  `observe` declaration carries, when one does. A remote session's `cwd` is the instance's
+  `remoteCwd`, else the machine's default from its last `hello` (kept in a new column
+  `module_executors_machines.exec_json` with its `features`), both as written in config; the host
+  does not know that machine's home, so PL-1's "home shortened" holds for the host's own machine
+  only until `ExecOpenValue.cwd` exists.
+- The placement provider is `ModuleInstance.placement` (the running instance knows its machines),
+  not a manifest field; it has `machines()` only. `adapterFor` and `query` come with §2.
+- `model` / `modelSource` / `profile` come from the session's `run:<key>` (there is no
+  `KernelRunOverrides.named` yet): `/model <x>` is `id`, `/preset <p>` is `preset` with `profile: p`.
+  Absent when nothing is set for the session (the agent's own), and a preset no longer given
+  (`stalePreset`: the agent's own model runs) is not said. `mode` is there when set.
+  `modelId` is the latest of `session.ready.model`, `model.fallback.to`, `permission.mode.model`;
+  a turn whose `run.model` differs from the turn before's (`/model`: Claude Code switches with
+  `setModel` and reports nothing) replaces it until the next report; the same plan again keeps the
+  report. Only while it was reported on the instance the session runs on now (after `/preset` to
+  another instance the old one's is not said).
+- A closed local session's `cwd` is where a lane would open now (launch, `cwd:` pin, the agent's),
+  not what its first open chose; `session.placed`'s `cwd` is used only when the session's agent is
+  gone. A task run (`run:`) has a `cwd` only while it runs (its lane's); none is guessed after.
+- `harness.instance` is the host's instance name (`remote` instances keep their configured name;
+  `@<machine>/<target>` comes with §2's per-session placement). An observed session's instance is
+  the module agent (`observe`).
+- `session.placed` is written once per session, right after the first event its first lane
+  records (a lane opened by a stray command on an unknown key records none and leaves no session),
+  never again, and without `title` (the field is not in the event yet: it comes with
+  `session.create`). Only the daemon writes it: the lane drops one a harness or an executor's relay
+  sends. The index marks rows built from logs that ran as placed, so no old session gets one
+  written later. It is `level: detail`, card tier.
+- The index keeps only what placement reads: `cwd`, the native id per instance (`natives_json`),
+  the latest observe declaration, its native id and pane, the reported model with its instance and
+  the last planned model, the last folded `seq`, `placed` and `dirty`. Machine, kind, instance,
+  title and times are not kept until something reads them (§4's past sessions); what is set for a
+  session stays in `run:<key>` only (no copy to drift). Events are folded through a new
+  `Hub.onAppend` hook (in the append's transaction), not `onHarnessEvent`, so the kernel's own
+  `session.placed` is folded too. The first build runs in one transaction; a session whose row
+  cannot be built is left `dirty` (warned, the daemon starts); a fold that fails at append marks
+  the row `dirty`, and the next start rebuilds it from its log, keeping what only the old row knew
+  of a trimmed part.
+- `machines`: `local` also lists its `instances` (each configured instance that is not `remote`
+  and whose adapter has no `placeOf`); the provider's `local` entry (its observe child, or an
+  executor enrolled as `local` before the name was reserved) is merged in whole: observed agents,
+  kinds and instances; such an executor on another host is warned about at start (revoke and
+  invite it under another name). An observed entry's `where` carries `mux`, `server`, `pane`,
+  `terminal` only. Only approved machines are listed; `features` is what the executor's last `hello`
+  said. `aio executor list --json` prints the whole `machines` answer (with `local`); the text list
+  adds `<kinds> in <defaultCwd>`. `invite local` is refused `reserved`.
+- `/status`'s `Where:` line falls back to the old `cwd …` line only when no placement can be made.
+  It does not repeat the chosen model and effort (the line above says them, a preset as
+  `preset <name>`); it says what the harness reported running (`running <modelId>`).
+- Not yet: the ephemeral `session.placement` event (first step as designed: re-read `sessions` on
+  `session.placed`, `session.bound`, `executor_away`).
 
 ## 2. Creating a session on a machine, in a directory, with a model (`session.create`)
 

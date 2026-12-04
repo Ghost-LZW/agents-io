@@ -690,7 +690,9 @@ While box-a waits, the owner also gets a card on their own chat with Approve and
 (`GET /api/executors`, `POST /api/executors/<name>/approve|reject|revoke`); the CLI needs neither.
 `aio executor reject <name>` turns a waiting join away (the same link works for the right
 machine); `aio executor revoke <name>` closes the machine's link at once and refuses its token
-(to bring it back, invite it again); `aio executor list` shows each machine, connected or away.
+(to bring it back, invite it again); `aio executor list` shows each machine, connected or away,
+with the harness kinds it drives and its default directory; `aio executor list --json` prints the
+`machines` answer (this machine first as `local`, a name no invite may take; docs/HOSTS.md §4.19).
 While a machine is away, messages for its sessions wait in this daemon's queue (the sender is told
 once, unless it is back within seconds, or within 90 s of a daemon restart; after 7 days they are
 rejected), also across a restart or upgrade of the daemon, and run when it is back. Without the
@@ -985,8 +987,9 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   `/run <agent> <text>` dispatches a task run and `/waits` lists and stops waits (docs/CHANNELS.md §2).
 - `aio sessions` prints one line per session, tab-separated: key, state, `seq <head>`, then
   `turn`, `requests`, `cwd`, `env` when there are any, what the session can do once its harness was
-  probed (`can steer,stop,queue`, only what it can; `read only`; feature `session.caps`, CL-1), and
-  last `attention <state>` with what is pending in parentheses (e.g.
+  probed (`can steer,stop,queue`, only what it can; `read only`; feature `session.caps`, CL-1), where
+  it runs (`box-a:~/src/app claude-code fast/high`: machine, directory, harness kind, the model set
+  for it; feature `session.placement`, PL-1), and last `attention <state>` with what is pending in parentheses (e.g.
   `attention needs_you (request r1, 2 queued)`; LN-11). `--json` prints `SessionInfo[]` as is.
 - `aio attach` prints what the session can do under its first line (`can: steer at tool
   boundaries, stop, approvals`, what it cannot after `; cannot:`; `read only: <why>`), again when it

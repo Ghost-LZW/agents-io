@@ -280,6 +280,7 @@
 - **2026-12-04（插件走公开的模块契约；`external` 回调的 `endpoint` 是任意功能模块的 id）对严格校验的宿主可见的协议变化**：只有一处。`policy { hook: "external" }` 的 `args.endpoint` 原先是 `acp-server` 或 `ag-ui` 两个字面量之一，现在是发起这次询问的功能模块的 id（`ModuleManifest.id`）：一个形如模块 id 的字符串（`^[a-z0-9][a-z0-9._-]*$`，至多 128 个字符；JSON Schema `HostEventFrame.json` 随之更新）。内建的两个北向端点发的值不变；对外 MCP 端点照旧不带这个字段；配置文件 `modules` 条目加载的第三方模块（插件，例如放在别的仓库里、把会话交给某个前端的模块）现在也用它说明自己是谁：`endpoint` 是它的模块 id，`client` 是它给自己那一侧的客户端起的名字，它知道是哪个用户时可另带 `declared`（只是说明，主体仍是插件配置的那一个）。按 `endpoint` 做判断的宿主遇到不认识的值应当按“不认识的来源”处理（拒绝是安全的缺省）。内核保证一个模块只能报自己的 id（`KernelContext.host.external` 遇到别的值直接抛错，不问宿主），所以宿主看到的 `endpoint` 不会被另一个模块冒用。嵌入方：`KernelContext` 新增 `subscribeExternal(sessionKey, { fromSeq? })`（返回 `KernelExternalSubscription`：`head`、`replayed`，然后迭代出后续事件），给把会话展示给守护进程之外的读者的模块用，内核替它过 U20 的门（DL-7：受检的一轮的回答放行之后才给，扣下的永远不给，`internal` 的不给）；`KERNEL_CAPABILITIES` 多了 `subscribeExternal`，`KernelBackend` 不变；`ExternalView`、`replay` 从 `@agents-io/daemon` 的源文件搬到 `@agents-io/kernel`（`external-view.ts`）并由它导出，内建的 ACP 服务端与 AG-UI 端点照旧用它们，行为不变。没有新增内建模块、配置段或 feature：这样的插件不在 `@agents-io/daemon` 里，不写 `modules` 条目的守护进程里没有它。
 - **2026-12-05（agent 邮箱第 1、2 增量，§4.17；INVARIANTS MB-1 到 MB-6）对严格校验的宿主可见的变化**：都是追加的。`ChannelCaps` 多可选的 `agentSenders`（JSON Schema `ChannelCaps`、`ChannelHello` 跟着多了它；bridge 对端也可以在 hello 里声明：它上面的发送者从此都是 agent，永远不是人或主人，主体只认 `<通道>:<id>` 形式的 `declared`，别的声明没有主体，ID-7）。配置文件多一个通道类型 `mailbox`（可选条目，§4.17），没写时守护进程有一条隐式条目 `{ type: "mailbox", account: "me" }`：`GET /api/status` 的 `channels` 多一行 `mailbox`（账号 `me`），`modules` 多一行 `{ id: "mailbox", origin: "builtin", enabled: true, status: { on, pals, port?, url? } }`，`tenant.list` 里宿主自己的 `channels` 多 `mailbox (me)`；它空闲时不开端口。命令行多 `aio mail`。会话：一封开轮的信在 `mailbox:<笔友>` 会话里，来源 `kind: "agent"`、主体 `mailbox:<笔友>`、`adapter: "mailbox"`。嵌入方：`KernelContext` 多 `causeOf(sessionKey, turnId)`（能力 `kernel:causeOf`）、`redispatch` 的选项多 `on: "dispatch" | "context"`，`KernelBackend` 多必填的 `causeOf`；`ModuleToolDef` 多 `defaultOn`；`ChannelRegistryOptions` 多 `implicit`（`ChannelRegistry.implicitEntries()`，配置解析把隐式条目补在写出的条目之后，`isImplicitChannel` 认它，网关只经类型的 `create` 建它，不调 `GatewayOptions.channelAdapter`）；`EmitSource` 多可选的 `agentSenders`；`Router.redirect` / `Ingress.redispatch` 的选项多 `on`。
 - **2026-12-05（会话能做什么，§4.18；INVARIANTS CL-1）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `client.features`（答 `ClientFeatures { features }`，JSON Schema `ClientFeatures.json`；`ClientFrame.json` 随之变）；`SessionInfo` 多可选的 `caps`（`SessionCaps`，JSON Schema `SessionCaps.json`；`SessionInfo.json`、`AdminSessions.json` 随之变）；`subscribe` 的答复多可选的 `caps`；`features` 多 `session.caps`；进程内 harness 的 `HarnessAdapter.probe` 结果多可选的 `assumed`（`remote` 的兜底 caps）。行为：harness 说自己停不下来（`caps.interrupt: false`，例如 Claude Code 的终端接管、观察的终端 agent）时，不带 `cancelQueue` 的 `interrupt` 答 `unsupported`、什么都不做（原先照样交给 harness：终端接管的 adapter 抛错，观察的什么都不做却答成功）；带 `cancelQueue` 的照旧清队列，那一轮继续跑，记一条 `notice`；`mode: "interrupt"` 的输入改为排队（`notice` "interrupt degraded to queue: unsupported"）。`aio sessions` 在 attention 列之前多一列（`can steer,stop,queue` / `read only`），新加 `--json`；`aio attach` 多一行 `can: …`；聊天的 `/status` 多一行 `can: …`，`/stop`、`/steer` 在做不到时如实说。
+- **2026-12-05（会话在哪里跑，§4.19；INVARIANTS PL-1、PL-6）对严格校验的宿主可见的协议变化**：都是追加的。`SessionInfo` 多可选的 `placement`（`Placement`，JSON Schema `Placement.json`；`SessionInfo.json`、`AdminSessions.json` 随之变）；`subscribe` 的答复多可选的 `placement`；客户端帧多一种 `machines`（答 `MachinesAnswer { machines: PlacementMachine[] }`，`ClientFrame.json` 随之变）；会话事件多一种 `session.placed`（卡片层，`SessionEvent.json`、`HarnessEvent.json` 随之变），每个会话第一次打开的 lane 记下第一个事件之后写一条（所以新会话日志的前几个 seq 里多一个它；按 seq 硬编码的宿主要留意；harness 发来的同名事件被 lane 丢掉）；`features` 多 `session.placement`。进程内的接缝：`HarnessAdapter.placeOf`（可选）、`ModuleInstance.placement`（可选，至多一个模块）、`KernelContext.placement { of, machines }`（`needs` 可写 `kernel:placement`）、`Hub.onAppend`。日志的数据库多一张表 `session_index`（启动时由已有的日志与表建出，旧守护进程不读它）；执行端模块的机器表多一列 `exec_json`。命令行：`aio sessions` 在 attention 列之前多一列 where（`box-a:~/src/app claude-code fast/high`）；`aio executor list` 多打每台机器驱动的 kind 与默认目录，新加 `--json`（`machines` 的答复）；`aio executor invite local` 被拒（`reserved`）。聊天的 `/status` 原来的 `cwd …` 一行换成 `Where: …` 一行。
 
 ### 4.6 模型生成的话题标题（模块 `topic-title`）
 
@@ -723,6 +724,50 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 
   答的与这个守护进程的 `host.hello` 列的一样（内核的 `FEATURES` 里适用的、后端与租户的、在跑的模块的）。旧守护进程不认这种帧，答 `invalid_frame`：客户端当作一个都没有，照旧行事（`LocalClient.features()` 就这样答 `[]`）。后端钥匙的连接问它答 `forbidden`（PB-1，和别的客户端帧一样）。
 - **命令行与聊天**：`aio sessions` 在 attention 列之前多一列（`can steer,stop,queue`，能做的才写；只读的是 `read only`；机器不在时后面加 `(away)`；没有 `caps` 时没有这一列），`aio sessions --json` 原样打出 `SessionInfo[]`。`aio attach` 连上之后打一行 `can: steer at tool boundaries, stop, approvals`（做不到的写在后面：`; cannot: steer (queued instead), stop`；只读的打 `read only: <原因>`），变了再打一行；`/help` 不列做不到的 `/steer`，停不下来的会话里 `/interrupt` 一行换成 `/interrupt --clear  drop what waits (this session cannot be stopped)`（清队列照样有效）；在不能 steer 的会话里打 `/steer` 先说 "this session cannot steer; the daemon queues it instead"，照样以 steer 发出（lane 会排队；客户端读到的 caps 可能已经过期）。聊天的 `/status` 多一行同样的话，只是 `compact`、`plan mode` 只在聊天里有 `/compact`、`/plan`（模块 `owner-commands` 开着）时列出；停不下来的会话里 `/stop` 答 "This session cannot be stopped from here …"（原先 "Not done: …"），`/stop --clear` 答 "The queue is cleared; the running turn cannot be stopped from here."（不说 "Stopped"），不能 steer 时 `/steer` 答 "This session cannot steer now: queued after the running turn."（原先误答 "Nothing was running: it starts a turn."）。停止按钮、队列卡片只在能做时画，是后面的增量。
+
+### 4.19 会话在哪里跑（feature `session.placement`；INVARIANTS PL-1、PL-6）
+
+`docs/design/session-placement/` §6 的第 1 个增量。原先 `SessionInfo` 只有实例名（`harness`）、钉住的 launch 的目录，和观察的会话的机器 **id**；驱动的会话、`remote` 会话没有机器，没钉 launch 的会话没有目录，也没有 harness 的 kind 和模型。现在每个会话（本机驱动的、`remote` 的、观察的终端 agent）都有一个 `placement`，从守护进程知道的推出，推不出的不说：
+
+```jsonc
+// sessions 的答复里每个 SessionInfo，subscribe 的答复 { head, caps, placement } 里同一个对象
+"placement": {
+  "machine": "box-a",             // 永远是名字；本机叫 local
+  "self": false,                  // 本机（进程内的 harness，或本机的观察子进程）
+  "hostname": "box-a.example",    // 机器加入时说的；本机是 os.hostname()
+  "state": "ready",               // ready | away：与 caps.available 同一个函数
+  "cwd": "~/src/app",             // 本机的家目录缩成 ~；remote 的照实例的 remoteCwd 或机器配置的默认目录原样
+  "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },   // 只在它跑在窗格里时（观察的会话）
+  "harness": { "kind": "claude-code", "instance": "box", "target": "claude" },  // target：那台机器的执行端实例
+  "model": "opus", "modelSource": "id",     // 给这个会话设的（/model 是 id，/preset 是 preset，profile 是 preset 名）；没设、或设的 preset 已不再提供时不出现
+  "profile": "deep",
+  "modelId": "<harness 最后报告的模型>",    // 现在跑的这个实例报告的；某一轮计划的模型与上一轮不同时（/model），在下次报告前是计划的
+  "effort": "high", "mode": "plan",
+  "nativeId": "5b1e…",            // 去掉机器前缀
+  "observed": false
+}
+```
+
+- **从哪里来**：会话的 adapter 说它的会话在别处时（`HarnessAdapter.placeOf(sessionKey)`，可选：`remote` 实例和执行端的观察 adapter 实现它），机器名、机器 id、hostname、目录、`target` 与 kind 是它从主机记着的说的（实例配置、pin、机器最后一次 `hello` 的清单与默认目录、最后一份 `observed` 列表），不连网；名叫 `local` 的机器是本机（`self: true`）。别的会话都在本机：目录是开着的 lane 的，否则是现在开 lane 会选的（launch、`cwd:` 钉住的、agent 的），会话的 agent 已不在配置里时才是首次打开时选的。任务运行（`run:`）的会话只在运行中有目录（运行的 lane 的）。内核不认识执行端：它只问 adapter。
+- **`session.placed`**：会话第一次打开的 lane 记下第一个事件之后，守护进程写一条（卡片层、不含内容、不被扣），说这次选了什么（为一个不认识的键开的 lane 若什么都没记，比如一条落空的 `interrupt`，就不写，不留下会话）：`{ "t": "session.placed", "agent": "coder", "machine": "box-a", "machineId": "m_…", "cwd": "~/src/app", "kind": "claude-code", "instance": "box" }`。每个会话只写一次，重启也不再写，之后改了什么也不再写；这个事件出现以前就有的会话不补写；只有守护进程写它，harness 或执行端转来的同名事件被丢掉。会话索引（`session_index`，日志的数据库里）由它和其他持久事件加上 launch 与 `cwd:` 表推出，只存 placement 读的（目录、各实例的原生 id、观察声明与窗格、报告的模型），所以列会话不读日志；给会话设的模型照旧读 `run:<key>` 表，不复制；修剪过的日志的行留着；折叠失败的行在下次启动时从日志重建（PL-6）。
+- **机器：`machines`**：
+
+  ```jsonc
+  { "v": 1, "type": "machines", "id": "m1" }
+  // → { "machines": [
+  //   { "name": "local", "self": true, "hostname": "…", "state": "ready", "kinds": ["claude-code", "codex"], "defaultCwd": "~/work",
+  //     "instances": [{ "target": "claude", "kind": "claude-code" }], "observed": [ /* 本机观察子进程看到的 */ ] },
+  //   { "name": "box-a", "self": false, "hostname": "box-a.example", "state": "away", "lastSeen": 1764900000000,
+  //     "kinds": ["claude-code"], "defaultCwd": "~", "features": [], "instances": [{ "target": "claude", "kind": "claude-code" }],
+  //     "observed": [{ "ref": "d_k3q…", "kind": "claude-code", "cwd": "~/src/app", "startedAt": 1764830000000,
+  //                    "where": { "mux": "herdr", "server": "default", "pane": "w1:p1" }, "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },
+  //                    "nativeId": "9c2a…", "state": "running", "input": "pane", "bound": true, "sessionKey": "observe:…" }] } ] }
+  ```
+
+  本机永远第一个（本机跑的实例的 kind；`remote` 实例不算）。其他机器由提供它们的模块说（`ModuleInstance.placement.machines()`，至多一个模块：执行端模块），没有这样的模块时只有本机。执行端模块列已批准的机器：连着是 `ready`，否则 `away` 带 `lastSeen`；kind、实例、默认目录、feature 来自它最后一次 `hello`；`observed` 是它最后一份列表里的终端 agent，只有元数据（OV-8：没有标题），`pane` 是 `ObservePane` 形状，与 `placement.pane` 用同一个连接键 `(machine, pane.server, pane.id)`，`nativeId` 在绑定了对话时有，`modelId` 在执行端读到时有，被收养的带 `sessionKey`。它的 `local`（本机的观察子进程）合并进本机那一项（观察到的、kind、实例都并进去），不列两次；`aio executor invite local` 被拒（`reserved`）。升级前已经以 `local` 加入、却在别的主机上的执行端：启动时记一条警告，让主人撤销后换个名字重新邀请；在那之前它的会话与 agent 显示为本机的。`observed` 条目的 `where` 只带 `mux`、`server`、`pane`、`terminal`。后端钥匙的连接答 `forbidden`（PB-1）；旧守护进程答 `invalid_frame`（先看 `client.features`）。
+- **插件**：`KernelContext.placement.of(sessionKey)` 答同一个 `placement`（不认识的会话 `undefined`），`.machines()` 答同一个列表。
+- **变了怎么知道**：这一版没有专门的事件。客户端在 `session.placed`、`session.bound`、`notice { code: "executor_away" }` 之后再列一次 `sessions`；临时的 `session.placement` 事件随后面的增量加入。
+- **命令行与聊天**：`aio sessions` 在 attention 列之前多一列 where（`box-a:~/src/app claude-code fast/high`、`local:~/repo codex (preset deep)`、`box-a:~/src/app claude-code (observed, herdr w1:p1)`），`--json` 原样打出 `placement`。`aio executor list` 每台机器多打它驱动的 kind 与默认目录（`claude-code,codex in ~`），`aio executor list --json` 打出 `machines` 的答复。聊天的 `/status` 里原来的 `cwd …` 一行换成 `Where: box-a ~/src/app · claude-code (claude) · running claude-x`（`running` 是 harness 报告在跑的模型；选的模型与 effort 在它上面一行，不重复），观察的会话加 `· pane herdr w1:p1`，机器不在时加 `· away`。
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
