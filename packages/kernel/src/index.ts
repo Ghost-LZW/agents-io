@@ -26,6 +26,8 @@ export { adminContributions, type AdminOwner, type OwnedAdmin } from './admin-co
 // the kernel's ephemeral turn (topic titles), a module harness's CLI commands, the test hooks' switch.
 export { FIXED_SESSION } from './commands.js';
 export { EPHEMERAL_TURN_MS, ephemeralTurn } from './ephemeral-turn.js';
+// The U20 gate of a reader outside the daemon (`KernelContext.subscribeExternal` is it for a module; the north projections use its parts).
+export { ExternalView, replay, type ExternalSource } from './external-view.js';
 export { harnessModuleCommands } from './module-loader.js';
 export { TEST_HOOKS_ENV, testHooksFromEnv } from './test-hooks.js';
 // What the console package uses: the env file reader, the credential marks of a schema.

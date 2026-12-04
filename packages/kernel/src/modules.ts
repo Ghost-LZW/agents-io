@@ -1,7 +1,9 @@
+import { parseInputSource } from '@agents-io/protocol';
 import type {
   AdminModule,
   AdminSession,
   AdminStatus,
+  BodyOf,
   ChannelAdapter,
   ClientCommand,
   ExternalCalloutAnswer,
@@ -13,6 +15,7 @@ import type {
   InboundEnvelope,
   InboundItem,
   InputRecord,
+  InputSource,
   KernelContext,
   KernelDatabase,
   KernelHold,
@@ -55,6 +58,7 @@ import type {
 } from '@agents-io/protocol';
 import { AdminStatus as AdminStatusSchema, IdentityEntry as IdentityEntrySchema, Resolver as ResolverSchema } from '@agents-io/protocol';
 import { Value } from '@sinclair/typebox/value';
+import { ExternalView, replay, type ExternalSource } from './external-view.js';
 import { KERNEL_TOOL_NAMES, moduleToolInput, type ModuleTools } from '@agents-io/host-mcp';
 import { FinalFiringError, OWNER_LABEL } from '@agents-io/session';
 import { CommandTable, KERNEL_COMMAND_NAMES, type ModuleCommand } from './commands.js';
@@ -171,7 +175,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'explain', 'host',
-  'schedules', 'subscribe', 'blobs',
+  'schedules', 'subscribe', 'subscribeExternal', 'blobs',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -687,11 +691,11 @@ export class ModuleHost {
    * registration order, that gives a resolver; undefined when none does. A hook that throws, or
    * answers something that is no resolver, throws (the policy's error: the lane denies the request).
    */
-  resolver(ctx: TurnContext): Resolver | undefined {
+  resolver(ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown): Resolver | undefined {
     for (const m of this.active()) {
       const hook = m.instance!.hooks?.resolver;
       if (!hook) continue;
-      const r: unknown = hook(ctx);
+      const r: unknown = hook(ctx, req, native);
       if (r === undefined || r === null) continue;
       if (!Value.Check(ResolverSchema, r)) throw new Error(`module ${m.r.manifest.id}: resolver answered no Resolver`);
       return r as Resolver;
@@ -1017,7 +1021,23 @@ export interface KernelBackend {
   setConversationAgent(conversation: string, agent: string): void;
   record(e: RouteExplanation & { at: number }): void;
   hasLane(sessionKey: string): boolean;
-  openLane(sessionKey: string, agent: string | undefined): Promise<void>;
+  openLane(
+    sessionKey: string,
+    agent: string | undefined,
+    opts?: {
+      cwd?: string;
+      env?: Record<string, string>;
+      disallowedTools?: readonly string[];
+      allowedMcpTools?: readonly string[];
+      isolatedPosture?: boolean;
+      loopGuardExemptPrincipals?: readonly string[];
+      eager?: boolean;
+      reset?: boolean;
+    },
+  ): Promise<{ workerPid?: number } | void>;
+  laneWorkerPid?(sessionKey: string): number | undefined;
+  closeLane?(sessionKey: string, reason?: string): Promise<void>;
+  setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */
   laneInput(sessionKey: string, input: InputRecord, mode: 'queue' | 'steer' | 'interrupt'): Promise<KernelInputResult>;
@@ -1079,6 +1099,25 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       const fromSeq = o?.fromSeq;
       if (fromSeq !== undefined && (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0)) throw new Error(`module ${id}: subscribe: fromSeq must be a seq (an integer, 0 or more)`);
       return live().subscribe(text(sessionKey, 'subscribe: sessionKey'), fromSeq);
+    },
+    subscribeExternal: (sessionKey, o) => {
+      const key = text(sessionKey, 'subscribeExternal: sessionKey');
+      const fromSeq = o?.fromSeq ?? 0;
+      if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw new Error(`module ${id}: subscribeExternal: fromSeq must be a seq (an integer, 0 or more)`);
+      const k = live();
+      const source: ExternalSource = { events: (s, from) => k.events(s, from ?? 0), subscribe: (s, a) => k.subscribe(s, a?.fromSeq) };
+      // The log is read and the subscription opened with nothing in between: every event after `fromSeq`, once.
+      const r = replay(source, key, fromSeq);
+      const view = new ExternalView(source, key, { fromSeq: r.head, waiting: r.waiting });
+      return {
+        head: r.head,
+        replayed: r.shown,
+        get dropped() {
+          return view.dropped;
+        },
+        close: () => view.close(),
+        [Symbol.asyncIterator]: () => view[Symbol.asyncIterator](),
+      };
     },
     blobs: {
       put: async (bytes, meta) => {
@@ -1161,7 +1200,16 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
     },
     lanes: {
       has: (sessionKey) => live().hasLane(sessionKey),
-      open: (sessionKey, agent) => live().openLane(sessionKey, agent),
+      open: (sessionKey, agent, opts) => live().openLane(sessionKey, agent, opts),
+      workerPid: (sessionKey) => live().laneWorkerPid?.(sessionKey),
+      close: async (sessionKey, reason) => {
+        await live().closeLane?.(text(sessionKey, 'lanes.close: sessionKey'), reason);
+      },
+      setInstructions: async (sessionKey, instructions) => {
+        const fn = live().setSessionInstructions;
+        if (!fn) throw Object.assign(new Error('per-session instructions are not supported by this kernel'), { code: 'unsupported' });
+        await fn(text(sessionKey, 'lanes.setInstructions: sessionKey'), instructions === null ? null : String(instructions));
+      },
       command: async (cmd, origin) => {
         // As lanes.input: a module acts in a session only as a peer, never as a person, a host, the kernel or an owner.
         const refused = peerRefusal(origin, live().owner().principals);
@@ -1175,7 +1223,14 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         if (refused) throw new Error(`module ${id}: lanes.input takes a peer's input (${refused})`);
         // Only the kernel marks a harness's native command (CT-2), and the loop guard's label is the lane's.
         const { nativeCommand: _n, loopGuard: _l, ...channelContext } = input.channelContext ?? {};
-        return live().laneInput(sessionKey, { ...input, channelContext }, mode ?? 'queue');
+        let source: InputSource;
+        if (input.source !== undefined) {
+          const parsed = parseInputSource(input.source);
+          source = parsed.kind === 'owner_device' || parsed.kind === 'owner_voice' ? { ...parsed, kind: 'unknown' } : parsed;
+        } else {
+          source = { kind: 'a2a' };
+        }
+        return live().laneInput(sessionKey, { ...input, source, channelContext }, mode ?? 'queue');
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only what it queued as a peer, and only that peer's own (CT-1).
@@ -1232,7 +1287,11 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       connected: () => live().hostConnected(),
       answers: (hook) => live().hostAnswers(hook),
       heldBy: (hook) => live().hostHeldBy(hook),
-      external: (args) => live().hostExternal(args),
+      external: async (args) => {
+        // A module names only itself as where a client came in: the host is never told another module's id on its word.
+        if (args?.endpoint !== undefined && args.endpoint !== id) throw new Error(`module ${id}: host.external: endpoint must be the module's own id (or absent)`);
+        return live().hostExternal(args);
+      },
       isToken: (token) => live().isHostToken(token),
     },
   };

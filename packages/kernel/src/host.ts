@@ -5,6 +5,7 @@ import {
   type AttentionChanged,
   ContactCalloutAnswer,
   ExternalCalloutAnswer,
+  FrontCalloutAnswer,
   OutboundCalloutAnswer,
   OutboundContentCalloutAnswer,
   PROTOCOL_VERSION,
@@ -28,7 +29,7 @@ import {
   type ReplyRoute,
   type TurnContext,
 } from '@agents-io/protocol';
-import { RouterError, type CalloutAnswer, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
+import { RouterError, type CalloutAnswer, type FrontAnswer, type FrontRequest, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
 import type { LogFn, Outcome } from './gateway.js';
 import type { HostFrames, Peer } from './local-server.js';
 import type { DaemonRecords } from './records.js';
@@ -78,8 +79,8 @@ export interface HostServiceDeps {
   prewarmSession(f: Extract<HostRequestFrame, { type: 'session.prewarm' }>): Promise<Outcome>;
   /** `policy.answerOnBehalf`: the `resolve.onBehalfOf` feature is advertised only when it is on. */
   answerOnBehalf?: boolean;
-  /** Per-hook timeouts of the `resolve` / `review` / `outbound` / `contact` / `external` callouts (config `hostCallouts`). */
-  calloutTimeouts?: { resolve?: number; review?: number; outbound?: number; contact?: number; external?: number };
+  /** Per-hook timeouts of the `resolve` / `review` / `outbound` / `contact` / `external` / `front` callouts (config `hostCallouts`). */
+  calloutTimeouts?: { resolve?: number; review?: number; outbound?: number; contact?: number; external?: number; front?: number };
   /** The features of the modules that run (`ModuleManifest.features`; the external MCP module's `external.mcp`), advertised after the kernel's own. */
   moduleFeatures?: () => readonly string[];
   /** `explain`: a routing record, a side effect by operationId, or (`chain`) an agent input's chain. */
@@ -111,7 +112,18 @@ export interface HostServiceDeps {
     current(id: string, keyId: string, access: BackendAccess): boolean;
     /** `backends.<id>.history`: the backend may use `history.read`. */
     history(id: string): boolean;
+    /** `backends.<id>.scopes`: the backend may use `scopes.list` and `scopes.channels`. */
+    scopes?(id: string): boolean;
+    /** `backends.<id>.overview`: the backend may use `overview.read`. */
+    overview?(id: string): boolean;
   };
+  /** `scopes.list` / `scopes.channels` (feature `inbox.scopes`): agent scopes and their inbound channels. */
+  scopes?: {
+    list(): Outcome;
+    channels(scope: string): Outcome;
+  };
+  /** `overview.read` (feature `overview.read`): read-only operational snapshot (never carries secret values). */
+  overview?(): Outcome;
   /**
    * `blob.stat` / `blob.get` / `blob.put` (feature `blobs`, PB-6). `backend`: the frame came with that
    * backend's key and sees only its own blobs; without it, the shared store. Absent (an embedder
@@ -283,10 +295,14 @@ export class HostService implements HostFrames {
       }
       if (backend.access === 'read') {
         // PB-7: a read key observes. Default deny, and one answer for everything it may not do.
-        if (!(READ_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)))) return READ_ONLY;
+        const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
+        const overviewAllowed = f.type === 'overview.read' && this.d.backends.overview?.(backend.id) === true;
+        if (!(READ_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed || overviewAllowed)) return READ_ONLY;
       } else {
         // PB-1: default deny. A frame added later is not a backend's until it is listed here.
-        const allowed = BACKEND_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id));
+        const scopeAllowed = (f.type === 'scopes.list' || f.type === 'scopes.channels') && this.d.backends.scopes?.(backend.id) === true;
+        const overviewAllowed = f.type === 'overview.read' && this.d.backends.overview?.(backend.id) === true;
+        const allowed = BACKEND_FRAMES.has(f.type) || (f.type === 'history.read' && this.d.backends.history(backend.id)) || scopeAllowed || overviewAllowed;
         if (!allowed) return fail('forbidden', `${f.type} is not open to a backend key`);
       }
     }
@@ -387,6 +403,25 @@ export class HostService implements HostFrames {
         return this.d.blobs ? this.blobGet(peer, f, backend?.id) : NO_BLOBS;
       case 'blob.put':
         return this.d.blobs ? this.d.blobs.put(f, backend?.id) : NO_BLOBS;
+      case 'scopes.list':
+        return this.d.scopes ? this.d.scopes.list() : ok({ scopes: this.d.router.listAgentScopes() });
+      case 'scopes.channels': {
+        if (this.d.scopes) return this.d.scopes.channels(f.scope);
+        const channels = this.d.router.agentInboundChannels(f.scope);
+        if (!channels) return fail('not_found', `unknown scope ${JSON.stringify(f.scope)}`);
+        return ok({ scope: f.scope, channels });
+      }
+      case 'overview.read': {
+        if (this.d.overview) return this.d.overview();
+        const scopes = this.d.router.listAgentScopes();
+        return ok({
+          agents: scopes.map((scope) => ({ scope, channels: this.d.router.agentInboundChannels(scope.id) ?? [] })),
+          bindings: { config: this.d.router.configTable() ?? null, host: this.d.router.hostTable() ?? null, hostConnected: this.d.router.hostConnected },
+          watches: [],
+          backends: [],
+          externalClients: [],
+        });
+      }
     }
   }
 
@@ -525,7 +560,7 @@ export class HostService implements HostFrames {
       backend: { id: b.id, access: 'read' },
       bindings: { version: null, active: false },
       // Only what a read key can use (READ_FRAMES): not `blobs`, which says blob.put too.
-      features: [BACKENDS_FEATURE, 'binding.tag', ...(this.d.blobs ? [BLOBS_READ_FEATURE] : []), ...(this.d.backends?.history(b.id) ? ['history'] : [])],
+      features: [BACKENDS_FEATURE, 'binding.tag', ...(this.d.blobs ? [BLOBS_READ_FEATURE] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -573,7 +608,7 @@ export class HostService implements HostFrames {
       ...(f.consumer !== undefined ? { inbound: { consumer: name, acked: this.d.queue.cursor(name), head: this.d.queue.headOf(name) } } : {}),
       ...(replaced !== undefined ? { replaced: { name: replaced } } : {}),
       // Only what a backend key can use now (the frames in BACKEND_FRAMES).
-      features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : [])],
+      features: ['backends', 'deliver.update', 'message.ack', 'host.takeover', 'binding.tag', ...(this.d.blobs ? ['blobs'] : []), ...(this.d.backends?.history(b.id) ? ['history'] : []), ...(this.d.backends?.scopes?.(b.id) ? ['inbox.scopes'] : []), ...(this.d.backends?.overview?.(b.id) ? ['overview.read'] : [])],
       ...(f.callouts !== undefined ? { callouts: [] } : {}),
       ...(f.optIn !== undefined ? { optIn: [] } : {}),
     });
@@ -729,6 +764,34 @@ export class HostService implements HostFrames {
     const r = await h.peer.request({ type: 'policy', hook: 'route', args: { bindingId, input, envelope } }, 60_000);
     if (!r.ok) throw new Error(`${r.error?.code ?? 'error'}: ${r.error?.message ?? ''}`);
     return r.value as CalloutAnswer;
+  }
+
+  /**
+   * The router's `resolveFront`: ask the connected host (`policy { hook: 'front' }`) which session is
+   * currently in front for a binding with `session: "front"`. Returns `null` when the host returns null/undefined.
+   */
+  async frontCallout(req: FrontRequest): Promise<FrontAnswer | null> {
+    const h = this.host;
+    if (!h || !h.hooks.has('front')) {
+      const err = new Error(h ? `host ${h.name} does not answer front callouts` : 'no host connected');
+      (err as { code?: string }).code = 'no_host';
+      throw err;
+    }
+    const args = {
+      rule: req.rule,
+      ...(req.agent !== undefined ? { agent: req.agent } : {}),
+      input: req.input,
+      envelope: req.envelope,
+    };
+    const r = await h.peer.request({ type: 'policy', hook: 'front', args }, this.d.calloutTimeouts?.front ?? 1500);
+    if (!r.ok) {
+      const err = new Error(`${r.error?.code ?? 'error'}: ${r.error?.message ?? ''}`);
+      (err as { code?: string }).code = r.error?.code ?? 'error';
+      throw err;
+    }
+    if (r.value === undefined || r.value === null) return null;
+    if (!check(FrontCalloutAnswer, r.value)) throw new Error(`bad front answer: ${errors(FrontCalloutAnswer, r.value).slice(0, 2).join('; ')}`);
+    return r.value;
   }
 
   /**
@@ -892,6 +955,9 @@ export const FEATURES = [
   'attention',
   'binding.tag',
   'blobs',
+  'session.front',
+  'inbox.scopes',
+  'overview.read',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */
@@ -968,8 +1034,8 @@ export interface StoredScope {
 }
 
 /** The `policy` hooks a host may answer. */
-export type CalloutHook = 'route' | 'resolve' | 'review' | 'outbound' | 'outbound.content' | 'outbound.scoped' | 'contact' | 'external';
-const HOOKS: readonly CalloutHook[] = ['route', 'resolve', 'review', 'outbound', 'outbound.content', 'outbound.scoped', 'contact', 'external'];
+export type CalloutHook = 'route' | 'front' | 'resolve' | 'review' | 'outbound' | 'outbound.content' | 'outbound.scoped' | 'contact' | 'external';
+const HOOKS: readonly CalloutHook[] = ['route', 'front', 'resolve', 'review', 'outbound', 'outbound.content', 'outbound.scoped', 'contact', 'external'];
 
 /** `host.hello.callouts`: `true` = route only; a list names the hooks (unknown names ignored). */
 export function calloutHooks(c: boolean | string[] | undefined): Set<CalloutHook> {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   InboundEnvelope,
   errors,
+  parseInputSource,
   routeKey,
   type Command,
   type ContentBlock,
@@ -9,6 +10,7 @@ import {
   type Decision,
   type EmitResult,
   type InputRecord,
+  type InputSource,
   type ChannelCaps,
   type Evidence,
   type HistoryScope,
@@ -365,13 +367,14 @@ export class Ingress {
    * (an embedder feeding envelopes it built itself, tests).
    */
   async accept(env: InboundEnvelope, source?: EmitSource): Promise<IngressResult> {
-    const errs = errors(InboundEnvelope, env);
+    const candidate = normalizeEnvelopeSource(env);
+    const errs = errors(InboundEnvelope, candidate);
     if (errs.length) return { accepted: false, action: 'invalid', error: errs.slice(0, 3).join('; ') };
     // Before dedup: a forged envelope must not get a real message's input id back as a duplicate.
-    const bad = source && sourceMismatch(env, source);
+    const bad = source && sourceMismatch(candidate, source);
     if (bad) return { accepted: false, action: 'invalid', error: `${SOURCE_MISMATCH} ${bad}` };
-    const norm = source ? capEnvelope(env, source) : env;
-    const capped = norm.sender.evidence !== env.sender.evidence ? { claimedEvidence: env.sender.evidence } : {};
+    const norm = source ? capEnvelope(candidate, source) : candidate;
+    const capped = norm.sender.evidence !== candidate.sender.evidence ? { claimedEvidence: candidate.sender.evidence } : {};
     // Per account too: a platform message id is shared by every bot account that receives it.
     const key = envKey(norm.channel, norm.account, norm.id);
     const prior = this.seen.get(key);
@@ -553,6 +556,7 @@ export class Ingress {
       env.revisionOf !== undefined
         ? (this.inputIds.get(envKey(env.channel, env.account, env.revisionOf)) ?? (this.o.newId ? undefined : envelopeInputId(env.channel, env.account, env.revisionOf)))
         : undefined;
+    const stampedSource = stampSource(env, cause);
     let input: InputRecord = {
       inputId: revisionOf ?? this.inputIdOf(env),
       origin,
@@ -560,6 +564,7 @@ export class Ingress {
       replyRoute: env.replyRoute,
       channelRef: channelRefOf(env),
       ...(cause ? { cause } : {}),
+      source: stampedSource,
       channelContext: channelContext(env, this.replyOf(env)),
     };
     // PB-8: the echo of a backend's own deliver is no rule's that names that backend.
@@ -569,7 +574,7 @@ export class Ingress {
     // a dispatched input may already be running, so its revision is a new input.
     if (revisionOf && own.some((d) => d.on === 'dispatch')) input = { ...input, inputId: this.inputIdOf(env) };
     this.inputIds.set(envKey(env.channel, env.account, env.id), input.inputId);
-    const explanation: Explanation = { ...decision.explanation, inputId: input.inputId, ...(claimedEvidence !== undefined ? { claimedEvidence } : {}), ...(cause ? { cause } : {}) };
+    const explanation: Explanation = { ...decision.explanation, inputId: input.inputId, ...(claimedEvidence !== undefined ? { claimedEvidence } : {}), ...(cause ? { cause } : {}), source: stampedSource };
     // PB-8: a backend that is sending into this conversation right now does not get the input until its
     // delivery has settled and says whether this is that message handed back (never for a click: `mayBeEcho`).
     const waitFor = (to: string | undefined) => (to !== undefined && this.o.hostQueue ? pending?.find((p) => p.backend === to) : undefined);
@@ -641,7 +646,7 @@ export class Ingress {
       if (d.source !== 'watch' || !this.o.watches || d.watchId === undefined) continue;
       try {
         // No reply summary: it would describe the watched source, not where the reply goes.
-        const w = await this.o.watches.deliverWatch(d.watchId, env, origin, channelContext(env, undefined), cause);
+        const w = await this.o.watches.deliverWatch(d.watchId, env, origin, channelContext(env, undefined), cause, input.source);
         watched.push(w);
         const u = w.unavailable;
         // The target session refused it (FC-3): recorded and explained like a table delivery.
@@ -729,6 +734,7 @@ export class Ingress {
     }
     if (!r.ok) return r;
     const { explanation } = r;
+    if (item.input.source) explanation.source = item.input.source;
     const delivery: RouteDelivery = o.history === false ? { ...r.delivery, noHistory: true } : r.delivery;
     const before = o.beforeDeliver?.(delivery, inputId, explanation.matched[0]!.launch);
     if (before && !before.ok) return before;
@@ -757,6 +763,7 @@ export class Ingress {
         origin,
         channelContext(env, undefined),
         input.cause,
+        input.source,
       );
       return { ...base, ...(w.inputId ? { inputId: w.inputId } : {}), ...(w.result ? { result: w.result } : {}), watch: w };
     }
@@ -835,6 +842,7 @@ export class Ingress {
       content: item.content,
       replyRoute: item.replyRoute,
       ...(cause ? { cause } : {}),
+      source: stampSource(item, cause),
       channelContext: channelContext(item, undefined),
     };
   }
@@ -969,6 +977,58 @@ function sourceMismatch(env: InboundEnvelope, s: EmitSource): string | undefined
   const r = env.replyRoute;
   if (r && (r.channel !== s.channel || r.account !== s.account)) return `reply route names (${r.channel}, ${r.account}), ${at}`;
   return undefined;
+}
+
+/** Normalize an envelope's `source` claim (snake_case → camelCase, unrecognized kinds → `'unknown'`) without mutating `env`. */
+function normalizeEnvelopeSource(env: InboundEnvelope): InboundEnvelope {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return env;
+  const raw = (env as Record<string, unknown>).source;
+  if (raw === undefined || typeof raw !== 'object' || raw === null || Array.isArray(raw)) return env;
+  const parsed = parseInputSource(raw);
+  if (JSON.stringify(raw) === JSON.stringify(parsed)) return env;
+  return { ...env, source: parsed };
+}
+
+/**
+ * Stamp `InputRecord.source` from the (evidence-capped) envelope and daemon-stamped cause.
+ * - Unrecognized `source.kind` always becomes `'unknown'`.
+ * - `'owner_device'` / `'owner_voice'` requires capped evidence `'platform_signed'`, else downgraded to `'unknown'`.
+ * - Absent `source` infers `'webhook'` (`http-webhook`), `'extension_event'` (`provider`), or `'channel'`.
+ * - Fills `channel` from verified `(env.channel, env.conversation.kind, chatName)` and `replyTo` from `replyRoute` when absent.
+ * - When daemon-stamped `cause` is present, `chainId` and `hop` come strictly from `cause`.
+ */
+export function stampSource(env: InboundEnvelope, cause?: InputCause): InputSource {
+  let out: InputSource;
+  if (env.source !== undefined) {
+    const parsed = parseInputSource(env.source);
+    const kind =
+      (parsed.kind === 'owner_device' || parsed.kind === 'owner_voice') && env.sender.evidence !== 'platform_signed'
+        ? 'unknown'
+        : parsed.kind;
+    out = { ...parsed, kind };
+  } else {
+    const kind: InputSource['kind'] =
+      env.channel === 'http-webhook' ? 'webhook' : env.channel === 'provider' ? 'extension_event' : 'channel';
+    out = { kind };
+  }
+  if (!out.channel) {
+    const chatName = typeof env.context?.chatName === 'string' && env.context.chatName.length > 0 ? env.context.chatName : undefined;
+    out.channel = {
+      id: env.channel,
+      kind: env.conversation.kind,
+      ...(chatName !== undefined ? { name: chatName } : {}),
+    };
+  }
+  if (!out.replyTo && env.replyRoute) {
+    out.replyTo = routeKey(env.replyRoute);
+  }
+  if (cause) {
+    delete out.chainId;
+    delete out.hop;
+    if (cause.chain !== undefined) out.chainId = cause.chain;
+    if (cause.hop !== undefined) out.hop = cause.hop;
+  }
+  return out;
 }
 
 /** The envelope with the sender capped to what the source may claim: a copy when anything changes, else `env` itself. */

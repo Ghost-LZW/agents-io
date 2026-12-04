@@ -3,6 +3,9 @@ package main
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // The Inbox side of Persona's connector protocol, as this extension uses it. Written from the public protocol
@@ -47,8 +50,121 @@ type thing struct {
 	// Done ends the hub's open item ("replied").
 	Done string `json:"done,omitempty"`
 	// Tags say what the thing is about, for muting and rules.
-	Tags  []thingTag `json:"tags,omitempty"`
-	Extra *extra     `json:"extra,omitempty"`
+	Tags    []thingTag                  `json:"tags,omitempty"`
+	Channel *wire.ConnectorThingChannel `json:"channel,omitempty"`
+	Extra   *extra                      `json:"extra,omitempty"`
+}
+
+const (
+	channelIDMaxBytes  = 128
+	channelNameMaxChar = 80
+)
+
+// clipRunes cleans s onto one line and cuts to at most max runes (including any ellipsis).
+func clipRunes(s string, max int) string {
+	s = oneLine(s, 0)
+	r := []rune(s)
+	if max <= 0 || len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
+// channelKindOf maps a conversation/channel/source kind onto the closed wire.ConnectorChannelKind set.
+func channelKindOf(convKind, channel, sourceKind string) wire.ConnectorChannelKind {
+	switch strings.ToLower(strings.TrimSpace(sourceKind)) {
+	case "webhook":
+		return wire.ConnectorChannelKindWebhook
+	case "timer":
+		return wire.ConnectorChannelKindSchedule
+	case "pr_event":
+		return wire.ConnectorChannelKindRepo
+	}
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "http-webhook":
+		return wire.ConnectorChannelKindWebhook
+	case "schedule":
+		return wire.ConnectorChannelKindSchedule
+	}
+	switch strings.ToLower(strings.TrimSpace(convKind)) {
+	case "dm", "direct":
+		return wire.ConnectorChannelKindDirect
+	case "group":
+		return wire.ConnectorChannelKindGroup
+	case "thread", "topic":
+		return wire.ConnectorChannelKindTopic
+	case "mail":
+		return wire.ConnectorChannelKindMail
+	case "webhook":
+		return wire.ConnectorChannelKindWebhook
+	case "schedule":
+		return wire.ConnectorChannelKindSchedule
+	case "repo":
+		return wire.ConnectorChannelKindRepo
+	case "doc":
+		return wire.ConnectorChannelKindDoc
+	}
+	return wire.ConnectorChannelKindOther
+}
+
+// channelIDOf returns a stable 1–128 byte identifier for the conversation within this connector.
+func channelIDOf(channel, account, convID string) string {
+	channel = strings.TrimSpace(channel)
+	account = strings.TrimSpace(account)
+	convID = strings.TrimSpace(convID)
+	if channel == "" && convID == "" {
+		return ""
+	}
+	var raw string
+	switch {
+	case channel != "" && convID != "":
+		raw = destKey(channel, account, convID)
+	case convID != "":
+		raw = convID
+	default:
+		raw = channel
+	}
+	if len(raw) <= channelIDMaxBytes && utf8.ValidString(raw) {
+		return raw
+	}
+	h := short(raw)
+	prefix := channel
+	if prefix == "" {
+		prefix = "ch"
+	}
+	maxPrefix := channelIDMaxBytes - len(h) - 1
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+		for len(prefix) > 0 && !utf8.ValidString(prefix) {
+			prefix = prefix[:len(prefix)-1]
+		}
+	}
+	if prefix == "" {
+		return h
+	}
+	return prefix + ":" + h
+}
+
+func channelOf(rec itemRec) *wire.ConnectorThingChannel {
+	id := channelIDOf(rec.Channel, rec.Account, rec.ConvID)
+	if id == "" {
+		return nil
+	}
+	name := rec.SourceChannelName
+	if name == "" {
+		name = rec.ChatName
+	}
+	if name == "" {
+		name = senderOf(rec)
+	}
+	return &wire.ConnectorThingChannel{
+		ID:   wire.ConnectorChannelID(id),
+		Kind: channelKindOf(rec.ConvKind, rec.Channel, rec.SourceKind),
+		Name: clipRunes(name, channelNameMaxChar),
+	}
 }
 
 // thingTag is one subject of a thing: Key (chat, sender), the Value it is matched by, the Name people read.

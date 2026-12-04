@@ -235,6 +235,10 @@ export class CodexSession implements HarnessSession {
     return this.threadId;
   }
 
+  workerPid(): number | undefined {
+    return this.host.rpc.pid;
+  }
+
   // ---- commands ---------------------------------------------------------------
 
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {

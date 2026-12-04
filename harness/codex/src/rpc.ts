@@ -7,6 +7,7 @@ import type { RequestId } from './generated/RequestId.js';
  * transport spawns `codex app-server`; tests plug in a scripted peer.
  */
 export interface Transport {
+  readonly pid?: number;
   write(line: string): void;
   onLine(cb: (line: string) => void): void;
   /** Called once when the peer goes away (process exit, stream end). */
@@ -43,6 +44,9 @@ export function spawnTransport(opts: SpawnOptions): Transport & { stderrTail(): 
   });
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   return {
+    get pid() {
+      return closed === undefined ? child.pid : undefined;
+    },
     write(line) {
       if (closed === undefined) child.stdin.write(line + '\n');
     },
@@ -119,6 +123,10 @@ export class RpcClient {
 
   get closed(): string | undefined {
     return this.closedReason;
+  }
+
+  get pid(): number | undefined {
+    return this.transport.pid;
   }
 
   onNotification(h: NotificationHandler): void {

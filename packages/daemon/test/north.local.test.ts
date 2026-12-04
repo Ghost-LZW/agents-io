@@ -111,6 +111,23 @@ describe('module.connect: a module takes a local socket connection', () => {
   });
 });
 
+describe('KernelContext.host.external: a module says where its client came in', () => {
+  it('the callout carries the module\'s own id as endpoint, whatever module it is; another module\'s id is refused before the host is asked', async () => {
+    const seen: { k?: KernelContext; conns: ModuleConnection[] } = { conns: [] };
+    const w = await daemon({ moduleRegistry: new ModuleRegistry([...builtinModules.modules, { manifest: echo(seen), origin: 'module' }], { fields: Object.fromEntries(builtinModules.fields) }) });
+    const host = await w.host({ name: 'xwo', callouts: ['external'] });
+    const asked: unknown[] = [];
+    host.onRequest('policy', (f) => (asked.push(f), { verdict: 'allow' }));
+    const k = seen.k!;
+    const args = { client: 'web', principal: 'external:web', op: 'input' as const, sessionKey: 'S1', content: [{ type: 'text' as const, text: 'hi' }], id: 'in-1' };
+    expect(await k.host.external({ ...args, endpoint: 'echo' })).toEqual({ verdict: 'allow' });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({ hook: 'external', args: { ...args, endpoint: 'echo' } });
+    await expect(k.host.external({ ...args, endpoint: 'acp-server' })).rejects.toThrow(/module echo: host\.external: endpoint must be the module's own id/);
+    expect(asked).toHaveLength(1);
+  });
+});
+
 describe('ModuleManifest.cli: a module adds a command to aio', () => {
   it('names and options are checked when registering, one module\'s each; the CLI parses its options and runs it; --help prints its usage', async () => {
     const m = (cli: unknown, id = 'x'): ModuleManifest => ({ id, kind: 'feature', cli: cli as never, setup: () => ({}) });

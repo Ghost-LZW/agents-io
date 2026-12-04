@@ -15,12 +15,21 @@ import {
   type Evidence,
   type InputRecord,
   type Watch,
+  type WatchAgentEventSource,
   type WatchSource,
   type ContactArgs,
 } from '@agents-io/protocol';
 import { IdentityMap, OWNER_LABEL, ownerIdentities } from './identity.js';
 
 export type { ControlArgs };
+
+/** Default maximum number of active watches per target session. */
+export const DEFAULT_WATCH_LIMIT = 20;
+
+/** One `policy.watchAllowlist` entry. */
+export type WatchAllowlistEntry = Partial<
+  Pick<WatchSource, 'channel' | 'account' | 'conversation' | 'conversationKind' | 'provider' | 'webhook' | 'schedule'>
+> & { agentEvent?: WatchAgentEventSource };
 
 /** The protocol `Policy`; kept as an alias for existing imports. */
 export type SessionPolicy = Policy;
@@ -57,9 +66,12 @@ export interface DefaultPolicyOptions {
   ownerEvidence?: Evidence[];
   /**
    * Sources an agent may watch without asking anyone. Each entry matches when every
-   * field it sets equals the watch's source (channel, account, conversation, conversationKind).
+   * field it sets equals the watch's source (channel, account, conversation, conversationKind,
+   * provider, webhook, schedule, agentEvent).
    */
-  watchAllowlist?: Partial<Pick<WatchSource, 'channel' | 'account' | 'conversation' | 'conversationKind'>>[];
+  watchAllowlist?: WatchAllowlistEntry[];
+  /** Maximum active watches per target session (default 20). */
+  watchLimit?: number;
   /**
    * Which agent may contact which (`Policy.contact`): `from` / `to` are agent names or `*`,
    * `ops` limits the operations (default all). Nothing listed: every contact is denied.
@@ -172,13 +184,22 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       };
     },
 
+    watchLimit: o.watchLimit ?? DEFAULT_WATCH_LIMIT,
+
     async watch({ watch, by }: { watch: Watch; by: Origin }): Promise<'allow' | 'deny'> {
       if (isOwner(by)) return 'allow';
       if (by.kind !== 'agent' && by.kind !== 'system') return 'deny';
       const src = watch.source;
-      const ok = (o.watchAllowlist ?? []).some((a) =>
-        (['channel', 'account', 'conversation', 'conversationKind'] as const).every((k) => a[k] === undefined || a[k] === src[k]),
-      );
+      const ok = (o.watchAllowlist ?? []).some((a) => {
+        if (!(['channel', 'account', 'conversation', 'conversationKind', 'provider', 'webhook', 'schedule'] as const).every((k) => a[k] === undefined || a[k] === src[k])) {
+          return false;
+        }
+        if (a.agentEvent !== undefined) {
+          if (!src.agentEvent) return false;
+          return (['event', 'agent', 'sessionKey', 'machineId'] as const).every((k) => a.agentEvent![k] === undefined || a.agentEvent![k] === src.agentEvent![k]);
+        }
+        return true;
+      });
       return ok ? 'allow' : 'deny';
     },
 
@@ -204,6 +225,7 @@ export function withDefaults(p: SessionPolicy = {}): FullPolicy {
     control: p.control?.bind(p) ?? d.control,
     escalate: p.escalate?.bind(p) ?? d.escalate,
     watch: p.watch?.bind(p) ?? d.watch,
+    watchLimit: p.watchLimit ?? d.watchLimit,
     triage: p.triage?.bind(p) ?? d.triage,
     contact: p.contact?.bind(p) ?? d.contact,
   };

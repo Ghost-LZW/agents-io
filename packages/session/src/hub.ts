@@ -88,6 +88,8 @@ export class Hub {
   private deferred: Sub[] = [];
   /** `onAttention` listeners. */
   private readonly attentionListeners = new Set<(sessionKey: string, attention: Attention) => void>();
+  /** `onEvent` listeners (durable committed events). */
+  private readonly eventListeners = new Set<(event: SessionEvent) => void>();
   /** Per session, the `seq` of the last attention told to them. */
   private readonly toldAttention = new Map<string, number>();
 
@@ -191,7 +193,18 @@ export class Hub {
   private publish(e: SessionEvent): void {
     this.index(e);
     for (const s of this.subs.get(e.sessionKey) ?? []) s.offer(e);
-    if (this.attentionListeners.size && !isEphemeral(e)) this.tellAttention(e);
+    if (!isEphemeral(e)) {
+      if (this.eventListeners.size) {
+        for (const fn of this.eventListeners) {
+          try {
+            fn(e);
+          } catch {
+            // a listener's failure is its own: the append has happened
+          }
+        }
+      }
+      if (this.attentionListeners.size) this.tellAttention(e);
+    }
   }
 
   /**
@@ -226,6 +239,15 @@ export class Hub {
   onAttention(fn: (sessionKey: string, attention: Attention) => void): () => void {
     this.attentionListeners.add(fn);
     return () => this.attentionListeners.delete(fn);
+  }
+
+  /**
+   * `fn` hears every committed durable event across sessions, once published.
+   * Returns the function that removes it.
+   */
+  onEvent(fn: (event: SessionEvent) => void): () => void {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
   }
 
   /**

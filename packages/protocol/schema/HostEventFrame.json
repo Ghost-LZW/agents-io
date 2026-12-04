@@ -439,6 +439,120 @@
                 "correlation": {
                   "type": "string"
                 },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "channelContext": {
                   "type": "object",
                   "patternProperties": {
@@ -857,6 +971,120 @@
                 },
                 "sentAt": {
                   "type": "number"
+                },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
                 },
                 "raw": {}
               }
@@ -1291,6 +1519,120 @@
                 "correlation": {
                   "type": "string"
                 },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "channelContext": {
                   "type": "object",
                   "patternProperties": {
@@ -1709,6 +2051,1200 @@
                 },
                 "sentAt": {
                   "type": "number"
+                },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "raw": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "hook",
+        "args"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "policy",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "hook": {
+          "const": "front",
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "required": [
+            "rule",
+            "input",
+            "envelope"
+          ],
+          "properties": {
+            "rule": {
+              "type": "string"
+            },
+            "agent": {
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "required": [
+                "inputId",
+                "origin",
+                "content",
+                "replyRoute",
+                "channelContext"
+              ],
+              "properties": {
+                "inputId": {
+                  "type": "string"
+                },
+                "origin": {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "principal",
+                    "evidence",
+                    "via",
+                    "adapter"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "human",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "system",
+                          "type": "string"
+                        },
+                        {
+                          "const": "peer",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "principal": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "labels"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "labels": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "evidence": {
+                      "anyOf": [
+                        {
+                          "const": "platform_signed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "dkim_pass",
+                          "type": "string"
+                        },
+                        {
+                          "const": "device_only",
+                          "type": "string"
+                        },
+                        {
+                          "const": "none",
+                          "type": "string"
+                        },
+                        {
+                          "const": "daemon",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "declared": {
+                      "type": "string"
+                    },
+                    "self": {
+                      "type": "boolean"
+                    },
+                    "via": {
+                      "type": "string"
+                    },
+                    "adapter": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "content": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "text",
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "ref",
+                          "mime"
+                        ],
+                        "properties": {
+                          "type": {
+                            "anyOf": [
+                              {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              {
+                                "const": "file",
+                                "type": "string"
+                              },
+                              {
+                                "const": "audio",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "ref": {
+                            "type": "string"
+                          },
+                          "mime": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "quote",
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "fromMessageId": {
+                            "type": "string"
+                          },
+                          "declared": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text",
+                          "startMs",
+                          "endMs",
+                          "stable"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "transcript",
+                            "type": "string"
+                          },
+                          "speaker": {
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "startMs": {
+                            "type": "number"
+                          },
+                          "endMs": {
+                            "type": "number"
+                          },
+                          "stable": {
+                            "type": "boolean"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "name",
+                          "data"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "event",
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "data": {
+                            "type": "object",
+                            "patternProperties": {
+                              "^(.*)$": {}
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "uri"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "ref",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "mime": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "replyRoute": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "channelRef": {
+                  "type": "string"
+                },
+                "cause": {
+                  "type": "object",
+                  "required": [
+                    "peer",
+                    "basis"
+                  ],
+                  "properties": {
+                    "peer": {
+                      "type": "string"
+                    },
+                    "basis": {
+                      "anyOf": [
+                        {
+                          "const": "internal",
+                          "type": "string"
+                        },
+                        {
+                          "const": "recovered",
+                          "type": "string"
+                        },
+                        {
+                          "const": "declared",
+                          "type": "string"
+                        },
+                        {
+                          "const": "none",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "hop": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "chain": {
+                      "type": "string"
+                    },
+                    "from": {
+                      "type": "object",
+                      "required": [
+                        "sessionKey",
+                        "turnId"
+                      ],
+                      "properties": {
+                        "sessionKey": {
+                          "type": "string"
+                        },
+                        "turnId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "rootPrincipal": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "carried": {
+                      "type": "object",
+                      "required": [
+                        "external",
+                        "watched",
+                        "group"
+                      ],
+                      "properties": {
+                        "external": {
+                          "type": "boolean"
+                        },
+                        "watched": {
+                          "type": "boolean"
+                        },
+                        "group": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                },
+                "correlation": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "channelContext": {
+                  "type": "object",
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "envelope": {
+              "type": "object",
+              "required": [
+                "v",
+                "id",
+                "channel",
+                "account",
+                "conversation",
+                "sender",
+                "content",
+                "replyRoute"
+              ],
+              "properties": {
+                "v": {
+                  "const": 1,
+                  "type": "number"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "channel": {
+                  "type": "string"
+                },
+                "account": {
+                  "type": "string"
+                },
+                "conversation": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "kind"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "dm",
+                          "type": "string"
+                        },
+                        {
+                          "const": "group",
+                          "type": "string"
+                        },
+                        {
+                          "const": "thread",
+                          "type": "string"
+                        },
+                        {
+                          "const": "meeting",
+                          "type": "string"
+                        },
+                        {
+                          "const": "call",
+                          "type": "string"
+                        },
+                        {
+                          "const": "mail",
+                          "type": "string"
+                        },
+                        {
+                          "const": "other",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "threadId": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "sender": {
+                  "type": "object",
+                  "required": [
+                    "channelUserId",
+                    "evidence"
+                  ],
+                  "properties": {
+                    "channelUserId": {
+                      "type": "string"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "isBot": {
+                      "type": "boolean"
+                    },
+                    "evidence": {
+                      "anyOf": [
+                        {
+                          "const": "platform_signed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "dkim_pass",
+                          "type": "string"
+                        },
+                        {
+                          "const": "device_only",
+                          "type": "string"
+                        },
+                        {
+                          "const": "none",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "declared": {
+                      "type": "string"
+                    },
+                    "cause": {
+                      "type": "object",
+                      "required": [
+                        "hop"
+                      ],
+                      "properties": {
+                        "hop": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "chain": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                "content": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "text",
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "ref",
+                          "mime"
+                        ],
+                        "properties": {
+                          "type": {
+                            "anyOf": [
+                              {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              {
+                                "const": "file",
+                                "type": "string"
+                              },
+                              {
+                                "const": "audio",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "ref": {
+                            "type": "string"
+                          },
+                          "mime": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "quote",
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "fromMessageId": {
+                            "type": "string"
+                          },
+                          "declared": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text",
+                          "startMs",
+                          "endMs",
+                          "stable"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "transcript",
+                            "type": "string"
+                          },
+                          "speaker": {
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "startMs": {
+                            "type": "number"
+                          },
+                          "endMs": {
+                            "type": "number"
+                          },
+                          "stable": {
+                            "type": "boolean"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "name",
+                          "data"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "event",
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "data": {
+                            "type": "object",
+                            "patternProperties": {
+                              "^(.*)$": {}
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "uri"
+                        ],
+                        "properties": {
+                          "type": {
+                            "const": "ref",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "mime": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                },
+                "mentions": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "isBot": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
+                "rootMessageId": {
+                  "type": "string"
+                },
+                "parentMessageId": {
+                  "type": "string"
+                },
+                "context": {
+                  "type": "object",
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "replyRoute": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "admission": {
+                  "anyOf": [
+                    {
+                      "const": "dispatch",
+                      "type": "string"
+                    },
+                    {
+                      "const": "observe",
+                      "type": "string"
+                    },
+                    {
+                      "const": "drop",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "modeHint": {
+                  "anyOf": [
+                    {
+                      "const": "queue",
+                      "type": "string"
+                    },
+                    {
+                      "const": "steer",
+                      "type": "string"
+                    },
+                    {
+                      "const": "interrupt",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "revisionOf": {
+                  "type": "string"
+                },
+                "sentAt": {
+                  "type": "number"
+                },
+                "source": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner_device",
+                          "type": "string"
+                        },
+                        {
+                          "const": "owner_voice",
+                          "type": "string"
+                        },
+                        {
+                          "const": "channel",
+                          "type": "string"
+                        },
+                        {
+                          "const": "a2a",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agent_send",
+                          "type": "string"
+                        },
+                        {
+                          "const": "conversation_relay",
+                          "type": "string"
+                        },
+                        {
+                          "const": "task_handoff",
+                          "type": "string"
+                        },
+                        {
+                          "const": "inbox_wake",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pr_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "extension_event",
+                          "type": "string"
+                        },
+                        {
+                          "const": "agents_api",
+                          "type": "string"
+                        },
+                        {
+                          "const": "webhook",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timer",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unknown",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "conversationId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "manager": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "channel": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "kind"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "replyTo": {
+                      "type": "string"
+                    },
+                    "chainId": {
+                      "type": "string"
+                    },
+                    "hop": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "webhook": {
+                      "type": "string"
+                    }
+                  }
                 },
                 "raw": {}
               }
@@ -2652,6 +4188,120 @@
                       },
                       "correlation": {
                         "type": "string"
+                      },
+                      "source": {
+                        "type": "object",
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "owner_device",
+                                "type": "string"
+                              },
+                              {
+                                "const": "owner_voice",
+                                "type": "string"
+                              },
+                              {
+                                "const": "channel",
+                                "type": "string"
+                              },
+                              {
+                                "const": "a2a",
+                                "type": "string"
+                              },
+                              {
+                                "const": "agent_send",
+                                "type": "string"
+                              },
+                              {
+                                "const": "conversation_relay",
+                                "type": "string"
+                              },
+                              {
+                                "const": "task_handoff",
+                                "type": "string"
+                              },
+                              {
+                                "const": "inbox_wake",
+                                "type": "string"
+                              },
+                              {
+                                "const": "pr_event",
+                                "type": "string"
+                              },
+                              {
+                                "const": "extension_event",
+                                "type": "string"
+                              },
+                              {
+                                "const": "agents_api",
+                                "type": "string"
+                              },
+                              {
+                                "const": "webhook",
+                                "type": "string"
+                              },
+                              {
+                                "const": "timer",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unknown",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "conversationId": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "manager": {
+                            "type": "string"
+                          },
+                          "machineId": {
+                            "type": "string"
+                          },
+                          "channel": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "kind"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "replyTo": {
+                            "type": "string"
+                          },
+                          "chainId": {
+                            "type": "string"
+                          },
+                          "hop": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "provider": {
+                            "type": "string"
+                          },
+                          "webhook": {
+                            "type": "string"
+                          }
+                        }
                       },
                       "channelContext": {
                         "type": "object",
@@ -3804,6 +5454,120 @@
                       "correlation": {
                         "type": "string"
                       },
+                      "source": {
+                        "type": "object",
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "owner_device",
+                                "type": "string"
+                              },
+                              {
+                                "const": "owner_voice",
+                                "type": "string"
+                              },
+                              {
+                                "const": "channel",
+                                "type": "string"
+                              },
+                              {
+                                "const": "a2a",
+                                "type": "string"
+                              },
+                              {
+                                "const": "agent_send",
+                                "type": "string"
+                              },
+                              {
+                                "const": "conversation_relay",
+                                "type": "string"
+                              },
+                              {
+                                "const": "task_handoff",
+                                "type": "string"
+                              },
+                              {
+                                "const": "inbox_wake",
+                                "type": "string"
+                              },
+                              {
+                                "const": "pr_event",
+                                "type": "string"
+                              },
+                              {
+                                "const": "extension_event",
+                                "type": "string"
+                              },
+                              {
+                                "const": "agents_api",
+                                "type": "string"
+                              },
+                              {
+                                "const": "webhook",
+                                "type": "string"
+                              },
+                              {
+                                "const": "timer",
+                                "type": "string"
+                              },
+                              {
+                                "const": "unknown",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "conversationId": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "manager": {
+                            "type": "string"
+                          },
+                          "machineId": {
+                            "type": "string"
+                          },
+                          "channel": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "kind"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            }
+                          },
+                          "replyTo": {
+                            "type": "string"
+                          },
+                          "chainId": {
+                            "type": "string"
+                          },
+                          "hop": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "provider": {
+                            "type": "string"
+                          },
+                          "webhook": {
+                            "type": "string"
+                          }
+                        }
+                      },
                       "channelContext": {
                         "type": "object",
                         "patternProperties": {
@@ -4497,6 +6261,120 @@
                           },
                           "correlation": {
                             "type": "string"
+                          },
+                          "source": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "anyOf": [
+                                  {
+                                    "const": "owner_device",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "owner_voice",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "channel",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "a2a",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "agent_send",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "conversation_relay",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "task_handoff",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "inbox_wake",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "pr_event",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "extension_event",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "agents_api",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "webhook",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "timer",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "unknown",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "conversationId": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "manager": {
+                                "type": "string"
+                              },
+                              "machineId": {
+                                "type": "string"
+                              },
+                              "channel": {
+                                "type": "object",
+                                "required": [
+                                  "id",
+                                  "kind"
+                                ],
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "kind": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "replyTo": {
+                                "type": "string"
+                              },
+                              "chainId": {
+                                "type": "string"
+                              },
+                              "hop": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "provider": {
+                                "type": "string"
+                              },
+                              "webhook": {
+                                "type": "string"
+                              }
+                            }
                           },
                           "channelContext": {
                             "type": "object",
@@ -5704,6 +7582,120 @@
                           "correlation": {
                             "type": "string"
                           },
+                          "source": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "anyOf": [
+                                  {
+                                    "const": "owner_device",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "owner_voice",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "channel",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "a2a",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "agent_send",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "conversation_relay",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "task_handoff",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "inbox_wake",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "pr_event",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "extension_event",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "agents_api",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "webhook",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "timer",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "unknown",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "conversationId": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "manager": {
+                                "type": "string"
+                              },
+                              "machineId": {
+                                "type": "string"
+                              },
+                              "channel": {
+                                "type": "object",
+                                "required": [
+                                  "id",
+                                  "kind"
+                                ],
+                                "properties": {
+                                  "id": {
+                                    "type": "string"
+                                  },
+                                  "kind": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              "replyTo": {
+                                "type": "string"
+                              },
+                              "chainId": {
+                                "type": "string"
+                              },
+                              "hop": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "provider": {
+                                "type": "string"
+                              },
+                              "webhook": {
+                                "type": "string"
+                              }
+                            }
+                          },
                           "channelContext": {
                             "type": "object",
                             "patternProperties": {
@@ -6166,16 +8158,9 @@
               "type": "string"
             },
             "endpoint": {
-              "anyOf": [
-                {
-                  "const": "acp-server",
-                  "type": "string"
-                },
-                {
-                  "const": "ag-ui",
-                  "type": "string"
-                }
-              ]
+              "pattern": "^[a-z0-9][a-z0-9._-]*$",
+              "maxLength": 128,
+              "type": "string"
             }
           }
         }

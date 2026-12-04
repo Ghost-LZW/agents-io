@@ -56,10 +56,10 @@ const message = (f: () => unknown) => {
 };
 
 describe('channel registry', () => {
-  it('the built-in registry is lark-bot, mail, bridge, module; its ids and the daemon\'s are reserved; ConfigFile is its schema', () => {
-    expect(builtinChannels.types).toEqual(['lark-bot', 'mail', 'bridge', 'module']);
+  it('the built-in registry includes all built-in channel types; its ids and the daemon\'s are reserved; ConfigFile is its schema', () => {
+    expect(builtinChannels.types).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'bridge', 'module']);
     expect(CORE_CHANNEL_IDS).toEqual(['local', 'agent']);
-    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'local', 'agent']);
+    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'local', 'agent']);
     expect(RESERVED_CHANNEL_IDS).toBe(builtinChannels.reservedIds);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
     expect(configFileSchema(builtinHarnesses, builtinChannels)).toBe(ConfigFile);

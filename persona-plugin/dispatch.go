@@ -176,6 +176,12 @@ func normalize(it inboundItem) itemRec {
 		ctx[k] = v
 	}
 	rec.ChatName = oneLine(contextString(ctx, "chatName", "chat_name", "conversationName", "subject", "title"), 80)
+	if in.Source != nil {
+		rec.SourceKind = oneLine(in.Source.Kind, 32)
+		if in.Source.Channel != nil && in.Source.Channel.Name != "" {
+			rec.SourceChannelName = clipRunes(in.Source.Channel.Name, channelNameMaxChar)
+		}
+	}
 	if u := contextString(ctx, "url", "link", "permalink", "messageUrl", "message_url"); strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
 		rec.URL = oneLine(u, 1000)
 	}

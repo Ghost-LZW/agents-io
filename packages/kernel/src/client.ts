@@ -43,6 +43,7 @@ import {
   type TuiAttach,
   type Watch,
   type WatchDraft,
+  type WatchListFilter,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
 import type { ClientCommand, ServerFrame, SessionInfo } from './frames.js';
@@ -237,8 +238,9 @@ export class LocalClient {
     return this.value({ type: 'watch.remove', watchId });
   }
 
-  watchList(sessionKey?: string): Promise<Watch[]> {
-    return this.value({ type: 'watch.list', ...(sessionKey !== undefined ? { sessionKey } : {}) });
+  watchList(filter?: string | WatchListFilter): Promise<Watch[]> {
+    const params = typeof filter === 'string' ? { sessionKey: filter } : (filter ?? {});
+    return this.value({ type: 'watch.list', ...params });
   }
 
   /** Topics of flat conversations (decision 6), newest activity first. */

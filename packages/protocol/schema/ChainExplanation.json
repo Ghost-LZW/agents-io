@@ -105,6 +105,9 @@
               },
               "sessionKey": {
                 "type": "string"
+              },
+              "wouldLimit": {
+                "type": "boolean"
               }
             }
           },

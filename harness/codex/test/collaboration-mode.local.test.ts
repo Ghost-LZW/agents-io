@@ -39,4 +39,9 @@ describe('collaboration-mode', () => {
     await c.until(isCompleted);
     expect(fake.sent('turn/start')[0]!.params.collaborationMode.settings.model).toBe('gpt-default');
   });
+
+  it('refuses isolatedPosture with launch_unsupported because Codex cannot enforce Inbox isolation', async () => {
+    const { harness } = setup();
+    await expect(open(harness, { isolatedPosture: true })).rejects.toThrow(/launch_unsupported/);
+  });
 });

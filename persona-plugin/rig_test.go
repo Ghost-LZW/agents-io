@@ -69,6 +69,7 @@ func fastTimings() timings {
 		queuedMost: 250 * ms, missingAfter: 100 * ms,
 		notSentRetry: 10 * ms, notSentMost: 400 * ms,
 		deliverWaitMost: 2 * time.Second, unsureRetry: 20 * ms, scopeRetryMost: 200 * ms,
+		scopeRefresh:    50 * ms,
 		changedDebounce: 10 * ms, capsEvery: time.Hour, hubTimeout: 2 * time.Second,
 		runsMost: 4,
 		send:     300 * ms, echoWait: 300 * ms, echoKeep: 10 * time.Minute, sendWindow: time.Minute, sendReuse: time.Hour,

@@ -12,7 +12,7 @@ import type {
 } from '@agents-io/protocol';
 import { preface } from './content.js';
 import { AsyncQueue } from './queue.js';
-import { inputSummary, itemTitle, itemType, planSteps, preview, resultText, riskOf } from './tools.js';
+import { approvalPreview, inputSummary, itemTitle, itemType, planSteps, preview, resultPreviewText, riskOf } from './tools.js';
 
 /**
  * Claude Code's own interactive TUI as the harness of a session (decision 15). The host provides
@@ -203,7 +203,10 @@ export class ClaudeTuiSession implements HarnessSession {
         const turnId = this.turn?.turnId ?? this.foreignTurn(undefined);
         const tool = String(b.tool_name ?? 'tool');
         const failed = h.event === 'PostToolUseFailure';
-        const text = failed ? String(b.error ?? 'failed') : resultText((b.tool_response as { content?: unknown } | undefined)?.content ?? b.tool_response);
+        const res = b.tool_response;
+        const text = failed
+          ? String(b.error ?? 'failed')
+          : resultPreviewText(tool, b.tool_input, (res as { content?: unknown } | undefined)?.content ?? res, res, false, typeof b.cwd === 'string' ? b.cwd : undefined);
         const p = preview(text, 400);
         this.push(
           { t: 'item.completed', item: { itemId: toolId(b), type: itemType(tool), title: itemTitle(tool, b.tool_input), status: failed ? 'failed' : 'completed', result: { preview: p.preview, truncated: p.truncated, isError: failed } } },
@@ -218,7 +221,7 @@ export class ClaudeTuiSession implements HarnessSession {
         const requestId = `tui_perm_${randomUUID()}`;
         const entry = { answer: h.answer, done: false };
         this.permissions.set(requestId, entry);
-        const summary = inputSummary(tool, b.tool_input);
+        const summary = approvalPreview(tool, b.tool_input, typeof b.cwd === 'string' ? b.cwd : undefined) ?? inputSummary(tool, b.tool_input);
         this.push(
           {
             t: 'request.opened',

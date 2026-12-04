@@ -102,6 +102,7 @@ function strangersOptions(k: KernelContext): StrangersOptions {
  */
 function askOwner(k: KernelContext, ctx: TurnContext): Resolver | undefined {
   if (ctx.run.profile === 'bypass' || ctx.live) return undefined;
+  if (ctx.sessionKey.startsWith('persona-rt:') || ctx.sessionKey.startsWith('persona-rt-inbox:')) return undefined;
   if (ctx.inputs.some((i) => (i.origin.principal?.labels ?? []).includes('owner'))) return undefined;
   const to = k.ownerRoute();
   const owners = k.owner().principals;

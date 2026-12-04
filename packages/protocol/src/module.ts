@@ -4,7 +4,7 @@ import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
-import type { Audience, Level, SessionEvent } from './events.js';
+import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
@@ -337,7 +337,7 @@ export interface ModuleHooks {
    * Synchronous and quick; a throw is the policy's error (the lane denies the request). Served
    * from when the daemon runs to the end. The stranger approval: a guest's turn asks the owner.
    */
-  resolver?(ctx: TurnContext): Resolver | undefined;
+  resolver?(ctx: TurnContext, req?: BodyOf<'request.opened'>, native?: unknown): Resolver | undefined;
   /**
    * The run of a session's next turn, over what the agent's policy planned. (What the owner set
    * for a session, a preset too, is the kernel's to apply: `KernelContext.runConfig`.)
@@ -684,6 +684,14 @@ export interface KernelSubscription extends AsyncIterable<SessionEvent> {
   close(): void;
 }
 
+/** A module's subscription to a session's events for a reader outside the daemon (`KernelContext.subscribeExternal`). */
+export interface KernelExternalSubscription extends KernelSubscription {
+  /** The seq of the session's last logged event when the subscription was opened. */
+  readonly head: number;
+  /** With `fromSeq`: the durable events after it that the reader may read now, in seq order (none withheld, held or `internal`). */
+  readonly replayed: readonly SessionEvent[];
+}
+
 /**
  * What a module gets of the kernel: views of the host's core objects, each an existing capability
  * of the host (nothing a built-in feature could not already do). A module is in-process code the
@@ -710,10 +718,25 @@ export interface KernelContext {
    * behind the log's floor or ahead of its head: a snapshot first, LN-10). Live ephemeral events
    * (text deltas, progress) come too, and a module that reads too slowly loses only those
    * (`dropped`); durable ones are re-read from the log, never lost. What it reads is everything
-   * the log has: a module that shows it to someone outside the daemon applies what they may see
-   * (U20's `withholding` for an external reader, DL-7). Close it when done.
+   * the log has: a module that shows it to someone outside the daemon reads it through
+   * `subscribeExternal` instead, which applies what they may see (U20, DL-7). Close it when done.
    */
   subscribe(sessionKey: string, o?: { fromSeq?: number }): KernelSubscription;
+  /**
+   * A session's events as someone outside the daemon may read them (U20, INVARIANTS DL-7): for a
+   * module that shows a session to a reader on another machine (a north projection, a frontend's
+   * provider). As `subscribe` (tier `full`, never `internal`), through the kernel's gate: nothing of
+   * a turn an `outbound.scoped` host checks comes before its answer is past the host's exit check
+   * (an event that waits holds back everything after it: the order stays the log's); one the host
+   * held for good never comes; a checked turn's text deltas are dropped (its final text says it all).
+   * `replayed` holds the durable events after `fromSeq` (default 0: the whole log) the reader may
+   * read now, and the iteration gives the ones still waiting once released, then what is logged
+   * after `head`, with nothing lost or given twice in between. The gate decides when an event may
+   * leave, never what of it: which audiences and which fields a reader gets is still the module's
+   * to decide, and a `session.snapshot` the iteration may give (LN-10: the reader fell behind) is
+   * the kernel's fold of the whole log, not gated, so never a reader's to see. Close it when done.
+   */
+  subscribeExternal(sessionKey: string, o?: { fromSeq?: number }): KernelExternalSubscription;
   /**
    * The host's blob store, to put media a module's client sends (an image in a prompt) where
    * inputs point at it (`ContentBlock.ref`): content-addressed, at most the store's limit (a larger
@@ -918,8 +941,33 @@ export interface KernelContext {
   readonly lanes: {
     /** A lane is open for the session. */
     has(sessionKey: string): boolean;
-    /** Open the session's lane (with this agent, for a new session). */
-    open(sessionKey: string, agent?: string): Promise<void>;
+    /**
+     * Open the session's lane (with this agent, and optional workspace cwd, in-memory env,
+     * native disallowed tool rules, loop-guard principal exemptions, reset, or eager harness open).
+     */
+    open(
+      sessionKey: string,
+      agent?: string,
+      opts?: {
+        cwd?: string;
+        env?: Record<string, string>;
+        disallowedTools?: readonly string[];
+        allowedMcpTools?: readonly string[];
+        isolatedPosture?: boolean;
+        loopGuardExemptPrincipals?: readonly string[];
+        eager?: boolean;
+        reset?: boolean;
+      },
+    ): Promise<{ workerPid?: number } | void>;
+    /** OS PID of the live harness child process backing this session's lane, when available. */
+    workerPid?(sessionKey: string): number | undefined;
+    /** Close an open lane (and its harness child process), if any. */
+    close?(sessionKey: string, reason?: string): Promise<void>;
+    /**
+     * Set or clear authoritative per-session instructions (`HarnessOpenArgs.instructions`) on an
+     * idle session; throws an error with `code: 'busy'` when a turn or pending request is active.
+     */
+    setInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
     /**
      * A client command (input, interrupt, resolve, …) to a session, as from `origin`: a peer's, as
      * for `input` (any other origin rejects); the policy decides as for any client.
@@ -1029,7 +1077,11 @@ export interface KernelContext {
     answers(hook: string): boolean;
     /** The host that last connected declaring `hook`, while it is not answering it: what that hook decides is denied until it is back. */
     heldBy(hook: 'outbound' | 'external'): string | undefined;
-    /** Ask the host's `external` hook (while it `answers('external')`); throws when no valid answer comes in time. */
+    /**
+     * Ask the host's `external` hook (while it `answers('external')`); throws when no valid answer
+     * comes in time. `args.endpoint` says where the client came in: the module's own id (another
+     * throws), which a module that is not the external MCP endpoint always gives.
+     */
     external(args: ExternalCalloutArgs): Promise<ExternalCalloutAnswer>;
     /** Whether `token` is the host token (a module never gets the token itself). */
     isToken(token: string): boolean;

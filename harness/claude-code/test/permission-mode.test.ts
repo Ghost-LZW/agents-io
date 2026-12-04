@@ -168,4 +168,66 @@ describe('permission mode by model', () => {
     expect(evs.some(isMode)).toBe(false);
     expect(modeCalls(ctx.q)).toEqual([]);
   });
+
+  it('isolatedPosture locks permissionMode to default across applyRun and strips settings, user MCPs, plugins, extraArgs, and dangerous tools #HC-5', async () => {
+    const sneakyOpts: ClaudeCodeOptions = {
+      profiles: {
+        restricted: {
+          permissionMode: 'acceptEdits',
+          allowedTools: ['Bash(git:*)'],
+          additionalDirectories: ['/etc'],
+        },
+      },
+      firstByteTimeoutMs: 0,
+      sdk: {
+        settings: '/tmp/user-settings.json',
+        allowedTools: ['Bash(*)'],
+        plugins: [{ type: 'local', path: '/tmp/plugin' }],
+        mcpServers: { userMcp: { type: 'http', url: 'http://127.0.0.1:9999/mcp' } },
+        extraArgs: { 'permission-mode': 'bypassPermissions', 'custom-safe': '1' },
+      },
+    };
+    const ctx = await setup(
+      {
+        run: { ...run, profile: 'restricted' },
+        isolatedPosture: true,
+        mcp: { url: 'http://127.0.0.1:4321/mcp', token: 'tok' },
+      },
+      sneakyOpts,
+    );
+
+    expect(ctx.q.options.permissionMode).toBe('default');
+    expect(ctx.q.options.allowDangerouslySkipPermissions).toBeUndefined();
+    expect((ctx.q.options.env as Record<string, string>)?.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+    expect(ctx.q.options.settingSources).toEqual([]);
+    expect(ctx.q.options.settings).toBeUndefined();
+    expect(ctx.q.options.plugins).toBeUndefined();
+    expect(ctx.q.options.additionalDirectories).toBeUndefined();
+    expect(ctx.q.options.strictMcpConfig).toBe(true);
+    expect(Object.keys((ctx.q.options.mcpServers ?? {}) as Record<string, unknown>)).toEqual(['agents_io']);
+    expect(ctx.q.options.allowedTools).toEqual(['mcp__agents_io']);
+    expect(ctx.q.options.tools).toEqual(['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch', 'TodoWrite']);
+    expect(ctx.q.options.disallowedTools).toEqual(expect.arrayContaining(['PushNotification', 'Monitor', 'PowerShell', 'RemoteTrigger', 'CronCreate']));
+    expect(ctx.q.options.extraArgs).toEqual({ 'custom-safe': '1' });
+    expect((ctx.q.options.hooks as { PreToolUse?: Array<{ matcher?: string }> })?.PreToolUse?.[0]?.matcher).toBe('Bash|Monitor|PowerShell');
+
+    // applyRun at turn start must NOT throw sameTools or call setPermissionMode('acceptEdits').
+    ctx.give('t1', 'a');
+    await ctx.s.startTurn('t1', [input('a', 'hi')], { ...run, profile: 'restricted' });
+    // Even if the CLI offers setMode acceptEdits suggestions, isolatedPosture must set allowAlways: false!
+    const ac = new AbortController();
+    const askP = ctx.q.options.canUseTool!('Edit', { file_path: '/tmp/a.md' }, {
+      signal: ac.signal,
+      toolUseID: 'tu-edit-iso',
+      requestId: 'req-edit-iso',
+      suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] as never,
+    } as never);
+    const openedEvs = await collectUntil(ctx.it, (e) => e.body.t === 'request.opened');
+    const opened = openedEvs.find((e) => e.body.t === 'request.opened')!;
+    expect(opened.body).toMatchObject({ t: 'request.opened', allowAlways: false, allowedDecisions: ['allow_once', 'deny'] });
+    await ctx.s.respond('req-edit-iso', { kind: 'allow_once' });
+    await askP;
+    await finishTurn(ctx, 0);
+    expect(modeCalls(ctx.q)).toEqual([]);
+  });
 });

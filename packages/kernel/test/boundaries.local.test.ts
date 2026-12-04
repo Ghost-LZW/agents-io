@@ -97,4 +97,26 @@ describe('scripts/boundaries.mjs: package.json dependencies', () => {
     const two = workspace({ ...base, 'packages/kernel': { ...kernel(), root: true }, 'packages/daemon': { ...kernel(), root: true } });
     expect(check(two)).toMatchObject({ status: 1, out: expect.stringContaining('more than one composition root (root: true): packages/kernel, packages/daemon') });
   });
+  it('a plugin (a module nothing in the workspace registers) is no part of a build: the composition root may not depend on it or import it in its bundle, a core package not even for its tests, and no `may` list names it; the plugin itself is held to its own `may` list, and may use the daemon in its tests', () => {
+    const plugin: Pkg = { role: 'plugin', may: ['packages/protocol'], deps: { dependencies: { '@agents-io/protocol': W }, devDependencies: { '@agents-io/daemon': W, '@agents-io/testkit': W } } };
+    const root = (deps: Record<string, Record<string, string>>, src?: Record<string, string>): Pkg => ({ role: 'core', root: true, may: ['packages/protocol'], bundle: ['src/bundle.ts'], deps, ...(src ? { src } : {}) });
+    expect(check(workspace({ ...base, 'plugin/front': plugin, 'packages/daemon': root({ dependencies: { '@agents-io/acme': W } }) }))).toMatchObject({ status: 0 });
+
+    for (const field of ['dependencies', 'devDependencies']) {
+      const r = check(workspace({ ...base, 'plugin/front': plugin, 'packages/daemon': root({ [field]: { '@agents-io/front': W } }) }));
+      expect(r.status, field).toBe(1);
+      expect(r.out, field).toContain('packages/daemon/package.json  dep:@agents-io/front: 0 -> 1');
+    }
+    const imported = check(workspace({ ...base, 'plugin/front': plugin, 'packages/daemon': root({}, { 'src/bundle.ts': "import { manifest } from '@agents-io/front';\nexport const modules = [manifest];\n" }) }));
+    expect(imported).toMatchObject({ status: 1, out: expect.stringContaining('packages/daemon/src/bundle.ts  import:@agents-io/front: 0 -> 1') });
+    const listed = check(workspace({ ...base, 'plugin/front': plugin, 'packages/daemon': { ...root({}), may: ['packages/protocol', 'plugin/front'] } }));
+    expect(listed).toMatchObject({ status: 1, out: expect.stringContaining('packages/daemon: may lists the plugin plugin/front') });
+    const reaching = check(workspace({ ...base, 'packages/kernel': kernel(), 'plugin/front': { ...plugin, src: { 'src/index.ts': "import { Gateway } from '@agents-io/kernel';\nexport const g = Gateway;\n" } }, 'packages/daemon': root({}) }));
+    expect(reaching).toMatchObject({ status: 1, out: expect.stringContaining('plugin/front/src/index.ts  import:@agents-io/kernel: 0 -> 1') });
+    // A new directory under plugin/ must be classified, like any workspace package.
+    const dir = workspace({ ...base, 'plugin/front': plugin });
+    mkdirSync(join(dir, 'plugin', 'other'), { recursive: true });
+    writeFileSync(join(dir, 'plugin', 'other', 'package.json'), JSON.stringify({ name: '@agents-io/other' }));
+    expect(check(dir)).toMatchObject({ status: 1, out: expect.stringContaining('plugin/other is not classified in scripts/boundaries.json') });
+  });
 });

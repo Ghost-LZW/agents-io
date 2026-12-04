@@ -172,8 +172,9 @@ func (x *app) collect() []thing {
 			Thread: key, Kind: thingKind(newest.ConvKind), Label: oneLine(newest.Channel, 40), Title: title,
 			Sender: senderOf(newest), Preview: oneLine(newest.Text, 200), Context: threadText(all),
 			At: at, Last: short(newest.ID), URL: newest.URL, Why: why, Rules: rules,
-			Tags:  []thingTag{{Key: "chat", Value: key, Name: title}},
-			Extra: &extra{RuleTier: tier, Agentsio: factsOf(newest)},
+			Tags:    []thingTag{{Key: "chat", Value: key, Name: title}},
+			Channel: channelOf(newest),
+			Extra:   &extra{RuleTier: tier, Agentsio: factsOf(newest)},
 		}
 		if newest.SenderID != "" {
 			t.Tags = append(t.Tags, thingTag{Key: "sender", Value: newest.SenderID, Name: senderOf(newest)})

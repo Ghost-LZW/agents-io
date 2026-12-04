@@ -8,6 +8,7 @@ import {
   IdentityEntry,
   ScheduleDraft,
   Tier,
+  WatchAgentEventSource,
   WatchDraft,
   errors,
   type BindingTable,
@@ -21,9 +22,8 @@ import {
   type OutboundScopeRoute,
   type Principal,
   type RunSpec,
-  type WatchSource,
 } from '@agents-io/protocol';
-import { DEFAULT_BLOB_MAX_BYTES, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions } from '@agents-io/session';
+import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
 import type { ChannelRegistry } from './channel-registry.js';
@@ -419,9 +419,9 @@ const KernelFile = Type.Object(
      */
     topics: Type.Optional(Type.Object({ parkedIdleMs: Type.Optional(Type.Number({ minimum: 0 })) }, Closed)),
     /**
-     * Timeouts of the host's `resolve` / `outbound` / `external` callouts (a host opts in with
+     * Timeouts of the host's `resolve` / `review` / `outbound` / `external` / `front` callouts (a host opts in with
      * `host.hello { callouts: [...] }`; `route` callouts use the rule's own timeout).
-     * Defaults 3000 / 2000 / 2000 ms.
+     * Defaults 3000 / 15000 / 2000 / 2000 / 1500 ms.
      */
     hostCallouts: Type.Optional(
       Type.Object(
@@ -430,6 +430,7 @@ const KernelFile = Type.Object(
           review: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
           outbound: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
           external: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
+          front: Type.Optional(Type.Object({ timeoutMs: Type.Optional(Type.Number({ minimum: 1 })) }, Closed)),
         },
         Closed,
       ),
@@ -443,6 +444,8 @@ const KernelFile = Type.Object(
           agentAccounts: Type.Optional(Type.Array(Type.String())),
           /** Put every owner DM (any channel) into this one session. */
           ownerSessionKey: Type.Optional(Type.String()),
+          /** Global fallback session key for `session: "front"` rules that set no `fallbackSession` (default: target agent's `main`). */
+          defaultFrontSession: Type.Optional(Type.String({ minLength: 1 })),
           /**
            * Messages from people the deployment does not know, addressed to it (a DM, an @ in a group;
            * not mail): `drop` (default) leaves them as routed; `ask` asks the owner, in the chat of
@@ -460,6 +463,8 @@ const KernelFile = Type.Object(
           answerOnBehalf: Type.Optional(Type.Boolean()),
           /** Schedules an agent may keep for its session (schedule_add), default 20. */
           scheduleLimit: Type.Optional(Type.Integer({ minimum: 0 })),
+          /** Maximum active watches per target session (default 20). */
+          watchLimit: Type.Optional(Type.Integer({ minimum: 0 })),
           /** The shortest period of an agent's schedule, in minutes, default 5. */
           scheduleMinMinutes: Type.Optional(Type.Number({ minimum: 1 })),
           /**
@@ -474,6 +479,10 @@ const KernelFile = Type.Object(
                   account: Type.Optional(Type.String()),
                   conversation: Type.Optional(Type.String()),
                   conversationKind: Type.Optional(WatchDraft.properties.source.properties.conversationKind),
+                  provider: Type.Optional(Type.String()),
+                  webhook: Type.Optional(Type.String()),
+                  schedule: Type.Optional(Type.String()),
+                  agentEvent: Type.Optional(WatchAgentEventSource),
                 },
                 Closed,
               ),
@@ -490,6 +499,7 @@ const KernelFile = Type.Object(
               {
                 maxHops: Type.Optional(Type.Integer({ minimum: 1 })),
                 pair: Type.Optional(Type.Object({ maxTurns: Type.Optional(Type.Integer({ minimum: 1 })), windowMs: Type.Optional(Type.Integer({ minimum: 1 })) }, Closed)),
+                mode: Type.Optional(Type.Union([Type.Literal('enforce'), Type.Literal('observe')])),
               },
               Closed,
             ),
@@ -557,6 +567,10 @@ const KernelFile = Type.Object(
             routes: Type.Optional(Type.Array(Type.Object({ channel: Type.String(), account: Type.String(), conversationId: Type.String() }, Closed))),
             /** Whether this backend may read conversation history (`history.read`; default false). */
             history: Type.Optional(Type.Boolean()),
+            /** Whether this backend may query agent inbox scopes and inbound channels (`scopes.list` / `scopes.channels`; default false). */
+            scopes: Type.Optional(Type.Boolean()),
+            /** Whether this backend may read the operational overview (`overview.read`: bindings, watches, key ids/levels/counts; default false). */
+            overview: Type.Optional(Type.Boolean()),
           },
           Closed,
         ),
@@ -751,6 +765,8 @@ export interface Config {
     selfAccounts: string[];
     agentAccounts: string[];
     ownerSessionKey?: string;
+    /** Global fallback session key for `session: "front"` rules without `fallbackSession`. */
+    defaultFrontSession?: string;
     /**
      * `policy.strangers` (default `drop`). Deprecated, kept for one release: whether the stranger
      * approval module is on (`ask`) or off (`drop`), as `modules` says (its section `strangers`
@@ -759,7 +775,9 @@ export interface Config {
      */
     strangers: 'drop' | 'ask';
     routes: string[];
-    watchAllowlist: Partial<Pick<WatchSource, 'channel' | 'account' | 'conversation' | 'conversationKind'>>[];
+    watchAllowlist: WatchAllowlistEntry[];
+    /** Maximum active watches per target session. */
+    watchLimit: number;
     /** Schedules an agent may keep for its session. */
     scheduleLimit: number;
     /** The shortest period of an agent's schedule, in minutes. */
@@ -781,8 +799,8 @@ export interface Config {
   outputTools: boolean;
   /** How long a parked topic's lane stays open while idle (0: until the daemon stops). */
   topics: { parkedIdleMs: number };
-  /** Host `resolve` / `outbound` callout timeouts (ms). */
-  hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number };
+  /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
+  hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number; frontTimeoutMs: number };
   local: { principal: Principal; session: string };
   /** The console API server. */
   console: ConsoleConfig;
@@ -814,6 +832,9 @@ export interface BackendConfig {
   routes: OutboundScopeRoute[];
   /** May use `history.read`. */
   history: boolean;
+  /** May use `scopes.list` and `scopes.channels`. */
+  scopes: boolean;
+  overview: boolean;
 }
 
 export interface ConsoleConfig {
@@ -1105,15 +1126,18 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       reviewTimeoutMs: c.hostCallouts?.review?.timeoutMs ?? 15_000,
       outboundTimeoutMs: c.hostCallouts?.outbound?.timeoutMs ?? 2000,
       externalTimeoutMs: c.hostCallouts?.external?.timeoutMs ?? 2000,
+      frontTimeoutMs: c.hostCallouts?.front?.timeoutMs ?? 1500,
     },
     policy: {
       owners,
       selfAccounts: c.policy?.selfAccounts ?? [],
       agentAccounts: c.policy?.agentAccounts ?? [],
       ...(ownerSessionKey ? { ownerSessionKey } : {}),
+      ...(c.policy?.defaultFrontSession ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
       strangers: c.policy?.strangers ?? 'drop',
       routes: c.policy?.routes ?? [],
       watchAllowlist: c.policy?.watchAllowlist ?? [],
+      watchLimit: c.policy?.watchLimit ?? DEFAULT_WATCH_LIMIT,
       scheduleLimit: c.policy?.scheduleLimit ?? 20,
       scheduleMinMinutes: c.policy?.scheduleMinMinutes ?? 5,
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
@@ -1517,7 +1541,7 @@ function resolveBackends(file: ConfigFile['backends']): Record<string, BackendCo
       for (const k of ['channel', 'account', 'conversationId'] as const) if (!r[k]) fail(`backends.${id}.routes[${i}]: ${k} is empty`);
       return { channel: r.channel, account: r.account, conversationId: r.conversationId };
     });
-    out[id] = { id, ...(b.note !== undefined ? { note: b.note } : {}), routes, history: b.history ?? false };
+    out[id] = { id, ...(b.note !== undefined ? { note: b.note } : {}), routes, history: b.history ?? false, scopes: b.scopes ?? false, overview: b.overview ?? false };
   }
   return out;
 }

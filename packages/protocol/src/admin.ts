@@ -2,6 +2,7 @@ import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { SessionInfo } from './client.js';
 import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, RouteExplanation } from './host.js';
 import { Topic } from './topic.js';
+import { Watch } from './watch.js';
 
 /*
  * Console / admin API: HTTP + WebSocket served by the daemon for web UIs. A UI
@@ -154,6 +155,13 @@ export const AdminStatus = Type.Object({
   externalMcp: Type.Optional(Type.Object({ url: Type.String(), clients: Type.Array(Type.String()) })),
   /** The registered feature modules, in registration order (daemons before core-slimming G6 do not send it). */
   modules: Type.Optional(Type.Array(AdminModule)),
+  /** Loop guard mode and observe-mode counters. */
+  loopGuard: Type.Optional(
+    Type.Object({
+      mode: Type.Union([Type.Literal('enforce'), Type.Literal('observe')]),
+      observed: Type.Object({ total: Type.Integer(), hops: Type.Integer(), pair: Type.Integer() }),
+    }),
+  ),
 });
 export type AdminStatus = Static<typeof AdminStatus>;
 
@@ -315,10 +323,20 @@ export type AdminBackendKeyResult = Static<typeof AdminBackendKeyResult>;
 export const AdminBackendForgetResult = BackendsForgetResult;
 export type AdminBackendForgetResult = Static<typeof AdminBackendForgetResult>;
 
+// ---- watches ----------------------------------------------------------------
+
+/** `GET /api/watches` (optional `?sessionKey=...`, `?sourceKind=...`, `?includeExpired=true`). */
+export const AdminWatches = Type.Object({ watches: Type.Array(Watch) });
+export type AdminWatches = Static<typeof AdminWatches>;
+
+/** `DELETE /api/watches/:id`. */
+export const AdminWatchDeleteResult = Type.Object({ id: Type.String(), removed: Type.Boolean() });
+export type AdminWatchDeleteResult = Static<typeof AdminWatchDeleteResult>;
+
 // ---- endpoint table --------------------------------------------------------
 
 export interface AdminEndpoint {
-  method: 'GET' | 'PUT' | 'POST';
+  method: 'GET' | 'PUT' | 'POST' | 'DELETE';
   /** Express-style path; `:name` segments are URL-encoded parameters. */
   path: string;
   /** Request body schema (none for GET). */
@@ -343,4 +361,6 @@ export const ADMIN_ENDPOINTS = [
   { method: 'GET', path: '/api/backends', status: 200, response: AdminBackends },
   { method: 'POST', path: '/api/backends/:id/key', body: AdminBackendKeyRequest, status: 200, response: AdminBackendKeyResult },
   { method: 'POST', path: '/api/backends/:id/forget', status: 200, response: AdminBackendForgetResult },
+  { method: 'GET', path: '/api/watches', status: 200, response: AdminWatches },
+  { method: 'DELETE', path: '/api/watches/:id', status: 200, response: AdminWatchDeleteResult },
 ] as const satisfies readonly AdminEndpoint[];

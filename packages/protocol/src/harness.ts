@@ -32,6 +32,17 @@ export interface HarnessOpenArgs {
    * whatever native instruction option the deployment config sets.
    */
   instructions?: string;
+  /**
+   * Extra harness-native tool deny rules merged with the profile's `disallowedTools`
+   * (e.g. Claude Code `--disallowedTools Read(/secret/**)` for isolated sessions).
+   */
+  disallowedTools?: readonly string[];
+  /**
+   * Run this session in strict isolated posture (untrusted external content): force default/ask
+   * permission mode, ignore deployment/profile `allowedTools` and `bypassModels`, disable user/local
+   * settings allow-lists, and force explicit confirmation for shell commands.
+   */
+  isolatedPosture?: boolean;
 }
 
 /**
@@ -294,6 +305,8 @@ export interface HarnessTakeover {
 export interface HarnessSession {
   /** Native session/thread id once known; the host persists it for resume. */
   nativeId(): string | undefined;
+  /** OS PID of the dedicated child process running this session, when applicable. */
+  workerPid?(): number | undefined;
   /** Start a turn. Must only be called when idle; the session layer owns the queue. */
   startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void>;
   steer(inputs: InputRecord[], expectedTurnId: string): Promise<SteerResult>;

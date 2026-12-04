@@ -72,11 +72,14 @@ export interface RunDeps {
   recordRunInput(r: { input: InputRecord; runId: string; agent: string; sessionKey: string; rejected?: { code: string; message?: string } }): void;
   /** Where run.ended goes when no connection that asked for the run is left. */
   hostPeer(): Peer | undefined;
+  /** Called once a task run ends (for session cleanup and agent lifecycle watches). */
+  onRunEnded?(frame: RunEnded, info: { agent: string }): void;
   log: LogFn;
 }
 
 interface ActiveRun {
   runId: string;
+  agentName: string;
   sessionKey: string;
   inputId: string;
   spec: RunSpec;
@@ -189,6 +192,7 @@ export class Runs {
       origin,
       content: f.input as ContentBlock[],
       replyRoute: observe[0] ?? null,
+      source: { kind: 'agents_api' },
       // Out of channelContext: that is shown to the model, the correlation id never is.
       ...(f.correlation !== undefined ? { correlation: f.correlation } : {}),
       channelContext: { channel: 'host', runId: f.runId, agent: agent.name },
@@ -199,6 +203,7 @@ export class Runs {
     const sub = this.d.hub.subscribe({ sessionKey, tier: 'full', fromSeq: this.d.hub.log.head(sessionKey), visibility: ['participants', 'operators', 'internal'] });
     const run: ActiveRun = {
       runId: f.runId,
+      agentName: agent.name,
       sessionKey,
       inputId: input.inputId,
       spec,
@@ -438,6 +443,11 @@ export class Runs {
     }
     this.d.log('info', `run ${run.runId}: ${frame.status} (exit ${frame.exitCode})${frame.error ? ` ${frame.error.code}` : ''}`);
     this.active.delete(run.runId);
+    try {
+      this.d.onRunEnded?.(frame, { agent: run.agentName });
+    } catch (e) {
+      this.d.log('warn', `run ${run.runId}: onRunEnded hook failed: ${(e as Error).message}`);
+    }
     const live = [...run.listeners].filter((p) => !p.signal.aborted);
     const to = live.length ? live : [this.d.hostPeer()].filter((p): p is Peer => !!p);
     for (const p of to) p.send(frame as unknown as Record<string, unknown>);

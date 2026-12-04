@@ -167,6 +167,69 @@
                   }
                 }
               },
+              "matchedCriteria": {
+                "type": "object",
+                "properties": {
+                  "sourceKind": {
+                    "type": "string"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "webhook": {
+                    "type": "string"
+                  },
+                  "chainId": {
+                    "type": "string"
+                  },
+                  "hop": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                }
+              },
+              "front": {
+                "type": "object",
+                "required": [
+                  "outcome",
+                  "sessionKey"
+                ],
+                "properties": {
+                  "outcome": {
+                    "anyOf": [
+                      {
+                        "const": "resolved",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_no_host",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_timeout",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_error",
+                        "type": "string"
+                      },
+                      {
+                        "const": "fallback_empty",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "sessionKey": {
+                    "type": "string"
+                  },
+                  "agent": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              },
               "rejected": {
                 "type": "object",
                 "required": [
@@ -423,6 +486,120 @@
             }
           }
         },
+        "source": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "anyOf": [
+                {
+                  "const": "owner_device",
+                  "type": "string"
+                },
+                {
+                  "const": "owner_voice",
+                  "type": "string"
+                },
+                {
+                  "const": "channel",
+                  "type": "string"
+                },
+                {
+                  "const": "a2a",
+                  "type": "string"
+                },
+                {
+                  "const": "agent_send",
+                  "type": "string"
+                },
+                {
+                  "const": "conversation_relay",
+                  "type": "string"
+                },
+                {
+                  "const": "task_handoff",
+                  "type": "string"
+                },
+                {
+                  "const": "inbox_wake",
+                  "type": "string"
+                },
+                {
+                  "const": "pr_event",
+                  "type": "string"
+                },
+                {
+                  "const": "extension_event",
+                  "type": "string"
+                },
+                {
+                  "const": "agents_api",
+                  "type": "string"
+                },
+                {
+                  "const": "webhook",
+                  "type": "string"
+                },
+                {
+                  "const": "timer",
+                  "type": "string"
+                },
+                {
+                  "const": "unknown",
+                  "type": "string"
+                }
+              ]
+            },
+            "conversationId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "manager": {
+              "type": "string"
+            },
+            "machineId": {
+              "type": "string"
+            },
+            "channel": {
+              "type": "object",
+              "required": [
+                "id",
+                "kind"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            },
+            "replyTo": {
+              "type": "string"
+            },
+            "chainId": {
+              "type": "string"
+            },
+            "hop": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "webhook": {
+              "type": "string"
+            }
+          }
+        },
         "loopGuard": {
           "type": "object",
           "required": [
@@ -459,6 +636,9 @@
             },
             "sessionKey": {
               "type": "string"
+            },
+            "wouldLimit": {
+              "type": "boolean"
             }
           }
         },
@@ -683,6 +863,9 @@
                   },
                   "sessionKey": {
                     "type": "string"
+                  },
+                  "wouldLimit": {
+                    "type": "boolean"
                   }
                 }
               },

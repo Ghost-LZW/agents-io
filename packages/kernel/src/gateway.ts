@@ -12,6 +12,7 @@ import {
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
+  type OverviewReadResult,
   type AdminSession,
   type AdminSessions,
   type AdminChannelsApplied,
@@ -36,6 +37,7 @@ import {
   type HostRequestFrame,
   type IdentityEntry,
   type InputRecord,
+  type InputSource,
   type ScheduleDraft,
   type LiveEndpoint,
   type LiveSpeaker,
@@ -76,7 +78,10 @@ import {
   type TurnContext,
   type TurnProvenance,
   type Watch,
+  type WatchAgentEventType,
   type WatchDraft,
+  type WatchListFilter,
+  type RunEnded,
 } from '@agents-io/protocol';
 import {
   Compositor,
@@ -117,6 +122,7 @@ import {
   type ExitVerdict,
   type EmitSource,
   type LaneOptions,
+  type LoopGuardStats,
   type ModelReviewer,
   type ProducingTurn,
   type FullPolicy,
@@ -468,6 +474,8 @@ export class Gateway {
   private readonly mcp: HostMcpServer | undefined;
   /** The names of the tools the endpoint offers, in order (`agentTools` for `tools: true`), once asked. */
   private catalogNames: string[] | undefined;
+  /** Observe-mode loop guard counters across all lanes of this gateway process. */
+  private readonly loopGuardObserved = { total: 0, hops: 0, pair: 0 };
   /**
    * Sends for clients outside the daemon in flight (the external MCP module's, `KernelContext.send`
    * `external`): who, taken into the in-flight mark (`sendTime`) for the outbound record.
@@ -636,6 +644,10 @@ export class Gateway {
       // An agent account's message declaring one of our sessions (SendOp.as) is our own echo.
       isSelfDeclared: (declared) => declared.startsWith('session:') && this.isOurSession(declared.slice('session:'.length)),
       routeCallout: (bindingId, input, envelope) => this.host.routeCallout(bindingId, input, envelope),
+      resolveFront: (req) => this.host.frontCallout(req),
+      frontAvailable: () => this.host.answers('front'),
+      frontTimeoutMs: c.hostCallouts.frontTimeoutMs,
+      ...(c.policy.defaultFrontSession !== undefined ? { defaultFrontSession: c.policy.defaultFrontSession } : {}),
       topics: this.topics,
       // Decision 7: callout answers may launch the session they land in; pinned sessions may skip the callout.
       launches: {
@@ -652,6 +664,7 @@ export class Gateway {
       agentAccounts: c.policy.agentAccounts,
       routes: c.policy.routes,
       watchAllowlist: c.policy.watchAllowlist,
+      watchLimit: c.policy.watchLimit,
       agentContacts: c.policy.agentContacts,
       run: c.harnesses[c.defaultHarness]!.run,
     });
@@ -660,9 +673,10 @@ export class Gateway {
       // The router's identity maps (the owners config; a host's map once one is pushed).
       identify: async (a) => router.identify(a),
       // The modules' resolvers first (the stranger approval: a guest's turn asks the owner, in their chat, decision 15).
-      resolve: async (req, ctx, extra) => modules.resolver(ctx) ?? base.resolve(req, ctx, extra),
-      // The host (authenticated with the token) may interrupt and cancel what it started and what it watches.
+      resolve: async (req, ctx, extra) => modules.resolver(ctx, req, extra?.native) ?? base.resolve(req, ctx, extra),
+      // The host (authenticated with the token) may interrupt and cancel what it started and manage watches.
       control: async (a) => (isHostOrigin(a.origin) ? 'allow' : base.control(a)),
+      watch: async (a) => (isHostOrigin(a.by) ? 'allow' : base.watch(a)),
       ...o.policy,
     } as FullPolicy;
     this.policy = {
@@ -754,6 +768,7 @@ export class Gateway {
       explained: (id) => this.router.explain(id),
       recordRunInput: (r) => this.recordRunInput(r),
       hostPeer: () => this.host.hostPeer(),
+      onRunEnded: (frame, info) => this.onRunEnded(frame, info),
       log: (level, msg, data) => this.log(level, msg, data),
     });
     this.host = new HostService({
@@ -772,7 +787,7 @@ export class Gateway {
       redispatch: (name, f) => this.redispatch(name, f),
       compactSession: (f, origin) => this.compactSession(f, origin),
       prewarmSession: (f) => this.prewarmSession(f),
-      calloutTimeouts: { resolve: c.hostCallouts.resolveTimeoutMs, review: c.hostCallouts.reviewTimeoutMs, outbound: c.hostCallouts.outboundTimeoutMs, external: c.hostCallouts.externalTimeoutMs },
+      calloutTimeouts: { resolve: c.hostCallouts.resolveTimeoutMs, review: c.hostCallouts.reviewTimeoutMs, outbound: c.hostCallouts.outboundTimeoutMs, external: c.hostCallouts.externalTimeoutMs, front: c.hostCallouts.frontTimeoutMs },
       moduleFeatures: () => this.modules.features(),
       explain: (id, chain) => this.explain(id, chain),
       testHooks: () => this.testHooks !== undefined,
@@ -783,7 +798,18 @@ export class Gateway {
         verify: (token) => this.backends.verify(token),
         current: (id, keyId, access) => this.backends.current(id, keyId, access),
         history: (id) => this.o.config.backends?.[id]?.history === true,
+        scopes: (id) => this.o.config.backends?.[id]?.scopes === true,
+        overview: (id) => this.o.config.backends?.[id]?.overview === true,
       },
+      scopes: {
+        list: () => ({ ok: true, value: { scopes: this.listAgentScopes() } }),
+        channels: (scope) => {
+          const channels = this.agentInboundChannels(scope);
+          if (!channels) return { ok: false, code: 'not_found', message: `unknown scope ${JSON.stringify(scope)}` };
+          return { ok: true, value: { scope, channels } };
+        },
+      },
+      overview: () => ({ ok: true, value: this.overviewRead() }),
       blobs: {
         stat: (ref, backend) => this.hostBlobs.stat(ref, backend),
         get: (f, backend) => this.hostBlobs.get(f, backend),
@@ -796,13 +822,34 @@ export class Gateway {
       ...(o.hostPush?.timeoutMs !== undefined ? { pushTimeoutMs: o.hostPush.timeoutMs } : {}),
       ...(o.hostPush?.retryMs !== undefined ? { pushRetryMs: o.hostPush.retryMs } : {}),
     });
-    // LN-11: each change of a session's attention, once committed, to a host that asked for it.
-    this.hub.onAttention((key, attention) => this.host.attentionChanged(key, attention));
+    // LN-11: each change of a session's attention, once committed, to a host that asked for it and any agentEvent watches.
+    this.hub.onAttention((key, attention) => {
+      this.host.attentionChanged(key, attention);
+      const agent = this.agentOfSession(key);
+      const data = { state: attention.state, reasons: attention.reasons, seq: attention.seq, ...(attention.turnId !== undefined ? { turnId: attention.turnId } : {}) };
+      this.emitAgentEvent({ event: 'attention.changed', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `att:${key}:${attention.seq}` });
+      if (attention.state === 'needs_you') {
+        this.emitAgentEvent({ event: 'agent.needs_you', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `needs_you:${key}:${attention.seq}` });
+      }
+    });
+    // Emit local turn.completed events into agentEvent watches.
+    this.hub.onEvent((e) => {
+      if (e.body.t !== 'turn.completed') return;
+      const agent = this.agentOfSession(e.sessionKey);
+      this.emitAgentEvent({
+        event: 'turn.completed',
+        sessionKey: e.sessionKey,
+        ...(agent !== undefined ? { agent } : {}),
+        data: { turnId: e.body.turnId, status: e.body.status, ...(e.body.error ? { error: e.body.error } : {}) },
+        id: `turn:${e.sessionKey}:${e.body.turnId}:${e.seq}`,
+      });
+    });
     // Watches live next to the log (same SQLite file), so they and their digest buffers survive a restart.
     const registry = o.watches ?? new WatchRegistry(log instanceof SqliteSessionLog ? { db: log.db } : {});
     this.watches = new WatchDispatcher({
       registry,
       policy: this.policy,
+      watchLimit: c.policy.watchLimit,
       lanes: (key) => this.laneAfterClose(key),
       replyRoute: (w) => this.homeRoute(w.target.sessionKey),
       onError: (err, id) => this.log('warn', `watch ${id}: ${(err as Error).message}`),
@@ -814,6 +861,7 @@ export class Gateway {
       replyRoute: (key) => this.homeRoute(key),
       send: (s, operationId) => this.sendScheduled(s, operationId),
       toHost: (s, input) => this.scheduledToHost(s, input),
+      onFired: (s, input) => this.onScheduleFired(s, input),
       onError: (err, id, retryInMs) => this.log('warn', `schedule ${id}: ${(err as Error).message}${retryInMs !== undefined ? `; tried again in ${Math.round(retryInMs / 1000)} s` : ''}`),
       onFailed: (s, scheduledAt, err, kept) => this.scheduleFailed(s, scheduledAt, err, kept),
     });
@@ -1002,9 +1050,41 @@ export class Gateway {
       setConversationAgent: (conversation, agent) => gw().router.setConversationAgent(conversation, agent),
       record: (e) => gw().router.record(e),
       hasLane: (key) => gw().lanes.has(key),
-      openLane: async (key, agent) => {
-        await gw().laneAfterClose(key, agent);
+      openLane: async (key, agent, opts) => {
+        if (opts?.cwd) gw().pinSessionCwd(key, opts.cwd);
+        if (opts?.env) gw().setSessionEnv(key, opts.env);
+        if (opts?.disallowedTools !== undefined) gw().setSessionDisallowedTools(key, opts.disallowedTools);
+        if (opts?.allowedMcpTools !== undefined) gw().setSessionMcpTools(key, opts.allowedMcpTools);
+        if (opts?.isolatedPosture !== undefined) gw().setSessionIsolatedPosture(key, opts.isolatedPosture);
+        if (opts?.loopGuardExemptPrincipals !== undefined) gw().setSessionLoopGuardExempt(key, opts.loopGuardExemptPrincipals);
+        const existing = gw().lanes.get(key);
+        if (existing) {
+          if (opts?.reset) {
+            await gw().closeLane(key, existing, 'reset');
+          } else {
+            const nextFp = gw().moduleLaneFingerprint(key);
+            if (gw().laneModuleFingerprint.get(key) !== nextFp) {
+              const snap = gw().hub.snapshot(key);
+              if (!snap.turn && snap.pendingRequests.length === 0 && snap.queued.length === 0) {
+                await gw().closeLane(key, existing, 'module options updated');
+              }
+            }
+          }
+        }
+        const lane = await gw().laneAfterClose(key, agent);
+        if (opts?.eager) {
+          const workerPid = await lane.openHarness();
+          return workerPid !== undefined ? { workerPid } : {};
+        }
+        const workerPid = lane.workerPid();
+        return workerPid !== undefined ? { workerPid } : {};
       },
+      laneWorkerPid: (key) => gw().lanes.get(key)?.workerPid(),
+      closeLane: async (key, reason) => {
+        const existing = gw().lanes.get(key);
+        if (existing) await gw().closeLane(key, existing, reason ?? 'closed');
+      },
+      setSessionInstructions: async (key, instructions) => gw().setSessionInstructions(key, instructions),
       command: (cmd, origin) => gw().command(cmd, origin),
       laneInput: async (key, input, mode) => {
         const lane = gw().lanes.get(key) ?? (await gw().laneAfterClose(key));
@@ -1183,6 +1263,13 @@ export class Gateway {
         backends: { list: () => this.backendsList(), key: (id, op, access) => this.backendKey(id, op, access), forget: (id) => this.backendForget(id) },
         sessions: () => this.adminSessions(),
         explain: (id) => this.router.explain(id),
+        scopes: {
+          list: () => ({ scopes: this.listAgentScopes() }),
+          channels: (scope) => {
+            const channels = this.agentInboundChannels(scope);
+            return channels ? { scope, channels } : undefined;
+          },
+        },
         consoleOrigin: (key) => this.consoleOrigin(key),
         ...(this.configStore ? { configStore: this.configStore } : {}),
         routes,
@@ -1327,8 +1414,17 @@ export class Gateway {
       sessions: { total: sessions.length, live: sessions.filter((s) => s.live).length, running: sessions.filter((s) => s.turnId !== undefined).length },
       runs: { running: this.runs.running() },
       queue: { head: this.hostQueue.head() },
+      loopGuard: this.loopGuardStats(),
       ...(modules.fields as Partial<AdminStatus>),
       modules: modules.modules,
+    };
+  }
+
+  /** Loop guard mode and observe-mode counters for this gateway. */
+  loopGuardStats(): LoopGuardStats {
+    return {
+      mode: this.o.config.policy.loopGuard.mode ?? 'enforce',
+      observed: { ...this.loopGuardObserved },
     };
   }
 
@@ -1349,6 +1445,70 @@ export class Gateway {
    * `backends.list` / `GET /api/backends`: the configured backends, then the ids that left the config
    * but still have a consumer (items, a cursor, grants kept under the id, PB-2). Registers nobody.
    */
+  /** Read-only operational overview for management UIs (`overview.read`): never includes secret values. */
+  overviewRead(): OverviewReadResult {
+    const scopes = this.listAgentScopes();
+    const agents = scopes.map((scope) => ({
+      scope,
+      channels: this.agentInboundChannels(scope.id) ?? [],
+    }));
+    const rawBackends = this.backendsList().backends;
+    const backends = rawBackends.map((b) => {
+      const keys: Array<{ id: string; level: 'readwrite' | 'read'; connections: number; createdAt?: number }> = [];
+      if (b.key) {
+        keys.push({
+          id: b.key.id,
+          level: 'readwrite',
+          connections: b.connections,
+          createdAt: b.key.createdAt,
+        });
+      }
+      if (b.read?.key) {
+        keys.push({
+          id: b.read.key.id,
+          level: 'read',
+          connections: b.read.connections,
+          createdAt: b.read.key.createdAt,
+        });
+      }
+      return {
+        id: b.id,
+        configured: b.configured,
+        ...(b.note !== undefined ? { note: b.note } : {}),
+        pending: b.pending,
+        keys,
+      };
+    });
+
+    const externalClients: Array<{ module: string; id: string; level: string; connections: number }> = [];
+    for (const m of this.modules.status()) {
+      const st = m.status as { clients?: unknown; connections?: unknown } | undefined;
+      if (!st || !Array.isArray(st.clients)) continue;
+      const conns = typeof st.connections === 'number' && Number.isFinite(st.connections) ? Math.max(0, Math.floor(st.connections)) : 0;
+      for (const name of st.clients) {
+        if (typeof name !== 'string' || !name) continue;
+        externalClients.push({
+          module: m.id,
+          id: name,
+          level: m.id,
+          connections: conns,
+        });
+      }
+    }
+
+    return {
+      agents,
+      bindings: {
+        config: this.router.configTable() ?? null,
+        host: this.router.hostTable() ?? null,
+        hostConnected: this.router.hostConnected,
+      },
+      watches: this.listWatches(),
+      backends,
+      externalClients,
+    };
+  }
+
   backendsList(): BackendsListResult {
     const configured = this.o.config.backends ?? {};
     const consumers = new Map(this.hostQueue.consumers().flatMap((x) => (x.target !== undefined && x.name === `backend:${x.target}` ? [[x.target, x] as const] : [])));
@@ -1721,7 +1881,44 @@ export class Gateway {
     const c = this.o.config;
     const pinned = agent.configured ? this.records.launchOf(sessionKey) : undefined;
     const launched = pinned ? this.launchAdapters(agent, pinned) : undefined;
-    const cwd = pinned?.cwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
+    const pinnedCwd = this.records.flag(`cwd:${sessionKey}`);
+    const sessionEnv = this.moduleSessionEnv.get(sessionKey);
+    const sessionDisallowed = this.moduleSessionDisallowed.get(sessionKey);
+    const sessionMcpTools = this.moduleSessionMcpTools.get(sessionKey);
+    const isolatedPosture = this.moduleSessionIsolated.get(sessionKey) === true;
+    const extraInstr = this.records.flag(`instr:${sessionKey}`);
+    const cwd = pinned?.cwd ?? pinnedCwd ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
+    const adapterCache = new Map<string, HarnessAdapter>();
+    const moduleOwned: HarnessAdapter[] = [];
+    const wrapAdapter = (name: string): HarnessAdapter => {
+      const cached = adapterCache.get(name);
+      if (cached) return cached;
+      let base = launched ? launched.adapter(name) : this.agentHarness(agent, name);
+      let perOpenEnv = sessionEnv;
+      if (!launched && (sessionEnv || isolatedPosture)) {
+        if (sessionEnv) {
+          const refused = sessionEnvRefused(name, base.sessionEnv);
+          if (refused) throw new Error(`launch_unsupported: ${refused}; this session's env cannot apply there`);
+        }
+        if (base.sessionEnv === 'own-process' && typeof base.ownProcess === 'function') {
+          base = base.ownProcess({ env: sessionEnv ?? {}, ...(cwd !== undefined ? { cwd } : {}) });
+          if (!this.sharedAdapter(base)) moduleOwned.push(base);
+          perOpenEnv = undefined;
+        }
+      }
+      let wrapped = !launched && (pinnedCwd || perOpenEnv) ? withLaunch(base, pinnedCwd, perOpenEnv) : base;
+      if (extraInstr) wrapped = withExtraInstructions(wrapped, extraInstr);
+      if (sessionDisallowed && sessionDisallowed.length > 0) wrapped = withDisallowedTools(wrapped, sessionDisallowed);
+      if (isolatedPosture) wrapped = withIsolatedPosture(wrapped);
+      adapterCache.set(name, wrapped);
+      return wrapped;
+    };
+    const effectiveMcpTools = (() => {
+      if (!sessionMcpTools) return agent.toolNames;
+      if (!agent.toolNames) return [...sessionMcpTools];
+      const allow = new Set(sessionMcpTools);
+      return agent.toolNames.filter((t) => allow.has(t));
+    })();
     lane = new Lane({
       sessionKey,
       // A request asked of the owner (a guest's turn, decision 15) gets its card in the owner's chat.
@@ -1730,23 +1927,21 @@ export class Gateway {
         return to && routeKey(to) === key ? to : undefined;
       },
       // A launched session's adapters go through both: the lane uses `harnessFor` whenever it is set.
-      harness: launched ? launched.adapter(agent.harness) : this.agentHarness(agent),
+      harness: wrapAdapter(agent.harness),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
       harnessFor: (name: string) =>
         this.takeovers.get(sessionKey)?.instance === name
           ? this.takeovers.get(sessionKey)!.takeover.harness
-          : launched
-            ? launched.adapter(name)
-            : this.agentHarness(agent, name),
+          : wrapAdapter(name),
       resumeFor: (id) => this.nativeIdOf(sessionKey, id),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
       cwd,
-      ...(this.mcp && agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, agent.toolNames) } : {}),
+      ...(this.mcp && agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, effectiveMcpTools) } : {}),
       onLiveEnded: (liveId, reason) => this.liveEnded(sessionKey, liveId, reason),
       liveSpeaker: (a) => this.liveSpeaker(sessionKey, a.liveId, a.atMs),
-      ...this.causeHooks(),
+      ...this.causeHooks(sessionKey),
       onHarnessEvent: (e) => {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
         if (e.body.t === 'session.bound') this.topics.setNativeId(sessionKey, e.body.nativeId);
@@ -1755,11 +1950,14 @@ export class Gateway {
       // The modules' hook (topic titles); a checked turn's once its checked answers settled (U20: what a
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
+      ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
+    this.laneModuleFingerprint.set(sessionKey, this.moduleLaneFingerprint(sessionKey));
     this.laneInfo.set(sessionKey, { agent, ...(agent.configured ? { cwd } : {}) });
     if (launched) this.launched.set(sessionKey, launched);
+    this.moduleOwnedAdapters.set(sessionKey, moduleOwned);
     for (const ch of this.channels) this.compose(sessionKey, ch);
     // A parked topic's lane opened again (an answer to a question it asked): it idles out like any parked one.
     if (this.topics.bySession(sessionKey)?.state === 'parked') this.idleOut(sessionKey);
@@ -2165,6 +2363,7 @@ export class Gateway {
       matched: [{ bindingId: RUN_RULE, source: 'host', on: 'dispatch', agent: r.agent, sessionKey: r.sessionKey, ...(r.rejected ? { rejected: r.rejected } : {}) }],
       principal: o.principal?.id ?? null,
       evidence: o.evidence,
+      ...(r.input.source ? { source: r.input.source } : {}),
       at: Date.now(),
       run: { runId: r.runId, ...(r.input.correlation !== undefined ? { correlation: r.input.correlation } : {}) },
     });
@@ -2216,7 +2415,7 @@ export class Gateway {
         return `${p}_${randomUUID()}`;
       },
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
-      ...this.causeHooks(),
+      ...this.causeHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
     });
     this.lanes.set(r.sessionKey, lane);
@@ -2241,35 +2440,65 @@ export class Gateway {
   // ---- agent messaging: cause chains, the outbound index, explain (docs/design/agent-messaging) ----
 
   /** Lane options every session gets: the loop guard (`policy.loopGuard`) and the cause index. */
-  private causeHooks(): Pick<LaneOptions, 'loopGuard' | 'onLoopGuard' | 'onCause'> {
+  private causeHooks(sessionKey?: string): Pick<LaneOptions, 'loopGuard' | 'onLoopGuard' | 'onCause'> {
+    const base = this.o.config.policy.loopGuard;
+    const baseExempt = typeof base.exemptPrincipals === 'function' ? undefined : base.exemptPrincipals;
+    const baseGetter = typeof base.exemptPrincipals === 'function' ? base.exemptPrincipals : undefined;
+    const loopGuard = sessionKey
+      ? {
+          ...base,
+          exemptPrincipals: () => {
+            const dyn = this.moduleSessionExempt.get(sessionKey);
+            const fromBase = baseGetter ? baseGetter() : baseExempt;
+            if (!dyn?.length) return fromBase;
+            if (!fromBase?.length) return dyn;
+            return [...new Set([...fromBase, ...dyn])];
+          },
+        }
+      : base;
     return {
-      loopGuard: this.o.config.policy.loopGuard,
-      onCause: ({ sessionKey, input }) => this.records.putCause(causeRecord(sessionKey, input)),
+      loopGuard,
+      onCause: ({ sessionKey: sk, input }) => this.records.putCause(causeRecord(sk, input)),
       onLoopGuard: (a) => this.loopGuarded(a.sessionKey, a.input, a.trip),
     };
   }
 
   /**
-   * An input was stopped by the loop guard in `sessionKey` (that session's log has the
-   * context record and a notice): its cause record and routing explanation say so, and the
-   * session whose turn produced it (when this daemon knows it) gets a notice too. Nothing
-   * is sent to any channel: a breaker that talks may feed the agent on the other side.
+   * An input tripped (or in observe mode, would have tripped) the loop guard in `sessionKey`:
+   * its cause record and routing explanation say so, and the session whose turn produced it
+   * (when this daemon knows it) gets a notice too. Nothing is sent to any channel: a breaker
+   * that talks may feed the agent on the other side.
    */
   private loopGuarded(sessionKey: string, input: InputRecord, trip: LoopGuardTrip): void {
+    if (trip.wouldLimit) {
+      this.loopGuardObserved.total++;
+      this.loopGuardObserved[trip.tripped]++;
+    }
     if (input.cause) this.records.putCause({ ...causeRecord(sessionKey, input), loopGuard: trip });
     const e = this.router.explain(input.inputId);
     if (e) this.router.record({ ...e, loopGuard: trip });
     const what = trip.tripped === 'hops' ? `hop ${trip.hop} over the limit of ${trip.limit}` : `${trip.peer} started ${trip.count} turns there (limit ${trip.limit})`;
-    this.log('warn', `loop guard: input ${input.inputId} in ${sessionKey} did not start a turn (${what}); recorded as context`);
+    if (trip.wouldLimit) {
+      const details =
+        trip.tripped === 'hops'
+          ? `tripped=hops hop=${trip.hop} limit=${trip.limit}`
+          : `tripped=pair peer=${trip.peer} count=${trip.count} limit=${trip.limit}`;
+      this.log('warn', `loop guard would_limit (observe): inputId=${input.inputId} session=${sessionKey} ${details}; turn NOT stopped`);
+    } else {
+      this.log('warn', `loop guard: input ${input.inputId} in ${sessionKey} did not start a turn (${what}); recorded as context`);
+    }
     const from = input.cause?.from;
     if (!from || from.sessionKey === sessionKey || !this.isOurSession(from.sessionKey)) return;
+    const message = trip.wouldLimit
+      ? `loop guard (observe / would_limit): what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} (${what}); observed only, turn NOT stopped`
+      : `loop guard: what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} and did not start a turn there (${what}); recorded as context`;
     this.hub.append(from.sessionKey, {
       ts: Date.now(),
       level: 'primary',
       audience: 'status',
       durability: 'durable',
       visibility: 'operators',
-      body: { t: 'notice', code: 'loop_guard', message: `loop guard: what turn ${from.turnId} sent reached ${sessionKey} as input ${input.inputId} and did not start a turn there (${what}); recorded as context` },
+      body: { t: 'notice', code: 'loop_guard', message },
     });
   }
 
@@ -2355,7 +2584,9 @@ export class Gateway {
     const trip = e && !e.loopGuard ? this.records.causesOf(id).find((r) => r.loopGuard)?.loopGuard : undefined;
     if (e) return { ok: true, value: trip ? { ...e, loopGuard: trip } : e };
     const fx = this.explainEffect(id);
-    return fx ? { ok: true, value: fx } : fail('unknown_input', `no routing record or delivery for ${id} (unknown, or older than the retention)`);
+    if (fx) return { ok: true, value: fx };
+    const c = this.explainChain(id);
+    return c ? { ok: true, value: c } : fail('unknown_input', `no routing record or delivery for ${id} (unknown, or older than the retention)`);
   }
 
   /** A side effect by its operationId (as `delivery.settled` names it): session, turn, and the turn's triggering inputs. */
@@ -3293,9 +3524,12 @@ ${a.summary}` }],
       }
     }
     this.lanes.delete(sessionKey);
+    this.laneModuleFingerprint.delete(sessionKey);
     this.laneInfo.delete(sessionKey);
     const launched = this.launched.get(sessionKey);
     this.launched.delete(sessionKey);
+    const ownedAdapters = this.moduleOwnedAdapters.get(sessionKey);
+    this.moduleOwnedAdapters.delete(sessionKey);
     const comps = this.sessionCompositors.get(sessionKey) ?? [];
     this.sessionCompositors.delete(sessionKey);
     await within(lane.close(reason).catch(() => undefined), 8000);
@@ -3303,6 +3537,9 @@ ${a.summary}` }],
     await within(Promise.all(comps.map((x) => x.stop())), 5000);
     for (const x of comps) this.compositors.splice(this.compositors.indexOf(x), 1);
     await launched?.dispose();
+    if (ownedAdapters?.length) {
+      await Promise.all(ownedAdapters.map((a) => within(this.harnessCall(a, 'dispose'), 3000)));
+    }
     this.log('info', `${sessionKey}: lane closed (${reason})`);
   }
 
@@ -4078,6 +4315,7 @@ ${a.summary}` }],
       origin: { kind: 'system', principal: null, evidence: 'none', via: `schedule:${s.id}`, adapter: 'schedule' },
       content: [{ type: 'text', text: s.text }],
       replyRoute: null,
+      source: { kind: 'timer' },
       channelContext: { schedule: s.id, createdBy: s.createdBy },
     };
     return { sessionKey, turnId: operationId, run: { harness: 'schedule', model: 'schedule', profile: 'restricted' }, inputs: [input], replyRoute: null, deliveries: [] };
@@ -4272,7 +4510,15 @@ ${a.summary}` }],
           run = { ...rest, ...agentRun(set.preset, set.inst) };
         }
         const allOwner = d.inputs.length > 0 && d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL));
-        return { ...run, ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.profile && allOwner ? { profile: o.profile } : {}) };
+        const forcedIsolated = this.moduleSessionIsolated.get(sessionKey) === true;
+        return {
+          ...run,
+          ...(o.model ? { model: o.model } : {}),
+          ...(o.effort ? { effort: o.effort } : {}),
+          ...(o.mode ? { mode: o.mode } : {}),
+          ...(o.profile && allOwner ? { profile: o.profile } : {}),
+          ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
+        };
       },
     };
   }
@@ -4378,6 +4624,89 @@ ${a.summary}` }],
       ...(o.preset !== undefined && !set ? { stalePreset: o.preset } : {}),
       overridden: !!(set || o.model || o.effort || o.mode || o.profile),
     };
+  }
+
+  /** In-memory per-session env snapshots supplied by trusted feature modules (never persisted or logged). */
+  private readonly moduleSessionEnv = new Map<string, Record<string, string>>();
+  private readonly moduleSessionDisallowed = new Map<string, readonly string[]>();
+  private readonly moduleSessionMcpTools = new Map<string, readonly string[]>();
+  private readonly moduleSessionIsolated = new Map<string, boolean>();
+  private readonly moduleSessionExempt = new Map<string, readonly string[]>();
+  private readonly moduleOwnedAdapters = new Map<string, HarnessAdapter[]>();
+  private readonly laneModuleFingerprint = new Map<string, string>();
+
+  /** Stable snapshot of per-session module lane options used to detect when an existing idle lane must be rebuilt. */
+  private moduleLaneFingerprint(key: string): string {
+    const cwd = this.records.flag(`cwd:${key}`) ?? '';
+    const env = this.moduleSessionEnv.get(key);
+    const envEntries = env ? Object.keys(env).sort().map((k) => [k, env[k]]) : [];
+    const disallowed = this.moduleSessionDisallowed.get(key) ?? [];
+    const mcpTools = this.moduleSessionMcpTools.get(key) ?? null;
+    const isolated = this.moduleSessionIsolated.get(key) === true;
+    return JSON.stringify({ cwd, env: envEntries, disallowed, mcpTools, isolated });
+  }
+
+  /** Narrow the host MCP tools exposed on this session's lane to an explicit allowlist. */
+  private setSessionMcpTools(key: string, tools: readonly string[]): void {
+    const clean = tools.filter((t) => typeof t === 'string' && t.length > 0);
+    this.moduleSessionMcpTools.set(key, clean);
+  }
+
+  /** Force strict isolated permission posture (restricted profile, no settings/profile allow bypass) on this lane. */
+  private setSessionIsolatedPosture(key: string, isolated: boolean): void {
+    if (isolated) this.moduleSessionIsolated.set(key, true);
+    else this.moduleSessionIsolated.delete(key);
+  }
+
+  /** Store per-session native disallowed tool rules (e.g. Claude Code `--disallowedTools`) in memory. */
+  private setSessionDisallowedTools(key: string, rules: readonly string[]): void {
+    const clean = rules.filter((r) => typeof r === 'string' && r.length > 0);
+    if (clean.length > 0) this.moduleSessionDisallowed.set(key, clean);
+    else this.moduleSessionDisallowed.delete(key);
+  }
+
+  /** Store peer principal IDs exempt from the same-pair loop guard on this session key. */
+  private setSessionLoopGuardExempt(key: string, principals: readonly string[]): void {
+    const clean = principals.filter((p) => typeof p === 'string' && p.length > 0);
+    if (clean.length > 0) this.moduleSessionExempt.set(key, clean);
+    else this.moduleSessionExempt.delete(key);
+  }
+
+  /** Pin a per-session working directory for a feature module lane if none is pinned yet. */
+  private pinSessionCwd(key: string, cwd: string): void {
+    if (!this.records.flag(`cwd:${key}`)) {
+      this.records.setFlag(`cwd:${key}`, cwd);
+    }
+  }
+
+  /** Store an in-memory per-session env snapshot for a feature module lane (never persisted to disk or logged). */
+  private setSessionEnv(key: string, env: Record<string, string>): void {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env)) {
+      if (typeof v === 'string') clean[k] = v;
+    }
+    if (Object.keys(clean).length > 0) this.moduleSessionEnv.set(key, clean);
+    else this.moduleSessionEnv.delete(key);
+  }
+
+  /**
+   * Set or clear authoritative per-session instructions (`HarnessOpenArgs.instructions`) on an
+   * idle session. Refuses with `code: 'busy'` when a turn, queued input, or pending request is active;
+   * closes any open idle lane so the next turn re-opens the harness with the updated instructions.
+   */
+  private async setSessionInstructions(key: string, instructions: string | null): Promise<void> {
+    const next = instructions && instructions.length > 0 ? instructions : undefined;
+    const prev = this.records.flag(`instr:${key}`);
+    if (prev === next) return;
+    const snap = this.hub.snapshot(key);
+    if (snap.turn || snap.pendingRequests.length > 0 || snap.queued.length > 0) {
+      throw Object.assign(new Error(`session ${key} is busy`), { code: 'busy' });
+    }
+    this.records.setFlag(`instr:${key}`, next);
+    const lane = this.lanes.get(key);
+    if (lane) {
+      await this.closeLane(key, lane, 'instructions updated');
+    }
   }
 
   /** Set (a value) or clear (`null`) what is set for a session's next turns (`KernelContext.runConfig.set`); a preset must be one its provider gives. */
@@ -4614,8 +4943,152 @@ ${a.summary}` }],
     return this.watches.remove(by, id);
   }
 
-  listWatches(sessionKey?: string): Watch[] {
-    return this.watches.list(sessionKey !== undefined ? { target: sessionKey } : {});
+  listWatches(filter?: string | WatchListFilter): Watch[] {
+    if (typeof filter === 'string') return this.watches.list({ target: filter });
+    if (!filter) return this.watches.list({});
+    return this.watches.list({
+      ...(filter.sessionKey !== undefined ? { target: filter.sessionKey } : {}),
+      ...(filter.sourceKind !== undefined ? { sourceKind: filter.sourceKind } : {}),
+      ...(filter.includeExpired !== undefined ? { includeExpired: filter.includeExpired } : {}),
+    });
+  }
+
+  /** List configured interactive agent scopes (ids never contain `/`). */
+  listAgentScopes(): ReturnType<Router['listAgentScopes']> {
+    return this.router.listAgentScopes();
+  }
+
+  /** Inbound channels routed or watched into one agent scope (`agent:<name>` or `<name>`). */
+  agentInboundChannels(scopeOrAgent: string, connectorSource = 'agentsio'): ReturnType<Router['agentInboundChannels']> {
+    const agentName = scopeOrAgent.startsWith('agent:') ? scopeOrAgent.slice('agent:'.length) : scopeOrAgent;
+    const watches = this.watches.list({});
+    const sessionKeys = new Set<string>();
+    for (const w of watches) {
+      if (this.agentOfSession(w.target.sessionKey) === agentName) sessionKeys.add(w.target.sessionKey);
+    }
+    return this.router.agentInboundChannels(scopeOrAgent, { watches, sessionKeys, connectorSource });
+  }
+
+  /**
+   * Permanently end a session: close its live lane (if open) and automatically clean up
+   * any watches targeting or created by this session. Idle lane eviction for persistent
+   * interactive sessions does NOT call this.
+   */
+  async endSession(sessionKey: string, reason = 'ended'): Promise<{ closedLane: boolean; removedWatches: Watch[] }> {
+    const lane = this.lanes.get(sessionKey);
+    let closedLane = false;
+    if (lane) {
+      await this.closeLane(sessionKey, lane, reason);
+      closedLane = true;
+    }
+    const removedWatches = this.cleanupSessionWatches(sessionKey, reason);
+    return { closedLane, removedWatches };
+  }
+
+  private cleanupSessionWatches(sessionKey: string, reason: string): Watch[] {
+    const removed = this.watches.removeByTarget(sessionKey);
+    if (removed.length) {
+      this.log('info', `${sessionKey}: removed ${removed.length} watch(es) on session end (${reason}): ${removed.map((w) => w.id).join(', ')}`);
+    }
+    return removed;
+  }
+
+  private onRunEnded(frame: RunEnded, info: { agent: string }): void {
+    this.cleanupSessionWatches(frame.sessionKey, `run ${frame.runId} ${frame.status}`);
+    this.emitAgentEvent({
+      event: 'agent.finished',
+      sessionKey: frame.sessionKey,
+      agent: info.agent,
+      data: {
+        runId: frame.runId,
+        status: frame.status,
+        exitCode: frame.exitCode,
+        ...(frame.turnId !== undefined ? { turnId: frame.turnId } : {}),
+        ...(frame.correlation !== undefined ? { correlation: frame.correlation } : {}),
+        ...(frame.error ? { error: frame.error } : {}),
+      },
+      id: `run_ended:${frame.runId}`,
+    });
+  }
+
+  /** Emit a local agent lifecycle event internally into matching `agentEvent` watches. */
+  private emitAgentEvent(a: { event: WatchAgentEventType; sessionKey: string; agent?: string; machineId?: string; data: Record<string, unknown>; id: string }): void {
+    if (this.stopped) return;
+    if (!this.watches.registry.list({ sourceKind: 'agentEvent' }).length) return;
+    const now = Date.now();
+    const env: InboundEnvelope = {
+      v: PROTOCOL_VERSION,
+      id: a.id,
+      channel: 'agent-event',
+      account: 'local',
+      conversation: { id: a.sessionKey, kind: 'other' },
+      sender: {
+        channelUserId: a.agent ?? a.sessionKey,
+        ...(a.agent ? { displayName: a.agent } : {}),
+        isBot: true,
+        evidence: 'platform_signed',
+      },
+      content: [
+        {
+          type: 'event',
+          name: a.event,
+          data: {
+            event: a.event,
+            sessionKey: a.sessionKey,
+            ...(a.agent !== undefined ? { agent: a.agent } : {}),
+            ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+            ...a.data,
+          },
+        },
+      ],
+      context: {
+        agentEvent: a.event,
+        sessionKey: a.sessionKey,
+        ...(a.agent !== undefined ? { agent: a.agent } : {}),
+        ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+      },
+      source: {
+        kind: 'extension_event',
+        conversationId: a.sessionKey,
+        ...(a.machineId !== undefined ? { machineId: a.machineId } : {}),
+      },
+      replyRoute: null,
+      sentAt: now,
+    };
+    const origin: Origin = {
+      kind: 'system',
+      principal: null,
+      evidence: 'daemon',
+      ...(a.agent !== undefined ? { declared: `agent:${a.agent}` } : {}),
+      via: `agent-event:${a.event}:${a.sessionKey}`,
+      adapter: 'agent-event',
+    };
+    void this.watches.fanout(env, origin, a.sessionKey, env.context ?? {}).catch((err) => {
+      this.log('warn', `agentEvent watch fan-out failed (${a.event} for ${a.sessionKey}): ${(err as Error).message}`);
+    });
+  }
+
+  /** Forward schedule firings to any matching `schedule` watches (excluding the schedule's own target session). */
+  private onScheduleFired(s: Schedule, input: InputRecord): void {
+    if (this.stopped) return;
+    if (!this.watches.registry.list({ sourceKind: 'schedule' }).length) return;
+    const at = Date.parse(String(input.channelContext.firedAt)) || Date.now();
+    const env: InboundEnvelope = {
+      v: PROTOCOL_VERSION,
+      id: input.inputId,
+      channel: 'schedule',
+      account: s.route?.account ?? 'schedule',
+      conversation: { id: s.id, kind: 'other' },
+      sender: { channelUserId: `schedule:${s.id}`, displayName: `schedule ${s.id}`, evidence: 'none' },
+      content: input.content,
+      replyRoute: null,
+      context: input.channelContext,
+      source: { kind: 'timer' },
+      sentAt: at,
+    };
+    void this.watches.fanout(env, input.origin, s.target?.sessionKey, input.channelContext).catch((err) => {
+      this.log('warn', `schedule watch fan-out failed (${s.id}): ${(err as Error).message}`);
+    });
   }
 
   /** Origin stamped on everything a local client sends. Clients cannot choose it. */
@@ -4661,12 +5134,18 @@ ${a.summary}` }],
             return fail('bad_choice', e instanceof ToolError ? e.message : (e as Error).message);
           }
         }
+        const source: InputSource = isHostOrigin(origin)
+          ? { kind: 'agents_api' }
+          : origin.kind === 'peer'
+            ? { kind: 'a2a' }
+            : { kind: 'owner_device' };
         const input: InputRecord = {
           inputId: inputId!,
           origin,
           content,
           replyRoute: localRoute(cmd.sessionKey),
-          // Field by field: a client never sets origin, cause or channelRef; `loopGuard` is the lane's label.
+          source,
+          // Field by field: a client never sets origin, cause, source or channelRef; `loopGuard` is the lane's label.
           channelContext: { channel: 'local', ...withoutKey(withoutKey(cmd.input.channelContext, 'loopGuard'), 'nativeCommand') },
         };
         const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: { inputId: input.inputId, disposition: r.disposition } } : fail(r.reason));
@@ -4940,6 +5419,26 @@ export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Reco
   return env ? new LaunchEnvHarness(a, env) : a;
 }
 
+/**
+ * An adapter with authoritative per-session instructions appended to the agent's own instructions
+ * (`HarnessOpenArgs.instructions`), isolated to this session and never mutating shared config.
+ */
+function withExtraInstructions(a: HarnessAdapter, extra: string): HarnessAdapter {
+  if (a instanceof InstanceHarness) {
+    const combined = a.instructions ? `${a.instructions}\n\n${extra}` : extra;
+    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen);
+  }
+  return new ExtraInstructionsHarness(a, extra);
+}
+
+function withDisallowedTools(a: HarnessAdapter, disallowed: readonly string[]): HarnessAdapter {
+  return new DisallowedToolsHarness(a, disallowed);
+}
+
+function withIsolatedPosture(a: HarnessAdapter): HarnessAdapter {
+  return new IsolatedPostureHarness(a);
+}
+
 /** Why a launched session's env cannot reach the instance `name`'s adapter (`HarnessAdapter.sessionEnv`), if it cannot. */
 function sessionEnvRefused(name: string, how: SessionEnvSupport | undefined): string | undefined {
   return typeof how === 'object' ? `harness instance ${name} is ${how.refused}` : undefined;
@@ -5019,8 +5518,88 @@ class LaunchEnvHarness extends WrappedHarness implements HarnessAdapter {
  * The kind's adapter under the gateway's wrappers (an instance's, a launched session's env) and a
  * module descriptor's declarations (`declaredInner`): the object a factory or `create` returned.
  */
+class ExtraInstructionsHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(
+    readonly inner: HarnessAdapter,
+    private readonly extra: string,
+  ) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const instructions = args.instructions ? `${args.instructions}\n\n${this.extra}` : this.extra;
+    return this.inner.open({ ...args, instructions });
+  }
+}
+
+class DisallowedToolsHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(
+    readonly inner: HarnessAdapter,
+    private readonly disallowed: readonly string[],
+  ) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const merged = [...new Set([...(args.disallowedTools ?? []), ...this.disallowed])];
+    return this.inner.open({ ...args, disallowedTools: merged });
+  }
+}
+
+class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  readonly takeover?: (a: HarnessTakeoverArgs) => Promise<HarnessTakeover>;
+  constructor(readonly inner: HarnessAdapter) {
+    super();
+    this.id = inner.id;
+    if (typeof inner.takeover === 'function') this.takeover = (a) => inner.takeover!(a);
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    return this.inner.open({ ...args, isolatedPosture: true });
+  }
+}
+
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
-  return a instanceof InstanceHarness || a instanceof LaunchEnvHarness ? innerAdapter(a.inner) : declaredInner(a);
+  return a instanceof InstanceHarness ||
+    a instanceof LaunchEnvHarness ||
+    a instanceof ExtraInstructionsHarness ||
+    a instanceof DisallowedToolsHarness ||
+    a instanceof IsolatedPostureHarness
+    ? innerAdapter(a.inner)
+    : declaredInner(a);
 }
 
 /**

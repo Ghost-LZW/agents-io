@@ -74,6 +74,7 @@ type timings struct {
 	notSentRetry, notSentMost    time.Duration
 	deliverWaitMost, unsureRetry time.Duration
 	scopeRetryMost               time.Duration
+	scopeRefresh                 time.Duration
 	changedDebounce, capsEvery   time.Duration
 	hubTimeout                   time.Duration
 
@@ -104,6 +105,7 @@ var defaultTimings = timings{
 	queuedMost: 10 * time.Minute, missingAfter: 3 * time.Minute,
 	notSentRetry: 5 * time.Second, notSentMost: 10 * time.Minute,
 	deliverWaitMost: time.Hour, unsureRetry: 5 * time.Second, scopeRetryMost: 2 * time.Minute,
+	scopeRefresh:    10 * time.Second,
 	changedDebounce: time.Second, capsEvery: 10 * time.Minute, hubTimeout: 2 * time.Minute,
 	runsMost: 4,
 	send:     45 * time.Second, echoWait: 3 * time.Second, echoKeep: 10 * time.Minute, sendWindow: time.Minute, sendReuse: time.Hour,
@@ -139,6 +141,13 @@ type app struct {
 	// that arrive together cannot all find room.
 	sendGate sync.Mutex
 
+	scopeMu     sync.RWMutex
+	scopeCache  routerScopeCache
+	scopeWakeCh chan struct{}
+
+	overviewMu    sync.RWMutex
+	overviewCache routerOverviewCache
+
 	wakeCh chan struct{}
 	bg     sync.WaitGroup // the worker: once it is over no run is started
 	runs   sync.WaitGroup
@@ -146,7 +155,7 @@ type app struct {
 
 func newApp(tm timings) *app {
 	return &app{tm: tm, missing: wordsNotConfigured, active: map[string]bool{}, markQuiet: map[string]bool{}, agentMiss: map[string]bool{},
-		sending: map[string]int{}, sendFlight: map[string]chan struct{}{}, wakeCh: make(chan struct{}, 1)}
+		sending: map[string]int{}, sendFlight: map[string]chan struct{}{}, scopeWakeCh: make(chan struct{}, 1), wakeCh: make(chan struct{}, 1)}
 }
 
 func main() {
@@ -189,6 +198,18 @@ func program(x *app) ext.Program {
 				"inbox.settle": ext.Method(x.settle),
 			}.For(connectorID),
 			"settings": x.settingsHandler,
+		},
+		InboxScopes: map[string]ext.InboxScopes{
+			inboxScopeContributionID: {
+				List:     x.inboxScopesList,
+				Channels: x.inboxScopeChannels,
+			},
+		},
+		UI: map[string]ext.Page{
+			uiOverviewID: {
+				Render: x.renderOverview,
+				Action: x.actionOverview,
+			},
 		},
 	}
 }
@@ -238,12 +259,16 @@ func (x *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	ws, _ := set.wsURL(os.Getenv)
 	x.rt = newRouter(ws, set.key, &http.Client{}, x.tm)
 	x.rt.onInbound = x.intake
-	x.rt.onUp = x.wake
+	x.rt.onUp = func() {
+		x.wake()
+		x.wakeScopes()
+	}
 	log.Printf("start: chat=%v rules(chat=%d guest=%d) journal=%d dests=%d bad=%d agents=%d bad=%d", x.api != nil,
 		len(set.chatRules), len(set.guestRules), len(st.items), len(set.dests), len(set.badDests), len(set.agents), len(set.badAgents))
 	go x.rt.run(ctx)
-	x.bg.Add(1)
+	x.bg.Add(2)
 	go x.worker(ctx)
+	go x.scopeRefreshLoop(ctx)
 	return contributes, nil
 }
 

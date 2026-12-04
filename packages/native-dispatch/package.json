@@ -1,0 +1,22 @@
+{
+  "name": "@agents-io/native-dispatch",
+  "version": "0.1.0",
+  "description": "Native-first cross-session message dispatch for manually opened Codex and Claude Code sessions, with automatic herdr fallback, provenance stamping, and loop guard",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@agents-io/testkit": "workspace:*",
+    "@types/ws": "^8.18.2"
+  }
+}
