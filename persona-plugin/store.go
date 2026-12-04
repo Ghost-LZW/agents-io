@@ -210,14 +210,14 @@ type itemRec struct {
 	Account           string `json:"account,omitempty"`
 	SourceKind        string `json:"source_kind,omitempty"`
 	SourceChannelName string `json:"source_channel_name,omitempty"`
-	ConvID     string `json:"conv_id,omitempty"`
-	ThreadID   string `json:"thread_id,omitempty"`
-	ConvKind   string `json:"conv_kind,omitempty"`
-	ConvKey    string `json:"conv_key"`
-	MessageID  string `json:"message_id,omitempty"`
-	ChannelRef string `json:"channel_ref,omitempty"`
-	RootID     string `json:"root_message_id,omitempty"`
-	ParentID   string `json:"parent_message_id,omitempty"`
+	ConvID            string `json:"conv_id,omitempty"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	ConvKind          string `json:"conv_kind,omitempty"`
+	ConvKey           string `json:"conv_key"`
+	MessageID         string `json:"message_id,omitempty"`
+	ChannelRef        string `json:"channel_ref,omitempty"`
+	RootID            string `json:"root_message_id,omitempty"`
+	ParentID          string `json:"parent_message_id,omitempty"`
 
 	SenderID     string   `json:"sender_id,omitempty"`
 	SenderName   string   `json:"sender_name,omitempty"`

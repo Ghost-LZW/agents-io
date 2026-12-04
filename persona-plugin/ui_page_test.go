@@ -75,9 +75,11 @@ func TestUIOverviewRendersAllFourReadOnlyTabsWithoutSecrets(t *testing.T) {
 			},
 			Watches: []routerWatch{
 				{
-					ID:        "w-otp",
-					Source:    routerWatchSource{Channel: "mail", Account: "work"},
-					Target:    struct{ SessionKey string `json:"sessionKey"` }{SessionKey: "reviewer:main"},
+					ID:     "w-otp",
+					Source: routerWatchSource{Channel: "mail", Account: "work"},
+					Target: struct {
+						SessionKey string `json:"sessionKey"`
+					}{SessionKey: "reviewer:main"},
 					Mode:      "trigger",
 					Once:      true,
 					ExpiresAt: time.Now().Add(5 * time.Minute).UnixMilli(),

@@ -14,9 +14,9 @@ const (
 	subprotocol = "agents-io.v1"
 	clientName  = "persona-agents-io"
 
-	frameHello   = "host.hello"
-	frameInbound = "inbound"
-	frameResult  = "result"
+	frameHello          = "host.hello"
+	frameInbound        = "inbound"
+	frameResult         = "result"
 	frameDeliver        = "deliver"
 	frameAck            = "message.ack"
 	frameScopesList     = "scopes.list"
@@ -281,9 +281,9 @@ type routerWatchSource struct {
 }
 
 type routerWatch struct {
-	ID        string            `json:"id"`
-	Source    routerWatchSource `json:"source"`
-	Target    struct {
+	ID     string            `json:"id"`
+	Source routerWatchSource `json:"source"`
+	Target struct {
 		SessionKey string `json:"sessionKey"`
 	} `json:"target"`
 	Mode      string `json:"mode"`

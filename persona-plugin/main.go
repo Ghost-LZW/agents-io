@@ -105,7 +105,7 @@ var defaultTimings = timings{
 	queuedMost: 10 * time.Minute, missingAfter: 3 * time.Minute,
 	notSentRetry: 5 * time.Second, notSentMost: 10 * time.Minute,
 	deliverWaitMost: time.Hour, unsureRetry: 5 * time.Second, scopeRetryMost: 2 * time.Minute,
-	scopeRefresh: 10 * time.Second,
+	scopeRefresh:    10 * time.Second,
 	changedDebounce: time.Second, capsEvery: 10 * time.Minute, hubTimeout: 2 * time.Minute,
 	runsMost: 4,
 	send:     45 * time.Second, echoWait: 3 * time.Second, echoKeep: 10 * time.Minute, sendWindow: time.Minute, sendReuse: time.Hour,
