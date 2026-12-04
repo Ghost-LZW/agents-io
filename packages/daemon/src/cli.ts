@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -49,9 +49,13 @@ local ends (as the local principal)
   aio wait      <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner]
                                                                       (blocks until the run ends, or the session's turn does; prints it;
                                                                        exit 0 completed, 1 failed, 124 timeout, 69 no daemon (or one without waits),
-                                                                       75 too many waits; later 10 needs you. Ctrl-C or a daemon restart loses nothing)
+                                                                       75 too many waits, 10 needs you (it says how to answer). Ctrl-C or a daemon
+                                                                       restart loses nothing)
   aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>
   aio notify    [--all] [--follow]                                    (what the runs and sessions you wait on did; marks it read)
+  aio answer    <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
+                                                                      (answers what a child you wait on asks, as you; --choose: the
+                                                                       options as numbered, one question; ";" between questions)
   aio sessions                                                        (one line each; last column: attention, what is pending now)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
 
@@ -197,6 +201,9 @@ export function parseCli(argv: string[]): CliArgs {
         machine: { type: 'string' },
         json: { type: 'boolean' },
         purge: { type: 'boolean' },
+        allow: { type: 'boolean' },
+        deny: { type: 'boolean' },
+        choose: { type: 'string' },
       },
     });
   } catch (e) {
@@ -914,6 +921,112 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
   }
 }
 
+/**
+ * `aio answer <child> <requestId> (--allow | --deny [why] | --choose 1[,2] | --text …)`: resolve a
+ * child's open request as the local person (the `resolve` command `aio attach`'s /approve and /deny
+ * send). The lane checks who may answer (RQ-1): a request the policy, or the waits step, asked of you.
+ */
+async function answerCmd(a: CliArgs): Promise<number> {
+  const [first, requestId, ...why] = a.rest;
+  const usage = 'usage: aio answer <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)';
+  if (!first || !requestId) throw new ConfigError(usage);
+  const choose = str(a, 'choose');
+  const text = str(a, 'text');
+  const given = [a.values.allow === true, a.values.deny === true, choose !== undefined, text !== undefined].filter(Boolean).length;
+  if (given !== 1) throw new ConfigError(`${usage}: give exactly one of --allow, --deny, --choose, --text`);
+  if (why.length && a.values.deny !== true) throw new ConfigError(usage);
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const keys = new Set((await client.sessions()).map((x) => x.sessionKey));
+    const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
+    if (child === undefined) throw new ConfigError(`aio answer: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
+    let decision: Decision;
+    if (a.values.allow === true) decision = { kind: 'allow_once' };
+    else if (a.values.deny === true) decision = { kind: 'deny', ...(why.length ? { message: why.join(' ') } : {}) };
+    else {
+      const req = await openRequest(client, child, requestId);
+      if (!req) {
+        console.error(`aio answer: ${child} has no open request ${requestId} (answered already, or not asked)`);
+        return 1;
+      }
+      const answers = choose !== undefined ? chosen(req, choose) : typed(req, text!);
+      if (typeof answers === 'string') throw new ConfigError(`aio answer: ${answers}`);
+      decision = { kind: 'answer', answers };
+    }
+    try {
+      await client.command({ type: 'resolve', sessionKey: child, requestId, decision });
+    } catch (e) {
+      if (e instanceof CommandError) {
+        console.error(`aio answer: not answered: ${e.code}${e.message && e.message !== e.code ? ` (${e.message})` : ''}`);
+        return 1;
+      }
+      throw e;
+    }
+    console.error(`answered ${requestId} in ${child}`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** The request as it was opened, while it is still open (the child's log, read to its head). */
+async function openRequest(c: LocalClient, sessionKey: string, requestId: string): Promise<BodyOf<'request.opened'> | undefined> {
+  const sub = await c.subscribe({ sessionKey, tier: 'full', fromSeq: 0 });
+  let found: BodyOf<'request.opened'> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (sub.head === 0) return undefined;
+    const it = sub[Symbol.asyncIterator]();
+    const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), 5000)));
+    for (;;) {
+      const next = await Promise.race([it.next(), late]);
+      if (!next || next.done) break;
+      const e = next.value;
+      if (e.body.t === 'request.opened' && e.body.requestId === requestId) found = e.body;
+      if (e.body.t === 'request.resolved' && e.body.requestId === requestId) found = undefined;
+      if (e.seq >= sub.head) break;
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    await sub.close();
+  }
+  return found;
+}
+
+const questionsOf = (req: BodyOf<'request.opened'>) => (req.questions?.length ? req.questions : [{ id: '0', text: req.title }]);
+
+/** `--choose 1,2` (one question) or `1;2,3` (one group per question): the options' labels, as numbered. */
+function chosen(req: BodyOf<'request.opened'>, s: string): Record<string, string | string[]> | string {
+  const qs = questionsOf(req);
+  const groups = s.split(';').map((g) => g.split(',').map((x) => x.trim()).filter(Boolean));
+  if (groups.length !== qs.length) return `--choose: ${qs.length} question${qs.length === 1 ? '' : 's'}, ${groups.length} answer${groups.length === 1 ? '' : 's'} (";" between questions)`;
+  const out: Record<string, string | string[]> = {};
+  for (const [i, q] of qs.entries()) {
+    const options = 'options' in q ? (q.options ?? []) : [];
+    const nums = groups[i]!.map(Number);
+    if (!options.length) return `question ${i + 1} has no options: --text`;
+    if (!nums.length || nums.some((n) => !Number.isInteger(n) || n < 1 || n > options.length)) return `question ${i + 1}: choose 1 to ${options.length}`;
+    const multi = 'multiSelect' in q && q.multiSelect === true;
+    if (!multi && nums.length > 1) return `question ${i + 1} takes one answer`;
+    const labels = nums.map((n) => options[n - 1]!.label);
+    out[q.id] = multi ? labels : labels[0]!;
+  }
+  return out;
+}
+
+/** `--text …`: the answer to the one question; with several, a JSON object by question id. */
+function typed(req: BodyOf<'request.opened'>, text: string): Record<string, string | string[]> | string {
+  const qs = questionsOf(req);
+  if (qs.length === 1) return { [qs[0]!.id]: text };
+  try {
+    const v: unknown = JSON.parse(text);
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, string | string[]>;
+  } catch {
+    // below
+  }
+  return `${qs.length} questions: --text '{${qs.map((q) => `${JSON.stringify(q.id)}:"…"`).join(',')}}'`;
+}
+
 /** `aio notify [--all] [--follow]`: your feed, oldest first; what it prints is marked read. */
 async function notifyCmd(a: CliArgs): Promise<number> {
   const socket = socketOf(a);
@@ -1032,7 +1145,8 @@ async function ensureMyWait(a: CliArgs, child: string, person: string): Promise<
   const c = await LocalClient.connect(socketOf(a));
   try {
     if ((await c.waitList({ child, waiter: person })).some((w) => w.state === 'active')) return;
-    await c.waitAdd({ child: { sessionKey: child } });
+    // As `--detach` registers it: on the deployment's default route (`waits.person.route`), not feed only.
+    await c.waitAdd({ child: { sessionKey: child }, waiter: { person } });
   } finally {
     c.close();
   }
@@ -1531,7 +1645,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, sessions, watch, wait: waitCmd, notify: notifyCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

@@ -85,6 +85,7 @@ import {
   type WatchDraft,
   type WatchListFilter,
   type RunEnded,
+  parseWaitActionId,
 } from '@agents-io/protocol';
 import {
   Compositor,
@@ -161,13 +162,13 @@ import type { ClientCommand, SessionInfo } from './frames.js';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
-import { LocalServer } from './local-server.js';
+import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
-import { KernelWaits } from './waits.js';
-import { runCommand, type CommandHost, type CommandTable } from './commands.js';
+import { DEFAULT_WAITS, KernelWaits } from './waits.js';
+import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -714,14 +715,19 @@ export class Gateway {
       // cannot (timeout, error, bad answer) the local policy does. This falls back (fails open to
       // the built-in resolvers), it does not deny: a host restricting who may answer is not
       // enforced while it is slow or down. (outbound below denies instead.)
+      // Then the waits step (docs/design/waited-on §8.1, WN-6): a waited child's question nobody
+      // was found for is asked of its person waiters; nothing else the chain answered changes.
       resolve: async (req, ctx, extra) => {
-        if (!this.host.answers('resolve')) return local.resolve(req, ctx, extra);
-        try {
-          return await this.host.resolveCallout(req, ctx, extra?.native);
-        } catch (e) {
-          this.log('warn', `${ctx.sessionKey}: host resolve callout for ${req.requestId} failed (${(e as Error).message}); the local policy decides`);
-          return local.resolve(req, ctx, extra);
-        }
+        const chain = async () => {
+          if (!this.host.answers('resolve')) return local.resolve(req, ctx, extra);
+          try {
+            return await this.host.resolveCallout(req, ctx, extra?.native);
+          } catch (e) {
+            this.log('warn', `${ctx.sessionKey}: host resolve callout for ${req.requestId} failed (${(e as Error).message}); the local policy decides`);
+            return local.resolve(req, ctx, extra);
+          }
+        };
+        return this.waits.resolveStep(req, ctx, await chain());
       },
       // A connected host whose hello lists `contact` decides which agent may contact which; when it
       // cannot answer, the local policy does (`policy.agentContacts`, default deny), as for resolve.
@@ -895,6 +901,15 @@ export class Gateway {
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       agentOf: (key) => this.agentOfSession(key),
       runSettled: (runId) => this.runs.settled(runId),
+      // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
+      // mirrored there, one end line through the outbox.
+      ownerRoute: () => this.ownerRoute(),
+      owners: () => this.ownerPrincipals(),
+      mirrorable: (child, turnId, route) => this.mirrorableForWait(child, turnId, route),
+      mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
+      send: (route, l) => this.sendWaitLine(route, l),
+      mayOperate: async (child, origin) => (await this.policy.control({ sessionKey: child, op: 'interrupt', origin })) === 'allow',
+      settings: c.waits ?? DEFAULT_WAITS,
       log: (level, msg, data) => this.log(level, msg, data),
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -989,16 +1004,16 @@ export class Gateway {
       onHistoryError: (err, a) => this.log('warn', `history (${a.scope}) for ${a.inputId} in ${a.sessionKey} not handed: ${(err as Error).message}`),
       // `/help`, `/status`, `/stop`, `/model`… from the owner, answered on the route they came from.
       onCommand: (a) => this.command$(a),
-      // The modules' clicks (the stranger cards' buttons) and inputs nothing dispatched (a stranger's
-      // message), only when a module hooks them.
-      ...(modules.hooked('onAction')
-        ? {
-            onAction: async (a: { actionId: string; env: InboundEnvelope; origin: Origin }) => {
-              const result = await modules.action(a);
-              return result && { accepted: true, action: 'command' as const, origin: a.origin, result };
-            },
-          }
-        : {}),
+      // The waits' buttons (`wait:<id>:stop|resume`, kernel-owned like `req:`), then the modules'
+      // clicks (the stranger cards' buttons) when a module hooks them; inputs nothing dispatched (a
+      // stranger's message) only when a module hooks them.
+      onAction: async (a: { actionId: string; env: InboundEnvelope; origin: Origin }) => {
+        const wait = parseWaitActionId(a.actionId);
+        if (wait) return this.waitAction(a, wait);
+        if (!modules.hooked('onAction')) return undefined;
+        const result = await modules.action(a);
+        return result && { accepted: true, action: 'command' as const, origin: a.origin, result };
+      },
       ...(modules.hooked('onUndispatched')
         ? {
             // Addressed: a DM or an @ of us, unless the adapter says it is not (`observe`: a reaction, RT-2).
@@ -2033,10 +2048,8 @@ export class Gateway {
     lane = new Lane({
       sessionKey,
       // A request asked of the owner (a guest's turn, decision 15) gets its card in the owner's chat.
-      routeOf: (key) => {
-        const to = this.ownerRoute();
-        return to && routeKey(to) === key ? to : undefined;
-      },
+      // And one asked of a person who waits on this session gets it on their route (WN-6, WN-7).
+      routeOf: (key) => this.knownRoute(sessionKey, key),
       // A launched session's adapters go through both: the lane uses `harnessFor` whenever it is set.
       harness: wrapAdapter(agent.harness),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
@@ -2534,6 +2547,8 @@ export class Gateway {
       modelReviewer: this.modelReviewer,
       cwd: r.cwd,
       requeueLimit: 0,
+      // A question asked of the run's person waiter gets its card on their route (WN-6).
+      routeOf: (key) => this.knownRoute(r.sessionKey, key),
       ...this.checkHooks(r.sessionKey),
       newId: (p) => {
         if (p === 'turn' && firstTurn) {
@@ -3167,7 +3182,7 @@ export class Gateway {
   }
 
   /** A topic command's answer: one plain message on the route, through the outbox (recorded in the topic's session). */
-  private async systemReply(a: { route: ReplyRoute; text: string; operationId: string; sessionKey: string; inputId?: string }): Promise<void> {
+  private async systemReply(a: { route: ReplyRoute; text: string; actions?: { id: string; label: string }[]; operationId: string; sessionKey: string; inputId?: string }): Promise<void> {
     const ch = this.channelFor(a.route);
     if (!ch) {
       // Local ends read their stream; a channel route with no instance is never sent as another account (decision 8).
@@ -3177,7 +3192,7 @@ export class Gateway {
     const { replyToMessageId: _r, ...route } = { ...a.route, account: ch.account };
     // No turn wrote it: explain of its operationId names the input it answers (EX-2), indexed with its settlement.
     // A notice of the daemon's own (no agent wrote it): says what it is, not an exit check (U20).
-    await this.outbox.send(ch.adapter, { operationId: a.operationId, sessionKey: a.sessionKey, ...(a.inputId !== undefined ? { inputIds: [a.inputId] } : {}), route, msg: { text: a.text }, kind: 'notice', exitChecked: true });
+    await this.outbox.send(ch.adapter, { operationId: a.operationId, sessionKey: a.sessionKey, ...(a.inputId !== undefined ? { inputIds: [a.inputId] } : {}), route, msg: { text: a.text, ...(a.actions?.length ? { actions: a.actions } : {}) }, kind: 'notice', exitChecked: true });
   }
 
   /**
@@ -4710,7 +4725,7 @@ ${a.summary}` }],
     };
   }
 
-  private command$(a: Parameters<typeof runCommand>[1]): Promise<{ ok: boolean; reply: string } | undefined> {
+  private command$(a: Parameters<typeof runCommand>[1]): Promise<CommandReply | undefined> {
     return runCommand(this.commandHost, a, this.commandTable).then(async (r) => {
       const route = a.env.replyRoute;
       const ch = route && this.channelFor(route);
@@ -4718,7 +4733,7 @@ ${a.summary}` }],
       // The compositor turns that mark from working to DONE when the steered turn ends.
       const markedSteer = a.name === 'steer' && r?.ok && !!route?.replyToMessageId && !!ch?.source?.ack && !!ch.adapter.acknowledge;
       if (r && !markedSteer && route) {
-        await this.systemReply({ route, text: r.reply, operationId: `cmd:${a.input.inputId}`, sessionKey: a.delivery.sessionKey, inputId: a.input.inputId }).catch((e: Error) =>
+        await this.systemReply({ route, text: r.reply, ...(r.actions?.length ? { actions: r.actions } : {}), operationId: `cmd:${a.input.inputId}`, sessionKey: a.delivery.sessionKey, inputId: a.input.inputId }).catch((e: Error) =>
           this.log('warn', `command reply failed: ${e.message}`),
         );
       }
@@ -4776,7 +4791,41 @@ ${a.summary}` }],
       setConversationAgent: (conversation, agent) => this.router.setConversationAgent(conversation, agent),
       newTopic: (agent, conversation, title) => this.router.newTopic(agent, conversation, title !== undefined ? { title } : {}, 'user').topic.id,
       tuiHint: (key) => `On your computer: aio tui --session ${key}  (with AIO_CONFIG set to this deployment's config)`,
+      runTask: (agent, text, origin, route) => this.chatRun(agent, text, origin, route),
+      waits: (origin, args) => {
+        const r = this.waits.chatWaits(origin, args);
+        return { ok: r.ok, reply: r.text, ...(r.actions ? { actions: r.actions } : {}) };
+      },
     };
+  }
+
+  /**
+   * `/run <agent> <text>` (docs/design/waited-on §6.3, D7): a task run as the person who typed it,
+   * rendered in this chat (its first observe route), with a person wait for them on this chat's
+   * route (WN-1: registered before the run's lane opens). Its `run.ended` goes to no host: the chat
+   * hears the end from the wait (one line, WN-7). agents-io starts it now, on the owner's word; it
+   * never schedules one.
+   */
+  private async chatRun(agent: string | undefined, text: string, origin: Origin, route: ReplyRoute | null): Promise<{ ok: boolean; reply: string }> {
+    const tasks = Object.values(this.o.config.agents).filter((a) => a.mode === 'task').map((a) => a.name);
+    if (!tasks.length) return { ok: false, reply: 'No task agents here: add one to the config, e.g. "agents": { "dev": { "harness": "claude-code", "mode": "task", "cwd": "/path/to/repo" } }, then /run dev <what to do>.' };
+    if (agent === undefined) return { ok: true, reply: `Usage: /run <agent> <what to do>. Task agents: ${tasks.join(', ')}` };
+    if (!tasks.includes(agent)) return { ok: false, reply: `No task agent ${agent}. Task agents: ${tasks.join(', ')}` };
+    if (!text) return { ok: false, reply: `Usage: /run ${agent} <what to do>` };
+    const person = origin.principal?.id;
+    if (person === undefined) return { ok: false, reply: 'Not started: you are not identified here.' };
+    const runId = `r_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    const plain = route ? (({ replyToMessageId: _r, ...rest }) => rest)(route) : undefined;
+    // Its run.ended has nowhere to go but here, and the wait tells this chat already.
+    const quiet: Peer = { id: `chat-run:${runId}`, send: () => true, request: async () => ({ v: PROTOCOL_VERSION, type: 'result', id: '', ok: false, error: { code: 'unsupported', message: 'chat run' } }), signal: new AbortController().signal };
+    const r = await this.runs.start(
+      quiet,
+      { v: PROTOCOL_VERSION, type: 'run.start', id: runId, runId, agent, input: [{ type: 'text', text }], ...(route ? { observe: { routes: [route] } } : {}), upstream: { person, route: plain ?? 'none' } },
+      origin,
+    );
+    if (!r.ok) return { ok: false, reply: `Not started: ${r.message}` };
+    this.log('info', `run ${runId}: started from a chat by ${person}`);
+    return { ok: true, reply: `Started ${agent} as run ${runId}; its card follows here, and one line when it ends (/waits lists it).` };
   }
 
   /**
@@ -4938,6 +4987,64 @@ ${a.summary}` }],
     const c = this.o.config;
     const names = Object.values(c.agents).filter((a) => a.mode !== 'task').map((a) => a.name);
     return names.length ? names : [c.defaultAgent ?? 'default'];
+  }
+
+  /** A click on a wait's button: done as the clicker (an owner or the person waiter), answered with one line where it was clicked. */
+  private async waitAction(a: { env: InboundEnvelope; origin: Origin }, w: { waitId: string; op: 'stop' | 'resume' }): Promise<IngressResult> {
+    const r = this.waits.action(a.origin, w.waitId, w.op);
+    const route = a.env.replyRoute;
+    if (route) {
+      await this.systemReply({ route, text: r.text, operationId: `waitact:${a.env.channel}:${a.env.account}:${a.env.id}`, sessionKey: `wait:${w.waitId}` }).catch((e: Error) => this.log('warn', `wait button reply failed: ${e.message}`));
+    }
+    return { accepted: true, action: 'command', origin: a.origin, result: r.ok ? { ok: true } : { ok: false, reason: r.text } };
+  }
+
+  /** A request card's route by its key: the owner's DM, or the route of a person who waits on the session. */
+  private knownRoute(sessionKey: string, key: string): ReplyRoute | undefined {
+    const to = this.ownerRoute();
+    if (to && routeKey(to) === key) return to;
+    return this.waits.routesOf(sessionKey).find((r) => routeKey(r) === key);
+  }
+
+  /** Principal ids that are owners: the config's owners and the local person when labelled owner. */
+  private ownerPrincipals(): string[] {
+    const c = this.o.config;
+    const local = c.local.principal;
+    return [...new Set([...c.policy.owners, ...(local.labels.includes(OWNER_LABEL) ? [local.id] : [])])];
+  }
+
+  /**
+   * A waited child's covered turn on a person's route (`Lane.mirror`, WN-7): only while that turn
+   * runs, and not when it reaches the route already (its reply route, a mirror, a request's card).
+   */
+  private mirrorableForWait(child: string, turnId: string, route: ReplyRoute): boolean {
+    const turn = this.hub.snapshot(child).turn;
+    if (!this.lanes.get(child) || !turn || turn.turnId !== turnId || !this.channelFor(route)) return false;
+    const k = routeKey(route);
+    return !((turn.replyRoute && routeKey(turn.replyRoute) === k) || turn.deliveries.some((d) => routeKey(d) === k));
+  }
+
+  private mirrorForWait(child: string, turnId: string, route: ReplyRoute): boolean {
+    if (!this.mirrorableForWait(child, turnId, route)) return false;
+    this.lanes.get(child)!.mirror(turnId, route);
+    return true;
+  }
+
+  /** One plain line of a wait (its end, a digest line) through the outbox: once per operationId, whatever it settles (WN-2). */
+  private async sendWaitLine(route: ReplyRoute, l: { operationId: string; sessionKey: string; text: string; actions?: { id: string; label: string }[] }): Promise<void> {
+    const ch = this.channelFor(route);
+    if (!ch) {
+      this.log('warn', `wait line ${l.operationId}: no channel for ${routeKey(route)}; it stays in the feed only`);
+      return;
+    }
+    await this.outbox.send(ch.adapter, {
+      operationId: l.operationId,
+      sessionKey: l.sessionKey,
+      route: { ...route, account: ch.account },
+      msg: { text: l.text, ...(l.actions?.length ? { actions: l.actions } : {}) },
+      kind: 'notice',
+      exitChecked: true,
+    });
   }
 
   /** The owner's own chat with the deployment (the latest routed turn of `ownerSessionKey`), without a reply target. */

@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ReplyRoute } from './common.js';
+import { RequestQuestion } from './requests.js';
 
 /*
  * Waits (docs/design/waited-on): who must hear about a session (the child) when it needs someone,
@@ -76,6 +77,28 @@ export const WaitNoticeBlock = Type.Object({
   exitCode: Type.Optional(Type.Number()),
   error: Type.Optional(Type.Object({ code: Type.String(), message: Type.Optional(Type.String()) })),
   lastText: Type.Optional(Type.String()),
+  /**
+   * `agent.needs_you`: the child's open request (a `human` resolver's), as its card shows it;
+   * `null` for an observed child that stalled (`state: "stalled"`). `answerable` says whether the
+   * waiter itself may answer it (a person waiter answers on the card, `aio answer`, `/answer`).
+   */
+  request: Type.Optional(
+    Type.Union([
+      Type.Object({
+        requestId: Type.String(),
+        kind: Type.String(),
+        title: Type.String(),
+        expiresAt: Type.Optional(Type.Number()),
+        questions: Type.Optional(Type.Array(RequestQuestion)),
+        answerable: Type.Boolean(),
+      }),
+      Type.Null(),
+    ]),
+  ),
+  /** `agent.needs_you` of an observed child with no request: `stalled`. */
+  state: Type.Optional(Type.String()),
+  /** With `state`: the child's last notice line (e.g. how long it has shown no progress). */
+  message: Type.Optional(Type.String()),
 });
 export type WaitNoticeBlock = Static<typeof WaitNoticeBlock>;
 
@@ -85,7 +108,10 @@ export const WaitNotice = Type.Object({
   seq: Type.Number(),
   at: Type.Number(),
   wait: Type.String(),
-  /** Deterministic: `turn:<child>:<turnId>`, `ended:<child>:<seq>`, `rejected:<child>:<inputId>`. One row per (wait, eventId). */
+  /**
+   * Deterministic: `turn:<child>:<turnId>`, `ended:<child>:<seq>`, `rejected:<child>:<inputId>`,
+   * `needs_you:<child>:<requestId>`, `needs_you:<child>:stalled:<seq>`. One row per (wait, eventId).
+   */
   eventId: Type.String(),
   event: WaitEvent,
   child: Type.String(),
@@ -111,3 +137,19 @@ export type WaitAddRequest = Static<typeof WaitAddRequest>;
 /** `notices.read`'s value: whose feed it is, its rows (oldest first), and how many are unread. */
 export const NoticesReadResult = Type.Object({ person: Type.String(), notices: Type.Array(WaitNotice), unread: Type.Number() });
 export type NoticesReadResult = Static<typeof NoticesReadResult>;
+
+/**
+ * Buttons on a wait's chat lines (digest lines, the `/waits` answer): `wait:<waitId>:stop` (Stop
+ * notices) and `wait:<waitId>:resume` (Resume). Kernel-owned like `req:`; a click is allowed to an
+ * owner and to the person waiter.
+ */
+export const waitActionId = (waitId: string, op: 'stop' | 'resume'): string => `wait:${waitId}:${op}`;
+
+export function parseWaitActionId(id: string): { waitId: string; op: 'stop' | 'resume' } | undefined {
+  if (!id.startsWith('wait:')) return undefined;
+  const cut = id.lastIndexOf(':');
+  const op = id.slice(cut + 1);
+  const waitId = id.slice('wait:'.length, cut);
+  if (!waitId || (op !== 'stop' && op !== 'resume')) return undefined;
+  return { waitId, op };
+}

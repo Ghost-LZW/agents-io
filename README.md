@@ -85,7 +85,7 @@ When it says `serving on …`, send a message and wait for the answer:
 node packages/daemon/dist/cli.js input --wait "hello"
 ```
 
-It prints the input's id and `new_turn`, then `echo: hello`. If the input is rejected, `input --wait` prints why and exits 1. `node packages/daemon/dist/cli.js attach` talks to the same session interactively: type a line, `/help` lists the terminal's commands, and Ctrl-D leaves. To dispatch work and be told when it is done, without keeping a terminal open (`aio run --detach`, `aio wait`, `aio notify`), see "Dispatch and be told" in [docs/CHANNELS.md](docs/CHANNELS.md) §4 (in Chinese) and `aio help`. Stop the daemon:
+It prints the input's id and `new_turn`, then `echo: hello`. If the input is rejected, `input --wait` prints why and exits 1. `node packages/daemon/dist/cli.js attach` talks to the same session interactively: type a line, `/help` lists the terminal's commands, and Ctrl-D leaves. To dispatch work and be told when it is done, without keeping a terminal open (`aio run --detach`, `aio wait`, `aio notify`), see "Dispatch and be told" in [docs/CHANNELS.md](docs/CHANNELS.md) §4 (in Chinese) and `aio help`; from a Lark chat alone, `/run <agent> <text>` and `/waits` (the same document, §2). Stop the daemon:
 
 <!-- quickstart -->
 ```sh

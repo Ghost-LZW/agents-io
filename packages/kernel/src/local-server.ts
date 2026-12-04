@@ -417,7 +417,7 @@ export class FrameConn implements Peer {
         switch (f.type) {
           case 'wait.add': {
             const { v: _v, type: _t, id: _i, ...body } = f;
-            return this.result(f.id, w.add(this.origin(f.child.sessionKey), body));
+            return this.result(f.id, await w.add(this.origin(f.child.sessionKey), body));
           }
           case 'wait.remove':
             return this.result(f.id, w.remove(this.origin(''), f.waitId));

@@ -237,7 +237,31 @@ dev-gateway 没有宿主，用由 `policy.owners` 生成的默认表（`ownersTa
 
 ### 对话里的命令（主人）
 
-整条消息是一个命令时，守护进程直接回一条短文本，不开轮（INVARIANTS CT-2）。`/help` 列出全部：`/status`（会话、agent、harness、模型、在跑什么、排队与等审批）、`/stop [--clear]`、`/steer <文字>`、`/answer <问题代码> <答案>`、`/new [@agent] [标题]`、`/topics`、`/switch <n>`、`/agent [名字]`、`/preset [名字|default]`（列出预设，或让本会话换成另一个 harness 实例 + 模型 + effort，见 E2E.md「预设」）、`/model [名字|default]`、`/effort [档位|default]`、`/plan [on|off]`、`/bypass [on|off|default]`、`/compact`、`/tui`。其中改运行配置的 `/agent`、`/preset`、`/model`、`/effort`、`/plan`、`/bypass`、`/compact`（和 `/status` 的 Plan 一行）是内建功能模块 `owner-commands`（决定 16 的 host 级功能），缺省开；配置 `ownerCommands: { "enabled": false }` 关掉后它们与任何未知的 `/词` 一样是普通消息，会话上已经设过的值照旧生效。`/plan`、`/bypass`、`/compact` 只在这个会话的 harness 声明了 Plan 模式、主人切换权限档、压缩命令时可用（`HarnessAdapter.modes` / `ownerProfileSwitch` / `compact`：Codex 有前两个，Claude Code 有压缩），否则回一句不可用，并说出哪些已配置的 harness 有。原生 Codex / Claude Code 提问会在当前轮次等待指定的人作答；飞书发送独立表单卡片，其他通道按提示使用 `/answer`。多题用问题 ID 为键的 JSON 对象，多选题的值用字符串数组。答案回到原轮次，不开启新轮次；秘密题的答案不写进会话事件日志。话题与切 agent 需要平铺对话按话题分会话（不设 `policy.ownerSessionKey`）；不设时，陌生人放行与访客的审批问到主人最近一次私聊的那个对话。
+整条消息是一个命令时，守护进程直接回一条短文本，不开轮（INVARIANTS CT-2）。`/help` 列出全部：`/status`（会话、agent、harness、模型、在跑什么、排队与等审批）、`/stop [--clear]`、`/steer <文字>`、`/answer <问题代码> <答案>`、`/new [@agent] [标题]`、`/topics`、`/switch <n>`、`/agent [名字]`、`/preset [名字|default]`（列出预设，或让本会话换成另一个 harness 实例 + 模型 + effort，见 E2E.md「预设」）、`/model [名字|default]`、`/effort [档位|default]`、`/plan [on|off]`、`/bypass [on|off|default]`、`/compact`、`/tui`、`/run <agent> <文字>`、`/waits [stop|resume <id>]`（下一节）。其中改运行配置的 `/agent`、`/preset`、`/model`、`/effort`、`/plan`、`/bypass`、`/compact`（和 `/status` 的 Plan 一行）是内建功能模块 `owner-commands`（决定 16 的 host 级功能），缺省开；配置 `ownerCommands: { "enabled": false }` 关掉后它们与任何未知的 `/词` 一样是普通消息，会话上已经设过的值照旧生效。`/plan`、`/bypass`、`/compact` 只在这个会话的 harness 声明了 Plan 模式、主人切换权限档、压缩命令时可用（`HarnessAdapter.modes` / `ownerProfileSwitch` / `compact`：Codex 有前两个，Claude Code 有压缩），否则回一句不可用，并说出哪些已配置的 harness 有。原生 Codex / Claude Code 提问会在当前轮次等待指定的人作答；飞书发送独立表单卡片，其他通道按提示使用 `/answer`。多题用问题 ID 为键的 JSON 对象，多选题的值用字符串数组。答案回到原轮次，不开启新轮次；秘密题的答案不写进会话事件日志。话题与切 agent 需要平铺对话按话题分会话（不设 `policy.ownerSessionKey`）；不设时，陌生人放行与访客的审批问到主人最近一次私聊的那个对话。
+
+### 派出去，被告知（Dispatch and be told，只有飞书）
+
+`docs/design/waited-on/` §6.4 的飞书一半。只有一个飞书机器人、没有终端也没有显示端时，也能派活、被告知、回答、列出和停止等待：
+
+```text
+你：  /run dev fix the flaky test
+机器人：Started dev as run r_3f9c0a1b2e; its card follows here, and one line when it ends (/waits lists it).
+机器人：[卡片，持续更新]  dev · 正在工作 …
+机器人：[同一张卡片]      Answer needed: Rebase onto which branch?  [main] [release]
+你：  （点）main
+机器人：[同一张卡片]      Done: the test now waits for the server. 3 files changed.
+机器人：run:r_3f9c0a1b2e (dev) finished: completed. Done: the test now waits for the server. 3 files changed.
+你：  /waits
+机器人：No active waits.
+      Unread (1):
+      run:r_3f9c0a1b2e (dev) finished: completed. Done: …
+```
+
+- `/run <agent> <文字>`（主人才能用，`mode: task` 的 agent）：起一个任务运行，你成了它的等待者，路由就是这个聊天。不写 agent 时列出任务 agent，一个都没配时说怎么加。它的那一轮在这个聊天里渲染成一张卡片（进度、按钮、问题表单、回答），结束时另发**一行**：卡片原地更新在多数渠道上不提醒，这一行会。
+- 卡片上的问题就是"需要你"：点按钮或填表单就是以你的身份回答（只有被问的人能答，别人点了不算）。没有按钮的渠道用卡片上印的 `/answer <代码> <答案>`。
+- 在终端用 `aio run --detach` 派出去的运行、`aio wait --route owner` 等的会话，等待者是主人时缺省也推到**主人的私聊**（配置 `waits.person.route`，缺省 `"owner"`；`"none"` 只记 feed）：那一轮在私聊里渲染一次，问题也问到那里（策略找不到能答的人时，改问等待它的人，INVARIANTS WN-6），结束时一行。主人还没私聊过机器人时只记 feed。
+- `/waits` 列出你在等的运行和会话（每个带 **Stop** 按钮，停了的带 **Resume**）和未读通知（看过即标为已读，和 `aio notify` 是同一个 feed）；`/waits stop <id>`、`/waits resume <id>` 同样。
+- 同一个子会话的通知太多（缺省 15 分钟超过 10 条，`waits.rate.perChild`）时，多出的折成每个窗口一行摘要，带 **Stop notices** 按钮；feed 里一条不少。
 
 ## 3. 邮件（`channel/mail`，档位 `final`）
 
@@ -293,11 +317,23 @@ run:r_42 (dev) finished: completed. Done: the test now waits for the server. 3 f
 ```
 
 - `aio run --detach` 让你成为这次运行的等待者，马上返回；运行的结局写进你的通知（feed），守护进程重启也不丢、不重复。
-- `aio wait <runId | 会话键>` 阻塞到运行结束（或会话的下一轮结束），打印结局：退出码 0 完成、1 失败、124 `--timeout`、69 连不上守护进程（或它太旧、没有等待）、75 你的等待太多。Ctrl-C 或关掉终端都不丢：等待还在，`aio notify` 之后照样告诉你。守护进程重启（比如升级）时它自己重连、接着等，不会把重启当成运行失败。它登记的等待只记 feed，`--route owner` 才会另外推到主人的私聊（那一半在下一个增量）。
+- `aio wait <runId | 会话键>` 阻塞到运行结束（或会话的下一轮结束），打印结局：退出码 0 完成、1 失败、124 `--timeout`、69 连不上守护进程（或它太旧、没有等待）、75 你的等待太多。Ctrl-C 或关掉终端都不丢：等待还在，`aio notify` 之后照样告诉你。守护进程重启（比如升级）时它自己重连、接着等，不会把重启当成运行失败。它登记的等待只记 feed，`--route owner` 才会另外推到主人的私聊。
 - 阻塞的 `aio run` 也登记一个只记 feed 的等待：终端被关掉时结局留在 `aio notify` 里；正常打印了结局就标为已读。
-- `aio input --session <键> --notify <文字>` 先登记等待、再发这条输入：这条输入那一轮结束时你会收到通知。
+- `aio input --session <键> --notify <文字>` 先登记等待、再发这条输入：这条输入那一轮结束时你会收到通知（只记 feed，不推到私聊）。
 - `aio notify [--all] [--follow]` 按顺序打印通知并标为已读；没读的通知不会过期，离开多久回来都还在；`aio wait list | remove <id> | resume <id>` 列出、停止、恢复等待。
-- 子会话卡在一个问题上（`needs you`，退出码 10）、`aio answer`、在飞书里 `/run`、`/waits` 是下一个增量。
+- 子会话卡在一个问题上时 `aio wait` 以退出码 10 打印它，下一行说怎么答，比如 `aio answer run:r_42 q1 --choose 1`（`--text "…"` 写字答，审批用 `--allow` / `--deny [理由]`）；问题问的是别人（比如飞书里 `/run` 起的运行只问发命令的那个飞书身份）时，下一行改说去问它的卡片上答，`aio answer` 答不了；在飞书里派活、回答、`/waits` 见 §2「派出去，被告知（只有飞书）」。
+
+```text
+$ aio wait r_42
+run:r_42 (dev) needs you: Rebase onto which branch?  1) main  2) release
+  aio answer run:r_42 q1 --choose 1   (or --text "…")
+$ echo $?
+10
+$ aio answer run:r_42 q1 --choose 1
+answered q1 in run:r_42
+$ aio wait r_42
+run:r_42 (dev) finished: completed. Done: the test now waits for the server. 3 files changed.
+```
 
 ## 5. 私有通道（`channel/jsonl-bridge`）
 

@@ -153,7 +153,7 @@ describe('the module registry', () => {
     expect(bad({ commands: [{ name: 'probe', aliases: ['Probe'], help: '/probe' }] })).toThrow('module probe: commands: /probe: alias "Probe" is not a command name');
     expect(bad({ commands: [{ name: 'probe', aliases: 'p' as never, help: '/probe' }] })).toThrow('module probe: commands: /probe: aliases must be an array of command names');
     expect(bad({ commands: [{ name: 'probe', aliases: ['probe'], help: '/probe' }] })).toThrow("module probe: command /probe is also module probe's");
-    expect(bad({ commands: [{ name: 'probe', help: '/probe', helpBefore: 'model' }] })).toThrow('module probe: commands: /probe: helpBefore "model" is not a kernel command (help, status, stop, steer, answer, new, topics, switch, tui)');
+    expect(bad({ commands: [{ name: 'probe', help: '/probe', helpBefore: 'model' }] })).toThrow('module probe: commands: /probe: helpBefore "model" is not a kernel command (help, status, stop, steer, answer, new, topics, switch, tui, run, waits)');
     expect(bad({ features: ['session.launch'] })).toThrow('module probe: feature "session.launch" is the kernel\'s');
     expect(bad({ features: ['backends'] })).toThrow('module probe: feature "backends" is the kernel\'s');
     // The names a hello gives for the key levels (PB-7) are the kernel's too, though neither is in FEATURES.
@@ -727,7 +727,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
 
     await w.chat.inject({ sender: alice, text: '/help' });
     const help = (await until(() => replies(w.chat).find((t) => t.startsWith('/help — this list')))).split('\n');
-    expect(help.slice(-5)).toEqual(['/fourth, /iv — say it', '/tui — how to open this session in the harness’s own terminal UI', "/first — say first's greeting", "/second — say second's greeting", "/third — say third's greeting"]);
+    expect(help.slice(-7)).toEqual(['/fourth, /iv — say it', '/tui — how to open this session in the harness’s own terminal UI', '/run <agent> <text> — start a task run; its card shows up here and you are told here when it ends', '/waits [stop|resume <id>] — the runs and sessions you wait on, your unread notices; stop or resume one', "/first — say first's greeting", "/second — say second's greeting", "/third — say third's greeting"]);
     await w.chat.inject({ sender: alice, text: '/iv now' });
     await until(() => replies(w.chat).includes('fourth as /iv now'));
     await w.chat.inject({ sender: alice, text: '/fourth' });

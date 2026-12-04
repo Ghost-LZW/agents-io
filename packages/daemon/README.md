@@ -915,6 +915,7 @@ aio run --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--ti
 aio wait <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner]
 aio wait list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>
 aio notify [--all] [--follow]
+aio answer <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
 aio input … --notify <text>
 aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
 aio tail --consumer <name> [--from <cursor>] [--once]
@@ -968,16 +969,20 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   stop waiting).
 - Waits (feature `waits`; docs/HOSTS.md §4.15, docs/design/waited-on): `aio run --detach` makes
   you the run's waiter and returns at once; `aio wait <run id | session key>` blocks until the run
-  ends (or the session's turn does) and prints it (exit 0 completed, 1 failed, 124 `--timeout`,
-  69 no daemon or one without waits, 75 too many waits; across a daemon restart it reconnects and
-  goes on with the same wait);
+  ends (or the session's turn does) and prints it (exit 0 completed, 1 failed, 10 needs you, with a
+  line saying how to answer, 124 `--timeout`, 69 no daemon or one without waits, 75 too many waits;
+  across a daemon restart it reconnects and goes on with the same wait); `aio answer <child>
+  <request id> (--allow | --deny [why] | --choose 1[,2] | --text …)` answers it as you;
   `aio notify` prints your unread notices and marks them read (`--all`, `--follow`); `aio input
   --notify` registers the wait before it sends the input; `aio wait list | remove | resume` manage
   waits, as `/waits` does in `aio attach`. A blocking `aio run` registers a feed-only wait too and
   marks it read once it printed the end, so a closed terminal loses nothing (past the limit of
   active waits it runs without one, with a note). Notices are durable: never lost across a daemon
   restart, never told twice, and an unread one never expires. On a daemon without the feature,
-  `--detach` and `--notify` refuse (nothing runs, nothing is sent).
+  `--detach` and `--notify` refuse (nothing runs, nothing is sent). A waiter who is an owner is
+  also told in their DM with the bot (config `waits.person.route`, default `owner`): the child's
+  turn rendered there once, its questions asked there, one line when it ends. In a chat, the owner's
+  `/run <agent> <text>` dispatches a task run and `/waits` lists and stops waits (docs/CHANNELS.md §2).
 - `aio sessions` prints one line per session, tab-separated: key, state, `seq <head>`, then
   `turn`, `requests`, `cwd`, `env` when there are any, and last `attention <state>` with what is
   pending in parentheses (e.g. `attention needs_you (request r1, 2 queued)`; LN-11).

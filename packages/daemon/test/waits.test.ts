@@ -168,7 +168,8 @@ describe('the terminal: aio run, aio wait, aio notify (WN-1 CLI paths, WN-8)', (
     expect(inputId).toMatch(/^in_cli_/);
     expect(r.err).toContain('waiting: you (aio notify, aio wait s)');
     const [wt] = w.gw.waits.dispatcher.list({ child: 's' });
-    expect(wt).toMatchObject({ until: { inputId }, waiter: { person: 'me' }, madeBy: 'cli' });
+    // §4.2: feed only, watching from a terminal does not also ping the DM.
+    expect(wt).toMatchObject({ until: { inputId }, waiter: { person: 'me', route: 'none' }, madeBy: 'cli' });
     // Registered before the input: its cursor is before the input's admission.
     const admitted = w.gw.hub.log.read('s', 0).find((e) => e.body.t === 'input.admitted')!;
     expect(wt!.createdAt).toBeLessThanOrEqual(admitted.ts);
@@ -268,7 +269,7 @@ describe('the terminal: aio run, aio wait, aio notify (WN-1 CLI paths, WN-8)', (
     const wt = await c.waitAdd({ child: { sessionKey: 's' } });
     expect(wt).toMatchObject({ id: expect.stringMatching(/^wt_/), state: 'active', waiter: { person: 'me' }, until: 'turn' });
     const listed = await cli(['wait', ...s, 'list', '--waiter', 'me']);
-    expect(listed.out).toBe(`${wt.id}\tactive\ts\tperson:me\tneeds_you,turn,finished\tuntil turn\tcli\n`);
+    expect(listed.out).toBe(`${wt.id}\tactive\ts\tperson:me (none)\tneeds_you,turn,finished\tuntil turn\tcli\n`);
     expect((await cli(['wait', ...s, 'remove', wt.id])).out).toBe(`${wt.id} stopped\n`);
     // Stopped: the turn is not told; resumed, it is (from the cursor).
     await c.input('s', 'meanwhile');

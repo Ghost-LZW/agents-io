@@ -1,8 +1,9 @@
 # A dispatched agent is always waited on (wait-and-notify delivery)
 
 > Status: design, revised after review (2026-12-04; what changed is in "Review notes" at the end).
-> Increment 1 (§14, terminal-only) implemented on 2026-12-04; what it does and where it differs from
-> this text is in "Increment 1 as built" at the end. The rest is not implemented. Written against the working tree of `feat/host-executor` (uncommitted
+> Increment 1 (§14, terminal-only) implemented on 2026-12-04, increment 2 (lark-only) on
+> 2026-12-05; what they do and where they differ from this text is in "Increment 1 as built" and
+> "Increment 2 as built" at the end. The rest is not implemented. Written against the working tree of `feat/host-executor` (uncommitted
 > host/executor work present); every `file:line` below was read then. Nothing was run.
 > Builds on `docs/design/host-executor/` (sessions whose harness runs on another machine) and on the
 > existing watches (`packages/protocol/src/watch.ts`, `packages/session/src/watch.ts`). The new
@@ -980,3 +981,79 @@ Where it differs from the text above, and why:
   its run starts would make it look as if it ran (`runs.ts`: a non-empty log means "ran before").
 - **`needs_you` is not derived yet** (increment 2), so `aio wait` never exits 10 today; the far-behind
   rule (`replayWindowMs`) is not applied: a person's feed gets every event, one row each.
+
+## Increment 2 as built (2026-12-05)
+
+Lark-only, complete (§14 item 2). Invariants WN-6 (person), WN-7, and the chat paths of WN-1, WN-2
+(`needs_you`) and WN-8 in `docs/INVARIANTS.md` §14b; protocol in `docs/HOSTS.md` §4.15; the lark
+half of the walkthrough in `docs/CHANNELS.md` §2 ("Dispatch and be told, lark only"), the terminal's
+`needs_you` / `aio answer` lines in §4.
+
+| What | Where |
+|---|---|
+| `WaitNoticeBlock.request` / `state` / `message`, `waitActionId`, `parseWaitActionId` | `packages/protocol/src/wait.ts` |
+| `needs_you` (`request.opened` with a `human` resolver; an observed child's `stalled`), `WaitChannel` (mirror once, end line once, digest past the rate), table `wait_rates`, `waitNoticeLine` | `packages/session/src/wait.ts` |
+| Route resolution (`waits.person.route`), the resolver step, `/waits` and the `wait:` buttons, a wait added mid-turn covering that turn | `packages/kernel/src/waits.ts` |
+| The run's mirror route (`registerRun` answers `route`, `Runs.start` mirrors it), `/run`, `mirrorForWait`, `sendWaitLine`, the lanes' `routeOf`, `onAction` for `wait:`, command replies with buttons | `packages/kernel/src/runs.ts`, `gateway.ts`, `commands.ts` |
+| Config section `waits` (`person.route`, `rate.perChild`) | `packages/kernel/src/config.ts` |
+| `aio answer`, `aio wait` exit 10 with the line saying how to answer | `packages/daemon/src/cli.ts`, `wait-format.ts` |
+
+Where it differs from the text above, and why:
+
+- **The person route of a run is a mirror, never the input's reply route.** `aio run --detach`
+  gives the run no reply route; making the owner's DM its reply route would make the input's
+  principal (the local person) the one the policy asks, and a local person whose id is not the
+  owner's chat identity could not answer the card. As a mirror, the policy finds nobody and the
+  waits step asks the waiter, and every owner when the waiter is one (next point).
+- **An owner who waits answers as any owner.** The resolver step's `principals` are the person
+  waiters, plus every owner (`policy.owners` and the local person when labelled owner) when a
+  waiter is an owner: the local person and the owner's chat identity are often different ids.
+- **The resolver step names routes by key; the lanes resolve them.** A lane's `routeOf` (and a run
+  lane's, which had none) knows the owner's DM and the routes of the person waits on its session,
+  so a question the step asks gets its card where the turn does not reach yet. Where the turn is
+  mirrored there already, the lane still adds an `approval` delivery (`Lane.mirror` does not enter
+  the lane's own turn deliveries; changing that would widen what output tools may reach); the
+  compositor tracks one rendering per (turn, route), so there is one card (WN-7).
+- **A wait added while the child's turn runs reads from that turn's start** (`until` `turn` or
+  `end`, not `{inputId}`): the running turn is the covered one, so it is mirrored at once and a
+  question it already asks is told. Looked for among the child's last 4000 events.
+- **`needs_you` does not move the cursor**; the claim deduplicates it. A request already resolved
+  in the part of the log a pump reads is not told (the re-check of §7.5, for person waiters).
+- **Digest: one line per window, when the window is first exceeded**, saying how many and with
+  **Stop notices**; the folded events themselves are in the feed (`/waits`, `aio notify`), not
+  listed in the line. A line at the window's end would need a timer per (waiter, child); the feed
+  has every row. Only `waits.rate.perChild` is applied; `perWaiter` and `stopAfter` come with session
+  waiters (increment 3). The end line is never folded.
+- **On a channel, `needs_you` with a request is the mirrored card, not a line**; a stalled observed
+  child (no card) gets a line (within the rate).
+- **`answerable` is computed**: `true` when the waiter is among the request's `principals` (the
+  resolver step lists the person waiters, and every owner when one is an owner), the only case
+  where the lane lets it answer. `aio wait` prints the `aio answer` line only then; otherwise it
+  says the question is answered on its card where it was asked (a `/run` from a chat asks that
+  chat identity, not the local person).
+- **A person who is neither an owner nor a host** waits only as themselves, in the feed only (a
+  route object is `forbidden`), and only on a session they may operate (`Policy.control`, else
+  `forbidden`): a route would mirror the child's turns and send its end there, and a person waiter
+  is asked the child's questions (WN-6). Owners and hosts name any waiter and route, as in
+  increment 1; the end and digest lines on such a route are not checked by the outbound policy.
+- **The local `wait.add` default stays feed only** (`route:"none"`, §4.2): `aio input --notify`
+  does not ping the DM. `aio run --detach` on a run that is going already registers you with no
+  route, so `waits.person.route` applies as it does for the run's own wait.
+- **Stopping a run's wait does not take its card off the DM**: the run's mirror route is set once
+  when the run starts (`Runs.start`); stopping stops the end line and the question routing only.
+  Taking a mirror back off a lane is a larger change, left for later.
+- **A Stop button on a wait that already ended** (an old digest line or `/waits` reply) answers
+  "Wait <id> already ended." and changes nothing.
+- **`/waits` lists stopped waits too** (with **Resume**), marks the unread rows it shows read (as
+  `aio notify` does), and for an owner shows every owner's and the local person's waits.
+- **No trip notice yet**: a wait stops only when someone stops it (button, `/waits stop`, `aio wait
+  remove`); the hop check and the hard stop that trip a wait, and their line with **Resume**, come
+  with session waiters (increment 3). The **Resume** button is on `/waits`'s stopped waits.
+- **`/run` makes run ids `r_<10 hex>`** and gives its `run.ended` to no host: the run was not a
+  host's, and the chat hears its end from the wait.
+- **`aio answer --choose`** takes `;` between questions (`1;2,3`); `--text` is the answer to a single
+  question, or a JSON object by question id for several. It reads the request from the child's
+  log; one already resolved is exit 1.
+- **Not done here**: `SessionInfo.waitedBy`, the `waited_on` / `unwaited` notices in the child's log
+  (as increment 1), `replayWindowMs`.
+

@@ -1,4 +1,4 @@
-import type { InboundEnvelope, InputRecord, KernelInputResult, ModuleCommandDef, ModuleCommandHandler, Origin } from '@agents-io/protocol';
+import type { InboundEnvelope, InputRecord, KernelInputResult, ModuleCommandDef, ModuleCommandHandler, Origin, ReplyRoute } from '@agents-io/protocol';
 import type { CommandResult, RouteDelivery } from '@agents-io/session';
 
 /**
@@ -27,6 +27,8 @@ export const KERNEL_COMMANDS: readonly KernelCommand[] = [
   { names: ['new'], help: '/new [@agent] [title] — a new topic (with @agent: talk to that agent from now on)' },
   { names: ['topics', 'switch'], help: '/topics, /switch <n> — list topics, go back to one' },
   { names: ['tui'], help: '/tui — how to open this session in the harness’s own terminal UI' },
+  { names: ['run'], help: '/run <agent> <text> — start a task run; its card shows up here and you are told here when it ends' },
+  { names: ['waits'], help: '/waits [stop|resume <id>] — the runs and sessions you wait on, your unread notices; stop or resume one' },
 ];
 
 /** Every name of the kernel's chat commands. */
@@ -104,13 +106,24 @@ export interface CommandHost {
   setConversationAgent(conversation: string, agent: string): void;
   newTopic(agent: string, conversation: string, title: string | undefined): string;
   tuiHint(sessionKey: string): string;
+  /**
+   * `/run <agent> <text>` (docs/design/waited-on §6.3, D7): a task run of `agent` with `text`, as
+   * `origin`, rendered on `route` and with a person wait for `origin` there. No agent: the task
+   * agents (or how to add one). The answer is the command's reply.
+   */
+  runTask(agent: string | undefined, text: string, origin: Origin, route: ReplyRoute | null): Promise<{ ok: boolean; reply: string }>;
+  /** `/waits [stop|resume <id>]`: the reply, with Stop notices / Resume buttons. */
+  waits(origin: Origin, args: string): { ok: boolean; reply: string; actions?: { id: string; label: string }[] };
 }
+
+/** A command's answer: one line (or a few) on the route it came from, with buttons when it has some. */
+export type CommandReply = { ok: boolean; reply: string; actions?: { id: string; label: string }[] };
 
 export async function runCommand(
   h: CommandHost,
   a: { name: string; args: string; env: InboundEnvelope; origin: Origin; input: InputRecord; delivery: RouteDelivery },
   table: CommandTable = KERNEL_COMMAND_TABLE,
-): Promise<{ ok: boolean; reply: string } | undefined> {
+): Promise<CommandReply | undefined> {
   const { name, args, delivery } = a;
   const key = delivery.sessionKey;
   const topicConversation = delivery.topic?.conversation;
@@ -193,6 +206,12 @@ export async function runCommand(
       return no(FIXED_SESSION);
     case 'tui':
       return ok(h.tuiHint(key));
+    case 'run': {
+      const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(args);
+      return h.runTask(m?.[1], (m?.[2] ?? '').trim(), a.origin, a.env.replyRoute ?? null);
+    }
+    case 'waits':
+      return h.waits(a.origin, args);
   }
   return undefined;
 }
