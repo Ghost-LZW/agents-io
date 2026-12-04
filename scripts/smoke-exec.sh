@@ -58,6 +58,8 @@ expect "status" 0 "harnesses: none" "$bin" status --state "$tmp/state" --config 
 
 # A compiled binary must not read .env from the current directory (its values would reach harnesses).
 printf 'AIO_EXEC_PROG=from-dotenv\n' >"$tmp/work/.env"
+# The single quotes are meant: the inner shell gets the paths as $1 and $2, not pasted into the script.
+# shellcheck disable=SC2016
 expect ".env not loaded" 0 "usage: aio-exec join" sh -c 'cd "$1" && "$2" --help' sh "$tmp/work" "$bin"
 
 ln "$bin" "$tmp/link/aio"
