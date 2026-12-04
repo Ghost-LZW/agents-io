@@ -18,6 +18,8 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *   aio-exec status                          which hosts, and whether this machine has their token
  *   aio-exec observe [--follow <ref>] [--json]  the terminal agents started by hand here, and the
  *                                            parsed events of one (docs/design/observe-only §8.1)
+ *   aio-exec pane-launch --socket <path> <id>  internal: the launcher the executor types into a new
+ *                                            herdr tab (docs/design/session-placement §5.2 step 4)
  *
  * Common: --state <dir> (default $XDG_STATE_HOME/aio-exec), --config <file> (default
  * $XDG_CONFIG_HOME/aio-exec/config.json), --verbose.
@@ -52,9 +54,16 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       help: { type: 'boolean', short: 'h' },
       follow: { type: 'string' },
       json: { type: 'boolean' },
+      socket: { type: 'string' },
     },
   });
   const [cmd, ...rest] = positionals;
+  if (cmd === 'pane-launch') {
+    // The launcher in a new herdr tab: it reaches the executor's socket, then becomes the agent (or says why not, and waits for Enter).
+    const { paneLaunch } = await import('./pane/launch.js');
+    if (!values.socket || rest.length !== 1) return (process.stderr.write(`usage: ${prog} pane-launch --socket <path> <launch id>\n`), 2);
+    return paneLaunch({ socket: values.socket, id: rest[0]! });
+  }
   if (values.help || !cmd) {
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;

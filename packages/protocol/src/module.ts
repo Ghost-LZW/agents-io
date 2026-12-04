@@ -535,14 +535,18 @@ export interface ModulePlacement {
    * Feature `session.create.place`: the adapter that runs sessions on `target` (an instance of that
    * machine's executor config) of `machine`, one per `(machine, target)`: its id is
    * `@<machine>/<target>`, so a session's native id is found again after a restart. `cwdOf` is the
-   * directory a session was created in (as written; absent: the machine's default).
+   * directory a session was created in (as written; absent: the machine's default). `paneOf`
+   * (feature `session.pane`): the session runs in a new herdr tab there (its label), so its first
+   * open carries `pane`; undefined: headless.
    */
-  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined }): HarnessAdapter;
+  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined }): HarnessAdapter;
   /**
    * Ask a machine (feature `session.create.place`; the executor query `q`, docs/HOSTS.md §4.14):
    * `place.check` `{ cwd?, target?, kind? }` answers `{ cwd, target?, kind? }` (home shortened) or
-   * rejects with `{ code, message, detail? }` (`cwd_refused`, `harness_unavailable`). Only for a
-   * machine whose executor lists the feature `query`; a machine away rejects `machine_away`.
+   * rejects with `{ code, message, detail? }` (`cwd_refused`, `harness_unavailable`); with `pane:
+   * true` (only to a machine that lists `pane`) also `pane: { state, server }` or
+   * `herdr_unavailable` / `pane_unsupported`. Only for a machine whose executor lists the feature
+   * `query`; a machine away rejects `machine_away`.
    */
   query?(machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }

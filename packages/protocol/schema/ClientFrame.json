@@ -807,6 +807,17 @@
               }
             }
           }
+        },
+        "pane": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "const": "required",
+              "type": "string"
+            }
+          ]
         }
       }
     },

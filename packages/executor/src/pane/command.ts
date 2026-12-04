@@ -1,0 +1,97 @@
+import { defaultProfile, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import type { RunSpec } from '@agents-io/protocol';
+import { findOnPath, type Instance } from '../config.js';
+
+/*
+ * The command line and environment of a terminal UI in a pane (docs/design/session-placement §5.2,
+ * HX-2): built here, from the executor's own instance config and what the host's `open` may say
+ * (`run`, instructions, disallowed tools, the isolated posture), never sent by the host. Claude Code
+ * only (step 1a):
+ *
+ *   claude --session-id <uuid> [--model <id>] --permission-mode <m> [--disallowedTools …]
+ *          [--append-system-prompt <instructions>] [-- <first message>]
+ *
+ * The uuid is the executor's, minted before the process starts. No hooks, no bridge, no host MCP.
+ * The environment is what the headless adapter would get here: the executor's own, the instance's
+ * `env` over it, its `configDir` as `CLAUDE_CONFIG_DIR`, with the parent-session markers unset (as
+ * `aio tui` does). What the terminal UI cannot take from the open (an effort) is left out and named
+ * in `note`.
+ */
+
+/** Markers of a Claude session an executor may itself run inside: inherited, they would make the pane's Claude a child session (no transcript). */
+export const PARENT_SESSION_ENV = [
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+];
+
+/** Tools the headless adapter's isolated posture never offers (`harness/claude-code/src/adapter.ts`). */
+const ISOLATED_DISALLOWED_TOOLS = ['PushNotification', 'Monitor', 'PowerShell', 'RemoteTrigger', 'CronCreate'];
+
+/** The longest first message handed to the terminal UI (observe-only §5.3 step 1). */
+export const PANE_PROMPT_MAX = 16 * 1024;
+
+export interface PaneCommand {
+  argv: string[];
+  env: Record<string, string>;
+  unset: string[];
+  /** What the open asked for that the terminal UI does not take. */
+  note?: string;
+}
+
+export interface PaneCommandArgs {
+  uuid: string;
+  run: RunSpec;
+  instructions?: string;
+  disallowedTools?: readonly string[];
+  isolatedPosture?: boolean;
+  prompt?: string;
+}
+
+const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+
+/** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
+export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
+  const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string };
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) if (v !== undefined) env[k] = v;
+  for (const [k, v] of Object.entries(inst.env)) if (v !== undefined) env[k] = v;
+  if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
+  const isolated = a.isolatedPosture === true;
+  if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+  const configured = launch.claudePath ?? 'claude';
+  const file = configured.includes('/') ? configured : findOnPath(configured, env.PATH);
+  if (!file) throw coded('pane_start_failed', `no ${configured} on this machine's PATH for ${inst.name}`, { step: 'launch' });
+  const raw = (inst.profiles[a.run.profile] as ClaudeProfile | undefined) ?? defaultProfile(a.run.profile);
+  const model = a.run.model || undefined;
+  const mode = isolated ? 'default' : permissionModeFor(raw, model);
+  const disallowed = [...new Set([...(raw.disallowedTools ?? []), ...(a.disallowedTools ?? []), ...(isolated ? ISOLATED_DISALLOWED_TOOLS : [])])];
+  const argv = [
+    file,
+    '--session-id',
+    a.uuid,
+    ...(model ? ['--model', model] : []),
+    '--permission-mode',
+    mode,
+    ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
+    ...(a.instructions ? ['--append-system-prompt', a.instructions] : []),
+    ...(a.prompt ? ['--', a.prompt] : []),
+  ];
+  const left = a.run.effort ? [`effort ${a.run.effort}`] : [];
+  return { argv, env, unset: [...PARENT_SESSION_ENV], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}) };
+}
+
+/** The first message as the terminal UI's initial prompt: its text blocks, joined; undefined when it has none. */
+export function promptOf(inputs: readonly { content: readonly { type: string; text?: string }[] }[]): string | undefined {
+  const text = inputs
+    .flatMap((i) => i.content)
+    .filter((c) => c.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text!)
+    .join('\n\n')
+    .trim();
+  return text || undefined;
+}

@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { base32 } from '../ids.js';
-import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from './bind.js';
+import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 
 /*
@@ -287,6 +287,8 @@ export interface DiscoverOptions {
   cwdRoots?: readonly string[];
   /** `claude-code:<nativeId>` of sessions agents-io runs itself (its own driven bindings). */
   excluded?: () => Iterable<string>;
+  /** Terminal UIs agents-io started in herdr tabs (its pane bindings): `claude-code:<nativeId>` and the pid it runs as. */
+  launched?: () => Iterable<LaunchedPane>;
   now?: () => number;
   /** `observe.herdr`: `auto` (default: ask the machine's herdr when a listed process runs under one) or `off`. */
   herdr?: 'auto' | 'off';
@@ -442,7 +444,7 @@ export class Discovery {
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
       meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
-    const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? []);
+    const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], this.o.launched?.() ?? []);
     const list: ObservedLocal[] = [];
     for (const p of procs) {
       const b = bindings.get(p.owner);

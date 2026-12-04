@@ -147,6 +147,13 @@ const SessionCreateFields = {
   sessionKey: Type.Optional(Type.String({ minLength: 1 })),
   /** The first message, sent through the normal input path once the session is created. */
   input: Type.Optional(Type.Object({ content: Type.Array(ContentBlock, { minItems: 1 }) })),
+  /**
+   * Feature `session.pane` (docs/design/session-placement §5.3): `true` run the harness's own
+   * terminal UI in a new herdr tab on that machine when it can host one, else headless with
+   * `paneSkipped`; `"required"` in a new tab or refused (`herdr_unavailable`, `pane_unsupported`);
+   * `false` or absent: headless. The first message is the terminal UI's initial prompt.
+   */
+  pane: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('required')])),
 };
 
 /** `session.create`'s arguments (`KernelContext.sessions.create`). */
@@ -186,7 +193,8 @@ export const ClientFrame = Type.Union([
    * `opId` is optional: the default agent, its configured place, its directory, its model. Each
    * value is checked, in this order, before anything is written: `no_agent`, `machine_unknown`,
    * `machine_away`, `cwd_refused`, `harness_unavailable`, `model_unknown`, `model_unavailable`,
-   * then `session_exists` for a given `sessionKey` (the error's `detail` names the value and what
+   * then `session_exists` for a given `sessionKey`, and with `pane: "required"` `pane_unsupported`,
+   * `herdr_unavailable` (feature `session.pane`, §4.21) (the error's `detail` names the value and what
    * there is instead). `opId` (`OpId`, required): the same `opId` again answers the kept answer,
    * so a retried create never makes two sessions. Value: `SessionCreateAnswer`. Owner connections
    * place anywhere; a host connection as the agent's `sessionParams` grants: `machines` (absent:
@@ -439,6 +447,23 @@ export const SessionCreateAnswer = Type.Object({
   placement: Type.Optional(Placement),
   /** The first message's admission (`disposition` as an `input` answers it), or `rejected` with why (the session stays created). */
   input: Type.Optional(Type.Object({ inputId: Type.String(), disposition: Type.String(), error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String() })) })),
+  /** Feature `session.pane`, only when the create said `pane`: what runs the harness (`pane`: its terminal UI in a herdr tab). */
+  hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane')])),
+  /**
+   * Feature `session.pane`, when a pane was asked for and is being used: `started` (the terminal UI is
+   * up), `waiting` (at a startup screen the person answers in the tab), `pending` (it starts with
+   * the first message), `failed` with `error` (`pane_start_failed`; the session is kept). The pane
+   * itself is `placement.pane` once it is bound.
+   */
+  paneStart: Type.Optional(
+    Type.Object({
+      state: Type.Union([Type.Literal('started'), Type.Literal('waiting'), Type.Literal('pending'), Type.Literal('failed')]),
+      pane: Type.Optional(ObservePane),
+      error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) })),
+    }),
+  ),
+  /** Feature `session.pane`: `pane: true` ran headless, and why (`reason` as `herdr_unavailable` / `pane_unsupported` say it). */
+  paneSkipped: Type.Optional(Type.Object({ reason: Type.String(), message: Type.String() })),
 });
 export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
 

@@ -964,8 +964,9 @@ export class HostService implements HostFrames {
  * (CL-1; docs/HOSTS.md §4.18): `SessionInfo.caps` and `subscribe`'s answer say what a session can do (`SessionCaps`), and
  * a steer or interrupt it cannot do is queued instead or answered `unsupported`. `session.placement` (PL-1, PL-6;
  * docs/HOSTS.md §4.19): `SessionInfo.placement` and `subscribe`'s answer say where a session runs (machine, directory,
- * pane, harness, model), the client frame `machines` lists the machines, and the log has `session.placed`. These are the
- * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
+ * pane, harness, model), the client frame `machines` lists the machines, and the log has `session.placed`. `session.pane`
+ * (docs/HOSTS.md §4.21): `session.create` takes `pane` (`true` / `"required"` / `false`) and answers `hosting`, `paneStart`
+ * or `paneSkipped`; a pane-hosted session's `session.bound.observe` has `origin: "pane"`. These are the kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
   'session.launch',
@@ -1009,6 +1010,7 @@ export const FEATURES = [
   'session.placement',
   'session.create.place',
   'models',
+  'session.pane',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

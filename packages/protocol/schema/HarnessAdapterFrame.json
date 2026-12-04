@@ -1648,6 +1648,12 @@
                         },
                         "note": {
                           "type": "string"
+                        },
+                        "origin": {
+                          "type": "string"
+                        },
+                        "starting": {
+                          "type": "boolean"
                         }
                       }
                     }

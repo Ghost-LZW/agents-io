@@ -176,6 +176,11 @@ export class ClaudeTranscriptParser {
     return this.turn?.turnId;
   }
 
+  /** The model of the last main-thread assistant line read (not a side chain's, not `<synthetic>`); undefined before one. */
+  get modelId(): string | undefined {
+    return this.model || undefined;
+  }
+
   /** The events one transcript line gives. */
   line(value: unknown): HarnessEvent[] {
     this.out = [];

@@ -3,6 +3,7 @@ import { createConnection } from 'node:net';
 import { Type } from '@sinclair/typebox';
 import {
   encodeFrame,
+  EXEC_FEATURES,
   EXEC_QUERY_OPS,
   PROTOCOL_VERSION,
   type AdminContext,
@@ -219,7 +220,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
       machines: () => (host ? placementMachines(host) : []),
-      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined }) => placedAdapter(kernel, machine, target, o.cwdOf),
+      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined }) => placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf),
       query: (machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal) => {
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
         return queryMachine(host, machine, op, args, signal);
@@ -245,15 +246,16 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
 /**
  * The adapter of a session created on `machine` to run on its executor's instance `target`
  * (feature `session.create.place`): `@<machine>/<target>`, the same id for every session there and
- * after a restart (the native id is found again by it), each session's directory its own.
+ * after a restart (the native id is found again by it), each session's directory its own; a
+ * session created with a pane (`paneOf`, feature `session.pane`) opens with `pane`.
  */
-export function placedAdapter(kernel: KernelContext, machine: string, target: string, cwdOf: (sessionKey: string) => string | undefined): RemoteHarness {
+export function placedAdapter(kernel: KernelContext, machine: string, target: string, cwdOf: (sessionKey: string) => string | undefined, paneOf?: (sessionKey: string) => { label?: string } | undefined): RemoteHarness {
   return new RemoteHarness({
     name: placedAdapterId(machine, target),
     launch: { machine, target },
     kernel: { db: kernel.db, events: (k, from) => kernel.events(k, from) },
     log: (l, m, d) => kernel.log(l, m, d),
-    placed: { cwdOf },
+    placed: { cwdOf, ...(paneOf ? { paneOf } : {}) },
   });
 }
 
@@ -270,7 +272,10 @@ export async function queryMachine(host: ExecutorHost, machine: string, op: 'pla
   const m = host.machine(machine);
   if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine, ...(m ? { state: m.state } : {}) });
   const feature = EXEC_QUERY_OPS[op];
-  if (!(host.execInfo(m.machine_id)?.features ?? []).includes(feature)) throw no('unsupported', `${machine}'s executor is older: it does not answer ${op} (feature ${feature})`);
+  const features = host.execInfo(m.machine_id)?.features ?? [];
+  if (!features.includes(feature)) throw no('unsupported', `${machine}'s executor is older: it does not answer ${op} (feature ${feature})`);
+  // `pane: true` only to an executor that opens panes (feature `pane`); an older one is said as such, never asked.
+  if (args.pane === true && !features.includes(EXEC_FEATURES.pane)) throw no('pane_unsupported', `${machine}'s aio-exec cannot open panes; update it`, { reason: 'executor_too_old', machine });
   const r = await host.query(m.machine_id, op, args, undefined, signal);
   if (!r.ok) throw no(r.error?.code ?? 'refused', r.error?.message ?? 'refused', r.error?.detail);
   return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;

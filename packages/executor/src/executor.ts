@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { ensurePrivateDir } from '@agents-io/protocol';
-import { HostRuntime, type ExecLog } from './bindings.js';
+import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
 import { Journal } from './journal.js';
@@ -10,6 +10,9 @@ import { addObserveInstances } from './observe/instances.js';
 import type { Observer } from './observe/observer.js';
 import type { ObservePace } from './observe/session.js';
 import { journalDir, tokenPath } from './paths.js';
+import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
+import { LaunchServer, socketPathFor } from './pane/launch.js';
+import type { PacePane } from './pane/session.js';
 
 /*
  * `aio-exec run`: one link and one journal per host in the config (phase 2 serves one host; the
@@ -20,6 +23,10 @@ import { journalDir, tokenPath } from './paths.js';
  * `Observer` lists the terminal agents a person started here every 4 s for every host, its observe
  * instances join the config's, and the observe bindings an earlier process had are reopened from
  * their last cursor (docs/design/observe-only §2.2, §4.6).
+ *
+ * Panes (docs/design/session-placement §5, feature `pane`): one local socket for the launchers of
+ * every host's pane bindings (0600, in the state directory), one herdr client for tabs; the uuids
+ * the journals' `launch` records name are never listed as terminal agents.
  */
 
 export interface RunOptions {
@@ -31,6 +38,19 @@ export interface RunOptions {
   adapterDeadlineMs?: { open: number; other: number };
   /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`). */
   observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace> };
+  /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
+  self?: string[];
+  /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean };
+}
+
+/** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
+export function selfCommand(p: { execPath: string; execArgv: readonly string[]; argv: readonly string[] } = process): string[] {
+  const script = p.argv[1];
+  try {
+    if (script && statSync(script).isFile()) return [p.execPath, ...p.execArgv, script];
+  } catch {}
+  return [p.execPath];
 }
 
 export interface RunningExecutor {
@@ -46,6 +66,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   const runtimes = new Map<string, HostRuntime>();
   const dialers = new Map<string, Dialer>();
   let observer: Observer | undefined;
+  const sock = socketPathFor(o.stateDir);
+  const launcher = new LaunchServer(sock.path, o.log);
   try {
     const config = await loadConfig(o.configPath);
     for (const w of config.warnings ?? []) o.log('warn', w);
@@ -57,7 +79,24 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           if (inst && inst.mode !== 'observe' && b.nativeId !== undefined) yield `${inst.kind}:${b.nativeId}`;
         }
     };
-    observer = addObserveInstances(config, { excluded: driven, log: o.log, ...(o.observe?.ps ? { ps: o.observe.ps } : {}), ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}), ...(o.observe?.pace ? { pace: o.observe.pace } : {}) });
+    // Terminal UIs agents-io started in herdr tabs (pane bindings), §5.2 step 4: from the journals'
+    // `launch` records, the uuid and the pid it runs as; never listed as hand-started (§5.2 step 4).
+    const launched = function* () {
+      for (const r of runtimes.values()) for (const p of r.journal.panes.values()) if (p.uuid !== undefined) yield { id: `claude-code:${p.uuid}`, ...(p.pid !== undefined ? { pid: p.pid } : {}) };
+    };
+    observer = addObserveInstances(config, { excluded: driven, launched, log: o.log, ...(o.observe?.ps ? { ps: o.observe.ps } : {}), ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}), ...(o.observe?.pace ? { pace: o.observe.pace } : {}) });
+    // Feature `pane` only where the launcher can replace itself (`process.execve`) and its socket listens; else headless only, said once.
+    let pane: HostRuntimeOptions['pane'];
+    if (!(o.pane?.execve ?? typeof process.execve === 'function')) o.log('warn', `panes are off: this Node (${process.version}) has no process.execve, which the launcher needs (Node 24, or 22.15+ / 23.11+)`);
+    else {
+      try {
+        await launcher.start();
+        const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });
+        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}) };
+      } catch (e) {
+        o.log('warn', `panes are off: the launcher's socket ${sock.path} does not listen (${e instanceof Error ? e.message : String(e)})`);
+      }
+    }
     for (const [hostId, { url }] of Object.entries(config.hosts)) {
       if (!existsSync(tokenPath(o.stateDir, hostId))) {
         o.log('error', `no token for host ${hostId}: join it with an invite link (\`aio exec join <link>\`)`);
@@ -66,7 +105,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
       const token = () => readToken(o.stateDir, hostId);
       const journal = Journal.open(journalDir(o.stateDir, hostId));
-      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
+      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
       runtime.settleOrphans();
       const dialer = new Dialer({ url, token, runtime, log: o.log, ...(o.timers ? { timers: o.timers } : {}) });
       runtimes.set(hostId, runtime);
@@ -75,6 +114,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
   } catch (e) {
     for (const r of runtimes.values()) r.journal.close();
+    await launcher.stop();
+    sock.cleanup();
     release();
     throw e;
   }
@@ -96,6 +137,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
         await Promise.all([...dialers.values()].map((d) => d.stop()));
         await Promise.all([...runtimes.values()].map((r) => r.stop()));
         for (const r of runtimes.values()) r.journal.close();
+        await launcher.stop();
+        sock.cleanup();
         release();
       })()),
   };

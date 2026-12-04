@@ -2066,6 +2066,12 @@
                         },
                         "note": {
                           "type": "string"
+                        },
+                        "origin": {
+                          "type": "string"
+                        },
+                        "starting": {
+                          "type": "boolean"
                         }
                       }
                     }
@@ -3374,6 +3380,12 @@
             },
             "retryable": {
               "type": "boolean"
+            },
+            "detail": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
             }
           }
         }

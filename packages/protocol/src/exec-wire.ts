@@ -1,7 +1,7 @@
 import { Type, type Static, type TProperties } from '@sinclair/typebox';
 import { InputRecord } from './inbound.js';
 import { HarnessCaps, RunSpec } from './run.js';
-import { HarnessEvent } from './events.js';
+import { HarnessEvent, ObservePane } from './events.js';
 import { HarnessDeclares } from './wire.js';
 
 /*
@@ -29,6 +29,11 @@ import { HarnessDeclares } from './wire.js';
  * `resume` on an observe instance to adopt one, the error codes `observe_gone` and
  * `input_unavailable`, the unknown-outcome code `process_exited`. Its sessions' `session.bound`
  * carries `observe` (`events.ts`).
+ *
+ * Pane-hosted agents (docs/design/session-placement §5, step 1a), additive: the executor feature
+ * `pane`, `open.pane` (the harness's own terminal UI in a new herdr tab on that machine),
+ * `ExecOpenValue.hosting` / `.pane` / `.cwd` / `.paneStart`, `place.check` with `pane`, the error
+ * codes `herdr_unavailable`, `pane_unsupported`, `pane_start_failed` (with `detail`).
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -499,11 +504,17 @@ export const EXEC_ERRORS = {
   observe_gone: { retryable: false },
   /** Observe: no way to type into that terminal agent now (read only). */
   input_unavailable: { retryable: false },
+  /** Pane: herdr does not answer on this machine (`detail.reason`: `not_installed` | `not_running` | `off` | `server_unknown`). */
+  herdr_unavailable: { retryable: false },
+  /** Pane: this instance's kind cannot run in a pane here (`detail.reason: "kind"`, `detail.kind`). */
+  pane_unsupported: { retryable: false },
+  /** Pane: the tab, the launch or the start failed (`detail.step`: `tab` | `launch` | `exited`; `detail.pane` when a tab exists). Never retried: a tab may be open. */
+  pane_start_failed: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
-export function execError(code: ExecErrorCode, message: string): ExecError {
-  return { code, message, retryable: EXEC_ERRORS[code].retryable };
+export function execError(code: ExecErrorCode, message: string, detail?: Record<string, unknown>): ExecError {
+  return { code, message, retryable: EXEC_ERRORS[code].retryable, ...(detail ? { detail } : {}) };
 }
 
 /** The `error.code` of a turn whose outcome is unknown (§8.1), as far as this increment detects them. */
@@ -524,6 +535,20 @@ const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>
     he: Pos,
     ...body,
   });
+
+/**
+ * `open.pane` (feature `pane`, docs/design/session-placement §5.2): `server` the herdr server (its
+ * session name; absent: the executor config's `pane.server`, else herdr's default), `label` the new
+ * tab's label (≤ 40 characters), `start` when the terminal UI starts: `now` at the open, `turn` at
+ * the binding's first `startTurn`, with that turn's input as its initial prompt (the tab opens at
+ * the open either way). The command line, the environment and the session id are the executor's.
+ */
+export const ExecPaneOpen = Type.Object({
+  server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  label: Type.Optional(Type.String({ maxLength: 40 })),
+  start: Type.Union([Type.Literal('now'), Type.Literal('turn')]),
+});
+export type ExecPaneOpen = Static<typeof ExecPaneOpen>;
 
 /**
  * Open (or rebind) the binding's harness. `esid` naming the live compute binding rebinds it to the
@@ -549,6 +574,11 @@ export const ExecOpenCmd = cmd('open', {
   isolatedPosture: Type.Optional(Type.Boolean()),
   /** Adapter options from the per-kind allowlist; no kind allows any yet, so any key is refused. */
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  /**
+   * Feature `pane` (docs/design/session-placement §5.2): run the harness's own terminal UI in a new
+   * herdr tab on this machine instead of headless. Only to an executor whose `hello` lists `pane`.
+   */
+  pane: Type.Optional(ExecPaneOpen),
 });
 export type ExecOpenCmd = Static<typeof ExecOpenCmd>;
 
@@ -583,12 +613,31 @@ export const execCid = {
   close: (bid: string, he: number, gen: number) => `x:${bid}:${he}:${gen}`,
 } as const satisfies Record<ExecOp, (...a: never[]) => string>;
 
+/**
+ * How a pane start went (`ExecOpenValue.paneStart`, feature `pane`): `started` the terminal UI is up
+ * on the executor's session id; `waiting` it is at a startup screen the person answers in the tab
+ * (a choiceless request is open); `pending` the tab is open and the terminal UI starts with the
+ * binding's first turn (`start: "turn"`); `failed` with `error` (`pane_start_failed`).
+ */
+export const ExecPaneStart = Type.Object({
+  state: Type.Union([Type.Literal('started'), Type.Literal('waiting'), Type.Literal('pending'), Type.Literal('failed')]),
+  error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) })),
+});
+export type ExecPaneStart = Static<typeof ExecPaneStart>;
+
 /** `open` answers this. No absolute path is returned. */
 export const ExecOpenValue = Type.Object({
   esid: ExecEsid,
   mode: Type.Union([Type.Literal('rebound'), Type.Literal('opened'), Type.Literal('rebuilt')]),
   nativeId: Type.Optional(Type.String()),
   adopted: Type.Optional(Type.Boolean()),
+  /** Feature `pane`: what runs the harness (`pane`: its terminal UI in a herdr tab; absent: headless). */
+  hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane')])),
+  /** Feature `pane`: the tab's root pane, in herdr's names (`ObservePane`). */
+  pane: Type.Optional(ObservePane),
+  /** The directory it runs in, this machine's home shortened to `~` (PL-1). */
+  cwd: Type.Optional(Type.String()),
+  paneStart: Type.Optional(ExecPaneStart),
 });
 export type ExecOpenValue = Static<typeof ExecOpenValue>;
 
@@ -599,7 +648,8 @@ export type ExecStartTurnValue = Static<typeof ExecStartTurnValue>;
 export const ExecInterruptValue = Type.Object({ state: Type.Union([Type.Literal('interrupting'), Type.Literal('not_running')]) });
 export type ExecInterruptValue = Static<typeof ExecInterruptValue>;
 
-export const ExecError = Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean() });
+/** A command's refusal. `detail` (additive): what the refused value was (`pane_start_failed`'s `step` and `pane`, `herdr_unavailable`'s `reason`). */
+export const ExecError = Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) });
 export type ExecError = Static<typeof ExecError>;
 
 /** Executor → host, one per command. `replayed`: the journal's stored answer to an earlier copy of this `cid`. */
@@ -617,10 +667,11 @@ export type ExecRes = Static<typeof ExecRes>;
 
 /**
  * Executor features (`hello.exec.features`) a host checks before it sends what needs them. `query`:
- * the executor answers `q` with `qr` (op `place.check`). A host never sends `q` to an executor that
- * does not list it; an older host never sends one at all.
+ * the executor answers `q` with `qr` (op `place.check`). `pane`: it takes `open.pane` and
+ * `place.check` with `pane: true` (docs/design/session-placement §5.3). A host never sends what a
+ * feature carries to an executor that does not list it; an older host never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane' } as const;
 
 /** The query ops and the executor feature each needs. */
 export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query } as const;
@@ -631,10 +682,12 @@ export const EXEC_QUERY_DEADLINE_MS = 10_000;
 
 /**
  * Host → executor: an unbound, read-only question (not journaled, not in the outbox, not resent:
- * a link that drops fails it on the host). `place.check` `args`: `{ cwd?, target?, kind? }`: would
- * an `open` here in `cwd` (absent: the default) on `target` (absent: the first driven instance of
- * `kind`) be refused, with the same checks as `open`. Only to an executor whose `hello` listed the
- * op's feature (`EXEC_QUERY_OPS`).
+ * a link that drops fails it on the host). `place.check` `args`: `{ cwd?, target?, kind?, pane?,
+ * server? }`: would an `open` here in `cwd` (absent: the default) on `target` (absent: the first
+ * driven instance of `kind`) be refused, with the same checks as `open`; with `pane: true` (feature
+ * `pane`) also whether a new herdr tab could open on `server` (absent: the configured one). Only
+ * to an executor whose `hello` listed the op's feature (`EXEC_QUERY_OPS`), and `pane` only to one
+ * that lists `pane`.
  */
 export const ExecQuery = Type.Object({
   t: Type.Literal('q'),
@@ -653,7 +706,9 @@ export type ExecQueryError = Static<typeof ExecQueryError>;
  * with this machine's home shortened to `~`, never absolute under it; PL-1). Refusals:
  * `cwd_refused` (`detail.reason`: `outside_roots` | `not_absolute` | `missing` | `not_a_directory`
  * | `unreadable`; `detail.path` as sent), `harness_unknown` (`detail.kinds`: what it drives),
- * `unsupported` (an op it does not know).
+ * `unsupported` (an op it does not know). With `pane: true` the value adds `pane: { state: "ready",
+ * server }`, or it refuses `herdr_unavailable` (`detail.reason`: `not_installed` | `not_running` |
+ * `off` | `server_unknown`) or `pane_unsupported` (`detail.reason: "kind"`, `detail.kind`).
  */
 export const ExecQueryResult = Type.Object({
   t: Type.Literal('qr'),
@@ -669,9 +724,11 @@ export type ExecQueryResult = Static<typeof ExecQueryResult>;
 /** The fields of a command envelope. */
 export const EXEC_CMD_FIELDS = ['t', 'cid', 'n', 'op', 'bid', 'gen', 'esid', 'he'] as const;
 /** The only host fields an `open` may carry besides the envelope. */
-export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options'] as const;
+export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane'] as const;
 /** The only host fields a `startTurn` may carry besides the envelope. */
 export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run'] as const;
+/** The `open.pane` fields a host may send. */
+export const EXEC_PANE_FIELDS = ['server', 'label', 'start'] as const;
 /** The `RunSpec` fields a host may send. */
 export const EXEC_RUN_FIELDS = ['harness', 'model', 'effort', 'mode', 'profile'] as const;
 
@@ -701,7 +758,7 @@ export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowed
     const bad = Object.keys(v).find((k) => !allowed.includes(k));
     return bad === undefined ? undefined : `${name}.${bad}`;
   };
-  return sub('run', EXEC_RUN_FIELDS) ?? (cmd.op === 'open' ? sub('options', allowedOptions) : undefined);
+  return sub('run', EXEC_RUN_FIELDS) ?? (cmd.op === 'open' ? (sub('options', allowedOptions) ?? sub('pane', EXEC_PANE_FIELDS)) : undefined);
 }
 
 // ---- Frame unions ---------------------------------------------------------

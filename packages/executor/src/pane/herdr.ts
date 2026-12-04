@@ -1,0 +1,197 @@
+import { execFile } from 'node:child_process';
+import type { HerdrStatus } from '../observe/herdr.js';
+
+/*
+ * The machine's herdr, for agents agents-io starts in a tab (docs/design/session-placement §5.2,
+ * step 1a; OV-9, #PL-9). The executor runs the `herdr` binary itself, as the observe client does
+ * (`observe/herdr.ts`), and asks only this: which servers run (`session list --json`), a new tab
+ * (`tab create --cwd --label --no-focus`, with its own timeout and never retried: an error or a
+ * timeout does not prove that nothing opened), the new pane's shell (`pane process-info`), the one
+ * launch line into that pane (`pane run`), and herdr's state of the agent there (`agent list`).
+ *
+ * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
+ * `--focus`, so no tab or pane is ever moved, resized, split, focused or closed, and herdr is never
+ * given an agent to start (`agent start`) or a command to restore (`report-agent-session`).
+ */
+
+/** What one run of the binary gave: its stdout, or why not (`missing`: no such binary). */
+export type PaneHerdrResult = { ok: true; stdout: string } | { ok: false; missing: boolean; timedOut: boolean };
+
+/** Runs the binary. Tests replace it. */
+export type PaneHerdrExec = (path: string, args: readonly string[], timeoutMs: number) => Promise<PaneHerdrResult>;
+
+export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
+  new Promise((done) => {
+    try {
+      const child = execFile(path, [...args], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+        if (!err) return done({ ok: true, stdout });
+        const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+        done({ ok: false, missing: e.code === 'ENOENT', timedOut: e.killed === true || e.signal === 'SIGKILL' });
+      });
+      child.stdin?.end();
+    } catch {
+      done({ ok: false, missing: false, timedOut: false });
+    }
+  });
+
+/** The verbs (first two words after an optional `--session <name>`) this client may run. */
+const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list']);
+/** Flags it never passes, whatever the verb. */
+const NEVER = new Set(['--env', '--machine', '--remote', '--focus']);
+
+/** Throws unless `argv` is one of the calls this client makes (#PL-9). */
+export function allowed(argv: readonly string[]): void {
+  const rest = argv[0] === '--session' ? argv.slice(2) : argv;
+  const verb = rest.slice(0, 2).join(' ');
+  if (!VERBS.has(verb)) throw new Error(`herdr: ${verb} is never run by agents-io`);
+  // The launch line is one argument (the command herdr types); only flags around it are checked.
+  const flags = verb === 'pane run' ? rest.slice(0, 3) : rest;
+  const bad = flags.find((a) => NEVER.has(a) || NEVER.has(a.split('=')[0]!));
+  if (bad) throw new Error(`herdr: ${bad} is never used`);
+}
+
+type Json = Record<string, unknown>;
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
+function resultOf(text: string): Json | undefined {
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+    const r = (v as Json).result;
+    return r && typeof r === 'object' && !Array.isArray(r) ? (r as Json) : (v as Json);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A herdr server: its name (`default` for the default one) and whether it is the default (no `--session` then). */
+export interface PaneServer {
+  name: string;
+  isDefault: boolean;
+}
+
+export type HerdrUnavailable = { ok: false; reason: 'not_installed' | 'not_running' | 'server_unknown'; message: string };
+
+/** The new tab: its id, its root pane and that pane's terminal. */
+export interface NewTab {
+  tab: string;
+  pane: string;
+  terminal?: string;
+}
+
+/** `pane process-info` of the new pane: its shell and what runs in the foreground. */
+export interface PaneProcess {
+  shellPid?: number;
+  foregroundGroup?: number;
+  foregroundPids: number[];
+}
+
+export interface PaneHerdrOptions {
+  /** `observe.herdrPath` (default `herdr` on PATH). */
+  path?: string;
+  exec?: PaneHerdrExec;
+  /** A read (`session list`, `pane process-info`, `agent list`): default 2 s. */
+  readMs?: number;
+  /** `tab create`: default 10 s, outside the observe scan's budget. */
+  tabMs?: number;
+  /** `pane run`: default 5 s. */
+  runMs?: number;
+}
+
+export class PaneHerdr {
+  readonly path: string;
+  private readonly exec: PaneHerdrExec;
+  private readonly readMs: number;
+  private readonly tabMs: number;
+  private readonly runMs: number;
+  /** Every argv this client ran (the #PL-9 test reads it). */
+  readonly calls: string[][] = [];
+
+  constructor(o: PaneHerdrOptions = {}) {
+    this.path = o.path ?? 'herdr';
+    this.exec = o.exec ?? execPaneHerdr;
+    this.readMs = o.readMs ?? 2000;
+    this.tabMs = o.tabMs ?? 10_000;
+    this.runMs = o.runMs ?? 5000;
+  }
+
+  private run(server: PaneServer | undefined, args: string[], ms: number): Promise<PaneHerdrResult> {
+    const argv = [...(server && !server.isDefault ? ['--session', server.name] : []), ...args];
+    allowed(argv);
+    this.calls.push(argv);
+    return this.exec(this.path, argv, ms);
+  }
+
+  /**
+   * Step 1 (§5.2): herdr answers here and the server is there: `want` by name, else the default
+   * one. `not_installed`: no binary; `not_running`: it did not answer, or no server runs;
+   * `server_unknown`: servers run, but not that one (or none is the default).
+   */
+  async check(want?: string): Promise<{ ok: true; server: PaneServer } | HerdrUnavailable> {
+    const r = await this.run(undefined, ['session', 'list', '--json'], this.readMs);
+    if (!r.ok) return r.missing ? { ok: false, reason: 'not_installed', message: 'herdr is not installed' } : { ok: false, reason: 'not_running', message: 'herdr is not running' };
+    const v = resultOf(r.stdout);
+    if (!v || !Array.isArray(v.sessions)) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
+    const running = (v.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => ({ name: str(s.name)!, isDefault: s.default === true }));
+    if (!running.length) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
+    const found = want !== undefined ? running.find((s) => s.name === want) : running.find((s) => s.isDefault);
+    if (!found) return { ok: false, reason: 'server_unknown', message: want !== undefined ? `herdr has no server ${want}` : 'herdr has no default server running' };
+    return { ok: true, server: found };
+  }
+
+  /**
+   * Step 2: a new tab, never focused, in `cwd`, labelled. An error or a timeout may still have
+   * opened one: the caller never asks again for the same open.
+   */
+  async tabCreate(server: PaneServer, o: { cwd: string; label: string }): Promise<{ ok: true; tab: NewTab } | { ok: false; message: string }> {
+    const r = await this.run(server, ['tab', 'create', '--cwd', o.cwd, '--label', o.label, '--no-focus'], this.tabMs);
+    if (!r.ok) return { ok: false, message: r.timedOut ? `herdr did not answer tab create within ${this.tabMs / 1000} s` : 'herdr refused tab create' };
+    const v = resultOf(r.stdout);
+    const tab = v?.tab as Json | undefined;
+    const root = (v?.root_pane ?? v?.pane) as Json | undefined;
+    const tabId = str(tab?.tab_id) ?? str(tab?.id);
+    const pane = str(root?.pane_id) ?? str(root?.id);
+    if (!pane) return { ok: false, message: 'herdr answered tab create without a pane' };
+    const terminal = str(root?.terminal_id);
+    return { ok: true, tab: { tab: tabId ?? '', pane, ...(terminal ? { terminal } : {}) } };
+  }
+
+  /** Step 3: the pane's shell and its foreground (`pane process-info`); undefined when herdr did not answer. */
+  async processInfo(server: PaneServer, pane: string): Promise<PaneProcess | undefined> {
+    const r = await this.run(server, ['pane', 'process-info', '--pane', pane], this.readMs);
+    if (!r.ok) return undefined;
+    const v = resultOf(r.stdout);
+    const info = (v?.process_info && typeof v.process_info === 'object' ? v.process_info : v) as Json | undefined;
+    if (!info) return undefined;
+    const fg = Array.isArray(info.foreground_processes) ? (info.foreground_processes as unknown[]) : [];
+    const foregroundPids = fg.map((p) => (typeof p === 'number' ? p : num((p as Json | null)?.pid))).filter((p): p is number => p !== undefined);
+    const shellPid = num(info.shell_pid);
+    const foregroundGroup = num(info.foreground_process_group_id);
+    return { ...(shellPid !== undefined ? { shellPid } : {}), ...(foregroundGroup !== undefined ? { foregroundGroup } : {}), foregroundPids };
+  }
+
+  /** Step 4: the one launch line into the pane (`pane run`: the text and Enter). */
+  async paneRun(server: PaneServer, pane: string, line: string): Promise<boolean> {
+    const r = await this.run(server, ['pane', 'run', pane, line], this.runMs);
+    return r.ok;
+  }
+
+  /** herdr's state of the agent it detected in `pane` (`agent list`), when it detected one. */
+  async agentStatus(server: PaneServer, pane: string): Promise<HerdrStatus | undefined> {
+    const r = await this.run(server, ['agent', 'list'], this.readMs);
+    if (!r.ok) return undefined;
+    const v = resultOf(r.stdout);
+    const agents = Array.isArray(v?.agents) ? (v!.agents as Json[]) : [];
+    const a = agents.find((x) => str(x?.pane_id) === pane);
+    const s = str(a?.agent_status);
+    return s === 'idle' || s === 'working' || s === 'blocked' || s === 'done' || s === 'unknown' ? s : undefined;
+  }
+}
+
+/** The shell is at its prompt: it is the foreground process group and nothing else runs in the foreground (as herdr's `agent.start` requires). */
+export function shellReady(p: PaneProcess | undefined): p is PaneProcess & { shellPid: number } {
+  if (!p || p.shellPid === undefined) return false;
+  if (p.foregroundGroup !== undefined && p.foregroundGroup !== p.shellPid) return false;
+  return p.foregroundPids.every((pid) => pid === p.shellPid);
+}

@@ -1,6 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import type { HarnessModule } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
+import type { LaunchedPane } from './bind.js';
 import { Observer } from './observer.js';
 import { ObserveHarness, type ObservePace } from './session.js';
 
@@ -48,7 +49,7 @@ export function observeInstance(kind: ObserveSettings['kinds'][number], observer
 /** The executor's observer for its config's `observe` settings, and its instances added to the config. Undefined when observing is off. */
 export function addObserveInstances(
   cfg: ExecutorConfig,
-  o: { ps?: () => string; excluded?: () => Iterable<string>; scanMs?: number; pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void } = {},
+  o: { ps?: () => string; excluded?: () => Iterable<string>; launched?: () => Iterable<LaunchedPane>; scanMs?: number; pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void } = {},
 ): Observer | undefined {
   const s = cfg.observe;
   if (!s) return undefined;
@@ -59,6 +60,7 @@ export function addObserveInstances(
     ...(s.herdrPath ? { herdrPath: s.herdrPath } : {}),
     ...(o.ps ? { ps: o.ps } : {}),
     ...(o.excluded ? { excluded: o.excluded } : {}),
+    ...(o.launched ? { launched: o.launched } : {}),
     ...(o.scanMs !== undefined ? { scanMs: o.scanMs } : {}),
     ...(o.log ? { log: o.log } : {}),
   });

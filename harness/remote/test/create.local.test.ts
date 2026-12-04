@@ -76,4 +76,35 @@ describe('session.create on the executors side', () => {
     await opening;
     expect(h.host.bindingOf('s1', '@box-a/claude')).toMatchObject({ machine_id: machineId });
   });
+
+  it('a session created with a pane opens with pane { start: "turn", label } only for that session; a q with pane goes only to an executor that lists pane #PL-9', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host);
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello({ exec: { ...QUERY, features: ['query', 'pane'] }, inventory: [inv('claude', 'claude-code')], defaults: { cwd: '~' } }));
+    const kernel = { db: h.db, events: h.log.events, log: () => {} } as unknown as KernelContext;
+    const a = placedAdapter(kernel, 'box-a', 'claude', () => '~/src/app', (k) => (k === 'p1' ? { label: 'Fix the README' } : undefined));
+    const openOf = async (key: string) => {
+      const opening = a.open({ sessionKey: key, generation: 1, cwd: '/ignored', run: { harness: '@box-a/claude', model: '', profile: 'default' } });
+      let cmd: Record<string, any> | undefined;
+      for (let i = 0; i < 50 && !(cmd = link.frames('cmd').find((c) => c.op === 'open' && h.host.bindingOf(key, '@box-a/claude')?.bid === c.bid)); i++) await new Promise((r) => setTimeout(r, 5));
+      h.host.answer(link, { t: 'res', cid: cmd!.cid, ok: true, value: { esid: `e_${'a'.repeat(26)}`, mode: 'opened' } });
+      await opening;
+      return cmd!;
+    };
+    expect((await openOf('p1')).pane).toEqual({ start: 'turn', label: 'Fix the README' });
+    expect(await openOf('p2')).not.toHaveProperty('pane');
+
+    const asked = queryMachine(h.host, 'box-a', 'place.check', { target: 'claude', pane: true });
+    const q = link.frames('q').at(-1)!;
+    expect(q.args).toEqual({ target: 'claude', pane: true });
+    h.host.queryAnswer(link, { t: 'qr', qid: q.qid, ok: false, error: { code: 'herdr_unavailable', message: 'herdr is not running on this machine', retryable: false, detail: { reason: 'not_running' } } });
+    await expect(asked).rejects.toMatchObject({ code: 'herdr_unavailable', detail: { reason: 'not_running' } });
+
+    const other = await enrolled(h.host, 'box-b', 'm'.repeat(22));
+    const older = new FakeLink(h.host, other.machineId);
+    older.connect(hello({ jid: `j_${'d'.repeat(26)}`, exec: QUERY }));
+    await expect(queryMachine(h.host, 'box-b', 'place.check', { pane: true })).rejects.toMatchObject({ code: 'pane_unsupported', detail: { reason: 'executor_too_old' } });
+    expect(older.frames('q')).toEqual([]);
+  });
 });

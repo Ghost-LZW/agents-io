@@ -68,7 +68,8 @@ export const ObservePane = Type.Object({ mux: Type.String(), server: Type.Option
 export type ObservePane = Static<typeof ObservePane>;
 
 /**
- * What an observed session (a terminal agent adopted through an executor) offers: `input` `none` |
+ * What an observed or pane-hosted session (a terminal agent adopted through an executor, or one
+ * agents-io started in a herdr tab) offers: `input` `none` |
  * `pane` | `native`; `answers` `none` | `screen` | `native`; `interrupt` `none` | `keys` | `native`;
  * `fidelity` `transcript` | `appserver`; `where` one line; `pane` when it runs in a pane; `note` the
  * line a client shows (e.g. why it is read only).
@@ -82,6 +83,13 @@ export const ObserveDeclaration = Type.Object(
     where: Type.Optional(Type.String()),
     pane: Type.Optional(ObservePane),
     note: Type.Optional(Type.String()),
+    /**
+     * `pane`: agents-io started it in that pane (a pane-hosted session, docs/design/session-placement
+     * §5); absent: a person started it by hand.
+     */
+    origin: Type.Optional(Type.String()),
+    /** A pane-hosted session at a startup screen the person answers in the tab (§5.2 step 6); absent once it is up. */
+    starting: Type.Optional(Type.Boolean()),
   },
   { additionalProperties: true },
 );
