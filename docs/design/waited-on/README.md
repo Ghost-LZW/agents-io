@@ -5,7 +5,17 @@
 > host/executor work present); every `file:line` below was read then. Nothing was run.
 > Builds on `docs/design/host-executor/` (sessions whose harness runs on another machine) and on the
 > existing watches (`packages/protocol/src/watch.ts`, `packages/session/src/watch.ts`). The new
-> invariant group is **WN** (wait and notify).
+> invariant group is **WN** (wait and notify). Revised again on 2026-12-04 for the owner's boundary
+> ruling (below; §3.2, §9, review notes).
+
+**Boundary (owner ruling, 2026-12-04).** Knowing that an agent is blocked, stalled or done is
+understanding what it is doing, so it belongs to agents-io; a terminal display tool's node keeps the
+raw screen (the live terminal, herdr's pane tree, typing on a person's behalf) and never parses a
+conversation. For agents in terminal panes, every wait event comes from what the executor itself
+reads on that machine (observe mode: transcripts, plus the machine's herdr read directly through
+herdr's own API, `docs/design/observe-only/` §3.2), so waits on them work with no display and no
+node installed. Asking a node through a hub is only the fallback for a machine that has no
+executor, and it is built outside the core, in a display's plugin (§9).
 
 Whoever starts an agent must hear promptly when it needs someone or is done. agents-io already
 carries agent input and output and owns the session log; this design makes "who is waiting on this
@@ -28,7 +38,7 @@ only a terminal can do all of it from `aio`. Both work with zero config.
 | W6 | Loop safety: a notification is a system input, never a person; cause and hop carried; only `needs_you`, `turn`, `finished` | §7 |
 | W7 | Durable fan-out from the committed log | §3.3 |
 | W8 | A child blocked on a question: what the upstream gets; opt-in path for an upstream agent to answer | §8 |
-| W9 | Agents the deployment does not host join through the executor's observe mode; there is no separate external-state API | §9 |
+| W9 | Agents the deployment does not host join through the executor's observe mode, which reads herdr directly for agents in panes; blocked, stalled and done never need a display; a node through a hub only as a no-executor fallback in a display's plugin; there is no separate external-state API | §3.2, §9 |
 | W10 | agents-io never schedules and keeps no memory; other systems meet it through plugins | §10 |
 | W11 | Config keys, defaults, CLI, chat commands, protocol changes additive and documented | §11 |
 | W12 | Tests and small shippable increments | §13, §14 |
@@ -139,15 +149,19 @@ used on every surface: frames, config, CLI flags, chat commands.
 
 | Wait event | Derived from | Event id (deterministic) |
 |---|---|---|
-| `needs_you` | `request.opened` whose resolver is `human` (the attention rule, `attention.ts:21-33`) | `needs_you:<child>:<requestId>` |
+| `needs_you` | `request.opened` whose resolver is `human` (the attention rule, `attention.ts:21-33`; an observed child that is blocked with no card opens a choiceless request, so it is this rule too, §3.2); on an observed child also `session.state` `stalled` (§3.2) | `needs_you:<child>:<requestId>`; observed stall: `needs_you:<child>:stalled:<seq>` |
 | `turn` | `turn.completed` of a covered turn; **never for a `run:` child** (its one turn is its end) | `turn:<child>:<turnId>` |
-| `finished` | new `notice {code:"session_ended"}` the kernel appends when a session ends (a run's end, `gateway.ts:5018`; `endSession`, `:4999`, which nothing calls today) **before** any cleanup | `ended:<child>:<seq>` |
+| `finished` | new `notice {code:"session_ended"}` the kernel appends when a session ends (a run's end, `gateway.ts:5018`; `endSession`, `:4999`, which nothing calls today; an observed child's binding closing for good: its terminal agent exited, or `aio observe forget`, observe-only §2.5, §3.4) **before** any cleanup | `ended:<child>:<seq>` |
 
 - Keyed on request id and turn id, not seq: a re-opened request (the attention rule upserts by
   `requestId`, `packages/session/src/attention.ts:85-87`; host-executor's re-offered approvals) and a
   late or repeated `turn.completed` (`:92-95`) are the same event, and the claim drops them.
-- Only runs end today. A wait on any other session finishes with its covered turn (`until:"turn"` or
-  `{inputId}`, the default there, §4.1), never with `finished`.
+- Only runs end today; observed children will too. A wait on any other session finishes with its
+  covered turn (`until:"turn"` or `{inputId}`, the default there, §4.1), never with `finished`.
+- For an observed child, `finished` means "that terminal process ended". A later `claude --resume`
+  or `codex resume` of the same conversation re-opens the same host session (observe-only §3.4) but
+  does not undo it: waits that ended stay ended, and a waiter who wants the new life waits again
+  (Follow, `aio wait`).
 - A run's `finished` carries what its single turn produced (`status`, `exitCode`, `lastText`), so a
   run is reported once, not as `turn` then `finished`.
 
@@ -193,6 +207,27 @@ So waits work unchanged for executor sessions, and for phase-3 observed sessions
   hears again when the covered turn completes, or `finished` when the run's input expires and the run
   ends.
 - `machineId` is carried in `child` when the session is pinned, so a waiter can tell where it ran.
+- **Observed children: blocked, stalled and done come from the executor's own reading.** For an
+  agent someone started in a terminal, the executor on that machine writes everything the waits
+  need into the child's log (`docs/design/observe-only/`): its turns from the transcript (`turn`),
+  menus on screen as `request.opened` cards (§6 there; `needs_you` as above), `session.state
+  requires_action` when the agent is blocked, and `session.state stalled` (§7 there). For agents in
+  herdr panes, "blocked" is herdr's own `agent_status`, read by the executor straight from the
+  machine's herdr (observe-only §3.1, §3.2 step 2a); no display and no display's node is involved,
+  so this works on a machine with only herdr, the harness and `aio-exec`. Blocked with no card
+  (the menu was not parseable, or there is no pane) is not a new derivation: the executor opens a
+  choiceless request ("waiting for an answer in its terminal", no options, `allowedDecisions:[]`,
+  observe-only §6), resolved by the harness when the agent stops being blocked; the `request.opened`
+  rule above makes it `needs_you`, with `"answerable":false`. (A harness `session.state
+  requires_action` would not do: the lane drops it, `packages/session/src/lane.ts:1792-1797`.) One
+  derivation is added for observed children only, still `needs_you` (WN-5 unchanged):
+  `session.state stalled`, which the lane passes. Its block carries `"request":null` and
+  `"state":"stalled"` with the session's last notice line ("no visible progress for 12 min"). When
+  a card replaces a choiceless request, the choiceless one is resolved first, so a held notice for
+  it is dropped by the re-check (§7.5) and the card's `needs_you` follows. When the terminal agent
+  exits, the host appends `notice{code:"session_ended"}` as the binding closes (observe-only §2.5,
+  §3.4), so waits see `finished` (§3.1). One line: an observed child's questions can only be
+  answered where its card could be made; otherwise the request says where to answer.
 
 ### 3.3 Durable fan-out
 
@@ -647,7 +682,21 @@ the feed work on it unchanged, with only a terminal or a chat.
 - One line: until phase 3 ships, an agent the deployment does not host cannot be waited on; nothing
   is lost by waiting for the general mechanism, and the core gains no API whose only user would be a
   display.
-- A display plugin that shows panes of its own keeps that to itself; it does not feed waits.
+- **Agents in terminal panes.** The executor's observe mode reads the machine's herdr directly
+  (which session a pane holds, the agent's state, the screen, keys; observe-only §3.2 step 2a,
+  OV-9), so blocked, stalled and done for those agents reach waits with no display installed
+  (§3.2). It exposes the bound pane id (`session.bound.observe.pane`), so a display can put its own
+  live terminal of that pane next to the session; it never provides that terminal or the pane tree
+  itself (observe-only §9).
+- **A machine with no executor (fallback only).** There, a display's plugin may ask its own node
+  through a hub about the agents in that machine's panes and bring them in itself, outside the
+  core: as a harness kind of its own (`HarnessModule`, `packages/protocol/src/harness-module.ts:113`)
+  whose sessions are ordinary sessions with logs, on which it may register waits
+  (`KernelContext.waits.register`, §4.2, §4.4). The wait machinery then sees an ordinary child; the core
+  gains no external-state API and no knowledge of nodes or hubs. Where an executor runs, this path
+  is not used.
+- A display plugin that shows panes of its own keeps that view to itself; where an executor runs it
+  does not feed waits.
 
 ---
 
@@ -662,7 +711,8 @@ the feed work on it unchanged, with only a terminal or a chat.
   `waits.keepDoneMs` (7 days); nothing is summarized or remembered for the agent.
 - **Displays are optional.** A display plugin may show `waitedBy` / `waiting` from `SessionInfo`,
   read the person feed, or register waits for sessions it creates (`KernelContext.waits.register`).
-  Everything in this design works with only lark-bot, or only a terminal.
+  Everything in this design works with only lark-bot, or only a terminal; knowing that an agent in a
+  terminal pane is blocked, stalled or done needs no display either (§3.2, §9).
 - **The mailbox** (`docs/design/agent-mailbox/`) has `aio mail wait` (its §13, "block until something
   needs you"). One feed: the mailbox module registers `{person: owner, route:"none"}` waits with
   `events:["needs_you"]`, `until:"end"` on the `mailbox:<pal>` sessions it opens, and removes them
@@ -791,6 +841,13 @@ Targeted, from source; the full suite runs in hosted CI.
   answer → `already_resolved`.
 - **Executors.** With the two-process setup of host-executor §12.3: a child on the executor completes
   → the waiter is told; the executor link cut mid-turn → one notice after resume, no duplicate.
+- **Observed children (with observe-only increment 1c).** With the observe e2e setup and a fake
+  `herdr` binary, no display and no node: the herdr status turning `blocked` with no parseable menu →
+  one `needs_you` for the executor's choiceless request (`answerable:false`, no options); a card
+  opening afterwards → the choiceless request resolved, its held notice dropped, the card's
+  `needs_you`; `session.state stalled` → one `needs_you` with `request:null`, `state:"stalled"`; the
+  terminal agent exiting → `finished`; a resume of it afterwards → no notice on the ended wait;
+  replay after a restart → no second notice.
 
 ---
 
@@ -808,7 +865,9 @@ deployments complete.
 2. **Lark-only, complete.** Owner's DM default, the run observe route and `Lane.mirror` for other
    children, the end line through the outbox (at most once), `needs_you` derivation, the waits
    resolver step for person waiters (questions), `/run`, `/waits`, digest lines with **Stop notices**,
-   `aio answer`. Docs: the lark half of §6.4, `CHANNELS.md`. WN-6 (person), WN-7, WN-8 (chat).
+   `aio answer`; the observed-child derivation of §3.2 (`stalled` as `needs_you`), which pays off
+   once observe-only increment 6 (stalled) ships; blocked children need nothing here beyond the
+   request rule, once observe-only increments 1b and 1c ship. Docs: the lark half of §6.4, `CHANNELS.md`. WN-6 (person), WN-7, WN-8 (chat).
 3. **Session waiters.** `run.start.upstream`, queued system notices with `cause` at the dispatching
    turn's hop, the hop check for `adapter:"wait"` inputs, the notice profile (D5), event restriction,
    hold/coalesce/re-check by following the upstream's log, rate limit and hard stop with **Resume**,
@@ -859,3 +918,5 @@ Every finding of the review was checked against the code and applied, except whe
 | E1–E5 | D1 flipped and W1 rephrased; `aio wait` feed only; one event vocabulary; D5; `{count, windowMs}` |
 | Architecture | `tools.children` module (§8.3); mailbox and agent-messaging overlap (§10, §7.2) |
 | Docs, tests, references | §6.4 walkthrough; §13 cases added; `lane.ts:1098`, `module.ts:948`, `ingress.ts:519-520` / `question.ts:13-14`, `watch.ts:873`, `executor_away` origin, plain session key in §4.2 |
+| Owner boundary ruling (2026-12-04) | Boundary paragraph; W9; §3.1 `needs_you` row and §3.2 observed children (blocked via herdr read by the executor, stalled, exit → `finished`; no display needed); §9 rewritten (pane agents through observe mode and herdr, the pane-id join, the node-through-a-hub path only as a no-executor fallback in a display's plugin); §10 displays bullet; §13 observed-children cases; §14 increment 2 |
+| Review of the boundary revision (2026-12-04) | §3.1, §3.2: blocked with no card is a choiceless request from the executor (the lane drops a harness `requires_action`), so the `requires_action` derivation, its `request:null` shape and "durable" are gone; only `stalled` is derived. §3.1: `finished` also from an observed binding closing (exit, forget); a later resume does not undo it. §13 observed-children cases and §14 increment 2 follow |
