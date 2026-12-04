@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.28.6",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b --noEmit false",
@@ -14,6 +17,7 @@
     "invariants:check": "node scripts/invariants.mjs check",
     "invariants:affected": "node scripts/invariants.mjs affected",
     "boundaries:check": "node scripts/boundaries.mjs check",
+    "standalone:check": "node scripts/standalone-check.mjs",
     "e2e": "pnpm build && pnpm --filter @agents-io/daemon-e2e e2e",
     "schema": "pnpm build && node scripts/emit-schema.mjs"
   },

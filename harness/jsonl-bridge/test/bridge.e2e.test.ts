@@ -21,3 +21,19 @@ describe.skipIf(!hasPython)('a harness in Python (examples/echo_harness.py)', ()
     expect(evs.find((e) => e.body.t === 'text.snapshot')?.body).toMatchObject({ text: 'compacted' });
   });
 });
+
+describe("the README quick start's stub agent (examples/quickstart/stub-agent.mjs)", () => {
+  it('passes the same harness conformance suite over the bridge and answers echo: <text> #HC-1', async () => {
+    const h = track(spawnHarness({ command: process.execPath, args: [join(here, '..', '..', '..', 'examples', 'quickstart', 'stub-agent.mjs')] }));
+    const report = await runHarnessConformance({ adapter: h, open: openArgs() });
+    expect(report.failed).toEqual([]);
+    expect(report.passed).toEqual(['probe.schema', 'declares.schema', 'methods.functions', 'open', 'turn.completes', 'steer.result', 'interrupt.ends_turn (skipped)', 'close.ends_stream', 'stream.conforms']);
+    expect(h.displayName).toBe('Stub agent');
+
+    const s = await h.open(openArgs('k2'));
+    expect(s.nativeId()).toBe('stub-k2');
+    await s.startTurn('t1', [input('i1', 'hello')]);
+    const evs = await collect(s.events, (e) => e.body.t === 'turn.completed');
+    expect(evs.find((e) => e.body.t === 'text.snapshot')?.body).toMatchObject({ text: 'echo: hello', final: true });
+  });
+});

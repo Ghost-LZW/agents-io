@@ -6,6 +6,8 @@ coverage/
 .env.live
 .claude/worktrees/
 aio.config.json
+# The README quick start's config: shipped, no secrets in it.
+!examples/quickstart/aio.config.json
 lark-app.json
 *.swp
 *.swo

@@ -54,6 +54,41 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm test:e2e
 
+  # agents-io stands on its own: no sibling project installed, configured or run (docs/TESTING.md).
+  # scan reads the sources; quickstart runs the README's quick start as written, in a copy of the
+  # tree with a fresh HOME, a minimal environment and tripwires on PATH, against a stub agent.
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: build
+        run: pnpm build
+
+      - name: scan
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          STANDALONE_SIBLINGS: ${{ vars.STANDALONE_SIBLINGS }}
+        run: node scripts/standalone-check.mjs scan
+
+      # Installs and builds again in its own copy, as a new user would (the store in its fresh HOME starts empty).
+      - name: quickstart
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          STANDALONE_SIBLINGS: ${{ vars.STANDALONE_SIBLINGS }}
+        run: node scripts/standalone-check.mjs quickstart
+
   # persona-plugin/ is a Go module of its own (a Persona extension that connects an assistant to the
   # router as a backend); it shares nothing with the pnpm workspace.
   persona-plugin:

@@ -1,0 +1,4 @@
+{
+  "comment": "Justified mentions of a sibling project in the files scripts/standalone-check.mjs scans: { \"file\": <path from the repo root>, \"contains\": <text on the line>, \"reason\": <why it is not a dependency> }. An entry that matches nothing fails the check.",
+  "entries": []
+}
