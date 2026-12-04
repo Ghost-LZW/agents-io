@@ -513,16 +513,15 @@ process.stdout.write(JSON.stringify({ type: 'state', cursor: 'safe-cursor-1', st
       expect(serializedStatus).not.toContain(secretA);
       expect(serializedStatus).not.toContain(secretB);
 
-      // SQLite file bytes must never contain any secret values.
+      // The SQLite files' bytes must never contain any secret value. A recent write may still be in
+      // the write-ahead log rather than the main file, so the cursor is looked for in both.
       const dbBytes = readFileSync(join(stateDir, 'provider.db')).toString('utf8');
-      expect(dbBytes).toContain('safe-cursor-1');
-      expect(dbBytes).not.toContain(secretA);
-      expect(dbBytes).not.toContain(secretB);
       const walPath = join(stateDir, 'provider.db-wal');
-      if (existsSync(walPath)) {
-        const walBytes = readFileSync(walPath).toString('utf8');
-        expect(walBytes).not.toContain(secretA);
-        expect(walBytes).not.toContain(secretB);
+      const walBytes = existsSync(walPath) ? readFileSync(walPath).toString('utf8') : '';
+      expect(dbBytes + walBytes).toContain('safe-cursor-1');
+      for (const bytes of [dbBytes, walBytes]) {
+        expect(bytes).not.toContain(secretA);
+        expect(bytes).not.toContain(secretB);
       }
     } finally {
       delete process.env.AIO_TEST_HOST_SECRET_REF;
