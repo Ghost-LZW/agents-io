@@ -17,14 +17,18 @@ import { toTurnMessage } from './content.js';
 import { AsyncQueue } from './queue.js';
 import {
   QUESTION_TOOLS,
+  approvalPreview,
+  displayPath,
+  fileChange,
   inputSummary,
   itemTitle,
   mcpTool,
   itemType,
   oneLine,
   planSteps,
+  planTitle,
   preview,
-  resultText,
+  resultPreviewText,
   riskOf,
 } from './tools.js';
 import type {
@@ -104,6 +108,13 @@ interface ActiveTurn {
   between?: { status: Status; error?: TurnError };
   usage?: unknown;
   finalText?: string;
+  /**
+   * Claude Code's running thinking-token estimate (`system/thinking_tokens`, one per streamed chunk):
+   * summed here and reported once with the CLI run's usage, never logged one event per chunk.
+   */
+  thinkingTokens?: number;
+  /** Files this turn changed so far, path → +/- lines (`diff.updated` sends the whole set each time). */
+  diff?: Map<string, { added: number; removed: number }>;
 }
 
 interface OpenRequest {
@@ -148,6 +159,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.completed':
     case 'item.progress':
     case 'plan.updated':
+    case 'diff.updated':
     case 'usage':
       return 'detail';
     case 'text.delta':
@@ -167,6 +179,7 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
     case 'item.completed':
     case 'item.progress':
     case 'plan.updated':
+    case 'diff.updated':
       return 'commentary';
     case 'request.opened':
     case 'request.resolved':
@@ -243,7 +256,8 @@ export class ClaudeCodeSession implements HarnessSession {
   private owed: Set<string> | undefined;
   /** What the model was already shown in input prefaces; reset when it may have lost it. */
   private memo = new PrefaceMemo();
-  private items = new Map<string, { item: ItemSummary; parentItemId?: string; turnId?: string }>();
+  /** Tool calls started and not yet finished: their item, and the tool and input it was called with (for its result's preview). */
+  private items = new Map<string, { item: ItemSummary; name: string; input: unknown; parentItemId?: string; turnId?: string }>();
   private requests = new Map<string, OpenRequest>();
   private declined = new Set<string>();
   /** The main thread's text of its current message: what it said so far (HC-8's answer). */
@@ -303,9 +317,13 @@ export class ClaudeCodeSession implements HarnessSession {
     const kind = isQuestion ? 'question' : itemType(toolName) === 'file_change' ? 'file_change' : 'tool_approval';
     const title = isQuestion
       ? `Question: ${inputSummary(toolName, input, 200) ?? toolName}`
-      : opts.title
-        ? oneLine(opts.title.replace(ANSI, ''), 200)
-        : itemTitle(toolName, input);
+      : toolName === 'ExitPlanMode'
+        ? planTitle(input) // the CLI's own title is the tool's name: the plan says what is approved
+        : opts.title
+          ? oneLine(opts.title.replace(ANSI, ''), 200)
+          : itemTitle(toolName, input);
+    // What is approved, not only its name (the title is one clipped line).
+    const inputPreview = approvalPreview(toolName, input, this.init.args.cwd);
     const parentItemId = this.items.get(opts.toolUseID)?.parentItemId;
     const questions = isQuestion && Array.isArray(input.questions)
       ? (input.questions as Array<Record<string, unknown>>).map((q, index) => ({
@@ -323,6 +341,7 @@ export class ClaudeCodeSession implements HarnessSession {
         kind,
         title,
         risk: riskOf(toolName, input, opts.blockedPath),
+        ...(inputPreview ? { inputPreview } : {}),
         allowedDecisions: isQuestion ? ['answer', 'deny'] : ['allow_once', ...(allowAlways ? ['allow_session'] : []), 'deny'],
         ...(questions ? { questions } : {}),
         allowAlways,
@@ -960,6 +979,13 @@ export class ClaudeCodeSession implements HarnessSession {
         if (m.tool_use_id && this.items.has(m.tool_use_id))
           return this.progress(m.tool_use_id, { text: oneLine(`${m.status}: ${m.summary}`, 200) }, m);
         return this.native('system/task_notification', m);
+      case 'thinking_tokens':
+        // One per streamed thinking chunk (as many as the reasoning deltas): a durable native event
+        // each would fill the log (LN-1 keeps every native). Summed on the turn, reported with its
+        // usage (`thinkingTokensEstimate`); outside a turn there is nothing to report it with.
+        if (this.turn && Number.isFinite(m.estimated_tokens_delta))
+          this.turn.thinkingTokens = (this.turn.thinkingTokens ?? 0) + m.estimated_tokens_delta;
+        return;
       default: {
         // HC-5: Claude Code switched models itself within the turn (an error, or a refusal).
         const sub = m.subtype as string;
@@ -989,13 +1015,33 @@ export class ClaudeCodeSession implements HarnessSession {
 
   private onAssistant(m: Extract<SDKMessage, { type: 'assistant' }>): void {
     const parentItemId = m.parent_tool_use_id ?? undefined;
-    if (m.error) {
+    // A request of the main thread that failed (model not found, auth, overloaded…): the CLI writes
+    // its own message for it (`<synthetic>` model, `is_api_error_message`), then fails the turn with
+    // the same words (`turn.completed.error.message`). That text is not the model's, so it is never
+    // the answer (`lastWords`) nor what the model said so far (`msgText`). It is still shown as the
+    // turn's text so far (`final: false`): a channel's card shows a failed turn by that text and reads
+    // nothing of `turn.completed.error`. A notice would say it a third time; a rate limit keeps its
+    // own (`rate_limited`, a code hosts know).
+    const apiError =
+      !parentItemId && !!m.error && ((m as { is_api_error_message?: unknown }).is_api_error_message === true || m.message?.model === '<synthetic>');
+    const notice = !!m.error && (!apiError || m.error === 'rate_limit');
+    if (notice) {
       this.emit(
         { t: 'notice', code: m.error === 'rate_limit' ? 'rate_limited' : 'other', message: `assistant error: ${m.error}` },
         { native: m },
       );
     }
     const content = (m.message?.content ?? []) as unknown as { type: string; [k: string]: unknown }[];
+    if (apiError) {
+      const text = content
+        .filter((b) => b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text as string)
+        .join('\n\n');
+      // The SDK's error kind stays with it for operators (`native`), once.
+      if (text) this.emit({ t: 'text.snapshot', text, final: false }, notice ? {} : { native: m });
+      else if (!notice) this.native('assistant', m);
+      return;
+    }
     for (const block of content) {
       if (block.type === 'text' && typeof block.text === 'string') {
         if (parentItemId) continue; // subagent text arrives as deltas; it is not this turn's answer
@@ -1018,7 +1064,7 @@ export class ClaudeCodeSession implements HarnessSession {
           ...(inputSummary(name, block.input) ? { inputSummary: inputSummary(name, block.input) } : {}),
           ...(tool ? { tool } : {}),
         };
-        this.items.set(id, { item, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
+        this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
         this.emit({ t: 'item.started', item }, { itemId: id, ...(parentItemId ? { parentItemId } : {}) });
         const steps = planSteps(name, block.input);
         if (steps && !parentItemId) this.emit({ t: 'plan.updated', steps });
@@ -1048,7 +1094,10 @@ export class ClaudeCodeSession implements HarnessSession {
   private completeItem(id: string, content: unknown, isError: boolean, m: SDKMessage): void {
     const known = this.items.get(id);
     this.items.delete(id);
-    const text = resultText(content);
+    const structured = 'tool_use_result' in m ? (m as { tool_use_result?: unknown }).tool_use_result : undefined;
+    const name = known?.name ?? '';
+    const cwd = this.init.args.cwd;
+    const text = resultPreviewText(name, known?.input, content, structured, isError, cwd);
     const max = this.init.options.previewChars ?? 400;
     const p = preview(text, max);
     const status: ItemSummary['status'] = isError ? (this.declined.has(id) ? 'declined' : 'failed') : 'completed';
@@ -1066,9 +1115,19 @@ export class ClaudeCodeSession implements HarnessSession {
         itemId: id,
         ...(known?.parentItemId ? { parentItemId: known.parentItemId } : {}),
         ...(sameTurn || turnId === undefined ? {} : { turnId: undefined }),
-        native: 'tool_use_result' in m ? (m as { tool_use_result?: unknown }).tool_use_result : undefined,
+        native: structured,
       },
     );
+    // The turn's files and their +/- lines, as Codex reports them (counts only: never the file).
+    const change = !isError && sameTurn && item.type === 'file_change' ? fileChange(known?.input, structured) : undefined;
+    if (change && this.turn) {
+      const diff = (this.turn.diff ??= new Map<string, { added: number; removed: number }>());
+      const path = displayPath(change.path, cwd);
+      const was = diff.get(path);
+      diff.set(path, { added: (was?.added ?? 0) + change.added, removed: (was?.removed ?? 0) + change.removed });
+      // The whole set each time (as Codex sends it), so not again when it reads as the last one did.
+      if (!was || change.added || change.removed) this.emit({ t: 'diff.updated', files: [...diff].map(([p, c]) => ({ path: p, ...c })) });
+    }
   }
 
   private progress(itemId: string, p: { text?: string; elapsedMs?: number }, m: SDKMessage): void {
@@ -1089,7 +1148,10 @@ export class ClaudeCodeSession implements HarnessSession {
       totalCostUsd: m.total_cost_usd,
       durationMs: m.duration_ms,
       numTurns: m.num_turns,
+      // Claude Code's live estimate, not billed tokens (some gateways bill none: `thinking_tokens` 0).
+      ...(t?.thinkingTokens ? { thinkingTokensEstimate: t.thinkingTokens } : {}),
     };
+    if (t) t.thinkingTokens = undefined; // this CLI run's: the next result reports its own
     if (t?.retry && !t.retry.swallowed && !t.interrupting) {
       // The attempt the watchdog interrupted ends here (its inputs were sent again): not this turn's end.
       const us = m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
@@ -1204,6 +1266,10 @@ export class ClaudeCodeSession implements HarnessSession {
       }
       const text = t.finalText ?? this.lastWords?.text;
       if (text) this.emit({ t: 'text.snapshot', text, final: true });
+    } else {
+      // A call still open may yet report its result (it completes then, out of the turn); its input,
+      // kept for that result's preview, is not held on to for it (a Write's whole content).
+      for (const rec of this.items.values()) if (rec.turnId === t.turnId) rec.input = undefined;
     }
     this.emit({
       t: 'turn.completed',
