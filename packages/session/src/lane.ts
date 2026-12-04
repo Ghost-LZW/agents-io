@@ -251,6 +251,11 @@ interface ActiveTurn {
   run: RunSpec | undefined;
   /** Between planning and the harness accepting the turn. */
   starting: boolean;
+  /**
+   * The lane wrote this turn's `turn.started` itself with the dispatch (an adapter with
+   * `dispatch: 'durable'`, docs/design/host-executor §6.2): from here on a failure ends the turn.
+   */
+  logged?: boolean;
   interruptRequested: boolean;
   deliveries: ReplyRoute[];
   consumed: Set<string>;
@@ -900,7 +905,7 @@ export class Lane {
     // `turn.started` will not reach the log any more. Recorded open, so the next host adopts it
     // or settles it as ambiguous, never rejects its inputs as if they never ran (IN-1).
     const t = this.turn;
-    if (t?.starting) {
+    if (t?.starting && !t.logged) {
       this.emit({
         turnId: t.turnId,
         body: { t: 'turn.started', turnId: t.turnId, inputIds: t.inputs.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', ...(t.run ? { run: t.run } : {}), ...(t.owner !== null ? { owner: t.owner } : {}), ...this.checkedField(t, t.replyRoute) },
@@ -1588,11 +1593,23 @@ export class Lane {
         t.harnessProfile = run.profile;
         this.lastRun = run;
         const s = await this.ensureSession(run);
+        if (this.adapter.dispatch === 'durable' && s.prepareTurn) {
+          this.dispatchDurably(s, t, [...ctx.records, ...inputs], run);
+          this.commitContext(ctx, inputs);
+        }
         await s.startTurn(t.turnId, [...ctx.records, ...inputs], run);
-        this.commitContext(ctx, inputs);
+        if (!t.logged) this.commitContext(ctx, inputs);
         t.starting = false;
         if (t.interruptRequested) await s.interrupt(t.turnId);
       } catch (err) {
+        if (t.logged) {
+          // The turn is open in the log (durable dispatch): it ends, never only its inputs (§6.2).
+          if (this.turn === t) {
+            t.starting = false;
+            this.endTurn(t, { t: 'turn.completed', turnId: t.turnId, status: 'failed', error: { code: 'start_failed', retryable: true, message: errMsg(err) } }, undefined, this.generation);
+          }
+          continue;
+        }
         this.turn = undefined;
         // No turn.started, so no card: the reply route lets renderers tell the sender (one batch, one route).
         this.emit({
@@ -1602,6 +1619,28 @@ export class Lane {
     }
     if (!this.turn) this.refreshState();
     this.notifyIdle();
+  }
+
+  /**
+   * Durable dispatch (`HarnessAdapter.dispatch: 'durable'`, docs/design/host-executor §6.2): the
+   * lane writes the turn's `turn.started` and the session records the dispatch (`prepareTurn`) in
+   * one log transaction, then does what handling a harness's `turn.started` does (owner, U20
+   * `checked`, state, headline). A throw rolls both back: the turn never started.
+   */
+  private dispatchDurably(s: HarnessSession, t: ActiveTurn, handed: InputRecord[], run: RunSpec): void {
+    const checked = this.checkedField(t, t.replyRoute);
+    this.o.hub.batch(() => {
+      this.emit({
+        turnId: t.turnId,
+        body: { t: 'turn.started', turnId: t.turnId, inputIds: t.inputs.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
+      });
+      s.prepareTurn!(t.turnId, handed, run);
+      this.refreshState();
+    });
+    t.logged = true;
+    if (this.o.thinkingHeadline !== null) {
+      this.emit({ turnId: t.turnId, durability: 'ephemeral', body: { t: 'headline', text: this.o.thinkingHeadline ?? 'Thinking…' } });
+    }
   }
 
   private notifyIdle(): void {
@@ -1618,7 +1657,7 @@ export class Lane {
         try {
           this.o.onHarnessEvent?.(e);
           // Re-checked when it runs: a switch to another harness may have started a new generation meanwhile.
-          await this.serial(async () => (gen === this.generation ? this.onHarnessEvent(e, gen) : undefined));
+          await this.serial(async () => (gen === this.generation ? this.handleEvent(e, gen) : undefined));
         } catch (err) {
           // One bad event (a throwing hook, a failed log write) must not end the stream: record it and go on.
           await this.serial(async () => {
@@ -1648,71 +1687,28 @@ export class Lane {
     }
   }
 
-  private async onHarnessEvent(e: HarnessEvent, gen: number): Promise<void> {
+  /**
+   * An event that carries `src` (its adapter's cursor, docs/design/host-executor §6.3): the rows
+   * its handling writes up to its first wait (its own row, and for a `turn.completed` the requests
+   * it cancels and the inputs it rejects or requeues) commit as one transaction, all or none, so
+   * the cursor in its row never says more or less than what was applied. Without `src`, as before.
+   */
+  private handleEvent(e: HarnessEvent, gen: number): void | Promise<void> {
+    if (e.src === undefined) return this.onHarnessEvent(e, gen);
+    let tail: void | Promise<void> = undefined;
+    this.o.hub.batch(() => {
+      tail = this.onHarnessEvent(e, gen);
+    });
+    return tail;
+  }
+
+  /** Handles one harness event; the part before a returned promise is synchronous (`handleEvent`). */
+  private onHarnessEvent(e: HarnessEvent, gen: number): void | Promise<void> {
     const b = e.body;
     const t = this.turn;
     switch (b.t) {
-      case 'live.handoff': {
-        // The voice side delegated (decision 11): one input from the far side, no principal.
-        const live = this.live?.liveId === b.liveId ? this.live : undefined;
-        // Who spoke it, when the channel can tell (decision 11 amendment); otherwise unknown.
-        const speaker = live && this.o.liveSpeaker ? await this.o.liveSpeaker({ liveId: b.liveId, atMs: e.ts }).catch(() => undefined) : undefined;
-        const record: InputRecord = {
-          inputId: b.inputId,
-          origin: {
-            kind: speaker?.kind ?? 'human',
-            principal: speaker?.principal ?? null,
-            evidence: speaker?.evidence ?? 'none',
-            via: live ? routeKey(live.route) : `live:${b.liveId}`,
-            adapter: live?.route.channel ?? 'live',
-          },
-          content: [{ type: 'transcript', text: b.text, startMs: 0, endMs: 0, stable: true }],
-          replyRoute: live?.controlRoute ?? null,
-          channelContext: {
-            live: true,
-            liveId: b.liveId,
-            conversationKind: 'meeting',
-            ...(live ? { liveTitle: live.title } : {}),
-            ...(speaker?.displayName ? { senderName: speaker.displayName } : {}),
-          },
-        };
-        // The same loop checkpoint as `input` (IN-8). The harness has started (or merged) the
-        // delegation already: a stopped one is recorded as context like any stopped input, and
-        // the turn that carries it is interrupted (here, or when the harness starts it).
-        const trip = this.guard?.check(record, { delegation: true });
-        if (trip) {
-          if (trip.wouldLimit) {
-            this.observedLoopGuard(record, trip);
-          } else {
-            this.stoppedHandoffs.add(b.inputId);
-            for (const k of this.stoppedHandoffs) {
-              if (this.stoppedHandoffs.size <= 64) break;
-              this.stoppedHandoffs.delete(k);
-            }
-            this.guarded(record, trip);
-            this.emitHarness(e, gen);
-            if (t) await this.interruptStopped(t.turnId, [b.inputId]);
-            return;
-          }
-        }
-        this.emit({ body: { t: 'input.admitted', inputId: b.inputId, disposition: t ? 'steer' : 'new_turn', input: record } });
-        this.emitHarness(e, gen);
-        if (t) {
-          // The harness folded it into the running turn: that turn's profile now follows all its inputs.
-          t.inputs.push(record);
-          await this.replanForDelegation(t, b.liveId);
-        } else {
-          this.handoffs.set(b.inputId, record);
-          const evicted: string[] = [];
-          for (const k of this.handoffs.keys()) {
-            if (this.handoffs.size <= MAX_HANDOFFS) break;
-            this.handoffs.delete(k);
-            evicted.push(k);
-          }
-          this.rejectHandoffs(evicted, 'handoff_overflow');
-        }
-        return;
-      }
+      case 'live.handoff':
+        return this.onHandoff(e, b, gen);
       case 'live.ended':
         if (this.endedLives.has(b.liveId)) return; // the lane already recorded it as it closed
         if (this.live?.liveId === b.liveId) this.live = undefined;
@@ -1722,41 +1718,7 @@ export class Lane {
         this.o.onLiveEnded?.(b.liveId, b.reason);
         return;
       case 'turn.started': {
-        if (!t && b.initiator === 'harness') {
-          // A turn the harness started for a delegation: the lane runs it like its own (queue
-          // waits, tools and provenance see it). No reply route: the voice speaks the answer.
-          const inputs = b.inputIds.map((id) => this.handoffs.get(id)).filter((r): r is InputRecord => !!r);
-          for (const id of b.inputIds) this.handoffs.delete(id);
-          const liveId = inputs.find((i) => i.channelContext.live === true)?.channelContext.liveId;
-          const live = typeof liveId === 'string' ? this.liveTurn(liveId) : undefined;
-          // Decision 11 amendment: planned from its own inputs like a text turn (the speaker's
-          // identity), not inherited from the thread's last turn.
-          const run = await this.planDelegated(inputs);
-          this.turn = {
-            turnId: b.turnId,
-            inputs,
-            attempts: new Map(),
-            owner: null,
-            replyRoute: null,
-            run,
-            ...(b.run ? { harnessProfile: b.run.profile } : {}),
-            ...(live ? { live } : {}),
-            starting: false,
-            interruptRequested: false,
-            deliveries: [],
-            consumed: new Set(inputs.map((i) => i.inputId)),
-            foreignConsumed: false,
-            context: [],
-          };
-          this.track(b.turnId, inputs);
-          // The log records the run the lane planned; the harness's own (what it began under) is in the notice below when it differs.
-          this.emitHarness(e, gen, { body: { ...b, run, ...this.checkedField(this.turn, null) } });
-          this.refreshState();
-          const stopped = b.inputIds.filter((id) => this.stoppedHandoffs.has(id));
-          if (stopped.length) await this.interruptStopped(b.turnId, stopped);
-          else await this.checkDelegatedProfile(this.turn, b.run?.profile);
-          return;
-        }
+        if (!t && b.initiator === 'harness') return this.onDelegatedStart(e, b, gen);
         const ours = t && t.turnId === b.turnId;
         const owned = ours && b.owner === undefined && t.owner !== null ? { ...b, owner: t.owner } : b;
         // U20: checked is decided here, as the turn starts (a turn not ours: by its own reply route).
@@ -1821,7 +1783,10 @@ export class Lane {
       }
       case 'turn.completed':
         if (t && t.turnId === b.turnId && t.checked) this.checkedPending = t.turnId;
-        if (t && t.turnId === b.turnId) return this.finishTurn(t, b, e, gen);
+        if (t && t.turnId === b.turnId) {
+          this.endTurn(t, b, e, gen);
+          return this.pump();
+        }
         this.emitHarness(e, gen);
         return;
       case 'session.state':
@@ -1836,7 +1801,113 @@ export class Lane {
     }
   }
 
+  /** A `live.handoff`: the voice side delegated (decision 11). */
+  private async onHandoff(e: HarnessEvent, b: BodyOf<'live.handoff'>, gen: number): Promise<void> {
+    const t = this.turn;
+    // The voice side delegated (decision 11): one input from the far side, no principal.
+    const live = this.live?.liveId === b.liveId ? this.live : undefined;
+    // Who spoke it, when the channel can tell (decision 11 amendment); otherwise unknown.
+    const speaker = live && this.o.liveSpeaker ? await this.o.liveSpeaker({ liveId: b.liveId, atMs: e.ts }).catch(() => undefined) : undefined;
+    const record: InputRecord = {
+      inputId: b.inputId,
+      origin: {
+        kind: speaker?.kind ?? 'human',
+        principal: speaker?.principal ?? null,
+        evidence: speaker?.evidence ?? 'none',
+        via: live ? routeKey(live.route) : `live:${b.liveId}`,
+        adapter: live?.route.channel ?? 'live',
+      },
+      content: [{ type: 'transcript', text: b.text, startMs: 0, endMs: 0, stable: true }],
+      replyRoute: live?.controlRoute ?? null,
+      channelContext: {
+        live: true,
+        liveId: b.liveId,
+        conversationKind: 'meeting',
+        ...(live ? { liveTitle: live.title } : {}),
+        ...(speaker?.displayName ? { senderName: speaker.displayName } : {}),
+      },
+    };
+    // The same loop checkpoint as `input` (IN-8). The harness has started (or merged) the
+    // delegation already: a stopped one is recorded as context like any stopped input, and
+    // the turn that carries it is interrupted (here, or when the harness starts it).
+    const trip = this.guard?.check(record, { delegation: true });
+    if (trip) {
+      if (trip.wouldLimit) {
+        this.observedLoopGuard(record, trip);
+      } else {
+        this.stoppedHandoffs.add(b.inputId);
+        for (const k of this.stoppedHandoffs) {
+          if (this.stoppedHandoffs.size <= 64) break;
+          this.stoppedHandoffs.delete(k);
+        }
+        this.guarded(record, trip);
+        this.emitHarness(e, gen);
+        if (t) await this.interruptStopped(t.turnId, [b.inputId]);
+        return;
+      }
+    }
+    this.emit({ body: { t: 'input.admitted', inputId: b.inputId, disposition: t ? 'steer' : 'new_turn', input: record } });
+    this.emitHarness(e, gen);
+    if (t) {
+      // The harness folded it into the running turn: that turn's profile now follows all its inputs.
+      t.inputs.push(record);
+      await this.replanForDelegation(t, b.liveId);
+    } else {
+      this.handoffs.set(b.inputId, record);
+      const evicted: string[] = [];
+      for (const k of this.handoffs.keys()) {
+        if (this.handoffs.size <= MAX_HANDOFFS) break;
+        this.handoffs.delete(k);
+        evicted.push(k);
+      }
+      this.rejectHandoffs(evicted, 'handoff_overflow');
+    }
+    return;
+  }
+
+  /** A `turn.started` the harness began itself for a delegation, with no turn of the lane's running. */
+  private async onDelegatedStart(e: HarnessEvent, b: BodyOf<'turn.started'>, gen: number): Promise<void> {
+    // A turn the harness started for a delegation: the lane runs it like its own (queue
+    // waits, tools and provenance see it). No reply route: the voice speaks the answer.
+    const inputs = b.inputIds.map((id) => this.handoffs.get(id)).filter((r): r is InputRecord => !!r);
+    for (const id of b.inputIds) this.handoffs.delete(id);
+    const liveId = inputs.find((i) => i.channelContext.live === true)?.channelContext.liveId;
+    const live = typeof liveId === 'string' ? this.liveTurn(liveId) : undefined;
+    // Decision 11 amendment: planned from its own inputs like a text turn (the speaker's
+    // identity), not inherited from the thread's last turn.
+    const run = await this.planDelegated(inputs);
+    this.turn = {
+      turnId: b.turnId,
+      inputs,
+      attempts: new Map(),
+      owner: null,
+      replyRoute: null,
+      run,
+      ...(b.run ? { harnessProfile: b.run.profile } : {}),
+      ...(live ? { live } : {}),
+      starting: false,
+      interruptRequested: false,
+      deliveries: [],
+      consumed: new Set(inputs.map((i) => i.inputId)),
+      foreignConsumed: false,
+      context: [],
+    };
+    this.track(b.turnId, inputs);
+    // The log records the run the lane planned; the harness's own (what it began under) is in the notice below when it differs.
+    this.emitHarness(e, gen, { body: { ...b, run, ...this.checkedField(this.turn, null) } });
+    this.refreshState();
+    const stopped = b.inputIds.filter((id) => this.stoppedHandoffs.has(id));
+    if (stopped.length) await this.interruptStopped(b.turnId, stopped);
+    else await this.checkDelegatedProfile(this.turn, b.run?.profile);
+  }
+
   private async finishTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): Promise<void> {
+    this.endTurn(t, b, e, gen);
+    await this.pump();
+  }
+
+  /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
+  private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
     for (const [id, p] of [...this.requests]) {
       if (p.turnId !== t.turnId) continue;
       this.dropPending(id, p);
@@ -1879,7 +1950,6 @@ export class Lane {
 
     this.turn = undefined;
     if (!this.queue.length) this.refreshState();
-    await this.pump();
   }
 
   // ---- requests -----------------------------------------------------------

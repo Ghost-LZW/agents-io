@@ -5508,6 +5508,11 @@ abstract class WrappedHarness {
   get attach(): 'join' | 'takeover' | undefined {
     return this.inner.attach;
   }
+
+  /** A wrapper dispatches as what it wraps (`HarnessAdapter.dispatch`): the lane reads it to write `turn.started` with the dispatch. */
+  get dispatch(): 'durable' | undefined {
+    return this.inner.dispatch;
+  }
 }
 
 class LaunchEnvHarness extends WrappedHarness implements HarnessAdapter {
