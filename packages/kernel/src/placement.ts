@@ -26,7 +26,10 @@ export function paneText(p: NonNullable<Placement['pane']>): string {
 
 /**
  * The `aio sessions` "where" column: `box-a:~/src/app claude-code fast/high`,
- * `local:~/repo codex (preset deep)`, `box-a:~/src/app claude-code (observed, herdr w1:p1)`.
+ * `local:~/repo codex (preset deep)`, `box-a:~/src/app claude-code (observed, herdr w1:p1)`, and
+ * for one agents-io started in a herdr tab (feature `session.pane`)
+ * `box-a:~/src/app claude-code fast · pane herdr w1:p3` while it runs there (`· pane (not running)`
+ * before its first message, after it exited or when it did not start: no pane is said then, PL-1).
  */
 export function placementColumn(p: Placement): string {
   const parts = [`${p.machine}:${p.cwd ?? '?'}`];
@@ -36,12 +39,15 @@ export function placementColumn(p: Placement): string {
   else if (p.model && p.modelSource === 'preset') parts.push(`(preset ${p.model})${p.effort ? ` ${p.effort}` : ''}`);
   else if (p.model) parts.push(`${p.model}${p.effort ? `/${p.effort}` : ''}`);
   else if (p.effort) parts.push(`effort ${p.effort}`);
+  if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}` : '· pane (not running)');
   return parts.join(' ');
 }
 
 /**
  * The chat `/status` line: `Where: box-a ~/src/app · claude-code (claude) · running claude-x`,
- * `· pane herdr w1:p1` for one in a pane, `· away` while its machine is. The model chosen and the
+ * `· pane herdr w1:p1` for an observed one in a pane, `· in herdr w1:p3 (started by agents-io)` for
+ * one agents-io started in a tab while it runs there (`· in a herdr tab (not running)` when not),
+ * `· away` while its machine is. The model chosen and the
  * effort are not repeated (the line above it says them, with a preset as `preset <name>`); what the
  * harness reported running is said, being nowhere else.
  */
@@ -53,6 +59,8 @@ export function whereLine(p: Placement): string {
   }
   if (p.modelId) parts.push(`running ${p.modelId}`);
   if (p.observed) parts.push(p.pane ? `pane ${paneText(p.pane)}` : 'observed');
+  // Feature `session.pane`: its own terminal UI in a herdr tab agents-io opened.
+  else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)} (started by agents-io)` : 'in a herdr tab (not running)');
   if (p.state === 'away') parts.push('away');
   return parts.join(' · ');
 }

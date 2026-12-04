@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
@@ -18,18 +18,30 @@ export class ConfigError extends Error {
 }
 
 /** The keys every instance has, beside its kind's own. */
-const COMMON_KEYS = ['use', 'env', 'run', 'profiles', 'options'] as const;
+const COMMON_KEYS = ['use', 'env', 'run', 'profiles', 'options', 'mode'] as const;
 
 const InstanceEntry = Type.Object({
   use: Type.String({ minLength: 1 }),
-  /** The instance's environment over the executor's; `"env:NAME"` resolves against the executor's own environment. */
-  env: Type.Optional(Type.Record(Type.String(), Type.String())),
+  /**
+   * The instance's environment over the executor's; `"env:NAME"` resolves against the executor's own
+   * environment; `null` removes the variable (as a host instance's `env` does; step 1b: the local
+   * executor's config carries them as the host's config writes them).
+   */
+  env: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Null()]))),
   /** Defaults for what the host leaves out of `run`. */
   run: Type.Optional(Type.Object({ model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()) }, { additionalProperties: false })),
   /** Profile name → harness-native settings. A name not listed falls back to the adapter's own default for it (§4.7). */
   profiles: Type.Optional(Type.Record(Type.String(), Type.Record(Type.String(), Type.Unknown()))),
   /** Adapter options set here, on this machine (never by the host). */
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  /**
+   * `pane` (docs/design/session-placement §5.3, step 1b): a pane-only instance, which takes an
+   * `open` only with `pane` (its terminal UI in a new herdr tab, never headless); listed with mode
+   * `pane`. The local executor `aio serve` starts writes its instances so (`local` hosts panes
+   * through it; its headless sessions stay in the daemon). Absent: the instance drives (and may also
+   * run in a pane).
+   */
+  mode: Type.Optional(Type.Literal('pane')),
 });
 
 export const ExecutorConfigSchema = Type.Object(
@@ -78,6 +90,12 @@ export const ExecutorConfigSchema = Type.Object(
           kinds: Type.Optional(Type.Array(Type.Literal('claude-code'))),
           /** How long a terminal UI has to come up before it counts as waiting at a startup screen (default 30 s). */
           startTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600_000 })),
+          /**
+           * What a create that names this machine and says no `pane` gets, for a client that declares
+           * `session.pane` (the CLI, the chat): `pane` (a new herdr tab when herdr runs here) or
+           * `headless` (the built-in default until pane input lands). `aio exec pane default` sets it.
+           */
+          default: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('headless')])),
         },
         { additionalProperties: false },
       ),
@@ -129,8 +147,11 @@ export function discoverHarnesses(path: string | undefined = process.env.PATH): 
 export interface Instance {
   name: string;
   kind: string;
-  /** `observe`: an observe instance the executor provides itself (`observe-<kind>`, observe-only §2.2); else `drive`. */
-  mode?: 'drive' | 'observe';
+  /**
+   * `observe`: an observe instance the executor provides itself (`observe-<kind>`, observe-only §2.2);
+   * `pane`: a pane-only instance (an `open` only with `pane`, session-placement §5.3); else `drive`.
+   */
+  mode?: 'drive' | 'observe' | 'pane';
   module: HarnessModule<any>;
   /** Why it cannot run now (a missing variable), naming keys and variables, never values. */
   unavailable?: string;
@@ -171,6 +192,8 @@ export interface PaneSettings {
   server?: string;
   kinds: 'claude-code'[];
   startTimeoutMs: number;
+  /** `pane.default`: what a create that says no `pane` gets here, for a client that declares `session.pane` (default `headless`). */
+  default: 'pane' | 'headless';
   /** `observe.claudeConfigDirs` (absent: the defaults), where a pane's registry file and transcript are looked for besides its own `CLAUDE_CONFIG_DIR`. */
   claudeConfigDirs?: string[];
 }
@@ -236,6 +259,37 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
   };
 }
 
+/** `pane.default` as the config file says it now (undefined: not set, or the file cannot be read). */
+export function readPaneDefault(path: string): 'pane' | 'headless' | undefined {
+  try {
+    const d = (JSON.parse(readFileSync(path, 'utf8')) as { pane?: { default?: unknown } }).pane?.default;
+    return d === 'pane' || d === 'headless' ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `aio exec pane default pane|headless` (session-placement §5.3): writes `pane.default` into the
+ * config file (0600), every other key kept; the file must pass the schema afterwards. The running
+ * executor says it at its next connection.
+ */
+export function writePaneDefault(path: string, value: 'pane' | 'headless'): void {
+  const file = readConfigFile(path);
+  const next = { ...file, pane: { ...(file.pane ?? {}), default: value } };
+  if (!Value.Check(ExecutorConfigSchema, next)) throw new ConfigError(`${path}: pane.default ${value} does not fit the config`);
+  // A temporary file renamed over it: a crash mid-write leaves the old config, never half of one.
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 /** The `pane` section with its defaults; herdr's switch and binary are `observe`'s. */
 export function paneSettings(file: ExecutorConfigFile, path: (p: string) => string): PaneSettings {
   const o = file.observe ?? {};
@@ -246,6 +300,7 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
     ...(p.server ? { server: p.server } : {}),
     kinds: [...(p.kinds ?? ['claude-code'])],
     startTimeoutMs: p.startTimeoutMs ?? 30_000,
+    default: p.default ?? 'headless',
     ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(path) } : {}),
   };
 }
@@ -297,9 +352,11 @@ async function resolveInstance(
   // `"env:NAME"` against this machine's environment; a missing one makes the instance unavailable.
   const missing: string[] = [];
   const env: Record<string, string | undefined> = {};
-  const setEnv = (vars: Record<string, string> | undefined, at: string) => {
+  const setEnv = (vars: Record<string, string | null> | undefined, at: string) => {
     for (const [k, v] of Object.entries(vars ?? {})) {
-      if (!v.startsWith('env:')) env[k] = v;
+      // `null`: unset here (an `undefined` value removes the variable from the harness's environment).
+      if (v === null) env[k] = undefined;
+      else if (!v.startsWith('env:')) env[k] = v;
       else if (procEnv[v.slice(4)] !== undefined) env[k] = procEnv[v.slice(4)];
       else missing.push(`${at}.${k} (${v.slice(4)} is not set)`);
     }
@@ -331,6 +388,7 @@ async function resolveInstance(
   return {
     name,
     kind: common.use,
+    ...(common.mode === 'pane' ? { mode: 'pane' as const } : {}),
     module,
     ...(unavailable ? { unavailable } : {}),
     env,

@@ -973,6 +973,16 @@ the command refuses with "list changed, run `aio observe` again". A `ref` always
   approved, its token written 0600 into the daemon's state dir and passed by path; it connects over
   loopback. Observe-only means no driven instances on that child. One line: an extra process instead
   of a second, in-process code path.
+  **Amended (session-placement §5.3, step 1b, 2026-12-05):** the child also has **pane-only**
+  instances: one per Claude Code instance of the host's config, of the same name (`mode: "pane"`:
+  it accepts an `open` only with `pane`, never headless; listed with inventory mode `pane`), so a
+  session created on `local` in a herdr tab is started by the child, as on any other machine, and
+  one without a pane still runs in the daemon's process. Its `pane` section comes from the host's
+  config. **As built so far:** the child is started by the `executors` module when
+  `executors.local` is set (opt-in for now; `{ observe: false }` keeps it from observing), with
+  its config and token under `<dataDir>/local-exec/` (no `--observe-only` flag: it simply has no
+  driven instance); the zero-step default, the not-installed hint, `/terminals` and
+  `aio observe enable|disable` stay this increment 2's.
 - `aio-exec` not installed: `aio serve` logs one line and `aio observe` prints "install aio-exec
   to see terminal agents on this machine" with the install command; never silence.
 - Every `aio-exec` lists observe instances for the installed harnesses without config edits.

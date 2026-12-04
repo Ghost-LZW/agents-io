@@ -92,6 +92,25 @@ export function findExecutor(env: NodeJS.ProcessEnv = process.env): ExecTarget |
   return packageExecutor() ?? pathExecutor(env.PATH);
 }
 
+/**
+ * The executor `aio serve` starts for its own machine (`executors.local`, docs/design/session-placement
+ * §5.3): found as `aio exec` finds it. Test-only: `AIO_EXEC_LOCAL_ARGV` (a JSON array, the command
+ * and its leading arguments) names another, so a test runs the executor from source.
+ */
+export function localExecutorProgram(env: NodeJS.ProcessEnv = process.env): { command: string; args: string[] } | undefined {
+  const argv = env.AIO_EXEC_LOCAL_ARGV;
+  if (argv) {
+    try {
+      const a = JSON.parse(argv) as unknown;
+      if (Array.isArray(a) && a.length && a.every((x) => typeof x === 'string')) return { command: a[0] as string, args: a.slice(1) as string[] };
+    } catch {
+      // not a JSON array: the usual lookup
+    }
+  }
+  const t = findExecutor(env);
+  return t ? { command: t.command, args: t.args } : undefined;
+}
+
 /** The signals a terminal sends to its whole foreground process group (the executor included). */
 const GROUP_SIGNALS = ['SIGINT', 'SIGQUIT', 'SIGHUP'] as const;
 const SIGNALS = [...GROUP_SIGNALS, 'SIGTERM'] as const;

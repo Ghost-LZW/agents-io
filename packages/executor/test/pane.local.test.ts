@@ -179,7 +179,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean } = {}) {
+async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless' } = {}) {
   const host = new FakeHost();
   cleanup.push(() => host.close());
   const url = await host.ready();
@@ -191,8 +191,8 @@ async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart,
   writeFileSync(claude, '#!/bin/sh\necho "2.1.322 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   const s = setup(url, {
-    harnesses: { claude: { use: 'claude-code', executable: claude, configDir: claudeDir, env: { ANTHROPIC_API_KEY: SECRET } }, fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } },
-    pane: { startTimeoutMs: o.startTimeoutMs ?? 1000 },
+    harnesses: { claude: { use: 'claude-code', ...(o.paneOnly ? { mode: 'pane' } : {}), executable: claude, configDir: claudeDir, env: { ANTHROPIC_API_KEY: SECRET } }, fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness] } },
+    pane: { startTimeoutMs: o.startTimeoutMs ?? 1000, ...(o.paneDefault ? { default: o.paneDefault } : {}) },
     ...o.config,
   });
   const app = join(s.work, 'app');
@@ -206,7 +206,7 @@ async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart,
     log: quietLog(logs),
     timers,
     self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
-    pane: { exec: f.exec, pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40 }, ...(o.alive ? { alive: o.alive } : {}), ...(o.execve !== undefined ? { execve: o.execve } : {}) },
+    pane: { exec: f.exec, pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 }, ...(o.alive ? { alive: o.alive } : {}), ...(o.execve !== undefined ? { execve: o.execve } : {}) },
   });
   cleanup.push(() => exec.stop());
   await host.hello();
@@ -479,4 +479,72 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(await ask({ cwd: '/etc', target: 'claude', pane: true })).toMatchObject({ ok: false, error: { code: 'cwd_refused' } });
     expect(t.herdr.tabs).toEqual([]);
   });
+});
+
+describe('panes, step 1b: what hello says, the default, pane-only instances, moves #PL-9', () => {
+  it('hello says whether this machine opens herdr tabs: herdr state and servers, pane.default and the kinds; herdr down or off is said as such', async () => {
+    const t = await start();
+    expect((await t.host.hello()).pane).toEqual({ state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] });
+    const set = await start({ paneDefault: 'pane', herdr: { running: false } });
+    expect((await set.host.hello()).pane).toEqual({ state: 'not_running', default: 'pane', kinds: ['claude-code'] });
+    const off = await start({ config: { observe: { enabled: false, herdr: 'off' } } });
+    expect((await off.host.hello()).pane).toMatchObject({ state: 'off' });
+    const missing = await start({ herdr: { installed: false } });
+    expect((await missing.host.hello()).pane).toMatchObject({ state: 'not_installed' });
+  }, 30_000);
+
+  it('aio exec pane default writes pane.default into this machine\'s config (every other key kept) and says it; hello reads it again at the next connection; a bad value is a usage error', async () => {
+    const t = await start();
+    const { main } = await import('../src/main.js');
+    const { readConfigFile, readPaneDefault } = await import('../src/config.js');
+    const before = readConfigFile(t.configPath);
+    expect(await main(['pane', 'default', '--config', t.configPath])).toBe(0);
+    expect(await main(['pane', 'default', 'pane', '--config', t.configPath])).toBe(0);
+    const after = readConfigFile(t.configPath);
+    expect(after.pane).toEqual({ ...before.pane, default: 'pane' });
+    expect(after.harnesses).toEqual(before.harnesses);
+    expect(statSync(t.configPath).mode & 0o777).toBe(0o600);
+    expect(readPaneDefault(t.configPath)).toBe('pane');
+    // The running executor says it at its next hello, without a restart.
+    const { paneInfo } = await import('../src/query.js');
+    const { PaneHerdr } = await import('../src/pane/herdr.js');
+    expect(await paneInfo({ herdr: 'auto', kinds: ['claude-code'], startTimeoutMs: 1000, default: 'headless' }, new PaneHerdr({ exec: t.herdrExec }), t.configPath)).toMatchObject({ default: 'pane' });
+    expect(await main(['pane', 'default', 'maybe', '--config', t.configPath])).toBe(2);
+    expect(await main(['pane', 'other', '--config', t.configPath])).toBe(2);
+  }, 15_000);
+
+  it('a pane-only instance (the local executor writes its instances so) is listed with mode pane, answers place.check only with pane, refuses an open without pane, and opens one with pane', async () => {
+    const t = await start({ paneOnly: true });
+    expect((await t.host.hello()).inventory.find((i) => i.name === 'claude')).toMatchObject({ mode: 'pane', kind: 'claude-code' });
+    const ask = async (args: Record<string, unknown>) => {
+      const qid = `q_${Math.random().toString(36).slice(2, 8)}`;
+      t.host.send({ t: 'q', qid, op: 'place.check', args });
+      return t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid));
+    };
+    expect(await ask({ cwd: t.app, target: 'claude', kind: 'claude-code' })).toMatchObject({ ok: false, error: { code: 'harness_unknown' } });
+    expect(await ask({ cwd: t.app, target: 'claude', kind: 'claude-code', pane: true })).toMatchObject({ ok: true, value: { target: 'claude', pane: { state: 'ready' } } });
+    const { pane: _pane, ...headless } = paneOpen(1, 1);
+    expect(await t.host.cmd({ ...headless, cwd: t.app })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'pane_only' } } });
+    expect(t.herdr.tabs).toEqual([]);
+    const B2 = bid('q');
+    expect(await t.host.cmd({ ...paneOpen(2, 1), bid: B2, cid: execCid.open(B2, 1, 1), cwd: t.app })).toMatchObject({ ok: true, value: { hosting: 'pane', pane: { id: 'w1:p2' } } });
+    expect(t.herdr.tabs).toHaveLength(1);
+  }, 15_000);
+
+  it('a pane moved to another workspace (a new pane id, the same terminal) is followed by its terminal id: session.bound again with the new pane; herdr is never asked to move anything', async () => {
+    const t = await start();
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+    const terminal = Object.keys(t.herdr.terminals)[0]!;
+    t.herdr.terminals[terminal] = 'w2:p9';
+    const moved = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9'));
+    expect(moved).toMatchObject({ observe: { origin: 'pane', where: 'herdr w2:p9', pane: { mux: 'herdr', server: 'default', id: 'w2:p9' }, note: 'type in herdr w2:p9; input from here comes next' } });
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: false, error: { message: 'read only: type in herdr w2:p9; input from here comes next' } });
+    // Once: the same id again declares nothing new.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(bodies(t.host).filter((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9')).toHaveLength(1);
+    expect(t.herdr.tabs).toHaveLength(1);
+    expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list']));
+  }, 15_000);
 });

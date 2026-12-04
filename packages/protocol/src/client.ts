@@ -151,9 +151,19 @@ const SessionCreateFields = {
    * Feature `session.pane` (docs/design/session-placement §5.3): `true` run the harness's own
    * terminal UI in a new herdr tab on that machine when it can host one, else headless with
    * `paneSkipped`; `"required"` in a new tab or refused (`herdr_unavailable`, `pane_unsupported`);
-   * `false` or absent: headless. The first message is the terminal UI's initial prompt.
+   * `false`: headless; absent: the machine's `pane.default` for a client that `declares`
+   * `session.pane`, else headless. The first message is the terminal UI's initial prompt.
    */
   pane: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('required')])),
+  /**
+   * What this client reads in the answer (feature `session.pane`, step 1b): `session.pane` (it reads
+   * `hosting`, `paneStart`, `paneSkipped` and a read-only session's reason) makes a create that names
+   * a `machine` and says no `pane` take that machine's `pane.default` (`pane` acts as `true`,
+   * `headless` as `false`; the built-in default is `headless`). A client that does not say it, a
+   * create without `machine`, and a `KernelContext` call without `pane` run headless and get none
+   * of the new fields. A default never fails a create.
+   */
+  declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
 };
 
 /** `session.create`'s arguments (`KernelContext.sessions.create`). */
@@ -405,6 +415,13 @@ export const Placement = Type.Object(
     cwd: Type.Optional(Type.String()),
     /** The terminal pane it runs in, when it runs in one. */
     pane: Type.Optional(ObservePane),
+    /**
+     * What runs the harness (feature `session.pane`): `headless` (agents-io's adapter, no terminal),
+     * `pane` (agents-io started its own terminal UI in a herdr tab; `pane` only while it runs there), or
+     * `terminal` (its terminal UI in a person's terminal: started by hand, `observed`, or held by
+     * `aio tui` now). Absent on an older daemon: read `observed`.
+     */
+    hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')])),
     /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine. */
     harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()) })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
@@ -454,6 +471,26 @@ export const PlacementObserved = Type.Object(
 export type PlacementObserved = Static<typeof PlacementObserved>;
 
 /**
+ * Whether a machine can host an agent in a new herdr tab (feature `session.pane`, the `machines`
+ * answer's `pane`; absent: its executor does not open panes). `state` as its executor last said it
+ * (`ready`, `not_running`, `not_installed`, `off`; a create asks again), `servers` the herdr
+ * servers running then, `default` its `pane.default` (`pane` | `headless`: what a create that names
+ * it and says no `pane` gets, for a client that declares `session.pane`), `kinds` the harness kinds
+ * that may run in a pane there.
+ */
+export const PlacementPane = Type.Object(
+  {
+    mux: Type.String(),
+    state: Type.Optional(Type.String()),
+    servers: Type.Optional(Type.Array(Type.String())),
+    default: Type.Union([Type.Literal('pane'), Type.Literal('headless')]),
+    kinds: Type.Array(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type PlacementPane = Static<typeof PlacementPane>;
+
+/**
  * One machine a session can run on (the `machines` answer): `local` (the daemon's own, always
  * first) and each approved executor machine. `kinds`: the harness kinds it can drive; `instances`:
  * its driven instances (`target`: the name a create names); `lastSeen` while it is away;
@@ -470,6 +507,8 @@ export const PlacementMachine = Type.Object(
     defaultCwd: Type.Optional(Type.String()),
     features: Type.Optional(Type.Array(Type.String())),
     instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String() }, { additionalProperties: true }))),
+    /** Feature `session.pane`: it can start an agent in a new herdr tab (absent: it cannot). */
+    pane: Type.Optional(PlacementPane),
     observed: Type.Optional(Type.Array(PlacementObserved)),
   },
   { additionalProperties: true },
@@ -494,7 +533,7 @@ export const SessionCreateAnswer = Type.Object({
   placement: Type.Optional(Placement),
   /** The first message's admission (`disposition` as an `input` answers it), or `rejected` with why (the session stays created). */
   input: Type.Optional(Type.Object({ inputId: Type.String(), disposition: Type.String(), error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String() })) })),
-  /** Feature `session.pane`, only when the create said `pane`: what runs the harness (`pane`: its terminal UI in a herdr tab). */
+  /** Feature `session.pane`, only when the create said `pane` or took the machine's `pane.default`: what runs the harness (`pane`: its terminal UI in a herdr tab). */
   hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane')])),
   /**
    * Feature `session.pane`, when a pane was asked for and is being used: `started` (the terminal UI is

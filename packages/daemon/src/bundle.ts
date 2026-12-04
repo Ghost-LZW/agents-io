@@ -10,12 +10,13 @@ import { claudeCodeHarnessModule } from '@agents-io/harness-claude-code';
 import { codexHarnessModule } from '@agents-io/harness-codex';
 import { bridgeHarnessModule } from '@agents-io/harness-jsonl-bridge';
 import { personaHarnessModule } from '@agents-io/harness-persona';
-import { executorsModule, remoteHarnessModule, type ExecutorsSection } from '@agents-io/harness-remote';
+import { executorsModuleWith, remoteHarnessModule, type ExecutorsSection } from '@agents-io/harness-remote';
 import { ChannelRegistry, HarnessRegistry, ModuleRegistry, moduleChannelModule, type ModuleChannelEntry, type ModuleChannelSettings } from '@agents-io/kernel';
 import { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSection } from '@agents-io/native-dispatch';
 import { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection } from '@agents-io/persona-runtime';
 import { acpServerModule, type AcpServerSection } from './acp-server.js';
 import { agUiModule, type AgUiSection } from './ag-ui.js';
+import { localExecutorProgram } from './exec.js';
 import { externalMcpModule, type ExternalMcpSection } from './external-mcp.js';
 import { ownerCommandsModule, type OwnerCommandsSection } from './owner-commands.js';
 import { presetsModule, type PresetsSection } from './presets.js';
@@ -93,7 +94,9 @@ export const builtinChannels = new ChannelRegistry(
  * G9), each off unless its section is in the file: the ACP server (`acpServer`; editors and t3code
  * reach a session through `aio acp`, the command it adds to the CLI) and the AG-UI endpoint (`agUi`;
  * web UIs, over HTTP and SSE). Then the executors (`executors`, off unless its section is in the
- * file): the listener remote harnesses' machines connect to, their enrollment and `aio executor`.
+ * file): the listener remote harnesses' machines connect to, their enrollment and `aio executor`,
+ * and with `executors.local` this machine's own executor (`aio-exec`, found as `aio exec` finds it),
+ * through which a session created on `local` opens in a new herdr tab.
  * Then the agent mailbox (`mailbox`, no section: its settings are the `mailbox` channel entry's,
  * implicit unless written): it places letters, picks the one reply at the end of a letter's turn and
  * serves `aio mail` (docs/design/agent-mailbox).
@@ -106,7 +109,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModule, mailboxModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },

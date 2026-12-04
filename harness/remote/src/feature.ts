@@ -1,5 +1,6 @@
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { createConnection } from 'node:net';
+import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
   encodeFrame,
@@ -23,6 +24,7 @@ import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
+import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
 /*
@@ -58,18 +60,33 @@ import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 export { EXECUTORS_MODULE_ID } from './host.js';
 export const DEFAULT_EXECUTORS_PORT = 7443;
 
+/** `executors.local.pane` as written: the local executor's `pane` section (session-placement §5.3). */
+export interface LocalPaneSection {
+  default?: 'pane' | 'headless';
+  server?: string;
+  startTimeoutMs?: number;
+}
+
 /** `executors` as written. */
 export interface ExecutorsSection {
   enabled?: boolean;
   listen?: { host?: string; port?: number };
   /** Put into invite links; default `http://<this host's name>:<port>`. */
   publicUrl?: string;
+  /**
+   * This machine as an executor (`local`, docs/design/session-placement §5.3): `true` (or an object)
+   * starts one `aio-exec` here over loopback, whose pane-only instances open sessions created on
+   * `local` in a new herdr tab, and which observes this machine's terminal agents. Off by default.
+   */
+  local?: boolean | { pane?: LocalPaneSection; observe?: boolean };
 }
 
 /** `executors` resolved. */
 export interface ExecutorsConfig {
   listen: { host: string; port: number };
   publicUrl?: string;
+  /** `executors.local` resolved: the child's directory, its pane-only instances and `pane` section. */
+  local?: LocalChildConfig;
 }
 
 const Keys = {
@@ -77,6 +94,29 @@ const Keys = {
   listen: Type.Optional(Type.Object({ host: Type.Optional(Type.String({ minLength: 1 })), port: Type.Optional(Type.Integer({ minimum: 0, maximum: 65535 })) }, { additionalProperties: false })),
   /** The URL invite links carry (`http(s)://host[:port][/prefix]`): this listener as executors reach it. */
   publicUrl: Type.Optional(Type.String({ pattern: '^https?://[^/?#]+(/[^?#]*)?$' })),
+  /** This machine as an executor (`local`): its herdr tabs, its terminal agents. Off by default. */
+  local: Type.Optional(
+    Type.Union([
+      Type.Boolean(),
+      Type.Object(
+        {
+          /** Default true: it also lists this machine's terminal agents a person started by hand (observe-only §8.4). */
+          observe: Type.Optional(Type.Boolean()),
+          pane: Type.Optional(
+            Type.Object(
+              {
+                default: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('headless')])),
+                server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+                startTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600_000 })),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ]),
+  ),
 };
 
 /** What `aio executor …` sends (`module.connect`'s `hello`). */
@@ -87,8 +127,8 @@ export type ExecutorCommand =
   | { op: 'revoke'; name: string }
   | { op: 'list' };
 
-/** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where. */
-export type MachineListEntry = MachineView & { live: boolean; kinds?: string[]; defaultCwd?: string };
+/** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where, and whether it opens herdr tabs. */
+export type MachineListEntry = MachineView & { live: boolean; kinds?: string[]; defaultCwd?: string; pane?: { state: string; default: 'pane' | 'headless' } };
 
 /** The approve card's button ids: `executors:<approve|reject>:<machineId>:<joinedAt>` (the join it shows). */
 export const EXECUTORS_ACTION_PREFIX = 'executors:';
@@ -136,7 +176,8 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         for (const k of ['listen', 'publicUrl'] as const) if (s[k] !== undefined) ctx.fail(`${ctx.where}.${k}: the host sets a tenant's executor listener (TN-3: tenant ${ctx.tenant.name} is not in tenants.local)`);
         ctx.fail(`${ctx.where}: a tenant's machines join the host's shared executor listener, which does not serve tenants yet (docs/design/tenants increment T2); until then only a tenant in tenants.local turns executors on`);
       }
-      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}) };
+      const local = s.local ? localChildConfig(s.local === true ? {} : s.local, ctx) : undefined;
+      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}) };
     },
   },
   cli: {
@@ -154,18 +195,110 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   setup: (kernel, cfg) => executorsInstance(kernel, cfg),
 };
 
-/** The module's instance; `listener` options for tests. */
-export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o: Partial<ListenerOptions> = {}) {
+/**
+ * The module with a way to start `aio-exec` on this machine (`executors.local`): the daemon gives it
+ * (its `aio exec` route finds the program); `executorsModule` alone starts no local executor.
+ */
+export function executorsModuleWith(local: LocalChildOptions): ModuleManifest<ExecutorsConfig> {
+  return { ...executorsModule, setup: (kernel, cfg) => executorsInstance(kernel, cfg, {}, local) };
+}
+
+/**
+ * `executors.local` resolved (session-placement §5.3): the child's directory (`<dataDir>/local-exec`)
+ * and one pane-only instance per Claude Code instance of the host's config (`ctx.harnesses`, the
+ * instances as resolved), of the same name, so the tab gets what the headless session of that name
+ * gets: its executable, config directory, settings, setting sources, plugins, extra directories,
+ * MCP servers, skills, extra arguments, `run`, profiles and `env` (a `null` kept: it unsets there
+ * too), paths made absolute. An `"env:NAME"` stays a reference (no value is written to the child's
+ * config); a variable it names that the daemon has only from its env file goes into the child's
+ * environment (`childEnv`). The older `harness` block's (or no block's) Claude Code instance is
+ * taken too, with the env-file keys its headless session gets (`ANTHROPIC_*`, `CLAUDE_*`, proxies).
+ * Codex comes with pane step 4.
+ */
+function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx: Parameters<NonNullable<ModuleManifest<ExecutorsConfig>['config']>['resolve']>[1]): LocalChildConfig {
+  const dataDir = ctx.valueAt('dataDir');
+  const dir = join(ctx.path(typeof dataDir === 'string' ? dataDir : join(homedir(), '.agents-io', 'aio')), 'local-exec');
+  const written = ctx.valueAt('harnesses') as Record<string, Record<string, unknown> | undefined> | undefined;
+  const instances: Record<string, Record<string, unknown>> = {};
+  const childEnv: Record<string, string> = {};
+  /** The daemon's own environment lacks it (it came from the env file): the child needs it to resolve the same value. */
+  const toChild = (name: string) => {
+    const v = ctx.env[name];
+    if (v !== undefined && process.env[name] !== v) childEnv[name] = v;
+  };
+  const refs = (v: unknown): void => {
+    if (typeof v === 'string') {
+      if (/^env:[A-Za-z_][A-Za-z0-9_]*$/.test(v)) toChild(v.slice(4));
+    } else if (Array.isArray(v)) v.forEach(refs);
+    else if (v && typeof v === 'object') Object.values(v).forEach(refs);
+  };
+  const str = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
+  const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.includes('/');
+  const paths = (v: unknown) => (Array.isArray(v) ? v.map((p) => (typeof p === 'string' ? ctx.path(p) : p)) : undefined);
+  const runOf = (run: unknown) => {
+    const r = run && typeof run === 'object' ? (run as Record<string, unknown>) : undefined;
+    return { ...(str(r?.model) ? { model: str(r!.model) } : {}), ...(str(r?.effort) ? { effort: str(r!.effort) } : {}) };
+  };
+  const pane = (e: Record<string, unknown>, exe: string | undefined): Record<string, unknown> => {
+    const run = runOf(e.run);
+    return {
+      use: 'claude-code',
+      mode: 'pane',
+      ...(exe ? { executable: pathish(exe) ? ctx.path(exe) : exe } : {}),
+      ...(Object.keys(run).length ? { run } : {}),
+      ...(e.profiles && typeof e.profiles === 'object' ? { profiles: e.profiles } : {}),
+    };
+  };
+  if (written) {
+    for (const [name, e] of Object.entries(written)) {
+      if (!e || e.use !== 'claude-code' || name.startsWith('observe-') || name.startsWith('@') || !ctx.harnesses.includes(name)) continue;
+      const out = pane(e, str(e.executable));
+      if (str(e.configDir)) out.configDir = ctx.path(str(e.configDir)!);
+      if (e.settings !== undefined) out.settings = typeof e.settings === 'string' ? ctx.path(e.settings) : e.settings;
+      for (const k of ['settingSources', 'mcpServers', 'skills', 'extraArgs'] as const) if (e[k] !== undefined) out[k] = e[k];
+      for (const k of ['plugins', 'additionalDirectories'] as const) if (paths(e[k])) out[k] = paths(e[k]);
+      if (e.env && typeof e.env === 'object') out.env = { ...(e.env as Record<string, string | null>) };
+      refs(out);
+      instances[name] = out;
+    }
+  } else if (ctx.harnesses.includes('claude-code')) {
+    // The older form (one instance per kind, named after it), or no block at all (Claude Code is the default kind).
+    const block = ctx.valueAt('harness') as Record<string, unknown> | undefined;
+    const sec = (block?.['claude-code'] ?? {}) as Record<string, unknown>;
+    instances['claude-code'] = pane(sec, str(sec.claudePath));
+    for (const k of Object.keys(ctx.env)) if (/^(ANTHROPIC_|CLAUDE_)/.test(k) || /^(HTTPS?_PROXY|NO_PROXY)$/.test(k)) toChild(k);
+  }
+  return { dir, instances, ...(s.pane ? { pane: { ...s.pane } } : {}), ...(s.observe === false ? { observe: false } : {}), ...(Object.keys(childEnv).length ? { childEnv } : {}) };
+}
+
+/** The module's instance; `listener` options for tests; `local`: how to start `aio-exec` here (`executors.local`). */
+export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o: Partial<ListenerOptions> = {}, localOptions?: LocalChildOptions) {
   let host: ExecutorHost | undefined;
   let listener: ExecutorListener | undefined;
   let url: string | undefined;
+  let local: LocalChild | undefined;
+  let localListen: { host: string; port: number } | undefined;
   const cards = new ApproveCards(kernel, () => host);
   /** Every approve, reject and revoke, whoever asked (CLI, console, card): the card shows the answer. */
   const act = (op: 'approve' | 'reject' | 'revoke', name: string, by: string): unknown => {
     if (!host) throw new EnrollError('unavailable', 'the executors module is not running');
     const before = host.machine(name);
     const waiting = before ? host.enroll.waitingJoin(before.machine_id) : undefined;
+    // `aio executor approve local` after a revoke: this machine's own executor (`executors.local`) is let in again, and started now when configured.
+    if (op === 'approve' && name === LOCAL_MACHINE_NAME && !waiting) {
+      const again = host.enroll.reenableLocal(name, hostname(), by);
+      if (again) {
+        const started = local && localListen ? local.start(host, localListen) : false;
+        return { ...again, local: started ? 'started' : cfg.local ? 'not_started' : 'off' };
+      }
+    }
     const r = op === 'approve' ? host.enroll.approve(name, by) : op === 'reject' ? host.enroll.reject(name, by) : host.revoke(name, by);
+    // Revoking this machine's own executor stops it now (it would only be refused); `approve local` starts it again.
+    if (op === 'revoke' && name === LOCAL_MACHINE_NAME && local && cfg.local && localOptions) {
+      const old = local;
+      local = new LocalChild(cfg.local, localOptions, (l, m) => kernel.log(l, m));
+      void old.stop().catch(() => {});
+    }
     if (waiting && op !== 'revoke') cards.answered(waiting, op === 'approve' ? `Approved by ${by}.` : `Rejected by ${by}; the same link works for the right machine.`);
     return r;
   };
@@ -197,6 +330,19 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       const named = host.enroll.list().find((m) => m.name === LOCAL_MACHINE_NAME && m.state !== 'revoked');
       if (named?.hostname && named.hostname !== hostname())
         kernel.log('warn', `executors: the machine named ${LOCAL_MACHINE_NAME} runs on ${named.hostname}, but ${LOCAL_MACHINE_NAME} is this host's own machine: placement shows its sessions and agents as this host's. Revoke it (aio executor revoke ${LOCAL_MACHINE_NAME}) and invite it under another name`);
+      // This machine as an executor (`executors.local`, session-placement §5.3): its herdr tabs, its terminal agents.
+      if (cfg.local) {
+        if (!localOptions) kernel.log('info', 'executors.local: this daemon cannot start aio-exec itself here, so this machine opens no herdr tabs');
+        else {
+          local = new LocalChild(cfg.local, localOptions, (l, m) => kernel.log(l, m));
+          localListen = { host: cfg.listen.host, port: a.port };
+          try {
+            local.start(host, localListen);
+          } catch (e) {
+            kernel.log('warn', `executors.local: the local executor did not start: ${(e as Error).message}`);
+          }
+        }
+      }
       // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
       const h = host;
       try {
@@ -208,6 +354,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     },
     stop: async () => {
       running.delete(kernel);
+      await local?.stop();
+      local = undefined;
       host?.stop();
       if (host) {
         host.publicUrl = undefined;
@@ -325,8 +473,9 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
 function listMachines(host: ExecutorHost): MachineListEntry[] {
   return host.enroll.list().map((m) => {
     const kinds = [...new Set(host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive').map((i) => i.kind))];
-    const defaultCwd = host.execInfo(m.machineId)?.defaultCwd;
-    return { ...m, live: host.isLive(m.machineId), ...(kinds.length ? { kinds } : {}), ...(defaultCwd !== undefined ? { defaultCwd } : {}) };
+    const info = host.execInfo(m.machineId);
+    const defaultCwd = info?.defaultCwd;
+    return { ...m, live: host.isLive(m.machineId), ...(kinds.length ? { kinds } : {}), ...(defaultCwd !== undefined ? { defaultCwd } : {}), ...(info?.pane ? { pane: { state: info.pane.state, default: info.pane.default } } : {}) };
   });
 }
 
@@ -356,6 +505,8 @@ export function placementMachines(host: ExecutorHost): PlacementMachine[] {
         ...(info?.defaultCwd !== undefined ? { defaultCwd: info.defaultCwd } : {}),
         ...(info?.features ? { features: [...info.features] } : {}),
         instances: driven.map((i) => ({ target: i.name, kind: i.kind })),
+        // Feature `session.pane`: it can open an agent in a new herdr tab (as its executor said at its last hello).
+        ...(info?.pane ? { pane: { mux: 'herdr', state: info.pane.state, ...(info.pane.servers ? { servers: [...info.pane.servers] } : {}), default: info.pane.default, kinds: [...info.pane.kinds] } } : {}),
         observed: observed.filter((e) => e.machineId === m.machineId).map(observedEntry),
       };
     });
@@ -422,13 +573,17 @@ function render(cmd: ExecutorCommand, v: unknown): string {
       return `${x.link}\n\nOn ${cmd.name}: aio exec join '${x.link}'\n${how}. The link is valid until ${new Date(x.expiresAt).toISOString()}${x.rejoin ? `; ${cmd.name} keeps its sessions` : ''}.\n`;
     }
     case 'approve': {
-      const x = v as { hostname?: string; address?: string };
+      const x = v as { hostname?: string; address?: string; local?: 'started' | 'not_started' | 'off' };
+      // This machine's own executor (`executors.local`), let in again after a revoke.
+      if (x.local === 'started') return `approved ${cmd.name} (this machine): its executor runs again\n`;
+      if (x.local === 'not_started') return `approved ${cmd.name} (this machine); its executor did not start (the daemon's log says why)\n`;
+      if (x.local === 'off') return `approved ${cmd.name} (this machine): its executor starts with executors.local in the config\n`;
       return `approved ${cmd.name}${x.hostname ? ` (${x.hostname}${x.address ? `, ${x.address}` : ''})` : ''}\n`;
     }
     case 'reject':
       return `rejected the join waiting as ${cmd.name}; the same link works for the right machine\n`;
     case 'revoke':
-      return `revoked ${cmd.name}: its link is closed and its token refused; to bring it back: aio executor invite ${cmd.name}\n`;
+      return `revoked ${cmd.name}: its link is closed and its token refused; to bring it back: aio executor ${cmd.name === LOCAL_MACHINE_NAME ? 'approve' : 'invite'} ${cmd.name}\n`;
     case 'list': {
       const rows = v as MachineListEntry[];
       if (!rows.length) return 'no machines: aio executor invite <name>\n';
@@ -440,7 +595,9 @@ function render(cmd: ExecutorCommand, v: unknown): string {
           const drives = m.kinds?.length ? `\t${m.kinds.join(',')}${m.defaultCwd !== undefined ? ` in ${m.defaultCwd}` : ''}` : '';
           // A join waits (a new machine, or a re-join of an approved one): say how to let it in.
           const waits = m.pendingSince !== undefined ? `\t(join waiting: aio executor approve ${m.name})` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${waits}`;
+          // Feature `session.pane`: `pane: herdr ready (default headless)`.
+          const pane = m.pane ? `\tpane: herdr ${m.pane.state.replace('_', ' ')} (default ${m.pane.default})` : '';
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${pane}${waits}`;
         })
         .join('\n')
         .concat('\n');

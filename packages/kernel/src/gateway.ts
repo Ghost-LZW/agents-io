@@ -372,9 +372,19 @@ interface PlacePlan {
   run: RunOverride;
   /** False: the machine's executor is too old to check the directory first. */
   checked: boolean;
-  /** Feature `session.pane`, when the create said `pane`: `pane` it runs in a new herdr tab; `skipped` it runs headless, and why. */
-  hosting?: { pane: true } | { pane: false; skipped?: { reason: string; message: string } };
+  /**
+   * Feature `session.pane`, when the create said `pane` or took its machine's `pane.default`
+   * (`defaulted`): `pane` it runs in a new herdr tab; `skipped` it runs headless, and why.
+   */
+  hosting?: ({ pane: true } | { pane: false; skipped?: { reason: string; message: string } }) & { defaulted?: true };
 }
+
+/**
+ * A place whose harness runs in this daemon's process: `local` on one of its own instances. A
+ * session created on `local` in a herdr tab runs on the local executor child's pane-only instance
+ * (`@local/<target>`, feature `session.pane`), as on any other machine.
+ */
+const inProcess = (p: PlaceRecord): boolean => p.machine === LOCAL_MACHINE && parsePlacedInstance(p.instance) === undefined;
 
 /** The instance (or another machine's target) an `instance:` name chose (`RunOverride.named`). */
 /** A create's refusals that may pass later (the machine away or late, the executors module down, herdr not running there): not kept against its `opId` (PL-5). */
@@ -4961,7 +4971,7 @@ ${a.summary}` }],
     const agentKind = agent ? this.agentKind(agent) : undefined;
     const own = { ...(agent?.model !== undefined ? { model: agent.model } : {}), ...(agent?.effort !== undefined ? { effort: agent.effort } : {}) };
     const ownFor = (kind: string | undefined) => (kind !== undefined && kind === agentKind ? own : {});
-    if (!place || place.machine === LOCAL_MACHINE) {
+    if (!place || inProcess(place)) {
       if (set) return { run: agentRun(set.preset, set.inst), kind: set.inst.kind };
       // Created where the agent runs anyway: its own plan, as before.
       if (named === undefined && (!place || place.instance === agent?.harness)) return undefined;
@@ -5552,7 +5562,7 @@ ${a.summary}` }],
     };
     const elsewhere = (instance: string): string | undefined => (this.runsElsewhere(instance) ? (this.placeFor(key, instance)?.machine ?? 'another machine') : undefined);
     if (named !== undefined) {
-      if (place && place.machine !== LOCAL_MACHINE) {
+      if (place && !inProcess(place)) {
         if (!this.targetsOf(place.machine).some((t) => t.target === named))
           no(this.o.config.harnesses[named] ? 'machine_mismatch' : 'model_unknown', `instance:${named} is not an instance on ${place.machine}; session ${key} runs there and stays there`);
       } else if (!this.o.config.harnesses[named]) no('model_unknown', `no instance ${named} here`);
@@ -5561,7 +5571,7 @@ ${a.summary}` }],
     if (typeof o.preset === 'string' && place) {
       const p = this.namedRuns.get(o.preset)!;
       const inst = this.o.config.harnesses[p.harness];
-      if (place.machine === LOCAL_MACHINE) {
+      if (inProcess(place)) {
         if (elsewhere(p.harness) !== undefined) no('machine_mismatch', `preset ${o.preset} runs on ${elsewhere(p.harness)}; session ${key} runs here and stays here`);
       } else if (this.runsElsewhere(p.harness)) no('machine_mismatch', `preset ${o.preset} names a harness on another machine; session ${key} runs on ${place.machine} and stays there`);
       else if (inst && inst.kind !== place.kind && !this.targetsOf(place.machine).some((t) => t.kind === inst.kind))
@@ -6213,7 +6223,10 @@ ${a.summary}` }],
     const hostname = self ? (place?.hostname ?? osHostname()) : place?.hostname;
     let cwd: string | undefined;
     // A session created on another machine: the directory as that machine checked it (home shortened), else as sent.
-    if (place) cwd = (place.machine !== LOCAL_MACHINE ? this.placeRecord(sessionKey)?.shown : undefined) ?? place.cwd ?? row?.cwd;
+    if (place) {
+      const rec = this.placeRecord(sessionKey);
+      cwd = (rec && !inProcess(rec) ? rec.shown : undefined) ?? place.cwd ?? row?.cwd;
+    }
     else {
       const open = this.laneInfo.get(sessionKey)?.cwd;
       cwd = open !== undefined ? shortenHome(open) : ((taskRun ? undefined : this.chosenCwd(sessionKey)) ?? row?.cwd);
@@ -6225,13 +6238,21 @@ ${a.summary}` }],
     let nativeId = (observed ? row?.observeNative : undefined) ?? row?.natives[instance];
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
+    // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
+    // a session whose terminal UI `aio tui` holds now runs in a person's terminal.
+    const panePlaced = !observed && (row?.observe?.origin === 'pane' || (!taskRun && this.placeRecord(sessionKey)?.pane !== undefined));
+    const hosting: Placement['hosting'] = observed || this.takeovers.get(sessionKey)?.takeover.connected ? 'terminal' : panePlaced ? 'pane' : 'headless';
+    // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
+    // started is not shown (herdr may have given its id to another tab since).
+    const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
     return {
       machine: place?.machine ?? LOCAL_MACHINE,
       self,
       ...(hostname ? { hostname } : {}),
       ...(state !== undefined ? { state } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
-      ...(row?.pane ? { pane: row.pane } : {}),
+      ...(paneShown ? { pane: paneShown } : {}),
+      hosting,
       harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}) },
       ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
@@ -6337,6 +6358,8 @@ ${a.summary}` }],
       kinds: [...new Set([...all.map((i) => i.kind), ...(own?.kinds ?? [])])],
       ...(defaultCwd !== undefined ? { defaultCwd } : {}),
       instances: all,
+      // Feature `session.pane`: this machine opens herdr tabs through its local executor child (its pane-only instances).
+      ...(own?.pane && own.state === 'ready' ? { pane: own.pane } : {}),
       ...(own?.observed ? { observed: own.observed } : {}),
     };
     return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
@@ -6400,10 +6423,11 @@ ${a.summary}` }],
       const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content }, mode: 'queue' }, origin);
       input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
     }
-    // Feature `session.pane`: said only to a create that asked (N0). A pane start is answered once the
-    // terminal UI is up, waits at a startup screen, or failed (bounded); without a first message it starts with the first one.
+    // Feature `session.pane`: said only to a create that asked, or took its machine's default as a client that declares it (N0).
+    // A pane start is answered once the terminal UI is up, waits at a startup screen, or failed (bounded); without a first message it starts with the first one.
     let pane: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped'> = {};
-    if (args.pane !== undefined) {
+    const saysPane = plan ? plan.hosting !== undefined : args.pane !== undefined || (args.machine !== undefined && (args.declares ?? []).includes('session.pane'));
+    if (saysPane) {
       const inPane = plan ? plan.hosting?.pane === true : prior?.pane !== undefined;
       const skipped = plan?.hosting && !plan.hosting.pane ? plan.hosting.skipped : undefined;
       if (!inPane) pane = { hosting: 'headless', ...(skipped ? { paneSkipped: skipped } : {}) };
@@ -6522,12 +6546,27 @@ ${a.summary}` }],
       if (!('target' in u) || u.target !== args.harness)
         return refusal('launch_not_allowed', `agent ${agent.name}'s sessionParams.models does not grant the instance ${args.harness}${'target' in u ? ` (this create runs on ${u.target} without it)` : ''}; name instance:${args.harness} there`, { fields: ['harness'], harness: args.harness });
     }
+    // Feature `session.pane`: what the create asked (`pane`), else, from a client that declares `session.pane`
+    // and names the machine, that machine's `pane.default` (`headless` unless its owner set it; a default never fails a create).
+    let wantPane = args.pane;
+    let defaulted = false;
+    if (wantPane === undefined && args.machine !== undefined && (args.declares ?? []).includes('session.pane')) {
+      wantPane = m.pane?.default === 'pane';
+      defaulted = true;
+    }
+    // A caller that is not the owner only with the agent's `sessionParams.panes`.
+    const mayPane = owner || grant?.panes === true;
+    // On this machine a tab is opened by the local executor child's pane-only instance (never in this process).
+    const child = local ? this.modules.placementMachines().find((x) => x.name === LOCAL_MACHINE) : undefined;
     // The directory, on the machine that will run the harness.
     let checked = true;
     let paneRefused: { code: string; message: string; detail: Record<string, unknown> } | undefined;
     let localCwd: string | undefined;
     let remoteCwd: string | undefined;
     let cwdShown: string | undefined;
+    /** On this machine in a tab: the directory a lane would open in, which the local child checks and opens the tab in. */
+    let paneCwd: string | undefined;
+    const provider = this.modules.placementProvider();
     if (local) {
       if (args.cwd !== undefined) {
         if (owner) {
@@ -6541,12 +6580,26 @@ ${a.summary}` }],
         }
         cwdShown = shortenHome(localCwd!);
       }
+      if (wantPane !== undefined && wantPane !== false && mayPane && 'target' in harness && child?.state === 'ready' && (child.features ?? []).includes('pane') && provider?.query) {
+        const cwd = localCwd ?? (agent.configured ? (agent.cwd ?? agentInst?.cwd ?? c.cwd) : c.cwd);
+        try {
+          await provider.query(LOCAL_MACHINE, 'place.check', { cwd, target: harness.target, kind: harness.kind, pane: true });
+          paneCwd = cwd;
+        } catch (e) {
+          const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
+          const { cwd: _shown, ...detail } = err.detail ?? {};
+          // Only the tab cannot be had here: the session runs in this process as before (a refusal only for `"required"`).
+          paneRefused =
+            err.code === 'herdr_unavailable' || err.code === 'pane_unsupported'
+              ? { code: err.code, message: err.message, detail: { ...detail, machine } }
+              : { code: 'pane_unsupported', message: `this machine's local executor cannot open a tab for ${harness.target}: ${err.message}`, detail: { reason: 'local', machine } };
+        }
+      }
     } else {
       // No directory given on the agent's own machine: the one its instance names there (its `remoteCwd`, else the machine's default).
       remoteCwd = args.cwd ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined);
-      const provider = this.modules.placementProvider();
       // Feature `session.pane`: the same question asks that machine's executor whether its herdr can open a tab for that kind there.
-      const askPane = args.pane !== undefined && args.pane !== false && owner && (m.features ?? []).includes('pane') && 'target' in harness;
+      const askPane = wantPane !== undefined && wantPane !== false && mayPane && (m.features ?? []).includes('pane') && 'target' in harness;
       if ((m.features ?? []).includes('query') && provider?.query) {
         try {
           const v = await provider.query(machine, 'place.check', { ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}), ...(askPane ? { pane: true } : {}) });
@@ -6573,24 +6626,33 @@ ${a.summary}` }],
     if (model && !model.ok) return model;
     if (model?.ok && !model.ready) return refusal('model_unavailable', `${args.model} is not ready on ${machine}: ${model.why ?? 'unknown'}`, { model: args.model, machine, why: model.why ?? 'unknown' });
     // Feature `session.pane` (docs/design/session-placement §5.3): last, once everything else passed.
-    // `"required"` refuses what cannot host a pane; `true` runs headless and says why (`paneSkipped`).
+    // `"required"` refuses what cannot host a pane; `true` and a default run headless and say why (`paneSkipped`).
     let hosting: PlacePlan['hosting'];
-    if (args.pane === false) hosting = { pane: false };
-    else if (args.pane !== undefined) {
-      const required = args.pane === 'required';
+    if (wantPane === false) hosting = { pane: false, ...(defaulted ? { defaulted: true as const } : {}) };
+    else if (wantPane !== undefined) {
+      const required = wantPane === 'required';
       let no: { code: string; message: string; detail: Record<string, unknown> } | undefined;
-      if (!owner) no = { code: 'launch_not_allowed', message: 'only the owner opens a session in a herdr tab', detail: { fields: ['pane'], reason: 'not_allowed' } };
-      else if (local) no = { code: 'pane_unsupported', message: 'a pane on this machine comes with a later step', detail: { reason: 'local', machine } };
-      else if (!(m.features ?? []).includes('pane')) no = { code: 'pane_unsupported', message: `${machine}'s aio-exec cannot open panes; update it`, detail: { reason: 'executor_too_old', machine } };
+      if (!mayPane) no = { code: 'launch_not_allowed', message: `only the owner opens a session of agent ${agent.name} in a herdr tab (its sessionParams.panes is not set)`, detail: { fields: ['pane'], reason: 'not_allowed' } };
+      else if (local) {
+        if (!child) no = { code: 'pane_unsupported', message: "this machine opens no herdr tabs: its local executor does not run (executors.local: true in the config makes aio serve start it; aio executor list shows it)", detail: { reason: 'local', machine } };
+        else if (child.state !== 'ready') no = { code: 'pane_unsupported', message: "this machine's local executor is not connected", detail: { reason: 'local', machine } };
+        else if (!(child.features ?? []).includes('pane')) no = { code: 'pane_unsupported', message: "this machine's aio-exec cannot open panes; update it", detail: { reason: 'executor_too_old', machine } };
+        else if (paneRefused) no = paneRefused;
+        else if (paneCwd === undefined) no = { code: 'pane_unsupported', message: "this machine's local executor could not be asked whether herdr runs here", detail: { reason: 'local', machine } };
+      } else if (!(m.features ?? []).includes('pane')) no = { code: 'pane_unsupported', message: `${machine}'s aio-exec cannot open panes; update it`, detail: { reason: 'executor_too_old', machine } };
       else if (paneRefused) no = paneRefused;
       else if (!checked) no = { code: 'pane_unsupported', message: `${machine}'s executor could not be asked whether herdr runs there`, detail: { reason: 'executor_too_old', machine } };
       if (no && required) return refusal(no.code, no.message, no.detail);
-      hosting = no ? { pane: false, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true };
+      hosting = { ...(no ? { pane: false as const, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true as const }), ...(defaulted ? { defaulted: true as const } : {}) };
     }
     const paneLabel = (args.title ?? agent.name).slice(0, 40);
-    const place: PlaceRecord = local
-      ? { machine, instance: harness.target, kind: harness.kind }
-      : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
+    const place: PlaceRecord =
+      local && !(hosting?.pane && paneCwd !== undefined)
+        ? { machine, instance: harness.target, kind: harness.kind }
+        : local
+          ? // On this machine in a tab: the local child's pane-only instance of the same name, as on any other machine.
+            { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, cwd: paneCwd!, shown: shortenHome(paneCwd!), pane: { label: paneLabel } }
+          : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
     const run: RunOverride = {};
     if (model?.ok) {
       run.named = model.named;
@@ -6598,7 +6660,7 @@ ${a.summary}` }],
       if (model.model !== undefined) run.model = model.model;
     }
     if (args.effort !== undefined) run.effort = args.effort;
-    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined ? { cwdShown } : {}), run, checked, ...(hosting ? { hosting } : {}) };
+    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined || paneCwd !== undefined ? { cwdShown: cwdShown ?? shortenHome(paneCwd!) } : {}), run, checked, ...(hosting ? { hosting } : {}) };
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
@@ -6612,7 +6674,7 @@ ${a.summary}` }],
       this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
       if (Object.keys(run).length) this.records.setFlag(`run:${sessionKey}`, JSON.stringify(run));
       const p = this.placement(sessionKey);
-      const where = place.machine === LOCAL_MACHINE ? undefined : this.placeFor(sessionKey, place.instance);
+      const where = inProcess(place) ? undefined : this.placeFor(sessionKey, place.instance);
       this.hub.append(sessionKey, {
         ts: Date.now(),
         level: 'detail',
@@ -6686,22 +6748,32 @@ ${a.summary}` }],
    * machines; otherwise the flags are checked as `session.create` checks them, before the topic is
    * made, and the new topic's session is pinned there (`apply`, once the router made it).
    */
-  private async placeTopic(a: { agent: string; origin: Origin; flags: NewTopicFlags }): Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }> {
-    if (!(a.origin.principal?.labels ?? []).includes(OWNER_LABEL)) return { reply: 'Only the owner places a new topic (/new --on, --cwd, --harness, --model, --effort).' };
+  private async placeTopic(a: { agent: string; origin: Origin; flags: NewTopicFlags; title?: string }): Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }> {
+    if (!(a.origin.principal?.labels ?? []).includes(OWNER_LABEL)) return { reply: 'Only the owner places a new topic (/new --on, --cwd, --harness, --model, --effort, --pane).' };
     const f = a.flags;
     if (f.on === '') {
-      const lines = this.machines().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}`);
-      return { reply: ['Machines:', ...lines, '/new --on <machine> [--cwd <dir>] [--model <name>] [title] starts a topic there.'].join('\n'), listed: true };
+      // Feature `session.pane`: "pane: herdr" where a new herdr tab can open (its executor said so at its last hello).
+      const pane = (m: PlacementMachine) => (m.pane ? ` · pane: herdr${m.pane.state && m.pane.state !== 'ready' ? ` (${m.pane.state.replace('_', ' ')})` : ''}${m.pane.default === 'pane' ? ' by default' : ''}` : '');
+      const lines = this.machines().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}${pane(m)}`);
+      return { reply: ['Machines:', ...lines, '/new --on <machine> [--cwd <dir>] [--model <name>] [--pane | --headless] [title] starts a topic there.'].join('\n'), listed: true };
     }
     const agent = this.createAgent(a.agent);
     if (!agent.ok) return { reply: `Not started: ${agent.code}: ${agent.message}` };
-    const plan = await this.placePlan({ agent: a.agent, ...(f.on !== undefined ? { machine: f.on } : {}), ...(f.cwd !== undefined ? { cwd: f.cwd } : {}), ...(f.harness !== undefined ? { harness: f.harness } : {}), ...(f.model !== undefined ? { model: f.model } : {}), ...(f.effort !== undefined ? { effort: f.effort } : {}) }, a.origin, agent.agent);
+    // The chat path reads the pane's answer (it says it in its reply): a machine's `pane.default` applies to `--on` without a pane flag.
+    const plan = await this.placePlan(
+      { agent: a.agent, ...(f.on !== undefined ? { machine: f.on } : {}), ...(f.cwd !== undefined ? { cwd: f.cwd } : {}), ...(f.harness !== undefined ? { harness: f.harness } : {}), ...(f.model !== undefined ? { model: f.model } : {}), ...(f.effort !== undefined ? { effort: f.effort } : {}), ...(f.pane !== undefined ? { pane: f.pane } : {}), ...(a.title !== undefined ? { title: a.title } : {}), declares: ['session.pane'] },
+      a.origin,
+      agent.agent,
+    );
     if (!plan.ok) return { reply: `Not started: ${plan.code}: ${plan.message}` };
     return {
       apply: (sessionKey) => {
         this.applyPlace(sessionKey, plan, undefined, a.origin.principal?.id ?? 'local');
         const p = this.placement(sessionKey);
-        return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
+        const h = plan.hosting;
+        // Feature `session.pane`: the tab opens with the topic's first message (its initial prompt), or why it runs headless.
+        const pane = h?.pane ? ` · in a new herdr tab on ${p?.machine ?? 'its machine'} with your next message (read only from here: type in that tab)` : h && 'skipped' in h && h.skipped ? ` · headless (${h.skipped.message.replace(/; started headless$/, '')})` : '';
+        return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${pane}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
       },
     };
   }

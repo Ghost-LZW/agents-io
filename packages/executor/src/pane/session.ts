@@ -45,7 +45,9 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  * turn its initial prompt opens is the host's turn (its receipt). Turns typed in the pane are
  * `foreign` `o:` turns. herdr's `blocked` opens the choiceless request. When the process exits the
  * transcript is drained, an open turn ends `ambiguous process_exited`, and the session ends (the
- * binding's closing notice says so).
+ * binding's closing notice says so). A pane moved to another workspace gets a new pane id and keeps
+ * its terminal: herdr's `pane list` is asked for the tab's terminal id (every `moveMs`), and a new id
+ * is declared again (`session.bound` with the new `pane`, step 1b).
  * Nothing is ever typed into the pane after the launch line, and the pane is never closed.
  */
 
@@ -88,6 +90,8 @@ export interface PacePane {
   /** Transcript polls while a turn runs, and idle. */
   runningMs: number;
   idleMs: number;
+  /** How often the pane is looked up by its terminal id (a move). Default 4 s, herdr's own scan pace. */
+  moveMs: number;
 }
 
 export interface PaneDeps {
@@ -192,7 +196,7 @@ export class PaneHarness implements HarnessAdapter {
 }
 
 function paceOf(p: Partial<PacePane> | undefined): PacePane {
-  return { pollMs: 250, shellMs: 10_000, reportMs: 10_000, herdrMs: 1000, runningMs: 250, idleMs: 1000, ...p };
+  return { pollMs: 250, shellMs: 10_000, reportMs: 10_000, herdrMs: 1000, runningMs: 250, idleMs: 1000, moveMs: 4000, ...p };
 }
 
 /** `herdr w1:p3`, with the server when it is not the default. */
@@ -237,7 +241,9 @@ export class PaneSession implements HarnessSession {
   private blockedCount = 0;
   private declared = '';
   private reportedModel: string | undefined;
-  private readonly where: string;
+  /** The tab's pane id now: a move to another workspace gives it a new one (found again by its terminal id). */
+  private paneId: string;
+  private where: string;
   private readonly configDirs: string[];
   private readonly realCwd: string;
   /** Resolves when the start settles: up, at a startup screen, or gone before it was ready. */
@@ -249,6 +255,7 @@ export class PaneSession implements HarnessSession {
     this.settledP = new Promise((r) => (this.settle = r));
     void this.ended.then(() => this.settle('failed'));
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
+    this.paneId = o.tab.pane;
     this.where = paneWhere(o.server, o.tab.pane);
     let real = o.args.cwd;
     try {
@@ -260,7 +267,7 @@ export class PaneSession implements HarnessSession {
 
   /** The pane, in `ObservePane`'s shape. */
   pane(): { mux: 'herdr'; server: string; id: string } {
-    return { mux: 'herdr', server: this.o.server.name, id: this.o.tab.pane };
+    return { mux: 'herdr', server: this.o.server.name, id: this.paneId };
   }
 
   /** `started` once the terminal UI is up, `waiting` at a startup screen, `pending` before its launch (or while it starts). */
@@ -485,6 +492,7 @@ export class PaneSession implements HarnessSession {
     const { pace, deps } = this.o;
     const startedAt = Date.now();
     let lastHerdr = 0;
+    let lastMove = Date.now();
     // Step 6: ready when the registry names the uuid; a startup screen waits while the process lives.
     while (!this.closing && !this.done) {
       if (!this.isAlive()) {
@@ -495,7 +503,7 @@ export class PaneSession implements HarnessSession {
       let blocked = false;
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
-        blocked = (await deps.herdr.agentStatus(this.o.server, this.o.tab.pane)) === 'blocked';
+        blocked = (await deps.herdr.agentStatus(this.o.server, this.paneId)) === 'blocked';
       }
       if (!this.waiting && (blocked || Date.now() - startedAt >= deps.settings.startTimeoutMs)) {
         this.waiting = true;
@@ -529,9 +537,13 @@ export class PaneSession implements HarnessSession {
         break;
       }
       if (this.registry()?.status === 'idle') this.out(this.parser?.idle() ?? []);
+      if (Date.now() - lastMove >= pace.moveMs) {
+        lastMove = Date.now();
+        await this.followMove();
+      }
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
-        const status = await deps.herdr.agentStatus(this.o.server, this.o.tab.pane);
+        const status = await deps.herdr.agentStatus(this.o.server, this.paneId);
         if (status === 'blocked') {
           if (!this.blocked) this.openBlocked('Claude Code is waiting for an answer in its terminal', `Waiting for an answer in its terminal (${this.where}).`);
         } else if (status !== undefined) this.resolveBlocked();
@@ -539,6 +551,23 @@ export class PaneSession implements HarnessSession {
       await this.pause(this.parser?.turnOpen ? pace.runningMs : pace.idleMs);
     }
     this.finish();
+  }
+
+  /**
+   * A move (step 1b; observe-only §3.4's "pane moved" row): the tab's terminal under another pane id
+   * is the same pane, declared again with its new id (`session.bound`, so placement and every
+   * client follow it). A terminal herdr does not list (gone, or herdr answered nothing) changes
+   * nothing: the process decides when the session ends.
+   */
+  private async followMove(): Promise<void> {
+    const terminal = this.o.tab.terminal;
+    if (terminal === undefined) return;
+    const now = await this.o.deps.herdr.paneOfTerminal(this.o.server, terminal);
+    if (now === undefined || now === this.paneId) return;
+    this.o.deps.log?.('info', `pane ${this.where}: moved to ${now} (terminal ${terminal})`);
+    this.paneId = now;
+    this.where = paneWhere(this.o.server, now);
+    this.bound();
   }
 
   private drain(): void {

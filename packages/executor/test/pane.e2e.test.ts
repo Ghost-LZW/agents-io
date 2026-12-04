@@ -198,7 +198,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(h.lines![0]!.line).toMatch(/^ exec '.+' 'pane-launch' '--socket' '[^']+' l_[a-z2-7]{26}$/);
     expect(h.calls!.map((c) => c.filter((a) => !a.startsWith(' exec')).slice(0, 2).join(' '))).toEqual(expect.arrayContaining(['session list', 'tab create', 'pane process-info', 'pane run']));
     for (const c of h.calls!) {
-      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|tab create|pane process-info|pane run|agent list)$/);
+      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|tab create|pane process-info|pane run|agent list|pane list)$/);
       for (const f of ['--env', '--machine', '--remote', '--focus']) expect(c.filter((a) => !a.startsWith(' exec'))).not.toContain(f);
     }
 

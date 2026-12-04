@@ -2,9 +2,10 @@
 
 > Status: design (2026-12-05), revised after review. Increment 1 (§6 item 1, placement) is built:
 > see the as-built notes under §1.5. Increment 2 (§6 item 2, create with agents-io's own config)
-> is built: see the as-built notes under §2.6. Step 1a of §5 (a pane, read only, from the CLI) is
-> built: see the as-built notes under §5.6. Increment 5 (§7 item 5, run config) is built except
-> the remote reopen: see the as-built notes under §3.5. The rest is not implemented. Written against
+> is built: see the as-built notes under §2.6. Steps 1a and 1b of §5 (a pane, read only, from the
+> CLI; placement, the default, chat and `local`) are built: see the as-built notes under §5.6.
+> Increment 5 (§7 item 5, run config) is built except the remote reopen: see the as-built notes
+> under §3.5. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -1633,7 +1634,10 @@ someone's screen (§9).
   is `headless` unless the machine's owner set it. A client that did not declare `session.pane`, a
   create without `machine`, and a `KernelContext` call without `pane` get headless and an answer
   without the new fields (N0: such a client is never given a read-only session or fields it did not
-  declare). A default never fails a create.
+  declare). A default never fails a create. *Amended in step 1b:* a client declares it per create
+  (`session.create.declares: ["session.pane"]`), and a `KernelContext.sessions.create` call that
+  declares it takes the machine's default too (a plugin that reads the answer); one that does not
+  stays headless as above.
 - The answer gains `hosting` and, when a pane was asked for or defaulted, `paneStart { state:
   "started" | "waiting" | "pending" | "failed", error? }` or `paneSkipped`; the pane itself is
   `placement.pane`. `waiting`: started, at a startup screen the person answers in the tab (§5.2
@@ -1925,6 +1929,109 @@ differences and the choices the design left open:
   ends `in herdr w1:p3 (new tab)`, `in a new herdr tab with the first message`, or `headless (<why>)`;
   `waiting` prints a line on stderr and follows the turn; `failed` exits 70 after the key; a daemon
   without `session.pane` (the answer has no `hosting`) is said on stderr.
+
+**As built (step 1b, 2026-12-05).** As above (docs/HOSTS.md §4.21 "第 1b 步"; INVARIANTS PL-9),
+with these differences and the choices the design left open:
+
+- **How a client declares `session.pane`.** Per create, not per connection: `session.create`
+  gains `declares: string[]`; `declares: ["session.pane"]` with a `machine` and no `pane` takes that
+  machine's `pane.default`. `aio new` and the chat `/new` always declare it; a `KernelContext` call
+  may (a plugin that reads the answer). A create without `machine` never takes a default (as
+  designed). The built-in default stays `headless` (the owner's ruling: opt-in until pane input).
+  A default `headless` answers `hosting: "headless"` with no `paneSkipped` and asks no herdr; a
+  default `pane` that cannot be had answers `paneSkipped` and never fails. `aio new` without a pane
+  flag does not print a plain `headless` (only a skipped default's reason).
+- **`machines[].pane`** comes from a new `ExecHello.pane { state, servers?, default, kinds }` (one
+  `session list` at each hello; `pane.default` read from the config file at each hello, so
+  `aio exec pane default` needs no restart, only a reconnect). It is not sent again when herdr
+  starts or stops (the `observed` frame does not carry it): `state` is as of the last hello, and a
+  create asks again (`place.check`), so a stale state never decides one. The host keeps it with the
+  machine's `exec_json`, only from an executor that lists the feature `pane`.
+- **`aio exec pane default pane|headless`** writes `pane.default` into that machine's executor config
+  (0600, every other key kept, through a temporary file renamed over it); without a value it prints
+  the current one. The local child's default is `executors.local.pane.default` in the host's config
+  (`aio serve` rewrites the child's config at every start); `aio exec pane default` reached through
+  the daemon's `aio exec` says so on stderr.
+- **`sessionParams.panes: boolean`** (absent: false), checked in the same `placePlan` as `machines`
+  and `models`: without it a non-owner's `pane: true` (and a default `pane`) is headless with
+  `paneSkipped.reason: "not_allowed"`, `"required"` is `launch_not_allowed`
+  (`detail.fields: ["pane"]`). It applies to host connections and to a plugin's
+  `KernelContext.sessions.create` under its own principal alike.
+- **`local` and the local child.** observe-only increment 2's local child was not built, so this
+  step builds the part a pane needs, opt-in: `executors.local: true | { pane?, observe? }` (the
+  `executors` section must be on: the child connects to its listener over loopback). At the
+  module's start the host makes the machine row `local` approved without an invite or a join
+  (`Enrollment.localMachine`; a `local` the owner revoked stays off until `aio executor approve
+  local`, which lets it in again and starts the child at once; `aio executor revoke local` stops a
+  running child at once), mints its token (a fresh one at each start, which a running child reads
+  at its next dial), writes the child's state and config under `<dataDir>/local-exec/` (0600), and
+  starts `aio-exec run` (found as `aio exec` finds it; the daemon's composition root passes it in,
+  `executorsModuleWith`; restarted after an exit with a delay doubling up to 60 s that starts over
+  after a run of a minute; stopped with the module). The child's stdin is a pipe from the daemon
+  (`AIO_EXEC_WITH_PARENT=stdin`, removed before any harness starts): `run` stops when it closes,
+  so a daemon killed with SIGKILL leaves no executor holding the state directory; a child that
+  finds the directory locked by another `aio-exec` (`LockError`) is not restarted, and the log
+  says which pid holds it. Its config has one **pane-only** instance per Claude Code instance of
+  the host's config as resolved (`harnesses`, the older `harness` block's `claude-code`, or none:
+  Claude Code is the default kind), of the same name (`mode: "pane"` on an executor instance
+  entry: listed with inventory mode `pane`, an `open` without `pane` is `pane_unsupported`
+  `reason: "pane_only"`, `place.check` answers it only with `pane: true`), carrying what the
+  headless session of that name gets: `executable`, `configDir`, `settings`, `settingSources`,
+  `plugins`, `additionalDirectories`, `mcpServers`, `skills`, `extraArgs` (paths made absolute),
+  `run`, `profiles` and `env`. An `env` value `null` is kept and unsets the variable there too (the
+  executor's instance `env` takes `null` from this step); an `"env:NAME"` stays a reference (no
+  value is written to the file), and a variable such a reference names that the daemon has only
+  from its env file (`.env.live`) is put into the child's environment; for the older block, the
+  env-file keys its headless session gets (`ANTHROPIC_*`, `CLAUDE_*`, proxies) likewise. The pane's
+  command line gives the terminal UI the instance's `settings` (`--settings`), `settingSources`
+  (`--setting-sources`), `plugins` (`--plugin-dir`) and `additionalDirectories` (`--add-dir`), as
+  the headless adapter passes them (none in the isolated posture; on every machine, not only
+  `local`); its `mcpServers`, `skills` and `extraArgs` are not given to it yet. Codex comes with
+  step 4. The
+  child observes this machine's terminal agents too unless `executors.local.observe` is false (the
+  §8.4 behaviour; its `/terminals` and the not-installed hint stay observe-only increment 2's).
+  A create on `local` that wants a pane asks the child's `place.check` with the directory a lane
+  would open in (the create's `cwd`, else the agent's, the instance's, the top-level `cwd`) and
+  runs on `@local/<instance>` (the same placed-adapter path as another machine; the session is
+  `machine: "local"`, `self: true`); without the child (not configured, `aio-exec` not installed,
+  not connected) `"required"` is `pane_unsupported` (`reason: "local"`) and `true` runs in the
+  daemon's process with `paneSkipped`. A create on `local` without a pane still runs in the
+  daemon's process. Because the child is opt-in, `aio serve` without `executors.local` behaves as
+  before (the owner may make it the default later, with observe-only increment 2).
+- **Chat.** `/new [--on <m>] [--pane | --pane-required | --headless] [title]` (owner's flags): the
+  reply says the topic's session opens in a new tab on that machine with the next message (the
+  tab opens at the first input, as for `aio new` without a message: §5.6 1a's "start: turn"), or
+  why it runs headless; the tab's label is the topic's title (else the agent's name). `/new --on` lists `pane: herdr` (with its state when not ready, `by default` when the
+  machine's default is `pane`). `/status`'s `Where:` line ends `· in herdr w1:p3 (started by
+  agents-io)`.
+- **`aio sessions`** ends the "where" column with `· pane herdr w1:p3` while the agent runs in that
+  tab, else `· pane (not running)` (before its first message, after it exited or did not start);
+  `/status` likewise `· in herdr w1:p3 (started by agents-io)` or `· in a herdr tab (not
+  running)`. `aio executor list` adds `pane: herdr ready (default headless)`.
+- **`placement.hosting`**: `pane` for a session created in a tab (its `place:` record) or whose
+  binding says `origin: "pane"`; `terminal` for an observed one and for one whose terminal UI
+  `aio tui` holds now; else `headless`. **`placement.pane`** of a pane-hosted session is said only
+  while its binding is live (its lane's harness session is open on this host, PL-1): the index's
+  pane of one that exited or never started is not shown, as herdr may have given that id to
+  another tab (step 1c's `session.placed` with `pane: null` makes the closed state durable). After
+  a host restart it shows again once the lane reopens. The `terminal` case of a pane session held
+  by another process is step 1c's.
+- **Moves by terminal id.** The pane session asks herdr `pane list` every 4 s (`moveMs`) for the
+  tab's terminal id (from `tab.done`); a new pane id is declared again with `session.bound` (new
+  `observe.pane`, `where`, `note`), which the index folds into `placement.pane`. It writes no
+  `session.placed` (the index reads the pane from `session.bound`, as observe-only 1c's moves do).
+  The journal keeps the first pane id (closing notices name it); a moved pane's later notices may
+  name the old id. `pane list` joins herdr's allowed verbs (read only).
+- **Not built in 1b** (open points): `/model`, `/clear` and `/resume` typed in the pane. Writing
+  `config.changed { by: "terminal" }` on a `/model` command line needs the `config.changed` event
+  of §3 (run config), which another increment is building, so it is left to that increment
+  (`modelId` already follows the transcript's main-thread model through `session.ready`). The pane
+  session reads only the transcript of the uuid it minted: after a `/clear` or a `/resume` in the
+  pane the new conversation's turns do not reach the host yet (following the registry's current id,
+  with the `continuity` notice, and the `/resume`-of-another-session close, need the registry
+  watch observe-only's binder has; with step 1c, which also starts again with `--resume <current
+  id>`). The observed list still hides the launched process instead of listing it bound with its
+  session key.
 
 ## 6. Proposed invariants (PL)
 

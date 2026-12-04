@@ -619,6 +619,11 @@ export class Lane {
     return this.adapter.id;
   }
 
+  /** Its harness session is open now (opened and not ended by itself): a pane-hosted session's binding is live. */
+  harnessOpen(): boolean {
+    return this.session !== undefined && !this.closed;
+  }
+
   /** OS PID of the live harness child process backing this lane, when available. */
   workerPid(): number | undefined {
     return this.session?.workerPid?.();

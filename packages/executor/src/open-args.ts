@@ -118,6 +118,8 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
     if (cmd.resume === undefined) return refuse(execError('observe_gone', `${cmd.harness} adopts a terminal agent a person started here: give its conversation id (resume) from the observed list`));
     return { ok: true, value: { instance: inst.value, args: { cwd: '/', run: runFor(cmd.run, inst.value), resume: cmd.resume } } };
   }
+  // A pane-only instance (session-placement §5.3): its terminal UI in a new herdr tab, never headless.
+  if (inst.value.mode === 'pane' && cmd.pane === undefined) return refuse(execError('pane_unsupported', `${cmd.harness} runs only in a new herdr tab on this machine (a pane-only instance): open it with pane`, { reason: 'pane_only' }));
   const cwd = resolveCwd(cmd.cwd, cfg);
   if (!cwd.ok) return cwd;
   const instance = inst.value;

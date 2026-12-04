@@ -3,7 +3,7 @@
 /stop [--clear] — stop the running turn (--clear also drops what is queued)
 /steer <text> — add to the running turn instead of queueing
 /answer <question-code> <answer> — answer a native Codex / Claude Code question
-/new [@agent] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [title] — a new topic (with @agent: talk to that agent from now on; --on alone lists the machines)
+/new [@agent] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--pane | --pane-required | --headless] [title] — a new topic (with @agent: talk to that agent from now on; --on alone lists the machines; --pane: its own terminal UI in a new herdr tab there)
 /topics, /switch <n> — list topics, go back to one
 /agent [name] — which agent this chat talks to; with a name, switch (new turns go to its current topic)
 /preset [name] — list the presets (harness, model, effort), or switch this session to one from the next turn (/preset default to undo)

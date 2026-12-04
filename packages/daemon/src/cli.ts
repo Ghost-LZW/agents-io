@@ -65,7 +65,8 @@ local ends (as the local principal)
                                                                        the first message's turn as input --wait does (--detach: returns at once);
                                                                        --pane: in a new herdr tab on that machine, the first message as its
                                                                        prompt, read only from here (else headless, saying why); --pane-required:
-                                                                       a tab or refused; 65 a refused value (its code first: machine_unknown,
+                                                                       a tab or refused; none: that machine's pane.default (aio exec
+                                                                       pane default there; headless unless set); 65 a refused value (its code first: machine_unknown,
                                                                        cwd_refused, harness_unavailable, model_unknown, herdr_unavailable, …),
                                                                        70 the tab did not start, 75 machine away, 69 no daemon or an older one,
                                                                        77 not allowed; a relative --cwd is this machine's)
@@ -801,7 +802,7 @@ async function newSession(a: CliArgs): Promise<number> {
     console.error(`aio new: --${paneFlags.join(' and --')} say different things; give one`);
     return 2;
   }
-  // Feature `session.pane`: none of them is the machine's default (headless until pane input lands).
+  // Feature `session.pane`: none of them is the machine's default (its `pane.default`; headless until pane input lands, or its owner sets it).
   const pane = a.values.pane ? true : a.values['pane-required'] ? ('required' as const) : a.values.headless ? false : undefined;
   const limit = str(a, 'timeout');
   const timeoutMs = limit !== undefined ? parseDuration(limit) : undefined;
@@ -820,12 +821,16 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
         ...(pane !== undefined ? { pane } : {}),
+        // This client prints the pane's answer: a machine's `pane.default` applies to a create that names it without a pane flag.
+        declares: ['session.pane'],
       });
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
       return await placeRefusal(client, e, 'new', pane !== undefined ? 'session.pane' : 'session.create.place');
     }
-    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(r.placement)}` : ''}${paneColumn(r)}`);
+    // The pane is said once, by the pane column (the placement column says it for `aio sessions`).
+    const { hosting: _hosting, ...where } = r.placement ?? ({} as NonNullable<SessionCreateAnswer['placement']>);
+    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(where)}` : ''}${paneColumn(r, pane === undefined)}`);
     if (!r.checked) console.error(`not checked: ${r.placement?.machine ?? 'that machine'}'s executor is older; a refused directory ends the first turn instead`);
     if (pane !== undefined && r.hosting === undefined) console.error('this daemon is older: it has no session.pane, so the session runs headless');
     if (r.paneStart?.state === 'failed') {
@@ -871,15 +876,17 @@ function paneText(p: { server?: string; id: string } | undefined): string {
 
 /**
  * What `aio new` adds to the placement line (feature `session.pane`): `in herdr w1:p3 (new tab)`, or
- * `headless (herdr is not running on box-c)` when a pane was asked for and could not be had.
+ * `headless (herdr is not running on box-c)` when a pane was asked for (or the machine's default
+ * wanted one) and could not be had. `quiet`: no pane flag was given, so a plain `headless` (the
+ * machine's default) is not said.
  */
-export function paneColumn(r: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped' | 'placement'>): string {
+export function paneColumn(r: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped' | 'placement'>, quiet = false): string {
   if (r.hosting === 'pane') {
     const p = r.paneStart?.pane ?? r.placement?.pane;
     if (r.paneStart?.state === 'pending') return '  in a new herdr tab with the first message';
     return p ? `  in ${paneText(p)} (new tab)` : '  in a new herdr tab';
   }
-  if (r.hosting === 'headless') return `  headless${r.paneSkipped ? ` (${r.paneSkipped.message.replace(/; started headless$/, '')})` : ''}`;
+  if (r.hosting === 'headless' && (r.paneSkipped || !quiet)) return `  headless${r.paneSkipped ? ` (${r.paneSkipped.message.replace(/; started headless$/, '')})` : ''}`;
   return '';
 }
 
