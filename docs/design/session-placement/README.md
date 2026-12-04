@@ -7,7 +7,15 @@
 > `SessionCaps`, it does not redo it), docs/design/host-executor (machines, the pin, the executor
 > config), docs/design/observe-only (observed sessions, panes, §10.5 `held_by_terminal`, §10.8
 > `resume_missing`) and docs/design/session-launch (`SessionLaunch`, `sessionParams`). The proposed
-> invariant group is **PL** (placement, §5).
+> invariant group is **PL** (placement, §6).
+> Revised 2026-12-05 for the owner's ruling on agents in panes: a session created with a place may
+> run its harness's own terminal UI in a new herdr tab that agents-io's executor opens on that
+> machine (§5, "Pane-hosted agents"); the herdr facts were read from the installed herdr 0.9.3
+> (`herdr api schema --json`, protocol 22, and its `--help`), field and method names only.
+> Revised again after a review of §5: a pane is the default for a create on a machine where herdr
+> answers (from §5.6 step 2), the launcher replaces the environment and is bound by its own report,
+> startup screens wait instead of failing, and the start, exit and restart paths never put a second
+> process on one native id.
 
 A display that is built around the agent needs four things from the io, in this order:
 
@@ -19,7 +27,10 @@ A display that is built around the agent needs four things from the io, in this 
 3. **read and change** a session's model and effort where the harness allows, with a capability flag
    where it does not;
 4. **the earlier sessions** of an agent, or of a directory on a machine, with titles and times, and a
-   way to open one (resume it, or read it), with history paging.
+   way to open one (resume it, or read it), with history paging;
+5. **an agent in a pane**: a session created with a place can run in a new herdr tab on that machine,
+   started by agents-io with the chosen model and a session id it knows, so the person sees and can
+   use the agent's own terminal while every client follows the same conversation (§5).
 
 Every item works standalone, from the terminal and from a chat, with zero config. A display gets the
 same frames (or, for its plugin, the same `KernelContext` calls, §2.2 "Plugins") and needs nothing else.
@@ -58,11 +69,13 @@ in a chat, only to an owner in a one-to-one chat (§4.3).
 | 2 | `session.create` | `session.create` frame; `models` frame; `SessionLaunch.machine` / `.model` / `.harness` / `.resume`; errors with `detail`; executor `q`/`qr` query frames; model source seam; `open.namedModel` | `aio new --on <m> --cwd <d> --model <name> "…"`; `aio models [--on <m>]`; `aio exec models set …` | `/new @agent --on <m> --cwd <d> --model <name> title`; `/model list` | a create dialog: where (computer, directory), with what (a model name), first message; a named error per field |
 | 3 | `session.config` | `session.config` / `session.config.set` frames; `control set_model` / `set_effort` implemented; `config.changed` event; `SessionCaps.modelSwitch` / `.effortSwitch` / `.efforts` | `aio model [name]`, `aio effort [level]` | `/model`, `/effort` (same validation, same event) | a model and effort picker that is shown only where it works and says when a change applies |
 | 4 | `sessions.past` | `sessions.past`, `sessions.open` frames; `HarnessAdapter.pastSessions` / `readPast`; executor queries `past.list`, `past.read`, `held.check` | `aio sessions --past --on <m> --cwd <d>`; `aio open <n> [--view]` | `/past` (owner, one-to-one) with Resume and View buttons | an agent's or a directory's earlier sessions with titles and times, resumable or readable, paged back to the first turn |
+| 5 | `session.pane` | `session.create.pane` (`true` / `"required"` / `false`, default by machine); answer `hosting`, `paneStart`, `paneSkipped`; `placement.hosting`; `machines[].pane`; executor feature `pane` (`open.pane`, `ExecOpenValue.pane`, `place.check` with `pane`), pane-only instances on `local`; `session.bound.observe.origin`; errors `herdr_unavailable`, `pane_unsupported`, `pane_start_failed` | `aio new … --pane \| --pane-required \| --headless`; `aio exec pane default pane\|headless` | `/new … --pane \| --headless` | "open it in a tab on that machine": the harness's own terminal UI in a new herdr tab, on the chosen model, joined to its conversation by pane id |
 
-Order (§6): §1, then §2 with agents-io's own config as the model source, then the pluggable model
-source, then §3, then §4's listing, then §4's open. §1 needs the caps increment's `client.features`
-and `sessions --json`; §4's open needs observe-only §10.5 and §10.8; nothing else here waits on
-another design.
+Order (§7): §1, then §2 with agents-io's own config as the model source, then §5's read-only pane
+start, then the pluggable model source, then §3, then §4's listing, then §4's open, with §5's input
+and cards as observe-only increments 4 and 5 land. §1 needs the caps increment's `client.features`
+and `sessions --json`; §4's open needs observe-only §10.5 and §10.8; §5's input and cards need
+observe-only increments 4 and 5; nothing else here waits on another design.
 
 ## 1. Placement on every session (`session.placement`)
 
@@ -112,6 +125,7 @@ another design.
   "hostname": "box-a.example",        // what the machine said at join (host-executor §4.1); for a display's own join
   "state": "ready",                   // ready | away: the same function as caps.available (§1.2, "One source")
   "cwd": "~/src/app",                 // home shortened to `~` on every machine; absent: not known yet
+  "hosting": "pane",                  // headless | pane (agents-io started it in a herdr tab, §5) | terminal (started by hand, observed)
   "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },   // ObservePane shape; only when it lives in a pane
   "harness": { "kind": "claude-code", "instance": "@box-a/claude", "target": "claude" },  // target: the executor's instance
   "model": "fast",                    // the chosen name, as in session.config (§3.2); absent: the agent's own
@@ -132,6 +146,16 @@ another design.
   (`session.ready.model`, else `turn.started.run.model`, else `model.fallback.to`, else
   `permission.mode.model` for an observed agent); absent until it reported one. An observed agent
   has only `modelId` (its settings are the terminal's own).
+- **A pane's model comes from agents-io.** A pane-hosted session (§5) has `model`, `modelSource`,
+  `profile` and `effort` like a headless one: the name it was created with, resolved on its machine
+  and given to the terminal UI at its start, with an environment agents-io sets (§5.2). `modelId`
+  comes from its transcript (the last main-thread assistant line's model, `isSidechain` false). When a
+  person types `/model` in the pane, the transcript records that command and the session writes
+  `config.changed { model: "id:<id>", modelSource: "id", by: "terminal" }` (§5.2), so placement never
+  shows a name the pane no longer runs; a fallback model or a subagent's model is not a switch.
+- **`hosting`** says what runs the harness: `headless` (agents-io's adapter, no terminal), `pane`
+  (agents-io started the harness's own terminal UI in a herdr tab, §5), `terminal` (a person started
+  it by hand; `observed: true`). Absent on an older host: read `observed`.
 - **`machine`** is always a name. `self` and `hostname` let a display join its own notion of a
   computer to agents-io's without agents-io knowing the display.
 - **`cwd`** is never an absolute home path from another machine: the executor shortens it, as it does
@@ -148,7 +172,8 @@ another design.
 |---|---|---|---|---|
 | `machine`, `self`, `hostname`, `state` | `local`, true, `os.hostname()`, `ready` | the adapter's new optional `placeOf(sessionKey)` (§1.2.1): machine name and id from the pin, `hostname` from the machine row, `state` from `availability` | the same, through the observe adapter's `placeOf` (the adoption row has the machine) | `local`, true, `os.hostname()`, `state` from the local child's `availability` |
 | `cwd` | `laneInfo` cwd, else the launch's, else what `lane()` would choose (`gateway.ts:2006`) | the executor's answer: `ExecOpenValue.cwd` (new, shortened), else the launch's or `remoteCwd`, else `hello.defaults.cwd` | `session.bound.observe.cwd` (new, from `ExecObserved.cwd`) | the same |
-| `pane` | none for a headless harness; a TUI in a pane once observe-only §10.1 reports it | none (headless) | `session.bound.observe.pane` | the same |
+| `pane` | none for a headless harness; a TUI in a pane once observe-only §10.1 reports it; a pane-hosted session: `session.bound.observe.pane` from the local child's pane-only instance (§5.3) | none (headless); a pane-hosted session: `ExecOpenValue.pane`, then `session.bound.observe.pane` (§5.3) | `session.bound.observe.pane` | the same |
+| `hosting` | `headless`; `pane` for a pane-hosted session (`terminal` while a process another hand started holds its id, §5.2) | the same | `terminal` | `terminal`; `pane` for a pane-hosted session |
 | `harness` | `sessionRun` kind and instance | kind from the machine's inventory entry (`exec-wire.ts:279-294`), `target` from the launch | `claude-code` / `codex` from the inventory entry of the observe instance | the same, from the local child's inventory |
 | `model`, `modelSource`, `profile`, `effort` | `sessionRun` plus the session's chosen name (`KernelRunOverrides.named`, §2.3) | the same | none | none |
 | `modelId` | from the session's events | the same | the same | the same |
@@ -213,8 +238,10 @@ every rebind that changes one of its fields (a harness switch, a view turned int
     "kinds": ["claude-code", "codex"], "defaultCwd": "~",
     "observed": [ /* from the local observe child, same entry shape as below */ ] },
   { "name": "box-a", "self": false, "hostname": "box-a.example", "state": "away", "lastSeen": 1764900000000,
-    "kinds": ["claude-code"], "defaultCwd": "~", "features": ["query", "models", "past"],
+    "kinds": ["claude-code"], "defaultCwd": "~", "features": ["query", "models", "past", "pane"],
     "instances": [ { "target": "claude", "kind": "claude-code" } ],
+    "pane": { "mux": "herdr", "state": "ready", "servers": ["default"], "default": "pane",
+              "kinds": ["claude-code"] },   // §5.3; absent: this machine cannot host panes
     "observed": [ { "ref": "d_k3q…", "kind": "claude-code", "cwd": "~/src/app", "startedAt": 1764830000000,
                     "where": { "mux": "herdr", "server": "default", "pane": "w1:p1" },
                     "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },
@@ -223,7 +250,8 @@ every rebind that changes one of its fields (a harness switch, a view turned int
 ```
 
 - `observed[].pane` is the `ObservePane` shape, the join key with `placement.pane` (§1.2);
-  `where` stays as the executor sends it. `nativeId` (when bound) lets a display open the agent
+  `where` stays as the executor sends it. An agent agents-io started in a pane (§5) is listed bound,
+  with its `sessionKey`, never as a new hand-started agent. `nativeId` (when bound) lets a display open the agent
   (`sessions.open`, §4.2) before adoption; `modelId` is the model the agent last reported, when the
   executor read one (metadata, as OV-8 allows; never a title).
 - Answered by the kernel for `local` (its configured instances' kinds) and by a **placement
@@ -261,12 +289,14 @@ event (card tier, never logged) when the derived object differs, for example a h
 ### 1.3 CLI and chat
 
 - `aio sessions`: a "where" column before attention: `box-a:~/src/app claude-code fast/high`, or
-  `local:~/repo codex (preset deep)`, or `box-a:~/src/app claude (observed, herdr w1:p1)`. `--json`
+  `local:~/repo codex (preset deep)`, or `box-a:~/src/app claude (observed, herdr w1:p1)`, or
+  `box-a:~/src/app claude-code fast · pane herdr w1:p3` (pane-hosted, §5). `--json`
   (from the caps increment) prints `placement` as is.
 - `aio executor list` (`harness/remote/src/feature.ts:124-129`) gains the kinds, default cwd and
   `--json` (the `machines` value).
 - Chat: `/status` gets one line, `Where: box-a ~/src/app · claude-code (claude) · model fast (catalog, claude-code/default) · effort high`,
-  replacing the separate `cwd` line (`gateway.ts:4769`); an observed one adds `· pane herdr w1:p1`.
+  replacing the separate `cwd` line (`gateway.ts:4769`); an observed one adds `· pane herdr w1:p1`,
+  a pane-hosted one `· in herdr w1:p3 (started by agents-io)`.
 
 ### 1.4 Tests
 
@@ -340,6 +370,9 @@ ephemeral `session.placement` event.
   "harness": "claude",              // optional: the machine's driven instance (executor target) to use
   "model": "fast",                  // optional: a model name (§2.3); "preset:deep", "instance:claude", "id:<model id>" also
   "effort": "high",                 // optional
+  "pane": true,                     // optional (feature `session.pane`, §5.3): true: in a new herdr tab there when it can,
+                                    //   else headless (paneSkipped); "required": a tab or refused; false: headless;
+                                    //   absent: the machine's default for a client that declared session.pane, else headless
   "title": "Fix the README",        // optional, ≤ 200 characters
   "sessionKey": "s:coder:readme",   // optional: else minted `s:<agent>:<12 base32>`
   "whenAway": "fail",               // fail (default) | queue
@@ -347,7 +380,10 @@ ephemeral `session.placement` event.
 // →
 { "v": 1, "type": "result", "id": "c1", "ok": true, "opId": "7d1e…", "value": {
     "sessionKey": "s:coder:readme", "created": true, "checked": true,
-    "placement": { /* §1.2, before the harness opened: modelId absent */ },
+    "placement": { /* §1.2, modelId absent; a pane-hosted one has placement.pane { mux, server, id } */ },
+    "hosting": "pane",                 // headless | pane (§5.3); only for a client that declared session.pane
+    "paneStart": { "state": "started" },   // started | waiting | pending | failed (+ error); when a pane was asked for or
+                                           //   defaulted; or "paneSkipped": { "reason", "message" } when it ran headless
     "input": { "inputId": "in_…", "disposition": "new_turn" } } }
 ```
 
@@ -363,13 +399,20 @@ ephemeral `session.placement` event.
      not there or of another kind). `machine: "local"` with an agent whose instance is remote uses
      the host's first configured in-process instance of that kind (config order) and says so in
      `placement.harness`; none: `harness_unavailable`;
+     **hosting** (§5.3): `pane_unsupported` (`detail.reason: "executor_too_old"`) when the machine's
+     executor does not list the feature `pane`, or (`detail.reason: "kind"`, `detail.kind`) when that
+     kind or instance cannot run in a pane there; these refuse only `pane: "required"`: `pane: true`
+     and a machine default of `pane` fall back to headless with `paneSkipped` in the answer (a default
+     never fails a create);
   4. cwd and model, checked **on the machine that will run the harness** (`place.check`, §2.3):
      `cwd_refused` (`detail.reason`: `outside_roots` | `missing` | `not_a_directory`, and the path as
      sent), `model_unknown` (no source knows the name; `detail.sources` lists which were asked),
      `model_unavailable` (known, not ready there: `detail.why` from the source, for example "not
      signed in" or "no claude-code on box-a"), `model_source_failed` (the resolver timed out, exited
      non-zero or printed something unparsable: `detail.source`, its one stderr line), so a display
-     can tell "not signed in" from "the resolver broke";
+     can tell "not signed in" from "the resolver broke"; when a pane is wanted, `place.check` also asks
+     the machine's herdr (§5.3): `herdr_unavailable` (`detail.reason`: `not_installed` |
+     `not_running` | `off` | `server_unknown`), a refusal for `"required"` and `paneSkipped` otherwise;
   5. key: `session_exists` when `sessionKey` is given and in use;
   6. then, in one transaction: for a `resume` (§4.2), the native id is looked up in `session_index`
      by `(machine_id, kind, native_id)`, and another key holding it refuses `native_in_use`
@@ -379,6 +422,13 @@ ephemeral `session.placement` event.
      §2.3 `named`), a `session.placed` event (§1.2.2), a `config.changed` event (§3.2), and the
      `session_index` row;
   7. the first input, if any, through the normal `input` path (admission, opId receipt).
+  8. a pane-hosted create opens its binding at once (the tab appears even without a first input)
+     and answers once the terminal UI is up, waits at a startup screen, or has failed (at most the
+     machine's start timeout, 30 s by default, plus 15 s for the tab and the shell): `paneStart.state`
+     `started`, `waiting` (the person answers a startup screen in the tab, §5.2 step 6), `failed`
+     with `paneStart.error` (`pane_start_failed`, §5.3), or `pending` for an unchecked create (below).
+     A failed start keeps the session (the values were checked; like a first open's `start_failed`);
+     its next input tries again in a new tab.
 
   **Unchecked creates.** Step 4 needs the machine to answer. It is skipped, and the answer says
   `"checked": false`, in two cases: `whenAway: "queue"` with the machine away (the session is pinned
@@ -395,7 +445,9 @@ ephemeral `session.placement` event.
   `KernelContext`) may name any machine, any cwd the machine's roots allow, any model the source
   lists. Host connections and channel callouts go through the agent's `sessionParams`
   (session-launch §5.2), extended with `machines: string[] | "*"` (absent: `machine` refused
-  `launch_not_allowed`) and `models: string[] | "*"` (absent: `"*"`). A backend key: `forbidden`.
+  `launch_not_allowed`) and `models: string[] | "*"` (absent: `"*"`), and `panes: boolean` (absent:
+  false: a host's create is headless, and `pane: "required"` is refused `launch_not_allowed`, §5.2).
+  A backend key: `forbidden`.
 - **Owner's cwd on the host machine.** The owner's own create on `local` checks only that the path,
   after `~` expansion and realpath, is an existing directory: the owner can start a harness there by
   hand anyway. Hosts stay inside `sessionParams.cwdRoots` (fail closed, unchanged).
@@ -436,9 +488,14 @@ replaced for this session only:
   instance on another machine is refused `machine_mismatch`. A name of another kind is §3.2's
   cross-kind switch. `wrapAdapter` of a placed session resolves `@<machine>/<target>` names through
   `ModulePlacement.adapterFor`, never through `agentHarness`.
+- **In a pane** (§5): the same per-session `@<machine>/<target>` remote adapter, whose `open` carries
+  `pane`; the executor runs the target's kind as its terminal UI in a new herdr tab and binds it as
+  a pane binding. On `local` it is the local child's pane-only instance that does so (§5.3, amending
+  observe-only §8.4), never the daemon in-process, so the host machine and another machine take one
+  path.
 
-`SessionLaunch` (`host.ts:156`) gains `machine?`, `harness?` (a target), `model?` (a name) and
-`resume?` (§4.2), so `session.prepare`, route callout answers and `inbound.redispatch` place sessions
+`SessionLaunch` (`host.ts:156`) gains `machine?`, `harness?` (a target), `model?` (a name), `pane?`
+(§5) and `resume?` (§4.2), so `session.prepare`, route callout answers and `inbound.redispatch` place sessions
 the same way and run the same checks (steps 1-6, including `native_in_use`); a host sees the feature
 `session.create` (and `session.launch` as today) in `host.hello`.
 
@@ -457,7 +514,7 @@ A bare name looks in the resolver first when one is configured for that machine,
 then instances. A collision is listed once with its `source`; the preset stays reachable as
 `preset:<name>`. A bare name nobody knows is `model_unknown` on the protocol (strict, so a misspelling
 is never sent to a harness); `/model <x>` in a chat keeps today's behaviour and reads it as `id:<x>`,
-saying so (§3.3). Both the lookup order and the strict/lenient split are open questions (§8): the same
+saying so (§3.3). Both the lookup order and the strict/lenient split are open questions (§9): the same
 input does different things in a display and in a chat until the owner decides.
 
 **The chosen name is kept beside the id.** `KernelRunOverrides` (`module.ts:670-675`, the `run:<key>`
@@ -570,7 +627,8 @@ resolver's `warn` lines reach the session as one `notice` (`model_warn`) at open
 
 - `EXEC_HOST_FRAMES` gains `q`, `EXEC_EXECUTOR_FRAMES` gains `qr` (`exec-wire.ts:659-661`). Ops and
   their features: `place.check` (feature `query`; cwd only without `models`), `models.list` and
-  `place.check` with `namedModel` (`models`), `past.list`, `past.read`, `held.check` (`past`, §4.2).
+  `place.check` with `namedModel` (`models`), `past.list`, `past.read`, `held.check` (`past`, §4.2),
+  `place.check` with `pane` (`pane`, §5.3).
   The executor lists them in `hello.exec.features`; the host never sends an op whose feature is
   missing: without `query` a create is unchecked (§2.2); without `models` a catalog name is
   `model_unavailable` "box-a's executor is too old to resolve model names; update it"; without
@@ -622,7 +680,8 @@ $ aio models --on box-a
 ```
 
 - `aio new [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <target>] [--model <name>]
-  [--effort <e>] [--title <t>] [--key <k>] [--queue-if-away] [--detach | --attach] [<first message…>]`:
+  [--effort <e>] [--pane | --pane-required | --headless] [--title <t>] [--key <k>] [--queue-if-away]
+  [--detach | --attach] [<first message…>]` (the pane flags: §5.4; none: the machine's default):
   creates, prints the key and the placement line (and "not checked: box-a's executor is older" when
   `checked: false`), then follows the first turn like `aio input --wait` (`--attach` stays attached,
   `--detach` returns at once). Exit codes: 65 for a refused value (with the code as the first word on
@@ -631,10 +690,11 @@ $ aio models --on box-a
 - `aio exec models set --list "<cmd>" --resolve "<cmd>"` / `aio exec models clear` on an executor
   machine (the executor's config; owner only).
 - Chat (`/new`, `packages/session/src/ingress.ts:882`): `/new @coder --on box-a --cwd ~/src/app
-  [--harness claude] --model fast Fix the README` starts a new topic of this conversation placed so
+  [--harness claude] --model fast [--pane | --headless] Fix the README` starts a new topic of this conversation placed so
   (the topic's session gets the launch; later topics inherit it, session-launch §5.5). The flags are
   the owner's (`Policy.control`); anyone else's flags are refused with one line. `/new --on` alone
-  lists the machines. The errors are the same codes, as one line each.
+  lists the machines (with "pane: herdr" on those that can host one, §5.4). The errors are the same
+  codes, as one line each.
 - Chat: `/model list [--on <m>]` lists the names (owner-commands module, `owner-commands.ts:33`).
 
 ### 2.5 Tests
@@ -694,6 +754,8 @@ $ aio models --on box-a
    cache, the argument allowlist, `HarnessOpenArgs.unsetEnv` / `launchArgs`, `modelLaunch` for Claude
    Code and Codex, `model_source_failed`, `reopen_needed` handling.
 
+`pane` on the frame, `SessionLaunch.pane` and its codes come with §5.6 step 1a, after step 1 here.
+
 ## 3. Reading and changing a session's model and effort (`session.config`)
 
 ### 3.1 Today
@@ -738,8 +800,9 @@ answer below carries them only inside `caps`):
 - `modelSwitch` describes switches to a name of the **same harness kind** only.
 - Derivation: `modelSwitch` from `switchModelMidSession` (true → `turn`; false and `resume` true →
   `reopen` once the reopen path below exists with model and effort in the adapter cache key, else
-  `none`, CL-1); observed sessions and a TUI takeover → `none`. `effortSwitch` from a new optional
-  `HarnessCaps.switchEffortMidSession` (Claude Code and Codex true; absent → `none`). `efforts` from a
+  `none`, CL-1); observed sessions, a TUI takeover and a pane-hosted session → `none` (a pane's
+  model is changed in its terminal until §5.6 step 4 types `/model` through the input path).
+  `effortSwitch` from a new optional `HarnessCaps.switchEffortMidSession` (Claude Code and Codex true; absent → `none`). `efforts` from a
   new static declaration `HarnessAdapter.efforts`. Remote: from the machine's inventory caps
   (`exec-wire.ts:291`), unknown → omitted (CL-1).
 
@@ -924,7 +987,7 @@ handling for remote, which need §2.6 step 2 for catalog names.
 - **Titles**: the harness's own title when it wrote one (`titleSource: "native"`), else the first
   line of the first user message, 80 characters (`"first_message"`); hosted: the topic's or session's
   title (`"topic"` / `"session"`), else the first input's first line. Titles are content: this amends
-  **OV-8** (proposed; owner to confirm, §8): the pushed `observed` list still carries no titles; a
+  **OV-8** (proposed; owner to confirm, §9): the pushed `observed` list still carries no titles; a
   title, or a page of a transcript, crosses the link only in a `qr` answer to a `past.list` or
   `past.read` the host sent for an owner, host or console reader, and is never written to the log or
   the index for a session that is not hosted.
@@ -1045,7 +1108,438 @@ $ aio open 2 --view           # read only
    / `past.read` and `session.history` falling through to the transcript, `KernelContext.sessions.open`,
    `aio open`, the chat buttons; Codex import after observe-only increment 3.
 
-## 5. Proposed invariants (PL)
+## 5. Pane-hosted agents (`session.pane`)
+
+**Ruling (owner, 2026-12-05).** Starting an agent in a herdr tab is agents-io's job, not a display's
+node's. A `session.create` with a place (machine, directory, model) means: agents-io's executor on
+that machine opens a **new** herdr tab, starts the harness's own terminal UI in it with the resolved
+model and a native session id the executor chose, and reports the pane in the session's placement.
+The pane's model comes from agents-io (§1.2, §2.3). A display's node starts only plain terminals (a
+narrow `terminal.start` of its own); it never starts an agent, and agents-io never starts a plain
+terminal. Without herdr on the machine the session runs headless, as today.
+
+So a pane is the **default** for a create that names a machine where herdr answers (§5.3
+"Default"); a caller opts out with `pane: false` (`--headless`), a machine's owner with
+`pane.default: "headless"`. One timing choice: until pane input lands (§5.6 step 2) a pane-hosted
+session is read only from clients while its terminal UI runs, which would make a create from the CLI
+or a chat worse than headless is today. So the default takes effect with step 2; in steps 1a-1c a
+pane is opt-in (`pane: true`, `--pane`). The owner may move it earlier (§9).
+
+The boundary is observe-only's: understanding the conversation (the transcript, menus, state, the
+steps of an input) is the executor's; the raw screen, the pane tree, the live terminal and a person's
+typing are the display's node's. agents-io reads herdr directly (OV-9) and creates nothing but the
+new tab: it never moves, resizes, splits, focuses or closes a tab or pane, its own included, and never
+gives herdr a command to run for it (#PL-9). Standalone: herdr plus agents-io on a machine is enough;
+nothing here needs a display.
+
+### 5.1 Today
+
+- `aio tui` (Claude Code takeover) runs the TUI on a host session in the caller's own terminal:
+  `--session-id <id>` for a new native session or `--resume <id>`, `--settings` (hooks), `--mcp-config`
+  (the bridge), `--model` (`harness/claude-code/src/takeover.ts:83-102`, `:98`), parent-session
+  markers unset (`:40-48`, `:100`); events from hooks (`tui.ts`); no interrupt, no model switch
+  (`tui.ts:48-61`). Local sessions only (§9).
+- Codex's TUI joins a thread on a shared app-server as one more client:
+  `codex --remote unix://… resume <thread>` (`nativeClient`, `harness/codex/src/harness.ts:556-568`).
+- The executor reads herdr itself, read only (`packages/executor/src/observe/herdr.ts`: `session
+  list`, `agent list`, `pane list`, `pane process-info`). `native-dispatch` sends text with `agent
+  prompt` or `pane run`, without a guard (`packages/native-dispatch/src/herdr.ts:62-78`). Observe-only
+  increments 1a-1c are built (the Claude transcript parser, adopted sessions with their pane, the
+  choiceless request on herdr `blocked`); its increment 4 (pane input) and 5 (cards, Esc) are design.
+- herdr 0.9.3 (protocol 22): `tab.create { cwd, env, label, workspace_id, focus }` answers `.tab` and
+  `.root_pane`; it takes no command: the root pane runs the person's shell, and `env` sets variables
+  for that shell. `pane run <pane> <command>` (CLI only, over `pane.send_input { text, keys }`) sends
+  a command line and Enter as one call and checks nothing about the pane. `agent.start { name, kind,
+  pane_id, args }` runs a kind's **canonical** executable (arguments after `--`) and requires the
+  pane's shell at its prompt, in the foreground, with no foreground command; it returns once herdr
+  detects the agent ready. `pane process-info` gives `shell_pid`, `foreground_process_group_id` and
+  `foreground_processes`. `agent.get` (`agent`, `agent_status`, `interactive_ready`, `launch_pending`,
+  `terminal_id`); `PaneInfo.terminal_id`; `pane.read`, `pane.send_text` (literal), `pane.send_keys`
+  (`esc`, `enter`, arrows); events `pane.exited`, `pane.closed`, `pane.moved` (socket only).
+- herdr puts `HERDR_PANE_ID`, `HERDR_TAB_ID` and `HERDR_WORKSPACE_ID` into every pane's
+  environment. A pane moved to another workspace gets a **new pane id** (`PaneMoveResult.previous_pane_id`).
+- `pane.report_agent_session { pane_id, source, agent, agent_session_id, agent_session_path?,
+  resume_argv?, … }`: `resume_argv` is a command herdr runs again after a herdr restart; reports carry
+  lifecycle authority per source (`seq`, `release_agent`, `clear_agent_authority`). herdr's own
+  Claude integration, when installed, reports the pane's `agent_session` itself.
+- A herdr restart or update ends the panes' processes unless herdr's live handoff is on. An error or
+  timeout from a write (`tab create`) does not prove that nothing was created.
+- Nothing starts an agent in a pane from a create; `placement.pane` is only an observed session's.
+
+### 5.2 Change: what a pane-hosted session is
+
+An ordinary host session of the chosen agent (its key, log, queue, policy, waits, placement, §2.2)
+whose executor binding is a **pane binding**: the harness's terminal UI runs in a herdr tab the
+executor opened, and the binding is the observe machinery (observe-only §2.2) bound to the id the
+executor chose and the process its launcher became, so nothing is guessed (OV-2). How it is driven:
+
+| What | How | From |
+|---|---|---|
+| Events | the transcript parser (`parse-claude.ts`, observe-only §4.3); turns typed in the pane are `foreign` `o:` turns of the same session; a host input's turn is matched by its receipt (observe-only §5.3 step 6), takes the host's turn id and answers the sender's route | step 1a |
+| Input | through herdr with the exact-box rule (observe-only §5.3): `pane read`, bracketed paste with `pane send-text`, Enter with `pane send-keys` only while the box holds exactly our text and no dialog shows, each step journaled before its bytes; never `agent prompt` (it submits without the check) | step 2 (observe-only increment 4) |
+| Approvals, questions | an on-screen menu is a `request.opened` card (observe-only §6), answered key by key, each after a fresh read that matches its fingerprint (OV-5); herdr `blocked` without a readable menu, or a startup screen (step 6 below), is the choiceless request ("answer in its terminal") | step 3 (increment 5); the choiceless request from step 1a (built in observe-only 1c) |
+| Stop | `interrupt` sends the harness's own interrupt key, `esc`, with `pane send-keys` after a screen read (observe-only §5.7); the turn ends by the transcript's own line | step 3 |
+| Model | given at start (`--model`, the resolved settings, §2.3); `modelId` from the transcript's main-thread assistant lines; a `/model` typed in the pane (its command line in the transcript) becomes `config.changed { by: "terminal" }` (§1.2) | at start: step 1a; `/model`: step 1b |
+
+**The command line is agents-io's** (HX-2: built on the executor from its own instance config and
+the session's resolved name, never sent by the host). Claude Code:
+`claude --session-id <uuid> [--model <id>] [--effort <e>] [--settings <file>] [--permission-mode <m>]
+[--disallowedTools …] [--append-system-prompt <the agent's instructions>] [<first message>]`, or
+`--resume <id>` to continue. The uuid is minted by the executor (v4) before the process starts, so
+the transcript path and the registry `sessionId` are known in advance. The resolved arguments pass
+the §2.3 allowlist (#PL-8); the posture flags are the ones the headless adapter derives from the same
+`open` fields **(check each flag on the interactive CLI)**; a field the TUI cannot take is left out
+and named in the session's `note`. No hooks, no bridge and no host MCP (MCP is refused over the
+link, `EXEC_REFUSED_FIELDS`). The instructions go by file where the interactive CLI takes one
+(`--append-system-prompt-file` **(check)**); the first message stays in argv, where `ps` and herdr
+`pane process-info` show it to users of that machine: accepted, it is conversation content on the
+machine that runs it, never a key or a setting (#PL-2 is about those).
+
+**The environment is agents-io's too.** The launcher does not keep the pane shell's environment
+(the person's rc files may set `ANTHROPIC_*`, `CLAUDE_CONFIG_DIR` or a proxy that would override the
+resolved model or account). It `exec`s the harness with the environment the headless adapter would
+get on that machine (the executor's base environment plus the resolved settings, §2.3), keeping from
+the pane only `TERM`, `COLORTERM`, `LANG`, `LC_*` and `HERDR_*`, with the parent-session markers
+unset as `takeover.ts` does.
+
+Codex (step 4): with an instance on a shared app-server (unix transport), the executor starts the
+thread itself (`thread/start` with cwd, model, effort: the id is known) and the tab runs
+`nativeClient`'s `codex --remote … resume <thread>`. The binding is then the ordinary driven Codex
+binding (events, `turn/start`, native approvals, `turn/interrupt`; `fidelity: "appserver"`), and the
+terminal UI is one more client of the thread **(check which client gets a server request for a turn
+started from the terminal UI; external-holder §10.1)**. A Codex instance without a shared app-server
+answers `pane_unsupported`.
+
+**Starting it** (on the executor, for an `open` with `pane`, §5.3):
+
+1. **Check.** herdr answers on this machine (`session list --json`), the server exists (`pane.server`,
+   default the default server), the instance's kind is in `pane.kinds`. Else `herdr_unavailable` or
+   `pane_unsupported`, nothing created (§5.3 says when that refuses and when it falls back to headless).
+2. **Tab.** Journal the step `tab` (fsync), then `herdr [--session <server>] tab create --cwd <the
+   checked cwd> --label <label> --no-focus [--workspace <id>]`, with its own timeout (10 s) and outside
+   the read-only scan client's 1 s / 2 s budget; journal `tab.done` with the tab, pane and terminal
+   ids. The label is the session's title (40 characters) else the agent's name. The workspace is the
+   one labelled `pane.workspace` when that is set and exists, else herdr's choice **(check which
+   workspace `tab.create` without one picks when no client is attached)**. Never `--env`, `--machine`
+   or `--remote`; never `--focus`. An error or a timeout from `tab create` may still have opened a
+   tab: no retry, `pane_start_failed` (`detail.step: "tab"`, "a tab may have opened on box-a; close
+   it if it is empty").
+3. **Shell.** Poll `pane process-info <pane>` (every 250 ms, up to 10 s) until the shell (`shell_pid`)
+   is the foreground process group with no other foreground process, as `agent.start` requires, so
+   the line is not typed while an rc file or a prompt framework still reads input. Timeout:
+   `pane_start_failed` (`detail.step: "tab"`, "the new tab's shell never reached its prompt").
+4. **Launch.** Mint the uuid and a launch id (single use, 60 s). Journal the step `launch` with the
+   uuid, pane, terminal id and launch id (fsync); from that record on the uuid is in the bindings'
+   exclusion set (observe-only §3.5), so the observe scan never offers the new process as a
+   hand-started agent and an `open` resuming that uuid is refused `native_in_use` by the executor.
+   Then `herdr pane run <pane> " exec '<node>' '<aio-exec>' pane-launch <launchId>"` (the leading space
+   keeps it out of a shell's history where `ignorespace` is on; `exec` replaces the shell, so the tab
+   ends when the agent ends and no plain shell is left behind). The launcher connects to the
+   executor's local socket (0600, in its state dir), presents the id, reports its pid, start time,
+   parent pid and `HERDR_PANE_ID`, receives the argv, the environment and the unset list, changes to
+   the cwd and `exec`s the harness (`exec` keeps the pid). So the pane's process is the harness, a
+   model's keys are only in its environment, and herdr, the shell line and the launcher's argv carry
+   only the id (#PL-2). A second use of the id is refused: a repeated line never starts a second
+   agent. If the launcher fails before its `exec` (socket gone, id expired or used), it prints the
+   reason in the tab and waits for Enter; the open ends `pane_start_failed` (`detail.step: "launch"`).
+   `agent.start` is not used: it runs only the kind's canonical executable (not the instance's) and
+   could take settings only through herdr.
+5. **Bind.** The executor accepts the launcher's report only when `HERDR_PANE_ID` is the root pane of
+   step 2 and the pid is that pane's `shell_pid` (the shell `exec`'d into the launcher). The binding is
+   then bound by explicit id before the harness starts: the transcript path from the uuid and cwd,
+   pane `{ mux: "herdr", server, id }`, owner key `pid:<pid>:<start>`, terminal id. herdr's agent
+   detection is not needed for this (the instance's own executable may be one herdr does not know).
+6. **Ready.** Poll (every 250 ms, up to `pane.startTimeoutMs`, 30 s) until the Claude registry file
+   for that pid has `sessionId == uuid`. herdr's `agent get` status is a hint only. The interactive
+   UI can stop at a **startup screen** that the headless `-p` path never shows (folder trust, the
+   bypass-permissions warning, a sign-in, first-run screens): when herdr reports `blocked`, or the pid
+   is alive at the timeout without its registry file, the binding stays `starting`, the choiceless
+   request opens ("answer it in its terminal, herdr w1:p3"), the open answers `paneStart.state:
+   "waiting"`, and nothing is launched again while that pid lives; once the person answers, the same
+   binding becomes ready on the same uuid. Only a process gone before it was ready is
+   `pane_start_failed` (`detail.step: "exited"`). The pane's `agent_session`, when herdr's own
+   integration reports one, is a cross-check (a different id: a notice; the binding keeps its id).
+   agents-io does **not** report to herdr (`report-agent-session`): a second source could take the
+   pane's lifecycle authority from herdr's own integration, whose `blocked` the choiceless request
+   relies on, and a report could carry a `resume_argv` (below). If reporting is ever added, it carries
+   no `resume_argv` and is sent again after a `/clear`.
+7. **Answer** `open` with `hosting: "pane"`, `pane`, `nativeId`, `cwd` and `paneStart`. A failure after
+   step 2 is `pane_start_failed` with `detail.step` (`tab` | `launch` | `exited`) and, when a tab
+   exists, `detail.pane`; the tab is left as it is (its output says why) and the message says "the
+   tab herdr w1:p3 stays open; close it when you have read it".
+
+**The first message** goes as the terminal UI's initial prompt (the positional `<first message>`
+above, rendered as observe-only §5.3 step 1, ≤ 16 KiB, handed to the launcher over the socket, never
+through herdr) **(check that an initial prompt is written as a typed user line)**. So in step 1a a
+create with a message works before pane input exists; its receipt maps the native turn to the host
+turn. The host asks for it with `pane.start: "turn"`: the executor opens the tab at `open` and starts
+the terminal UI at the first `startTurn`, with that turn's input.
+
+**Identity and restarts.** The pane is not the identity: a pane moved to another workspace gets a new
+id. A pane binding is keyed by its native id, owner key `pid:<pid>:<start>` and herdr `terminal_id`
+(journaled at `tab.done`); each scan looks up the pane's current id by terminal id, else by pid
+**(check that a move keeps `terminal_id`)**, and a move writes `session.placed` with the new pane,
+as observe-only §3.4's "pane moved" row does. The terminal UI is herdr's child, not the executor's: it
+outlives an executor or a daemon restart. A bound pane binding reopens from its cursor like an
+observed one (observe-only §4.6), found again by native id and owner key; the lane reopens on it. From
+the journal: `tab` without `tab.done` never opens a second tab (`pane_start_failed`, `detail.step:
+"tab"`, "a tab may have opened; close it if it is empty"); `launch` without a bound binding: the
+executor looks for the launcher's pid in that pane (by terminal id) and the uuid's registry file for
+one more start timeout, then runs the held check below, then answers `pane_start_failed`.
+
+**herdr restarts, and resumes by other hands.** A herdr restart or update ends the pane's process
+unless herdr's live handoff is on: the binding ends as on an exit (below). agents-io never gives
+herdr a `resume_argv`, but an installed herdr Claude integration may have reported one, and herdr may
+then restore the pane with `claude --resume <id>`, outside the launcher and without the resolved
+environment (so possibly on another model or account); a person may run the same by hand. So
+**before any new tab** (a start after an exit, an `open` that resumes the id) the executor runs the
+held check on the native id (observe-only §10.5). When a live process holds it, the executor binds to
+that process instead of starting a second one (observe-only §3.4 "Resume in another process"
+re-binds such a process on its own when the session has no live binding). A process agents-io did not
+launch makes the session's `hosting` `terminal` while it runs, with one notice "running in herdr
+w2:p1 without agents-io's settings (model, environment)"; after it exits, the next input starts a
+pane-hosted run again.
+
+**When the terminal UI exits** (the person typed `/exit`, closed the tab, herdr restarted, or it
+crashed): the transcript is drained and an open turn ends as observe-only §3.4 says; the binding
+closes ("the agent in herdr w1:p3 exited"); a `session.placed` with `pane: null` follows; the tab ends
+with it (its shell `exec`'d into the agent). The host session stays (this is the agent's session, not
+an observed child): `hosting` stays `pane` (how it next starts), `caps.readOnly` is false (the next
+input starts it), and no `session_ended` is written, so a wait on a turn ends with that turn and a
+wait for the session to finish is not ended by the exit. One notice: "your next message starts it
+again in a new tab". The next input runs the held check, then starts it with `--resume <current id>`
+(the id the registry last showed for that process, which after a `/clear` is not the minted uuid) and
+that input as the prompt, in a **new** tab (steps 1-7).
+
+**What the person does in the pane.** It is their terminal too; nothing they do is refused:
+
+- typing a message: a `foreign` `o:` turn of the same session, shown in every client like any turn;
+- typing while a host input waits (step 2): the exact-box rule refuses the paste (`agent_blocked`,
+  "someone is typing in the terminal"); for a pane-hosted session the lane keeps the input queued and
+  retries it at each `session.state idle` for up to 10 minutes (an observed session retries once,
+  observe-only §5.3), then rejects it with that reason;
+- answering a menu in the pane: its card resolves `by: harness`, and every client's card closes;
+- `esc`: the running turn ends `interrupted` from the transcript, whoever started it;
+- `/model`: Claude records the command in the transcript (a `<command-name>/model</command-name>`
+  line, then its output) **(check the exact lines)**; on that line, and only on it, the session writes
+  `config.changed { model: "id:<id>", modelSource: "id", by: "terminal" }` (§1.2). `modelId` follows
+  main-thread assistant lines only (`isSidechain` false), so a fallback model, a subagent's lines or
+  a plan mode's model never count as a switch;
+- `/clear`: a new native id in the same process, the same host session, a `continuity` notice
+  (observe-only §3.4); later resumes use the new id;
+- `/resume` of another conversation in the same process: when that id is another host session's
+  (`session_index`), this binding closes with a notice ("herdr w1:p3 now shows s:coder:…; this
+  session no longer follows it") and that conversation's turns are written into neither session;
+  otherwise it is treated as `/clear` (a `continuity` notice, the new id);
+- exiting or closing the tab: as above.
+
+agents-io sends bytes into the pane only for a host-dispatched input, a card answer or an interrupt,
+each after a fresh screen read (OV-4, OV-5, OV-10), and the one launch line of step 4 into the tab it
+just opened; it never mirrors the screen or passes keystrokes.
+
+**Who may.** Create with a pane: as `session.create` (§2.2); host connections need
+`sessionParams.panes: true` (else a host's create is headless, and `pane: "required"` is refused
+`launch_not_allowed`). Input to the session and answers to its cards: owners (`Policy.control`), as
+for observed sessions (`terminal_owner_only`, observe-only §5.5): it types into a terminal on
+someone's screen (§9).
+
+### 5.3 Wire, config and seams (additive)
+
+**Client** (feature `session.pane` in `client.features`):
+
+- `session.create.pane?: boolean | "required"` and `SessionLaunch.pane?` (§2.2). `true`: in a new
+  herdr tab when that machine can host one, else headless with `"paneSkipped": { "reason":
+  "not_running", "message": "herdr is not running on box-a" }` in the answer; `"required"`: in a new
+  herdr tab or refused (the codes below); `false`: headless.
+- **Default** (`pane` absent): for a create that names a `machine`, from a client that declared
+  `session.pane` (the CLI and the chat paths do), the machine's `pane.default`: `pane` acts as `true`,
+  `headless` as `false`. `pane.default` is `pane` from §5.6 step 2 on (the ruling); in steps 1a-1c it
+  is `headless` unless the machine's owner set it. A client that did not declare `session.pane`, a
+  create without `machine`, and a `KernelContext` call without `pane` get headless and an answer
+  without the new fields (N0: such a client is never given a read-only session or fields it did not
+  declare). A default never fails a create.
+- The answer gains `hosting` and, when a pane was asked for or defaulted, `paneStart { state:
+  "started" | "waiting" | "pending" | "failed", error? }` or `paneSkipped`; the pane itself is
+  `placement.pane`. `waiting`: started, at a startup screen the person answers in the tab (§5.2
+  step 6; the choiceless request is open). `pending`: an unchecked create (machine away with
+  `whenAway: "queue"`, or an executor without `query`): the tab opens when the first input starts it.
+  `failed`: `error` is the `pane_start_failed` error; the session is kept.
+- `placement.hosting` and `placement.pane` (§1.2); `machines[].pane`
+  `{ mux: "herdr", state: "ready" | "not_running" | "not_installed" | "off", servers, default, kinds }`
+  (§1.2.3), absent for a machine whose executor does not list `pane`.
+- `SessionCaps` of a pane-hosted session derive from its `session.bound.observe` (`input`, `answers`,
+  `interrupt` per step) and `modelSwitch: "none"` (§3.2). `readOnly` is true in steps 1a-1c while the
+  terminal UI runs (typed input is refused `read_only: "type in herdr w1:p3; input from here comes
+  next"`), and while it is `starting` at a startup screen ("answer the screen in herdr w1:p3 first");
+  false while no terminal UI runs (the next input starts it, §5.2).
+- `session.bound.observe` gains `origin?: "pane"` (agents-io started it in that pane; absent: started
+  by hand). Lane admission and the caps derivation read `session.bound.observe` for any session whose
+  binding declares it, not only the `observe` agent's (observe-only §11 "As built (1b)").
+- Codes, with `detail` (§2.2): `herdr_unavailable` (`detail.reason`: `not_installed` | `not_running`
+  | `off` | `server_unknown`; "herdr is not running on box-a; start it there, or drop --pane-required
+  to run headless"), `pane_unsupported` (`detail.reason`: `kind`, with `detail.kind`, "codex on box-a
+  has no shared app-server"; or `executor_too_old`, "box-a's aio-exec cannot open panes; update it"),
+  `pane_start_failed` (`detail.step`, `detail.pane?`). `herdr_unavailable` and `pane_unsupported`
+  refuse only `pane: "required"`; `true` and a default fall back to headless with `paneSkipped`
+  carrying the same reason. `pane_start_failed` is `paneStart.error`, not a refusal of the create.
+- `KernelContext.sessions.create` takes `pane` and answers the same.
+
+**Executor link** (feature `pane` in `hello.exec.features`, `packages/executor/src/bindings.ts:360`):
+
+- `open` gains a top-level `pane?: { server?: string; label?: string; start: "now" | "turn" }`
+  (`EXEC_OPEN_FIELDS`, `exec-wire.ts:621`, gains `pane`), sent only to a machine that lists `pane`.
+  `harness` names a driven or pane-only target (never an `observe-` instance); `resume` as for a
+  driven open, with OV-7's check (a native id a live terminal holds is `held_by_terminal`, except the
+  re-bind of §5.2 "resumes by other hands", which is the executor's own).
+- `ExecOpenValue` (`exec-wire.ts:587-593`) gains `hosting?`, `pane?` (`ObservePane`), `cwd?` (§1.2) and
+  `paneStart?`.
+- `startTurn` on a pane binding: the first turn of `start: "turn"`, and the first after the terminal
+  UI exited, start it with the input as its prompt (§5.2); while it is `starting`, `input_unavailable`
+  ("answer the screen in herdr w1:p3 first"); otherwise steps 1a-1c answer `input_unavailable` ("read
+  only: type in herdr w1:p3"), step 2 runs the pane procedure. `interrupt` and `respond` as
+  observe-only §5.7 and §6 (step 3).
+- `q` op `place.check` takes `pane: true` and answers `pane: { state, server }`, or
+  `herdr_unavailable`.
+- `ExecHello.pane?` and the `observed` frame's `pane?`: `{ state, servers, default, kinds }`, sent
+  again when herdr starts or stops (within one scan).
+- `EXEC_ERRORS` gains `herdr_unavailable`, `pane_unsupported`, `pane_start_failed` (not retryable).
+- Journal: the steps `tab`, `tab.done` (tab, pane, terminal id), `launch` (uuid, pane, terminal id,
+  launch id) under the open's `cid` (HX-5 extended to tabs: at most one tab per open).
+- The `observed` list shows a pane binding's process as bound, with its session key, never as a new
+  hand-started agent: the launcher's `exec` leaves no agents-io ancestor, so this is by native id,
+  in the exclusion set from the `launch` record on (§5.2 step 4, observe-only §3.5). The host writes
+  the native id into `session_index` when the open answers; nobody can name the uuid before that (it
+  is in no listing), and the executor refuses it meanwhile (`native_in_use`).
+
+**Pane-only instances** (the `local` machine). observe-only §8.4's local child runs `--observe-only`:
+no driven instances. It gains a third instance class, **pane-only**: an instance that accepts `open`
+only with `pane` (never headless; without herdr a create on `local` is headless in the daemon, as
+today) and is listed in the inventory with `pane: true`. `aio serve` gives the local child pane-only
+instances from the host's own Claude Code and Codex instances (`executable`, config dir; on the same
+machine, file 0600) and writes its `pane` section from the host config's `pane`. observe-only §8.4 is
+amended in the same PR.
+
+**Executor config** (every key optional; `observe.herdr` and `observe.herdrPath` apply, and
+`observe.herdr: "off"` turns panes off, reason `off`):
+
+```jsonc
+"pane": {
+  "default": "pane",          // pane | headless: what a create that does not say gets on this machine
+                              //   (§5.3 "Default"; until §5.6 step 2 the built-in default is headless)
+  "server": "default",        // the herdr server (session name) new tabs open in
+  "workspace": null,          // the label of a workspace to open tabs in, when one has it
+  "kinds": ["claude-code"],   // driven kinds that may run in a pane (default: every kind that can)
+  "startTimeoutMs": 30000
+}
+```
+
+`aio exec pane default pane|headless` sets the default (owner, on that machine).
+
+### 5.4 CLI and chat
+
+```text
+$ aio new --on box-a --cwd ~/src/app --model fast --pane "Fix the README"
+s:coder:k3q7xa2m4b1e  box-a:~/src/app  claude-code (claude)  fast  in herdr w1:p3 (new tab "Fix the README")
+… the first turn, as aio attach shows it …
+$ aio new --on box-c --pane "…"
+s:coder:p2m9xq4c7d1a  box-c:~  claude-code (claude)  headless (herdr is not running on box-c)
+$ aio new --on box-c --pane-required "…"
+aio: herdr_unavailable: herdr is not running on box-c. Start herdr there, or drop --pane-required to run headless
+```
+
+- `aio new … [--pane | --pane-required | --headless]`; none: the machine's default, and the placement
+  line says which it got and, when a pane was wanted, why it is headless. Exit 65 for
+  `herdr_unavailable` and `pane_unsupported` (only with `--pane-required`), 70 for `pane_start_failed`
+  (the session key is printed first; the next input tries again in a new tab). `waiting` prints
+  "waiting in herdr w1:p3: answer its startup screen there" and follows the first turn once it starts.
+- `aio sessions` "where" column `· pane herdr w1:p3` (§1.3); `aio attach` on it behaves as on an
+  observed session (typed input refused with the reason in steps 1a-1c; `/interrupt`, `/choose` from
+  step 3).
+- `aio executor list` shows `pane: herdr ready (default pane)` per machine; `aio exec pane default`.
+- Chat: `/new @coder --on box-a --cwd ~/src/app --model fast [--pane | --headless] Fix the README` (the
+  owner's flags); the reply names the pane ("started in a new tab on box-a: herdr w1:p3"), the
+  fallback ("herdr is not running on box-a; started headless") or the startup screen ("waiting in
+  herdr w1:p3: answer it there"); the session's turns are mirrored to the chat as for any session.
+  `/new --on` lists machines with "pane: herdr" where they can; `/status` shows `· in herdr w1:p3
+  (started by agents-io)`.
+
+### 5.5 Tests
+
+With a fake `herdr` binary (as observe-only §12's herdr row) and a fake terminal agent:
+
+- Create: `pane: "required"` with an executor without the feature (`pane_unsupported
+  executor_too_old`), herdr missing, not running, `off`, an unknown server; `pane_unsupported` (Codex
+  without a shared app-server); `pane: true` and the default `pane` with herdr down give headless and
+  `paneSkipped`; default headless; a client that did not declare `session.pane` gets headless and no
+  `hosting`, `paneStart` or `paneSkipped` even where the machine's default is `pane`; a create without
+  `machine` is headless; a host connection without `sessionParams.panes` gets headless, and
+  `"required"` is refused.
+- Executor: the argv sequence `session list`, `tab create --cwd --label --no-focus` on the configured
+  `--session`, `pane process-info` until the shell is in the foreground, `pane run` with only `exec`
+  and the launch id; never `--env`, `--machine`, `--remote`, `--focus`, `agent start`,
+  `report-agent-session`, and never `tab close`, `pane close`, `pane move`, `pane resize`, `pane
+  split`, `tab focus` (a spawn spy, #PL-9); a resolver key's value in the fake harness's environment
+  and in no herdr argv, journal record, frame or log line (#PL-2); a variable set in the pane's shell
+  (`ANTHROPIC_MODEL`, `CLAUDE_CONFIG_DIR`) absent from the harness's environment, `TERM` and
+  `HERDR_PANE_ID` kept; the launch id refused a second time; a launcher report from another pane or
+  another pid refused; a `tab create` that times out gives `pane_start_failed tab` and no second
+  `tab create`; a shell that never reaches its prompt gives `pane_start_failed tab`; a launcher that
+  fails before `exec` waits for Enter and gives `pane_start_failed launch`.
+- Start: a fake agent that shows a startup screen (herdr `blocked`, no registry file) at the timeout
+  gives `paneStart.state: "waiting"` and the choiceless request, no second launch while its pid lives,
+  and the binding becomes ready on the same uuid once the screen is answered; a process that exits
+  before ready gives `pane_start_failed exited`; an instance executable herdr does not recognise still
+  binds and becomes ready; an observe scan during the start window lists the new process bound, never
+  adoptable.
+- Session: a first message as the initial prompt is the host turn (receipt) and answers the sender's
+  route; a turn typed in the pane is a foreign `o:` turn; a `/model` command line writes
+  `config.changed by terminal`, a fallback or sidechain model line does not; `/clear` stays in the
+  session and the next start after an exit resumes the new id; `/resume` of another host session's id
+  closes the binding with its notice and writes neither session; an exit writes `session.placed
+  pane:null` and the next input opens a new tab with `--resume`; a `pane move` writes
+  `session.placed` with the new pane id and keeps the binding; the process is listed bound with its
+  session key, never as a new terminal agent.
+- Restarts: an executor restart after `tab` opens no second tab; one with a bound pane binding
+  reopens from its cursor with no duplicate rows; after an exit, a live `claude --resume <id>` started
+  by hand (or restored by herdr) is bound instead of a new tab, with `hosting: "terminal"` and its
+  notice, and no second process on that id.
+- Steps 2-3: observe-only §12's input, screen and card tests against a pane binding; a person typing
+  keeps a host input queued and retried for 10 minutes, then rejected with the reason.
+
+### 5.6 Increments
+
+- **Step 1a. A pane, read only, from the CLI** (after §2.6 step 1; uses observe-only 1a-1c, built): executor
+  feature `pane`, `open.pane`, the check, the tab (own timeout, no retry), the shell wait, the
+  launcher with its local socket and replaced environment, the bind from the launcher's report, the
+  ready check with `waiting` and the choiceless request, the `launch` journal record and the
+  exclusion, `ExecOpenValue.pane` / `.paneStart`, `session.bound.observe.origin`, the first message
+  as the initial prompt, `session.create.pane` (`true`, `"required"`, `false`; the default stays
+  headless), the three codes and `paneSkipped`, `aio new --pane | --pane-required | --headless`;
+  against a remote executor; Claude Code only; config-source model names, and catalog names once
+  §2.6 step 2 is in (the launcher carries the resolved environment). Done when, with herdr and
+  agents-io alone on a machine, `aio new --on <m> --cwd <d> --model <name> --pane "…"` opens one new
+  tab there running Claude Code on that model with the executor's session id, and its turns show in
+  `aio attach` on the host.
+- **Step 1b. Placement, chat and `local`**: `placement.hosting` and `.pane`, `machines[].pane`, the
+  `pane.default` key and `aio exec pane default` (applied to declared clients only), `/new --pane`,
+  `/status`, the `aio sessions` column, the local child's pane-only instances (with observe-only
+  §8.4's amendment), `/model`, `/clear` and `/resume` in the pane, moves by terminal id. Done when the
+  same create works on `local` and from a chat, and `aio sessions` shows the pane.
+- **Step 1c. Exit and restarts**: the exit path, the start again with `--resume <current id>` in a new tab,
+  the held check before any new tab and the re-bind to a process another hand started (with its
+  notice), herdr restarts, the executor-restart cases from the journal.
+- **Step 2. Input, and the default** (needs observe-only increment 4: `pane.ts` over herdr, `input.ts` with
+  the exact-box rule, receipts, step records): pane sessions declare `input: "pane"`; the queued
+  retry; `/to`. From here `pane.default` is `pane`: a create that names a machine where herdr answers
+  runs in a new tab there unless it says headless (for clients that declared `session.pane`, the CLI
+  and the chat paths).
+- **Step 3. Cards and stop** (needs observe-only increment 5: `screen.ts`, `respond`, `esc`):
+  `answers: "screen"`, `interrupt: "keys"`; the Interrupt button and `/interrupt`.
+- **Step 4. Codex in a pane** (the shared app-server join; or the rollout parser after observe-only
+  increment 3) and a model switch by a `/model` typed through the input path
+  (`modelSwitch: "turn"` for pane sessions).
+
+## 6. Proposed invariants (PL)
 
 Added to docs/INVARIANTS.md with the increments that make them true:
 
@@ -1075,8 +1569,17 @@ Added to docs/INVARIANTS.md with the increments that make them true:
 - **PL-8** A resolver can only choose a model: its arguments pass through a closed per-adapter
   allowlist, so it never sets permissions, tools, MCP or the system prompt, and never weakens
   `RunSpec.profile` or an isolated posture.
+- **PL-9** agents-io starts an agent in a pane only by opening a new herdr tab on the machine that
+  runs it, at most once per open, for a create that asked for a pane or took that machine's pane
+  default, and only for a client that declared `session.pane` (or the CLI and chat paths); it never
+  moves, resizes, splits, focuses or closes a tab or pane, never starts a plain terminal, never gives
+  herdr a command to run (no `agent.start`, no `resume_argv`), never starts a second process on a
+  native id a live process holds, and sends keys only into a pane it bound (its own, or an adopted
+  observed one) under OV-4 and OV-5, plus the one launch line into the tab it just opened. A model's
+  settings and the harness's environment reach that harness only through the executor's local
+  launcher: never through herdr, a shell line or the launcher's arguments (PL-2).
 
-## 6. Increments, in order of what a display needs first
+## 7. Increments, in order of what a display needs first
 
 1. **Placement** (§1.5): `SessionInfo.placement` (flat model fields), `session.placed`, the index
    (with `profile`, `mode`; migration from pin, launch and `run:<key>`; kept across trimming),
@@ -1089,27 +1592,39 @@ Added to docs/INVARIANTS.md with the increments that make them true:
    `KernelRunOverrides.named`, executor `q`/`qr` with `query` and `place.check` for cwd (unchecked
    fallback), `models` (config source), `KernelContext.sessions.create` / `.models.list`, `aio new`,
    `aio models`, `/new` flags, `/model list`.
-3. **Model source** (§2.6 step 2): `ModuleManifest.models` on the host, the `models` section and
+3. **A pane, read only** (§5.6 steps 1a-1c, one PR each): 1a, executor feature `pane`, a new herdr
+   tab with the terminal UI on the chosen model and the executor's session id, launched with
+   agents-io's environment and bound from the launcher's report, startup screens as `waiting`; events
+   from the transcript; the first message as its initial prompt; `session.create.pane` (opt-in), the
+   codes, `aio new --pane`. 1b, `placement.hosting` / `.pane`, `machines[].pane`, `pane.default`,
+   `/new --pane`, `/status`, `local` through pane-only instances. 1c, exit, start again in a new tab,
+   the held check before any new tab, herdr and executor restarts. Then **input, and the pane
+   default** (§5.6 step 2) when observe-only increment 4 lands, and **cards and stop** (§5.6 step 3)
+   with its increment 5; Codex panes last (§5.6 step 4).
+4. **Model source** (§2.6 step 2): `ModuleManifest.models` on the host, the `models` section and
    `aio exec models set` on executors, `namedModel` on `open` / `startTurn`, the per-binding cache,
    the argument allowlist (#PL-8), the harness seam, `model_source_failed`, `reopen_needed`. From here
-   a display's catalog names work end to end.
-4. **Run config** (§3.5): `session.config` frames (with `mode`, `presets`), caps fields,
+   a display's catalog names work end to end (a pane's launcher carries the resolved settings).
+5. **Run config** (§3.5): `session.config` frames (with `mode`, `presets`), caps fields,
    `config.changed`, `control` and `runConfig.set` through one function, `model_other_harness` and
    `newContext`, `/model` `/effort` `/preset` `/plan` aligned, `aio model` `aio effort`; then the
    reopen path (local digest cache with model and effort for ACP; remote `place.check` `process`).
-5. **Past sessions, listing** (§4.5 steps 1-2), `KernelContext.sessions.past`.
-6. **Past sessions, opening** (§4.5 step 3): after observe-only §10.5 and §10.8; `native_in_use`
+6. **Past sessions, listing** (§4.5 steps 1-2), `KernelContext.sessions.past`.
+7. **Past sessions, opening** (§4.5 step 3): after observe-only §10.5 and §10.8; `native_in_use`
    (#PL-7), the held check with `held_unknown`, the import, `readPast` / `past.read` paging,
    `KernelContext.sessions.open`.
 
-Steps 4 and 5 do not depend on 3 (config-source names work without a resolver) and can go in
-parallel with it; step 4's remote reopen for catalog names needs 3. Each is one PR with its docs:
+Steps 3, 5 and 6 do not depend on 4 (config-source names work without a resolver) and can go in
+parallel with it; step 5's remote reopen for catalog names needs 4. Step 3 needs step 2 only; its
+input and cards follow observe-only's increments 4 and 5. Each is one PR with its docs:
 docs/HOSTS.md §4 (frames, the §4.5 changelog: the `control` answer change, `SessionLaunch` fields,
 `ClientResultFrame.error.detail`), the executor section (`q`/`qr`, features, `namedModel`,
-`ExecOpenValue.cwd`, `native_in_use`), docs/CHANNELS.md (`/new` flags, `/model list`, `/past`), the
-config reference (`models`, `sessionParams.machines` / `.models`), this page's status line.
+`ExecOpenValue.cwd`, `native_in_use`, the `pane` feature, `open.pane`, the pane errors),
+docs/CHANNELS.md (`/new` flags including `--pane`, `/model list`, `/past`), the config reference
+(`models`, `pane`, `sessionParams.machines` / `.models` / `.panes`), docs/INVARIANTS.md (PL-9 with
+step 3), observe-only §8.4 (pane-only instances, with §5.6 step 1b), this page's status line.
 
-## 7. Not adopted
+## 8. Not adopted
 
 - **Picking a machine or a model for the caller** ("first ready", failover, "where is this model
   ready" across machines): scheduling (PL-3). A display or a scheduler asks `models` per machine.
@@ -1120,8 +1635,20 @@ config reference (`models`, `sessionParams.machines` / `.models`), this page's s
 - **A live terminal stream of a pane**: the display's node (observe-only §9, OV-10); agents-io gives
   the pane id for the join.
 - **Rename and archive of sessions**: a title is set at create; renaming is a separate feature.
+- **Plain terminals from agents-io, agents from a display's node**: a plain terminal is the display's
+  node's (its narrow `terminal.start`); an agent in a pane is agents-io's (§5). Neither starts the
+  other's.
+- **Arranging or reusing tabs**: agents-io opens a new tab and leaves layout, focus and closing to the
+  person and the display; a restart after an exit opens another new tab rather than typing into the
+  old one (§5.2).
+- **herdr's `agent.start` and `agent prompt` for pane sessions**: `agent.start` runs only the kind's
+  canonical executable and could take a model's settings only through herdr; `agent prompt` submits
+  without the exact-box check (observe-only §5.2).
+- **Hooks for pane sessions** (as `aio tui` uses): they would need a per-launch settings file with an
+  endpoint on that machine; the transcript and screen cards serve hand-started and pane-hosted
+  agents alike. Revisit if screen cards prove too coarse for approvals.
 
-## 8. Open questions for the owner
+## 9. Open questions for the owner
 
 - **Owner's cwd on the host machine** (§2.2): any existing directory for an owner's own create
   (recommended, function first), or the agent's `sessionParams.cwdRoots` as for hosts.
@@ -1137,5 +1664,25 @@ config reference (`models`, `sessionParams.machines` / `.models`), this page's s
 - **A driven session's terminal view on another machine**: `tui.attach` answers only for local
   sessions today (`gateway.ts:4576-4600`); a display that wants the harness's own TUI of a remote
   session in a pane needs it run on that machine (an executor op, or the display's node running the
-  command `tui.attach` returns). Not designed here; once a TUI runs in a pane, observe-only §10.1
-  reports the pane and `placement.pane` shows it.
+  command `tui.attach` returns). §5 answers it for a session **created** in a pane (by the ruling:
+  agents-io's executor starts it, not the display's node); moving an existing headless session into a
+  pane (close the headless binding, start the terminal UI with `--resume` in a new tab) is not
+  designed yet.
+- **When the pane default starts** (§5.3): by the ruling, a create that names a machine where herdr
+  answers runs in a new tab there (a caller says `--headless`, a machine's owner `pane.default:
+  headless`). Recommended: the default takes effect with §5.6 step 2 (pane input), so that a create
+  from the CLI or a chat is never read only by default; the alternative is from step 1a, accepting
+  read-only sessions (typing only in the tab) until step 2.
+- **An explicit pane where herdr is down** (§5.3): `pane: true` / `--pane` falls back to headless and
+  says so (`paneSkipped`; recommended, as the ruling says "without herdr, headless"), and
+  `"required"` / `--pane-required` refuses; the alternative is that `--pane` refuses.
+- **The first message in argv** (§5.2): visible through `ps` and herdr `pane process-info` to users
+  of that machine while the terminal UI runs. Accepted as conversation content on the machine that
+  runs it (recommended); the alternative is to start without it and type it through pane input,
+  which needs §5.6 step 2.
+- **Who may type into a pane-hosted session** (§5.2): owners only, as for observed sessions
+  (recommended: it types into a terminal on someone's screen), or whoever the agent's policy lets
+  send input.
+- **After an exit** (§5.2): a new tab with `--resume` (recommended; the old tab ends with the agent,
+  since its shell `exec`'d into it), after the held check, binding a process that already holds the
+  id instead of starting a second one.
