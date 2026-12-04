@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionsPastAnswer",
+  "type": "object",
+  "required": [
+    "sessions"
+  ],
+  "properties": {
+    "sessions": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "machine",
+          "lastAt"
+        ],
+        "properties": {
+          "hosted": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "sessionKey",
+              "state"
+            ],
+            "properties": {
+              "sessionKey": {
+                "type": "string"
+              },
+              "agent": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          },
+          "native": {
+            "additionalProperties": true,
+            "type": "object",
+            "properties": {}
+          },
+          "machine": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "nativeId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "titleSource": {
+            "anyOf": [
+              {
+                "const": "topic",
+                "type": "string"
+              },
+              {
+                "const": "session",
+                "type": "string"
+              },
+              {
+                "const": "native",
+                "type": "string"
+              },
+              {
+                "const": "first_message",
+                "type": "string"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "number"
+          },
+          "lastAt": {
+            "type": "number"
+          },
+          "bytes": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "next": {
+      "type": "string"
+    },
+    "partial": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "machine",
+          "reason"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionCreateAnswer, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionCreateAnswer, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -19,6 +19,9 @@ import {
   canonical,
   capsColumn,
   modelLines,
+  pastPartialLine,
+  pastState,
+  pastWhen,
   placementColumn,
   consoleUrlPath,
   harnessModuleCommands,
@@ -81,6 +84,11 @@ local ends (as the local principal)
                                                                        effort_unknown, unsupported, …), 69 no daemon or an older one)
   aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is)
+  aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--limit n] [--before <cursor>] [--json]
+                                                                      (earlier sessions, newest first: the ones this daemon ran and the
+                                                                       harnesses' own on this machine, with titles and times; --under: the
+                                                                       directory's subdirectories too; the last line says how to page on;
+                                                                       65 a refused value (machine_unknown, no_agent), 69 an older daemon)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
 
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
@@ -228,6 +236,9 @@ export function parseCli(argv: string[]): CliArgs {
         machine: { type: 'string' },
         json: { type: 'boolean' },
         pane: { type: 'boolean' },
+        past: { type: 'boolean' },
+        under: { type: 'boolean' },
+        before: { type: 'string' },
         'pane-required': { type: 'boolean' },
         headless: { type: 'boolean' },
         purge: { type: 'boolean' },
@@ -938,6 +949,7 @@ async function tui(a: CliArgs): Promise<number> {
 }
 
 async function sessions(a: CliArgs): Promise<number> {
+  if (a.values.past) return pastSessions(a);
   const client = await LocalClient.connect(socketOf(a));
   const list = await client.sessions();
   client.close();
@@ -947,6 +959,67 @@ async function sessions(a: CliArgs): Promise<number> {
   }
   for (const s of list) console.log(sessionLine(s));
   return 0;
+}
+
+/**
+ * `aio sessions --past` (feature `sessions.past`): earlier sessions, newest first, one line each
+ * (`pastLines`); the last line says how to page on. `--json`: the answer as is.
+ */
+async function pastSessions(a: CliArgs): Promise<number> {
+  const on = str(a, 'on');
+  const limitText = str(a, 'limit');
+  const limit = limitText !== undefined ? Number(limitText) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) throw new ConfigError('--limit: a whole number from 1 to 100');
+  if (a.values.under && str(a, 'cwd') === undefined) throw new ConfigError('--under goes with --cwd');
+  const cwd = newCwd(str(a, 'cwd'), on);
+  const q: SessionsPastQuery = {
+    ...(on !== undefined ? { machine: on } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(a.values.under ? { under: true } : {}),
+    ...(str(a, 'agent') !== undefined ? { agent: str(a, 'agent')! } : {}),
+    ...(str(a, 'kind') !== undefined ? { kind: str(a, 'kind')! } : {}),
+    ...(str(a, 'before') !== undefined ? { before: str(a, 'before')! } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let r: SessionsPastAnswer;
+    try {
+      r = await client.sessionsPast(q);
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      return await placeRefusal(client, e, 'sessions --past', 'sessions.past');
+    }
+    if (a.values.json) {
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    for (const p of r.partial ?? []) console.error(pastPartialLine(p));
+    if (!r.sessions.length) console.error(q.before ? 'no more earlier sessions' : 'no earlier sessions');
+    for (const l of pastLines(r)) console.log(l);
+    if (r.next) {
+      const arg = (x: string) => (/^[\w@%+=:,./~-]+$/.test(x) ? x : `'${x.replace(/'/g, `'\\''`)}'`);
+      const again = ['sessions', '--past', ...(on !== undefined ? ['--on', on] : []), ...(cwd !== undefined ? ['--cwd', cwd] : []), ...(a.values.under ? ['--under'] : []), ...(q.agent !== undefined ? ['--agent', q.agent] : []), ...(q.kind !== undefined ? ['--kind', q.kind] : []), ...(limit !== undefined ? ['--limit', String(limit)] : [])];
+      console.log(`  (more: aio ${again.map(arg).join(' ')} --before ${r.next})`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * The lines of `aio sessions --past`: a header, then one per session: its number on this page,
+ * when it last changed, the agent, the harness kind, where (`machine:dir`), the title and what it is
+ * (`idle (hosted s:coder:k3q…)`, or `not hosted` for a harness's own session).
+ */
+export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): string[] {
+  if (!r.sessions.length) return [];
+  const rows = r.sessions.map((e, i) => [String(i + 1), pastWhen(e.lastAt, now), e.hosted?.agent ?? '–', e.kind ?? '–', `${e.machine}:${e.cwd ?? '?'}`, e.title ?? '–', pastState(e)]);
+  const head = ['#', 'when', 'agent', 'kind', 'where', 'title', 'state'];
+  const widths = head.map((h, c) => Math.max(h.length, ...rows.map((x) => x[c]!.length)));
+  const line = (cells: string[]) => `  ${cells.map((x, c) => (c === cells.length - 1 ? x : c === 0 ? x.padStart(widths[c]!) : x.padEnd(widths[c]!))).join('  ')}`;
+  return [line(head), ...rows.map(line)];
 }
 
 /**

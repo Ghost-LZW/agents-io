@@ -1038,6 +1038,16 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   `pane_unsupported` first on stderr). A tab that did not start exits 70 after the key (the session
   stays; the machine's message says whether the next message tries again or a new session is
   needed). The first message is text only. None of the three: headless, as before.
+- `aio sessions --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--limit n]
+  [--before <cursor>] [--json]` (feature `sessions.past`, docs/HOSTS.md §4.23): earlier sessions,
+  newest first, one line each (number, when, agent, kind, `machine:dir`, title, `idle (hosted
+  <key>)` or `not hosted`): the sessions this daemon ran (from the session index) and Claude Code's
+  and Codex's own sessions on this machine (from their session files: the start and end of each
+  listed file, never the conversation). A native session a hosted one is bound to is listed once.
+  The last line says how to page on (`--before c_…`); another machine's own sessions are not listed
+  yet (said on stderr). Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
+  (or one too old). In a chat, the owner's `/past` in a one-to-one chat lists them ten a page.
+  `KernelBackend` gains `sessionsPast` (`KernelContext.sessions.past`).
 - `aio model [<name> | default] [--new-context] [--session <key>]` and `aio effort [<level> |
   default] [--session <key>]` (feature `session.config`, docs/HOSTS.md §4.22): without a value, what
   the session's next turn runs and whether a change applies per turn, by reopening the harness on

@@ -195,6 +195,25 @@ const SessionConfigSetFields = {
 export const SessionConfigSet = Type.Object(SessionConfigSetFields);
 export type SessionConfigSet = Static<typeof SessionConfigSet>;
 
+/**
+ * What `sessions.past` asks (feature `sessions.past`, docs/HOSTS.md §4.23), all optional filters:
+ * `machine` (a name; absent: every machine), `cwd` (a directory there, `~` for the home; `under`:
+ * its subdirectories too), `agent` (its hosted sessions, and the native sessions of its harness
+ * kind in its directory on its machine), `kind` (a harness kind), `limit` (1-100, default 30) and
+ * `before` (the `next` of the page before).
+ */
+const SessionsPastFields = {
+  machine: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+  under: Type.Optional(Type.Boolean()),
+  agent: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  kind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  before: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+};
+export const SessionsPastQuery = Type.Object(SessionsPastFields);
+export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
+
 /** Client → server. Every request carries `id`; the server answers with a `result` frame of the same id. */
 export const ClientFrame = Type.Union([
   /** `opId`: honoured on `input` and `interrupt` commands (`OpId`). */
@@ -252,6 +271,18 @@ export const ClientFrame = Type.Union([
    * answers the kept answer.
    */
   Type.Object({ v: V, type: Type.Literal('session.config.set'), id: Type.String(), opId: OpId, sessionKey: Type.String({ minLength: 1 }), ...SessionConfigSetFields }),
+  /**
+   * Earlier sessions (feature `sessions.past`, docs/HOSTS.md §4.23; docs/design/session-placement
+   * §4.2): the sessions this daemon hosted (with their key, agent and state) and the harnesses' own
+   * sessions on this machine it never hosted (listed from their session files: titles and times,
+   * never a transcript), merged newest first, a native session a hosted one is bound to listed once
+   * (as hosted). Value: `SessionsPastAnswer`; `next` pages on (`before`). Another machine's native
+   * sessions are not listed yet (`partial`, `reason: "not_yet"`). Titles are conversation content:
+   * owner and host connections; another caller only the sessions it holds; a backend key
+   * `forbidden`. Errors: `machine_unknown` (`detail.machines`), `no_agent` (`detail.agents`),
+   * `invalid_frame` (`detail.before`: a cursor this daemon did not give; `detail.cwd`: not absolute).
+   */
+  Type.Object({ v: V, type: Type.Literal('sessions.past'), id: Type.String(), ...SessionsPastFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -590,6 +621,46 @@ export const ModelsAnswer = Type.Object({
 });
 export type ModelsAnswer = Static<typeof ModelsAnswer>;
 
+/**
+ * One earlier session (`SessionsPastAnswer.sessions`): `hosted` (a session of this daemon: its key,
+ * agent and state) or `native` (a harness's own session on that machine this daemon never hosted),
+ * where it ran (`machine`, `cwd` with the home as `~`, `kind`, its `nativeId` without the machine
+ * prefix), its `title` and where that came from (`topic`: the topic's; `session`: the title it was
+ * created with; `native`: the harness's own; `first_message`: the first line of its first
+ * message, 80 characters), when it began (`createdAt`, when known) and last changed (`lastAt`, the
+ * listing's order), and a native transcript's size (`bytes`).
+ */
+export const PastSession = Type.Object(
+  {
+    hosted: Type.Optional(Type.Object({ sessionKey: Type.String(), agent: Type.Optional(Type.String()), state: Type.String() }, { additionalProperties: true })),
+    native: Type.Optional(Type.Object({}, { additionalProperties: true })),
+    machine: Type.String(),
+    cwd: Type.Optional(Type.String()),
+    kind: Type.Optional(Type.String()),
+    nativeId: Type.Optional(Type.String()),
+    title: Type.Optional(Type.String()),
+    titleSource: Type.Optional(Type.Union([Type.Literal('topic'), Type.Literal('session'), Type.Literal('native'), Type.Literal('first_message')])),
+    createdAt: Type.Optional(Type.Number()),
+    lastAt: Type.Number(),
+    bytes: Type.Optional(Type.Number()),
+  },
+  { additionalProperties: true },
+);
+export type PastSession = Static<typeof PastSession>;
+
+/**
+ * `sessions.past`'s answer: one page, newest first; `next` (absent: no more) is the `before` of the
+ * next page; `partial` names each machine whose native sessions are left out of it and why
+ * (`not_yet`: another machine's, listed from a later version; `failed`: its harness's files could
+ * not be read, `message` says why; `not_allowed`: the caller may not read them), never guessed.
+ */
+export const SessionsPastAnswer = Type.Object({
+  sessions: Type.Array(PastSession),
+  next: Type.Optional(Type.String()),
+  partial: Type.Optional(Type.Array(Type.Object({ machine: Type.String(), reason: Type.String(), message: Type.Optional(Type.String()) }, { additionalProperties: true }))),
+});
+export type SessionsPastAnswer = Static<typeof SessionsPastAnswer>;
+
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
 export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
 export type RunConfigApplies = Static<typeof RunConfigApplies>;
@@ -693,7 +764,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -706,5 +777,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

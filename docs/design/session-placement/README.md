@@ -5,7 +5,8 @@
 > is built: see the as-built notes under §2.6. Steps 1a and 1b of §5 (a pane, read only, from the
 > CLI; placement, the default, chat and `local`) are built: see the as-built notes under §5.6.
 > Increment 5 (§7 item 5, run config) is built except the remote reopen: see the as-built notes
-> under §3.5. The rest is not implemented. Written against
+> under §3.5. Step 1 of §4.5 (listing earlier sessions, hosted and this machine's own) is built:
+> see the as-built notes under §4.5. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -1384,6 +1385,95 @@ $ aio open 2 --view           # read only
    / `past.read` and `session.history` falling through to the transcript, `KernelContext.sessions.open`,
    `aio open`, the chat buttons; Codex import after observe-only increment 3.
 
+**As built (step 1, 2026-12-05).** As above (docs/HOSTS.md §4.23; INVARIANTS PL-10, PL-6), with
+these differences and the choices the design left open:
+
+- **Feature `sessions.past`**, the frame `{ machine?, cwd?, under?, agent?, kind?, before?, limit? }`
+  (`limit` 1-100, default 30), answer `SessionsPastAnswer` (`sessions`, `next?`, `partial?`).
+  `native` is `{}` (its `live` comes with step 2).
+- **The cursor** is one position, not one per source: the listing has one order for every source
+  (`lastAt` descending, then an id ascending: `h:<session key>` for a hosted entry,
+  `n:<kind>:<native id>` for a native one), and `next` is the last entry's position (`c_` +
+  base64url of `{ t, i }`). Each source is asked from it (a harness adapter gets its own native id
+  when the cursor is one of its kind's, else "all" or "none" at that `lastAt`), so pages together
+  are the one big page. An entry whose `lastAt` changes between two pages moves to an earlier page.
+  A source is done only when it says so: one that gives nothing (all it looked at filtered out:
+  hosted rows of another agent or holder, native sessions a hosted one was bound to) is asked
+  again from where it stopped, so a filtered run never cuts the listing short (each source moves
+  on with every fill; a guard fails one that gives nothing 10 000 times in a row).
+- **The seam** is `HarnessAdapter.pastSessions(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }>`
+  (`PastQuery { cwd?, under?, before?, limit }`, `cwd` absolute on that machine; `NativePast
+  { nativeId, kind, cwd?, title?, titleSource?, createdAt?, lastAt, bytes? }`, `cwd` as the file
+  says, shortened by the host). `readPast` is not added (step 3). Claude Code's and Codex's adapters
+  implement it from their instance's config dir (`configDir`, else the instance env's or the
+  process's `CLAUDE_CONFIG_DIR`, else `~/.claude`) and home (`codexHome`, `CODEX_HOME`,
+  `~/.codex`). The host asks every in-process instance that has it (not `remote`, not one whose
+  adapter places its sessions elsewhere, not a bridge); two instances on one directory list each
+  session once.
+- **What a native entry reads.** Claude Code: the cwd's project folder and its realpath's (with
+  `under`, every folder whose name starts with the slug and `-`), each file's own `cwd` checked;
+  only the top level of a project folder (a session's own folder holds its subagents); `agent-*`
+  files and a file whose first message line is a side chain are skipped, and so is one in which
+  nothing was said (only summary or snapshot lines). Title: `custom-title` (a rename) over
+  `ai-title` over `summary`, else the first line a person typed (command records, meta lines,
+  instruction files, interruptions and compaction summaries passed over). Codex: rollouts under
+  `sessions/` (not `archived_sessions/`), a `session_meta` whose `source` is a subagent's skipped;
+  a `session_meta` line longer than the 64 KiB read still gives its `cwd` and time (its leading
+  fields); the title is the index's latest `thread_name`, else the first `user_message` event or
+  user `input_text` that is not the instructions or the environment context; a `session_meta`
+  line cut by the read is checked for a subagent `source` as far as it goes. Files past the page
+  are not opened; with a directory filter Codex reads each candidate's first 4 KiB to know its
+  directory (there is no folder per directory), remembered by path, size and mtime (20 000 at
+  most), and the rest of the 64 KiB only for a listed one. Both read nothing else. A file that
+  cannot be read (removed by the harness's cleanup meanwhile, not readable) is passed over; a
+  `failed` partial's message shows this machine's home as `~`. Each adapter yields to the event
+  loop every 64 files, and remembers for a minute where a page stopped (its sorted candidates by
+  the `next` it gave) so the next fill or page goes on without walking the folders again.
+- **Hosted entries** are the session index's rows, newest first by a new `last_at` column. The
+  index gains `agent`, `machine`, `kind`, `title` (from `session.placed`), `first_line` (the first
+  input that asked for a turn, not one kept as context), `created_at` and `last_at` (the first and
+  latest durable event); a table from before them gets them added at open and filled by one read
+  of each log (a trimmed log from what is left); `listed_seq` says how far they are folded, so a
+  row an older daemon moved on after a rollback is caught up at the next open. The entry's place is `SessionInfo.placement`'s
+  (a closed local session's directory is where a lane would open now, PL-1), else what
+  `session.placed` said; its title the topic's (`topic`), else `session.placed.title`
+  (`session`), else the first input's first line (`first_message`); the agent the lane's or pin's,
+  else `session.placed.agent`, else the one its key leads to. Task runs (`run:…`) and keys with
+  only topic bookkeeping (never placed) are not listed.
+- **Deduplication**: every native id a session was ever bound to (a new `bound_json` column,
+  appended to and never replaced: Claude Code may bind a session to a new native id mid-way), with
+  `natives_json` and the observed one, bare, or with an executor's `<machine id>/` prefix taken off
+  when that session was placed on `local` (`session.placed`'s machine, else its placement), is
+  left out of the native part.
+- **A hosted entry's filters**: `cwd` and `kind` match the place it is listed with (where it would
+  open now) or what `session.placed` said (where it ran): its native session is left out as
+  hosted, so it is found by either directory after an agent's directory changes.
+- **Other machines** (step 1): their hosted sessions are listed; their own sessions are
+  `partial: [{ machine, reason: "not_yet", message }]`, one per other approved machine when no
+  `machine` is given, the named one when it is, the agent's when `agent` is given. `failed` (with
+  the instance and the error) when a local harness's files cannot be read.
+- **Who may**: owner principals and host connections get everything; a backend key `forbidden`.
+  §4 is silent for other callers; built: a principal that is not an owner (a display's plugin
+  calling `KernelContext.sessions.past` as its own `external:<name>`) gets only the hosted
+  sessions it holds (`sessionHolder`, §3.5's rule: every turn its own, and it created the session
+  or had one), and `partial: [{ machine: "local", reason: "not_allowed" }]`; an origin without a
+  principal is `forbidden`. That check reads each candidate's log back from its head, until a page
+  is full. `KernelContext.sessions.past` takes the `origin` from its caller, as
+  `KernelContext.sessions.create` does: a plugin is trusted code in the daemon's process, and the
+  restriction holds for a plugin that calls with its own principal, not against one that claims
+  an owner's or a host's origin.
+- **Refusals**: `machine_unknown` (`detail.machines`), `no_agent` (`detail.agents`: interactive
+  agents only), `invalid_frame` for a cursor this daemon did not give (`detail.before`), a
+  directory that is not absolute after `~` (`detail.cwd`) and a `limit` out of range.
+- **CLI**: `aio sessions --past …` prints a header and one line per entry (number, when, agent,
+  kind, `machine:dir`, title, `idle (hosted <key>)` / `not hosted`), `partial` on stderr, and
+  `(more: aio sessions --past … --before c_…)`; numbers are this page's only (no saved listing yet:
+  `aio open` comes with step 3). Exit codes as `aio new`: 65, 69, 2.
+- **Chat**: `/past [--on] [--cwd [--under]] [--agent] [--kind] [--before]` (owner-commands module),
+  ten a page, `Earlier: /past … --before c_…` instead of an "Earlier" button (a command's reply is
+  text only); no Resume or View buttons (step 3). An owner in a one-to-one (`dm`) conversation
+  only; elsewhere, or for anyone else, one line saying where it works.
+
 ## 5. Pane-hosted agents (`session.pane`)
 
 **Ruling (owner, 2026-12-05).** Starting an agent in a herdr tab is agents-io's job, not a display's
@@ -2072,6 +2162,11 @@ Added to docs/INVARIANTS.md with the increments that make them true:
   observed one) under OV-4 and OV-5, plus the one launch line into the tab it just opened. A model's
   settings and the harness's environment reach that harness only through the executor's local
   launcher: never through herdr, a shell line or the launcher's arguments (PL-2).
+- **PL-10** (added with §4.5 step 1) A listing of earlier sessions serves titles only to whom may
+  read them (owners and hosts; another principal only the hosted sessions it holds), reads only
+  metadata (each listed native file's first and last 64 KiB at most, never a transcript's body),
+  lists a native session a hosted one is bound to once (as hosted), and says what it left out
+  (`partial`) instead of guessing.
 
 ## 7. Increments, in order of what a display needs first
 

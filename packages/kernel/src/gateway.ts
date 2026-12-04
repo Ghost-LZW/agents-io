@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
-import { hostname as osHostname } from 'node:os';
+import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
   InboundEnvelope,
@@ -68,6 +68,10 @@ import {
   type KernelNamedModel,
   type ModelsAnswer,
   type ModelsQuery,
+  type PastCursor,
+  type PastSession,
+  type SessionsPastAnswer,
+  type SessionsPastQuery,
   type RunConfigApplies,
   type SessionConfig,
   type SessionConfigSet,
@@ -185,7 +189,8 @@ import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, type IndexRow } from './session-index.js';
+import { SessionIndex, type IndexPosition, type IndexRow } from './session-index.js';
+import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import { checkLocalCwd, createdBy, createdInputId, createdSessionKey, modelEntries, parsePlace, parsePlacedInstance, placeFlag, placedInstance, refusal, resolveName, type ConfigName, type CreateRefusal, type PlaceRecord } from './session-create.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
@@ -1191,6 +1196,7 @@ export class Gateway {
       machines: () => gw().machines(),
       features: () => gw().clientFeatures(),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
+      sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
       models: async (q) => {
         const r = gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -6797,6 +6803,220 @@ ${a.summary}` }],
   }
 
   /**
+   * Feature `sessions.past` (the client frame, `KernelContext.sessions.past`; docs/design/session-placement
+   * §4.2, step 1): the sessions this daemon hosted (the session index: title, times, agent, place)
+   * and the harnesses' own sessions on this machine it never hosted (each in-process instance's
+   * `pastSessions`), merged newest first; a native session a hosted one was bound to is listed once,
+   * as hosted. Another machine's native sessions are `partial` (`not_yet`: step 2 lists them over
+   * the executor link). Titles are conversation content: an owner's or a host's call gets
+   * everything; any other principal only the hosted sessions it holds (`sessionHolder`), the native
+   * part `not_allowed`. Task runs (`run:…`) are not listed (`aio runs` has them).
+   */
+  async sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<Outcome> {
+    const c = this.o.config;
+    const limit = q.limit ?? PAST_LIMIT_DEFAULT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > PAST_LIMIT_MAX) return refusal('invalid_frame', `limit is 1 to ${PAST_LIMIT_MAX}`, { limit });
+    const before = q.before !== undefined ? decodePastCursor(q.before) : undefined;
+    if (q.before !== undefined && !before) return refusal('invalid_frame', 'before is not a cursor this daemon gave (the next of an earlier page)', { before: q.before });
+    if (q.cwd !== undefined && !expandHome(q.cwd).startsWith('/')) return refusal('invalid_frame', `cwd ${q.cwd} is not absolute (or ~/…)`, { cwd: q.cwd });
+    const owners = this.ownerPrincipals();
+    const principal = origin.principal?.id;
+    const full = isHostOrigin(origin) || (origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal));
+    if (!full && principal === undefined) return refusal('forbidden', 'earlier sessions are listed for a known caller only');
+    const machines = this.machines();
+    if (q.machine !== undefined && !machines.some((m) => m.name === q.machine))
+      return refusal('machine_unknown', `no machine ${q.machine} here (machines: ${machines.map((m) => m.name).join(', ')}; aio executor list)`, { machine: q.machine, machines: machines.map((m) => m.name) });
+    let agent: AgentConfig | undefined;
+    if (q.agent !== undefined) {
+      const a = this.createAgent(q.agent);
+      if (!a.ok) return a;
+      agent = a.agent;
+    }
+    // Where the agent runs: its instance's machine (a `remote` one's), else here.
+    const agentPlace = agent ? this.placeFor(`s:${agent.name}:`, agent.harness) : undefined;
+    const agentMachine = agent ? (agentPlace?.machine ?? LOCAL_MACHINE) : undefined;
+    const partial: { machine: string; reason: string; message?: string }[] = [];
+    const notYet = (m: string) => {
+      if (m !== LOCAL_MACHINE && !partial.some((p) => p.machine === m)) partial.push({ machine: m, reason: 'not_yet', message: `${m}'s own sessions are not listed yet (only the sessions this host ran there)` });
+    };
+    // The native part: this machine's, for an owner or a host; another machine's comes with step 2.
+    const nativeMachine = agentMachine ?? q.machine;
+    if (nativeMachine !== undefined) notYet(nativeMachine);
+    else for (const m of machines) notYet(m.name);
+    const nativeHere = (nativeMachine === undefined || nativeMachine === LOCAL_MACHINE) && (q.machine === undefined || q.machine === LOCAL_MACHINE);
+    if (nativeHere && !full) partial.push({ machine: LOCAL_MACHINE, reason: 'not_allowed', message: 'the harnesses\' own sessions are listed for an owner or a host only' });
+
+    const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners })];
+    const names: string[] = [];
+    if (nativeHere && full) {
+      const kindOk = (inst: HarnessInstance) => q.kind === undefined || inst.kind === 'module' || inst.kind === q.kind;
+      const insts = agent ? [c.harnesses[agent.harness]].filter((i): i is HarnessInstance => i !== undefined) : Object.values(c.harnesses);
+      const cwd = q.cwd !== undefined ? expandHome(q.cwd) : agent ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd ?? process.cwd()) : undefined;
+      // A native session a hosted one was bound to (on this machine) is listed as hosted only.
+      const hosted = this.hostedNatives();
+      const seen = new Set<string>();
+      for (const inst of insts) {
+        if (!kindOk(inst) || this.runsElsewhere(inst.name)) continue;
+        const a = this.declared(inst.name);
+        const inner = a ? innerAdapter(a) : undefined;
+        if (!inner || typeof inner.pastSessions !== 'function') continue;
+        names.push(inst.name);
+        sources.push(this.pastNativeSource(inner, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, before, kind: q.kind, ...(inst.kind !== 'module' ? { kindHint: inst.kind } : {}), hosted, seen }));
+      }
+    }
+    const { items, more } = await mergePast(sources, limit, (i, e) => {
+      if (i === 0) this.log('warn', `sessions.past: the session index could not be read: ${e.message}`);
+      // An error names files: this machine's home shown as `~` (a listing goes to displays and chats).
+      else partial.push({ machine: LOCAL_MACHINE, reason: 'failed', message: `${names[i - 1]}: ${homeShortened(e.message)}` });
+    });
+    const last = items.at(-1);
+    return {
+      ok: true,
+      value: {
+        sessions: items.map((x) => x.entry),
+        ...(more && last ? { next: encodePastCursor(last.pos) } : {}),
+        ...(partial.length ? { partial } : {}),
+      } satisfies SessionsPastAnswer,
+    };
+  }
+
+  /**
+   * The bare native ids hosted sessions on this machine were bound to, each one they ever were (an
+   * executor's `<machine id>/` prefix taken off when that machine is this one: where `session.placed`
+   * last said it ran, else its placement).
+   */
+  private hostedNatives(): Set<string> {
+    const out = new Set<string>();
+    for (const r of this.index.natives()) {
+      let machine = r.machine;
+      for (const id of r.nativeIds) {
+        const slash = id.indexOf('/');
+        if (slash < 0) {
+          out.add(id);
+          continue;
+        }
+        if (machine === undefined) {
+          try {
+            machine = this.placement(r.sessionKey)?.machine ?? '';
+          } catch {
+            machine = '';
+          }
+        }
+        if (machine === LOCAL_MACHINE) out.add(id.slice(slash + 1));
+      }
+    }
+    return out;
+  }
+
+  /** The hosted part of `sessions.past`: the index newest first, filtered; for a caller that is not the owner, only the sessions it holds. */
+  private pastHostedSource(q: SessionsPastQuery, before: PastPos | undefined, holder: { principal: string; owners: string[] } | undefined): PastSource {
+    // At the cursor's time, a hosted cursor's key and the keys after it; a native cursor's time has no hosted one after it (`h:` < `n:`).
+    let at: IndexPosition | undefined = before ? (before.id.startsWith('h:') ? { lastAt: before.lastAt, sessionKey: before.id.slice(2) } : { lastAt: before.lastAt - 1, sessionKey: '' }) : undefined;
+    let ended = false;
+    const wanted = (m: string, cwd: string) => (m === LOCAL_MACHINE ? shortenHome(expandHome(cwd)) : cwd);
+    return {
+      fill: async (want) => {
+        if (ended) return { items: [], done: true };
+        const batch = Math.max(want, 32);
+        const keys = this.index.page(at, batch);
+        const from = at;
+        const items: PastItem[] = [];
+        for (const key of keys) {
+          const row = this.index.get(key);
+          if (row?.lastAt !== undefined) at = { lastAt: row.lastAt, sessionKey: key };
+          // A task run's, and a key with only topic bookkeeping (a topic whose session never opened), are not earlier sessions.
+          if (key.startsWith('run:') || !row || row.lastAt === undefined || !row.placed) continue;
+          const e = this.pastHosted(key, row);
+          if (q.machine !== undefined && e.machine !== q.machine) continue;
+          // Its kind and directory as listed (where it would open now) or as `session.placed` said
+          // (where it ran): its native session is left out as hosted, so it must be found by either.
+          if (q.kind !== undefined && e.kind !== q.kind && row.kind !== q.kind) continue;
+          if (q.agent !== undefined && e.hosted?.agent !== q.agent) continue;
+          if (q.cwd !== undefined && ![e.cwd, row.cwd].some((d) => d !== undefined && inPastDir(wanted(e.machine, d), wanted(e.machine, q.cwd!), q.under === true))) continue;
+          if (holder && this.sessionHolder(key, holder.owners) !== holder.principal) continue;
+          items.push({ pos: { lastAt: row.lastAt, id: hostedPastId(key) }, entry: e });
+        }
+        // A batch it could not move past (a row gone meanwhile) ends it rather than asking again.
+        if (keys.length < batch || at === from) ended = true;
+        return { items, done: ended };
+      },
+    };
+  }
+
+  /** One hosted session as `sessions.past` lists it: its place as `SessionInfo.placement` says it, else as `session.placed` said. */
+  private pastHosted(key: string, row: IndexRow): PastSession {
+    let p: Placement | undefined;
+    try {
+      p = this.placement(key);
+    } catch {
+      p = undefined;
+    }
+    let agent = this.agentOfSession(key) ?? row.agent;
+    if (agent === undefined) {
+      try {
+        agent = this.pickAgent(key, undefined).name;
+      } catch {
+        agent = undefined;
+      }
+    }
+    const topic = this.topics.bySession(key)?.title;
+    const title = topic ? { title: topic, titleSource: 'topic' as const } : row.title ? { title: row.title, titleSource: 'session' as const } : row.firstLine ? { title: row.firstLine, titleSource: 'first_message' as const } : {};
+    const cwd = p?.cwd ?? row.cwd;
+    const kind = p?.harness?.kind ?? row.kind;
+    return {
+      hosted: { sessionKey: key, ...(agent !== undefined ? { agent } : {}), state: this.hub.snapshot(key).state },
+      machine: p?.machine ?? row.machine ?? LOCAL_MACHINE,
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(p?.nativeId !== undefined ? { nativeId: p.nativeId } : {}),
+      ...title,
+      ...(row.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
+      lastAt: row.lastAt!,
+    };
+  }
+
+  /** The native part of `sessions.past` from one harness adapter on this machine: its own sessions, less those a hosted session was bound to and those another instance listed. */
+  private pastNativeSource(a: HarnessAdapter, o: { cwd?: string; under: boolean; before: PastPos | undefined; kind: string | undefined; kindHint?: string; hosted: Set<string>; seen: Set<string> }): PastSource {
+    let cursor: PastCursor | undefined;
+    let started = false;
+    return {
+      fill: async (want) => {
+        // The adapter's own position for the listing's cursor (a module's kind is not known before it answers: every one at that time, sorted out below).
+        const before = started ? cursor : o.kindHint !== undefined ? nativeBefore(o.kindHint, o.before) : o.before ? { lastAt: o.before.lastAt, id: '' } : undefined;
+        const r = await a.pastSessions!({ ...(o.cwd !== undefined ? { cwd: o.cwd } : {}), under: o.under, ...(before ? { before } : {}), limit: want });
+        started = true;
+        const items: PastItem[] = [];
+        for (const n of r.sessions) {
+          cursor = { lastAt: n.lastAt, id: n.nativeId };
+          const pos = { lastAt: n.lastAt, id: nativePastId(n.kind, n.nativeId) };
+          // At the cursor's own time, only what comes after it.
+          if (o.before && !pastAfter(pos, o.before)) continue;
+          if (o.kind !== undefined && n.kind !== o.kind) continue;
+          if (o.hosted.has(n.nativeId) || o.seen.has(`${n.kind}:${n.nativeId}`)) continue;
+          o.seen.add(`${n.kind}:${n.nativeId}`);
+          const cwd = n.cwd !== undefined ? shortenHome(n.cwd) : undefined;
+          items.push({
+            pos,
+            entry: {
+              native: {},
+              machine: LOCAL_MACHINE,
+              ...(cwd !== undefined ? { cwd } : {}),
+              kind: n.kind,
+              nativeId: n.nativeId,
+              ...(n.title !== undefined ? { title: n.title, ...(n.titleSource ? { titleSource: n.titleSource } : {}) } : {}),
+              ...(n.createdAt !== undefined ? { createdAt: n.createdAt } : {}),
+              lastAt: n.lastAt,
+              ...(n.bytes !== undefined ? { bytes: n.bytes } : {}),
+            },
+          });
+        }
+        if (r.next) cursor = r.next;
+        return { items, done: !r.next };
+      },
+    };
+  }
+
+  /**
    * Caps of each session as its lane last probed them (`LaneOptions.onCaps`), with the instance
    * probed; kept after the lane closes, until the daemon stops. A stand-in (`assumed`) is not kept.
    */
@@ -7496,4 +7716,11 @@ function badBuiltChannel(v: unknown): string | undefined {
   if (adapter) return `adapter.${adapter}`;
   const method = (['close', 'idKnown'] as const).find((k) => b[k] !== undefined && typeof b[k] !== 'function');
   return method ? `${method} (a function when present)` : undefined;
+}
+
+/** A message with this machine's home shown as `~` wherever it names a path in it. */
+function homeShortened(message: string, home: string = homedir()): string {
+  const h = home.endsWith('/') ? home.slice(0, -1) : home;
+  if (!h) return message;
+  return message.replace(new RegExp(`${h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|$|[\\s'"\`:,)])`, 'g'), '~');
 }

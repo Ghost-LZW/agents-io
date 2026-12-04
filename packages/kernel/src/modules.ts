@@ -54,6 +54,8 @@ import type {
   SessionConfig,
   SessionConfigSet,
   SessionCreateArgs,
+  SessionsPastAnswer,
+  SessionsPastQuery,
   Policy,
   RenderedMessage,
   ReplyRoute,
@@ -1052,6 +1054,8 @@ export interface KernelBackend {
   createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.models.list`: the `models` frame's answer. */
   models(q: ModelsQuery): Promise<ModelsAnswer>;
+  /** `KernelContext.sessions.past`: the `sessions.past` frame, as `origin`. */
+  sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1221,6 +1225,11 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       create: (args, origin) => {
         if (!isObject(args) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.create takes { opId, … }`);
         return live().createSession(args, origin);
+      },
+      past: (q, origin) => {
+        if (q !== undefined && !isObject(q)) throw new Error(`module ${id}: sessions.past takes { machine?, cwd?, … }`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.past takes the caller's origin`);
+        return live().sessionsPast(q ?? {}, origin);
       },
     },
     models: {
