@@ -13,6 +13,27 @@
 > marked **(check)** must be confirmed against a fresh local file before its hand-written fixture
 > is committed. New invariant group: **OV** (observe). Revised the same day after two reviews
 > (standalone/guard/correctness and implementability); §14 lists what changed and what was rejected.
+> Revised again the same day for the owner's boundary ruling (below); the herdr facts in §1 were
+> read from the installed herdr 0.9.3 (`herdr api schema --json`, protocol 22), its bundled agent
+> guide (`herdr --skill`) and its live snapshot (field names and enum values only). Revised a third
+> time the same day after a review of that revision (§14, last paragraph).
+
+**Boundary (owner ruling, 2026-12-04).** What needs to *understand* what an agent is saying belongs
+to agents-io; what only looks at the *raw screen* belongs to a terminal display tool's per-machine
+daemon (its node). The node owns herdr's pane tree, the live terminal, raw keystroke passthrough
+(a person typing into a pane through a display), and which harnesses are signed in; it never parses
+a conversation. The executor
+starts and drives agents, parses transcripts, turns on-screen menus into cards, decides an agent is
+stalled or blocked, and tells the upstream. For agents in panes it reads the machine's **herdr
+directly** (herdr's own CLI and socket API: which session a pane holds, the agent's state, reading
+the screen, sending keys) and never depends on a display's node, so "this agent is blocked" works
+with nothing else installed. agents-io does **not** provide the raw live terminal, the pane tree or
+interactive typing; the only bytes it sends into a pane are the steps of a structured input, an
+interrupt or a card answer dispatched through the host (§5, §6). Both sides read
+herdr independently and never talk to each other; when both are installed, a client joins a pane's
+terminal (from the node) and its structured conversation (from agents-io) by **pane id**, which
+agents-io exposes additively for that join (§2.5). Asking a node through a hub is only the fallback
+for a machine that has no executor, and lives outside the core (waited-on §9).
 
 Someone runs `claude` or `codex` in a terminal, by hand, the way they always do. agents-io should
 see that session as a session of its own: the same events as a session it drives (turns, items,
@@ -24,7 +45,9 @@ pane they run in. Nothing changes for the person at the terminal.
 Decisions in one screen:
 
 1. **Executor side, all of it.** Discovery, binding, transcript parsing, reading a pane's screen and
-   sending keys to it live in `aio-exec` (`packages/executor/src/observe/`). The host gets an
+   sending keys to it live in `aio-exec` (`packages/executor/src/observe/`); for agents in herdr
+   panes the executor asks the machine's herdr itself (`observe/herdr.ts`, §3.2), never a display's
+   node (Boundary, OV-9). The host gets an
    ordinary `remote` binding whose harness is an observe instance of that machine. The host's own
    machine is observed by a local `aio-exec` that `aio serve` starts by itself (§8.4).
 2. **Discovery is cheap and content-free; adoption is one command or one tap.** The executor lists
@@ -47,8 +70,17 @@ Decisions in one screen:
 6. **Menus on screen become `request.opened` cards** with the keystrokes per choice kept on the
    executor; answered from lark-bot or the CLI after the screen is read again, one key step at a time.
 7. **All wire changes are additive** (§2.5): one inventory `mode` value, one `hello` field, two
-   frames, one command (`respond`, increment 5), one optional event field, error codes; written
-   into `exec-wire.ts`, `events.ts` and host-executor §11.1 in the same change.
+   frames, one command (`respond`, increment 5), one optional event field (`session.bound.observe`,
+   with its optional `pane`), one optional `SessionInfo` field (`observed`, with its optional
+   `pane`), error codes; written into `exec-wire.ts`, `events.ts`, `client.ts` and host-executor
+   §11.1 in the same change.
+8. **herdr is a first-class, early source** (increment 1c, before limited input): pane ↔ session
+   binding, agent state (`blocked` included) and keys come from herdr's own API on that machine,
+   from every herdr server (named session) running there. A blocked agent with no readable menu
+   still opens a request (a choiceless one, §6), so "needs you" works through the existing rules.
+   The bound pane is exposed (`where`, `session.bound.observe.pane`, as herdr server plus pane id) so
+   a display can join its live terminal to this session; agents-io itself shows no raw terminal and
+   no pane tree (§9).
 
 ---
 
@@ -61,19 +93,20 @@ Decisions in one screen:
 | R3 | The session declares that input is unavailable (`none`) or limited, and what is limited | §5.1 |
 | R4 | Lives on the executor; the host owns the session (log, queue, approvals) as for any binding | §2 |
 | R5 | Fits HX-1..HX-8 and `exec-wire.ts`; wire changes additive and written down in the same change | §2.4, §2.5 |
-| R6 | Discovery from local sources only: transcript dirs under each harness's config dir, process cwd and start time, multiplexer panes | §3.1, §3.2 |
+| R6 | Discovery from local sources only: transcript dirs under each harness's config dir, process cwd and start time, the machine's herdr read directly (agents, panes, state), tmux panes | §3.1, §3.2 |
 | R7 | Binding without cross-session guessing; exclusive claims; re-binding on rotation, `/clear`, compaction, resume | §3.3, §3.4 |
 | R8 | Incremental parsers: offsets, partial lines, rewritten files, replay after restart without duplicates, the `src` cursor | §4 |
-| R9 | Limited input: tmux/herdr pane (zellij later), bracketed paste, delayed Enter, refuse over a dialog; at most once; ambiguity stated | §5 |
+| R9 | Limited input: herdr/tmux pane (zellij later), bracketed paste, delayed Enter, refuse over a dialog; at most once; ambiguity stated | §5 |
 | R10 | Confirmation menus as `request.opened` cards with keystrokes per choice, answered from lark-bot or the CLI | §6 |
 | R11 | Stall detection | §7 |
 | R12 | Standalone: CLI and lark-bot complete without a display plugin; defaults that just work; docs; tests | §8, §12 |
-| R13 | What a display plugin may add, optionally | §9 |
+| R13 | What a display plugin may add, optionally, and what agents-io does not do | §9 |
 | R14 | Improvements to driven sessions from the same terminal knowledge | §10 |
 | R15 | Small shippable increments; the first: one hand-started Claude Code session, read only | §11 |
 | R16 | Subscription sign-ins never leave their machine; observing reads only transcript and status files the harness writes, never its credentials | §2.4 OV-1, §3.1, §5.6 |
 | R17 | agents-io never schedules and keeps no memory; independent systems meet only through plugins | §2.3, §9 |
 | R18 | No user step for security; one-line trade-offs | §5.5, throughout |
+| R19 | Boundary (2026-12-04): pane facts from herdr directly, never through a display's node; no raw terminal or pane tree in agents-io; the bound pane id exposed additively for a display's join | Boundary, §2.5, §3.2, §9, OV-9, OV-10 |
 
 ---
 
@@ -100,11 +133,12 @@ Decisions in one screen:
 | Codex item mapping `summarizeItem` (exported; takes camelCase app-server items), `planSteps` (not exported), `displayCommand` | `harness/codex/src/map.ts:151`, `:167`, `:309`; `index.ts` | the Codex parser builds rollout summaries itself (§4.4); `planSteps` exported in increment 3 |
 | Claude registry `<config>/sessions/<pid>.json` read (with `uid`); `claude agents --json` | `packages/native-dispatch/src/claude.ts:225-243` (`:239`), `:245-250` | the registry is the explicit binding source (§3.1) |
 | Peer relay through a `claude -p` worker (a model call) | `native-dispatch/src/claude.ts:311-340` | not used for observed input (§5.6) |
-| herdr delivery with no guard, CLI only (`agent prompt` / `pane run`) | `native-dispatch/src/herdr.ts:62-78` | §10 adds the dialog guard and bracketed paste |
+| herdr delivery with no guard, CLI only (`agent prompt` / `pane run`), `execFile` of the `herdr` binary (`herdrPath`, default `herdr`); the target is a herdr pane/agent id (`fallbackTarget`, e.g. `w1:p1`); used only as the fallback after the native channels | `native-dispatch/src/herdr.ts:24-44`, `:62-78`; `router.ts:287`, `:314`; `types.ts:69` | today's only herdr user; `observe/herdr.ts` reads herdr the same way (its own CLI, no other program in between) and adds reads; §10 adds the dialog guard and bracketed paste |
+| herdr 0.9.3 API: `agent.list`/`agent.get` (`AgentInfo`: `pane_id`, `terminal_id`, `revision`, `agent`, `agent_status` `idle\|working\|blocked\|done\|unknown` (`idle` and `done` both mean ready for input; they differ only in whether someone has seen the result), `agent_session {agent, kind: id\|path, value, source}`, `cwd`, `foreground_cwd`, `state_change_seq`, `completion_seq`, `interactive_ready`, `title`, `terminal_title`), `agent.read`, `agent.send_keys`, `agent.prompt` (honours the pane's live bracketed-paste mode, then submits), `agent.wait`, `agent.explain`; `pane.list`, `pane.process_info` (`shell_pid`, `tty`, `foreground_processes[{pid, name, argv0, argv, cmdline, cwd}]`), `pane.read` (`source` `visible\|recent\|recent_unwrapped\|detection`), `pane.send_text` (literal text, no paste wrapping), `pane.send_keys`, `pane.send_input`; `session.snapshot` (`herdr api snapshot`); `events.subscribe` with `pane.agent_status_changed` and `pane.moved` (**socket only**: the CLI has no subscription; `herdr api` has only `snapshot` and `schema`). One server per named session (`herdr --session <name>`, `herdr session list --json`, which also gives each session's socket); ids are scoped to one server, so two sessions can both have `w1:p1`. A pane moved to another workspace gets a new pane id (`previous_pane_id` reported; the process in it is the same). `--machine` and `--remote` forward commands to another machine's herdr. The CLI prints a JSON envelope `{"id":…,"result":…}` | the installed `herdr` (`herdr api schema --json`, `herdr --skill`) | the herdr source (§3.2): binding, state, screen, keys; read by the executor directly |
 | Codex shared app-server socket, `thread/list`, `thread/loaded/list`, `turn/start` | `native-dispatch/src/codex.ts:69-72`, `:318-319`, `:528` | Codex status and native input (§3.1, §5.2) |
 | Codex measurements: TUI threads on the shared server (C1), embedded mode with `-c`/`--enable` (C2), steer (C4), approvals after resume (C5), broadcasts without subscribing (C6) | `docs/design/native-attach/README.md:29-35` | §3.1, §5.2 |
 | Claude measurements: inbox token only in the TUI's children (K1, K3) | `native-attach/README.md:41-45` | §5.6 |
-| Waits on observed children `observe:<machineId>/<native>` | `docs/design/waited-on/README.md:183-188`, `:639-652` | session key (§2.3); Follow = a person wait (§8.2) |
+| Waits on observed children `observe:<machineId>/<native>`; blocked, stalled and exit as wait events from the executor's own reading | `docs/design/waited-on/README.md:193-198`, `:206-222`, `:666-691` | session key (§2.3); Follow = a person wait (§8.2); §6, §7, §3.4 feed them |
 | Lanes opened by a module: `KernelContext.lanes.open(sessionKey, agent, opts)` | `packages/protocol/src/module.ts:941`, `packages/kernel/src/modules.ts:1203`; `RemoteSession` reads `resume` as `<machineId>/<native>` (`harness/remote/src/session.ts:115-129`) | adoption opens the lane through it with an additive `opts.resume` (§2.3) |
 | Turn mirror to a route | `packages/session/src/lane.ts:452` (`mirror`) | lark-bot Follow (§8.2) |
 | `aio attach`, `aio sessions`, `aio tui` | `packages/daemon/src/cli.ts:36-41`; `attach.ts:23-34` | §8.1 |
@@ -116,6 +150,7 @@ What the local files showed (field names and enum values only, 2026-12-04):
 - Claude registry `<config>/sessions/<pid>.json`: `pid`, `sessionId`, `cwd`, `startedAt`, `procStart` (the process start, written in **UTC**; `ps -o lstart` prints local time), `version`, `kind` (`interactive`, `bg`), `entrypoint` (`cli`, `sdk-ts`), `status` (`busy`, `idle`, `shell`), `name`, `nameSource` (`derived`, `auto`), `pidDomain`, `jobId`/`parkedJobId`, `updatedAt`, `statusUpdatedAt`, `messagingSocketPath`, `peerProtocol`. A sibling `<pid>.<hash>.key` holds the inbox token: **never read** (OV-1). Registry files of crashed processes stay on disk.
 - Claude transcript `<config>/projects/<slug>/<sessionId>.jsonl` (subagents under `<slug>/<sessionId>/subagents/agent-*.jsonl`, large tool outputs under `<sessionId>/tool-results/`, both outside the scanned folder): line `type`s `user`, `assistant`, `system` (subtypes `turn_duration`, `compact_boundary`, `away_summary`, `local_command`, `informational`), `attachment` (incl. `queued_command`), `queue-operation` (`enqueue`, `dequeue`, `remove`), `ai-title`, `last-prompt`, `permission-mode`, `api-request`, `api-request-blob` (large), `api-request-shape`, `file-history-*`, `agent-name`, `atis-latch`, `pr-link`, `cost-state`, `continued-in`, `session-owner` (account ids). Every line has a `uuid`. User lines carry `promptId`, `promptSource` (`typed`, `system`, `queued`, `sdk`), `origin.kind` (`human`, `task-notification`, `peer`), `turnPosition{promptIndex, turnIndex}`; assistant lines carry `message.id`, `message.stop_reason` (`tool_use`, `end_turn`, `refusal`, `stop_sequence`, null), `requestId`, sometimes `isApiErrorMessage`/`apiError`; markers seen: `<pasted_content`, `isCompactSummary`, "Request interrupted by user". All `api-request*` lines begin `{"type":"api-request`; the largest line was under 1 MB.
 - Codex rollout `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<ts>-<threadId>.jsonl`: every line has an `ordinal` rising by 1; `session_meta` (`id`, `cwd`, `timestamp`, `originator` (`codex-tui`, `agents_io`), `source`, `cli_version`, …), `turn_context`, `compacted`, `response_item` (`message`, `reasoning`, `function_call[_output]`, `custom_tool_call[_output]`, `agent_message`, `additional_tools`), `event_msg` (`task_started{turn_id, turn_attribution.turn_trigger (user, null, daemon_recovery), parent_turn_id}`, `task_complete{turn_id, last_agent_message, duration_ms, error?}`, `turn_aborted{turn_id, reason}`, `item_completed{item}`, `token_count`), plus `thread_settings_applied`, `world_state`, `token_usage_record`, `inter_agent_communication_metadata`. `item_completed` items have a PascalCase `type` and snake_case fields (`CommandExecution`: `aggregated_output`, `exit_code`, `parsed_cmd`, `formatted_output`, `process_id`, `status`; `Reasoning`: `summary_text`, `raw_content`; `UserMessage`: `client_id`, `content[{type, text, text_elements}]`; `AgentMessage.phase` `commentary`/`final_answer`), except `McpToolCall` and `Extension` (camelCase); types seen: `UserMessage`, `AgentMessage`, `Reasoning`, `CommandExecution`, `FileChange`, `McpToolCall`, `ContextCompaction`, `CollabAgentToolCall`, `SubAgentActivity`, `ImageView`, `Extension`. A `CommandExecution`/`FileChange`/`McpToolCall` id never equals the `call_id` of its `response_item` call. Also `<CODEX_HOME>/thread-writer-locks/<threadId>.lock` (held only by the shared app-server daemon; terminal processes held none; released files stay on disk) and `session_index.jsonl` (`id`, `thread_name`, `updated_at`).
+- herdr live snapshot (`herdr api snapshot`, herdr 0.9.3): every Claude Code and Codex pane had `agent` and `agent_status` set (`idle`, `working` seen); `agent_session` was `null` on every one. herdr fills it when an integration reports it (`pane.report_agent_session`, `herdr integration install claude|codex`), not installed there. So the binding treats `agent_session` as an explicit id **when present (check its `value` against an installed integration)** and otherwise binds a herdr pane through `pane.process_info`'s `shell_pid` on the agent process's ancestor chain and the registry/argv rules (§3.3). `title`/`terminal_title` are generated from the conversation: never sent (OV-8).
 
 ---
 
@@ -126,7 +161,7 @@ What the local files showed (field names and enum values only, 2026-12-04):
 ```text
  machine M (aio-exec)                                                 host (aio serve)
 ┌──────────────────────────────────────────────────────────┐        ┌──────────────────────────────────────────┐
-│ observe/discover  ps + registry + writer locks + panes   │        │ feature "executors"                      │
+│ observe/discover  ps + registry + locks + herdr + tmux   │        │ feature "executors"                      │
 │     │ every 4 s, metadata only                           │observed│   observed lists per machine  ──► aio observe,
 │     ▼                                                    ├───────►│   /terminals, Follow card                │
 │ observe/bind      explicit id → unique candidate → none  │        │   adopt: lanes.open(observe:<m>/<native>,│
@@ -134,11 +169,11 @@ What the local files showed (field names and enum values only, 2026-12-04):
 │     ▼                                                    │◄───────┤   on a remote instance (machine, obs-x)  │
 │ ObserveSession (HarnessSession) per adopted session      │        │                                          │
 │   tail + parse-claude | parse-codex  → SessionEvents     │  ev    │ RemoteSession → filter (§6.7 + `o:`)     │
-│   screen (menus, working, stall)  pane (tmux, herdr)     ├───────►│   → Lane: log, admission (§5.5), waits,  │
+│   screen (menus, working, stall)  herdr, tmux panes      ├───────►│   → Lane: log, admission (§5.5), waits,  │
 │   input (guard, paste, Enter, receipt)                   │◄───────┤   approvals, mirror to lark-bot          │
 │ HostRuntime: journal, x, acks, reopen observe at start   │startTurn│                                         │
 └──────────────────────────────────────────────────────────┘respond └──────────────────────────────────────────┘
-  reads: transcripts, Claude registry, Codex writer locks,           never: transcript files, credentials,
+  reads: transcripts, Claude registry, Codex locks, herdr API,       never: transcript files, credentials,
   pane screens.  never: credentials, key files, process env          other machines' paths
 ```
 
@@ -161,7 +196,8 @@ the observe instance ignores it.
 | `observe/bind.ts` | the claim table and the binding algorithm (§3.3); pure, table-tested |
 | `observe/tail.ts` | the incremental JSONL reader (§4.1) |
 | `observe/parse-claude.ts`, `observe/parse-codex.ts` | line → `HarnessEvent` bodies, deterministic (§4.3, §4.4); reuse `harness/claude-code` tools; Codex summaries built per rollout type |
-| `observe/pane.ts` | multiplexer adapters: `read(lines)`, `paste(text)`, `keys([...])`, `alive()`; tmux and herdr first, zellij and wezterm later |
+| `observe/herdr.ts` | the direct herdr client (§3.2): runs the machine's `herdr` binary as `native-dispatch/src/herdr.ts` does: `session list --json` for the running servers, then per server (`--session <name>`) `agent list` for agents, `agent_status`, `agent_session`, `pane list` and `pane process-info` for each pane's `shell_pid`; `pane read`, `pane send-text`, `pane send-keys`. Never `--machine` or `--remote` (OV-9). The CLI has no event subscription, so increment 1c polls every 4 s; a socket client (socket path from `session list`) with an `events.subscribe` on `pane.agent_status_changed` and `pane.moved` that wakes discovery early is a later addition (increment 4). Nothing else in between: no display, no node, no hub (OV-9). herdr absent or not answering: herdr panes are treated like a bare terminal (`input:"none"`, state from the transcript), with a one-line note |
+| `observe/pane.ts` | multiplexer adapters: `read(lines)`, `paste(text)`, `keys([...])`, `alive()`; herdr (over `observe/herdr.ts`) and tmux first, zellij and wezterm later |
 | `observe/screen.ts` | pure screen functions: menu parse, `screenAsks`, working and idle cues, progress hash, keys per choice |
 | `observe/input.ts` | the delivery procedure with its journaled steps and receipt (§5.3) |
 | `observe/session.ts` | `ObserveHarness`, `ObserveSession implements HarnessSession` |
@@ -179,6 +215,8 @@ Executor config (`aio-exec`), every key optional:
   "claudeConfigDirs": ["~/.claude"],  // default: $CLAUDE_CONFIG_DIR, ~/.claude, ~/.config/claude that exist
   "codexHomes": ["~/.codex"],         // default: $CODEX_HOME, ~/.codex, ~/.config/codex that exist
   "input": "pane",                    // "pane" (default: use a safe path when there is one) | "none"
+  "herdr": "auto",                    // "auto" (default: use the machine's herdr when it answers) | "off"
+  "herdrPath": "herdr",               // default: `herdr` on PATH, as nativeDispatch.herdr.herdrPath
   "stallMinutes": 12
 }
 ```
@@ -242,8 +280,8 @@ Host config (`aio serve`), every key optional:
 New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
 
 - **OV-1 Read only, never credentials.** The observer reads transcripts, the Claude registry
-  `sessions/<pid>.json`, Codex writer-lock and index files, process lists of its own uid and pane
-  screens. It never opens key files (`<pid>.*.key`), `auth.json`, credential stores,
+  `sessions/<pid>.json`, Codex writer-lock and index files, process lists of its own uid, herdr's
+  agent and pane state, and pane screens. It never opens key files (`<pid>.*.key`), `auth.json`, credential stores,
   `.credentials*`, or any process's environment; argv is parsed for the session flags of §3.1 only
   and never stored or sent. Account lines in transcripts (Claude `session-owner`) are never sent.
 - **OV-2 No cross-session guessing.** An explicit id held by a live process is final (missing file:
@@ -263,6 +301,18 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
   holds is refused `held_by_terminal` (§10.5).
 - **OV-8 Content only for adopted sessions.** Discovery sends metadata without titles (§2.5);
   transcript content crosses the link only after the host opened a binding.
+- **OV-9 Pane facts first-hand.** Which session a pane holds, the agent's state, the screen and the
+  keys come from the machine's own herdr (its CLI or socket API) or tmux, read by the executor
+  itself; never from a terminal display tool's node, a hub, or any other program that relays them.
+  Only this machine's herdr servers are asked: never with `--machine` or `--remote`, which forward
+  the API to another machine's herdr (that machine's own executor observes it). Nothing the
+  executor does needs a display installed.
+- **OV-10 No raw terminal.** A pane's screen is read only to be understood on the executor (menus,
+  idle/working cues, the progress mark, the input guard); raw screen bytes never cross the link, no
+  live terminal stream or pane tree is offered, and the only keys sent are steps of an input, an
+  interrupt or a card answer the host dispatched (§5, §6): no raw keystroke passthrough. The bound
+  pane (herdr server plus pane id) is exposed, so a display can join its own live terminal to this
+  session (§2.5).
 
 ### 2.5 Wire, protocol and seam changes (all additive)
 
@@ -290,7 +340,13 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
    has the home shortened to `~`. No `title`: the harness's session names (Claude registry `name`
    with `nameSource` `derived`/`auto`, Codex `thread_name`) are generated from the conversation,
    which is content (OV-8). One line: the list shows harness, place, cwd and time instead.
-   `ExecObserved` is a TypeBox schema with `additionalProperties` allowed.
+   `ExecObserved` is a TypeBox schema with `additionalProperties` allowed. `state` is one of
+   `running | idle | requires_action | unknown` (the `session.state` names; `ObservedState` in
+   `exec-wire.ts`). In a herdr pane, `where` is `{"mux":"herdr","server":"<session name>",
+   "pane":"<herdr pane_id>"}` (herdr's own names: the server's session name, `default` for the
+   default one, and the pane id its API uses, e.g. `w1:p1`; pane ids are unique only per server)
+   and `state` comes from herdr's `agent_status` (§3.1), so an unadopted agent herdr reports
+   `blocked` shows `requires_action` too; herdr's `title`/`terminal_title` are never sent (OV-8).
 3. New host → executor frame `{"t":"exclude","nativeIds":["claude-code:5b1e…"]}`: native sessions
    the host drives on that machine through another path (another executor binding); sent after
    `resume` and on change; the executor never lists them (§3.5).
@@ -317,11 +373,17 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
 
 ```json
 {"t":"session.bound","nativeId":"5b1e…","observe":{"input":"pane","answers":"screen","interrupt":"keys",
- "fidelity":"transcript","where":"tmux %3 · iTerm2","note":"messages are typed into the terminal as you"}}
+ "fidelity":"transcript","where":"herdr w1:p1","pane":{"mux":"herdr","server":"default","id":"w1:p1"},
+ "note":"messages are typed into the terminal as you"}}
 ```
 
 `input`: `none` | `pane` | `native` (Codex app-server); `answers`: `none` | `screen` | `native`;
-`interrupt`: `none` | `keys` | `native`; `fidelity`: `transcript` | `appserver`. The proxy filter
+`interrupt`: `none` | `keys` | `native`; `fidelity`: `transcript` | `appserver`. `pane?:
+{mux, server?, id}` (additive, optional; absent outside a pane): the pane the executor bound, in
+the multiplexer's own names (`server`: the herdr session name, or the tmux socket path; `id`: the
+pane id), so a client that also has a display's live terminal of that pane joins the two by
+`(server, id)` (Boundary, §9); it is re-emitted when the binding moves to another pane, including
+a herdr `pane move` that gives the same process a new pane id (§3.4). The proxy filter
 already passes `session.bound` (`filter.ts:116-120`). No new notice code: every notice an observe
 session writes is `other`; `continuity` is written by the host (§2.3). No `headline` is sent (the
 filter drops it).
@@ -331,8 +393,17 @@ Kernel, lane and CLI seams (generic, no executor knowledge):
 - `KernelContext.lanes.open(sessionKey, agent, opts)` gains `opts.resume` (§2.3).
 - Lane admission reads the latest `session.bound.observe` (§5.5); refusal reasons `read_only: …`
   and `terminal_owner_only`.
-- `SessionInfo` (`aio sessions`, `/api/sessions`) gains `observed?: {machine, input, where}`.
+- `SessionInfo` (`aio sessions`, `/api/sessions`) gains `observed?: {machine, input, where, pane?}`
+  (`pane` as in `session.bound.observe`, for the display join).
 - `onClosed` in `bindings.ts` takes a reason (the observe session passes "the terminal agent exited").
+- **The host ends an observed child.** When an observe binding closes for good (the terminal agent
+  exited, `closed{reason}` from the executor; or `aio observe forget`), the `executors` feature
+  appends `notice{code:"session_ended"}` (the code waited-on §11.1 adds) to that session's log
+  before any cleanup, so waits on it report `finished` (waited-on §3.1). A later resume that
+  re-opens the same host session (§3.4) does not clear it: waits that ended stay ended.
+- No lane change for "blocked": a blocked agent with no readable menu opens a choiceless request
+  (§6), which the lane, the attention fold and the waits already handle; the lane keeps dropping a
+  harness `session.state` other than `stalled`/`error` (`lane.ts:1792-1797`).
 - Host config `observe.local`, `observe.adopt` (§2.3); CLI `aio observe …` (§8.1) incl.
   `aio observe enable|disable` (writes `observe.local`).
 
@@ -350,6 +421,8 @@ Kernel, lane and CLI seams (generic, no executor knowledge):
 | Transcript | `<dir>/projects/<slug(cwd)>/<id>.jsonl`, else `projects/*/<id>.jsonl`; slug: every character outside `[A-Za-z0-9-]` becomes `-`, tried for the cwd and its realpath | `<home>/sessions/*/*/*/rollout-*-<id>.jsonl`; several files per id are possible: the one with the newest first line is current, each has its own `fileKey` (§4.7) |
 | Not ours | registry `entrypoint` other than `cli`, `kind` other than `interactive` | `session_meta.originator` naming agents-io (`agents_io`) |
 | Status | registry `status` (`busy` → running, `idle` → idle, `shell` → running) | `thread/status/changed` from the app-server when shared; else the rollout: `task_started` without `task_complete`/`turn_aborted` → running |
+| herdr (in a herdr pane, both kinds) | per running herdr server: `agent list`: `pane_id`, `terminal_id`, `agent` (`claude`), `agent_status`, `agent_session` (kind `id`: an explicit id, below the registry; kind `path`: the transcript path, checked to be under a config dir) **(check, §1)**; `pane process-info`: the pane's `shell_pid`, found on the agent process's ancestor chain in the `ps` snapshot (§3.2 step 2a) | the same, `agent` `codex`; `agent_session` kind `id` is an explicit id (above argv); else argv `resume <id>` |
+| Status in a herdr pane | herdr `agent_status` first: `working` → `running`, `idle`/`done` → `idle`, `blocked` → `requires_action` (in the `observed` list; an adopted session gets the §6 request), `unknown` or no agent detected → the row above | the same |
 | Never read | `<pid>.*.key`, `.credentials*`, settings files, process env | `auth.json`, process env |
 
 Values taken from argv that start with `-` or contain `/*?[` are refused.
@@ -367,14 +440,37 @@ Values taken from argv that start with `-` or contain `/*?[` are refused.
    Terminal, VS Code, …). tmux pane: the server's socket is taken from the tmux server process's
    argv (`-S path`, `-L name`), else `/tmp/tmux-<uid>/default`, never from env (a daemon under
    launchd has no `TMUX_TMPDIR`); one `tmux -S <socket> list-panes -a -F '#{pane_pid} #{pane_id}'`
-   per server (timeout 1 s), matched by `pane_pid` on the ancestor chain; herdr: its agent list.
+   per server (timeout 1 s), matched by `pane_pid` on the ancestor chain; herdr: step 2a.
+2a. **herdr, read directly** (`observe/herdr.ts`, unless `observe.herdr:"off"`), only when some
+   listed process has a `herdr` ancestor: one `herdr session list --json` for the running servers
+   (named sessions included; ids are scoped to one server), then per running server one
+   `herdr --session <name> agent list` (JSON envelope, timeout 1 s), from the executor itself; for
+   each agent pane whose `revision` changed, one `pane process-info <pane_id>`. The match is the
+   pane's `shell_pid` on the listed process's ancestor chain (as tmux's `pane_pid`), not the
+   foreground pid: an editor or pager the agent launched can hold the terminal's foreground while
+   the agent still runs in the pane. A match gives the process its herdr server and `pane_id`, its
+   herdr state (§3.1) and, when herdr has one, its `agent_session`. A listed `claude`/`codex` with
+   a `herdr` ancestor that no agent pane matched (herdr has not detected it yet, or has dropped it)
+   is matched through that server's `pane list` and `pane process-info` of the panes not matched yet
+   (cached by pane `revision`): it gets its pane, with no herdr state (state from the transcript or
+   the screen, as `unknown`). No subscription in increment 1c (§2.2): herdr state is at most one
+   scan (4 s) old. Only herdr's own CLI or socket on this machine is asked: never `--machine` or
+   `--remote`, never a terminal display tool's node or a hub (OV-9). herdr not installed, not
+   running, or too old for a method: the step is skipped, herdr panes keep `where.mux:"herdr"`
+   without a pane id and get the bare terminal treatment (`input:"none"`), with the note "herdr did
+   not answer". `foreground_processes` (argv, cwd) is not used (OV-1: argv only from `ps`, by the
+   §3.1 flag rule).
 3. cwd: from the Claude registry when it has one; else Linux `/proc/<pid>/cwd`, macOS one batched
    `lsof -a -d cwd -Fn -p p1,p2,…`. Codex writer locks: one batched `lsof -Fn` over the lock dir.
-4. Each listed process gets an **owner key**: `pane:<mux>:<server>:<paneId>` when in a pane, else
-   `pid:<pid>:<start>`. The pane form survives nothing by itself: a new process in the pane is a
-   restart (§3.4).
+4. Each listed process gets an **owner key**: tmux `pane:tmux:<socket>:<paneId>`; herdr
+   `pane:herdr:<server>:<terminal_id>` (not the pane id, which a `pane move` changes) **(check that
+   `terminal_id` survives `pane move`; if not, a herdr pane's key is `pid:<pid>:<start>` like a bare
+   terminal's)**; else `pid:<pid>:<start>`. The pane form survives nothing by itself: a new process
+   in the pane is a restart (§3.4); the same process under a new herdr pane id is a move (§3.4).
 
-Cost: one `ps`, at most one `lsof` per kind and one `tmux` per server every 4 s; registry files are
+Cost: one `ps`, at most one `lsof` per kind, one `tmux` per server, one `herdr session list` and
+one `herdr agent list` per herdr server every 4 s, only while some process has a `herdr` ancestor
+(plus `pane process-info` only for panes that changed); registry files are
 read only when their mtime changed. Transcripts are only `stat`ed at discovery and read only for
 adopted sessions (and at most 24 lines / 48 lines of a header when binding needs it).
 
@@ -388,8 +484,9 @@ Each round, in this order, for every listed process:
 
 1. **Explicit ids first, for everyone.** Collect every explicit id held by a live process (§3.1:
    a registry file only when its pid and start match the snapshot, else it is "not explicit", never
-   another owner; Codex argv `resume <id>`; the herdr agent's own session) into `explicit`, and claim
-   its file for its owner before any other step runs. An explicit id whose file does not exist yet
+   another owner; Codex argv `resume <id>`; herdr's `agent_session` for the pane the process was
+   matched to, §3.2 step 2a) into `explicit`, and claim its file for its owner before any other
+   step runs. An explicit id whose file does not exist yet
    stays explicit and unbound ("starting"); it is **never** replaced by a guess.
 2. **Sticky.** An owner whose bound path still exists and whose explicit id (if any) has not changed
    keeps it.
@@ -405,12 +502,14 @@ Each round, in this order, for every listed process:
    processes with an explicit id but no file yet count in that check.
 4. **Unbound.** Listed with `bound:false` and a one-line `note` ("two claude in ~/x started within
    5 s: can't tell them apart"; "no registry file: Claude Code older than …"; "codex resumed an
-   older conversation without naming it: run `codex resume <id>`"). Its state comes from the screen
-   when it is in a pane, else `unknown`. It cannot be adopted until it binds.
-5. **Precedence among explicit sources.** The registry `sessionId` wins. An argv id (`--resume X`)
-   is only a link hint for §3.4 ("re-open the host session that has X"), applied when the registry
-   agrees or the process has no registry file. A resume that forks to a new id therefore binds the
-   new id and links nothing.
+   older conversation without naming it: run `codex resume <id>`"). Its state comes from herdr's
+   `agent_status` in a herdr pane, from the screen in another pane, else `unknown`. It cannot be
+   adopted until it binds.
+5. **Precedence among explicit sources.** The registry `sessionId` wins (it is written by that very
+   process); herdr's `agent_session` comes next (Codex's only explicit id besides argv). An argv id
+   (`--resume X`) is only a link hint for §3.4 ("re-open the host session that has X"), applied
+   when the registry agrees or the process has no registry file. A resume that forks to a new id
+   therefore binds the new id and links nothing.
 
 Rules: compare paths by realpath; take a claim only through `claim(owner, path)`, which retires
 (sets `""`) any other path that owner held; compute `excluded` before locking `claims`; a process
@@ -429,12 +528,13 @@ rule carries Codex (one agent per directory); everything else is honestly unboun
 |---|---|---|
 | `/clear` (Claude) or `/new` (Codex) in the same process | registry `sessionId` changes; Codex: a new rollout for the same unique owner | old path retired; new one claimed; an adopted session gets `session.bound{nativeId:new}` (the host writes `continuity`, §2.3); the running turn (if any) ends `interrupted` with `error:{code:"conversation_cleared", retryable:false}` |
 | Compaction | Claude `system/compact_boundary` or `isCompactSummary` in the same file; Codex a top-level `compacted` line plus an `item_completed` `ContextCompaction` | not a re-bind: one `item.completed{type:"compaction"}` and a `notice{code:"compacting"}` |
-| Resume in another process (`claude --resume X`, `codex resume X`) | explicit id from registry/argv (§3.3 rule 5) | the new owner claims the path (the old owner's process is gone, or it is OV-7's two-writer case, shown as a notice); the host re-opens the binding of the session that has `X` in `native_ids` automatically, **only if that session has no live binding**: a second live process on the same conversation gets its own discovered entry, is not auto-adopted, and the existing session gets a notice "X is also open in <where>" |
+| Resume in another process (`claude --resume X`, `codex resume X`) | explicit id from registry/argv (§3.3 rule 5) | the new owner claims the path (the old owner's process is gone, or it is OV-7's two-writer case, shown as a notice); the host re-opens the binding of the session that has `X` in `native_ids` automatically, **only if that session has no live binding**: a second live process on the same conversation gets its own discovered entry, is not auto-adopted, and the existing session gets a notice "X is also open in <where>". A re-open after the agent exited is a new life of the same host session: its earlier `session_ended` stays and waits that ended on it stay ended (`finished` means "that process ended"); the host writes a `notice{code:"other"}` "resumed in <where>", and a person who wants to hear about it again follows it again (one command or one tap, §8) |
 | Claude `continued-in` line **(check its meaning and fields)** | the line names a new session id | treated as a link hint like an argv resume |
 | Fork (`--fork-session`) | new session id in the registry | a new discovered entry; not the same host session |
 | pid reuse | the start time differs from the recorded start | treated as a new process |
 | Pane reuse (new process in the same pane) | the pane's process pid or program changes | `restart(owner)`: clear its binding, retire its claims, add their ids to `excluded` (an explicit id that names one again removes it) |
-| Process exits | gone from `ps` (1 s `kill(pid,0)` for adopted sessions), or found gone when the executor restarts | first drain the transcript to EOF and parse it; only a turn still open after that ends `ambiguous{process_exited}`; then the session's last event is `closed{reason:"the terminal agent exited"}`; the host session stays (log, waits see `finished`) |
+| herdr pane moved (`pane move` to another workspace) | the same process (pid and start) and owner key under a new herdr pane id | not a restart: binding and claims stay; an adopted session gets `session.bound` with the new `observe.pane` (§2.5), and the `observed` list the new `where.pane` |
+| Process exits | gone from `ps` (1 s `kill(pid,0)` for adopted sessions), or found gone when the executor restarts | first drain the transcript to EOF and parse it; only a turn still open after that ends `ambiguous{process_exited}`; then the session's last event is `closed{reason:"the terminal agent exited"}`; the host session stays (log) and the host appends `notice{code:"session_ended"}` (§2.5 seams), so waits see `finished` (waited-on §3.1, §3.2); a later resume does not undo it (row "Resume in another process") |
 | Transcript rewritten or truncated | size below the offset, or the file id changed | §4.1 |
 
 ### 3.5 Excluded
@@ -592,14 +692,14 @@ Every observed session carries `session.bound.observe` (§2.5). The default is
 `input:"none", answers:"none", interrupt:"none"`. A path upgrades it; losing the path (the pane
 closed, the app-server stopped) downgrades it with a new `session.bound`. `aio attach`, the lark-bot
 card and `aio sessions` show the `note` line, e.g. "read only: iTerm2, not in tmux or herdr; type in
-its terminal" or "messages are typed into tmux %3 as you".
+its terminal" or "messages are typed into herdr w1:p1 as you".
 
 ### 5.2 Paths, in the order tried
 
 | Path | When | `input` | Semantics |
 |---|---|---|---|
 | Codex shared app-server | the thread is loaded there (C1) and `thread/resume` does not report another active writer | `native` | `turn/start` (idle); the native turn id comes back, so the turn is matched exactly; approvals later through the same client (C5) |
-| herdr pane | the process is in a herdr pane | `pane` | `agent prompt` first (keeps herdr's readiness gate), else the pane procedure below; pasting raw text into a pane and reading a pane's screen through herdr are **(check)**: `herdr.ts` uses only `agent prompt` and `pane run` today |
+| herdr pane | the process is in a herdr pane herdr answered for (§3.2 step 2a), `observe.input:"pane"` | `pane` | the pane procedure below over herdr's own API: `pane read` (`source:"visible"`) for the screen, `pane send-text` for the paste, `pane send-keys` for Enter, Esc and arrows; herdr's `agent_status` must also say `idle` or `done` (both mean ready for input; `working`, `blocked`, `unknown` → `agent_blocked`). `agent prompt` is not used here: it pastes and submits in one call, so the exact-box check before Enter (§5.3 step 5) and the step records could not be kept. `send-text` sends literal text (herdr's docs), so the executor adds the bracketed-paste wrapping itself (§5.3 step 4) |
 | tmux pane | in a tmux pane, `observe.input:"pane"` | `pane` | the pane procedure below |
 | zellij, wezterm | later increment, only where the CLI addresses a pane by id **(check zellij versions)** | `pane` | same procedure |
 | nothing | bare terminal, SSH, a multiplexer without a pane address | `none` | `input.rejected` at admission (§5.5) |
@@ -622,7 +722,10 @@ turn's end (the text can start a turn of its own); it comes later, once receipts
    (`fp`: the first 64 normalised characters).
 4. **Bracketed paste.** tmux: `load-buffer` from stdin into a named buffer, then
    `paste-buffer -p -d` to the pane (`-p` wraps it in bracketed-paste sequences when the program
-   asked for them). herdr: per §5.2 **(check)**. Then journal `{k:"step", cid, step:"pasted"}`.
+   asked for them). herdr: `pane send-text <pane_id>` sends literal text, so the executor wraps it in
+   `ESC[200~`…`ESC[201~` itself, only for a harness known to turn bracketed paste on (Claude Code
+   and Codex do); the same condition as tmux's `-p`, decided per harness kind instead of read from
+   the pane. Then journal `{k:"step", cid, step:"pasted"}`.
 5. **Delayed Enter.** Wait 300 ms (550 ms above 1.5 KB, 800 ms above 4 KB; cancellable), read the
    screen again. Enter only if no dialog shows **and** the input box holds exactly the pasted text
    (or Claude's collapsed `[Pasted text #N +M lines]` placeholder for it) and nothing else; else no
@@ -735,7 +838,35 @@ The card:
   or the last parsed line's key between turns; plus the fingerprint). On restart, open screen
   requests are reloaded from the journal and a menu on screen is matched to them by fingerprint
   before a new id is minted, so lines appended while the menu stayed up never open a second card.
-- While the menu shows: `session.state requires_action`.
+- While the card is open the lane shows `session.state requires_action` itself (an open request
+  with a `human` resolver, `lane.ts:1052-1055`); the executor sends no `session.state
+  requires_action` (the lane drops a harness's, `lane.ts:1792-1797`). Who answers is the host's
+  `Policy.resolve`, as for any question; for a waited child the waits resolver gives it to the
+  waiter (waited-on §8.1).
+- **Blocked with no card: a choiceless request.** When the agent is blocked but no card can be made
+  (herdr `agent_status:"blocked"` with no menu that passes `screenAsks` yet or at all; or the
+  last bullet's statuses without a pane), the executor opens a request with no options that only
+  says where to answer:
+
+  ```json
+  {"t":"request.opened","requestId":"b:<fileKey>:<turnKey>:<n>","kind":"question",
+   "title":"Claude Code is waiting for an answer in its terminal","risk":{},
+   "questions":[{"id":"blocked","text":"Waiting for an answer in its terminal (herdr w1:p1)."}],
+   "allowedDecisions":[],"allowAlways":false,"defaultDeny":false}
+  ```
+
+  `<n>` counts blocked periods in that turn. It is resolved `request.resolved{decision:null,
+  by:{kind:"harness"}}` when the agent stops being blocked (herdr leaves `blocked`, the status
+  leaves waiting), when its turn ends, or when a menu passes `screenAsks` (resolved first, then the
+  card opens). A decision that still reaches the executor for it (a policy's `auto` deny, the
+  lane's request timeout) sends no key (before increment 5, `RemoteSession.respond` refuses it,
+  with the same effect): the agent stays blocked, and no second choiceless request is opened in the
+  same blocked period. So herdr `blocked` opens the request within one scan, before the menu has
+  been read stably twice; the card still needs `screenAsks` (herdr says *that* it is blocked, the
+  screen says *on what*). The existing rules then apply unchanged: once the resolver is `human`
+  (the policy's, or the waits resolver's for a waited child), the lane shows `requires_action`
+  while a turn is open, the attention fold counts the request as `needs_you` (a request reason
+  does not need an open turn), and waits report it as `needs_you` (waited-on §3.1).
 - **Answer** (`respond`, cid `r:<requestId>`): read the screen again; `screenAsks` false or another
   fingerprint → `stale_request` and `request.resolved{decision:null, by:{kind:"harness"}}`. Else pick
   the choice (the shown digit, then the position, then a unique case-insensitive label match). Each
@@ -750,17 +881,18 @@ The card:
   from the CLI: `aio answer <session> <requestId> --choose 2` (waited-on §6.2) or `/choose` in
   `aio attach`.
 - Without a pane: Claude's registry status `waiting` (**check the value; only `busy`, `idle`,
-  `shell` were seen**) or Codex `waitingOnApproval` (C6) still gives `requires_action` and a
-  `notice{code:"other"}` "waiting for an answer in its terminal": no card, because nothing could
-  answer it.
+  `shell` were seen**) or Codex `waitingOnApproval` (C6) still opens the choiceless request above
+  ("waiting for an answer in its terminal"): no card with options, because nothing could answer it.
 
 ---
 
 ## 7. Stall detection
 
 - **Progress mark.** With a pane: a hash of the screen with spinner and timer lines removed
-  (`esc to interrupt`/`esc to cancel` lines) and all digits removed. Without one: the transcript's
-  size and mtime plus the registry status.
+  (`esc to interrupt`/`esc to cancel` lines) and all digits removed; in a herdr pane also herdr's
+  `state_change_seq` and `completion_seq` (a seq that moves is progress; herdr `blocked` is
+  `requires_action`, never a stall). Without one: the transcript's size and mtime plus the registry
+  status.
 - **Reset** on a new turn, a new transcript line, or an answered card.
 - **Stalled** when the mark is unchanged for the threshold while the session is `running`:
   `session.state stalled` and one `notice{code:"other"}` "no visible progress for 12 min" (both pass
@@ -827,6 +959,8 @@ the command refuses with "list changed, run `aio observe` again". A `ref` always
 - `docs/CHANNELS.md`: `/terminals`, Follow, Interrupt, `/to`; forget and takeover are CLI-only.
 - README "Getting started": "Already running `claude` in tmux? `aio observe follow 1`."
 - `docs/INVARIANTS.md`: the OV group (§2.4); HX-5's note extended to keystrokes.
+- `docs/HOSTS.md` also states the boundary: what the executor reads from herdr, that it offers no
+  raw terminal or pane tree, and the pane-id join (§9).
 - Host-executor §11.1 rewritten to point here.
 
 ### 8.4 Defaults that just work
@@ -839,23 +973,43 @@ the command refuses with "list changed, run `aio observe` again". A `ref` always
 - `aio-exec` not installed: `aio serve` logs one line and `aio observe` prints "install aio-exec
   to see terminal agents on this machine" with the install command; never silence.
 - Every `aio-exec` lists observe instances for the installed harnesses without config edits.
-- Config dirs, transcript dirs, panes (incl. the tmux socket, §3.2): found as in §3.1; nothing to
-  configure for the usual layouts.
+- Config dirs, transcript dirs, panes (incl. the tmux socket, §3.2; herdr through its own CLI:
+  `herdr session list` names every running server, and `--session <name>` reaches each one, the
+  default session included): found as in §3.1; nothing to configure for the usual layouts.
 - Discovery is on; adoption is one command or one tap (§13 decision 1).
 
 ---
 
-## 9. What a display plugin may add (optional)
+## 9. What a display plugin may add (optional), and what agents-io does not do
+
+**Not agents-io's (Boundary).** agents-io offers no raw live terminal of a pane (no screen mirror,
+no byte stream, no token-level streaming by sampling the pane), no view of herdr's pane tree
+(workspaces, tabs, layout, focus), and no raw keystroke passthrough or interactive typing into a
+pane. A person's message from lark-bot or the CLI is typed into the pane "as you" (§5.1), but only
+as a structured input the host dispatched: the only bytes agents-io sends are the steps of such an
+input, an interrupt or a card answer (§5, §6, OV-10). Those belong to the terminal display tool's node on that machine, which reads herdr on its
+own; the executor and the node never talk to each other.
+
+**The join.** When both are installed, a client (a display, or a page that shows both) joins a
+pane's live terminal (from the node) to its structured conversation (from agents-io) by pane id:
+`session.bound.observe.pane` and `SessionInfo.observed.pane` (§2.5), and `where` in the
+`observed` lists, carry the pane the executor bound, in herdr's (or tmux's) own form: the server
+(herdr session name or tmux socket) and the pane id, since a pane id alone is unique only within
+one server. Nothing else is
+shared; neither side needs the other to work.
 
 A display (persona or another) reads the same session logs through the existing projections and
 may add, in its own plugin:
 
-- a live terminal view (screen mirror) and token-level streaming by sampling the pane;
+- that live terminal and the pane tree, from its own node, joined by pane id;
 - "bring this pane to the front", presence (is the person at the machine);
 - a richer picker over the `observed` lists (the host exposes them to modules read-only).
 
-It does not feed waits or open sessions of its own for panes it shows (waited-on §9); agents-io
-remains complete without it.
+Where an executor runs, the display does not feed waits or open sessions of its own for panes it
+shows: the executor already knows which session a pane holds and whether its agent is blocked, from
+herdr directly (§3.2). Only for a machine with no executor may a display's plugin ask its node
+through a hub and bring those agents in itself, outside the core (waited-on §9). agents-io remains
+complete without any display.
 
 ---
 
@@ -867,7 +1021,7 @@ remains complete without it.
    `UserPromptSubmit` marker still the receipt (`tui.ts:177-190`); `interrupt` becomes true (Esc,
    §5.7); `questions` becomes true for dialogs no hook covers (folder trust, `AskUserQuestion`, plan
    confirmation) through §6 cards, never while a `PermissionRequest` hook card is open. Without a
-   pane: unchanged.
+   pane: unchanged. The pane id is exposed as for an observed session (§2.5), for the display join.
 2. **herdr delivery guard** (`native-dispatch/src/herdr.ts:62-78`): before `agent prompt` falls back,
    and always for `pane run`, read the screen and refuse over a dialog or typed text; `pane run`
    uses bracketed paste and a delayed Enter (the screen package, §2.2).
@@ -950,13 +1104,31 @@ and printed by `aio observe` when no executor is connected) shows its turns, too
 `aio attach` on the host, a typed input there is refused with the read-only reason, and an
 executor SIGKILL mid-turn leaves no duplicate rows.
 
+**1c. herdr, read directly (early, before limited input).** Built on 1a on the executor; its
+fields cross the link once 1b is in. `observe/herdr.ts` (the machine's `herdr` binary, `observe.herdr`,
+`observe.herdrPath`, CLI only): `session list` and one `agent list` per running server, `pane
+process-info` (and `pane list` for agents herdr has not detected) matched by `shell_pid` on the
+ancestor chain (§3.2 step 2a); `agent_session` as an explicit id (§3.3 rules 1 and 5); herdr
+`agent_status` as the state of listed and adopted sessions, `blocked` → `requires_action` in the
+`observed` list and, on an adopted session, the choiceless request of §6 (no card yet); polling
+every 4 s, no event subscription (§2.2); `where:{mux:"herdr", server, pane}`; owner keys on
+`terminal_id` and the pane-move row of §3.4; `session.bound.observe.pane` and
+`SessionInfo.observed.pane` (§2.5); "herdr did not answer" downgrade. No keys, no screen parsing.
+OV-9 and OV-10 written. Tests: the §12 "herdr" row. Done when, with herdr and agents-io alone on a
+machine (no display, no node, no hub), `aio-exec observe` lists a `claude` started in a herdr pane
+(in the default or a named herdr session) with its server and pane id, bound, and shows it
+`requires_action` within one scan when it stops on a permission prompt; with 1b, its adopted
+session gets the choiceless request, which a wait reports as `needs_you` (waited-on §3.1).
+
 2. **Zero-step local observing and lark-bot.** The local child executor and the not-installed hint
    (§8.4); `/terminals`, Follow (person wait + mirror), Stop following; the `exclude` frame;
    `aio sessions` marks; `aio observe enable|disable`; OV-7's refusal (cheap, protects driven
    sessions).
 3. **Codex, read only.** Argv and unique-candidate binding, held-lock and app-server status,
    `originator` exclusion, the rollout parser (§4.4, one source per kind), `planSteps` exported.
-4. **Limited input.** `pane.ts` (tmux with the socket rule, herdr), `input.ts` (guard, paste, exact
+4. **Limited input.** `pane.ts` (herdr over `observe/herdr.ts` first, then tmux with the socket
+   rule); the herdr socket client with the `pane.agent_status_changed` / `pane.moved` wake-up
+   (§2.2); `input.ts` (guard, paste, exact
    box check, Enter, receipt incl. slash commands, step records), Codex `turn/start` on the shared
    app-server; `session.bound.observe` upgrades; `agent_blocked` retry on idle; `/to`;
    `delivery_unconfirmed`.
@@ -985,11 +1157,12 @@ which harness version it models.
 | Tail and replay | `tail.local.test.ts` | a line split across two reads; a file truncated and rewritten (inode change) resumes after the last seen key with no repeat; restart from the last `ev` cursor emits each event once (incl. an open `message.id` buffer); re-follow with a new `bid` continues from the per-native cursor; opening a long file imports only the last turn and the latest plan |
 | Binding | `bind.local.test.ts` (table-driven, fake `ps`/registry/fs) | registry id wins over a newer file in the same dir and over argv; a stale registry file (dead pid, or mismatched start) is not explicit; `procStart` in UTC matches `lstart` under a non-UTC `TZ`; explicit id with a missing file stays unbound and its id is never a candidate for another process; two processes in one cwd: both unbound; one process, one candidate: bound; Codex header-only rollouts not claimed; Codex resume without id: unbound with a note; side chains excluded; agents-io descendants never listed, even with `--resume` in argv; pane reuse retires claims; pid reuse; `/clear` re-binds in place; a second process on an adopted id is not auto-adopted; excluded ids not listed |
 | Screen | `packages/executor/test/observe/screen.test.ts`, `fixtures/screens/*.txt` | a Claude edit-approval menu; folder trust; a Codex numbered menu with a cursor (keys are arrows + Enter); a Markdown numbered list in an answer is not a menu; idle prompt below a list is not a menu; CJK labels wrap; spinner/timer lines and digits do not change the progress hash |
-| Input | `input.local.test.ts` with a fake pane | refused over a dialog, over typed text, on unknown screens; exact bytes of the bracketed paste with `ESC[201~` removed; delays by size; intent and `pasted` fsync before the bytes; no Enter when the box holds more than our text; collapsed paste placeholder accepted; receipt matches and maps the native turn to the host turn with `nativeTurnId`; slash input receipt; no receipt → one Enter only while exactly our text remains → `ambiguous delivery_unconfirmed`; restart with `pasted` and no `entered`: no Enter, the stated reason; restart with an intent: receipt found → accepted, not found → unknown, nothing pasted; card answer stops when the fingerprint changes between arrows and Enter |
+| herdr | `packages/executor/test/observe/herdr.local.test.ts` with a fake `herdr` binary (`observe.herdrPath` pointing at a script that prints fixed JSON envelopes) | `session list` + `agent list` per server + `pane process-info` bind a pane to the `ps` process by `shell_pid` on its ancestor chain, also while another program holds the pane's foreground; two servers with the same pane id `w1:p1` stay apart; an agent herdr has not detected is still given its pane through `pane list`; a `pane move` (new pane id, same `terminal_id`) re-emits `session.bound` and is not a restart; `agent_session` kind `id` is explicit, below a live registry file; `agent_status` mapping incl. `idle`/`done` → `idle` and `blocked` → `requires_action` with one choiceless request and no card, resolved when `blocked` ends; a timeout's deny on it sends no key; `title`/`terminal_title` never in `observed`; `where` and `session.bound.observe.pane` carry the herdr server and pane id; no `--machine`/`--remote` in any argv; herdr missing or failing → no error, `input:"none"`, the note; the executor runs no program but `herdr`, `ps`, `lsof`, `tmux` (`#OV-9`, a spawn spy); no raw screen text in any frame (`#OV-10`) |
+| Input | `input.local.test.ts` with a fake pane | refused over a dialog, over typed text, on unknown screens; in a herdr pane accepted on `idle` and `done`, refused on `working`, `blocked`, `unknown`; exact bytes of the bracketed paste with `ESC[201~` removed (herdr: wrapped by the executor, since `send-text` is literal); delays by size; intent and `pasted` fsync before the bytes; no Enter when the box holds more than our text; collapsed paste placeholder accepted; receipt matches and maps the native turn to the host turn with `nativeTurnId`; slash input receipt; no receipt → one Enter only while exactly our text remains → `ambiguous delivery_unconfirmed`; restart with `pasted` and no `entered`: no Enter, the stated reason; restart with an intent: receipt found → accepted, not found → unknown, nothing pasted; card answer stops when the fingerprint changes between arrows and Enter |
 | Host | `harness/remote/test/observe.local.test.ts` | filter fences non-`o:` turns on observe bindings and passes `o:` with `foreign` and `harness`; a replayed `o:` turn matching a host turn's `nativeTurnId` is fenced; `lanes.open` with `resume` is idempotent; the host writes `continuity` on a new native id; admission rejects on `input:"none"` and for non-owners, with the reason on the reply route; resume of a known native id re-binds the same session only when it has no live binding; list numbers refused after a `rev` change |
 | End to end | `packages/executor/test/observe.e2e.test.ts` (two processes, as `two-process.e2e.test.ts`) | a fake terminal agent: a live child process (so `kill(pid,0)` succeeds) that writes a registry file (`procStart` in UTC, §3.1) into a temp dir named by `observe.claudeConfigDirs` and appends fixture lines on a timer; discovered through an injected process list (`AIO_EXEC_OBSERVE_PS`, a test-only env var naming a file of fake `ps` output whose start time matches the registry by the §3.1 rule); `aio observe follow` shows its turns in order; executor SIGKILL mid-turn and restart: the binding reopens by itself, no duplicate rows, gapless `x`; the agent exits: remaining lines are drained, then the open turn ends ambiguous and the session stays |
 
-Tags `#OV-1`..`#OV-8` on the tests that prove each invariant (OV-1: a fixture dir with a key file
+Tags `#OV-1`..`#OV-10` on the tests that prove each invariant (OV-1: a fixture dir with a key file
 and a credentials file asserts they are never opened, through an fs spy).
 
 ---
@@ -1035,3 +1208,30 @@ Rejected: none outright. Two choices among offered fixes: new notice codes and a
 `session.state.reason` field were not added (`other` carries the text, no protocol change); the
 local child stays in increment 2 rather than 1, with the one-time join documented in 1b, because
 1a already needs no setup at all.
+
+Applied from the owner's boundary ruling (2026-12-04): the Boundary paragraph; herdr read directly
+by the executor as a first-class source (§1 herdr rows and snapshot facts, §2.2 `observe/herdr.ts`
+and config, §3.1 rows, §3.2 step 2a, §3.3 rules 1, 4, 5); herdr input over its own `pane read` /
+`send-text` / `send-keys`, `agent prompt` dropped for observed sessions, bracketed paste still
+**(check)** (§5.2, §5.3); herdr `blocked` as `requires_action` (§6), herdr seqs in the progress
+mark (§7); §9 rewritten (what agents-io does not do, the pane-id join, the no-executor fallback
+outside the core); `pane` added to `session.bound.observe` and `SessionInfo.observed` (§2.5);
+increment 1c; OV-9, OV-10; R19; decision 8. The earlier "herdr paste and screen marked (check)"
+item is superseded by §5.2.
+
+Applied from the review of that revision (2026-12-04): a blocked agent with no card is a
+choiceless `request.opened` from the executor instead of a harness `session.state
+requires_action`, which the lane drops (`lane.ts:1792-1797`), so `needs_you` follows the existing
+attention and waits rules and no lane change is needed (§6, §2.5 seams); herdr input accepts `done`
+like `idle` (§5.2); no event subscription in 1c, since herdr's CLI has none: polling, with the
+socket client moved to increment 4 (§2.2, §3.2, §11); every running herdr server enumerated and
+the server carried next to the pane id in `where` and `pane`, `--machine`/`--remote` forbidden
+(§1, §2.5, §3.2, OV-9); herdr owner keys on `terminal_id` and a pane move re-emits `session.bound`
+(§3.2 step 4, §3.4); pane match by `shell_pid` on the ancestor chain, with `pane list` for agents
+herdr has not detected (§3.2 step 2a); §9 states the line as "no raw keystroke passthrough or
+interactive typing" instead of "never types on a person's behalf"; `session_ended` on exit and
+forget is a listed host seam, and a later resume does not undo it (§2.5, §3.4); the `observed`
+`state` enum named (§2.5); bracketed paste settled: herdr's `send-text` is literal, so the
+executor wraps it for harnesses that turn bracketed paste on (§5.3); generic pane id `w1:p1` in
+examples; decision 7 counts `pane` and `SessionInfo.observed`. Left as **(check)**: whether
+`terminal_id` survives `pane move` (§3.2 step 4, with its fallback).
