@@ -58,7 +58,7 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   },
   cli: {
     executor: {
-      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | list   (machines whose executor (aio-exec) runs this daemon\'s remote harnesses)',
+      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | list   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
       options: { approved: 'boolean' },
       run: (a) => executorCli(a),
     },
@@ -159,7 +159,7 @@ function render(cmd: ExecutorCommand, v: unknown): string {
     case 'invite': {
       const x = v as { link: string; expiresAt: number; rejoin: boolean };
       const how = cmd.approved ? 'it is approved already: the first machine to join gets it' : `then approve it: aio executor approve ${cmd.name}`;
-      return `${x.link}\n\nOn ${cmd.name}: aio-exec join '${x.link}'\n${how}. The link is valid until ${new Date(x.expiresAt).toISOString()}${x.rejoin ? `; ${cmd.name} keeps its sessions` : ''}.\n`;
+      return `${x.link}\n\nOn ${cmd.name}: aio exec join '${x.link}'\n${how}. The link is valid until ${new Date(x.expiresAt).toISOString()}${x.rejoin ? `; ${cmd.name} keeps its sessions` : ''}.\n`;
     }
     case 'approve': {
       const x = v as { hostname?: string; address?: string };

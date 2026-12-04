@@ -108,7 +108,7 @@ export class RemoteHarness implements HarnessAdapter {
     // Without the listener no executor can connect: say so now instead of leaving the turn waiting.
     if (host.publicUrl === undefined) throw new RemoteError('unavailable', `harness instance ${this.id} runs on machine ${name}, but this daemon does not serve executors: add an "executors" section to its config`);
     const m = host.machine(name);
-    if (!m) throw new RemoteError('machine_unknown', `machine ${name} is not enrolled: run aio executor invite ${name} on the host, then aio-exec join <link> on that machine`);
+    if (!m) throw new RemoteError('machine_unknown', `machine ${name} is not enrolled: run aio executor invite ${name} on the host, then aio exec join <link> on that machine`);
     if (m.state === 'revoked') throw new RemoteError('machine_revoked', `machine ${name} was revoked: invite it again`);
     if (m.state !== 'approved') throw new RemoteError('machine_pending', `machine ${name} is not approved yet: aio executor approve ${name}`);
     const row = host.pin(args.sessionKey, this.id, m);

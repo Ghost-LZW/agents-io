@@ -97,7 +97,7 @@ describe('aio-exec observe (observe-only §8.1)', () => {
     expect(rows[0]).toMatch(/^ {2}d_[a-z2-7]{10} +claude +- +~\/app +.+? +running +none +yes$/);
     expect(rows[1]).toMatch(/^ {2}d_[a-z2-7]{10} +claude +- +- +.+? +unknown +none +no {2}\(no registry file in ~\/claude /);
     expect(text).toContain("1 more outside this executor's cwdRoots is not shown\n");
-    expect(text).toContain('follow one: aio-exec observe --follow <ref>');
+    expect(text).toContain('follow one: aio exec observe --follow <ref>');
   });
 
   it('picks one by ref, conversation id or a prefix of either; refuses an ambiguous prefix, a list position, an unknown name and an unbound agent (exit 1, with its reason)', async () => {
@@ -122,7 +122,7 @@ describe('aio-exec observe (observe-only §8.1)', () => {
     expect(pick(list, 'd_')).toMatch(/^no terminal agent "d_" here now/);
     const err: string[] = [];
     expect(await observeCommand({ ...m.opts({ follow: unbound!.entry.ref }), out: () => {}, err: (s) => void err.push(s) })).toBe(1);
-    expect(err.join('')).toMatch(new RegExp(`^aio-exec observe: ${unbound!.entry.ref} is not bound to a conversation: no registry file in `));
+    expect(err.join('')).toMatch(new RegExp(`^aio exec observe: ${unbound!.entry.ref} is not bound to a conversation: no registry file in `));
   });
 
   it('follows through a rewrite whose last line is gone (emptied and written again): each turn, tool, answer and usage is printed once, the turn ends once', async () => {

@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { Attention, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
+import { handOver } from './exec.js';
 import {
   CLI_COMMON_OPTIONS,
   CommandError,
@@ -76,6 +77,10 @@ test hooks (fault injection; only when \`aio serve\` runs with AIO_TEST_HOOKS=1,
 
 console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config \`console\`)
   aio console-link                                                    (prints a one-time login URL, valid 5 min)
+
+executor (this machine runs harnesses for a host elsewhere; docs/HOSTS.md §4.14)
+  aio exec      join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
+                                                                      (aio exec --help: all of them; hands over to the executor program)
 ${moduleUsage()}
 
 watch keys: ${WATCH_SPEC_HELP}
@@ -1060,6 +1065,9 @@ async function configModuleCommand(name: string, argv: string[]): Promise<Module
 export async function main(argv: string[]): Promise<number> {
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
+  // The executor's operations: everything after `exec` is its own (options too), handed over as is.
+  if (argv[0] === 'exec') return handOver(argv.slice(1));
+  if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');
   if (name !== undefined && !(name in COMMANDS) && name !== 'help' && name !== 'e2e' && !builtinHarnesses.cliCommand(name)) {
     const c = builtinModules.cliCommand(name)?.command ?? (await configModuleCommand(name, argv));
     if (c) {
@@ -1106,7 +1114,9 @@ export function exitCodeFor(e: unknown): number {
 
 /** Run the CLI and exit the process with its code (the `aio` bin). */
 export function run(argv: string[]): void {
-  main(argv).then(
+  // `aio exec`: this process becomes the executor where it can (exec.ts, `execve`); `main` runs it as a child.
+  const execve = process.platform === 'win32' || typeof process.execve !== 'function' ? undefined : (file: string, args: string[], env: NodeJS.ProcessEnv) => process.execve!(file, args, env);
+  (argv[0] === 'exec' ? handOver(argv.slice(1), execve ? { execve } : {}) : main(argv)).then(
     (code) => process.exit(code),
     (e: Error) => {
       const code = exitCodeFor(e);

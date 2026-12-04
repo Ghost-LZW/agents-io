@@ -238,7 +238,7 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.state, l.entry.note ?? ''])).toEqual([
       [101, true, 's-1', 'running', ''],
       [104, false, '-', 'unknown', "its registry file is from another process (stale): can't tell which conversation is its"],
-      [108, false, '-', 'unknown', expect.stringMatching(/^no registry file in ~\/claude \(started with another CLAUDE_CONFIG_DIR\? give aio-exec the same one; or Claude Code before 2\.1\)/)],
+      [108, false, '-', 'unknown', expect.stringMatching(/^no registry file in ~\/claude \(started with another CLAUDE_CONFIG_DIR\? give aio exec the same one; or Claude Code before 2\.1\)/)],
     ]);
     // 109 is left out (its cwd is outside the roots), and counted.
     expect(d.outside).toBe(1);

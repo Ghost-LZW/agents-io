@@ -116,7 +116,7 @@ export function readConfigFile(path: string): ExecutorConfigFile {
     raw = JSON.parse(readFileSync(path, 'utf8'));
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
-    throw new ConfigError(err.code === 'ENOENT' ? `no executor config at ${path}: run \`aio-exec join <invite link>\` first` : `${path}: ${err.message}`);
+    throw new ConfigError(err.code === 'ENOENT' ? `no executor config at ${path}: run \`aio exec join <invite link>\` first` : `${path}: ${err.message}`);
   }
   if (!Value.Check(ExecutorConfigSchema, raw)) {
     const first = [...Value.Errors(ExecutorConfigSchema, raw)][0];

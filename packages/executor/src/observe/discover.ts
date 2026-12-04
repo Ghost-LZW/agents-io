@@ -346,7 +346,7 @@ export class Discovery {
       } else {
         p.note = found
           ? "its registry file is from another process (stale): can't tell which conversation is its"
-          : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio-exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
+          : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
       }
       // An unknown cwd (no live registry file) is listed: it can't bind or be followed, and its note says why.
       if (p.cwd && !this.inRoots(p.cwd, p.cwdReal)) {

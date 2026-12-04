@@ -106,7 +106,7 @@ export class Dialer {
     try {
       token = typeof this.o.token === 'function' ? this.o.token() : this.o.token;
     } catch (err) {
-      this.say('warn', `cannot read this machine's token for ${this.o.url} (${err instanceof Error ? err.message : String(err)}): join again with an invite link (\`aio-exec join <link>\`)`);
+      this.say('warn', `cannot read this machine's token for ${this.o.url} (${err instanceof Error ? err.message : String(err)}): join again with an invite link (\`aio exec join <link>\`)`);
       this.state = 'offline';
       return this.schedule(this.t.refusedMs);
     }
@@ -192,7 +192,7 @@ export class Dialer {
       else if (refused === undefined && code !== EXEC_CLOSE.revoked) this.say('warn', `cannot reach the host at ${this.o.url} (${netError ?? `closed ${code}`}); trying again`);
       const tokenRefused = refused === EXEC_UPGRADE_STATUS.tokenRefused || refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked;
       if (tokenRefused) {
-        if (!this.refusedLogged) this.o.log('error', 'the host refused this machine\'s token: join again with a new invite link (`aio-exec join <link>`)');
+        if (!this.refusedLogged) this.o.log('error', 'the host refused this machine\'s token: join again with a new invite link (`aio exec join <link>`)');
         this.refusedLogged = true;
         return this.schedule(this.t.refusedMs);
       }

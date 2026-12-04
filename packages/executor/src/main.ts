@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs';
+import { basename, delimiter, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { ExecLog } from './bindings.js';
@@ -20,11 +21,26 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *
  * Common: --state <dir> (default $XDG_STATE_HOME/aio-exec), --config <file> (default
  * $XDG_CONFIG_HOME/aio-exec/config.json), --verbose.
+ *
+ * Users never run aio-exec by name: they run `aio exec <op> …`. With the daemon installed, its `aio`
+ * hands over to this program (packages/daemon/src/exec.ts). On a machine with only the executor, `aio`
+ * is a link to this program, and invoked as `aio` it answers `aio exec …` itself (`invokedAsAio`,
+ * `aioLauncher`), with no daemon package. The package has no `aio` bin, which would clash with the
+ * daemon's where both are installed: the install makes the link (packages/daemon/README.md,
+ * "Executors"), to this file (dist/main.js), not to a shell shim of `aio-exec` (the name is lost
+ * through it), and only where no `aio` is on PATH yet: a link ahead of the daemon's `aio` would hide
+ * it (the launcher then names the hidden one, `shadowedAio`). A symbolic link serves the Node program;
+ * for a compiled single-file binary make a hard link in the same directory, since such a binary may
+ * only see its resolved path through a symbolic one.
  */
 
-const USAGE = `usage: aio-exec join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]   [--state <dir>] [--config <file>] [--verbose]`;
+/** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
+export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]   [--state <dir>] [--config <file>] [--verbose]`;
+
+export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
+  const USAGE = usage(prog);
   const { values, positionals } = parseArgs({
     args: [...argv],
     allowPositionals: true,
@@ -43,13 +59,13 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
-  if (cmd !== 'observe' && (values.follow !== undefined || values.json)) return (process.stderr.write(`aio-exec: --follow and --json are options of observe\n${USAGE}\n`), 2);
-  if (cmd === 'observe' && rest.length) return (process.stderr.write(`aio-exec observe: unexpected "${rest[0]}" (follow one with --follow <ref>)\n`), 2);
+  if (cmd !== 'observe' && (values.follow !== undefined || values.json)) return (process.stderr.write(`${prog}: --follow and --json are options of observe\n${USAGE}\n`), 2);
+  if (cmd === 'observe' && rest.length) return (process.stderr.write(`${prog} observe: unexpected "${rest[0]}" (follow one with --follow <ref>)\n`), 2);
   const stateDir = values.state ?? defaultStateDir(env);
   const configPath = values.config ?? defaultConfigPath(env);
   const log: ExecLog = (level, msg) => {
     if (level === 'debug' && !values.verbose) return;
-    process.stderr.write(`aio-exec ${level}: ${msg}\n`);
+    process.stderr.write(`${prog} ${level}: ${msg}\n`);
   };
 
   if (cmd === 'join') {
@@ -66,9 +82,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     try {
       return await serve(stateDir, configPath, log);
     } catch (e) {
-      // aio-exec already runs here: it reads the token at its next connection; a host it did not serve needs a restart.
+      // The executor already runs here: it reads the token at its next connection; a host it did not serve needs a restart.
       if (!(e instanceof LockError)) throw e;
-      log('info', `joined; the aio-exec already running here${e.pid ? ` (pid ${e.pid})` : ''} uses the new token at its next connection${joined.already ? '' : ', or restart it if it did not serve this host before'}`);
+      log('info', `joined; the executor already running here${e.pid ? ` (pid ${e.pid})` : ''} uses the new token at its next connection${joined.already ? '' : ', or restart it if it did not serve this host before'}`);
       return 0;
     }
   }
@@ -105,12 +121,95 @@ async function serve(stateDir: string, configPath: string, log: ExecLog): Promis
   return 0;
 }
 
-const invoked = process.argv[1] ? pathToFileURL(realpathSync(process.argv[1])).href : undefined;
-if (invoked === import.meta.url) {
-  main(process.argv.slice(2)).then(
+/** A program name without its directory and a Windows or script extension. */
+const programName = (p: string) => basename(p).replace(/\.(exe|cmd|js|mjs)$/i, '');
+
+/**
+ * Whether this program was started as `aio` (a link named `aio` to it): the script's path under Node
+ * (`process.argv[1]`), and for a compiled single-file binary, whose `argv[1]` is a path inside the
+ * binary, the name it was started by (`process.argv0`) or its own path (`process.execPath`).
+ */
+export function invokedAsAio(p: { argv: readonly string[]; argv0: string; execPath: string } = process): boolean {
+  return [p.argv[1], p.argv0, p.execPath].some((x) => typeof x === 'string' && x !== '' && programName(x) === 'aio');
+}
+
+export const AIO_LAUNCHER_HELP = `aio: this machine has only the executor, which runs harnesses here for a host elsewhere.
+The host's commands (aio serve, aio attach, aio input, …) come with the daemon (@agents-io/daemon).
+
+  aio exec join <invite link> [--no-run]       join a host (its owner approves), then serve it
+  aio exec run                                 serve the hosts this machine joined
+  aio exec status                              which hosts, and whether this machine has their token
+  aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
+  aio exec --help                              the options`;
+
+/** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */
+const selfFile = (p: { argv: readonly string[]; execPath: string } = process) => {
+  const script = p.argv[1];
+  try {
+    if (script && statSync(script).isFile()) return script;
+  } catch {
+    // Not a file: a path inside a compiled binary.
+  }
+  return p.execPath;
+};
+
+/**
+ * Another `aio` on PATH than this program (the same file through any link is this program): the
+ * daemon's, which a link named `aio` to this program ahead of it on PATH hides.
+ */
+export function shadowedAio(path: string | undefined, self: string): string | undefined {
+  let me;
+  try {
+    me = statSync(self);
+  } catch {
+    return undefined;
+  }
+  for (const dir of (path ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const file = joinPath(dir, 'aio');
+    try {
+      const st = statSync(file);
+      if (!st.isFile() || (st.dev === me.dev && st.ino === me.ino)) continue;
+      accessSync(file, fsConstants.X_OK);
+      return file;
+    } catch {
+      // None here, or not executable.
+    }
+  }
+  return undefined;
+}
+
+/** `aio …` on a machine with only the executor: `aio exec <op> …` is this program's `<op> …`; anything else gets the help. */
+export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
+  if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
+  const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);
+  const write = help ? (o.out ?? ((s) => void process.stdout.write(s))) : (o.err ?? ((s) => void process.stderr.write(s)));
+  // The daemon is here after all, behind this link on PATH: say which `aio` has the command.
+  const other = help ? undefined : shadowedAio(env.PATH, o.self ?? selfFile());
+  const hidden = other ? `aio: this aio is the executor's link and comes first on PATH; the daemon's aio is ${other}: remove this link, or run that one\n` : '';
+  write(`${help ? '' : `aio: unknown command ${JSON.stringify(argv[0])} here\n${hidden}`}${AIO_LAUNCHER_HELP}\n`);
+  return help ? 0 : 2;
+}
+
+// A compiled binary's `argv[1]` is a path inside the binary (realpath fails) and its `import.meta.url`
+// may not be the entry's: `import.meta.main` first (Node 24.2+, bun), then the path compare.
+const realOr = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+const invoked = process.argv[1] ? pathToFileURL(realOr(process.argv[1])).href : undefined;
+if ((import.meta as { main?: boolean }).main ?? invoked === import.meta.url) {
+  // Reached through `aio exec` of the daemon: only the usage lines use the name; harnesses never see it.
+  const prog = process.env[EXEC_PROG_ENV] || 'aio-exec';
+  delete process.env[EXEC_PROG_ENV];
+  const asAio = invokedAsAio(process);
+  (asAio ? aioLauncher(process.argv.slice(2)) : main(process.argv.slice(2), process.env, prog)).then(
     (code) => process.exit(code),
     (err: unknown) => {
-      process.stderr.write(`aio-exec: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.stderr.write(`${asAio ? 'aio exec' : prog}: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);
     },
   );
