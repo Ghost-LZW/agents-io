@@ -1,7 +1,8 @@
 # Where a session runs, on which model, and its earlier sessions: placement, create, run config, past sessions
 
 > Status: design (2026-12-05), revised after review. Increment 1 (§6 item 1, placement) is built:
-> see the as-built notes under §1.5. The rest is not implemented. Written against
+> see the as-built notes under §1.5. Increment 2 (§6 item 2, create with agents-io's own config)
+> is built: see the as-built notes under §2.6. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -814,6 +815,79 @@ $ aio models --on box-a
    Code and Codex, `model_source_failed`, `reopen_needed` handling.
 
 `pane` on the frame, `SessionLaunch.pane` and its codes come with §5.6 step 1a, after step 1 here.
+
+**As built (increment 2, step 1 above, 2026-12-05).** As above (docs/HOSTS.md §4.20; INVARIANTS
+PL-3, PL-5), with these differences:
+
+- The feature is named `session.create.place` (with `models`), not `session.create`.
+- The frame is `{ opId, agent?, machine?, cwd?, harness?, model?, effort?, title?, input? }`:
+  `opId` is required; there is no `sessionKey` (no `session_exists`) and no `whenAway` (an away
+  machine is always `machine_away`; nothing is queued at create). The key is minted from the
+  principal and `opId` (`s:<agent>:<12 base32>`), and so is the first input's id, so a retry after
+  a crash between the writes and the kept answer finds the first session (`created: false`) and a
+  duplicate input. A first message that is not taken leaves the session created and answers
+  `input: { disposition: "rejected", error }`.
+- The order the codes are checked in is `no_agent`, `machine_unknown`, `machine_away`,
+  `cwd_refused`, `harness_unavailable`, `model_unknown`, `model_unavailable`: the directory before
+  the harness (the harness is decided first, from the model's kind, and refused after the
+  directory). `machine_unknown` does not tell pending or revoked machines apart (the placement
+  provider lists approved machines only). `cwd_refused`'s `detail.reason` is one of
+  `not_absolute`, `outside_roots`, `missing`, `not_a_directory`, `unreadable`.
+- The owner's directory on this machine: any existing directory after `~` expansion and realpath
+  that can be read and entered (§8's recommendation; `unreadable` as the executor says it). A host
+  connection may create on this machine only, within the agent's `sessionParams.cwdRoots`, and
+  may not choose `harness`, `model` or `effort` (`launch_not_allowed`, `detail.fields`): a host
+  chooses where, never what runs, until `sessionParams.machines` / `.models` exist.
+- The key is minted once the agent is known; when a session with a `place:` row is already there
+  (a retry after a crash, before the receipt was kept), nothing is checked again: `created: false`,
+  `checked` as the first time said (`place.unchecked`), the first input sent again with its fixed
+  id. Refusals that may pass later (`machine_away`, `timeout`, `aborted`, `unavailable`,
+  `place_check_failed`) are not kept against the `opId` (`ClientOps.run`'s `undecided`); every
+  other refusal is (PR-3).
+- No harness named: the agent's own instance, never another of its kind when it is unavailable
+  (`harness_unavailable`); on this machine only config instances count (not the local executor's
+  targets). The agent's `model` / `effort` go only to an instance of the agent's kind.
+- `SessionLaunch.machine` / `.harness` / `.model` / `.resume` are not added: `session.prepare`, route
+  callouts and `inbound.redispatch` do not place sessions yet. A created session's place is kept
+  in the flag `place:<key>` (`{ machine, instance, kind, target?, cwd?, shown? }`), not in
+  `daemon_session_launch`; a local directory is the session's launch (configured agents) or its
+  `cwd:` flag (the unconfigured default agent), as before.
+- `ModulePlacement.adapterFor(machine, target, { cwdOf })`: one adapter per `(machine, target)`,
+  `@<machine>/<target>`, built and kept by the gateway's `harness()` like an instance (so
+  `adopts`, `keepsQueue`, `availability` and caps read through), each session's directory from
+  `cwdOf` (the place record). `ModulePlacement.query(machine, 'place.check', args)` rejects with
+  `{ code, message, detail? }`. No `query` op but `place.check`; it checks the directory and the
+  target (`harness_unknown` → `harness_unavailable`), no `namedModel` or `bid` (§2.6 step 2).
+- On another machine, a created session with no model sends the agent's own `model` (if its
+  config sets one) or none, so that machine's instance runs its own model; not the host instance's
+  `run.model`. No directory on the agent's own machine: its instance's directory there.
+- `placement.cwd` of a session created on another machine is the directory as its executor
+  answered `place.check` (home shortened), else as written.
+- `session.placed` of a created session is written at the create, with `title`; none is written
+  again at its first open.
+- `id:<x>` keeps `named: { name: x, source: "id" }`, so `placement.model` is the id. A bare
+  `/model <x>` in a chat keeps setting a model id (no `named`); the names `/model list` shows are
+  taken as shown (`/model preset:<p>` is `/preset <p>`, `/preset preset:<p>` too; `/model
+  instance:<i>` sets `named`; `/model id:<x>` the id). Setting `preset` or `model` without `named`
+  clears it.
+- `runConfig.set` already refuses, for a session created somewhere: a preset or `instance:` name
+  running on another machine (`machine_mismatch`), a preset whose kind the session's machine does
+  not drive (`harness_unavailable`), an unknown `instance:` name (`model_unknown`). A preset of
+  another kind that the machine drives maps to that kind's target (no `newContext` yet, §3).
+- `models`: instances first (on this machine also those that cannot be built, `ready: false` with
+  why), then presets; `at` is when the list was made, `stale` is true for an away machine (from its
+  last `hello`); `sources` is `config` only.
+- `aio new` has no `--key`, `--queue-if-away`, `--attach`; without a message it creates, prints the
+  key and how to attach, and returns. `aio models` has `--on`, `--kind`, `--session`, `--json`.
+  Exit codes: 65 a refused value, 75 machine away, 69 no daemon or one without the feature (read
+  from `client.features`, not from `invalid_frame`), 77 unauthorized, 2 a value the frame's schema
+  refuses. A relative `--cwd` is resolved against the current directory when the machine is this one.
+- Chat: `/new [@agent] [--on] [--cwd] [--harness] [--model] [--effort] [title]` (flags before the
+  title; the owner's only; also after `/new @agent`); `/new --on` alone lists the machines. `/model list [--on <machine>]`.
+  The topic is made, then placed: two steps, not one transaction; a failed write of the place is
+  said in the reply (the topic runs where its agent runs), never thrown.
+- `runConfig.set`'s "another machine" is an instance whose sessions run elsewhere: `remote`, or an
+  adapter with `placeOf` (the same test `machines` and `models` use).
 
 ## 3. Reading and changing a session's model and effort (`session.config`)
 

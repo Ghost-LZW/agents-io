@@ -991,6 +991,19 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   it runs (`box-a:~/src/app claude-code fast/high`: machine, directory, harness kind, the model set
   for it; feature `session.placement`, PL-1), and last `attention <state>` with what is pending in parentheses (e.g.
   `attention needs_you (request r1, 2 queued)`; LN-11). `--json` prints `SessionInfo[]` as is.
+- `aio new [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>]
+  [--title <t>] [--detach] [<first message…>]` creates a session there (feature `session.create.place`,
+  docs/HOSTS.md §4.20): every value is checked first (on another machine by its executor), the key and
+  where it runs are printed, then the first message's turn as `aio input --wait` shows it. A model
+  name comes from this config: `preset:<p>`, `instance:<i>` (on another machine its executor's
+  `instance:<target>`), `id:<model id>`, or a bare preset or instance name. Exit codes: 65 a refused
+  value (its code first on stderr: `machine_unknown`, `cwd_refused`, `harness_unavailable`,
+  `model_unknown`, `model_unavailable`, …), 75 the machine is away, 69 no daemon (or one too old for
+  it), 77 not allowed, 2 a value the frame refuses (a title over 200 characters). A relative `--cwd`
+  is resolved here when the session runs on this machine. `aio models [--on <machine>] [--json]`
+  lists the names a machine knows. In a chat, `/new --on <machine> --cwd <dir> --model <name>
+  [title]` starts a topic placed so, `/model list` lists the names, and `/model <name as listed>`
+  (`preset:<p>`, `instance:<i>`, `id:<x>`) sets one.
 - `aio attach` prints what the session can do under its first line (`can: steer at tool
   boundaries, stop, approvals`, what it cannot after `; cannot:`; `read only: <why>`), again when it
   changes; `/help` leaves out `/steer` where it cannot work and offers only `/interrupt --clear` where the
