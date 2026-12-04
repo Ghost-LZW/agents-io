@@ -4,7 +4,7 @@ import type { Outcome } from './gateway.js';
 
 /*
  * Client op receipts (feature `client.opId`, INVARIANTS PR-3). A client frame whose retry would act
- * twice (an input or interrupt command, `topic.switch`, `watch.add`) may carry `opId`: the client's
+ * twice (an input or interrupt command, `topic.switch`, `watch.add`, `session.create`) may carry `opId`: the client's
  * id for that one command, unique per principal (a UUID). The first time, the command acts and what
  * it answered is kept in `client_ops` (`DaemonRecords`) in the same transaction as the event that
  * decided it (`Hub.batch`): an input's admission or rejection, an interrupt's `input.cancelled`, a
@@ -26,7 +26,7 @@ import type { Outcome } from './gateway.js';
  */
 
 /** What the receipt names: the command type for a `command` frame, else the frame type. */
-export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add';
+export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add' | 'session.create';
 
 /** A client frame whose `opId` the daemon honours; on any other frame or command it is an unknown field. */
 export type OpFrame = (
@@ -40,7 +40,7 @@ export interface OpKey {
   principal: string;
   opId: string;
   frameType: OpFrameType;
-  /** The session the frame names (a watch's target), or a `topic.switch`'s conversation. */
+  /** The session the frame names (a watch's target), or a `topic.switch`'s conversation; empty for a `session.create` (it mints the key). */
   sessionKey: string;
 }
 
@@ -127,7 +127,8 @@ export class ClientOps {
 
   constructor(private readonly o: ClientOpsOptions) {}
 
-  async run(key: OpKey, act: (op: Op) => Promise<Outcome>): Promise<OpOutcome> {
+  /** `undecided`: more refusal codes of this frame that decide nothing (not kept: a retry acts again). */
+  async run(key: OpKey, act: (op: Op) => Promise<Outcome>, undecided?: ReadonlySet<string>): Promise<OpOutcome> {
     const id = `${key.principal}\u0000${key.opId}`;
     for (;;) {
       const fly = this.flying.get(id);
@@ -141,7 +142,7 @@ export class ClientOps {
       if (kept && !sameTarget(kept, key)) return conflict(key, kept);
       if (kept && kept.status !== 'pending') return { ...answerOf(kept), replayed: true };
       const op = new Op(this.o, key, kept);
-      const done = this.act(op, act);
+      const done = this.act(op, act, undecided);
       this.flying.set(id, { key, done });
       try {
         return await done;
@@ -151,7 +152,7 @@ export class ClientOps {
     }
   }
 
-  private async act(op: Op, act: (op: Op) => Promise<Outcome>): Promise<OpOutcome> {
+  private async act(op: Op, act: (op: Op) => Promise<Outcome>, undecided?: ReadonlySet<string>): Promise<OpOutcome> {
     let outcome: Outcome;
     try {
       outcome = await act(op);
@@ -164,7 +165,7 @@ export class ClientOps {
     }
     const kept = this.kept(op);
     if (kept) return answerOf(kept);
-    if (!outcome.ok && UNDECIDED.has(outcome.code)) return outcome;
+    if (!outcome.ok && (UNDECIDED.has(outcome.code) || undecided?.has(outcome.code))) return outcome;
     op.settle(outcome);
     return outcome;
   }

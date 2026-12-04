@@ -211,7 +211,8 @@ export const Body = Type.Union([
    * to `~`), the harness kind and instance it opened on. Written by the daemon once per session, when
    * its first open lane records its first event (what that open chose), so the session index is
    * rebuilt from the log; never written again, never by a harness (the lane drops one an adapter
-   * sends). No content; never withheld.
+   * sends). A session made by `session.create` (feature `session.create.place`) gets it at the
+   * create, with what was asked and the `title` its creator gave. No content but that title; never withheld.
    */
   T('session.placed', {
     agent: Type.Optional(Type.String()),
@@ -220,6 +221,7 @@ export const Body = Type.Union([
     cwd: Type.Optional(Type.String()),
     kind: Type.Optional(Type.String()),
     instance: Type.Optional(Type.String()),
+    title: Type.Optional(Type.String()),
   }),
   /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each

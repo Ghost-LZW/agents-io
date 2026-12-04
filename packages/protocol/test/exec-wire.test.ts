@@ -104,12 +104,23 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
-    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'observed', 'ping', 'pong', 'bye']);
+    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'ping', 'pong', 'bye']);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
     expect(EXEC_CLOSE).toEqual({ protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
     expect(wire.EXEC_PATH).toBe('/executor');
+  });
+
+  it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query' });
+    expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query' });
+    const q = { t: 'q', qid: 'q_1', op: 'place.check', args: { cwd: '~/src/app', kind: 'claude-code' } };
+    expect(errors(ExecHostFrame, q)).toEqual([]);
+    expect(check(ExecExecutorFrame, q)).toBe(false);
+    expect(errors(ExecExecutorFrame, { t: 'qr', qid: 'q_1', ok: true, value: { cwd: '~/src/app', target: 'claude', kind: 'claude-code' } })).toEqual([]);
+    expect(errors(ExecExecutorFrame, { t: 'qr', qid: 'q_1', ok: false, error: { code: 'cwd_refused', message: 'outside', retryable: false, detail: { reason: 'outside_roots', path: '/etc' } } })).toEqual([]);
+    expect(check(ExecHostFrame, { t: 'qr', qid: 'q_1', ok: true })).toBe(false);
   });
 
   it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 64; the new error codes #PR-1', () => {

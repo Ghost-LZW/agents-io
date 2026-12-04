@@ -1681,6 +1681,9 @@
                     },
                     "instance": {
                       "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
                     }
                   }
                 },

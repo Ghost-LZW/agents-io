@@ -81,6 +81,12 @@ export interface RemoteHarnessOptions {
    * adoption's row (`launchFor`), its sessions read only and filtered by the `o:` rule.
    */
   observe?: { launchFor(sessionKey: string): RemoteLaunch | undefined };
+  /**
+   * A placed session's adapter (docs/design/session-placement §2.2, `@<machine>/<target>`): one per
+   * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
+   * absent: the instance's `remoteCwd`, else the machine's default).
+   */
+  placed?: { cwdOf(sessionKey: string): string | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -191,7 +197,7 @@ export class RemoteHarness implements HarnessAdapter {
     const inv = m && host ? host.inventory(m.machine_id, launch.target) : undefined;
     let cwd: string | undefined;
     if (this.o.observe) cwd = host?.observedLists(launch.machine).find((e) => e.session === sessionKey)?.cwd;
-    else cwd = launch.remoteCwd ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined);
+    else cwd = this.cwdOf(sessionKey) ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined);
     return {
       machine: launch.machine,
       ...(m ? { machineId: m.machine_id } : {}),
@@ -201,6 +207,11 @@ export class RemoteHarness implements HarnessAdapter {
       ...(inv ? { kind: inv.kind } : {}),
       ...(launch.machine === LOCAL_MACHINE_NAME ? { self: true } : {}),
     };
+  }
+
+  /** The directory a session's open sends (as written): a placed session's own, else the instance's `remoteCwd`. */
+  private cwdOf(sessionKey: string): string | undefined {
+    return this.o.placed?.cwdOf(sessionKey) ?? this.o.launch.remoteCwd;
   }
 
   /** Answered from the machine's last `hello`, also while it is away. */
@@ -227,7 +238,8 @@ export class RemoteHarness implements HarnessAdapter {
     const host = this.host;
     const launch = this.o.observe ? this.o.observe.launchFor(args.sessionKey) : this.o.launch;
     if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
-    const { machine: name, target, remoteCwd } = launch;
+    const { machine: name, target } = launch;
+    const remoteCwd = this.o.observe ? launch.remoteCwd : this.cwdOf(args.sessionKey);
     // Without the `executors` section no executor can connect: say so now instead of leaving the turn waiting.
     // Without the listener either, unless the session was pinned before (the host is starting: the listener
     // comes up after the restarted lanes adopt, §7.3).

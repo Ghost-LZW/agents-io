@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionCreateArgs, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -61,6 +61,10 @@ export interface LocalHost {
   sessionPlacement?(sessionKey: string): Placement | undefined;
   /** Feature `session.placement`: the `machines` frame's answer; without it the frame is `unsupported`. */
   machines?(): PlacementMachine[];
+  /** Feature `session.create.place`: the `session.create` frame (once per principal and `opId`); without it the frame is `unsupported`. */
+  createSession?(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
+  modelsAnswer?(q: ModelsQuery): Outcome;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
   removeWatch(by: Origin, id: string): Promise<RemoveWatchResult>;
   listWatches(filter?: string | WatchListFilter): Watch[];
@@ -339,7 +343,8 @@ export class FrameConn implements Peer {
   private result(id: string, o: Outcome & { opId?: string; seq?: number; replayed?: true }): void {
     // Only an answer to a frame whose opId was honoured says more than a plain result (client.opId).
     const op = { ...(o.opId !== undefined ? { opId: o.opId } : {}), ...(o.seq !== undefined ? { seq: o.seq } : {}), ...(o.replayed ? { replayed: true } : {}) };
-    this.send(o.ok ? { v: PROTOCOL_VERSION, type: 'result', id, ok: true, value: o.value, ...op } : { v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: o.code, message: o.message }, ...op });
+    // `detail` (the client wire only, feature `session.create.place`): what the refused value was and what there is instead.
+    this.send(o.ok ? { v: PROTOCOL_VERSION, type: 'result', id, ok: true, value: o.value, ...op } : { v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: o.code, message: o.message, ...(o.detail ? { detail: o.detail } : {}) }, ...op });
   }
 
   /** The frame, when its `opId` is one the server honours (input and interrupt commands, topic.switch, watch.add). */
@@ -388,6 +393,24 @@ export class FrameConn implements Peer {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
       try {
         return this.result(f.id, { ok: true, value: { machines: this.host.machines() } });
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.create') {
+      if (!this.host.createSession) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.create is not supported by this server' });
+      const { v: _v, type: _t, id: _i, ...args } = f;
+      try {
+        return this.result(f.id, { ...(await this.host.createSession(args, this.origin(''))), opId: f.opId });
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, opId: f.opId });
+      }
+    }
+    if (f.type === 'models') {
+      if (!this.host.modelsAnswer) return this.result(f.id, { ok: false, code: 'unsupported', message: 'models is not supported by this server' });
+      const { v: _v, type: _t, id: _i, ...q } = f;
+      try {
+        return this.result(f.id, this.host.modelsAnswer(q));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

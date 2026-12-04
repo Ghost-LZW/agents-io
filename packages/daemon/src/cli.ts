@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionCreateAnswer, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -18,6 +18,7 @@ import {
   TokenError,
   canonical,
   capsColumn,
+  modelLines,
   placementColumn,
   consoleUrlPath,
   harnessModuleCommands,
@@ -58,6 +59,14 @@ local ends (as the local principal)
   aio answer    <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
                                                                       (answers what a child you wait on asks, as you; --choose: the
                                                                        options as numbered, one question; ";" between questions)
+  aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
+                [--detach] [--timeout 2m] [<first message…>]          (a session there: prints its key and where it runs, then follows
+                                                                       the first message's turn as input --wait does (--detach: returns at once);
+                                                                       65 a refused value (its code first: machine_unknown, cwd_refused,
+                                                                       harness_unavailable, model_unknown, …), 75 machine away, 69 no daemon
+                                                                       or an older one, 77 not allowed; a relative --cwd is this machine's)
+  aio models    [--on <machine>] [--kind <k>] [--session <key>] [--json]
+                                                                      (the model names a machine knows: presets, its instances; --model takes them)
   aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
@@ -155,6 +164,8 @@ export function parseCli(argv: string[]): CliArgs {
         wait: { type: 'boolean' },
         notify: { type: 'boolean' },
         detach: { type: 'boolean' },
+        on: { type: 'string' },
+        kind: { type: 'string' },
         for: { type: 'string' },
         child: { type: 'string' },
         waiter: { type: 'string' },
@@ -247,6 +258,8 @@ let cliTenant: CliTenant | undefined;
 
 /** Where the config is and how to read it, from the common options (with `--tenant`, the tenant's). */
 function loadOptions(a: CliArgs): LoadOptions {
+  // `aio new --harness <h>` names the instance the new session runs on (maybe another machine's), not the config's default.
+  if (a.cmd === 'new') a = { ...a, values: { ...a.values, harness: undefined } };
   if (cliTenant) return { path: cliTenant.path, tenant: { name: cliTenant.name, local: cliTenant.local }, ...(str(a, 'harness') ? { harness: str(a, 'harness') } : {}) };
   return {
     ...(str(a, 'config') ? { path: str(a, 'config') } : {}),
@@ -633,27 +646,153 @@ async function input(a: CliArgs): Promise<number> {
         void sub.close();
       }, timeoutMs);
     }
-    let turnId: string | undefined;
-    for await (const e of sub) {
-      const b = e.body;
-      if (b.t === 'turn.started' && b.inputIds.includes(r.inputId)) turnId = b.turnId;
-      if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) console.log(b.text);
-      if ((b.t === 'input.rejected' || b.t === 'input.cancelled') && b.inputIds.includes(r.inputId) && turnId === undefined) {
-        console.error(`${b.t === 'input.rejected' ? 'rejected' : 'cancelled'}: ${b.reason}`);
-        return 1;
-      }
-      if (b.t === 'turn.completed' && b.turnId === turnId) {
-        if (b.status !== 'completed') console.error(`turn ${b.status}`);
-        return b.status === 'completed' ? 0 : 1;
-      }
-    }
-    if (timedOut) {
+    const code = await followTurn(sub, r.inputId);
+    if (code === undefined && timedOut) {
       console.error(`input: no answer within ${limit}`);
       return 124;
     }
-    return 1;
+    return code ?? 1;
   } finally {
     if (timer) clearTimeout(timer);
+    client.close();
+  }
+}
+
+/**
+ * The turn an input starts, as `aio input --wait` shows it: its answer on stdout, 0 when it
+ * completed, 1 when it failed or the input was refused; undefined when the subscription ended first.
+ */
+async function followTurn(sub: AsyncIterable<SessionEvent>, inputId: string): Promise<number | undefined> {
+  let turnId: string | undefined;
+  for await (const e of sub) {
+    const b = e.body;
+    if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
+    if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) console.log(b.text);
+    if ((b.t === 'input.rejected' || b.t === 'input.cancelled') && b.inputIds.includes(inputId) && turnId === undefined) {
+      console.error(`${b.t === 'input.rejected' ? 'rejected' : 'cancelled'}: ${b.reason}`);
+      return 1;
+    }
+    if (b.t === 'turn.completed' && b.turnId === turnId) {
+      if (b.status !== 'completed') console.error(`turn ${b.status}${b.error ? `: ${b.error.code}${b.error.message ? ` ${b.error.message}` : ''}` : ''}`);
+      return b.status === 'completed' ? 0 : 1;
+    }
+  }
+  return undefined;
+}
+
+/** The codes of a value `aio new` was refused for (exit 65, the code first on stderr). */
+const REFUSED_VALUE = new Set(['no_agent', 'machine_unknown', 'cwd_refused', 'harness_unavailable', 'model_unknown', 'model_unavailable', 'launch_not_allowed', 'machine_mismatch']);
+
+/**
+ * A refusal of `aio new` / `aio models` as the CLI's exit codes say it: `invalid_frame` from a
+ * daemon without `feature` is an older daemon (69, as one without `waits`); from one with it, a
+ * value the frame's schema refused (2, usage); `unauthorized` 77; `machine_away` 75; a refused
+ * value 65 (its code first on stderr); else 1.
+ */
+async function placeRefusal(client: LocalClient, e: CommandError, cmd: string, feature: string): Promise<number> {
+  if (e.code === 'invalid_frame') {
+    const features = await client.features().catch(() => [] as string[]);
+    if (!features.includes(feature)) {
+      console.error(`aio ${cmd}: this daemon is older: it has no ${feature} (upgrade it)`);
+      return 69;
+    }
+    console.error(`aio ${cmd}: ${e.message}`);
+    return 2;
+  }
+  console.error(REFUSED_VALUE.has(e.code) || e.code === 'machine_away' ? e.message : `aio ${cmd}: ${e.message}`);
+  if (e.code === 'unauthorized') return 77;
+  if (e.code === 'machine_away') return 75;
+  return REFUSED_VALUE.has(e.code) ? 65 : 1;
+}
+
+/** `aio new --cwd`: a relative directory is this machine's, resolved here (with `--on` naming another machine it is sent as given). */
+export function newCwd(cwd: string | undefined, on: string | undefined, base: string = process.cwd()): string | undefined {
+  if (cwd === undefined || cwd === '' || cwd.startsWith('/') || cwd === '~' || cwd.startsWith('~/')) return cwd;
+  return on === undefined || on === 'local' ? resolve(base, cwd) : cwd;
+}
+
+/**
+ * `aio new` (feature `session.create.place`): a session on a machine, in a directory, with a model
+ * name, and its first message; prints the key and where it runs, then follows the first turn.
+ * Exit codes: 0 done (or created, with --detach or without a message), 1 the turn failed, 65 a
+ * refused value (`<code>: …` first on stderr), 75 the machine is away, 69 no daemon (or an older
+ * one), 77 unauthorized, 2 a value the frame refused (too long, empty), 124 --timeout.
+ */
+async function newSession(a: CliArgs): Promise<number> {
+  const text = a.rest.join(' ').trim();
+  const limit = str(a, 'timeout');
+  const timeoutMs = limit !== undefined ? parseDuration(limit) : undefined;
+  const client = await LocalClient.connect(socketOf(a));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    let r: SessionCreateAnswer;
+    try {
+      r = await client.createSession({
+        ...(str(a, 'agent') !== undefined ? { agent: str(a, 'agent')! } : {}),
+        ...(str(a, 'on') !== undefined ? { machine: str(a, 'on')! } : {}),
+        ...(str(a, 'cwd') !== undefined ? { cwd: newCwd(str(a, 'cwd'), str(a, 'on'))! } : {}),
+        ...(str(a, 'harness') !== undefined ? { harness: str(a, 'harness')! } : {}),
+        ...(str(a, 'model') !== undefined ? { model: str(a, 'model')! } : {}),
+        ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
+        ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
+        ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
+      });
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      return await placeRefusal(client, e, 'new', 'session.create.place');
+    }
+    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(r.placement)}` : ''}`);
+    if (!r.checked) console.error(`not checked: ${r.placement?.machine ?? 'that machine'}'s executor is older; a refused directory ends the first turn instead`);
+    if (r.input?.error) {
+      console.error(`created; the first message was not taken: ${r.input.error.code}: ${r.input.error.message}`);
+      return 1;
+    }
+    if (!text) {
+      console.error(`aio attach --session ${r.sessionKey} follows it; aio input --session ${r.sessionKey} <text> talks to it`);
+      return 0;
+    }
+    if (a.values.detach || !r.input) return 0;
+    // The session is new: everything from its first event is its own, so the subscription replays from the start.
+    const sub = await client.subscribe({ sessionKey: r.sessionKey, tier: 'card', fromSeq: 0 });
+    let timedOut = false;
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void sub.close();
+      }, timeoutMs);
+    }
+    const code = await followTurn(sub, r.input.inputId);
+    if (code === undefined && timedOut) {
+      console.error(`new: no answer within ${limit}`);
+      return 124;
+    }
+    return code ?? 1;
+  } finally {
+    if (timer) clearTimeout(timer);
+    client.close();
+  }
+}
+
+/** `aio models` (feature `models`): the model names a machine knows, one line each (`--json`: the answer as is). */
+async function models(a: CliArgs): Promise<number> {
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let r: ModelsAnswer;
+    try {
+      r = await client.models({ ...(str(a, 'on') !== undefined ? { machine: str(a, 'on')! } : {}), ...(str(a, 'kind') !== undefined ? { kind: str(a, 'kind')! } : {}), ...(str(a, 'session') !== undefined ? { sessionKey: str(a, 'session')! } : {}) });
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      return await placeRefusal(client, e, 'models', 'models');
+    }
+    if (a.values.json) {
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    if (r.stale) console.error(`${r.machine} is away: its names as it said last`);
+    if (!r.models.length) console.error(`no model names on ${r.machine} in this config; --model id:<model id> passes a model id`);
+    for (const l of modelLines(r.models)) console.log(`  ${l}`);
+    return 0;
+  } finally {
     client.close();
   }
 }
@@ -1663,7 +1802,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

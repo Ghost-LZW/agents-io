@@ -2099,6 +2099,9 @@
                     },
                     "instance": {
                       "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
                     }
                   }
                 },
@@ -3371,6 +3374,54 @@
             },
             "retryable": {
               "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "qid",
+        "ok"
+      ],
+      "properties": {
+        "t": {
+          "const": "qr",
+          "type": "string"
+        },
+        "qid": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "value": {},
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message",
+            "retryable"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "detail": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
             }
           }
         }

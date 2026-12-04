@@ -65,6 +65,11 @@ import {
   type KernelLaneHarness,
   type KernelPreset,
   type KernelRunOverrides,
+  type KernelNamedModel,
+  type ModelsAnswer,
+  type ModelsQuery,
+  type SessionCreateAnswer,
+  type SessionCreateArgs,
   type KernelSendResult,
   type KernelSessionRun,
   type RunSpec,
@@ -150,6 +155,7 @@ import {
   withholding,
   isSnapshotEvent,
   type Subscription,
+  type NewTopicFlags,
 } from '@agents-io/session';
 import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
@@ -177,6 +183,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, type IndexRow } from './session-index.js';
+import { checkLocalCwd, createdInputId, createdSessionKey, modelEntries, parsePlace, parsePlacedInstance, placeFlag, placedInstance, refusal, resolveName, type ConfigName, type CreateRefusal, type PlaceRecord } from './session-create.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -332,7 +339,8 @@ export interface GatewayOptions {
 }
 
 /** Outcome of a local command, mapped 1:1 onto a `result` frame. */
-export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string };
+/** A frame's answer; a refusal may say what the refused value was and what there is instead (`detail`, the client wire only). */
+export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string; detail?: Record<string, unknown> };
 
 /**
  * What is set for one session's future turns (`KernelContext.runConfig.set`: the owner-commands
@@ -345,7 +353,29 @@ interface RunOverride {
   effort?: string;
   mode?: 'default' | 'plan';
   profile?: 'bypass' | 'restricted';
+  /** The model name as chosen (feature `session.create.place`, `KernelRunOverrides.named`); `instance` names the instance (or another machine's target) the session runs on. */
+  named?: KernelNamedModel;
 }
+
+/** What a create decided, every value checked (`Gateway.placePlan`), before it is written (`applyPlace`). */
+interface PlacePlan {
+  ok: true;
+  agent: AgentConfig;
+  place: PlaceRecord;
+  /** This machine's directory, by realpath (the session's launch). */
+  localCwd?: string;
+  /** The directory as shown (home shortened). */
+  cwdShown?: string;
+  run: RunOverride;
+  /** False: the machine's executor is too old to check the directory first. */
+  checked: boolean;
+}
+
+/** The instance (or another machine's target) an `instance:` name chose (`RunOverride.named`). */
+/** A create's refusals that may pass later (the machine away or late, the executors module down): not kept against its `opId` (PL-5). */
+const CREATE_UNDECIDED: ReadonlySet<string> = new Set(['machine_away', 'timeout', 'aborted', 'unavailable', 'place_check_failed']);
+
+const namedInstance = (o: RunOverride): string | undefined => (o.named?.source === 'instance' ? o.named.name.replace(/^instance:/, '') : undefined);
 
 /**
  * A session's run override as placement says it (feature `session.placement`): the model chosen
@@ -354,9 +384,11 @@ interface RunOverride {
  */
 function runPlacement(o: RunOverride, presetGiven: boolean): { modelName?: string; modelSource?: string; profile?: string; effort?: string; mode?: string } {
   const preset = presetGiven ? o.preset : undefined;
+  // The name as chosen (`named`, feature `session.create.place`), unless it is a preset no longer given.
+  const named = o.named && !(o.named.source === 'preset' && preset === undefined) ? o.named : undefined;
   return {
-    ...(o.model !== undefined ? { modelName: o.model, modelSource: 'id' } : preset !== undefined ? { modelName: preset, modelSource: 'preset' } : {}),
-    ...(preset !== undefined ? { profile: preset } : {}),
+    ...(named ? { modelName: named.name, modelSource: named.source } : o.model !== undefined ? { modelName: o.model, modelSource: 'id' } : preset !== undefined ? { modelName: preset, modelSource: 'preset' } : {}),
+    ...(named?.profile !== undefined ? { profile: named.profile } : preset !== undefined ? { profile: preset } : {}),
     ...(o.effort !== undefined ? { effort: o.effort } : {}),
     ...(o.mode !== undefined ? { mode: o.mode } : {}),
   };
@@ -1039,6 +1071,8 @@ export class Gateway {
       ...(tools ? { rewrite: (a) => tools.rewriteInbound(a) } : {}),
       // `/new`, `/topics`, `/switch` answer with one short message on the route they came from.
       systemReply: (a) => this.systemReply(a),
+      // `/new --on --cwd --harness --model --effort`: the new topic's session placed so (feature `session.create.place`).
+      placeTopic: (a) => this.placeTopic(a),
       // Inputs of a current topic say how to move between topics: the modules' hint (the topic tools', to agents offered them).
       topicHint: (agent: string | undefined) => this.modules.inputHint(agent),
       onReplyError: (err) => this.log('warn', `topic command reply failed: ${(err as Error).message}`),
@@ -1114,6 +1148,12 @@ export class Gateway {
       agentOf: (key) => gw().agentOfSession(key),
       placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
       machines: () => gw().machines(),
+      createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
+      models: async (q) => {
+        const r = gw().modelsAnswer(q);
+        if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+        return r.value as ModelsAnswer;
+      },
       status: () => gw().adminStatus(),
       stopping: () => gw().stopped,
       policy: () => gw().policy,
@@ -1811,11 +1851,38 @@ export class Gateway {
     if (this.o.harness) return this.o.harness;
     let a = this.instances.get(name);
     if (a) return a;
+    // Feature `session.create.place`: a session placed on another machine runs on `@<machine>/<target>`.
+    const placed = parsePlacedInstance(name);
+    if (placed) {
+      a = this.placedHarness(name, placed.machine, placed.target);
+      this.instances.set(name, a);
+      return a;
+    }
     const inst = this.o.config.harnesses[name];
     if (!inst) throw new Error(`unknown harness instance ${JSON.stringify(name)} (configured: ${Object.keys(this.o.config.harnesses).join(', ')})`);
     a = this.build(inst);
     this.instances.set(name, a);
     return a;
+  }
+
+  /**
+   * The adapter of sessions placed on `target` of `machine` (feature `session.create.place`): the
+   * placement provider's (the executors module's `adapterFor`), one per name, as an instance of
+   * that name, so a session's instructions reach it as they reach a configured one's (`withAgent`)
+   * and its native id is found again after a restart. Each session's directory is the one it was
+   * created in (`place:<key>`).
+   */
+  private placedHarness(name: string, machine: string, target: string): HarnessAdapter {
+    const p = this.modules.placementProvider();
+    if (!p?.adapterFor) throw new Error(`harness ${name}: no module runs sessions on other machines here (an executors section in the config)`);
+    const inner = p.adapterFor(machine, target, { cwdOf: (key) => this.placeRecord(key)?.cwd });
+    const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
+    return new InstanceHarness(inst, inner);
+  }
+
+  /** Where a created session was placed (`place:<key>`); undefined for one not made by `session.create`. */
+  private placeRecord(sessionKey: string): PlaceRecord | undefined {
+    return parsePlace(this.records.flag(placeFlag(sessionKey)));
   }
 
   /** An instance's adapter, built now: a registered kind's by its module, a module instance wraps what its factory returned at start. */
@@ -1939,7 +2006,7 @@ export class Gateway {
    * unavailable) declares nothing.
    */
   private declared(harnessId: string | undefined): HarnessAdapter | undefined {
-    if (harnessId === undefined || (!this.o.harness && !this.o.config.harnesses[harnessId])) return undefined;
+    if (harnessId === undefined || (!this.o.harness && !this.o.config.harnesses[harnessId] && !parsePlacedInstance(harnessId))) return undefined;
     try {
       return this.harness(harnessId);
     } catch {
@@ -2109,7 +2176,8 @@ export class Gateway {
       // And one asked of a person who waits on this session gets it on their route (WN-6, WN-7).
       routeOf: (key) => this.knownRoute(sessionKey, key),
       // A launched session's adapters go through both: the lane uses `harnessFor` whenever it is set.
-      harness: wrapAdapter(agent.harness),
+      // A created session's turns run where it was placed (`place:<key>`, feature `session.create.place`).
+      harness: wrapAdapter(provided ? agent.harness : (this.placeRecord(sessionKey)?.instance ?? agent.harness)),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
       harnessFor: (name: string) =>
         this.takeovers.get(sessionKey)?.instance === name
@@ -4782,7 +4850,12 @@ ${a.summary}` }],
         let run = await p.plan(d);
         const o = this.runOverride(sessionKey);
         const set = this.overridePreset(o);
-        if (set) {
+        // What was chosen for the session (a preset, an `instance:` name, where it was created) replaces the agent's instance, model and effort.
+        const chosen = this.chosenRun(sessionKey, o, set);
+        if (chosen) {
+          const { effort: _effort, ...rest } = run;
+          run = { ...rest, ...chosen.run };
+        } else if (set) {
           const { effort: _effort, ...rest } = run;
           run = { ...rest, ...agentRun(set.preset, set.inst) };
         }
@@ -4798,6 +4871,83 @@ ${a.summary}` }],
         };
       },
     };
+  }
+
+  /**
+   * The instance, model and effort a session's turns run on when something was chosen for it that
+   * the agent's plan does not say (feature `session.create.place`): where it was created
+   * (`place:<key>`), an `instance:` name, or a preset on a session placed on another machine.
+   * There, config names give kind, model and effort only: the instance is that machine's target of
+   * that kind (the session's own when the kind is the same), so a later preset or name never moves
+   * the session to another machine (PL-3). Undefined: the agent's plan (with a preset over it) as before.
+   */
+  private chosenRun(sessionKey: string, o: RunOverride, set: ReturnType<Gateway['overridePreset']>): { run: Omit<RunSpec, 'profile'>; kind: string } | undefined {
+    const c = this.o.config;
+    const place = this.placeRecord(sessionKey);
+    const named = namedInstance(o);
+    if (!place && named === undefined) return undefined;
+    let agent: AgentConfig | undefined;
+    try {
+      agent = this.laneInfo.get(sessionKey)?.agent ?? this.pickAgent(sessionKey, undefined);
+    } catch {
+      agent = undefined;
+    }
+    // The agent's model and effort go only to a harness of the agent's own kind: another kind's runs its own default.
+    const agentKind = agent ? this.agentKind(agent) : undefined;
+    const own = { ...(agent?.model !== undefined ? { model: agent.model } : {}), ...(agent?.effort !== undefined ? { effort: agent.effort } : {}) };
+    const ownFor = (kind: string | undefined) => (kind !== undefined && kind === agentKind ? own : {});
+    if (!place || place.machine === LOCAL_MACHINE) {
+      if (set) return { run: agentRun(set.preset, set.inst), kind: set.inst.kind };
+      // Created where the agent runs anyway: its own plan, as before.
+      if (named === undefined && (!place || place.instance === agent?.harness)) return undefined;
+      const inst = c.harnesses[named ?? place?.instance ?? ''];
+      if (!inst) return undefined;
+      // An `instance:` name runs that instance with its own model; the place chosen at create with the agent's (of its kind).
+      return { run: agentRun(named !== undefined ? {} : ownFor(inst.kind), inst), kind: inst.kind };
+    }
+    let kind = place.kind;
+    let target = place.target;
+    let model = ownFor(place.kind).model;
+    let effort = ownFor(place.kind).effort;
+    if (named !== undefined) {
+      // That machine's own instance, with its own model and effort.
+      target = named;
+      kind = this.targetsOf(place.machine).find((t) => t.target === named)?.kind ?? kind;
+      model = undefined;
+      effort = undefined;
+    } else if (set) {
+      const r = agentRun(set.preset, set.inst);
+      model = r.model || undefined;
+      effort = r.effort;
+      if (set.inst.kind !== place.kind) {
+        const mapped = this.targetsOf(place.machine).find((t) => t.kind === set.inst.kind);
+        if (mapped) {
+          target = mapped.target;
+          kind = mapped.kind;
+        }
+      }
+    }
+    return { run: { harness: target !== undefined ? placedInstance(place.machine, target) : place.instance, model: model ?? '', ...(effort !== undefined ? { effort } : {}) }, kind: kind ?? 'remote' };
+  }
+
+  /** The harness kind an agent runs on: its instance's (a `remote` instance's, the kind that machine runs it on). */
+  private agentKind(agent: AgentConfig): string | undefined {
+    const place = this.placeFor(`s:${agent.name}:`, agent.harness);
+    return place ? place.kind : this.o.config.harnesses[agent.harness]?.kind;
+  }
+
+  /** An instance whose sessions run on another machine (a `remote` one, or an adapter that places its sessions). */
+  private runsElsewhere(instance: string): boolean {
+    const inst = this.o.config.harnesses[instance];
+    if (!inst) return false;
+    if (inst.kind === 'remote') return true;
+    const a = this.declared(inst.name);
+    return a !== undefined && typeof innerAdapter(a).placeOf === 'function';
+  }
+
+  /** The driven instances of a machine (`local`: this daemon's), as `machines` lists them. */
+  private targetsOf(machine: string): { target: string; kind: string }[] {
+    return this.machines().find((m) => m.name === machine)?.instances ?? [];
   }
 
   private command$(a: Parameters<typeof runCommand>[1]): Promise<CommandReply | undefined> {
@@ -4871,7 +5021,12 @@ ${a.summary}` }],
       agents: () => this.chatAgents(),
       conversationAgent: (conversation) => this.router.conversationAgent(conversation),
       setConversationAgent: (conversation, agent) => this.router.setConversationAgent(conversation, agent),
-      newTopic: (agent, conversation, title) => this.router.newTopic(agent, conversation, title !== undefined ? { title } : {}, 'user').topic.id,
+      newTopic: (agent, conversation, title, place) => {
+        const t = this.router.newTopic(agent, conversation, title !== undefined ? { title } : {}, 'user').topic;
+        place?.(t.sessionKey);
+        return t.id;
+      },
+      placeTopic: (agent, origin, flags) => this.placeTopic({ agent, origin, flags }),
       tuiHint: (key) => `On your computer: aio tui --session ${key}  (with AIO_CONFIG set to this deployment's config)`,
       runTask: (agent, text, origin, route) => this.chatRun(agent, text, origin, route),
       waits: (origin, args) => {
@@ -4923,14 +5078,17 @@ ${a.summary}` }],
     const o = this.runOverride(key);
     const set = this.overridePreset(o);
     const inst = set?.inst ?? c.harnesses[agent.harness] ?? c.harnesses[c.defaultHarness]!;
-    const base = agentRun(set?.preset ?? agent, inst);
-    const model = o.model ?? base.model;
+    // Feature `session.create.place`: where it was created, an `instance:` name.
+    const chosen = this.chosenRun(key, o, set);
+    const base = chosen?.run ?? agentRun(set?.preset ?? agent, inst);
+    const harness = chosen?.run.harness ?? inst.name;
+    const model = o.model ?? (base.model || undefined);
     const effort = o.effort ?? base.effort;
     const preset = set?.preset.name ?? agent.preset;
-    const a = this.runDeclarations(inst.name);
+    const a = this.runDeclarations(harness);
     return {
-      harness: inst.name,
-      kind: inst.kind,
+      harness,
+      kind: chosen?.kind ?? inst.kind,
       ...(a?.compact ? { compact: a.compact.command } : {}),
       plan: a?.modes?.includes('plan') === true,
       ownerProfileSwitch: a?.ownerProfileSwitch === true,
@@ -4940,7 +5098,7 @@ ${a.summary}` }],
       ...(o.mode ? { mode: o.mode } : {}),
       ...(o.profile ? { profile: o.profile } : {}),
       ...(o.preset !== undefined && !set ? { stalePreset: o.preset } : {}),
-      overridden: !!(set || o.model || o.effort || o.mode || o.profile),
+      overridden: !!(set || o.model || o.effort || o.mode || o.profile || o.named),
     };
   }
 
@@ -5030,13 +5188,48 @@ ${a.summary}` }],
   /** Set (a value) or clear (`null`) what is set for a session's next turns (`KernelContext.runConfig.set`); a preset must be one its provider gives. */
   private setRunOverride(key: string, o: KernelRunOverrides): void {
     if (typeof o.preset === 'string' && !this.namedRuns.get(o.preset)) throw new Error(`no preset ${o.preset} (${this.namedRuns.missing() ?? `configured: ${this.namedRuns.names().join(', ') || 'none'}`})`);
+    this.checkStaysPlaced(key, o);
     const next = { ...this.runOverride(key) };
+    // The chosen name goes with what it chose: a preset or model set without one clears it.
+    if (o.named !== undefined) o.named === null ? delete next.named : (next.named = o.named);
+    else if (o.preset !== undefined || o.model !== undefined) delete next.named;
     if (o.preset !== undefined) o.preset === null ? delete next.preset : (next.preset = o.preset);
     if (o.model !== undefined) o.model === null ? delete next.model : (next.model = o.model);
     if (o.effort !== undefined) o.effort === null ? delete next.effort : (next.effort = o.effort);
     if (o.mode !== undefined) next.mode = o.mode;
     if (o.profile !== undefined) o.profile === null ? delete next.profile : (next.profile = o.profile);
     this.records.setFlag(`run:${key}`, Object.keys(next).length ? JSON.stringify(next) : undefined);
+  }
+
+  /**
+   * A session placed where it was created stays there (PL-3, feature `session.create.place`): a
+   * preset or an `instance:` name of an instance on another machine is refused `machine_mismatch`;
+   * on another machine, a preset's kind must be one that machine drives (`harness_unavailable`).
+   * An `instance:` name must name an instance there (`model_unknown`).
+   */
+  private checkStaysPlaced(key: string, o: KernelRunOverrides): void {
+    const place = this.placeRecord(key);
+    const named = o.named?.source === 'instance' ? o.named.name.replace(/^instance:/, '') : undefined;
+    const no = (code: string, message: string): never => {
+      throw Object.assign(new Error(message), { code });
+    };
+    const elsewhere = (instance: string): string | undefined => (this.runsElsewhere(instance) ? (this.placeFor(key, instance)?.machine ?? 'another machine') : undefined);
+    if (named !== undefined) {
+      if (place && place.machine !== LOCAL_MACHINE) {
+        if (!this.targetsOf(place.machine).some((t) => t.target === named))
+          no(this.o.config.harnesses[named] ? 'machine_mismatch' : 'model_unknown', `instance:${named} is not an instance on ${place.machine}; session ${key} runs there and stays there`);
+      } else if (!this.o.config.harnesses[named]) no('model_unknown', `no instance ${named} here`);
+      else if (place && elsewhere(named) !== undefined) no('machine_mismatch', `instance:${named} runs on ${elsewhere(named)}; session ${key} runs on ${place.machine} and stays there`);
+    }
+    if (typeof o.preset === 'string' && place) {
+      const p = this.namedRuns.get(o.preset)!;
+      const inst = this.o.config.harnesses[p.harness];
+      if (place.machine === LOCAL_MACHINE) {
+        if (elsewhere(p.harness) !== undefined) no('machine_mismatch', `preset ${o.preset} runs on ${elsewhere(p.harness)}; session ${key} runs here and stays here`);
+      } else if (this.runsElsewhere(p.harness)) no('machine_mismatch', `preset ${o.preset} names a harness on another machine; session ${key} runs on ${place.machine} and stays there`);
+      else if (inst && inst.kind !== place.kind && !this.targetsOf(place.machine).some((t) => t.kind === inst.kind))
+        no('harness_unavailable', `preset ${o.preset} runs on ${inst.kind}, which ${place.machine} does not drive; session ${key} runs there and stays there`);
+    }
   }
 
   /** The presets their provider gives, in its order, with the model and effort their instance gives when they set none (`KernelContext.runConfig.presets`). */
@@ -5669,7 +5862,8 @@ ${a.summary}` }],
     const self = place ? place.self === true : true;
     const hostname = self ? (place?.hostname ?? osHostname()) : place?.hostname;
     let cwd: string | undefined;
-    if (place) cwd = place.cwd ?? row?.cwd;
+    // A session created on another machine: the directory as that machine checked it (home shortened), else as sent.
+    if (place) cwd = (place.machine !== LOCAL_MACHINE ? this.placeRecord(sessionKey)?.shown : undefined) ?? place.cwd ?? row?.cwd;
     else {
       const open = this.laneInfo.get(sessionKey)?.cwd;
       cwd = open !== undefined ? shortenHome(open) : ((taskRun ? undefined : this.chosenCwd(sessionKey)) ?? row?.cwd);
@@ -5796,6 +5990,268 @@ ${a.summary}` }],
       ...(own?.observed ? { observed: own.observed } : {}),
     };
     return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
+  }
+
+  // ---- session.create and models (features `session.create.place`, `models`; PL-3, PL-5) ----
+
+  /**
+   * `session.create` (the client frame, `KernelContext.sessions.create`): once per principal and
+   * `opId` (PR-3, PL-5): every value is checked before anything is written, then the agent, the
+   * launch, the place, the chosen name and `session.placed` are written together, then the first
+   * message goes through the normal input path. The key is minted from the principal and `opId`,
+   * so a retry after a crash finds the session the first attempt made, without checking its values
+   * again. A refusal that may pass later (the machine away, its answer late) is not kept: a retry
+   * with the same `opId` checks again.
+   */
+  createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome> {
+    if (this.stopped) return Promise.resolve(fail('stopped', 'daemon is stopping'));
+    const principal = origin.principal?.id ?? 'local';
+    return this.clientOps.run({ principal, opId: args.opId, frameType: 'session.create', sessionKey: '' }, () => this.createOnce(args, origin, principal), CREATE_UNDECIDED);
+  }
+
+  private async createOnce(args: SessionCreateArgs & { opId: string }, origin: Origin, principal: string): Promise<Outcome> {
+    const agent = this.createAgent(args.agent);
+    if (!agent.ok) return agent;
+    const sessionKey = createdSessionKey(agent.agent.name, principal, args.opId);
+    // A retry after a crash (the receipt is kept once the first message is in): the session the first attempt made, as it was placed.
+    const prior = this.sessionExists(sessionKey) ? this.placeRecord(sessionKey) : undefined;
+    let plan: PlacePlan | undefined;
+    if (!prior) {
+      const r = await this.placePlan(args, origin, agent.agent);
+      if (!r.ok) return r;
+      plan = r;
+    }
+    const created = plan !== undefined && !this.sessionExists(sessionKey);
+    if (created) this.applyPlace(sessionKey, plan!, args.title);
+    const checked = plan ? plan.checked : prior?.unchecked !== true;
+    let input: SessionCreateAnswer['input'];
+    if (args.input) {
+      const inputId = createdInputId(sessionKey);
+      const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content }, mode: 'queue' }, origin);
+      input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
+    }
+    const placement = this.placement(sessionKey);
+    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
+    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}) } satisfies SessionCreateAnswer };
+  }
+
+  /** The agent a create names (else the default): an interactive one, or `no_agent`. */
+  private createAgent(name: string | undefined): { ok: true; agent: AgentConfig } | CreateRefusal {
+    const c = this.o.config;
+    const agentName = name ?? c.defaultAgent;
+    const agent = agentName !== undefined ? c.agents[agentName] : undefined;
+    if (!agent || agent.mode !== 'interactive') return refusal('no_agent', `no interactive agent ${name ?? '(default)'}: ${this.chatAgents().join(', ')}`, { agent: name ?? null, agents: this.chatAgents() });
+    return { ok: true, agent };
+  }
+
+  /**
+   * What a create (or a placed `/new`) would write, every value checked first, in this order:
+   * agent (`no_agent`), machine (`machine_unknown`, `machine_away`), directory (`cwd_refused`; on
+   * another machine by its executor, `place.check`, unchecked when it is too old to answer), the
+   * harness there (`harness_unavailable`: of the model's kind, else the agent's), the model name
+   * (`model_unknown`, `model_unavailable`). Writes nothing. A host connection (not the owner) may
+   * only place on this machine, in a directory within the agent's `sessionParams`, on the agent's
+   * own harness and model (`launch_not_allowed` for `harness`, `model`, `effort`).
+   */
+  private async placePlan(args: SessionCreateArgs, origin: Origin, agent: AgentConfig): Promise<PlacePlan | CreateRefusal> {
+    const c = this.o.config;
+    const owner = (origin.principal?.labels ?? []).includes(OWNER_LABEL);
+    const agentInst = c.harnesses[agent.harness];
+    // Where the agent is configured to run: its instance's machine (a `remote` instance's), else here.
+    const agentPlace = this.placeFor(`s:${agent.name}:`, agent.harness);
+    const agentKind = agentPlace ? agentPlace.kind : agentInst?.kind;
+    const machine = args.machine ?? agentPlace?.machine ?? LOCAL_MACHINE;
+    if (!owner && machine !== LOCAL_MACHINE) return refusal('launch_not_allowed', `only the owner places a session on another machine (${machine})`, { machine });
+    // A host chooses where in the agent's `sessionParams`, never what runs (another instance's options, env and credentials; any model id).
+    const chosen = (['harness', 'model', 'effort'] as const).filter((k) => args[k] !== undefined);
+    if (!owner && chosen.length) return refusal('launch_not_allowed', `only the owner chooses ${chosen.join(', ')} for a new session (a host's runs on agent ${agent.name}'s own)`, { fields: chosen });
+    const machines = this.machines();
+    const m = machines.find((x) => x.name === machine);
+    if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
+    if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
+    const local = machine === LOCAL_MACHINE;
+    const model = args.model !== undefined ? resolveName(args.model, machine, this.configNames(machine)) : undefined;
+    const modelKind = model?.ok ? model.kind : undefined;
+    // The harness there, decided now, refused after the directory (the order a person reads them in).
+    const wantKind = modelKind ?? (args.harness !== undefined ? undefined : agentKind);
+    // This machine's are its config's instances (what `harness()` builds), never the local executor's targets.
+    const targets = (m.instances ?? []).filter((x) => !local || c.harnesses[x.target] !== undefined);
+    const kinds = [...new Set(targets.map((t) => t.kind))];
+    const noHarness = (why: string, extra: Record<string, unknown> = {}) => refusal('harness_unavailable', `${why} on ${machine} (it drives ${kinds.join(', ') || 'nothing'})`, { machine, kinds, ...extra });
+    let harness: { target: string; kind: string } | CreateRefusal;
+    if (args.harness !== undefined) {
+      const t = targets.find((x) => x.target === args.harness);
+      harness = !t ? noHarness(`no instance ${args.harness}`, { harness: args.harness }) : modelKind !== undefined && t.kind !== modelKind ? noHarness(`${args.harness} is ${t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness }) : t;
+    } else if (model?.ok && model.instance !== undefined) {
+      harness = targets.find((x) => x.target === model.instance) ?? noHarness(`no instance ${model.instance}`, { harness: model.instance });
+    } else if (local && model?.ok && model.preset !== undefined) {
+      const inst = c.harnesses[this.namedRuns.get(model.preset)?.harness ?? ''];
+      harness = inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
+    } else {
+      const own = local ? (agentPlace ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : undefined;
+      const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
+      // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
+      if (own !== undefined && !mine) harness = noHarness(`agent ${agent.name}'s instance ${own} is not available`, { harness: own });
+      else if (mine && (wantKind === undefined || mine.kind === wantKind)) harness = mine;
+      else harness = targets.find((x) => wantKind === undefined || x.kind === wantKind) ?? noHarness(`no ${wantKind ?? ''} instance`.replace('  ', ' '));
+    }
+    // The directory, on the machine that will run the harness.
+    let checked = true;
+    let localCwd: string | undefined;
+    let remoteCwd: string | undefined;
+    let cwdShown: string | undefined;
+    if (local) {
+      if (args.cwd !== undefined) {
+        if (owner) {
+          const r = checkLocalCwd(args.cwd);
+          if (!r.ok) return r;
+          localCwd = r.path;
+        } else {
+          const r = checkLaunch(agent, { cwd: args.cwd }, () => undefined);
+          if (!r.ok) return refusal(r.code === 'bad_cwd' ? 'cwd_refused' : r.code, r.message, { path: args.cwd, machine });
+          localCwd = r.launch.cwd;
+        }
+        cwdShown = shortenHome(localCwd!);
+      }
+    } else {
+      // No directory given on the agent's own machine: the one its instance names there (its `remoteCwd`, else the machine's default).
+      remoteCwd = args.cwd ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined);
+      const provider = this.modules.placementProvider();
+      if ((m.features ?? []).includes('query') && provider?.query) {
+        try {
+          const v = await provider.query(machine, 'place.check', { ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}) });
+          if (typeof v.cwd === 'string') cwdShown = v.cwd;
+        } catch (e) {
+          const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
+          if (err.code === 'cwd_refused') return refusal('cwd_refused', `${machine}: ${err.message}`, { ...err.detail, path: remoteCwd ?? err.detail?.path, machine });
+          if (err.code === 'harness_unknown') harness = refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
+          else if (err.code === 'machine_away') return refusal('machine_away', `${machine} went offline; start the session when it is back`, { machine });
+          else if (err.code === 'unsupported') checked = false;
+          else return refusal(err.code ?? 'place_check_failed', `${machine}: ${err.message}`, { machine });
+        }
+      } else checked = false;
+      if (cwdShown === undefined) cwdShown = remoteCwd ?? m.defaultCwd;
+    }
+    if (!('target' in harness)) return harness;
+    if (model && !model.ok) return model;
+    if (model?.ok && !model.ready) return refusal('model_unavailable', `${args.model} is not ready on ${machine}: ${model.why ?? 'unknown'}`, { model: args.model, machine, why: model.why ?? 'unknown' });
+    const place: PlaceRecord = local
+      ? { machine, instance: harness.target, kind: harness.kind }
+      : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }) };
+    const run: RunOverride = {};
+    if (model?.ok) {
+      run.named = model.named;
+      if (model.preset !== undefined) run.preset = model.preset;
+      if (model.model !== undefined) run.model = model.model;
+    }
+    if (args.effort !== undefined) run.effort = args.effort;
+    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined ? { cwdShown } : {}), run, checked };
+  }
+
+  /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */
+  private applyPlace(sessionKey: string, plan: PlacePlan, title?: string): void {
+    const { agent, place, localCwd, run } = plan;
+    this.hub.batch(() => {
+      if (agent.configured) {
+        if (localCwd !== undefined) this.records.pin(sessionKey, agent.name, { cwd: localCwd });
+        else this.records.setAgent(sessionKey, agent.name);
+      } else if (localCwd !== undefined) this.records.setFlag(`cwd:${sessionKey}`, localCwd);
+      this.records.setFlag(placeFlag(sessionKey), JSON.stringify(place));
+      if (Object.keys(run).length) this.records.setFlag(`run:${sessionKey}`, JSON.stringify(run));
+      const p = this.placement(sessionKey);
+      const where = place.machine === LOCAL_MACHINE ? undefined : this.placeFor(sessionKey, place.instance);
+      this.hub.append(sessionKey, {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          t: 'session.placed',
+          ...(agent.configured ? { agent: agent.name } : {}),
+          machine: place.machine,
+          ...(where?.machineId !== undefined ? { machineId: where.machineId } : {}),
+          ...((p?.cwd ?? plan.cwdShown) !== undefined ? { cwd: p?.cwd ?? plan.cwdShown } : {}),
+          ...(place.kind !== undefined ? { kind: place.kind } : {}),
+          instance: place.instance,
+          ...(title !== undefined ? { title } : {}),
+        },
+      });
+    });
+  }
+
+  /**
+   * The model names a machine knows from agents-io's own config (feature `models`): its driven
+   * instances (`instance:<name>`; on another machine its executor's, `instance:<target>`), then the
+   * presets (`preset:<name>`), each ready or not there (an instance that cannot be built, a kind the
+   * machine does not drive, a preset whose harness runs on another machine).
+   */
+  private configNames(machine: string): ConfigName[] {
+    const c = this.o.config;
+    const local = machine === LOCAL_MACHINE;
+    const m = this.machines().find((x) => x.name === machine);
+    const out: ConfigName[] = [];
+    if (local) {
+      for (const inst of Object.values(c.harnesses)) {
+        if (inst.kind === 'remote') continue;
+        const listed = m?.instances?.some((t) => t.target === inst.name) === true;
+        if (!listed && !inst.unavailable) continue;
+        const r = agentRun({}, inst);
+        out.push({ name: `instance:${inst.name}`, source: 'instance', bare: inst.name, kind: inst.kind, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}), ready: !inst.unavailable, ...(inst.unavailable ? { why: inst.unavailable } : {}) });
+      }
+    } else for (const t of m?.instances ?? []) out.push({ name: `instance:${t.target}`, source: 'instance', bare: t.target, kind: t.kind, ready: true });
+    for (const p of this.presetViews()) {
+      const inst = c.harnesses[p.harness];
+      const elsewhere = this.runsElsewhere(p.harness);
+      let why: string | undefined;
+      if (inst?.unavailable) why = inst.unavailable;
+      else if (local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
+      else if (!local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
+      else if (!local && !(m?.kinds ?? []).includes(p.kind)) why = `no ${p.kind} on ${machine}`;
+      out.push({ name: `preset:${p.name}`, source: 'preset', bare: p.name, kind: p.kind, ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.description ? { description: p.description } : {}), ready: why === undefined, ...(why !== undefined ? { why } : {}) });
+    }
+    return out;
+  }
+
+  /**
+   * `/new` with flags (feature `session.create.place`): the owner's only. `--on` alone lists the
+   * machines; otherwise the flags are checked as `session.create` checks them, before the topic is
+   * made, and the new topic's session is pinned there (`apply`, once the router made it).
+   */
+  private async placeTopic(a: { agent: string; origin: Origin; flags: NewTopicFlags }): Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }> {
+    if (!(a.origin.principal?.labels ?? []).includes(OWNER_LABEL)) return { reply: 'Only the owner places a new topic (/new --on, --cwd, --harness, --model, --effort).' };
+    const f = a.flags;
+    if (f.on === '') {
+      const lines = this.machines().map((m) => `- ${m.name}${m.self ? ' (this machine)' : ''}: ${m.state}${m.kinds.length ? ` · ${m.kinds.join(', ')}` : ''}${m.defaultCwd !== undefined ? ` · in ${m.defaultCwd}` : ''}`);
+      return { reply: ['Machines:', ...lines, '/new --on <machine> [--cwd <dir>] [--model <name>] [title] starts a topic there.'].join('\n'), listed: true };
+    }
+    const agent = this.createAgent(a.agent);
+    if (!agent.ok) return { reply: `Not started: ${agent.code}: ${agent.message}` };
+    const plan = await this.placePlan({ agent: a.agent, ...(f.on !== undefined ? { machine: f.on } : {}), ...(f.cwd !== undefined ? { cwd: f.cwd } : {}), ...(f.harness !== undefined ? { harness: f.harness } : {}), ...(f.model !== undefined ? { model: f.model } : {}), ...(f.effort !== undefined ? { effort: f.effort } : {}) }, a.origin, agent.agent);
+    if (!plan.ok) return { reply: `Not started: ${plan.code}: ${plan.message}` };
+    return {
+      apply: (sessionKey) => {
+        this.applyPlace(sessionKey, plan);
+        const p = this.placement(sessionKey);
+        return p ? `It runs on ${p.machine}${p.cwd ? ` in ${p.cwd}` : ''} · ${p.harness?.kind ?? p.harness?.instance ?? ''}${p.model ? ` · ${p.model}` : ''}${plan.checked ? '' : ' (not checked: that machine\'s executor is older)'}` : '';
+      },
+    };
+  }
+
+  /** `models` (the client frame, `KernelContext.models.list`): one machine's names (`local`, or the session's machine). */
+  modelsAnswer(q: ModelsQuery): Outcome {
+    let machine = q.machine;
+    let sessionKind: string | undefined;
+    if (q.sessionKey !== undefined) {
+      const p = this.isOurSession(q.sessionKey) ? this.placement(q.sessionKey) : undefined;
+      if (!p) return fail('not_found', `no session ${q.sessionKey}`);
+      machine ??= p.machine;
+      sessionKind = p.harness?.kind;
+    }
+    machine ??= LOCAL_MACHINE;
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine} here`, detail: { machine } };
+    const models = modelEntries(this.configNames(machine), { ...(q.kind !== undefined ? { kind: q.kind } : {}), ...(sessionKind !== undefined ? { sessionKind } : {}) });
+    return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources: [{ source: 'config', state: 'ok' }], models } satisfies ModelsAnswer };
   }
 
   /**

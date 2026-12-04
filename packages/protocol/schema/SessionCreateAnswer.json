@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionCreateAnswer",
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "created",
+    "checked"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "created": {
+      "type": "boolean"
+    },
+    "checked": {
+      "type": "boolean"
+    },
+    "placement": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "machine",
+        "self",
+        "observed"
+      ],
+      "properties": {
+        "machine": {
+          "type": "string"
+        },
+        "self": {
+          "type": "boolean"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "ready",
+              "type": "string"
+            },
+            {
+              "const": "away",
+              "type": "string"
+            }
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "harness": {
+          "type": "object",
+          "required": [
+            "instance"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "instance": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          }
+        },
+        "model": {
+          "type": "string"
+        },
+        "modelSource": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "nativeId": {
+          "type": "string"
+        },
+        "observed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": [
+        "inputId",
+        "disposition"
+      ],
+      "properties": {
+        "inputId": {
+          "type": "string"
+        },
+        "disposition": {
+          "type": "string"
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -19,8 +19,11 @@ export const HOST_OPTIONS_ALLOWED: Readonly<Record<string, readonly string[]>> =
 /** What a host's `open` asked for that a rebuild needs again: the body without the envelope, as sent. */
 export type OpenBody = Pick<ExecOpenCmd, 'harness' | 'cwd' | 'resume' | 'run' | 'instructions' | 'disallowedTools' | 'isolatedPosture' | 'options'>;
 
-export type Planned<T> = { ok: true; value: T } | { ok: false; error: ExecError };
-const refuse = (error: ExecError): { ok: false; error: ExecError } => ({ ok: false, error });
+export type Planned<T> = { ok: true; value: T } | { ok: false; error: ExecError; reason?: CwdRefusal };
+const refuse = (error: ExecError, reason?: CwdRefusal): { ok: false; error: ExecError; reason?: CwdRefusal } => ({ ok: false, error, ...(reason ? { reason } : {}) });
+
+/** Why a cwd is refused, for a `place.check` answer's `detail.reason` (the message says it to people). */
+export type CwdRefusal = 'not_absolute' | 'outside_roots' | 'missing' | 'not_a_directory' | 'unreadable';
 
 /** The first host field outside the closed lists, as `field_refused`; `undefined` when every field may be used. */
 export function refusedField(cmd: Readonly<Record<string, unknown>>, instance: Instance | undefined): ExecError | undefined {
@@ -48,17 +51,17 @@ export function resolveCwd(sent: string | undefined, cfg: ExecutorConfig): Plann
   const raw = sent ?? cfg.defaultCwd;
   const as = sent === undefined ? `the default cwd "${raw}"` : `cwd "${raw}"`;
   const expanded = expandHome(raw);
-  if (!isAbsolute(expanded)) return refuse(execError('cwd_refused', `${as} is not an absolute path`));
+  if (!isAbsolute(expanded)) return refuse(execError('cwd_refused', `${as} is not an absolute path`), 'not_absolute');
   const norm = resolve(expanded);
   const roots = cfg.cwdRoots;
   const rootList = roots.join(', ');
-  if (!roots.some((r) => within(norm, r))) return refuse(execError('cwd_refused', `${as} is outside this machine's cwdRoots (${rootList})`));
+  if (!roots.some((r) => within(norm, r))) return refuse(execError('cwd_refused', `${as} is outside this machine's cwdRoots (${rootList})`), 'outside_roots');
   let real: string;
   try {
     real = realpathSync(norm);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    return refuse(execError('cwd_missing', code === 'ENOENT' || code === 'ENOTDIR' ? `${as} does not exist on this machine` : `${as} cannot be read (${code})`));
+    return refuse(execError('cwd_missing', code === 'ENOENT' || code === 'ENOTDIR' ? `${as} does not exist on this machine` : `${as} cannot be read (${code})`), code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable');
   }
   const realRoots = roots.map((r) => {
     try {
@@ -68,12 +71,12 @@ export function resolveCwd(sent: string | undefined, cfg: ExecutorConfig): Plann
     }
   });
   if (!roots.some((r) => within(real, r)) && !realRoots.some((r) => within(real, r)))
-    return refuse(execError('cwd_refused', `${as} resolves to ${real}, outside this machine's cwdRoots (${rootList})`));
+    return refuse(execError('cwd_refused', `${as} resolves to ${real}, outside this machine's cwdRoots (${rootList})`), 'outside_roots');
   try {
-    if (!statSync(real).isDirectory()) return refuse(execError('cwd_missing', `${as} is not a directory`));
+    if (!statSync(real).isDirectory()) return refuse(execError('cwd_missing', `${as} is not a directory`), 'not_a_directory');
     accessSync(real, constants.R_OK | constants.X_OK);
   } catch (e) {
-    return refuse(execError('cwd_missing', `${as} cannot be read (${(e as NodeJS.ErrnoException).code})`));
+    return refuse(execError('cwd_missing', `${as} cannot be read (${(e as NodeJS.ErrnoException).code})`), 'unreadable');
   }
   return { ok: true, value: real };
 }

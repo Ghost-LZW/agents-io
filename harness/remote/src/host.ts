@@ -1,6 +1,7 @@
 import {
   EXEC_CLOSE,
   EXEC_LIMITS,
+  EXEC_QUERY_DEADLINE_MS,
   EXEC_VERSION,
   parseExecSrc,
   type ExecEv,
@@ -9,6 +10,7 @@ import {
   type ExecInventoryEntry,
   type ExecObserved,
   type ExecObservedFrame,
+  type ExecQueryResult,
   type ExecRes,
   type ExecResume,
   type HarnessEvent,
@@ -179,6 +181,9 @@ export class ExecutorHost {
   stopping = false;
   /** Turns this process adopted after a restart (`turn.adopted` written once per binding and turn). */
   private readonly adopted = new Set<string>();
+  /** Queries (`q`) waiting for their `qr`, by `qid`: the machine asked and how to answer the asker. */
+  private readonly queries = new Map<string, { machineId: string; done: (r: ExecQueryResult) => void }>();
+  private querySeq = 0;
 
   private constructor(
     private readonly db: KernelDatabase,
@@ -593,6 +598,8 @@ export class ExecutorHost {
     this.links.delete(link.machineId);
     this.awayAt.set(link.machineId, Date.now());
     this.tell(link.machineId, 'away');
+    // Its open questions get no answer now: they are refused, never resent.
+    for (const [qid, q] of [...this.queries]) if (q.machineId === link.machineId) q.done({ t: 'qr', qid, ok: false, error: { code: 'machine_away', message: 'the machine went away before it answered', retryable: true } });
     this.db.prepare('UPDATE module_executors_machines SET last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     for (const r of this.routes.values()) {
       if (r.machineId !== link.machineId) continue;
@@ -798,6 +805,41 @@ export class ExecutorHost {
     this.dirtyRacks.add(row.bid);
     this.scheduleFlush();
     for (const w of [...(this.waiters.get(res.cid) ?? [])]) w(res);
+  }
+
+  // ---- queries (docs/design/session-placement §2.3) --------------------------------
+
+  /**
+   * Ask a live machine one read-only question (`q`, feature `query`): not journaled, not in the
+   * outbox, never resent. Answers its `qr`, or a refusal of the host's own: `machine_away` (no live
+   * link now, or it dropped before answering), `timeout` (no answer within `ms`), `aborted`.
+   */
+  query(machineId: string, op: string, args: Record<string, unknown>, ms = EXEC_QUERY_DEADLINE_MS, signal?: AbortSignal): Promise<ExecQueryResult> {
+    const link = this.links.get(machineId);
+    const qid = `q_${++this.querySeq}`;
+    const refused = (code: string, message: string): ExecQueryResult => ({ t: 'qr', qid, ok: false, error: { code, message, retryable: true } });
+    if (!link?.live) return Promise.resolve(refused('machine_away', 'the machine is not connected'));
+    return new Promise((resolve) => {
+      const finish = (r: ExecQueryResult) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.queries.delete(qid);
+        resolve(r);
+      };
+      const onAbort = () => finish(refused('aborted', 'the question was withdrawn'));
+      const timer = setTimeout(() => finish(refused('timeout', `the machine did not answer within ${ms} ms`)), ms);
+      timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.queries.set(qid, { machineId, done: finish });
+      link.send({ t: 'q', qid, op, args });
+    });
+  }
+
+  /** A machine's `qr`: to the query it answers, only from the machine that was asked. */
+  queryAnswer(link: LinkHandle, r: ExecQueryResult): void {
+    const q = this.queries.get(r.qid);
+    if (!q || q.machineId !== link.machineId) return;
+    q.done(r);
   }
 
   // ---- observe (docs/design/observe-only §2.3, §2.5) --------------------------------

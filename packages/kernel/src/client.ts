@@ -18,8 +18,12 @@ import {
   type ContentBlock,
   type InboundItem,
   type InboundRedispatchResult,
+  type ModelsAnswer,
+  type ModelsQuery,
   type PlacementMachine,
   type Placement,
+  type SessionCreateAnswer,
+  type SessionCreateArgs,
   type SessionCaps,
   type SessionCompactResult,
   type SessionPrewarmResult,
@@ -64,6 +68,8 @@ export class CommandError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** What the refused value was and what there is instead (`ClientResultFrame.error.detail`, feature `session.create.place`). */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message === code ? code : `${code}: ${message}`);
     this.name = 'CommandError';
@@ -244,6 +250,24 @@ export class LocalClient {
     const r = await this.request({ type: 'machines' });
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
     return (r.value as { machines?: PlacementMachine[] } | undefined)?.machines ?? [];
+  }
+
+  /**
+   * Create a session somewhere with something (`session.create`, feature `session.create.place`):
+   * `opId` (default: a new UUID) makes a retry answer the first create. A refused value throws a
+   * `CommandError` with its code and `detail`; an older daemon `invalid_frame`.
+   */
+  async createSession(args: SessionCreateArgs & { opId?: string }): Promise<SessionCreateAnswer> {
+    const r = (await this.request({ type: 'session.create', ...args, opId: args.opId ?? randomUUID() })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionCreateAnswer;
+  }
+
+  /** The model names a machine knows (`models`, feature `models`): `local`, or `machine`, or the session's. */
+  async models(q: ModelsQuery = {}): Promise<ModelsAnswer> {
+    const r = (await this.request({ type: 'models', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ModelsAnswer;
   }
 
   async sessions(): Promise<SessionInfo[]> {
