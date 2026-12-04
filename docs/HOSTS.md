@@ -688,7 +688,7 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 | `aio backend list` / `key <id> [--read]` / `rotate <id> [--read]` / `revoke <id> [--read]` / `forget <id>` | `backends.list` / `backends.key`（`issue`、`rotate`、`revoke`；`--read` 是 `access: "read"`，只读钥匙）/ `backends.forget`（§4.12）。钥匙单独一行打到 stdout，只出现这一次 |
 | `aio replay --input <inputId> [--times N]` | `test.replay`（测试入口，§4.3；只在 `AIO_TEST_HOOKS=1` 时可用） |
 | `aio fault [list] \| drop-response --channel <id> [--account <a>] [--conversation <c>] --next <N> \| clear` | `test.fault`（同上） |
-| `aio tenant list [--json]` / `aio tenant add\|stop\|start\|remove <name>` | `tenant.list` / `tenant.apply`、`tenant.stop`、`tenant.remove`（§4.15）；`add` 先建目录 |
+| `aio tenant list [--json]` / `aio tenant add\|stop\|start\|remove <name>` | `tenant.list` / `tenant.apply`、`tenant.stop`、`tenant.remove`（§4.16）；`add` 先建目录 |
 | `aio acp --client <名> [--token-file <路径>] [--session <键>]` | 不是宿主命令：编辑器或 t3code 起它当 ACP agent（§4.11），以 `acpServer` 的一个客户端的身份经 `module.connect` 连 socket |
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。

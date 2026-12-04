@@ -789,7 +789,7 @@ types that spawn or listen (`bridge`, `provider`, `http-webhook`, `persona`), ha
 on the host, or modules that are not `tenantSafe`; its `"env:NAME"` values come from its own
 `.env.live` only, never the process environment. One Lark app (or mailbox) belongs to one tenant:
 the first to run it keeps it. Its machines (executors) come with increment T2; until then only a
-tenant in `tenants.local` runs turns. Protocol: `docs/HOSTS.md` §4.15; invariants TN-1, TN-3 to TN-6.
+tenant in `tenants.local` runs turns. Protocol: `docs/HOSTS.md` §4.16; invariants TN-1, TN-3 to TN-6.
 
 For embedders (additive): `ChannelModule.tenantSafe`, `ChannelModule.platformAccount`,
 `HarnessModule.tenantSafe`, `ModuleManifest.tenantSafe`, `ChannelResolveContext.tenant`,
