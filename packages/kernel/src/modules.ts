@@ -44,6 +44,8 @@ import type {
   ModuleTopicHandover,
   ModuleTurnStatus,
   Origin,
+  Placement,
+  PlacementMachine,
   Policy,
   RenderedMessage,
   ReplyRoute,
@@ -178,7 +180,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'blobs',
+  'schedules', 'subscribe', 'subscribeExternal', 'blobs', 'placement',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -536,6 +538,7 @@ function badInstance(m: ModuleManifest<any>, i: ModuleInstance): string | undefi
   }
   if (i.localFrames !== undefined && (!isObject(i.localFrames) || Object.keys(i.localFrames).length)) return 'localFrames are not served yet';
   for (const k of ['offeredTools', 'features', 'status', 'connect', 'start', 'stop'] as const) if (i[k] !== undefined && !isFn(i[k])) return `${k} must be a function`;
+  if (i.placement !== undefined && (!isObject(i.placement) || !isFn(i.placement.machines))) return 'placement must be { machines: a function }';
   return undefined;
 }
 
@@ -620,6 +623,11 @@ export class ModuleHost {
           if (theirs !== undefined && (theirs.startsWith(prefix) || prefix.startsWith(theirs)))
             throw new ConfigError(`module ${id}: hooks.onAction: its prefix ${JSON.stringify(prefix)} overlaps module ${other.r.manifest.id}'s ${JSON.stringify(theirs)}`);
         }
+      }
+      // Feature `session.placement`: one module says which other machines there are.
+      if (instance.placement !== undefined) {
+        const other = this.active().find((x) => x.instance!.placement !== undefined);
+        if (other) throw new ConfigError(`module ${id}: placement: module ${other.r.manifest.id} provides the machines already (at most one module does)`);
       }
       m.instance = instance;
     }
@@ -743,6 +751,23 @@ export class ModuleHost {
     const commands: ModuleCommand[] = [];
     for (const m of this.active()) for (const def of m.r.manifest.commands ?? []) commands.push({ module: m.r.manifest.id, def, handler: m.instance!.commands![def.name]! });
     return new CommandTable(commands);
+  }
+
+  /**
+   * Feature `session.placement`: the machines the running module that provides them says
+   * (`ModuleInstance.placement`, at most one), in its order; none without one. A throw is logged
+   * and lists none.
+   */
+  placementMachines(): PlacementMachine[] {
+    const m = this.all.find((x) => x.started && x.instance?.placement);
+    if (!m) return [];
+    try {
+      const list = m.instance!.placement!.machines();
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      this.o.log('warn', `module ${m.r.manifest.id}: placement.machines failed: ${(e as Error).message}`);
+      return [];
+    }
   }
 
   /**
@@ -997,6 +1022,10 @@ export interface KernelBackend {
   sessions(): AdminSession[];
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
+  /** `KernelContext.placement.of`: a session's `Placement` (undefined for one the daemon does not know). */
+  placementOf(sessionKey: string): Placement | undefined;
+  /** `KernelContext.placement.machines`: the `machines` frame's answer. */
+  machines(): PlacementMachine[];
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1159,6 +1188,10 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       list: () => live().sessions(),
       known: (sessionKey) => live().knownSession(sessionKey),
       agentOf: (sessionKey) => live().agentOf(sessionKey),
+    },
+    placement: {
+      of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
+      machines: () => live().machines(),
     },
     status: () => live().status(),
     stopping: () => live().stopping(),

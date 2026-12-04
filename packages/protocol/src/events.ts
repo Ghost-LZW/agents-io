@@ -206,6 +206,22 @@ export const Body = Type.Union([
    */
   T('session.bound', { nativeId: Type.String(), observe: Type.Optional(ObserveDeclaration) }),
   /**
+   * Where the session was placed (feature `session.placement`, INVARIANTS PL-6): the agent, the
+   * machine (its name, and its id when it is another machine), the working directory (home shortened
+   * to `~`), the harness kind and instance it opened on. Written by the daemon once per session, when
+   * its first open lane records its first event (what that open chose), so the session index is
+   * rebuilt from the log; never written again, never by a harness (the lane drops one an adapter
+   * sends). No content; never withheld.
+   */
+  T('session.placed', {
+    agent: Type.Optional(Type.String()),
+    machine: Type.String(),
+    machineId: Type.Optional(Type.String()),
+    cwd: Type.Optional(Type.String()),
+    kind: Type.Optional(Type.String()),
+    instance: Type.Optional(Type.String()),
+  }),
+  /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).

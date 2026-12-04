@@ -12,13 +12,16 @@ import {
   type ModuleCliArgs,
   type ModuleManifest,
   type Origin,
+  type PlacementMachine,
+  type PlacementObserved,
   type RenderedMessage,
   type ReplyRoute,
 } from '@agents-io/protocol';
 import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
+import { LOCAL_MACHINE_NAME } from './session.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §3, §4.1): off unless the config has
@@ -38,6 +41,11 @@ import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopte
  * Terminal agents (docs/design/observe-only §2.3, §8.1): it provides the agent `observe`, keeps the
  * machines' `observed` lists, answers `aio observe [follow|adopt|forget]`, and reopens the adopted
  * sessions at start (`observe.ts`).
+ *
+ * Session placement (docs/design/session-placement §1.2.3): it says which machines there are
+ * (`ModuleInstance.placement`, the `machines` frame), from their rows, their last `hello` and their
+ * last `observed` lists; `aio executor list --json` prints the `machines` answer. The name `local`
+ * is the host's own machine (its local observe child): no invite may take it.
  */
 
 export { EXECUTORS_MODULE_ID } from './host.js';
@@ -71,6 +79,9 @@ export type ExecutorCommand =
   | { op: 'reject'; name: string }
   | { op: 'revoke'; name: string }
   | { op: 'list' };
+
+/** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where. */
+export type MachineListEntry = MachineView & { live: boolean; kinds?: string[]; defaultCwd?: string };
 
 /** The approve card's button ids: `executors:<approve|reject>:<machineId>:<joinedAt>` (the join it shows). */
 export const EXECUTORS_ACTION_PREFIX = 'executors:';
@@ -123,8 +134,8 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   },
   cli: {
     executor: {
-      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
-      options: { approved: 'boolean' },
+      usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json]   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
+      options: { approved: 'boolean', json: 'boolean' },
       run: (a) => executorCli(a),
     },
     observe: {
@@ -174,6 +185,11 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       url = cfg.publicUrl ?? `http://${hostname()}:${a.port}`;
       host.publicUrl = url;
       kernel.log('info', `executors: listening on ${a.address}:${a.port}; invite links use ${url} (host ${host.hostId}, epoch ${host.hostEpoch})`);
+      // Feature `session.placement`: `local` is this host's own machine. One enrolled under that name before it was reserved,
+      // on another host, would be shown as this one: say so once, with the way out.
+      const named = host.enroll.list().find((m) => m.name === LOCAL_MACHINE_NAME && m.state !== 'revoked');
+      if (named?.hostname && named.hostname !== hostname())
+        kernel.log('warn', `executors: the machine named ${LOCAL_MACHINE_NAME} runs on ${named.hostname}, but ${LOCAL_MACHINE_NAME} is this host's own machine: placement shows its sessions and agents as this host's. Revoke it (aio executor revoke ${LOCAL_MACHINE_NAME}) and invite it under another name`);
       // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
       const h = host;
       try {
@@ -193,6 +209,8 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       await listener?.close();
     },
     status: () => (host ? { url, ...host.status() } : undefined),
+    // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first).
+    placement: { machines: () => (host ? placementMachines(host) : []) },
     connect: (hello: unknown): KernelOutcome | Promise<KernelOutcome> => {
       if (!host || kernel.stopping()) return { ok: false, code: 'unavailable', message: 'the executors module is not running' };
       const refused = (e: unknown): KernelOutcome => {
@@ -236,16 +254,80 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
   const name = typeof c.name === 'string' ? c.name : '';
   switch (c.op) {
     case 'invite':
+      // The host's own machine has that name (its local observe child, and `placement.machine` of every session that runs here).
+      if (name === LOCAL_MACHINE_NAME) throw new EnrollError('reserved', `${LOCAL_MACHINE_NAME} is this host's own machine; give the other machine another name`);
       return host.enroll.invite(name, { approved: (c as { approved?: unknown }).approved === true, by: 'owner (cli)' });
     case 'approve':
     case 'reject':
     case 'revoke':
       return act(c.op, name, 'owner (cli)');
     case 'list':
-      return host.enroll.list().map((m) => ({ ...m, live: host.isLive(m.machineId) }));
+      return listMachines(host);
     default:
       throw new EnrollError('invalid', 'unknown executor command');
   }
+}
+
+/** `aio executor list`: every machine's row, whether it is connected, the kinds it drives and its default directory (from its last `hello`). */
+function listMachines(host: ExecutorHost): MachineListEntry[] {
+  return host.enroll.list().map((m) => {
+    const kinds = [...new Set(host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive').map((i) => i.kind))];
+    const defaultCwd = host.execInfo(m.machineId)?.defaultCwd;
+    return { ...m, live: host.isLive(m.machineId), ...(kinds.length ? { kinds } : {}), ...(defaultCwd !== undefined ? { defaultCwd } : {}) };
+  });
+}
+
+/**
+ * The approved machines as the `machines` frame lists them (feature `session.placement`): `ready`
+ * while connected, else `away` with when it was last seen; the kinds and instances it drives and
+ * its default directory from its last `hello`; the terminal agents of its last `observed` list,
+ * metadata only (OV-8: no title, nothing of the conversation), the pane in the `ObservePane` shape.
+ * A machine named `local` is the host's own (`self`): the kernel merges its agents into its own entry.
+ */
+export function placementMachines(host: ExecutorHost): PlacementMachine[] {
+  const observed = host.observedLists();
+  return host.enroll
+    .list()
+    .filter((m) => m.state === 'approved')
+    .map((m): PlacementMachine => {
+      const driven = host.inventoryOf(m.machineId).filter((i) => i.mode === 'drive');
+      const info = host.execInfo(m.machineId);
+      const live = host.isLive(m.machineId);
+      return {
+        name: m.name,
+        self: m.name === LOCAL_MACHINE_NAME,
+        ...(m.hostname ? { hostname: m.hostname } : {}),
+        state: live ? 'ready' : 'away',
+        ...(!live && m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}),
+        kinds: [...new Set(driven.map((i) => i.kind))],
+        ...(info?.defaultCwd !== undefined ? { defaultCwd: info.defaultCwd } : {}),
+        ...(info?.features ? { features: [...info.features] } : {}),
+        instances: driven.map((i) => ({ target: i.name, kind: i.kind })),
+        observed: observed.filter((e) => e.machineId === m.machineId).map(observedEntry),
+      };
+    });
+}
+
+/** One terminal agent of a machine's list, as `machines` gives it: only these fields, whatever else the executor sent. */
+function observedEntry(e: ObservedView): PlacementObserved {
+  const w = e.where;
+  const pane = w.mux !== 'none' && w.pane ? { mux: w.mux, ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
+  const modelId = (e as { modelId?: unknown }).modelId;
+  return {
+    ref: e.ref,
+    kind: e.kind,
+    ...(e.cwd !== undefined ? { cwd: e.cwd } : {}),
+    startedAt: e.startedAt,
+    where: { mux: w.mux, ...(w.server !== undefined ? { server: w.server } : {}), ...(w.pane !== undefined ? { pane: w.pane } : {}), ...(w.terminal !== undefined ? { terminal: w.terminal } : {}) },
+    ...(pane ? { pane } : {}),
+    ...(e.bound && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
+    ...(typeof modelId === 'string' && modelId ? { modelId } : {}),
+    state: e.state,
+    input: e.input,
+    bound: e.bound,
+    ...(e.session ? { sessionKey: e.session } : {}),
+    ...(e.note !== undefined ? { note: e.note } : {}),
+  };
 }
 
 // ---- aio executor -----------------------------------------------------------------------
@@ -254,7 +336,7 @@ function command(host: ExecutorHost, raw: unknown, act: (op: 'approve' | 'reject
 async function executorCli(a: ModuleCliArgs): Promise<number> {
   const [op, name, ...more] = a.positionals;
   const usage = () => {
-    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list\n');
+    process.stderr.write('usage: aio executor invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json]\n');
     return 2;
   };
   if (more.length) return usage();
@@ -269,12 +351,13 @@ async function executorCli(a: ModuleCliArgs): Promise<number> {
     process.stderr.write(`aio executor: ${(e as Error).message}\n`);
     return 2;
   }
-  const r = await ask(socket, cmd);
+  // `--json`: the `machines` frame's answer as it is (feature `session.placement`): `local` first, then the executors' machines.
+  const r = cmd.op === 'list' && a.options.json === true ? await askMachines(socket) : await ask(socket, cmd);
   if (!r.ok) {
-    process.stderr.write(`aio executor: ${r.code === 'unsupported' ? 'this daemon does not run executors (the executors section of its config)' : r.message}\n`);
+    process.stderr.write(`aio executor: ${r.code === 'unsupported' ? 'this daemon does not run executors (the executors section of its config)' : r.code === 'invalid_frame' ? 'this daemon is older: it has no machines frame (list --json needs session.placement)' : r.message}\n`);
     return r.code === 'unreachable' ? 69 : r.code === 'unsupported' ? 2 : 1;
   }
-  process.stdout.write(render(cmd, r.value));
+  process.stdout.write(cmd.op === 'list' && a.options.json === true ? `${JSON.stringify(r.value, null, 2)}\n` : render(cmd, r.value));
   return 0;
 }
 
@@ -294,15 +377,17 @@ function render(cmd: ExecutorCommand, v: unknown): string {
     case 'revoke':
       return `revoked ${cmd.name}: its link is closed and its token refused; to bring it back: aio executor invite ${cmd.name}\n`;
     case 'list': {
-      const rows = v as (MachineView & { live: boolean })[];
+      const rows = v as MachineListEntry[];
       if (!rows.length) return 'no machines: aio executor invite <name>\n';
       return rows
         .map((m) => {
           const state = m.state === 'approved' ? (m.live ? 'connected' : 'away') : m.state;
           const where = [m.hostname, m.address].filter(Boolean).join(', ');
+          // What it drives and where (its last hello): `claude-code,codex in ~`.
+          const drives = m.kinds?.length ? `\t${m.kinds.join(',')}${m.defaultCwd !== undefined ? ` in ${m.defaultCwd}` : ''}` : '';
           // A join waits (a new machine, or a re-join of an approved one): say how to let it in.
           const waits = m.pendingSince !== undefined ? `\t(join waiting: aio executor approve ${m.name})` : '';
-          return `${m.name}\t${state}${where ? `\t${where}` : ''}${waits}`;
+          return `${m.name}\t${state}${where ? `\t${where}` : ''}${drives}${waits}`;
         })
         .join('\n')
         .concat('\n');
@@ -396,8 +481,18 @@ class ApproveCards {
   }
 }
 
+/** The client frame `machines` over the daemon's socket (`aio executor list --json`): its answer's value. */
+export function askMachines(socket: string): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
+  return askFrame(socket, { v: PROTOCOL_VERSION, type: 'machines', id: 'machines' });
+}
+
 /** Send one command over the daemon's socket and read the answer. */
 export function ask(socket: string, cmd: ExecutorCommand | ObserveCommand): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
+  return askFrame(socket, { v: PROTOCOL_VERSION, type: 'module.connect', id: 'executor', module: EXECUTORS_MODULE_ID, hello: cmd });
+}
+
+/** One frame over the daemon's socket, its first answer read. */
+function askFrame(socket: string, frame: Record<string, unknown>): Promise<{ ok: true; value: unknown } | { ok: false; code: string; message: string }> {
   return new Promise((resolve) => {
     const sock = createConnection(socket);
     let buf = '';
@@ -409,7 +504,7 @@ export function ask(socket: string, cmd: ExecutorCommand | ObserveCommand): Prom
       resolve(r);
     };
     sock.once('error', (e) => done({ ok: false, code: 'unreachable', message: `cannot reach the daemon at ${socket}: ${(e as NodeJS.ErrnoException).code ?? e.message} (is aio serve running?)` }));
-    sock.once('connect', () => sock.write(encodeFrame({ v: PROTOCOL_VERSION, type: 'module.connect', id: 'executor', module: EXECUTORS_MODULE_ID, hello: cmd })));
+    sock.once('connect', () => sock.write(encodeFrame(frame)));
     sock.on('data', (d: Buffer) => {
       buf += d.toString('utf8');
       const nl = buf.indexOf('\n');

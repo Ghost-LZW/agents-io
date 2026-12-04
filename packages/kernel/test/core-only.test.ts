@@ -7,6 +7,7 @@ import { isSnapshotEvent } from '@agents-io/session';
 import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
 import { CommandError, LocalClient } from '../src/client.js';
 import { COMMAND_HELP } from '../src/commands.js';
+import { shortenHome } from '../src/placement.js';
 import { ConfigError, EMBEDDED_HARNESS, loadConfig, resolveConfig } from '../src/config.js';
 import { coreRegistries } from '../src/core.js';
 import { Gateway } from '../src/gateway.js';
@@ -282,7 +283,8 @@ describe('the kernel with no modules (coreRegistries, the embedder\'s channel an
     expect(await reply('/help')).toBe(COMMAND_HELP);
     // The kernel's /status: no Plan line (the owner-commands module's).
     const status = (await reply('/status'))!.split('\n');
-    expect(status.slice(1)).toEqual(['agent default · embedded (embedded) · model default', `cwd ${w.dir}`, 'state idle']);
+    // Where it runs (feature session.placement) in place of the bare directory.
+    expect(status.slice(1)).toEqual(['agent default · embedded (embedded) · model default', `Where: local ${shortenHome(w.dir)} · embedded (embedded)`, 'state idle']);
     // The run-config commands (the owner-commands module's): each a message the harness gets, a turn of its own.
     const said = ['/agent coder', '/preset fast', '/model opus', '/effort high', '/plan on', '/bypass on', '/compact'];
     for (const text of said) {

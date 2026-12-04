@@ -370,9 +370,24 @@ export class ExecutorHost {
 
   /** The cached inventory entry `target` of a machine (from its last `hello`). */
   inventory(machineId: string, target: string): ExecInventoryEntry | undefined {
+    return this.inventoryOf(machineId).find((i) => i.name === target);
+  }
+
+  /** A machine's whole cached inventory (from its last `hello`; none before one). */
+  inventoryOf(machineId: string): ExecInventoryEntry[] {
     const r = this.db.prepare('SELECT inventory_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as { inventory_json: string | null } | undefined;
-    const inv = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
-    return inv.find((i) => i.name === target);
+    return r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
+  }
+
+  /** What a machine's last `hello` said of its executor: its default directory (as its config writes it) and features. */
+  execInfo(machineId: string): { defaultCwd?: string; features?: string[] } | undefined {
+    const r = this.db.prepare('SELECT exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as { exec_json: string | null } | undefined;
+    if (!r?.exec_json) return undefined;
+    try {
+      return JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[] };
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -627,7 +642,11 @@ export class ExecutorHost {
       verdicts[b.bid] = 'keep';
       listed.set(b.bid, b);
     }
-    this.db.prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(JSON.stringify(hello.inventory), Date.now(), Date.now(), TENANT, machineId);
+    // With what the executor said of itself (session placement: its default directory, its features).
+    const exec = { ...(hello.defaults.cwd !== undefined ? { defaultCwd: hello.defaults.cwd } : {}), features: hello.exec.features };
+    this.db
+      .prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ?, exec_json = ? WHERE tenant = ? AND machine_id = ?')
+      .run(JSON.stringify(hello.inventory), Date.now(), Date.now(), JSON.stringify(exec), TENANT, machineId);
     // An executor that observes nothing (off, or older) has no terminal agents: its last list goes.
     this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
 

@@ -104,7 +104,9 @@ describe('session caps', () => {
 
     const line = (await cli(['sessions', '--socket', w.config.socketPath])).out.split('\n').find((l) => l.startsWith('s\t'))!;
     const cols = line.split('\t');
-    expect(cols.at(-2)).toBe('can stop,queue');
+    expect(cols.at(-3)).toBe('can stop,queue');
+    // Where it runs (feature session.placement) between what it can do and attention.
+    expect(cols.at(-2)).toMatch(/^local:/);
     expect(cols.at(-1)).toMatch(/^attention /);
     const json = JSON.parse((await cli(['sessions', '--json', '--socket', w.config.socketPath])).out) as SessionInfo[];
     expect(json.find((s) => s.sessionKey === 's')).toEqual(info);

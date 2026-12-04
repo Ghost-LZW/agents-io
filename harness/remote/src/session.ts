@@ -8,6 +8,7 @@ import {
   type HarnessEvent,
   type HarnessKernel,
   type HarnessOpenArgs,
+  type HarnessPlace,
   type HarnessSession,
   type InputRecord,
   type RunSpec,
@@ -38,6 +39,9 @@ import type { MachineRow } from './tables.js';
  * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
  * turn) and `respond` is refused until those commands exist (§12.3 (2)).
  */
+
+/** The machine name of the host's own machine (its local observe child, observe-only §8.4): never an executor's invite. */
+export const LOCAL_MACHINE_NAME = 'local';
 
 /** How long an input waits in the host's queue for an away machine (§9.3, Q3: 7 days). */
 export const AWAY_EXPIRE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -164,6 +168,39 @@ export class RemoteHarness implements HarnessAdapter {
   get host(): ExecutorHost {
     if (!this.o.kernel) throw new RemoteError('unavailable', `harness instance ${this.id}: a remote harness needs the host's records (it is built by the daemon)`);
     return ExecutorHost.of(this.o.kernel.db, { events: (k, from) => this.o.kernel!.events(k, from), log: this.o.log });
+  }
+
+  /**
+   * Where a session runs (feature `session.placement`, PL-1), from what the host keeps (no
+   * network): the machine of the instance (an observed session: of its adoption), its id and
+   * hostname from its row, the directory the instance names (`remoteCwd`, as written) else the
+   * machine's default from its last `hello`; an observed one's from the machine's last list. The
+   * kind behind the target from the machine's inventory. A machine named `local` is the host's own
+   * (its local observe child).
+   */
+  placeOf(sessionKey: string): HarnessPlace | undefined {
+    const launch = this.o.observe ? this.o.observe.launchFor(sessionKey) : this.o.launch;
+    if (!launch) return undefined;
+    let host: ExecutorHost | undefined;
+    try {
+      host = this.o.kernel ? this.host : undefined;
+    } catch {
+      host = undefined;
+    }
+    const m = host?.machine(launch.machine);
+    const inv = m && host ? host.inventory(m.machine_id, launch.target) : undefined;
+    let cwd: string | undefined;
+    if (this.o.observe) cwd = host?.observedLists(launch.machine).find((e) => e.session === sessionKey)?.cwd;
+    else cwd = launch.remoteCwd ?? (m && host ? host.execInfo(m.machine_id)?.defaultCwd : undefined);
+    return {
+      machine: launch.machine,
+      ...(m ? { machineId: m.machine_id } : {}),
+      ...(m?.hostname ? { hostname: m.hostname } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(launch.target ? { target: launch.target } : {}),
+      ...(inv ? { kind: inv.kind } : {}),
+      ...(launch.machine === LOCAL_MACHINE_NAME ? { self: true } : {}),
+    };
   }
 
   /** Answered from the machine's last `hello`, also while it is away. */

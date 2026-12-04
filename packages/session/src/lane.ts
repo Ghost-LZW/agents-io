@@ -2047,6 +2047,9 @@ export class Lane {
           this.emitHarness(e, gen);
         }
         return;
+      case 'session.placed':
+        // The daemon's own record of where it placed the session (PL-6): an adapter (a bridge, an executor's relay) never writes it.
+        return;
       default:
         this.emitHarness(e, gen);
     }
