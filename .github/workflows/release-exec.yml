@@ -1,0 +1,157 @@
+name: Release executor
+
+# The executor binaries (docs/design/executor-packaging): on a tag exec-v<version>, build every
+# target with the pinned bun, run each binary on a machine of its kind, and attach the archives,
+# install.sh and SHA256SUMS to the tag's GitHub release. A member then installs with one command:
+#   curl -fsSL https://github.com/<repo>/releases/download/exec-v<version>/install.sh | sh -s -- join '<invite link>'
+# By hand (workflow_dispatch): with a tag, the same for that tag (made at this commit if new; an
+# existing tag must point at this commit); without one, build and smoke only. A release that already
+# has files is only overwritten by hand with `replace` (a re-run of a tag push may overwrite them).
+on:
+  push:
+    tags: ['exec-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (exec-v<version>); empty: build and smoke only'
+        required: false
+        default: ''
+      replace:
+        description: 'Overwrite the files of a release that already has some'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-exec-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  # macOS: codesign re-signs the darwin binaries ad hoc (the appended payload breaks their signature).
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: tag
+        run: |
+          case "$TAG" in
+            '' | exec-v[0-9]*) ;;
+            *) echo "tag must be exec-v<version>: $TAG" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      # By hand, an existing tag must be this commit: else its release would get another commit's binaries.
+      - name: tag is this commit
+        if: ${{ github.event_name != 'push' && inputs.tag != '' }}
+        run: |
+          refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          at=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r { print $1 }')
+          [ -n "$at" ] || at=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r { print $1 }')
+          if [ -n "$at" ] && [ "$at" != "$GITHUB_SHA" ]; then
+            echo "$TAG is at $at, not at this run's commit $GITHUB_SHA: run the workflow on $TAG instead" >&2
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Pinned with BUN_VERSION in scripts/build-exec.mjs, which refuses any other.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
+
+      - name: build every target
+        run: |
+          if [ -n "$TAG" ]; then
+            node scripts/build-exec.mjs --sign --release-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          else
+            node scripts/build-exec.mjs --sign
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aio-exec-release
+          if-no-files-found: error
+          path: |
+            dist-exec/*.tar.gz
+            dist-exec/*.tar.xz
+            dist-exec/install.sh
+            dist-exec/SHA256SUMS
+
+  # The downloaded archives, on a machine of each target (darwin-x64 is built and signed, not run here).
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+          - { runner: macos-latest, target: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: aio-exec-release
+          path: dist-exec
+
+      - name: smoke (${{ matrix.target }})
+        run: sh scripts/smoke-exec.sh dist-exec ${{ matrix.target }}
+
+  publish:
+    needs: smoke
+    if: ${{ (github.event_name == 'push' && github.ref_name || inputs.tag) != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REPLACE: ${{ github.event_name == 'push' || inputs.replace }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aio-exec-release
+          path: dist-exec
+
+      - name: release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            files=$(gh release view "$TAG" --json assets --jq '.assets | length')
+            if [ "$files" != 0 ] && [ "$REPLACE" != true ]; then
+              echo "release $TAG already has $files files: not overwritten (run by hand with replace to do so)" >&2
+              exit 1
+            fi
+          else
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+            {
+              echo "The executor as one file per platform; no Node.js needed. On a member's machine, install it and join a host:"
+              echo
+              echo '```sh'
+              echo "curl -fsSL $url/install.sh | sh -s -- join '<invite link>'"
+              echo '```'
+              echo
+              echo 'Then `aio exec …` (`aio exec --help`). install.sh checks the download against SHA256SUMS.'
+            } >notes.md
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "aio executor ${TAG#exec-v}" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist-exec/* --clobber
