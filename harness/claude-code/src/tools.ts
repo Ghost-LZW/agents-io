@@ -1,3 +1,4 @@
+import { isAbsolute, relative } from 'node:path';
 import type { BodyOf, ItemSummary } from '@agents-io/protocol';
 
 type ItemType = ItemSummary['type'];
@@ -7,6 +8,8 @@ const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead']);
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
 const NETWORK_TOOLS = new Set(['WebFetch', 'WebSearch']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+/** Switching plan mode on or off: no side effect of its own (the plan is approved, not run). */
+const PLAN_TOOLS = new Set(['EnterPlanMode', 'ExitPlanMode']);
 /** Tools that ask the human something instead of doing something. */
 export const QUESTION_TOOLS = new Set(['AskUserQuestion']);
 
@@ -19,9 +22,15 @@ export function itemType(tool: string): ItemType {
   return 'tool';
 }
 
+/** The first `n` UTF-16 units of `s`, one fewer when the cut would split a surrogate pair (an emoji). */
+export function cutWhole(s: string, n: number): string {
+  const t = s.slice(0, Math.max(0, n));
+  return /[\ud800-\udbff]$/.test(t) ? t.slice(0, -1) : t;
+}
+
 export function oneLine(s: string, max: number): string {
   const t = s.replace(/\s+/g, ' ').trim();
-  return t.length > max ? t.slice(0, max - 1) + '…' : t;
+  return t.length > max ? cutWhole(t, max - 1) + '…' : t;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
@@ -30,6 +39,10 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 export function inputSummary(tool: string, input: unknown, max = 120): string | undefined {
   if (!input || typeof input !== 'object') return undefined;
   const i = input as Record<string, unknown>;
+  if (tool === 'ExitPlanMode') {
+    const plan = str(i.plan);
+    return plan ? oneLine(planHeading(plan) ?? plan, max) : undefined;
+  }
   const pick =
     str(i.command) ??
     str(i.file_path) ??
@@ -64,8 +77,107 @@ export function toolLabel(tool: string): string {
 }
 
 export function itemTitle(tool: string, input: unknown): string {
+  if (tool === 'ExitPlanMode') return planTitle(input);
   const s = inputSummary(tool, input, 80);
-  return s ? `${toolLabel(tool)}: ${s}` : toolLabel(tool);
+  // A subagent says which kind of agent it is: `Agent(general-purpose): <description>`.
+  const kind = SUBAGENT_TOOLS.has(tool) ? str((input as Record<string, unknown> | undefined)?.subagent_type) : undefined;
+  const label = kind ? `${toolLabel(tool)}(${oneLine(kind, 40)})` : toolLabel(tool);
+  return s ? `${label}: ${s}` : label;
+}
+
+/** The first markdown heading of a plan. */
+function planHeading(plan: string): string | undefined {
+  return plan.match(/^#{1,6}[ \t]+(.+)$/m)?.[1]?.trim() || undefined;
+}
+
+/** ExitPlanMode's title: the plan's first heading (its input is one markdown string, not a command). */
+export function planTitle(input: unknown): string {
+  const plan = str((input as Record<string, unknown> | undefined)?.plan);
+  const h = plan && planHeading(plan);
+  if (!h) return 'Plan ready for approval';
+  return oneLine(/^plan\b/i.test(h) ? h : `Plan: ${h}`, 200);
+}
+
+/** Input fields that hold a path (written relative to the working directory when inside it). */
+const PATH_FIELDS = new Set(['file_path', 'notebook_path', 'path']);
+
+/** Caps of an approval card's `inputPreview` (chars): one field of a tool's input, and a whole plan. */
+export const PREVIEW_FIELD_MAX = 4096;
+export const PREVIEW_PLAN_MAX = 32 * 1024;
+
+function clip(s: string, max: number): string {
+  return s.length > max ? cutWhole(s, max - 1) + '…' : s;
+}
+
+/** `text` as diff lines (`+` / `-` before each), within `max` chars; lines past it are counted, not shown. */
+function diffLines(mark: '+' | '-', text: string, max: number): string {
+  const lines = text.replace(/\n$/, '').split('\n');
+  const out: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const l = `${mark}${line}`;
+    if (used + l.length > max) {
+      if (!out.length) out.push(clip(l, max));
+      break;
+    }
+    out.push(l);
+    used += l.length + 1;
+  }
+  const rest = lines.length - out.length;
+  if (rest > 0) out.push(`… ${rest} more line${rest === 1 ? '' : 's'}`);
+  return out.join('\n');
+}
+
+/** An edit as a small `-old` / `+new` diff, each side within half of `max`. */
+function editDiff(oldText: unknown, newText: unknown, max: number): string {
+  const o = typeof oldText === 'string' ? oldText : '';
+  const n = typeof newText === 'string' ? newText : '';
+  return [o ? diffLines('-', o, max / 2) : '', n ? diffLines('+', n, max / 2) : ''].filter(Boolean).join('\n');
+}
+
+/**
+ * What an approval card shows of the call it asks about (`request.opened.inputPreview`): what is
+ * approved, not only its name. A command whole (and what it says it does), a write's path and the
+ * head of its content, an edit as a small diff, a plan as written (ExitPlanMode); other tools their
+ * input fields, one line each. Each field within `PREVIEW_FIELD_MAX` (a plan `PREVIEW_PLAN_MAX`).
+ * A path inside `cwd` is written relative to it, as a result's preview and `diff.updated` write it.
+ * A question has none: the card's `questions` are what is asked.
+ */
+export function approvalPreview(tool: string, input: unknown, cwd?: string): string | undefined {
+  if (!input || typeof input !== 'object' || QUESTION_TOOLS.has(tool)) return undefined;
+  const i = input as Record<string, unknown>;
+  const F = PREVIEW_FIELD_MAX;
+  const named = str(i.file_path) ?? str(i.notebook_path);
+  const path = named && displayPath(named, cwd);
+  if (tool === 'ExitPlanMode') return str(i.plan) ? clip(i.plan as string, PREVIEW_PLAN_MAX) : undefined;
+  if (SHELL_TOOLS.has(tool) && str(i.command)) {
+    const what = str(i.description);
+    return [clip(i.command as string, F), what ? `# ${oneLine(what, 200)}` : ''].filter(Boolean).join('\n');
+  }
+  if (tool === 'Write' && path) {
+    const content = typeof i.content === 'string' ? i.content : '';
+    return `${path}\n${content ? diffLines('+', content, F) : '(empty file)'}`;
+  }
+  if (tool === 'Edit' && path) {
+    const d = editDiff(i.old_string, i.new_string, F);
+    const head = `${path}${i.replace_all === true ? ' (every occurrence)' : ''}`;
+    return d ? `${head}\n${d}` : head;
+  }
+  if (tool === 'MultiEdit' && path && Array.isArray(i.edits)) {
+    const edits = i.edits as Array<Record<string, unknown>>;
+    const each = Math.max(256, F / Math.max(1, edits.length));
+    return clip(`${path}\n${edits.map((e) => editDiff(e.old_string, e.new_string, each)).join('\n@@\n')}`, F);
+  }
+  if (tool === 'NotebookEdit' && path) {
+    const mode = str(i.edit_mode) ?? 'replace';
+    const cell = str(i.cell_id);
+    const head = `${path} (${mode} cell${cell ? ` ${cell}` : ''})`;
+    return mode === 'delete' || !str(i.new_source) ? head : `${head}\n${diffLines('+', i.new_source as string, F)}`;
+  }
+  const lines = Object.entries(i)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}: ${oneLine(typeof v === 'string' ? (PATH_FIELDS.has(k) ? displayPath(v, cwd) : v) : (JSON.stringify(v) ?? ''), 400)}`);
+  return lines.length ? clip(lines.join('\n'), F) : undefined;
 }
 
 /** Risk flags from the tool name (and, for shells, an obvious elevation marker). */
@@ -80,7 +192,7 @@ export function riskOf(tool: string, input: unknown, blockedPath?: string): Body
   } else if (FILE_TOOLS.has(tool)) risk.writes = true;
   else if (NETWORK_TOOLS.has(tool)) risk.network = true;
   else if (tool.startsWith('mcp__')) risk.network = true;
-  else if (!READ_TOOLS.has(tool) && !QUESTION_TOOLS.has(tool) && !SUBAGENT_TOOLS.has(tool)) risk.writes = true;
+  else if (!READ_TOOLS.has(tool) && !QUESTION_TOOLS.has(tool) && !SUBAGENT_TOOLS.has(tool) && !PLAN_TOOLS.has(tool)) risk.writes = true;
   if (blockedPath) risk.elevated = true;
   return risk;
 }
@@ -94,8 +206,95 @@ export function resultText(content: unknown): string {
     .join('\n');
 }
 
+/** `path` relative to `cwd` when it is inside it (as a diff names it), else as given. */
+export function displayPath(path: string, cwd?: string): string {
+  if (!cwd || !isAbsolute(path)) return path;
+  const r = relative(cwd, path);
+  return r && !r.startsWith('..') && !isAbsolute(r) ? r : path;
+}
+
+const lineCount = (s: string) => (s ? s.replace(/\n$/, '').split('\n').length : 0);
+
+/**
+ * A file change's path and +/- line counts, from Claude Code's `tool_use_result` (`type: "create"`
+ * with the content; else its `structuredPatch` hunks). Never from `originalFile`. Undefined when the
+ * result does not say (a subagent's calls carry none; NotebookEdit has no patch).
+ */
+export function fileChange(input: unknown, structured: unknown): { path: string; created: boolean; added: number; removed: number } | undefined {
+  if (!structured || typeof structured !== 'object') return undefined;
+  const r = structured as Record<string, unknown>;
+  const path = str(r.filePath) ?? str((input as Record<string, unknown> | undefined)?.file_path);
+  if (!path) return undefined;
+  if (r.type === 'create' && typeof r.content === 'string') return { path, created: true, added: lineCount(r.content), removed: 0 };
+  if (!Array.isArray(r.structuredPatch)) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const h of r.structuredPatch as Array<{ lines?: unknown } | null>) {
+    const lines = h?.lines;
+    for (const l of Array.isArray(lines) ? lines : []) {
+      if (typeof l !== 'string') continue;
+      if (l.startsWith('+')) added++;
+      else if (l.startsWith('-')) removed++;
+    }
+  }
+  return { path, created: false, added, removed };
+}
+
+const TOOLS_USED = /^\s*<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>\s*/;
+/** `cat -n` style line numbers Read puts before each line (`   12\t…`, older `   12→…`). */
+const LINE_NUMBER = /^ *\d+(?:\t|→)/;
+
+/**
+ * The text of a finished tool call's `result.preview`: for a person, not the receipt the model gets.
+ * `structured` is the call's `tool_use_result` (absent on a subagent's own calls): a file change is
+ * summed up from it (`created poem.txt (+4)`, `poem.txt +1 −1`), ToolSearch names what it loaded
+ * (never its diagnostics: local server names, error pages), Read shows the file without line numbers,
+ * a subagent its report without the wrappers the model reads it in. Errors stay as they are.
+ */
+export function resultPreviewText(tool: string, input: unknown, content: unknown, structured: unknown, isError: boolean, cwd?: string): string {
+  const text = resultText(content);
+  if (isError) return text;
+  if (tool === 'EnterPlanMode') return 'Plan mode on';
+  if (tool === 'ExitPlanMode') return 'Plan approved';
+  if (tool === 'ToolSearch') {
+    const matches = (structured as { matches?: unknown } | undefined)?.matches;
+    const names = Array.isArray(matches)
+      ? matches.filter((n): n is string => typeof n === 'string')
+      : Array.isArray(content)
+        ? content.map((c: { type?: unknown; tool_name?: unknown }) => (c?.type === 'tool_reference' && typeof c.tool_name === 'string' ? c.tool_name : '')).filter(Boolean)
+        : [];
+    return names.length ? `loaded: ${names.join(', ')}` : 'no matching tools';
+  }
+  if (tool === 'Read') {
+    const file = (structured as { file?: { content?: unknown } } | undefined)?.file;
+    if (typeof file?.content === 'string') return file.content.trimEnd();
+    const lines = text.split('\n');
+    return LINE_NUMBER.test(lines[0] ?? '') ? lines.map((l) => l.replace(LINE_NUMBER, '')).join('\n').trimEnd() : text;
+  }
+  if (SUBAGENT_TOOLS.has(tool)) {
+    const report = (structured as { content?: unknown } | undefined)?.content;
+    const parts = Array.isArray(report)
+      ? report
+          .filter((c: { type?: unknown; text?: unknown }) => c?.type === 'text' && typeof c.text === 'string')
+          .map((c: { text: string }) => c.text.replace(TOOLS_USED, '').trim())
+          .filter(Boolean)
+      : [];
+    return parts.length ? parts.join('\n\n') : text.replace(TOOLS_USED, '');
+  }
+  if (FILE_TOOLS.has(tool)) {
+    const c = fileChange(input, structured);
+    const i = (input ?? {}) as Record<string, unknown>;
+    const path = c?.path ?? str(i.file_path) ?? str(i.notebook_path);
+    if (!path) return text;
+    const p = displayPath(path, cwd);
+    if (!c) return `${tool === 'Write' ? 'wrote' : 'edited'} ${p}`;
+    return c.created ? `created ${p} (+${c.added})` : `${p} +${c.added} −${c.removed}`;
+  }
+  return text;
+}
+
 export function preview(text: string, max: number): { preview: string; truncated: boolean } {
-  return text.length > max ? { preview: text.slice(0, max - 1) + '…', truncated: true } : { preview: text, truncated: false };
+  return text.length > max ? { preview: cutWhole(text, max - 1) + '…', truncated: true } : { preview: text, truncated: false };
 }
 
 /** TodoWrite input → plan steps, or undefined if it is not a todo list. */
