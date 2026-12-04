@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, Placement, PlacementMachine, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, SessionCreateAnswer, SessionCreateArgs, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -531,6 +531,20 @@ export interface ModuleInstance {
  */
 export interface ModulePlacement {
   machines(): PlacementMachine[];
+  /**
+   * Feature `session.create.place`: the adapter that runs sessions on `target` (an instance of that
+   * machine's executor config) of `machine`, one per `(machine, target)`: its id is
+   * `@<machine>/<target>`, so a session's native id is found again after a restart. `cwdOf` is the
+   * directory a session was created in (as written; absent: the machine's default).
+   */
+  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined }): HarnessAdapter;
+  /**
+   * Ask a machine (feature `session.create.place`; the executor query `q`, docs/HOSTS.md §4.14):
+   * `place.check` `{ cwd?, target?, kind? }` answers `{ cwd, target?, kind? }` (home shortened) or
+   * rejects with `{ code, message, detail? }` (`cwd_refused`, `harness_unavailable`). Only for a
+   * machine whose executor lists the feature `query`; a machine away rejects `machine_away`.
+   */
+  query?(machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -690,6 +704,23 @@ export interface KernelRunOverrides {
   effort?: string | null;
   mode?: 'default' | 'plan';
   profile?: 'bypass' | 'restricted' | null;
+  /**
+   * The model name as it was chosen (feature `session.create.place`), kept beside `model` (the id
+   * handed to the harness): what placement says (`model`, `modelSource`, `profile`). `source`
+   * `instance`: the session runs on that instance (`instance:<name>`; on a session placed on
+   * another machine, that machine's executor instance `<target>`, and a name of another machine
+   * throws `machine_mismatch`); `preset`: as `preset`; `id`: as `model`. Setting `preset` or
+   * `model` without it clears it.
+   */
+  named?: KernelNamedModel | null;
+}
+
+/** A model name as chosen for a session (`KernelRunOverrides.named`). */
+export interface KernelNamedModel {
+  name: string;
+  source: 'catalog' | 'preset' | 'instance' | 'id';
+  /** The named settings it came from (a preset's name). */
+  profile?: string;
 }
 
 /**
@@ -805,6 +836,16 @@ export interface KernelContext {
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */
     agentOf(sessionKey: string): string | undefined;
+    /**
+     * `session.create` (feature `session.create.place`), with the same arguments, answers and codes
+     * as the frame, as `origin` (an owner's: any machine, cwd and model; another's: this machine,
+     * within the agent's `sessionParams`). `opId` makes a retry answer the first create.
+     */
+    create(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  };
+  /** The model names a machine knows (feature `models`): the `models` frame's answer. */
+  readonly models: {
+    list(q?: ModelsQuery): Promise<ModelsAnswer>;
   };
   /**
    * Where sessions run (feature `session.placement`): `of` is a session's `SessionInfo.placement`

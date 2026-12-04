@@ -3,6 +3,7 @@ import { createConnection } from 'node:net';
 import { Type } from '@sinclair/typebox';
 import {
   encodeFrame,
+  EXEC_QUERY_OPS,
   PROTOCOL_VERSION,
   type AdminContext,
   type AdminRoute,
@@ -21,7 +22,7 @@ import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
-import { LOCAL_MACHINE_NAME } from './session.js';
+import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
 /*
  * The feature module `executors` (docs/design/host-executor §3, §4.1): off unless the config has
@@ -46,6 +47,11 @@ import { LOCAL_MACHINE_NAME } from './session.js';
  * (`ModuleInstance.placement`, the `machines` frame), from their rows, their last `hello` and their
  * last `observed` lists; `aio executor list --json` prints the `machines` answer. The name `local`
  * is the host's own machine (its local observe child): no invite may take it.
+ *
+ * Creating a session there (docs/design/session-placement §2.2, feature `session.create.place`):
+ * the adapter of a session created on a machine's target (`placedAdapter`, `@<machine>/<target>`,
+ * each session's directory its own) and the read-only question a create asks first
+ * (`queryMachine`: `q { op: "place.check" }`, only to an executor that lists `query`).
  */
 
 export { EXECUTORS_MODULE_ID } from './host.js';
@@ -209,8 +215,16 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       await listener?.close();
     },
     status: () => (host ? { url, ...host.status() } : undefined),
-    // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first).
-    placement: { machines: () => (host ? placementMachines(host) : []) },
+    // Feature `session.placement`: the approved machines, for the `machines` frame (the kernel lists `local` first);
+    // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
+    placement: {
+      machines: () => (host ? placementMachines(host) : []),
+      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined }) => placedAdapter(kernel, machine, target, o.cwdOf),
+      query: (machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal) => {
+        if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
+        return queryMachine(host, machine, op, args, signal);
+      },
+    },
     connect: (hello: unknown): KernelOutcome | Promise<KernelOutcome> => {
       if (!host || kernel.stopping()) return { ok: false, code: 'unavailable', message: 'the executors module is not running' };
       const refused = (e: unknown): KernelOutcome => {
@@ -226,6 +240,40 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       }
     },
   };
+}
+
+/**
+ * The adapter of a session created on `machine` to run on its executor's instance `target`
+ * (feature `session.create.place`): `@<machine>/<target>`, the same id for every session there and
+ * after a restart (the native id is found again by it), each session's directory its own.
+ */
+export function placedAdapter(kernel: KernelContext, machine: string, target: string, cwdOf: (sessionKey: string) => string | undefined): RemoteHarness {
+  return new RemoteHarness({
+    name: placedAdapterId(machine, target),
+    launch: { machine, target },
+    kernel: { db: kernel.db, events: (k, from) => kernel.events(k, from) },
+    log: (l, m, d) => kernel.log(l, m, d),
+    placed: { cwdOf },
+  });
+}
+
+/** `@<machine>/<target>`: a placed session's adapter id. */
+export const placedAdapterId = (machine: string, target: string): string => `@${machine}/${target}`;
+
+/**
+ * One question to an approved machine's executor (`q`): its answer's value, or a rejection with
+ * `{ code, message, detail? }` (`machine_unknown`, `machine_away`, `unsupported` when its executor
+ * does not list the op's feature, or the executor's own refusal).
+ */
+export async function queryMachine(host: ExecutorHost, machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  const no = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+  const m = host.machine(machine);
+  if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine, ...(m ? { state: m.state } : {}) });
+  const feature = EXEC_QUERY_OPS[op];
+  if (!(host.execInfo(m.machine_id)?.features ?? []).includes(feature)) throw no('unsupported', `${machine}'s executor is older: it does not answer ${op} (feature ${feature})`);
+  const r = await host.query(m.machine_id, op, args, undefined, signal);
+  if (!r.ok) throw no(r.error?.code ?? 'refused', r.error?.message ?? 'refused', r.error?.detail);
+  return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;
 }
 
 /** An `aio observe` command as the socket brought it (unchecked JSON). */

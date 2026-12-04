@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ModelsAnswer",
+  "type": "object",
+  "required": [
+    "machine",
+    "at",
+    "stale",
+    "sources",
+    "models"
+  ],
+  "properties": {
+    "machine": {
+      "type": "string"
+    },
+    "at": {
+      "type": "number"
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "state"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "name",
+          "source",
+          "harness",
+          "ready"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "why": {
+            "type": "string"
+          },
+          "otherHarness": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

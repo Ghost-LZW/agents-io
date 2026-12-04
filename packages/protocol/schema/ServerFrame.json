@@ -41,6 +41,12 @@
             },
             "retryable": {
               "type": "boolean"
+            },
+            "detail": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
             }
           }
         },
@@ -1722,6 +1728,9 @@
                       "type": "string"
                     },
                     "instance": {
+                      "type": "string"
+                    },
+                    "title": {
                       "type": "string"
                     }
                   }

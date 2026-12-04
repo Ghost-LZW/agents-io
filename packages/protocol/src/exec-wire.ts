@@ -613,6 +613,57 @@ export const ExecRes = Type.Object({
 });
 export type ExecRes = Static<typeof ExecRes>;
 
+// ---- Queries (docs/design/session-placement §2.3) --------------------------
+
+/**
+ * Executor features (`hello.exec.features`) a host checks before it sends what needs them. `query`:
+ * the executor answers `q` with `qr` (op `place.check`). A host never sends `q` to an executor that
+ * does not list it; an older host never sends one at all.
+ */
+export const EXEC_FEATURES = { query: 'query' } as const;
+
+/** The query ops and the executor feature each needs. */
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query } as const;
+export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
+
+/** A query's deadline on the host (it is unbound and read only: nothing waits on it but the asker). */
+export const EXEC_QUERY_DEADLINE_MS = 10_000;
+
+/**
+ * Host → executor: an unbound, read-only question (not journaled, not in the outbox, not resent:
+ * a link that drops fails it on the host). `place.check` `args`: `{ cwd?, target?, kind? }`: would
+ * an `open` here in `cwd` (absent: the default) on `target` (absent: the first driven instance of
+ * `kind`) be refused, with the same checks as `open`. Only to an executor whose `hello` listed the
+ * op's feature (`EXEC_QUERY_OPS`).
+ */
+export const ExecQuery = Type.Object({
+  t: Type.Literal('q'),
+  qid: Type.String({ minLength: 1, maxLength: 64 }),
+  op: Type.String({ minLength: 1 }),
+  args: Type.Record(Type.String(), Type.Unknown()),
+});
+export type ExecQuery = Static<typeof ExecQuery>;
+
+/** A query's refusal: as a command's, with `detail` (`reason` and `path` of a refused cwd, `kinds` a target was looked for in). */
+export const ExecQueryError = Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) });
+export type ExecQueryError = Static<typeof ExecQueryError>;
+
+/**
+ * Executor → host, the answer to one `q`. `place.check`'s value: `{ cwd, target?, kind? }` (`cwd`
+ * with this machine's home shortened to `~`, never absolute under it; PL-1). Refusals:
+ * `cwd_refused` (`detail.reason`: `outside_roots` | `not_absolute` | `missing` | `not_a_directory`
+ * | `unreadable`; `detail.path` as sent), `harness_unknown` (`detail.kinds`: what it drives),
+ * `unsupported` (an op it does not know).
+ */
+export const ExecQueryResult = Type.Object({
+  t: Type.Literal('qr'),
+  qid: Type.String({ minLength: 1, maxLength: 64 }),
+  ok: Type.Boolean(),
+  value: Type.Optional(Type.Unknown()),
+  error: Type.Optional(ExecQueryError),
+});
+export type ExecQueryResult = Static<typeof ExecQueryResult>;
+
 // ---- What the executor accepts from a host (§4.7) -------------------------
 
 /** The fields of a command envelope. */
@@ -656,14 +707,14 @@ export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowed
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'observed', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecObservedFrame, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

@@ -1,6 +1,7 @@
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
   EXEC_ERRORS,
+  EXEC_FEATURES,
   EXEC_LIMITS,
   EXEC_OBSERVED_LIMITS,
   execError,
@@ -14,6 +15,7 @@ import {
   type ExecHelloBinding,
   type ExecInventoryEntry,
   type ExecOpenCmd,
+  type ExecQuery,
   type ExecRack,
   type ExecRes,
   type ExecResume,
@@ -27,6 +29,7 @@ import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
+import { answerQuery } from './query.js';
 import type { Observer } from './observe/observer.js';
 import { isObsCursor, OBSERVE_CURSOR_OPTION } from './observe/session.js';
 
@@ -317,6 +320,17 @@ export class HostRuntime {
     this.chains.set(c.bid, next);
   }
 
+  /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
+  query(q: ExecQuery, port: LinkPort): void {
+    let answer;
+    try {
+      answer = answerQuery(q, this.cfg);
+    } catch (err) {
+      answer = { t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: err instanceof Error ? err.message : String(err), retryable: true } };
+    }
+    port.send(answer);
+  }
+
   /** A command that failed its schema: answered, never journaled. */
   badCommand(cid: string, message: string): void {
     this.answer({ t: 'res', cid, ok: false, error: execError('bad_command', message) });
@@ -357,7 +371,8 @@ export class HostRuntime {
       jid: this.journal.jid,
       instanceId: this.instanceId,
       syncN: this.journal.syncN,
-      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [] },
+      // `query`: it answers the host's `q` (`place.check`, docs/design/session-placement §2.3).
+      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query] },
       inventory: await this.inventory(),
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },

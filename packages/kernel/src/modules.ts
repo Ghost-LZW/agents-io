@@ -44,8 +44,13 @@ import type {
   ModuleTopicHandover,
   ModuleTurnStatus,
   Origin,
+  ModelsAnswer,
+  ModelsQuery,
+  ModulePlacement,
   Placement,
   PlacementMachine,
+  SessionCreateAnswer,
+  SessionCreateArgs,
   Policy,
   RenderedMessage,
   ReplyRoute,
@@ -180,7 +185,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'blobs', 'placement',
+  'schedules', 'subscribe', 'subscribeExternal', 'blobs', 'placement', 'models',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -539,6 +544,7 @@ function badInstance(m: ModuleManifest<any>, i: ModuleInstance): string | undefi
   if (i.localFrames !== undefined && (!isObject(i.localFrames) || Object.keys(i.localFrames).length)) return 'localFrames are not served yet';
   for (const k of ['offeredTools', 'features', 'status', 'connect', 'start', 'stop'] as const) if (i[k] !== undefined && !isFn(i[k])) return `${k} must be a function`;
   if (i.placement !== undefined && (!isObject(i.placement) || !isFn(i.placement.machines))) return 'placement must be { machines: a function }';
+  for (const k of ['adapterFor', 'query'] as const) if (i.placement?.[k] !== undefined && !isFn(i.placement[k])) return `placement.${k} must be a function`;
   return undefined;
 }
 
@@ -768,6 +774,17 @@ export class ModuleHost {
       this.o.log('warn', `module ${m.r.manifest.id}: placement.machines failed: ${(e as Error).message}`);
       return [];
     }
+  }
+
+  /**
+   * Feature `session.create.place`: the module that provides the other machines
+   * (`ModuleInstance.placement`, at most one), for a session's adapter there and the questions a
+   * create asks first; none without one. Set up is enough (not started yet): the sessions left on
+   * another machine are reopened and their queues kept before the modules start, as a configured
+   * `remote` instance's are.
+   */
+  placementProvider(): ModulePlacement | undefined {
+    return this.active().find((x) => x.instance?.placement)?.instance!.placement;
   }
 
   /**
@@ -1026,6 +1043,10 @@ export interface KernelBackend {
   placementOf(sessionKey: string): Placement | undefined;
   /** `KernelContext.placement.machines`: the `machines` frame's answer. */
   machines(): PlacementMachine[];
+  /** `KernelContext.sessions.create`: the `session.create` frame, as `origin`. */
+  createSession(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<{ ok: true; value: SessionCreateAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.models.list`: the `models` frame's answer. */
+  models(q: ModelsQuery): Promise<ModelsAnswer>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1188,6 +1209,13 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       list: () => live().sessions(),
       known: (sessionKey) => live().knownSession(sessionKey),
       agentOf: (sessionKey) => live().agentOf(sessionKey),
+      create: (args, origin) => {
+        if (!isObject(args) || !nonEmpty((args as { opId?: unknown }).opId)) throw new Error(`module ${id}: sessions.create takes { opId, … }`);
+        return live().createSession(args, origin);
+      },
+    },
+    models: {
+      list: (q) => live().models(isObject(q) ? q : {}),
     },
     placement: {
       of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
@@ -1399,5 +1427,11 @@ function runOverrides(id: string, o: KernelRunOverrides): KernelRunOverrides {
   }
   if (o.mode !== undefined) out.mode = o.mode === 'default' || o.mode === 'plan' ? o.mode : bad('mode', '"default" or "plan"');
   if (o.profile !== undefined) out.profile = o.profile === null || o.profile === 'bypass' || o.profile === 'restricted' ? o.profile : bad('profile', '"bypass", "restricted" or null');
+  if (o.named !== undefined) {
+    const n = o.named;
+    if (n === null) out.named = null;
+    else if (!isObject(n) || !nonEmpty(n.name) || !['catalog', 'preset', 'instance', 'id'].includes(n.source as string) || (n.profile !== undefined && !nonEmpty(n.profile))) bad('named', '{ name, source: catalog | preset | instance | id, profile? } or null');
+    else out.named = { name: n.name, source: n.source as NonNullable<KernelRunOverrides['named']>['source'], ...(n.profile !== undefined ? { profile: n.profile } : {}) };
+  }
   return out;
 }

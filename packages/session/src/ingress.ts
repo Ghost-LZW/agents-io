@@ -162,6 +162,14 @@ export interface IngressOptions {
    */
   systemReply?: (a: { route: ReplyRoute; text: string; operationId: string; sessionKey: string; inputId?: string }) => Promise<void>;
   /**
+   * `/new --on <machine> --cwd <dir> --harness <target> --model <name> --effort <e> [title]`
+   * (feature `session.create.place`): check where the new topic's session runs before the topic is
+   * made, with the same checks and codes as `session.create`. Answers `{ reply }` to refuse (one
+   * line, nothing made) or to answer `/new --on` alone (the machines), else `apply`, which pins
+   * the new topic's session there and says where in one line. Absent: the flags are refused.
+   */
+  placeTopic?: (a: { agent: string; origin: Origin; flags: NewTopicFlags }) => Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }>;
+  /**
    * One line added to inputs routed to a conversation's current topic
    * (`channelContext.topicTools`), telling the model how to move between topics, e.g.
    * `TOPIC_TOOLS_HINT` when the agent has the session_* output tools. A function picks
@@ -880,9 +888,33 @@ export class Ingress {
     let now: TopicRecord | undefined = topics.get(d.topic!.id);
     if (!ok) reply = 'Topic commands are only for the owner.';
     else if (cmd.name === 'new') {
-      const r = this.router.newTopic(agent, conversation, cmd.arg ? { title: cmd.arg } : {}, 'user');
-      now = r.topic;
-      reply = `New topic${r.topic.title ? `: ${r.topic.title}` : ''}. Your next message starts it; /topics lists the earlier ones.`;
+      // `/new --on box-a --cwd ~/src/app --model fast [title]`: placed where the flags say, checked before the topic is made.
+      const parsed = parseNewFlags(cmd.arg);
+      let placed: { apply(sessionKey: string): string } | undefined;
+      let refused: string | undefined;
+      let listed = false;
+      if ('error' in parsed) refused = parsed.error;
+      else if (Object.keys(parsed.flags).length) {
+        if (!this.o.placeTopic) refused = 'This daemon does not place sessions (/new takes a title only here).';
+        else {
+          const r = await this.o.placeTopic({ agent, origin, flags: parsed.flags });
+          if ('reply' in r) {
+            refused = r.reply;
+            listed = r.listed === true;
+          } else placed = r;
+        }
+      }
+      if (refused !== undefined) {
+        // `/new --on` alone: the machines, nothing made.
+        ok = listed;
+        reply = refused;
+      } else {
+        const title = 'error' in parsed ? undefined : parsed.title;
+        const r = this.router.newTopic(agent, conversation, title ? { title } : {}, 'user');
+        now = r.topic;
+        const where = placed ? ` ${applyPlaced(placed, r.topic.sessionKey)}.` : '';
+        reply = `New topic${r.topic.title ? `: ${r.topic.title}` : ''}.${where} Your next message starts it; /topics lists the earlier ones.`;
+      }
     } else {
       const list = topics.list({ conversation, agent });
       if (cmd.name === 'topics') reply = formatTopics(list);
@@ -969,6 +1001,56 @@ export function parseTopicCommand(content: ContentBlock[]): TopicCommand | undef
   const arg = m[2]?.replace(/\s+/g, ' ').trim();
   if (name === 'topics' && arg) return undefined;
   return { name, ...(arg ? { arg } : {}) };
+}
+
+/**
+ * Pin a new topic's session where `/new`'s flags said, once the topic is made: checked before, so
+ * only a failed write is left; said in the reply (the topic runs where its agent runs), never thrown.
+ */
+export function applyPlaced(placed: { apply(sessionKey: string): string }, sessionKey: string): string {
+  try {
+    return placed.apply(sessionKey);
+  } catch (e) {
+    return `It was not placed (${(e as Error).message}): it runs where its agent runs; /new again places another`;
+  }
+}
+
+/** `/new`'s placement flags (feature `session.create.place`); `on: ""` is `--on` without a machine (list them). */
+export interface NewTopicFlags {
+  on?: string;
+  cwd?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+}
+
+const NEW_FLAGS: Record<string, keyof NewTopicFlags> = { '--on': 'on', '--cwd': 'cwd', '--harness': 'harness', '--model': 'model', '--effort': 'effort' };
+
+/**
+ * `/new`'s argument: its flags first (`--on <machine>`, `--cwd <dir>`, `--harness <target>`,
+ * `--model <name>`, `--effort <e>`, each once, in any order), then the title. `--on` alone (the
+ * last word) asks for the machines. An unknown `--flag` before the title is refused, so a typo is
+ * never taken for a title.
+ */
+export function parseNewFlags(arg: string | undefined): { flags: NewTopicFlags; title?: string } | { error: string } {
+  const words = (arg ?? '').split(' ').filter(Boolean);
+  const flags: NewTopicFlags = {};
+  let i = 0;
+  for (; i < words.length && words[i]!.startsWith('--'); i++) {
+    const name = NEW_FLAGS[words[i]!];
+    if (!name) return { error: `Unknown flag ${words[i]}. /new [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [title]` };
+    if (flags[name] !== undefined) return { error: `${words[i]} is given twice.` };
+    const value = words[i + 1];
+    if (value === undefined || value.startsWith('--')) {
+      if (name !== 'on') return { error: `${words[i]} needs a value.` };
+      flags.on = '';
+      continue;
+    }
+    flags[name] = value;
+    i++;
+  }
+  const title = words.slice(i).join(' ');
+  return { flags, ...(title ? { title } : {}) };
 }
 
 /** The `/topics` answer: newest first, numbered as `/switch <n>` takes them, the current one marked. */

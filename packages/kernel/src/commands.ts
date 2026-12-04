@@ -1,5 +1,5 @@
 import type { InboundEnvelope, InputRecord, KernelInputResult, ModuleCommandDef, ModuleCommandHandler, Origin, ReplyRoute } from '@agents-io/protocol';
-import type { CommandResult, RouteDelivery } from '@agents-io/session';
+import { applyPlaced, parseNewFlags, type CommandResult, type NewTopicFlags, type RouteDelivery } from '@agents-io/session';
 
 /**
  * `/commands` typed into a chat with the deployment (Ingress `onCommand`): the owner operates
@@ -24,7 +24,7 @@ export const KERNEL_COMMANDS: readonly KernelCommand[] = [
   { names: ['stop'], help: '/stop [--clear] — stop the running turn (--clear also drops what is queued)' },
   { names: ['steer'], help: '/steer <text> — add to the running turn instead of queueing' },
   { names: ['answer'], help: '/answer <question-code> <answer> — answer a native Codex / Claude Code question' },
-  { names: ['new'], help: '/new [@agent] [title] — a new topic (with @agent: talk to that agent from now on)' },
+  { names: ['new'], help: '/new [@agent] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [title] — a new topic (with @agent: talk to that agent from now on; --on alone lists the machines)' },
   { names: ['topics', 'switch'], help: '/topics, /switch <n> — list topics, go back to one' },
   { names: ['tui'], help: '/tui — how to open this session in the harness’s own terminal UI' },
   { names: ['run'], help: '/run <agent> <text> — start a task run; its card shows up here and you are told here when it ends' },
@@ -105,7 +105,14 @@ export interface CommandHost {
   agents(): string[];
   conversationAgent(conversation: string): string | undefined;
   setConversationAgent(conversation: string, agent: string): void;
-  newTopic(agent: string, conversation: string, title: string | undefined): string;
+  /** A new topic of the conversation (its id); `place` pins its session where `/new`'s flags said, once it exists. */
+  newTopic(agent: string, conversation: string, title: string | undefined, place?: (sessionKey: string) => void): string;
+  /**
+   * `/new`'s placement flags (feature `session.create.place`), checked before the topic is made:
+   * `{ reply }` refuses (or, `listed`, answers `--on` alone with the machines), else `apply` pins the
+   * new topic's session and says where. Absent: flags are refused.
+   */
+  placeTopic?(agent: string, origin: Origin, flags: NewTopicFlags): Promise<{ reply: string; listed?: boolean } | { apply(sessionKey: string): string }>;
   tuiHint(sessionKey: string): string;
   /**
    * `/run <agent> <text>` (docs/design/waited-on §6.3, D7): a task run of `agent` with `text`, as
@@ -201,10 +208,21 @@ export async function runCommand(
       const [first, ...rest] = args.split(/\s+/);
       const wanted = (first ?? '').replace(/^@/, '');
       if (!agents.includes(wanted)) return no(`No agent ${wanted || '(none given)'}. Agents: ${agents.join(', ')}`);
+      // `/new @coder --on box-a --cwd ~/src/app --model fast [title]` (feature `session.create.place`): checked before anything is made.
+      const parsed = parseNewFlags(rest.join(' ').trim() || undefined);
+      if ('error' in parsed) return no(parsed.error);
+      let placed: { apply(sessionKey: string): string } | undefined;
+      if (Object.keys(parsed.flags).length) {
+        if (!h.placeTopic) return no('This daemon does not place sessions (/new takes a title only here).');
+        const r = await h.placeTopic(wanted, a.origin, parsed.flags);
+        if ('reply' in r) return r.listed ? ok(r.reply) : no(r.reply);
+        placed = r;
+      }
       h.setConversationAgent(conversation, wanted);
-      const title = rest.join(' ').trim() || undefined;
-      const topic = h.newTopic(wanted, conversation, title);
-      return ok(`New topic with ${wanted}${title ? `: ${title}` : ''} (${topic}). Your next message starts it.`);
+      const title = parsed.title;
+      let where = '';
+      const topic = h.newTopic(wanted, conversation, title, placed && ((key) => (where = applyPlaced(placed, key))));
+      return ok(`New topic with ${wanted}${title ? `: ${title}` : ''} (${topic}).${where ? ` ${where}.` : ''} Your next message starts it.`);
     }
     case 'topics':
     case 'switch':

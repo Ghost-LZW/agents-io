@@ -1007,6 +1007,36 @@
       "type": "object",
       "required": [
         "t",
+        "qid",
+        "op",
+        "args"
+      ],
+      "properties": {
+        "t": {
+          "const": "q",
+          "type": "string"
+        },
+        "qid": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "op": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "patternProperties": {
+            "^(.*)$": {}
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "ts"
       ],
       "properties": {

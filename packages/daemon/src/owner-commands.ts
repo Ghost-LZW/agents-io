@@ -1,5 +1,5 @@
 import type { KernelContext, KernelSessionRun, ModuleCommandDef, ModuleCommandHandler, ModuleManifest } from '@agents-io/protocol';
-import { FIXED_SESSION } from '@agents-io/kernel';
+import { FIXED_SESSION, modelLines } from '@agents-io/kernel';
 
 /*
  * The owner's run-config chat commands, as a built-in feature module (core-slimming G6 step 5;
@@ -30,7 +30,7 @@ export type OwnerCommandsConfig = Record<string, never>;
 const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'agent', help: '/agent [name] — which agent this chat talks to; with a name, switch (new turns go to its current topic)', helpBefore: 'tui' },
   { name: 'preset', help: '/preset [name] — list the presets (harness, model, effort), or switch this session to one from the next turn (/preset default to undo)', helpBefore: 'tui' },
-  { name: 'model', aliases: ['effort'], help: '/model [name], /effort [level] — show, or set for this session from the next turn (/model default to undo)', helpBefore: 'tui' },
+  { name: 'model', aliases: ['effort'], help: '/model [name], /effort [level] — show, or set for this session from the next turn (/model default to undo); /model list [--on <machine>]: the names there', helpBefore: 'tui' },
   { name: 'plan', help: '/plan [on|off] — show or set Codex Plan mode from the next turn', helpBefore: 'tui' },
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
@@ -41,7 +41,7 @@ export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
   kind: 'feature',
   // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
   tenantSafe: true,
-  needs: ['kernel:runConfig', 'kernel:agents', 'kernel:router'],
+  needs: ['kernel:runConfig', 'kernel:agents', 'kernel:router', 'kernel:models', 'kernel:sessions'],
   config: {
     section: 'ownerCommands',
     schema: {},
@@ -71,9 +71,25 @@ const onlyOn = (command: string, names: string[], kind: string) =>
 const ok = (reply: string) => ({ ok: true, reply });
 const no = (reply: string) => ({ ok: false, reply });
 
+/**
+ * `/model list [--on <machine>]`: the model names a machine knows (`KernelContext.models.list`):
+ * this session's machine, or the one named. Each name is set as listed: `/model preset:<p>`,
+ * `/model instance:<i>` (or `/preset <p>`); a bare `/model <x>` passes `x` to the harness as a
+ * model id, as before.
+ */
+async function modelList(k: KernelContext, sessionKey: string, machine: string | undefined) {
+  try {
+    const a = await k.models.list(machine !== undefined ? { machine } : k.sessions.known(sessionKey) ? { sessionKey } : {});
+    if (!a.models.length) return ok(`No model names on ${a.machine} in this config (/model <id> sets a model id).`);
+    return ok([`Models on ${a.machine}${a.stale ? ' (away: as it said last)' : ''}:`, ...modelLines(a.models).map((l) => `- ${l.trimEnd()}`), '/model <name as listed> sets one for this session from the next turn; /model <id> passes a model id to the harness.'].join('\n'));
+  } catch (e) {
+    return no(`No list: ${(e as Error).message}`);
+  }
+}
+
 /** The handlers, by command name (`/effort` is `model`'s alias). */
 function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHandler> {
-  return {
+  const handlers: Record<string, ModuleCommandHandler> = {
     agent: async (c) => {
       const agents = k.agents.names();
       if (!c.args) return ok(`This chat talks to ${c.agent ?? '(default)'}. Agents: ${agents.join(', ')}`);
@@ -84,7 +100,9 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       return ok(`This chat talks to ${wanted} now (its current topic, or a new one).`);
     },
     preset: async (c) => {
-      const { args, sessionKey: key } = c;
+      const { sessionKey: key } = c;
+      // `preset:<p>` as `/model list` shows it.
+      const args = c.args.replace(/^preset:/, '');
       const cur = k.runConfig.get(key);
       const presets = k.runConfig.presets();
       const none = 'No presets configured (config `presets`).';
@@ -101,7 +119,12 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       }
       if (args !== 'default' && !presets.some((p) => p.name === args)) return no(presets.length ? `No preset ${args}. Presets: ${presets.map((p) => p.name).join(', ')}` : none);
       // A preset brings its own model and effort: what /model and /effort set here goes with the old one.
-      k.runConfig.set(key, { preset: args === 'default' ? null : args, model: null, effort: null });
+      // A session created on a machine stays there (PL-3): a preset that would move it is refused.
+      try {
+        k.runConfig.set(key, { preset: args === 'default' ? null : args, model: null, effort: null });
+      } catch (e) {
+        return no(`Not set: ${(e as Error).message}`);
+      }
       const next = k.runConfig.get(key);
       const moved =
         next.harness !== cur.harness
@@ -112,9 +135,27 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
     // `/model` and `/effort`.
     model: async (c) => {
       const { name, args, sessionKey: key } = c;
+      // `/model list [--on <machine>]` (feature `models`): the names this session's machine (or that one) knows.
+      const listing = name === 'model' ? /^list(?:\s+--on\s+(\S+))?$/.exec(args) : null;
+      if (listing) return modelList(k, key, listing[1]);
       const cur = k.runConfig.get(key);
       if (!args) return ok(`${name === 'model' ? `model ${cur.model ?? '(harness default)'}` : `effort ${cur.effort ?? '(default)'}`} on ${cur.harness}${cur.overridden ? ' (set here)' : ''}`);
-      const value = args === 'default' ? null : args;
+      // A name as `/model list` shows it: `preset:<p>` is `/preset <p>`; `instance:<i>` runs that instance with its own model; `id:<x>` is the id `x`.
+      if (name === 'model' && args.startsWith('preset:')) return handlers.preset!(c);
+      if (name === 'model' && args.startsWith('instance:')) {
+        if (args === 'instance:') return no('Usage: /model instance:<name> (/model list shows them)');
+        try {
+          k.runConfig.set(key, { named: { name: args, source: 'instance' }, preset: null, model: null, effort: null });
+        } catch (e) {
+          return no(`Not set: ${(e as Error).message}`);
+        }
+        const next = k.runConfig.get(key);
+        const moved = next.harness !== cur.harness ? ` The harness changes (${cur.harness} → ${next.harness}); each keeps its own context. /new starts a clean topic.` : '';
+        return ok(`${args} from the next turn: ${runLine(next)}.${moved}`);
+      }
+      const raw = name === 'model' && args.startsWith('id:') ? args.slice(3) : args;
+      if (!raw) return no('Usage: /model id:<model id>');
+      const value = raw === 'default' && raw === args ? null : raw;
       k.runConfig.set(key, name === 'model' ? { model: value } : { effort: value });
       return ok(value === null ? `${name} back to the agent's default from the next turn.` : `${name} ${value} from the next turn.`);
     },
@@ -143,4 +184,5 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
       return r.ok ? ok('Compacting (queued behind anything running).') : no(`Not done: ${r.reason ?? 'refused'}.`);
     },
   };
+  return handlers;
 }

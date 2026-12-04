@@ -9,6 +9,7 @@ import {
   ExecBye,
   ExecCmd,
   ExecPing,
+  ExecQuery,
   ExecRack,
   ExecResume,
   ExecWelcome,
@@ -245,6 +246,10 @@ export class Dialer {
         rt.command(f);
         return;
       }
+      case 'q':
+        // A host's query (feature `query`): read only, answered on this link; one that fails its schema is ignored.
+        if (this.state === 'live' && check(ExecQuery, f)) rt.query(f, port);
+        return;
       case 'ack':
         if (check(ExecAck, f)) rt.ack(f);
         return;

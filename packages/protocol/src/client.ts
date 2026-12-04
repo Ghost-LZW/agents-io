@@ -119,6 +119,43 @@ export const TopicSwitchFrame = Type.Union([
 ]);
 export type TopicSwitchFrame = Static<typeof TopicSwitchFrame>;
 
+/**
+ * What `session.create` takes besides its envelope (`SessionCreateArgs`; the same as
+ * `KernelContext.sessions.create`). A model name is `preset:<name>`, `instance:<name>` (on another
+ * machine `instance:<target>`, that machine's own instance), `id:<model id>` (passed to the harness
+ * as is), or a bare name (a preset, else an instance).
+ */
+const SessionCreateFields = {
+  /** A configured interactive agent; absent: the default agent. */
+  agent: Type.Optional(Type.String({ minLength: 1 })),
+  /** `local` (this machine) or an approved executor machine's name; absent: the agent's configured place. */
+  machine: Type.Optional(Type.String({ minLength: 1 })),
+  /** The working directory there (`~` is that machine's home); absent: the agent's, else the machine's default. */
+  cwd: Type.Optional(Type.String({ minLength: 1 })),
+  /** The instance to drive there (on another machine: its executor's instance, a `target`); absent: of the model's kind, else the agent's. */
+  harness: Type.Optional(Type.String({ minLength: 1 })),
+  /** A model name (see above). */
+  model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+  /** Shown with the session (`session.placed.title`). */
+  title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+  /** The first message, sent through the normal input path once the session is created. */
+  input: Type.Optional(Type.Object({ content: Type.Array(ContentBlock, { minItems: 1 }) })),
+};
+
+/** `session.create`'s arguments (`KernelContext.sessions.create`). */
+export const SessionCreateArgs = Type.Object(SessionCreateFields);
+export type SessionCreateArgs = Static<typeof SessionCreateArgs>;
+
+/** What `models` asks (all optional): one machine's names, of one harness kind, for one session. */
+const ModelsQueryFields = {
+  machine: Type.Optional(Type.String({ minLength: 1 })),
+  kind: Type.Optional(Type.String({ minLength: 1 })),
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+};
+export const ModelsQuery = Type.Object(ModelsQueryFields);
+export type ModelsQuery = Static<typeof ModelsQuery>;
+
 /** Client → server. Every request carries `id`; the server answers with a `result` frame of the same id. */
 export const ClientFrame = Type.Union([
   /** `opId`: honoured on `input` and `interrupt` commands (`OpId`). */
@@ -137,6 +174,24 @@ export const ClientFrame = Type.Union([
    * directory and the terminal agents it sees. Owner and host connections; a backend key `forbidden`.
    */
   Type.Object({ v: V, type: Type.Literal('machines'), id: Type.String() }),
+  /**
+   * Create a session on a machine, in a directory, with a model name and its first message
+   * (feature `session.create.place`, docs/HOSTS.md §4.20; INVARIANTS PL-3, PL-5). Every field but
+   * `opId` is optional: the default agent, its configured place, its directory, its model. Each
+   * value is checked, in this order, before anything is written: `no_agent`, `machine_unknown`,
+   * `machine_away`, `cwd_refused`, `harness_unavailable`, `model_unknown`, `model_unavailable`
+   * (the error's `detail` names the value and what there is instead). `opId` (`OpId`, required):
+   * the same `opId` again answers the kept answer, so a retried create never makes two sessions.
+   * Value: `SessionCreateAnswer`. Owner connections place anywhere; a host connection only on
+   * this machine within the agent's `sessionParams`; a backend key `forbidden`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.create'), id: Type.String(), opId: OpId, ...SessionCreateFields }),
+  /**
+   * The model names a machine knows (feature `models`, docs/HOSTS.md §4.20): from agents-io's own
+   * config (presets, harness instances; `id:<model id>` is free and not listed). `machine` absent:
+   * `local`, or the session's machine with `sessionKey`. Value: `ModelsAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('models'), id: Type.String(), ...ModelsQueryFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -291,7 +346,7 @@ export const Placement = Type.Object(
     harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()) })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
     model: Type.Optional(Type.String()),
-    /** Where `model` came from: `id` (a model id as given), `preset`; later `catalog`, `instance`. */
+    /** Where `model` came from: `id` (a model id as given), `preset`, `instance` (a harness instance's own model; on another machine its executor's instance); later `catalog`. */
     modelSource: Type.Optional(Type.String()),
     /** The named settings `model` came from (a preset's name); not `RunSpec.profile`. */
     profile: Type.Optional(Type.String()),
@@ -362,6 +417,61 @@ export type PlacementMachine = Static<typeof PlacementMachine>;
 export const MachinesAnswer = Type.Object({ machines: Type.Array(PlacementMachine) });
 export type MachinesAnswer = Static<typeof MachinesAnswer>;
 
+/**
+ * `session.create`'s answer: the new session's key (`s:<agent>:<12 base32>`, the same for the same
+ * principal and `opId`), `created` (false: it existed, a retry after the answer was lost),
+ * `checked` (false: the machine's executor is too old to check the directory before the first
+ * open; a refusal then ends the first turn `start_failed` with the same code), its `placement`
+ * before the harness opened, and the first input's admission when one was sent.
+ */
+export const SessionCreateAnswer = Type.Object({
+  sessionKey: Type.String(),
+  created: Type.Boolean(),
+  checked: Type.Boolean(),
+  placement: Type.Optional(Placement),
+  /** The first message's admission (`disposition` as an `input` answers it), or `rejected` with why (the session stays created). */
+  input: Type.Optional(Type.Object({ inputId: Type.String(), disposition: Type.String(), error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String() })) })),
+});
+export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
+
+/**
+ * One model name a machine knows (`models`): `name` as `session.create` takes it, `source`
+ * (`preset` | `instance`; later `catalog`), `harness` the kind it runs on, the model id and effort
+ * it gives when the config says, `ready` (false with `why`: for example the instance cannot be
+ * built, or the machine has no instance of that kind), `otherHarness` (with `sessionKey`: another
+ * kind than the session's).
+ */
+export const ModelEntry = Type.Object(
+  {
+    name: Type.String(),
+    source: Type.String(),
+    harness: Type.String(),
+    model: Type.Optional(Type.String()),
+    effort: Type.Optional(Type.String()),
+    profile: Type.Optional(Type.String()),
+    description: Type.Optional(Type.String()),
+    ready: Type.Boolean(),
+    why: Type.Optional(Type.String()),
+    otherHarness: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: true },
+);
+export type ModelEntry = Static<typeof ModelEntry>;
+
+/**
+ * `models`'s answer: the machine asked, when the list was made (`at`), `stale` (an away machine's,
+ * from what it said last), the sources asked and how they answered, and the names.
+ */
+export const ModelsAnswer = Type.Object({
+  machine: Type.String(),
+  at: Type.Number(),
+  stale: Type.Boolean(),
+  sources: Type.Array(Type.Object({ source: Type.String(), state: Type.String(), message: Type.Optional(Type.String()) })),
+  models: Type.Array(ModelEntry),
+});
+export type ModelsAnswer = Static<typeof ModelsAnswer>;
+
+
 export const SessionInfo = Type.Object({
   sessionKey: Type.String(),
   harness: Type.String(),
@@ -404,10 +514,19 @@ export type ClientFeatures = Static<typeof ClientFeatures>;
  * wrote none: a subscription that has passed it shows the command's effect; `replayed: true`: the
  * answer kept from the first time, nothing was done again.
  */
-export const ClientResultFrame = Type.Composite([
-  ResultFrame,
-  Type.Object({ opId: Type.Optional(OpId), seq: Type.Optional(Type.Number()), replayed: Type.Optional(Type.Literal(true)) }),
-]);
+export const ClientResultFrame = Type.Object({
+  ...ResultFrame.properties,
+  /**
+   * The shared `ResultFrame` error, on the client wire with an optional `detail` (feature
+   * `session.create.place`): what the refused value was and what there is instead (`state`,
+   * `lastSeen`, `reason`, `path`, `kinds`, `harness`, `sources`, `why`). Hosts, bridges and the
+   * host wire neither carry nor read it.
+   */
+  error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Optional(Type.Boolean()), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) })),
+  opId: Type.Optional(OpId),
+  seq: Type.Optional(Type.Number()),
+  replayed: Type.Optional(Type.Literal(true)),
+});
 export type ClientResultFrame = Static<typeof ClientResultFrame>;
 
 /** Server → client. */
@@ -416,7 +535,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -429,5 +548,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
