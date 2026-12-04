@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const TIERS = ['core', 'local', 'e2e', 'live'];
 const TAG = /#([A-Z]{2}-\d+[a-z]?)(?![\w-])/g;
-const ROOTS = ['packages', 'harness', 'channel', 'examples'];
+const ROOTS = ['packages', 'harness', 'channel', 'plugin', 'examples'];
 // The scenario directories and the core test that plays each: it plays the directory's top-level
 // *.ndjson (scenarioFiles(dir), not below it). A new directory is played and counted once it is here
 // with its runner; packages/testkit/test/conformance.local.test.ts checks that this list counts

@@ -6,7 +6,7 @@ import { defineConfig } from 'vitest/config';
 //   *.local.test.ts  local  cheap feature-path tests with no promise behind them; delete or rewrite on change
 //   *.e2e.test.ts    e2e    real child processes, real timers, cross-layer smoke; before merging
 //   *.live.test.ts   live   real platforms and harnesses, gated by env; by hand
-const dirs = '{packages,harness,channel,examples}/*/test/**';
+const dirs = '{packages,harness,channel,plugin,examples}/*/test/**';
 const tiers = ['local', 'e2e', 'live'] as const;
 
 // Workspace packages resolve to their sources, so no tier depends on a prior `pnpm build`.
