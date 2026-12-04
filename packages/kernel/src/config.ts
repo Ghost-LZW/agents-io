@@ -319,7 +319,8 @@ const AgentEntry = Type.Object(
     instructionsFile: Type.Optional(Type.String()),
     /**
      * Bounds within which a host may launch this agent's sessions with their own cwd and
-     * env (decision 7: callout answers' `launch`, `session.prepare`). Without it every
+     * env (decision 7: callout answers' `launch`, `session.prepare`), and what a caller that
+     * is not the owner may choose at `session.create` (`machines`, `models`). Without it every
      * launch is refused. Interactive agents only.
      */
     sessionParams: Type.Optional(
@@ -336,6 +337,23 @@ const AgentEntry = Type.Object(
            * lets the host name any path for it.
            */
           envPathRoots: Type.Optional(Type.Record(Type.String(), Type.Array(Type.String()))),
+          /**
+           * The machines a caller that is not the owner may create this agent's sessions on
+           * (`session.create`'s `machine`, docs/HOSTS.md §4.20): names, or `"*"` for every approved
+           * one. Absent: this machine (`local`) only. The directory there is checked by that
+           * machine's executor (its `cwdRoots`, by default `/`: the owner's reach there), not by
+           * `cwdRoots` here.
+           */
+          machines: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
+          /**
+           * The model names a caller that is not the owner may choose at `session.create`, matched as
+           * given (`preset:deep`, `fast`, `instance:claude`, `id:<model id>`), or `"*"` for every name
+           * the model source lists (every `instance:<x>` on a granted machine, with its options, env
+           * and credentials; never a free `id:`). With it such a caller may also choose `effort`, and
+           * a `harness` that is the one it runs anyway or a listed `instance:<harness>`. Absent: none
+           * of them (`launch_not_allowed`).
+           */
+          models: Type.Optional(Type.Union([Type.Literal('*'), Type.Array(Type.String({ minLength: 1 }))])),
         },
         Closed,
       ),
@@ -779,6 +797,10 @@ export interface SessionParams {
   cwdRoots: string[];
   envKeys: string[];
   envPathRoots: Record<string, string[]>;
+  /** The machines a non-owner may create sessions on (`session.create`); absent: `local` only. */
+  machines?: string[] | '*';
+  /** The model names a non-owner may choose at `session.create` (and with them `effort`, `harness`); absent: none. */
+  models?: string[] | '*';
 }
 
 export interface Config {
@@ -1727,7 +1749,8 @@ function resolveSessionParams(p: NonNullable<AgentEntry['sessionParams']>, where
   for (const k of configDirKeys) {
     if (p.envKeys.includes(k) && !envPathRoots[k]) fail(`${where}: ${k} is in envKeys, so envPathRoots.${k} must say under which roots its value may point`);
   }
-  return { cwdRoots: p.cwdRoots.map(path), envKeys: [...p.envKeys], envPathRoots };
+  const grant = (k: 'machines' | 'models') => (p[k] === undefined ? {} : { [k]: p[k] === '*' ? '*' : [...new Set(p[k])] });
+  return { cwdRoots: p.cwdRoots.map(path), envKeys: [...p.envKeys], envPathRoots, ...grant('machines'), ...grant('models') };
 }
 
 type AgentEntry = Static<typeof AgentEntry>;

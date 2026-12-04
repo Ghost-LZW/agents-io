@@ -38,6 +38,8 @@ export interface PlaceRecord {
   shown?: string;
   /** Its executor was too old to check the directory and instance first (`SessionCreateAnswer.checked: false`). */
   unchecked?: true;
+  /** A create under a key its caller named (`sessionKey`): who and which `opId` made it (`createdBy`), so only their retry finds it again. */
+  by?: string;
 }
 
 export const placeFlag = (sessionKey: string): string => `place:${sessionKey}`;
@@ -73,6 +75,11 @@ export function createdSessionKey(agent: string, principal: string, opId: string
   let out = '';
   for (let i = 0; i < 12; i++) out += BASE32[h[i]! & 31];
   return `s:${agent}:${out}`;
+}
+
+/** Who made a session under a key they named, and with which `opId` (`PlaceRecord.by`): a retry after a crash finds its own session, anyone else's create is `session_exists`. */
+export function createdBy(principal: string, opId: string): string {
+  return createHash('sha256').update(JSON.stringify(['by', principal, opId])).digest('hex').slice(0, 24);
 }
 
 /** The first input's id of a created session: the same for every retry of the create. */

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientResultFrame, ModelsAnswer, SessionCreateAnswer, errors, type HarnessAdapter, type HarnessOpenArgs, type HarnessPlace, type KernelContext, type ModuleManifest, type Origin, type PlacementMachine, type SessionEvent } from '@agents-io/protocol';
 import { FakeHarness } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry, shortenHome } from '@agents-io/kernel';
+import { FEATURES, ModuleRegistry, createdSessionKey, shortenHome } from '@agents-io/kernel';
 import { builtinModules } from '../src/bundle.js';
 import { newCwd } from '../src/cli.js';
 import { cli } from './cli-helpers.js';
@@ -26,6 +26,11 @@ const raw = () => ({
 });
 
 const OWNER: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
+/** A display's plugin acting as its own principal (not the owner). */
+const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' };
+/** `raw()` with agent coder's `sessionParams` granting a caller that is not the owner `machines` and `models`. */
+const granted = (machines: string[] | '*' = ['box-a'], models: string[] | '*' = ['instance:claude', 'id:opus-x']) => ({ ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines, models } } } });
+const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const placedEvents = (events: SessionEvent[]) => events.filter((e) => e.body.t === 'session.placed');
 
 /** A module that provides another machine, `box-a` (as the executors module does), with a fake harness there and the queries a create asks. */
@@ -398,6 +403,91 @@ describe('session.create', () => {
       expect(r.error).toMatchObject({ code: 'launch_not_allowed', detail: { fields: Object.keys(extra) } });
     }
     expect(w.gw.hub.log.sessions().filter((k) => k.startsWith('s:'))).toEqual([]);
+  });
+
+  it('a caller that is not the owner chooses what the agent\'s sessionParams grants: a granted machine and model name place it there, with effort; a machine, name or harness outside the grant is launch_not_allowed with detail, nothing written; "*" is every listed name, never a free id: #PL-5', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: granted(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const h = await w.host();
+    const r = await frame(h, { type: 'session.create', opId: 'g-1', machine: 'box-a', cwd: '~/src/app', model: 'instance:claude', effort: 'high', input: text('hello') });
+    expect(r.ok).toBe(true);
+    const a = r.value as SessionCreateAnswer;
+    expect(a).toMatchObject({ created: true, checked: true });
+    expect(a.placement).toMatchObject({ machine: 'box-a', cwd: '~/src/app', harness: { instance: '@box-a/claude' }, model: 'instance:claude', modelSource: 'instance', effort: 'high' });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(box.opened).toHaveLength(1);
+    const refused: [Record<string, unknown>, Record<string, unknown>][] = [
+      [{ machine: 'box-b' }, { machine: 'box-b', fields: ['machine'] }],
+      [{ machine: 'box-a', model: 'preset:deep' }, { fields: ['model'], model: 'preset:deep' }],
+      [{ model: 'id:other' }, { fields: ['model'], model: 'id:other' }],
+      // Another kind's instance without a model would run its own model: not granted unless instance:cx is.
+      [{ harness: 'cx' }, { fields: ['harness'], harness: 'cx' }],
+      // A granted id: (any kind) still runs on the instance it runs without one, never another instance's options, env and credentials.
+      [{ model: 'id:opus-x', harness: 'cx' }, { fields: ['harness'], harness: 'cx' }],
+    ];
+    for (const [i, [extra, detail]] of refused.entries()) {
+      const x = await frame(h, { type: 'session.create', opId: `g-no-${i}`, ...extra });
+      expect(x.error, JSON.stringify(extra)).toMatchObject({ code: 'launch_not_allowed', detail });
+    }
+    expect(w.gw.hub.log.sessions().filter((k) => k.startsWith('s:'))).toEqual([a.sessionKey]);
+    // A granted id:, also with the agent's own instance named; the agent's own instance alone.
+    expect(await frame(h, { type: 'session.create', opId: 'g-2', model: 'id:opus-x' })).toMatchObject({ ok: true, value: { placement: { machine: 'local', model: 'opus-x' } } });
+    expect(await frame(h, { type: 'session.create', opId: 'g-3', model: 'id:opus-x', harness: 'cc' })).toMatchObject({ ok: true, value: { placement: { machine: 'local', harness: { instance: 'cc' }, model: 'opus-x' } } });
+    expect(await frame(h, { type: 'session.create', opId: 'g-4', harness: 'cc' })).toMatchObject({ ok: true, value: { placement: { machine: 'local', harness: { instance: 'cc' } } } });
+    // instance:cx granted: cx may be named, with a granted id: too.
+    const w3 = await daemon({ raw: granted(['box-a'], ['instance:cx', 'id:opus-x']) });
+    const h3 = await w3.host();
+    expect(await frame(h3, { type: 'session.create', opId: 'i-1', model: 'id:opus-x', harness: 'cx' })).toMatchObject({ ok: true, value: { placement: { harness: { instance: 'cx' }, model: 'opus-x' } } });
+
+    const all = boxA();
+    const w2 = await daemon({ raw: granted('*', '*'), moduleRegistry: new ModuleRegistry([...builtinModules.modules, all.module]) });
+    const h2 = await w2.host();
+    expect(await frame(h2, { type: 'session.create', opId: 's-1', model: 'preset:deep' })).toMatchObject({ ok: true, value: { placement: { machine: 'local', harness: { instance: 'cx' }, model: 'deep', modelSource: 'preset' } } });
+    expect(await frame(h2, { type: 'session.create', opId: 's-2', machine: 'box-a', harness: 'claude' })).toMatchObject({ ok: true, value: { placement: { machine: 'box-a', harness: { target: 'claude' } } } });
+    expect((await frame(h2, { type: 'session.create', opId: 's-3', model: 'id:anything' })).error).toMatchObject({ code: 'launch_not_allowed', detail: { fields: ['model'] } });
+    expect((await frame(h2, { type: 'session.create', opId: 's-4', model: 'nope' })).error).toMatchObject({ code: 'model_unknown' });
+  });
+
+  it('a display\'s plugin creates a session under its own key prefix as its own principal, with a granted model, and its first message runs there; the same opId again is the kept answer; a key already a session is session_exists (also for the owner), a run: key invalid_frame; a retry after a crash finds its own #PL-5', async () => {
+    const box = boxA();
+    const w = await daemon({ raw: granted(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const k = box.kernel();
+    const args = { opId: 'd-1', sessionKey: 'display:x', model: 'id:opus-x', input: text('hi') };
+    const made = await k.sessions.create(args, DISPLAY);
+    expect(made).toMatchObject({ ok: true, value: { sessionKey: 'display:x', created: true, checked: true, input: { disposition: expect.any(String) } } });
+    await until(() => w.gw.hub.log.read('display:x', 0).some((e) => e.body.t === 'turn.completed'));
+    const started = () => w.gw.hub.log.read('display:x', 0).filter((e) => e.body.t === 'turn.started');
+    expect(started()[0]!.body).toMatchObject({ run: { harness: 'cc', model: 'opus-x' } });
+    expect(k.sessions.known('display:x')).toBe(true);
+    expect(k.sessions.agentOf('display:x')).toBe('coder');
+    expect(k.placement.of('display:x')).toMatchObject({ machine: 'local', model: 'opus-x', modelSource: 'id' });
+    expect(await k.sessions.create(args, DISPLAY)).toMatchObject({ ok: true, value: { sessionKey: 'display:x', created: true } });
+    expect(started()).toHaveLength(1);
+    expect(await k.sessions.create({ opId: 'd-2', sessionKey: 'display:x' }, DISPLAY)).toMatchObject({ ok: false, code: 'session_exists', detail: { sessionKey: 'display:x' } });
+    expect(await k.sessions.create({ opId: 'd-1', sessionKey: 'display:x' }, OWNER)).toMatchObject({ ok: false, code: 'session_exists' });
+    // A key an input opened, on the client wire with its detail.
+    const c = await w.client();
+    await c.input('display:y', 'first');
+    await until(() => w.gw.hub.log.read('display:y', 0).some((e) => e.body.t === 'turn.completed'));
+    expect((await frame(c, { type: 'session.create', opId: 'o-1', sessionKey: 'display:y' })).error).toMatchObject({ code: 'session_exists', detail: { sessionKey: 'display:y' } });
+    expect((await frame(c, { type: 'session.create', opId: 'o-2', sessionKey: 'run:r1' })).error).toMatchObject({ code: 'invalid_frame', detail: { sessionKey: 'run:r1' } });
+    // A crash before the receipt was kept: the same principal and opId find their session (created: false), nobody else's.
+    w.gw.records.db.prepare('DELETE FROM client_ops').run();
+    expect(await k.sessions.create(args, DISPLAY)).toMatchObject({ ok: true, value: { sessionKey: 'display:x', created: false, checked: true } });
+    expect(placedEvents(w.gw.hub.log.read('display:x', 0))).toHaveLength(1);
+    expect(await k.sessions.create(args, OWNER)).toMatchObject({ ok: false, code: 'session_exists' });
+    // The key another caller's create would mint, opened first by someone else: session_exists, never placed over or sent into.
+    await c.input(createdSessionKey('coder', 'external:display', 'm-1'), 'taken');
+    expect(await k.sessions.create({ opId: 'm-1', input: text('mine') }, DISPLAY)).toMatchObject({ ok: false, code: 'session_exists' });
+  });
+
+  it('the unconfigured default agent (no agent row): a named key that would lead to another agent by its prefix is invalid_frame #PL-5', async () => {
+    const w = await daemon({ raw: { ...raw(), agents: undefined, defaultAgent: undefined } });
+    w.gw.provideAgent('helper', new FakeHarness(async () => {}));
+    const c = await w.client();
+    expect((await frame(c, { type: 'session.create', opId: 'u-1', sessionKey: 'helper:x' })).error).toMatchObject({ code: 'invalid_frame', detail: { sessionKey: 'helper:x', agent: 'helper' } });
+    expect(w.gw.hub.log.sessions()).not.toContain('helper:x');
+    expect(await frame(c, { type: 'session.create', opId: 'u-2', sessionKey: 'mine:x' })).toMatchObject({ ok: true, value: { sessionKey: 'mine:x', created: true } });
   });
 
   it('chat: the names /model list shows are set as shown: /model preset:deep, /preset preset:deep, /model instance:cx, /model id:x #PL-3', async () => {

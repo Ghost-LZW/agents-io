@@ -639,6 +639,10 @@
           "maxLength": 200,
           "type": "string"
         },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
         "input": {
           "type": "object",
           "required": [
