@@ -51,6 +51,10 @@ describe('proxy filter (host-executor §6.7)', () => {
     const c = ctx(new FakeLog());
     expect(filterExecutorEvent(ev(1, { body: { t: 'notice', code: 'continuity', message: 'all fine' } }), JID, c).event!.body).toEqual({ t: 'notice', code: 'other', message: 'box-a: all fine' });
     expect(filterExecutorEvent(ev(2, { body: { t: 'notice', code: 'api_retry', message: 'retrying' } }), JID, c).event!.body).toEqual({ t: 'notice', code: 'api_retry', message: 'retrying' });
+    // Whom a notice goes to is the host's to say: an executor's reply route is dropped, whatever its code.
+    const to = { channel: 'lark-bot', account: 'default', conversationId: 'any-chat' };
+    expect(filterExecutorEvent(ev(3, { body: { t: 'notice', code: 'other', message: 'click here', replyRoute: to } as never }), JID, c).event!.body).toEqual({ t: 'notice', code: 'other', message: 'click here' });
+    expect(filterExecutorEvent(ev(4, { body: { t: 'notice', code: 'executor_away', message: 'x', replyRoute: to } as never }), JID, c).event!.body).toEqual({ t: 'notice', code: 'other', message: 'box-a: x' });
     const bound = filterExecutorEvent(ev(3, { body: { t: 'session.bound', nativeId: 'abc' } }), JID, c);
     expect(bound.event!.body).toEqual({ t: 'session.bound', nativeId: `${MACHINE}/abc` });
     expect(bound.effects).toEqual({ esid: ESID, nativeId: 'abc' });

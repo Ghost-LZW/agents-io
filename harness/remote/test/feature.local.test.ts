@@ -45,6 +45,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
     expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
     expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'observe']);
+    expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke']);
   });
 
   it('invite, join over HTTP, approve and list through the commands aio executor sends', async () => {
@@ -71,6 +72,63 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(granted.status).toBe(200);
     expect(await granted.json()).toMatchObject({ wsUrl: expect.stringMatching(/^ws:\/\/.+\/executor$/), token: expect.stringMatching(/^aiom_m_/) });
     expect(audit).toEqual(expect.arrayContaining([expect.stringMatching(/^executors:m_\w+ executors\.invited$/), expect.stringMatching(/executors\.joined$/), expect.stringMatching(/executors\.approved$/)]));
+  });
+
+  it('a waiting join sends the owner an approve card; an owner tap approves it, other taps and old cards do not; the console has the same buttons #HX-10', async () => {
+    const { k } = kernel();
+    const owner = { channel: 'lark', account: 'default', conversationId: 'oc_owner' };
+    const sent: { route: unknown; msg: { text: string; actions?: { id: string; label: string }[] }; a: { operationId: string; sessionKey: string } }[] = [];
+    const edits: { text: string }[] = [];
+    Object.assign(k as object, {
+      owner: () => ({ principals: ['lark:owner'], sessionKey: 'owner-session' }),
+      ownerRoute: () => owner,
+      send: async (route: unknown, msg: never, a: never) => {
+        sent.push({ route, msg, a });
+        return { status: 'delivered', providerMessageId: `om_${sent.length}` };
+      },
+      channelFor: () => ({ edit: async (_r: unknown, _id: string, msg: { text: string }) => void edits.push(msg) }),
+    });
+    const inst = executorsInstance(k, { listen: { host: '127.0.0.1', port: 0 } }, { pollMs: 0 });
+    await inst.start();
+    cleanup.push(() => inst.stop());
+    const url = `http://127.0.0.1:${new URL((inst.status() as { url: string }).url).port}`;
+    const join = async (name: string, nonce: string) => {
+      const inv = ok(inst.connect({ op: 'invite', name }));
+      const link = String(inv.link).replace(/^http:\/\/[^/]+/, url);
+      return { link, res: await fetch(link, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(joinReq(nonce)) }) };
+    };
+    const click = (actionId: string, principal: string) => inst.hooks.onAction.handle({ actionId, origin: { kind: 'human', principal: { id: principal, labels: [] }, evidence: 'platform_signed', via: 'lark', adapter: 'lark' } });
+
+    expect((await join('box-a', 'a'.repeat(22))).res.status).toBe(202);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ route: owner, a: { operationId: expect.stringMatching(/^executors:pending:m_\w+:\d+$/), sessionKey: 'owner-session' } });
+    expect(sent[0]!.msg.text).toBe('A machine wants to join as box-a: box-a.lan, 127.0.0.1. Approve it to let this host run agents there.');
+    const [approve, reject] = sent[0]!.msg.actions!;
+    expect([approve!.label, reject!.label]).toEqual(['Approve', 'Reject']);
+    expect(await click('executors:nothing', 'lark:owner')).toBeUndefined();
+    expect(await click(approve!.id, 'lark:stranger')).toEqual({ ok: false, reason: 'not_owner' });
+    expect(await click(approve!.id, 'lark:owner')).toEqual({ ok: true });
+    expect(ok(inst.connect({ op: 'list' }))).toMatchObject([{ name: 'box-a', state: 'approved' }]);
+    await vi.waitFor(() => expect(edits).toHaveLength(1));
+    expect(edits[0]!.text).toMatch(/Approved by lark:owner \(card\)\.$/);
+    // The same card again: nothing waits for it any more.
+    expect(await click(reject!.id, 'lark:owner')).toEqual({ ok: false, reason: 'already_answered' });
+
+    // The console: the machines, and approve / reject / revoke by name.
+    const routes = executorsModule.admin!.routes!;
+    const route = (m: string, p: string) => routes.find((r) => r.method === m && r.path === p)!;
+    const ctx = { console: {}, dir: tmp(), log: () => {}, env: {}, kernel: k };
+    expect((await route('GET', '/api/executors').handle({ params: {}, body: undefined }, ctx)).body).toMatchObject([{ name: 'box-a', state: 'approved' }]);
+    await join('box-b', 'b'.repeat(22));
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(await route('POST', '/api/executors/:machine/reject').handle({ params: { machine: 'box-b' }, body: undefined }, ctx)).toMatchObject({ status: 200 });
+    await vi.waitFor(() => expect(edits).toHaveLength(2));
+    expect(edits[1]!.text).toMatch(/Rejected by owner \(console\)/);
+    expect(await route('POST', '/api/executors/:machine/approve').handle({ params: { machine: 'nobody' }, body: undefined }, ctx)).toMatchObject({ status: 404, body: { error: { code: 'unknown_machine' } } });
+    expect(await route('POST', '/api/executors/:machine/revoke').handle({ params: { machine: 'box-a' }, body: undefined }, ctx)).toMatchObject({ status: 200 });
+    expect(ok(inst.connect({ op: 'list' }))).toMatchObject([{ name: 'box-a', state: 'revoked' }, { name: 'box-b' }]);
+    // Not running: the console says so.
+    expect(await route('GET', '/api/executors').handle({ params: {}, body: undefined }, { ...ctx, kernel: kernel().k })).toMatchObject({ status: 503 });
   });
 
   it('aio executor asks the daemon over its socket and reads the answer', async () => {

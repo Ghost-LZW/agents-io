@@ -29,11 +29,12 @@ import type { Watch } from './watch.js';
  * In progress: the daemon reads the manifest (`id`, `kind`, `needs`, `config`, `features`,
  * `mcpTools`, `commands`, `runDefaults`, `cli`, `setup`) and, of the instance, `tools`, `offeredTools`, `commands`,
  * `features`, `status`, `connect`, `start`, `stop` and the hooks `onTurnCompleted`, `inputHint`, `onUndispatched`,
- * `onAction`, `resolver`, `identities`, `statusLines`, `scheduledMessage` and `scheduledWake`. `admin`, the other `hooks` and
- * `localFrames` were sketched for the Claude Code terminal (G6 step 6), which became a harness
- * capability instead (`HarnessAdapter.takeover`); they are served when a module needs them. Until
- * the daemon serves one, a module that sets it fails to register (`admin`) or to set up
- * (`hooks.<name>`, `localFrames`), naming it, rather than being silently ignored. The built-in
+ * `onAction`, `resolver`, `identities`, `statusLines`, `scheduledMessage` and `scheduledWake`, and
+ * `admin`'s routes and schemas (the executors' approve buttons). The other `hooks`, `admin`'s
+ * console keys and `mount`, and `localFrames` were sketched for the Claude Code terminal (G6 step
+ * 6), which became a harness capability instead (`HarnessAdapter.takeover`); they are served when a
+ * module needs them. Until the daemon serves one, a module that sets it fails to register (`admin`)
+ * or to set up (`hooks.<name>`, `localFrames`), naming it, rather than being silently ignored. The built-in
  * modules are the topic titles (step 2), the watch, live and topic tools (step 3), the stranger
  * approval (step 4), the presets (named run defaults: `runDefaults`), the owner's run-config
  * commands (step 5), the north projections (G9: the ACP server with its `aio acp`, and the AG-UI
@@ -521,7 +522,12 @@ export interface ModuleManifest<C = unknown> {
   readonly features?: readonly string[];
   readonly mcpTools?: readonly ModuleToolDef[];
   readonly commands?: readonly ModuleCommandDef[];
-  /** Admin routes and console settings (G5's `AdminContribution`); not served for feature modules yet. */
+  /**
+   * Admin routes (G5's `AdminContribution`), served by the console while the module is on, after the
+   * core's and the channel types' and harness kinds'; each handler gets the module's kernel context
+   * (`AdminContext.kernel`). Routes and schemas only: console keys and `mount` are not served for
+   * feature modules yet (setting them fails the registration).
+   */
   readonly admin?: AdminContribution;
   /**
    * Commands it adds to the host's CLI, by name (lower-case letters, digits and `-`, starting with a

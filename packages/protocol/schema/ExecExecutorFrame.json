@@ -2881,6 +2881,10 @@
                           "type": "string"
                         },
                         {
+                          "const": "executor_away",
+                          "type": "string"
+                        },
+                        {
                           "const": "other",
                           "type": "string"
                         }
@@ -2888,6 +2892,31 @@
                     },
                     "message": {
                       "type": "string"
+                    },
+                    "replyRoute": {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
                     }
                   }
                 },

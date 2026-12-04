@@ -161,7 +161,9 @@ describe('the module registry', () => {
     expect(bad({ features: ['blobs.read'] })).toThrow('module probe: feature "blobs.read" is the kernel\'s');
     expect(bad({ needs: ['module:nope'] })).toThrow('module probe: needs module nope, which is not registered');
     expect(bad({ needs: ['kernel:nope'] })).toThrow('module probe: needs: "kernel:nope" is neither module:<id> nor kernel:<capability>');
-    expect(bad({ admin: {} })).toThrow('module probe: admin (an AdminContribution) is not served for feature modules yet');
+    // A feature module's admin is routes and schemas (served, each handler with the module's kernel context); console keys and mount are not.
+    expect(bad({ admin: { mount: () => undefined } })).toThrow('module probe: admin: a feature module contributes routes and schemas only (console keys and mount are not served for feature modules yet)');
+    expect(bad({ admin: { routes: 'x' as never } })).toThrow('module probe: admin.routes (an array when present)');
     expect(bad({ config: { ...p.config!, schema: { enabled: Type.Boolean() } } })).toThrow('module probe: config.schema: every section has "enabled"; its module cannot declare it');
     expect(bad({ config: { ...p.config!, aliases: ['outputTools'], aliasEnabled: true as never } })).toThrow('module probe: config.aliasEnabled must be a function');
     expect(bad({ config: { ...p.config!, aliasEnabled: () => true } })).toThrow('module probe: config.aliasEnabled is for a module with aliases');

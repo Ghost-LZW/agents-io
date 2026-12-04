@@ -3,6 +3,7 @@ import {
   EXEC_RUN_FIELDS,
   execCid,
   type HarnessAdapter,
+  type HarnessAvailability,
   type HarnessCaps,
   type HarnessEvent,
   type HarnessKernel,
@@ -15,7 +16,7 @@ import {
   type Decision,
 } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns } from './filter.js';
-import { ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
 /*
@@ -27,10 +28,19 @@ import type { MachineRow } from './tables.js';
  * without it, `startTurn` writes it. Events come back numbered; each is rebuilt and fenced
  * (`filterExecutorEvent`) when the lane pulls it, and acked once its log row is committed.
  *
+ * While its machine is not connected the instance is `away` (`availability`, §9.3): the session
+ * layer keeps new input in the host's queue (one notice per away period, the sender told once,
+ * expiry after 7 days) and starts it when the machine is back. The queue survives a host restart
+ * (`keepsQueue`, §9.4), graceful (`detach`: nothing is sent, closed or interrupted) or not, and
+ * a turn that was running on the machine is adopted by the restarted host (`adopts`, §7.3).
+ *
  * Phase-2 limits on a remote instance: no session env (`sessionEnv: refused`), no host MCP (the
  * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
  * turn) and `respond` is refused until those commands exist (§12.3 (2)).
  */
+
+/** How long an input waits in the host's queue for an away machine (§9.3, Q3: 7 days). */
+export const AWAY_EXPIRE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** A `remote` instance's own settings. */
 export interface RemoteLaunch {
@@ -78,10 +88,76 @@ export class RemoteHarness implements HarnessAdapter {
   readonly dispatch = 'durable' as const;
   readonly sessionEnv = REMOTE_SESSION_ENV;
   readonly displayName: string;
+  private readonly sessions = new Set<RemoteSession>();
+  private avail: HarnessAvailability | undefined;
 
   constructor(private readonly o: RemoteHarnessOptions) {
     this.id = o.name;
     this.displayName = `${o.launch.target} on ${o.launch.machine}`;
+  }
+
+  /** A turn left running on the machine is adopted after a host restart (§7.3); not an observed terminal's. */
+  get adopts(): boolean {
+    return this.o.observe === undefined;
+  }
+
+  /** Queued input waits for the machine across a host restart (§9.4); not an observed terminal's. */
+  get keepsQueue(): boolean {
+    return this.o.observe === undefined;
+  }
+
+  /**
+   * `away` while the instance's machine is approved and not connected and this daemon serves
+   * executors (§9.3); a machine that is unknown, pending or revoked, or a daemon without an
+   * `executors` section, is `ready`, so the open says why it cannot run (and that queue is
+   * rejected with the reply route).
+   */
+  get availability(): HarnessAvailability | undefined {
+    if (this.o.observe || !this.o.kernel) return undefined;
+    const name = this.o.launch.machine;
+    const machine = () => {
+      const m = this.host.machine(name);
+      return m && m.state === 'approved' ? m : undefined;
+    };
+    return (this.avail ??= {
+      state: () => {
+        const m = machine();
+        return m && this.serving && !this.host.isLive(m.machine_id) ? 'away' : 'ready';
+      },
+      since: () => {
+        const m = machine();
+        return m && this.serving ? this.host.awaySince(m.machine_id) : undefined;
+      },
+      on: (cb) => {
+        const m = this.host.machine(name);
+        return m ? this.host.watch(m.machine_id, cb) : () => {};
+      },
+      noticeAt: () => {
+        const m = machine();
+        return m ? this.host.awayNoticeAt(m.machine_id) : 0;
+      },
+      awayNotice: () => `${name} is offline. Your message is queued and will run when it is back.`,
+      expireAfterMs: AWAY_EXPIRE_MS,
+    });
+  }
+
+  /**
+   * The host stops (or upgrades): every session ends here without a command, so nothing on the
+   * machine is closed or interrupted and the outbox keeps what it holds; the lanes are detached and
+   * their queues stay in the log (§7.3). The `executors` feature says `bye` to the machines.
+   */
+  async detach(): Promise<void> {
+    for (const s of [...this.sessions]) s.end();
+    this.sessions.clear();
+  }
+
+  /**
+   * Whether this daemon serves executors: its config has the `executors` section (`HarnessKernel.moduleOn`),
+   * known before the listener is up (it comes up after the restarted lanes adopt, §7.3). A kernel that
+   * cannot say (an embedder's) counts as serving.
+   */
+  private get serving(): boolean {
+    return this.o.kernel?.moduleOn?.(EXECUTORS_MODULE_ID) ?? true;
   }
 
   /** The host of the daemon's log database. */
@@ -114,8 +190,10 @@ export class RemoteHarness implements HarnessAdapter {
     const launch = this.o.observe ? this.o.observe.launchFor(args.sessionKey) : this.o.launch;
     if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
     const { machine: name, target, remoteCwd } = launch;
-    // Without the listener no executor can connect: say so now instead of leaving the turn waiting.
-    if (host.publicUrl === undefined) throw new RemoteError('unavailable', `harness instance ${this.id} runs on machine ${name}, but this daemon does not serve executors: add an "executors" section to its config`);
+    // Without the `executors` section no executor can connect: say so now instead of leaving the turn waiting.
+    // Without the listener either, unless the session was pinned before (the host is starting: the listener
+    // comes up after the restarted lanes adopt, §7.3).
+    if (!this.serving || (host.publicUrl === undefined && !host.bindingOf(args.sessionKey, this.id))) throw new RemoteError('unavailable', `harness instance ${this.id} runs on machine ${name}, but this daemon does not serve executors: add an "executors" section to its config`);
     const m = host.machine(name);
     if (!m) throw new RemoteError('machine_unknown', `machine ${name} is not enrolled: run aio executor invite ${name} on the host, then aio exec join <link> on that machine`);
     if (m.state === 'revoked') throw new RemoteError('machine_revoked', `machine ${name} was revoked: invite it again`);
@@ -128,6 +206,10 @@ export class RemoteHarness implements HarnessAdapter {
       resume = args.resume.slice(slash + 1);
     }
     const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined);
+    this.sessions.add(session);
+    session.onEnd = () => this.sessions.delete(session);
+    // After a host restart: the turn the log shows running there is adopted before anything the machine replays.
+    if (!this.o.observe) host.adoptOpenTurn(host.route(row.bid)!);
     const cid = execCid.open(row.bid, host.hostEpoch, args.generation);
     host.enqueue(row.bid, 'open', cid, {
       gen: args.generation,
@@ -175,6 +257,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
   private readonly fenced = new Set<string>();
   private waiter: (() => void) | undefined;
   private ended = false;
+  /** Its adapter forgets it (`RemoteHarness.detach`). */
+  onEnd: (() => void) | undefined;
   /** End the stream once what is queued was pulled (the executor's journal was reset). */
   private ending = false;
 
@@ -239,6 +323,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   end(): void {
     this.ended = true;
     this.host.detach(this.bid, this);
+    this.onEnd?.();
     this.wake();
   }
 

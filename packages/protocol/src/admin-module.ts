@@ -1,11 +1,13 @@
 import type { TSchema } from '@sinclair/typebox';
 import type { AdminChannelsApplied, AdminEndpoint, ConfigIssue } from './admin.js';
+import type { KernelContext } from './module.js';
 
 /*
  * What a module adds to the host's admin API and console (core-slimming G5, persona's
  * `settings_section`): keys of the console section of the config file, JSON Schemas of its own
  * wire types, HTTP routes, and what it runs while the console serves them. A channel module
- * declares it as `ChannelModule.admin`, a harness kind as `HarnessModule.admin`; the host knows a
+ * declares it as `ChannelModule.admin`, a harness kind as `HarnessModule.admin`, a feature module
+ * as `ModuleManifest.admin` (routes and schemas only, `AdminContext.kernel`); the host knows a
  * contribution only through this, a built-in module's (lark-bot's bot provisioning) and a third
  * party's alike.
  */
@@ -87,6 +89,12 @@ export interface AdminContext {
    * host, as after a `PUT /api/config`; undefined when nothing was applied.
    */
   applyChannels?(): Promise<{ channels: AdminChannelsApplied } | undefined>;
+  /**
+   * A feature module's routes (`ModuleManifest.admin`, routes and schemas only): the module's own
+   * kernel context, as its `setup` got it, so a handler acts on the running module (the executors'
+   * approve and reject buttons). Absent for channel types and harness kinds.
+   */
+  readonly kernel?: KernelContext;
 }
 
 /** What a contribution mounted, ended when the host stops serving its routes. */

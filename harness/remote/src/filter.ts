@@ -6,8 +6,9 @@ import { execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@age
  * a turn that is not current is appended), so before the lane sees one the proxy rebuilds its
  * provenance and fences it against what the log already says about its turn.
  *
- * Not here yet: the re-offer rows (a `request.opened` the log already shows resolved, a
- * `turn.adopted` after a host restart), which come with host-restart adoption (§12.3 (2)).
+ * After a host restart the proxy writes its own `turn.adopted` (`ExecutorHost.adoptOpenTurn`), and
+ * the executor's for the same turn is dropped here (the log has the turn open). Not here yet: the
+ * re-offer row (a `request.opened` the log already shows resolved), which needs `respond` (§12.3 (2)).
  */
 
 /** What the session's log says about turns, read incrementally (`LogTurns.refresh`). */
@@ -110,6 +111,8 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       b.by = { kind: 'harness', id: `executor:${ctx.machineId}` };
       break;
     case 'notice':
+      // Whom a notice is sent to is the host's to say, never the executor's.
+      delete b.replyRoute;
       if (typeof b.code === 'string' && RESERVED_NOTICE.test(b.code)) {
         b.code = 'other';
         b.message = `${ctx.machineName}: ${String(b.message)}`;

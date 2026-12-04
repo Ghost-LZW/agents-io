@@ -2,14 +2,14 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import { describe, expect, it } from 'vitest';
-import { ADMIN_ENDPOINTS, check, type AdminContext, type ChannelModule, type HarnessModule } from '@agents-io/protocol';
+import { ADMIN_ENDPOINTS, check, type AdminContext, type ChannelModule, type HarnessModule, type ModuleManifest } from '@agents-io/protocol';
 import { bridgeChannelModule } from '@agents-io/channel-jsonl-bridge';
 import { LARK_BOT_ADMIN_ENDPOINTS } from '@agents-io/channel-lark-bot';
 import { mailChannelModule } from '@agents-io/channel-mail';
 import { FakeChannel, FakeHarness } from '@agents-io/testkit';
 import { builtinChannels } from '../src/bundle.js';
 import { adminEndpoints } from '@agents-io/console';
-import { ChannelRegistry, HarnessRegistry } from '@agents-io/kernel';
+import { ChannelRegistry, HarnessRegistry, ModuleRegistry } from '@agents-io/kernel';
 import { ConfigStore } from '../src/defaults.js';
 import { consoleDaemon } from './console-helpers.js';
 
@@ -218,5 +218,41 @@ describe('a harness kind\'s routes', () => {
     expect(closed).toBe(0);
     await w.stop();
     expect(closed).toBe(1);
+  });
+});
+
+describe("a feature module's routes", () => {
+  it('are served after the channel types\' and harness kinds\', with the same auth; each handler gets the module\'s own kernel context #SE-3 #PR-1', async () => {
+    const seen: AdminContext[] = [];
+    let setupKernel: unknown;
+    const Answer = Type.Object({ id: Type.String() });
+    const probe: ModuleManifest = {
+      id: 'probe',
+      kind: 'feature',
+      admin: {
+        routes: [
+          {
+            method: 'POST',
+            path: '/api/probe/:thing/poke',
+            status: 200,
+            response: Answer,
+            handle: (req, ctx) => {
+              seen.push(ctx);
+              return { status: 200, body: { id: `${ctx.kernel?.id}:${req.params.thing}` } };
+            },
+          },
+        ],
+      },
+      setup: (k) => {
+        setupKernel = k;
+        return {};
+      },
+    };
+    const w = await consoleDaemon({ moduleRegistry: new ModuleRegistry([probe]) });
+    expect(await w.api('/api/probe/x/poke', { method: 'POST', token: null })).toMatchObject({ status: 401 });
+    expect(await w.api('/api/probe/a%20b/poke', { method: 'POST' })).toMatchObject({ status: 200, body: { id: 'probe:a b' } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.kernel).toBe(setupKernel);
+    await w.stop();
   });
 });

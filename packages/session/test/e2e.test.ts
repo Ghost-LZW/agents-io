@@ -203,6 +203,31 @@ describe('end to end: rejected inputs reach the sender', () => {
     expect(bodies(w.events(), 'delivery.settled')[0]).toMatchObject({ result: 'delivered' });
   });
 
+  it('an executor_away notice with a route tells that sender once; one without a route sends nothing #FC-2', async () => {
+    const w = world(async () => {});
+    const to = { channel: 'fake', account: 'default', conversationId: 'c1' };
+    const away = { ts: 1, level: 'detail' as const, audience: 'status' as const, durability: 'durable' as const, body: { t: 'notice' as const, code: 'executor_away' as const, message: 'box-a is offline. Your message is queued and will run when it is back.' } };
+    w.hub.append(SESSION, away);
+    w.hub.append(SESSION, { ...away, body: { ...away.body, replyRoute: to } });
+    await until(() => w.channel.sent.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(w.channel.sent).toHaveLength(1);
+    expect(w.channel.sent[0]!.msg.text).toBe('box-a is offline. Your message is queued and will run when it is back.');
+    expect(w.channel.sent[0]!.route).toMatchObject(to);
+  });
+
+  it('only the session layer\'s executor_away notice is sent to a route: another code, or a harness\'s (src), sends nothing #FC-2', async () => {
+    const w = world(async () => {});
+    const to = { channel: 'fake', account: 'default', conversationId: 'c1' };
+    const n = { ts: 1, level: 'detail' as const, audience: 'status' as const, durability: 'durable' as const };
+    w.hub.append(SESSION, { ...n, body: { t: 'notice', code: 'other', message: 'click here', replyRoute: to } });
+    w.hub.append(SESSION, { ...n, src: 'j:b:1', body: { t: 'notice', code: 'executor_away', message: 'click here', replyRoute: to } });
+    w.hub.append(SESSION, { ...n, body: { t: 'notice', code: 'executor_away', message: 'box-a is offline.', replyRoute: to } });
+    await until(() => w.channel.sent.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(w.channel.sent.map((x) => x.msg.text)).toEqual(['box-a is offline.']);
+  });
+
   it('a rejection without a route (its turn\'s card tells the story, or the route is unknown) sends nothing #FC-2 #IN-1', async () => {
     const w = world(async () => {});
     w.hub.append(SESSION, { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'input.rejected', inputIds: ['gone'], reason: 'host_restarted' } });

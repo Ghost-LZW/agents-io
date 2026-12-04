@@ -63,6 +63,20 @@ export interface EnrollOptions {
   publicUrl(): string | undefined;
   now?(): number;
   audit?(machineId: string, what: string, data: Record<string, unknown>): void;
+  /** A join now waits for the owner (the first poll of a join that is not approved yet): the approve card goes out. */
+  onWaiting?(j: WaitingJoin): void;
+}
+
+/** A join that waits for the owner's approval, as the approve card shows it. */
+export interface WaitingJoin {
+  machineId: string;
+  name: string;
+  hostname: string;
+  address: string;
+  /** When it came: one card per waiting join. */
+  joinedAt: number;
+  /** The machine was approved before (a re-join, §4.6): approving hands it its sessions. */
+  rejoin: boolean;
 }
 
 export class Enrollment {
@@ -134,6 +148,30 @@ export class Enrollment {
     this.o.audit?.(m.machine_id, 'rejected', { name, by: by ?? null, hostname: inv.hostname, address: inv.address });
     this.wake(inv.code_hash);
     return { machineId: m.machine_id };
+  }
+
+  /**
+   * `aio executor revoke <name>` (§4.5): its token is deleted and it is marked revoked, so its next
+   * upgrade gets 403; its invites that are not used up expire now, so no old link brings it back.
+   * A re-join (a new invite, approved) does. The caller closes its live link.
+   */
+  revoke(name: string, by?: string): { machineId: string } {
+    const m = this.machineByName(name);
+    if (!m) throw new EnrollError('unknown_machine', `no machine is called ${name}`);
+    const now = this.now();
+    this.db.prepare("UPDATE module_executors_machines SET state = 'revoked', revoked_at = ? WHERE tenant = ? AND machine_id = ?").run(now, TENANT, m.machine_id);
+    this.db.prepare('DELETE FROM module_executors_tokens WHERE machine_id = ?').run(m.machine_id);
+    this.db.prepare('UPDATE module_executors_invites SET expires_at = ? WHERE tenant = ? AND machine_id = ? AND used_at IS NULL AND expires_at > ?').run(now, TENANT, m.machine_id, now);
+    this.o.audit?.(m.machine_id, 'revoked', { name, by: by ?? null });
+    return { machineId: m.machine_id };
+  }
+
+  /** The join waiting as `name` now, if any (for the approve card). */
+  waitingJoin(machineId: string): WaitingJoin | undefined {
+    const m = this.machineById(machineId);
+    const inv = m ? this.waitingInvite(machineId) : undefined;
+    if (!m || !inv || inv.joined_at === null) return undefined;
+    return { machineId, name: m.name, hostname: inv.hostname ?? '', address: inv.address ?? '', joinedAt: inv.joined_at, rejoin: m.approved_at !== null };
   }
 
   /** Every machine, by name, with the join that waits for the owner (any of its open invites), else its newest invite. */
@@ -219,6 +257,14 @@ export class Enrollment {
       this.db.prepare('UPDATE module_executors_invites SET join_nonce = ?, joined_at = ?, hostname = ?, address = ? WHERE code_hash = ?').run(req.joinNonce, now, req.hostname, address, inv.code_hash);
       this.db.prepare("UPDATE module_executors_machines SET state = 'pending' WHERE tenant = ? AND machine_id = ? AND state = 'invited'").run(TENANT, inv.machine_id);
       this.o.audit?.(inv.machine_id, 'joined', { name: inv.name, hostname: req.hostname, address, os: req.os, exec: req.exec.version, harnesses: req.harnesses });
+      if (inv.approved_at === null) {
+        const m = this.machineById(inv.machine_id);
+        try {
+          this.o.onWaiting?.({ machineId: inv.machine_id, name: inv.name, hostname: req.hostname, address, joinedAt: now, rejoin: (m?.approved_at ?? null) !== null });
+        } catch {
+          // the card is extra: the join waits all the same (aio executor list shows it)
+        }
+      }
     } else if (inv.join_nonce !== req.joinNonce) {
       return refused('code_used', 'another machine is joining with this invite link');
     }

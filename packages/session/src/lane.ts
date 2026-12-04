@@ -5,6 +5,7 @@ import {
   type Command,
   type Decision,
   type HarnessAdapter,
+  type HarnessAvailability,
   type HarnessCaps,
   type HarnessEvent,
   type HarnessSession,
@@ -206,6 +207,8 @@ export interface CommandHooks {
 interface Queued {
   input: InputRecord;
   attempts: number;
+  /** When it was first admitted (an away harness's queued inputs expire, `HarnessAvailability.expireAfterMs`). */
+  at?: number;
 }
 
 /** Bounds of the context handed to one turn. */
@@ -385,6 +388,16 @@ export class Lane {
   private readonly guard: LoopGuard | undefined;
   /** The chain of the last turn: an adopted turn (no inputs in memory) keeps it. */
   private lastCause: TurnCause | undefined;
+  /** The availability the queue waits on (`HarnessAdapter.availability`), and its unsubscribe. */
+  private awaitingAvail: { av: HarnessAvailability; off: () => void } | undefined;
+  /** The away period (`HarnessAvailability.since`) the `executor_away` notice was recorded for. */
+  private awayNoticed: number | undefined;
+  /** Wakes the pump when the oldest input queued while away expires. */
+  private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** `restoreQueued` ran (once per lane). */
+  private restored = false;
+  /** The queue `restoreQueued` took back was told about already (an `executor_away` notice after the last turn began): the away period goes on. */
+  private awayToldBefore = false;
 
   constructor(private readonly o: LaneOptions) {
     this.sessionKey = o.sessionKey;
@@ -923,7 +936,9 @@ export class Lane {
 
   /**
    * Inputs queued behind the running turn (or the adopted one) are not: the queue is in
-   * memory only, and no later host could run them. They are rejected like on `close`.
+   * memory only, and no later host could run them. They are rejected like on `close`; on
+   * `detach` of an adapter that keeps its queue (`HarnessAdapter.keepsQueue`) they stay in the
+   * log for the next host (`restoreQueued`).
    */
   private stopTimers(reason: string): void {
     this.closed = true;
@@ -932,6 +947,7 @@ export class Lane {
       if (p.timer) clearTimeout(p.timer);
       p.abort?.abort();
     }
+    this.stopWaitingAway();
     this.rejectQueue();
     this.rejectHandoffs([...this.handoffs.keys()], `${LANE_CLOSED}: ${reason}`);
     this.endLive(reason);
@@ -973,6 +989,8 @@ export class Lane {
    */
   private rejectQueue(): void {
     if (!this.queue.length) return;
+    // Detached with an adapter that keeps its queue: the admissions stay open in the log for the next host.
+    if (this.detached && this.keepsQueue()) return;
     const queued = this.queue;
     this.queue = [];
     const reason = `${LANE_CLOSED}: ${this.closeReason}`;
@@ -1041,7 +1059,13 @@ export class Lane {
   }
 
   private emitHarness(e: HarnessEvent, gen: number, override: Partial<HarnessEvent> = {}): SessionEvent {
-    const merged = withoutTool({ ...e, ...override }, this.o.itemTool?.() === true);
+    let merged = withoutTool({ ...e, ...override }, this.o.itemTool?.() === true);
+    // Whom a notice is sent to is the session layer's to say (`executor_away`), never a harness's:
+    // a harness notice with a reply route would have the host post its text to any chat.
+    if (merged.body.t === 'notice' && 'replyRoute' in merged.body) {
+      const { replyRoute: _drop, ...body } = merged.body;
+      merged = { ...merged, body };
+    }
     return this.o.hub.append(this.sessionKey, {
       ...merged,
       harness: this.adapter.id,
@@ -1132,7 +1156,7 @@ export class Lane {
       if (allowed) {
         // Queued once its admission is written (with `decided`, it may roll back).
         this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition: 'queued', ...pid(input), input } }, { ok: true, disposition: 'queued' }, decided));
-        this.queue.unshift({ input, attempts: 0 });
+        this.queue.unshift({ input, attempts: 0, at: Date.now() });
         await this.interruptTurn(t);
         return { ok: true, disposition: 'queued' };
       }
@@ -1205,8 +1229,13 @@ export class Lane {
     const disposition = idle ? 'new_turn' : 'queued';
     // Queued once its admission is written (with `decided`, it may roll back).
     this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input } }, { ok: true, disposition }, decided));
-    this.queue.push({ input, attempts: 0 });
+    this.queue.push({ input, attempts: 0, at: Date.now() });
     if (idle) await this.pump();
+    else if (this.turn && !this.closed) {
+      // Behind a turn whose machine went away: told and expired like a queue the gate holds (§9.3).
+      const av = this.adapter.availability;
+      if (av && av.state() === 'away') this.waitWhileAway(av);
+    }
     return { ok: true, disposition };
   }
 
@@ -1636,6 +1665,18 @@ export class Lane {
       this.track(t.turnId, inputs, ctx.records);
       try {
         const run = await this.policy.plan({ sessionKey: this.sessionKey, inputs, ...(this.lastRun ? { previous: this.lastRun } : {}) });
+        // The away gate (docs/design/host-executor §9.3): the harness this turn would run on takes
+        // no turn now (its machine is not connected): the batch goes back to the head of the queue
+        // as it was, never opened, started or rejected; the queue starts again when it is ready.
+        const av = (this.o.harnessFor ? this.o.harnessFor(run.harness) : this.o.harness).availability;
+        if (av && av.state() === 'away') {
+          this.turn = undefined;
+          this.queue.unshift(...batch);
+          this.waitWhileAway(av);
+          break;
+        }
+        // Past the gate: a restored queue's "told before" belongs to an away period that is over.
+        this.awayToldBefore = false;
         t.run = run;
         t.harnessProfile = run.profile;
         this.lastRun = run;
@@ -1688,6 +1729,127 @@ export class Lane {
     if (this.o.thinkingHeadline !== null) {
       this.emit({ turnId: t.turnId, durability: 'ephemeral', body: { t: 'headline', text: this.o.thinkingHeadline ?? 'Thinking…' } });
     }
+  }
+
+  /**
+   * The queue waits for an away harness (`HarnessAdapter.availability`): inputs queued longer than
+   * `expireAfterMs` are rejected `executor_away_expired` (with their reply route, IN-1); once in an
+   * away period, not before its `noticeAt`, one `executor_away` notice is recorded, carrying the
+   * reply route of the input at the head (the sender is told once); the lane looks again when the
+   * harness is ready, the next input expires or the notice is due. Also while a turn runs on the
+   * away harness (`enqueue`): the inputs queued behind it get the same notice and deadline.
+   */
+  private waitWhileAway(av: HarnessAvailability): void {
+    if (this.awaitingAvail?.av !== av) {
+      this.stopWaitingAway();
+      const off = av.on((state) => {
+        if (state === 'ready') void this.serial(() => this.pump()).catch(() => undefined);
+      });
+      this.awaitingAvail = { av, off };
+    }
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    const now = Date.now();
+    let wake = Infinity;
+    const ttl = av.expireAfterMs;
+    if (ttl !== undefined) {
+      const expired = this.queue.filter((q) => (q.at ?? now) + ttl <= now);
+      if (expired.length) {
+        this.queue = this.queue.filter((q) => !expired.includes(q));
+        for (const g of byRoute(expired.map((q) => q.input))) {
+          this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AWAY_EXPIRED}: ${av.awayNotice()}`, ...(g.route ? { replyRoute: g.route } : {}) } });
+        }
+      }
+      wake = Math.min(wake, ...this.queue.map((q) => (q.at ?? now) + ttl));
+    }
+    const head = this.queue[0];
+    const since = av.since() ?? 0;
+    if (this.awayToldBefore && this.awayNoticed === undefined) this.awayNoticed = since;
+    this.awayToldBefore = false;
+    if (head && this.awayNoticed !== since) {
+      // A machine expected back soon (the host just started, or is stopping) is not reported offline yet.
+      const due = av.noticeAt?.() ?? 0;
+      if (due <= now) {
+        this.awayNoticed = since;
+        this.emit({ level: 'detail', body: { t: 'notice', code: 'executor_away', message: av.awayNotice(), ...(head.input.replyRoute ? { replyRoute: head.input.replyRoute } : {}) } });
+      } else wake = Math.min(wake, due);
+    }
+    if (Number.isFinite(wake)) {
+      this.expiryTimer = setTimeout(() => void this.serial(() => this.recheckAway()).catch(() => undefined), Math.min(Math.max(0, wake - now) + 1, 2 ** 31 - 1));
+      this.expiryTimer.unref?.();
+    }
+  }
+
+  /** A deadline of `waitWhileAway` passed: with a turn running the queue cannot move, so only look again. */
+  private async recheckAway(): Promise<void> {
+    if (this.closed) return;
+    if (!this.turn) return this.pump();
+    const av = this.awaitingAvail?.av;
+    if (av && av.state() === 'away' && this.queue.length) this.waitWhileAway(av);
+  }
+
+  private stopWaitingAway(): void {
+    this.awaitingAvail?.off();
+    this.awaitingAvail = undefined;
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+  }
+
+  /** The adapter the queue would run on decides, as the next host's gateway does (`snapshot.harness`). */
+  private keepsQueue(): boolean {
+    return this.adapter.keepsQueue === true;
+  }
+
+  /**
+   * Rebuild the queue an earlier host left in the log (`HarnessAdapter.keepsQueue`, docs/design/
+   * host-executor §9.4): every input the snapshot shows queued (admitted, never started, consumed,
+   * rejected or cancelled), except the inputs of the turn the log shows open (that turn settles
+   * them), from the record its first admission carries, in admission order, ahead of anything
+   * queued since. Its attempt count is the number of its re-admissions (`input.admitted` queued,
+   * IN-2), so an input that was already requeued is not run a third time; its age counts from its
+   * first admission. An id whose record the log lacks is rejected `host_restarted` (IN-1). Once
+   * per lane; then the queue runs (or waits while the harness is away).
+   */
+  restoreQueued(): Promise<string[]> {
+    return this.serial(async () => {
+      if (this.restored || this.closed) return [];
+      this.restored = true;
+      const snap = this.o.hub.snapshot(this.sessionKey);
+      const held = new Set([...this.queue.map((q) => q.input.inputId), ...(this.turn?.inputs.map((i) => i.inputId) ?? []), ...(snap.turn?.inputIds ?? [])]);
+      const ids = snap.queued.filter((id) => !held.has(id));
+      if (!ids.length) return [];
+      const want = new Set(ids);
+      const first = new Map<string, { input?: InputRecord; at: number; seq: number; admissions: number }>();
+      let told = false;
+      for (const e of this.o.hub.log.read(this.sessionKey, 0)) {
+        const b = e.body;
+        if (b.t === 'notice' && b.code === 'executor_away') told = true;
+        else if (b.t === 'turn.started' || b.t === 'turn.adopted') told = false;
+        if (b.t !== 'input.admitted' || !want.has(b.inputId) || (b.disposition !== 'queued' && b.disposition !== 'new_turn')) continue;
+        const f = first.get(b.inputId);
+        if (!f) first.set(b.inputId, { ...(b.input ? { input: b.input } : {}), at: e.ts, seq: e.seq, admissions: 1 });
+        else {
+          f.admissions++;
+          if (!f.input && b.input) f.input = b.input;
+        }
+      }
+      const restored: Queued[] = [];
+      const lost: string[] = [];
+      // In order of first admission: the snapshot lists a requeued input after the inputs queued behind
+      // it (its re-admission comes later), where the previous lane had put it back at the head.
+      const order = (id: string) => first.get(id)?.seq ?? Number.MAX_SAFE_INTEGER;
+      for (const id of [...ids].sort((a, b) => order(a) - order(b))) {
+        const f = first.get(id);
+        if (f?.input) restored.push({ input: f.input, attempts: f.admissions - 1, at: f.at });
+        else lost.push(id);
+      }
+      if (lost.length) this.emit({ body: { t: 'input.rejected', inputIds: lost, reason: HOST_RESTARTED } });
+      // The previous host told the senders already: no second notice for the same outage.
+      this.awayToldBefore = told;
+      this.queue.unshift(...restored);
+      if (restored.length) await this.pump();
+      return restored.map((q) => q.input.inputId);
+    });
   }
 
   private notifyIdle(): void {
@@ -1979,7 +2141,7 @@ export class Lane {
     const rejected: string[] = [];
     for (const i of unconsumed) {
       const attempts = t.attempts.get(i.inputId) ?? 0;
-      if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1 });
+      if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: Date.now() });
       else rejected.push(i.inputId);
     }
     // Adopted from an earlier host: no records to requeue, and an earlier process may already have
@@ -2217,6 +2379,8 @@ export const STALL_REQUEUE_CODE = 'idle_timeout';
 export const LANE_CLOSED = 'lane_closed';
 /** `input.rejected` reason: an earlier host process left the input unsettled (a crash, or its turn was never adopted). */
 export const HOST_RESTARTED = 'host_restarted';
+/** `input.rejected` reason prefix: the input waited for an away harness longer than it may (`HarnessAvailability.expireAfterMs`). */
+export const AWAY_EXPIRED = 'executor_away_expired';
 
 /** Records grouped by reply route, in order of first appearance. */
 function byRoute(inputs: InputRecord[]): { route: ReplyRoute | null; ids: string[] }[] {
@@ -2255,8 +2419,10 @@ function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: str
 /**
  * Inputs an earlier host process admitted and never started, consumed, rejected or
  * cancelled (`snapshot.queued`): it stopped without settling them (a crash; a clean stop
- * rejects its queue). Their records are not in the log, so they cannot be replayed:
- * records `input.rejected host_restarted` for them. Inputs of the turn the log shows open
+ * rejects its queue). Their records are in the log (`input.admitted.input`), but rerunning them
+ * on a new host is a choice only an adapter that keeps its queue makes (`HarnessAdapter.keepsQueue`,
+ * `Lane.restoreQueued`; the caller skips those sessions): for every other session this records
+ * `input.rejected host_restarted` for them (RS-6). Inputs of the turn the log shows open
  * are left to that turn (adopted, or settled by the next lane). Call once per process,
  * before any lane of the session exists (a lane closing in this process settles its own).
  * Returns the ids rejected.

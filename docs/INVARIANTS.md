@@ -789,7 +789,8 @@
 
 - **承诺**：开轮失败时本轮输入 `input.rejected start_failed: …`，context 留给下一轮。
 - **实现**：`lane.ts` `pump`（`input.rejected start_failed: …`，带本批的 `replyRoute`）；`compositor.ts` `notifyRejected` / `rejectionNotice`（在路由上回"the agent could not start"，不带错误细节）。
-- **测试**：`lane.test.ts` "opens the adapter the turn names, attributes events to it, and switches generations when the plan changes it #FC-2"（断言 `start_failed: no harness nope`）；`context.test.ts` "a turn that fails to start leaves the context pending for the next one #IN-1 #IN-6 #FC-2"；`e2e.test.ts` "start_failed is visible: the sender gets a notice instead of silence (no detail from the error) #FC-2 #IN-1"、"a rejection without a route (its turn's card tells the story, or the route is unknown) sends nothing #FC-2 #IN-1"。
+- **测试**：`lane.test.ts` "opens the adapter the turn names, attributes events to it, and switches generations when the plan changes it #FC-2"（断言 `start_failed: no harness nope`）；`context.test.ts` "a turn that fails to start leaves the context pending for the next one #IN-1 #IN-6 #FC-2"；`e2e.test.ts` "start_failed is visible: the sender gets a notice instead of silence (no detail from the error) #FC-2 #IN-1"、"a rejection without a route (its turn's card tells the story, or the route is unknown) sends nothing #FC-2 #IN-1"、"an executor_away notice with a route tells that sender once; one without a route sends nothing #FC-2"、"only the session layer's executor_away notice is sent to a route: another code, or a harness's (src), sends nothing #FC-2"；`away-queue.test.ts` "a harness notice never carries a reply route: the lane drops it (only the session layer addresses one)"；`packages/session/test/away-queue.test.ts` 离开闸门的几条（见 HX-9）。
+- **修订（2026-12-05，执行端离开，设计 host-executor §9.3）**：harness 声明 `HarnessAdapter.availability` 且这一轮要用的 harness 答 `away`（它的机器没连着）时，不算"起不来"：不开会话、不开轮、不记 `start_failed`，这批输入原样回到队列头；每个离开期记一条 `notice{code: executor_away}`，带队列头那条输入的 `replyRoute`，渲染器在那个路由上告诉发送者一次（只认会话层写的这一种：harness 的 notice 带的路由由 lane 去掉，渲染器也只对 `executor_away` 且不带 `src` 的发送；harness 给的 `noticeAt` 之前不记）；就绪（`on` 报 `ready`）后照常开轮。排队超过 `expireAfterMs`（远程实例 7 天）的记 `input.rejected executor_away_expired: …`，带路由。没有 `availability` 的 harness 不变。实现：`lane.ts` `pump`、`waitWhileAway`；`compositor.ts` `notifySender`。
 - **状态**：有测试。
 
 ### FC-3 没有可用的交互 agent 时明确拒绝
@@ -911,6 +912,7 @@
 - **测试**：`packages/daemon/test/stop-inputs.test.ts` 两条（见 IN-1）；`lane.test.ts` "detach rejects the inputs queued behind the running turn … #IN-1 #RS-6"、"crash leftovers: … #IN-1 #RS-6"；`e2e.test.ts` "stop with queued inputs: … #IN-1 #RS-6"。
 - **状态**：有测试。
 - **与原则不符**：原则 5"不丢对话"仍只做到"不静默丢"：发送者要自己重发。
+- **修订（2026-12-05，只对远程钉住的会话，设计 host-executor §9.4、§14 Q2）**：harness 声明 `HarnessAdapter.keepsQueue`（`remote` 实例：输入在宿主队列里等另一台机器）的会话，排队的输入跨宿主重启保留：`detach` 时不拒（`rejectQueue` 跳过），崩溃后启动时 `settleLeftoverInputs` 跳过这些会话，由网关在接管之后调 `Lane.restoreQueued` 从日志重建队列（第一次 `input.admitted` 带的记录，按接纳顺序；尝试次数 = 重新接纳的次数，IN-2 不因重启多跑一次；记录缺失的记 `host_restarted`）。上一进程已经告诉过发送者的同一次离开不再告诉第二次。本地会话（没有 `keepsQueue`）照旧。实现：`lane.ts` `rejectQueue`、`restoreQueued`；`gateway.ts` `settleLeftoverInputs`、`adoptRunningTurns`、`keepsQueue`、`WrappedHarness.keepsQueue`。测试：见 HX-9；`away-queue.test.ts` "without keepsQueue, detach rejects the queue and the next host settles leftovers as before #RS-6"。
 
 ### RS-7 不跨重启的状态（按设计或已知）
 
@@ -1141,7 +1143,7 @@
 
 ## 12a. 执行端（HX）
 
-会话宿主在一台机器上，harness 由另一台机器上的执行端 `aio-exec` 跑（`docs/design/host-executor`）。第一增量（§12.3 (1)）只有出站连接、`open` / `startTurn` / `interrupt` / `close` 四个命令；离开时的闸门、宿主重启接管、审批卡片、吊销、TLS 与 journal 压缩在后面的增量。
+会话宿主在一台机器上，harness 由另一台机器上的执行端 `aio-exec` 跑（`docs/design/host-executor`）。第一增量（§12.3 (1)）只有出站连接、`open` / `startTurn` / `interrupt` / `close` 四个命令；第二步的一部分（2026-12-05）：离开时的闸门、排队输入跨宿主重启、宿主重启接管在跑的轮次（HX-9），审批卡片与吊销（HX-10）。re-join 关旧链路、TLS、直连、journal 压缩与其余在后面的增量。
 
 ### HX-1 链路的机器就是 token 的机器；宿主只存哈希
 
@@ -1149,7 +1151,7 @@
 - **实现**：`harness/remote/src/enroll.ts` `authenticate`、`joinOnce`；`harness/remote/src/listener.ts`（升级只回裸状态码）；`harness/remote/src/ids.ts` `sameHash`；`packages/protocol/src/exec-wire.ts` `parseExecMachineToken`、`parseExecBearer`；`packages/executor/src/join.ts`（token 0600，先写 token 再删 nonce）。
 - **测试**：标签 `#HX-1`；`harness/remote/test/enroll.local.test.ts` "refuses a malformed, unknown or wrong token with 401 and a revoked machine with 403, changing nothing"、"a lost token answer: the re-poll gets fresh tokens and the lost one is refused"；`packages/executor/test/two-process.e2e.test.ts` "invite, join, approve: the executor connects with its token and runs a turn"。
 - **状态**：有测试。
-- **注意**：明文 ws 上 token 可被同网段窃听（取舍：内网可用优先，设计 §4.2）；re-join 时关掉旧 token 的链路、吊销在 §12.3 (3)。
+- **注意**：明文 ws 上 token 可被同网段窃听（取舍：内网可用优先，设计 §4.2）；吊销见 HX-10；re-join 时关掉旧 token 的链路在 §12.3 (3)。
 
 ### HX-2 打开参数由执行端按自己的配置构建
 
@@ -1199,7 +1201,22 @@
 - **承诺**：`dispatch: 'durable'` 的 harness，`turn.started` 与派发的 outbox 行在同一个事务提交；提交之后开轮失败，这一轮记 `failed{start_failed, retryable}`；执行端的 harness 中途退出，轮次记 `ambiguous harness_closed`，下一轮重建 harness，不会一直 `busy`；执行端拒绝的记 `failed`，结果不明的记 `ambiguous`。
 - **实现**：`packages/session/src/lane.ts` `dispatchDurably`；`packages/kernel/src/gateway.ts` `WrappedHarness.dispatch`；`harness/remote/src/session.ts` `prepareTurn`；`harness/remote/src/host.ts` `answer`、`lose`；`packages/executor/src/bindings.ts` `onClosed`、`closeLive`。
 - **测试**：标签 `#HX-8`；`packages/session/test/durable-dispatch.test.ts` "writes turn.started and the dispatch in one transaction, then runs the turn to its end"、"a start that fails after turn.started committed ends the turn failed{start_failed, retryable}; requeued once, then rejected"；`packages/executor/test/run.local.test.ts` "a harness that exits mid-turn ends that turn ambiguous harness_closed; the next turn rebuilds it and runs, not busy"。
-- **状态**：部分覆盖（机器离开时的闸门与过期（IN-1 的离开过期）在 §12.3 (2)：现在离线机器上的轮次等它回来）。
+- **状态**：部分覆盖（离开时的闸门与过期见 HX-9；在跑的轮次在离开时不设期限，只有人停它时才结果不明，设计 §8.1）。
+
+### HX-9 离开的机器：输入在宿主队列里等，跨宿主重启不丢、不重跑
+
+- **承诺**：会话的机器没连着时，新输入留在宿主的队列里（不开会话、不派发、不拒绝），每个离开期记一条 `executor_away` notice 并在第一条排队输入的路由上告诉发送者一次（不早于执行端重新拨号的机会：宿主启动后 90 秒、链路断开后 10 秒；宿主正在停止时不告诉）；排在一轮之后、那一轮的机器离开了的输入同样告诉、同样计时；排队 7 天还没跑的记 `input.rejected executor_away_expired`（带路由）；机器回来（SYNC 完成）就照常开轮。只有会话层写的 `executor_away` notice 会发给路由：harness 或执行端发来的 notice 带的路由一律丢掉。宿主重启（优雅停止或崩溃）时这些输入留在日志里，下一进程按记录与尝试次数重建队列（按第一次接纳的顺序，重新排回队首的输入仍在队首），机器回来后每条只跑一次。宿主重启时机器上还在跑的、派发行没结算的轮次由重启后的宿主接管（`turn.adopted`，先于机器重放的任何事件），在机器上跑完，不重跑、不记 `host_restarted`。优雅停止不向机器发任何命令（不关、不打断）。
+- **实现**：`packages/protocol/src/harness.ts` `HarnessAdapter.availability`、`HarnessAvailability`、`keepsQueue`；`packages/protocol/src/events.ts` `notice.code executor_away`、`notice.replyRoute`；`packages/session/src/lane.ts` `pump`、`waitWhileAway`、`restoreQueued`、`rejectQueue`；`packages/session/src/compositor.ts` `notifySender`；`packages/kernel/src/gateway.ts` `settleLeftoverInputs`、`adoptRunningTurns`、`restoreQueued`、`WrappedHarness.availability` / `keepsQueue`；`harness/remote/src/session.ts` `RemoteHarness.availability`、`serving`、`adopts`、`keepsQueue`、`detach`、`open`；`packages/protocol/src/harness-module.ts` `HarnessKernel.moduleOn`（`packages/kernel/src/gateway.ts` `harnessKernel`、`modules.ts` `ModuleHost.isOn`）；`harness/remote/src/host.ts` `awaySince`、`awayNoticeAt`、`watch`、`becameLive`、`unregister`、`adoptOpenTurn`；`harness/remote/src/link.ts`（SYNC 后 `becameLive`）；`harness/remote/src/filter.ts`（执行端 notice 的 `replyRoute` 去掉）；`lane.ts` `emitHarness`（harness notice 的 `replyRoute` 去掉）。
+- **测试**：标签 `#HX-9`；`packages/session/test/away-queue.test.ts` "keeps input queued while away: no open, no start, one notice to the first sender; runs it when ready"、"a new away period gets its own notice; inputs queued in the same period do not"、"an input that waits longer than expireAfterMs is rejected executor_away_expired with its route"、"detach keeps the queue in the log; the next lane takes it back, told once, and runs each input once"、"after a crash (no detach) the queue comes back too, with its attempt counts: a requeued input is not run a third time"、"holds the queue but tells no one before noticeAt; never while it is Infinity (the host stops)"、"input queued behind a turn whose harness went away is told once and expires like the gated queue"、"a requeued input comes back at the head, as the lane had it, not after the inputs queued behind it"、"a queue taken back while the harness is ready forgets the earlier notice: the next away period is told"；`harness/remote/test/away.local.test.ts` "is away until its machine is live, says so when that changes, and keeps its queue across a restart"、"tells a sender only after the machine had its chance to dial again, and never while the host stops"、"a daemon that does not serve executors never waits: ready, and the open says why"、"after a host restart adopts the turn the log shows running there (once), before anything the machine replays"；两个进程：`packages/executor/test/host-restart.e2e.test.ts` "an input sent while the machine is away waits, survives a host graceful stop, and runs exactly once when the machine is back"、"an input sent while the machine is away waits, survives a host crash, and runs exactly once when the machine is back"、"§13 case 4: the host killed while a turn runs on the machine adopts it after the restart; it completes there, never rerun"。
+- **状态**：有测试。
+- **注意**：`whenAway.notify`（`once` 之外的 `never` / `each`）与 `expireAfter` 的配置还没有，用默认（告诉一次、7 天）。只有配置了 `executors` 一节的守护进程才等离开的机器；去掉这一节后，`remote` 会话照旧在开会话时被拒（"不服务执行端"），输入带路由拒掉。
+
+### HX-10 审批一触即可；吊销立即生效
+
+- **承诺**：一台机器加入并等批准时，宿主在主人自己的聊天（`ownerRoute`）上发一张卡片（Approve / Reject），每次等待一张（`operationId` 去重，跨重启也一次）；只有主人的点击算数，而且只对卡片上那一次加入有效（旧卡片批不了后来的加入）；控制台有同样的按钮（`GET /api/executors`、`POST /api/executors/:machine/approve|reject|revoke`）；CLI `aio executor approve|reject|revoke` 仍是不需要通道或控制台的路径，三条路调同一个命令，卡片随后显示结果。`aio executor revoke <machine>`：删 token、标记吊销、让没用完的邀请链接过期，立即以 4403 关它的在线链路；已派出的轮次记 `ambiguous executor_revoked`（可能跑过，不重跑），没派出的记 `failed machine_revoked`；它的会话下一次开轮被拒 `machine_revoked`，排队输入带路由拒掉（IN-1）；之后的升级答 403。
+- **实现**：`harness/remote/src/feature.ts` `ApproveCards`、`executorsInstance`（`hooks.onAction`，前缀 `executors:`）、`consoleRoutes`；`harness/remote/src/enroll.ts` `revoke`、`waitingJoin`、`onWaiting`；`harness/remote/src/host.ts` `revoke`；内核为功能模块提供管理路由：`packages/kernel/src/modules.ts`（`admin` 只许 routes 与 schemas）、`ModuleHost.adminContributions`，`packages/kernel/src/gateway.ts` `mountAdmin`，`packages/protocol/src/admin-module.ts` `AdminContext.kernel`。
+- **测试**：标签 `#HX-10`；`harness/remote/test/feature.local.test.ts` "a waiting join sends the owner an approve card; an owner tap approves it, other taps and old cards do not; the console has the same buttons"；`harness/remote/test/away.local.test.ts` "revoke closes the live link (4403), refuses its token, ends the sent turn ambiguous and wakes the queues"；`packages/daemon/test/console-modules.test.ts` "are served after the channel types' and harness kinds', with the same auth; each handler gets the module's own kernel context"。
+- **状态**：有测试（卡片在真实飞书上的渲染没有自动测试；按钮是通用的 `RenderedMessage.actions`）。
 
 ---
 

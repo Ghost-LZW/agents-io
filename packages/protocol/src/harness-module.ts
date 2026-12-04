@@ -92,6 +92,12 @@ export interface HarnessKernel {
   readonly db: KernelDatabase;
   /** A session's durable log events with `seq > fromSeq` (default 0), oldest first. */
   events(sessionKey: string, fromSeq?: number): SessionEvent[];
+  /**
+   * Whether the feature module `id` is on in this daemon's config (set up, whether or not it has
+   * started or is stopping): a kind whose instances need a companion module (`remote` needs
+   * `executors`) tells "not configured" from "not started yet". Absent: not known (an embedder's kernel).
+   */
+  moduleOn?(id: string): boolean;
 }
 
 /**

@@ -29,6 +29,7 @@ import {
   type EffectExplanation,
   type Evidence,
   type HarnessAdapter,
+  type HarnessAvailability,
   type HarnessCaps,
   type HarnessEvent,
   type HarnessOpenArgs,
@@ -150,7 +151,7 @@ import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-lo
 import { descriptorAdmin } from './module-channel.js';
 import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, configTable, consoleSettings, resolveModules, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
-import { adminContributions } from './admin-contributions.js';
+import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
 import type { ChannelRegistry, DefaultEvidence } from './channel-registry.js';
 import type { HarnessRegistry } from './harness-registry.js';
@@ -1351,6 +1352,18 @@ export class Gateway {
       if (mounted) this.adminMounts.push({ who: `${contribution.owner} ${contribution.name}`, ...(mounted.close ? { close: () => mounted.close!() } : {}) });
       for (const route of admin.routes ?? []) routes.push({ route, ctx });
     }
+    // The feature modules that are on (`ModuleManifest.admin`: routes only), claimed against the
+    // others; each handler gets the module's own kernel context, so it acts on the running module.
+    const features = this.modules.adminContributions();
+    if (features.length) {
+      const claims = new AdminClaims();
+      for (const c of contributions) claims.claim(c, c.admin);
+      for (const f of features) {
+        claims.claim({ owner: 'feature module', name: f.id }, f.admin);
+        const ctx: AdminContext = { console: {}, dir, log: (level, msg, data) => this.log(level, msg, data), env: this.o.consoleEnv ?? process.env, kernel: f.kernel };
+        for (const route of f.admin.routes ?? []) routes.push({ route, ctx });
+      }
+    }
     return routes;
   }
 
@@ -1733,6 +1746,7 @@ export class Gateway {
         return gw.records.db;
       },
       events: (key, fromSeq) => gw.hub.log.read(key, fromSeq ?? 0),
+      moduleOn: (id) => gw.modules.isOn(id),
     };
   }
 
@@ -1835,6 +1849,13 @@ export class Gateway {
   private adopts(harnessId: string | undefined): boolean {
     const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
     return a?.adopts === true;
+  }
+
+  /** Whether inputs queued on this instance survive a restart (`HarnessAdapter.keepsQueue`; docs/design/host-executor §9.4). */
+  private keepsQueue(harnessId: string | undefined): boolean {
+    if (!harnessId) return false;
+    const a = this.declared(harnessId) ?? this.declaredUnavailable(harnessId);
+    return a?.keepsQueue === true;
   }
 
   /**
@@ -4270,6 +4291,8 @@ ${a.summary}` }],
   private settleLeftoverInputs(): void {
     for (const key of this.hub.log.sessions()) {
       if (key.startsWith('run:')) continue;
+      // An adapter that keeps its queue (a harness on another machine, §9.4): its lane rebuilds it (`adoptRunningTurns`).
+      if (this.keepsQueue(this.hub.snapshot(key).harness)) continue;
       const ids = settleLeftoverInputs(this.hub, key);
       if (ids.length) this.log('warn', `${key}: ${ids.length} input(s) a previous process left unsettled rejected (host_restarted)`);
     }
@@ -4289,7 +4312,13 @@ ${a.summary}` }],
     for (const key of this.hub.log.sessions()) {
       if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
       const snap = this.hub.snapshot(key);
-      if (!snap.turn) continue;
+      // Inputs a previous process left queued on an adapter that keeps its queue (§9.4): the lane takes them
+      // back (after the open below adopts or settles the turn the log shows running, when there is one).
+      const restore = this.keepsQueue(snap.harness) && snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
+      if (!snap.turn) {
+        if (restore) await this.restoreQueued(key);
+        continue;
+      }
       const reopen = this.adopts(snap.harness);
       try {
         if (reopen) {
@@ -4302,6 +4331,16 @@ ${a.summary}` }],
       } catch (e) {
         this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
       }
+      if (restore) await this.restoreQueued(key);
+    }
+  }
+
+  private async restoreQueued(key: string): Promise<void> {
+    try {
+      const ids = await this.lane(key).restoreQueued();
+      if (ids.length) this.log('info', `${key}: ${ids.length} input(s) a previous process left queued wait again (their harness keeps its queue)`);
+    } catch (e) {
+      this.log('warn', `${key}: could not take back the inputs it had queued: ${(e as Error).message}`);
     }
   }
 
@@ -5591,6 +5630,15 @@ abstract class WrappedHarness {
   /** A wrapper dispatches as what it wraps (`HarnessAdapter.dispatch`): the lane reads it to write `turn.started` with the dispatch. */
   get dispatch(): 'durable' | undefined {
     return this.inner.dispatch;
+  }
+
+  /** The away gate reads through (`HarnessAdapter.availability`). */
+  get availability(): HarnessAvailability | undefined {
+    return this.inner.availability;
+  }
+
+  get keepsQueue(): boolean {
+    return this.inner.keepsQueue === true;
   }
 }
 

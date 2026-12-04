@@ -274,6 +274,8 @@ export function rejectionNotice(reason: string): string {
       return 'This message was not processed: the agent stopped or restarted before it got to it. Please send it again.';
     case 'start_failed':
       return 'This message was not processed: the agent could not start. Try again later, or ask the operator.';
+    case 'executor_away_expired':
+      return 'This message was not processed: the machine the agent runs on stayed offline too long. Please send it again.';
     default:
       return `This message was not processed (${code}).`;
   }
@@ -570,6 +572,12 @@ export class Compositor {
       if (b.replyRoute && this.owns(b.replyRoute)) this.notifyRejected(b, b.replyRoute);
       return;
     }
+    if (b.t === 'notice' && b.code === 'executor_away' && b.replyRoute && e.turnId === undefined && e.src === undefined) {
+      // A notice for the sender too (`executor_away`: their message waits for an away machine). Only
+      // the session layer writes it; a harness's notice never carries a route (the lane drops it).
+      if (this.owns(b.replyRoute)) this.notifySender(e.seq, b.message, b.replyRoute);
+      return;
+    }
     const turnId = e.turnId ?? (b.t === 'turn.completed' ? b.turnId : undefined);
     if (!turnId) return;
     for (const r of this.routes.values()) {
@@ -637,6 +645,14 @@ export class Compositor {
     const msg: RenderedMessage = { text: rejectionNotice(b.reason) };
     // A system notice, not the agent's words: no `as` (an echo must not read as agent output).
     const op = { operationId: `${this.o.sessionKey}:rejected:${b.inputIds[0] ?? ''}:${routeKey(route)}`, sessionKey: this.o.sessionKey, route, msg, kind: 'notice' as const, exitChecked: true };
+    this.notices = this.notices.then(async () => {
+      await this.o.outbox.send(this.o.adapter, op);
+    }).catch((err) => this.o.onError?.(err));
+  }
+
+  /** A session notice meant for a sender (`notice.replyRoute`): one short message on their route, once per event, via the outbox. */
+  private notifySender(seq: number, text: string, route: ReplyRoute): void {
+    const op = { operationId: `${this.o.sessionKey}:notice:${seq}:${routeKey(route)}`, sessionKey: this.o.sessionKey, route, msg: { text } satisfies RenderedMessage, kind: 'notice' as const, exitChecked: true };
     this.notices = this.notices.then(async () => {
       await this.o.outbox.send(this.o.adapter, op);
     }).catch((err) => this.o.onError?.(err));

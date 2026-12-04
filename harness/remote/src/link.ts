@@ -96,6 +96,8 @@ export class HostLink implements LinkHandle {
         if (!this.host.sync(this, f)) return;
         this.live = true;
         this.host.pump();
+        // Queues that waited for the machine start again (the away gate, §9.3).
+        this.host.becameLive(this);
         return;
       }
       case 'ev':
