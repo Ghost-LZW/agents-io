@@ -27,6 +27,18 @@ export interface ChannelRegistryOptions {
    * `type` names it in messages.
    */
   admins?: readonly ChannelAdminContribution[];
+  /**
+   * Per registered type, an entry the config gets when its `channels` names none of that type
+   * (`{ type, account }`, every other key at its default), appended after the written entries by
+   * `resolveConfig` (CF-4): a type that runs idle on every deployment and is turned on from a chat
+   * or the CLI, where no config entry can be written (the agent mailbox, `bundle.ts`: `mailbox:
+   * { account: "me" }`). The composition root's choice, never a module's claim. A written entry of
+   * the type replaces it; a config resolved without channels (`channels: false`) gets none, and
+   * neither does a tenant not trusted like the operator for a type that is not `tenantSafe` (TN-3).
+   * The gateway builds an implicit entry through its type's `create` only, never an embedder's
+   * `GatewayOptions.channelAdapter` (`isImplicitChannel`).
+   */
+  implicit?: Readonly<Record<string, { account: string }>>;
 }
 
 /** A resolved `channels[]` entry, as far as the registry reads it. */
@@ -118,6 +130,10 @@ export class ChannelRegistry {
       if (ev !== 'caps' && ev !== 'ungranted') throw new Error(`defaultEvidence: channel type ${JSON.stringify(type)}: ${JSON.stringify(ev)} is neither "caps" nor "ungranted"`);
       this.evidence.set(type, ev);
     }
+    for (const [type, e] of Object.entries(o.implicit ?? {})) {
+      if (!this.byType.has(type)) throw new Error(`implicit: channel type ${JSON.stringify(type)} is not registered`);
+      if (!isObject(e) || typeof e.account !== 'string' || !e.account) throw new Error(`implicit: channel type ${JSON.stringify(type)}: needs a non-empty account`);
+    }
     this.reservedIds = Object.freeze([...ids.keys(), ...CORE_CHANNEL_IDS]);
     this.adminContributions = Object.freeze(this.admins);
   }
@@ -156,6 +172,12 @@ export class ChannelRegistry {
 
   get types(): string[] {
     return [...this.byType.keys()];
+  }
+
+  /** The implicit entries (`ChannelRegistryOptions.implicit`), in registration order of their types. */
+  implicitEntries(): { type: string; account: string }[] {
+    const im = this.options.implicit ?? {};
+    return this.types.filter((t) => Object.hasOwn(im, t)).map((type) => ({ type, account: im[type]!.account }));
   }
 
   /** What an entry of `type` gives without its own `evidence` grant (`ChannelRegistryOptions.defaultEvidence`). */

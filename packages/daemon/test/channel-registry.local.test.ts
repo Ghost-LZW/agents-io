@@ -57,9 +57,11 @@ const message = (f: () => unknown) => {
 
 describe('channel registry', () => {
   it('the built-in registry includes all built-in channel types; its ids and the daemon\'s are reserved; ConfigFile is its schema', () => {
-    expect(builtinChannels.types).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'bridge', 'module']);
+    expect(builtinChannels.types).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'bridge', 'module', 'mailbox']);
     expect(CORE_CHANNEL_IDS).toEqual(['local', 'agent']);
-    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'local', 'agent']);
+    expect(builtinChannels.reservedIds).toEqual(['lark-bot', 'mail', 'http-webhook', 'provider', 'persona', 'mailbox', 'local', 'agent']);
+    // The agent mailbox runs idle on every deployment whose config writes no mailbox entry (CF-4).
+    expect(builtinChannels.implicitEntries()).toEqual([{ type: 'mailbox', account: 'me' }]);
     expect(RESERVED_CHANNEL_IDS).toBe(builtinChannels.reservedIds);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
     expect(configFileSchema(builtinHarnesses, builtinChannels)).toBe(ConfigFile);

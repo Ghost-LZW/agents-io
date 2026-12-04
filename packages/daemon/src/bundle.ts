@@ -2,6 +2,7 @@ import { httpWebhookChannelModule, type HttpWebhookChannelEntry, type HttpWebhoo
 import { bridgeChannelModule, type BridgeChannelEntry } from '@agents-io/channel-jsonl-bridge';
 import { larkBotChannelModule, type LarkBotChannelEntry, type LarkBotChannelSettings } from '@agents-io/channel-lark-bot';
 import { mailChannelModule, type MailChannelEntry } from '@agents-io/channel-mail';
+import { mailboxChannelModule, mailboxModule, type MailboxChannelEntry, type MailboxSettings } from '@agents-io/channel-mailbox';
 import { personaChannelModule, type PersonaChannelEntry, type PersonaChannelSettings } from '@agents-io/channel-persona';
 import { providerChannelModule, type ProviderChannelEntry } from '@agents-io/channel-provider';
 import { acpHarnessModule } from '@agents-io/harness-acp';
@@ -52,16 +53,22 @@ export const builtinHarnesses = new HarnessRegistry([claudeCodeHarnessModule, co
  * provider's or persona's peer is external or user-configured code, so only `device_only`
  * (channel-stamping E3). This trust is given here, by the composition root, not by the modules.
  * What a type adds to the console is its own (`ChannelModule.admin`: lark-bot's bot provisioning),
- * mounted by the gateway for the types its registry has.
+ * mounted by the gateway for the types its registry has. The agent mailbox (`mailbox`, last) gives
+ * its caps too (every letter came with a pal's token: `platform_signed`; its senders are all agents,
+ * `agentSenders`), and runs on every deployment with the implicit entry `{ type: "mailbox", account:
+ * "me" }` when the config writes none (`implicit`, docs/design/agent-mailbox §9.4): idle, no port
+ * open, until the owner's first `aio mail invite` or `aio mail join` turns it on.
  */
 export const builtinChannels = new ChannelRegistry(
-  [larkBotChannelModule, mailChannelModule, httpWebhookChannelModule, providerChannelModule, personaChannelModule, bridgeChannelModule, moduleChannelModule],
+  [larkBotChannelModule, mailChannelModule, httpWebhookChannelModule, providerChannelModule, personaChannelModule, bridgeChannelModule, moduleChannelModule, mailboxChannelModule],
   {
     defaultEvidence: {
       [larkBotChannelModule.type]: 'caps',
       [mailChannelModule.type]: 'caps',
       [httpWebhookChannelModule.type]: 'caps',
+      [mailboxChannelModule.type]: 'caps',
     },
+    implicit: { [mailboxChannelModule.type]: { account: 'me' } },
   },
 );
 
@@ -87,6 +94,9 @@ export const builtinChannels = new ChannelRegistry(
  * reach a session through `aio acp`, the command it adds to the CLI) and the AG-UI endpoint (`agUi`;
  * web UIs, over HTTP and SSE). Then the executors (`executors`, off unless its section is in the
  * file): the listener remote harnesses' machines connect to, their enrollment and `aio executor`.
+ * Then the agent mailbox (`mailbox`, no section: its settings are the `mailbox` channel entry's,
+ * implicit unless written): it places letters, picks the one reply at the end of a letter's turn and
+ * serves `aio mail` (docs/design/agent-mailbox).
  * The external MCP endpoint (off unless its
  * section `externalMcp` is in the file) is the
  * last: it starts after everything else and stops first, so no external write comes in while the
@@ -96,7 +106,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModule, mailboxModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -150,6 +160,9 @@ export { nativeDispatchModule, type NativeDispatchConfig, type NativeDispatchSec
 /** The Persona runtime module (`personaRuntime`: exposes agents-io sessions on Persona's `runtime.sock`). */
 export { personaRuntimeModule, type PersonaRuntimeConfig, type PersonaRuntimeSection };
 
+/** The agent mailbox: its channel type and feature module (`aio mail`), and an entry's keys. */
+export { mailboxChannelModule, mailboxModule, type MailboxChannelEntry, type MailboxSettings } from '@agents-io/channel-mailbox';
+
 /** The executors' section and settings (`executors`: the listener for remote harnesses' machines, `aio executor`). */
 export { executorsModule, remoteHarnessModule, type ExecutorsConfig, type ExecutorsSection } from '@agents-io/harness-remote';
 
@@ -164,7 +177,8 @@ export type BuiltinChannelEntry =
   | ProviderChannelEntry
   | PersonaChannelEntry
   | BridgeChannelEntry
-  | ModuleChannelEntry;
+  | ModuleChannelEntry
+  | MailboxChannelEntry;
 
 /** A built-in channel type's own keys, resolved (`ResolvedChannel` adds the keys every entry has and `account`). */
 export type BuiltinChannelSettings =
@@ -174,7 +188,8 @@ export type BuiltinChannelSettings =
   | ProviderChannelEntry
   | PersonaChannelSettings
   | BridgeChannelEntry
-  | ModuleChannelSettings;
+  | ModuleChannelSettings
+  | MailboxSettings;
 
 /** Deprecated, kept for one release: moved to `@agents-io/channel-lark-bot`. */
 export type { LarkChannelConfig } from '@agents-io/channel-lark-bot';

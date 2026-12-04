@@ -150,7 +150,7 @@ import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, schedu
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
-import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
+import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
@@ -1207,11 +1207,12 @@ export class Gateway {
       },
       ownerRoute: () => gw().ownerRoute(),
       redispatch: async (item, o) => {
-        const r = await gw().ingress.redispatch(item, { by: o.by, ...(o.session !== undefined ? { session: o.session } : {}), ...(o.agent !== undefined ? { agent: o.agent } : {}) });
+        const r = await gw().ingress.redispatch(item, { by: o.by, ...(o.session !== undefined ? { session: o.session } : {}), ...(o.agent !== undefined ? { agent: o.agent } : {}), ...(o.on !== undefined ? { on: o.on } : {}) });
         if (!r.ok) return { ok: false, code: r.code, message: r.message };
         if (r.outcome.result?.ok === false) return { ok: false, code: 'refused', message: r.outcome.result.reason };
         return { ok: true, sessionKey: r.delivery.sessionKey, inputId: r.inputId };
       },
+      causeOf: (key, turnId) => gw().turnCause(key, turnId),
       explain: (id, chain) => gw().explain(id, chain),
       hostConnected: () => gw().router.hostConnected,
       hostAnswers: (hook) => gw().host.answers(hook as CalloutHook),
@@ -2706,6 +2707,14 @@ export class Gateway {
     return { from: { agent, sessionKey: r.sessionKey }, turnId: r.turnId, ...(r.provenance ? { provenance: r.provenance } : {}) };
   }
 
+  /**
+   * `KernelContext.causeOf`: the cause `sendCause` gives a send of the turn, only for a turn the
+   * session's open lane knows (a module never gets a cause made up for an unknown turn id).
+   */
+  turnCause(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined {
+    return this.lanes.get(sessionKey)?.provenance(turnId) ? this.sendCause(sessionKey, turnId) : undefined;
+  }
+
   /** `SendOp.cause` of an agent-authored send: the hop a recipient sees, and the chain as an opaque id. */
   private sendCause(sessionKey: string, turnId: string | undefined): { hop: number; chain: string } | undefined {
     if (turnId === undefined) return undefined;
@@ -3992,7 +4001,8 @@ ${a.summary}` }],
     const defaultEvidence = registry.defaultEvidence(cfg.type);
     // Each hello's id is checked against the running channels (a bridge without `id` learns its id there).
     const acceptId = (id: string) => this.idConflict(id, { owner, account: cfg.account, source: cfg }, this.channels.filter((e) => e !== entry));
-    const own = this.o.channelAdapter?.(cfg);
+    // An implicit entry (CF-4) is the composition root's: built by its type, never by the embedder's channelAdapter.
+    const own = isImplicitChannel(cfg) ? undefined : this.o.channelAdapter?.(cfg);
     let built: CreatedChannel;
     if (own) built = { adapter: own };
     else {
@@ -4050,13 +4060,14 @@ ${a.summary}` }],
    * the evidence it may give — the entry's `evidence` grant (default: what its type was
    * registered with, `ChannelRegistry.defaultEvidence`: caps for lark-bot and mail,
    * `device_only` for bridges and modules; caps for embedded adapters) ∩ the adapter's
-   * current `caps.evidence` (a bridge's change with each hello), plus `none`.
+   * current `caps.evidence` (a bridge's change with each hello), plus `none`; and whether every
+   * sender on it is another party's agent (`caps.agentSenders`, applied after identify: ID-7).
    */
   private emitSource(e: RunningChannel): EmitSource {
     const caps = e.adapter.caps(e.account);
     const grant = e.source?.evidence ?? (e.defaultEvidence === 'caps' ? caps.evidence : UNGRANTED_EVIDENCE);
     const evidence: Evidence[] = [...caps.evidence.filter((x) => grant.includes(x)), 'none'];
-    return { channel: e.adapter.id, account: e.account, evidence, declaresSender: caps.declaresSender };
+    return { channel: e.adapter.id, account: e.account, evidence, declaresSender: caps.declaresSender, ...(caps.agentSenders === true ? { agentSenders: true } : {}) };
   }
 
   /** Warn about an `evidence` grant the adapter cannot give (it is only intersected with caps). */

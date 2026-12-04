@@ -32,6 +32,7 @@
     "channel/http-webhook": { "role": "module", "may": ["packages/protocol"] },
     "channel/lark-bot": { "role": "module", "may": ["packages/protocol"] },
     "channel/mail": { "role": "module", "may": ["packages/protocol"] },
+    "channel/mailbox": { "role": "module", "may": ["packages/protocol"] },
     "channel/persona": { "role": "module", "may": ["packages/protocol"] },
     "channel/provider": { "role": "module", "may": ["packages/protocol"] },
     "channel/jsonl-bridge": { "role": "module", "may": ["packages/protocol"] },

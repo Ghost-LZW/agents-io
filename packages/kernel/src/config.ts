@@ -310,7 +310,9 @@ const AgentEntry = Type.Object(
     /**
      * Mount the host MCP output tools for this agent (default: top-level `outputTools`,
      * itself off by default: principle 2, decision 13). This is the per-agent switch:
-     * `true` mounts every tool, a list of tool names only those (`[]` is `false`).
+     * `true` mounts every tool, a list of tool names only those (`[]` is `false`). Unset, the
+     * agent also gets the default-on tools of the modules that are on (`ModuleToolDef.defaultOn`:
+     * the agent mailbox's), alone when `outputTools` is false; `false` turns them off too.
      */
     tools: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.String())])),
     /** Extra system instructions read from this file (Claude: appended to the preset prompt; Codex: developer instructions). */
@@ -412,7 +414,8 @@ const KernelFile = Type.Object(
      * Default of every agent's `tools`: mount the host MCP output tools (send_file,
      * ask_choice, mention, reply_to, send_message, watch_*, session_*, live_*…).
      * Default false since decision 13 (it was true): turn tools on per agent with
-     * `agents.<name>.tools: true`, or set this to true for every agent.
+     * `agents.<name>.tools: true`, or set this to true for every agent. False still offers an
+     * agent whose `tools` is unset the modules' default-on tools (`ModuleToolDef.defaultOn`).
      */
     outputTools: Type.Optional(Type.Boolean()),
     /**
@@ -994,6 +997,18 @@ function resolveConsole(c: ConfigFile['console'], harnesses: HarnessRegistry, ch
  * is the resolved file to import). `@agents-io/daemon`'s `ResolvedChannel` is typed for the built-in types.
  */
 export type ResolvedChannel = ChannelCommonFields & { type: string; account: string; [key: string]: unknown };
+
+/** The resolved entries that are implicit (`ChannelRegistryOptions.implicit`), not written: CF-4. */
+const IMPLICIT = new WeakSet<object>();
+
+/**
+ * Whether a resolved `channels` entry is the composition root's implicit one (CF-4) rather than
+ * written: the gateway builds it through its type's `create` only, never an embedder's
+ * `GatewayOptions.channelAdapter` (which builds the written entries).
+ */
+export function isImplicitChannel(c: ResolvedChannel): boolean {
+  return IMPLICIT.has(c);
+}
 
 /** `topics.parkedIdleMs` default: a parked topic's lane closes after 30 idle minutes. */
 export const DEFAULT_PARKED_IDLE_MS = 30 * 60_000;
@@ -1587,6 +1602,8 @@ function runDefaultsProvider(listed: readonly ListedModule[], switches: readonly
  */
 interface ToolCatalog {
   names: readonly string[];
+  /** The tools of modules that are on and offer them by default (`ModuleToolDef.defaultOn`), in catalog order. */
+  defaultOn: readonly string[];
   /** A tool of a registered module that is off → that module. */
   off: ReadonlyMap<string, string>;
   /** A `modules` entry is not loaded: its module's tools are unknown here, so a name not in `names` is taken as written (the daemon's start, which loads it, checks). */
@@ -1596,9 +1613,27 @@ interface ToolCatalog {
 function toolCatalog(listed: readonly ListedModule[], modules: readonly { id: string; enabled: boolean }[], open = false): ToolCatalog {
   const on = new Set(modules.filter((x) => x.enabled).map((x) => x.id));
   const names: string[] = [...KERNEL_TOOL_NAMES];
+  const defaultOn: string[] = [];
   const off = new Map<string, string>();
-  for (const { r } of listed) for (const t of r.manifest.mcpTools ?? []) (on.has(r.manifest.id) ? names.push(t.name) : off.set(t.name, r.manifest.id));
-  return { names, off, ...(open ? { open } : {}) };
+  for (const { r } of listed)
+    for (const t of r.manifest.mcpTools ?? []) {
+      if (!on.has(r.manifest.id)) off.set(t.name, r.manifest.id);
+      else {
+        names.push(t.name);
+        if (t.defaultOn === true) defaultOn.push(t.name);
+      }
+    }
+  return { names, defaultOn, off, ...(open ? { open } : {}) };
+}
+
+/**
+ * The tools of an agent whose `tools` is unset: the top-level `outputTools` (every tool when true);
+ * when that is false, the default-on tools of the modules that are on (`ModuleToolDef.defaultOn`),
+ * alone, when there are any.
+ */
+function unsetTools(outputTools: boolean, catalog: ToolCatalog): Pick<AgentConfig, 'tools' | 'toolNames'> {
+  if (outputTools || !catalog.defaultOn.length) return { tools: outputTools };
+  return { tools: true, toolNames: [...catalog.defaultOn] };
 }
 
 /** The synthesized agent of a config without `agents`: the default instance, bare route-key sessions. */
@@ -1621,7 +1656,7 @@ function resolveAgents(
 ): { agents: Record<string, AgentConfig>; defaultAgent: string | undefined } {
   if (!c.agents) {
     if (c.defaultAgent !== undefined && c.defaultAgent !== DEFAULT_AGENT) fail('`defaultAgent` needs `agents`');
-    return { agents: { [DEFAULT_AGENT]: { name: DEFAULT_AGENT, harness: defaultHarness, mode: 'interactive', tools: outputTools, configured: false } }, defaultAgent: DEFAULT_AGENT };
+    return { agents: { [DEFAULT_AGENT]: { name: DEFAULT_AGENT, harness: defaultHarness, mode: 'interactive', ...unsetTools(outputTools, catalog), configured: false } }, defaultAgent: DEFAULT_AGENT };
   }
   const agents: Record<string, AgentConfig> = {};
   for (const [name, a] of Object.entries(c.agents)) {
@@ -1662,8 +1697,7 @@ function resolveAgents(
       ...(a.profile !== undefined ? { profile: a.profile } : {}),
       ...(a.cwd !== undefined ? { cwd: path(a.cwd) } : {}),
       mode: a.mode ?? 'interactive',
-      tools: toolNames ? toolNames.length > 0 : (a.tools as boolean | undefined) ?? outputTools,
-      ...(toolNames?.length ? { toolNames } : {}),
+      ...(toolNames ? { tools: toolNames.length > 0, ...(toolNames.length ? { toolNames } : {}) } : a.tools !== undefined ? { tools: a.tools as boolean } : unsetTools(outputTools, catalog)),
       ...(instructions !== undefined ? { instructions } : {}),
       ...(sessionParams ? { sessionParams } : {}),
       configured: true,
@@ -1937,12 +1971,20 @@ export const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * then each type's rules across its entries (`validateAll`, in registration order): e.g. the
  * lark-bot rules of decision 8, and one bridge program per channel id.
  */
-function resolveChannels(entries: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry, tenant?: TenantContext): ResolvedChannel[] {
+function resolveChannels(written: readonly ChannelEntry[], env: Record<string, string | undefined>, path: (p: string) => string, warnings: string[], registry: ChannelRegistry, tenant?: TenantContext): ResolvedChannel[] {
   const substitute = (v: unknown, where: string) => substituteEnv(v, env, where);
+  // CF-4: the composition root's implicit entries (`ChannelRegistryOptions.implicit`), after the written
+  // ones, for each type no written entry names; never in a tenant not trusted like the operator unless
+  // its type is tenantSafe (TN-3).
+  const implicit = registry
+    .implicitEntries()
+    .filter((e) => !written.some((w) => w.type === e.type) && (!tenant || tenant.local || registry.get(e.type)?.tenantSafe === true))
+    .map((e) => e as ChannelEntry);
+  const entries = [...written, ...implicit];
   const out = entries.map((ch, index): ResolvedChannel => {
     // The file schema admits only registered types.
     const m = registry.get(ch.type)!;
-    const where = `channels[${index}]`;
+    const where = index < written.length ? `channels[${index}]` : `the implicit ${ch.type} channel`;
     const ctx: ChannelResolveContext = { index, where, env, substitute, path: tenantPath(tenant, where, path), fail, ...(tenant ? { tenant } : {}) };
     // The host's keys stay as written (its `evidence` grant above all, ID-3 / ID-4): only the type's own keys come from its module.
     const own = Object.entries((m.resolve(ch, ctx) ?? {}) as Record<string, unknown>).filter(([k]) => !HOST_CHANNEL_KEYS.has(k));
@@ -1953,6 +1995,7 @@ function resolveChannels(entries: readonly ChannelEntry[], env: Record<string, s
     if (!m.validateAll) continue;
     m.validateAll(entries.flatMap((entry, index) => (entry.type === m.type ? [{ index, entry, resolved: out[index]! }] : [])), vctx);
   }
+  for (const c of out.slice(written.length)) IMPLICIT.add(c);
   return out;
 }
 

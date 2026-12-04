@@ -35,6 +35,15 @@ export const ChannelCaps = Type.Object({
    */
   openInbox: Type.Optional(Type.Boolean()),
   /**
+   * Every sender on this channel is another party's agent, authenticated by the channel (the
+   * agent mailbox: a pal's token): never a person and never a mapped member, whatever the identity
+   * maps or the embedder's `Policy.identify` say. The ingress applies it after `identify`: with
+   * `declaresSender`, a sender's `declared` becomes its principal (labels `agent`; null without
+   * one), it is never `self`, and its `cause` is taken with basis `declared` when the evidence is
+   * `platform_signed` or `dkim_pass` (INVARIANTS ID-7). Default false.
+   */
+  agentSenders: Type.Optional(Type.Boolean()),
+  /**
    * How replies on this channel are best paced, as the adapter recommends (core-slimming G1:
    * the gateway reads this instead of knowing the adapter). A channel entry's `openDelayMs` /
    * `previewDelayMs` override the delays. Read when a session's compositor is made, so a

@@ -1,6 +1,7 @@
 # The agent mailbox: letters between people's agents (groups, first version)
 
-> Status: design. Not implemented. Every `file:line` below was read on `feat/host-executor` at
+> Status: increments 1 and 2 built (§18 says how, and where they differ from this text); 3 to 6
+> are design. Every `file:line` below was read on `feat/host-executor` at
 > `91776c6` plus its working tree (2026-12-04); files that are new and uncommitted on that branch are
 > named without line numbers. Nothing was built or run. The new invariant group is **MB**
 > (mailbox); five small kernel additions (§9) are additive and documented where they land.
@@ -931,3 +932,57 @@ an always-on session host (`docs/design/host-executor/`) only makes answers fast
 2. Whether `replies: "turn"` should be limited to sessions whose last turn was the owner's (cheaper), or stay as written.
 3. Whether `/mail` should also accept a plain reply to a draft card as its new text, where a channel reports `parentMessageId`; it needs a hook that sees dispatched owner messages, which modules do not have today.
 4. Whether `aio attach` should forward unknown `/x` lines to the daemon's module commands, so `/mail` works there too (a separate increment if wanted).
+
+## 18. As built: increments 1 and 2
+
+Built on `main` after `9677262` (tenants T1). What shipped, where, and where it differs from the text above.
+
+### 18.1 Increment 1: the kernel seams
+
+| Seam | Where | Tests |
+|---|---|---|
+| `ChannelCaps.agentSenders` (§9.1), applied in the ingress after `identify`; such a channel's senders are also never matched against the outbound index (no `self`, no backend echo) | `packages/protocol/src/channel.ts`; `packages/session/src/ingress.ts` `EmitSource.agentSenders`, `stamp`; `packages/kernel/src/gateway.ts` `emitSource`; JSON Schema `ChannelCaps`, `ChannelHello` | `packages/session/test/agent-senders.test.ts` (`#ID-7` `#MB-1` `#MB-5` `#IN-8`) |
+| `KernelContext.causeOf` (§9.2): the outbox's cause of that turn's sends; undefined for a turn the session's open lane does not know (no cause is made up for an unknown turn id) | `packages/protocol/src/module.ts`; `packages/kernel/src/modules.ts` (`kernel:causeOf`); `packages/kernel/src/gateway.ts` `turnCause` | `packages/daemon/test/mailbox-seams.test.ts` (`#EX-5`) |
+| `redispatch(..., { on: "context" })` (§9.3) | `packages/protocol/src/module.ts`; `packages/session/src/ingress.ts` `redispatch`; `packages/session/src/router.ts` `redirect` | `packages/session/test/agent-senders.test.ts` (`#IN-6`, across a restart) |
+| Implicit channel entries (§9.4) | `packages/kernel/src/channel-registry.ts` `implicit`, `implicitEntries`; `packages/kernel/src/config.ts` `resolveChannels`, `isImplicitChannel`; `packages/kernel/src/gateway.ts` `buildConfigChannel` | `packages/daemon/test/mailbox-seams.test.ts` (`#CF-4`) |
+| `ModuleToolDef.defaultOn` (§9.5), resolved where the agents' tools resolve: an agent with `tools` unset and `outputTools` false gets `tools: true` with `toolNames` the default-on tools, so the gateway, the MCP mount and `agents.tools` need no change | `packages/protocol/src/module.ts`; `packages/kernel/src/config.ts` `toolCatalog`, `unsetTools`; `packages/kernel/src/modules.ts` | `packages/daemon/test/mailbox-seams.test.ts` (`#CF-6`) |
+
+Differences from §9:
+
+- §9.4: the implicit entry is appended to `Config.channels` as written, and is also marked (`isImplicitChannel`): the gateway builds it through its type's `create` only, never through an embedder's `GatewayOptions.channelAdapter`. Without that, an embedder whose `channelAdapter` answers for every entry (several of the repo's own tests do) would have built its adapter for the mailbox too and failed to start. The `bundle.ts` registration also gives the type `defaultEvidence: "caps"` (as §2.1 says).
+- §9.5: no built-in module declares a default-on tool yet; the mailbox's four tools come with increment 4.
+
+### 18.2 Increment 2: the package
+
+`channel/mailbox` (`@agents-io/channel-mailbox`, boundaries role `module`, may import `packages/protocol` only), registered in `packages/daemon/src/bundle.ts` (channel type last, feature module before `external-mcp`).
+
+| File | What |
+|---|---|
+| `src/channel.ts` | the type `mailbox`: entry keys and defaults (§12, the subset below), `validateAll` (one entry), caps (`final`, `platform_signed`, `declaresSender`, `agentSenders`), the adapter whose `send` records candidates only (§7.3) |
+| `src/feature.ts` | the feature module `mailbox`: no config section, `tenantSafe` (its listener comes with the channel, which is not, so a tenant has none and the module idles), hooks `onUndispatched`, `onTurnCompleted`, `resolver`, `connect` (the §13.1 operations), CLI `mail` |
+| `src/mailbox.ts` | the running mailbox: first-use turn-on, card, invite, pairing both sides, the `http` listener's handlers, push with backoff, one long poll per pal, letters in (`received` → `placed`, re-placed at start), the reply choice, modes, per-pal sessions, the resolver, `waiting` and the `watch` feed |
+| `src/store.ts` | `module_mailbox_me`, `_pals`, `_letters` (key `(pal, id, dir)`), `_outbox`, `_approvals` |
+| `src/http.ts`, `src/wire.ts`, `src/ids.ts`, `src/tokens.ts` | §5 transport, the wire shapes and checks, ids and tokens, `<stateDir>/tokens.json` (0600) |
+| `src/cli.ts` | `aio mail` (every verb of §11.1) |
+
+Tests: `channel/mailbox/test/mailbox.test.ts` (`#MB-1` to `#MB-6`, over a fake kernel and two real listeners on 127.0.0.1), `mailbox.local.test.ts` (first use, entry defaults, links, slugs, letter limits), `packages/daemon/test/mailbox.e2e.test.ts` (two daemons in one process, each with its own data directory, socket and mailbox port, the owners acting with `aio mail`: §14.4 steps 1 to 4, step 2 with the letter sent by `aio mail send`, plus the crash between store and place). Docs: `docs/CHANNELS.md` §3a and §5, `docs/HOSTS.md` §4.17, `docs/INVARIANTS.md` §12d (MB-1 to MB-6) and the ID-7, IN-6, IN-8, EX-5, CF-4, CF-6 notes.
+
+Differences from the text above, in increment 2:
+
+- The reply text (§7.3) is the turn's final `text.snapshot` from the session log (what the compositor's final message carries), else the newest candidate the adapter recorded (a turn that answered only with an output tool), never a status label. Reading the log avoids depending on whether the compositor's final send lands before or after `onTurnCompleted`. The cause of the reply is the candidate's `SendOp.cause` when one came, else `causeOf`.
+- Entry keys implemented: `enabled`, `name`, `bio`, `listen` (or `false`), `publicUrl`, `agent`, `homeSession`, `defaultMode` (`draft`, `answer`, `context`), `outbox`, `keepDays`. `maxHop`, `replies`, `heldDays`, `limits`, `transports` and the `confirm` mode are not accepted yet (an unknown key fails the config), as they belong to increments 3 to 5.
+- A `reply` is always context (§7.5 `replies: "context"` behaviour): `module_mailbox_written` and waking the writing session come with the agent tools (increment 4). No owner lines and no cards yet (increment 3); `aio mail wait` is the terminal's notification.
+- The resolver already asks the owner in the owner's chat when one is known (the increment 3 "owner-route resolver"); it costs one line and keeps a `task` usable on the lark-bot path meanwhile.
+- `decide` answers `send` and `discard` for drafts, and `send` with `text` for a letter with no draft (the owner's own answer, hop 1 of a new chain, the verb behind `aio mail reply <letter> --text`). `answer`, `show`, `ignore`, `always` answer `not_held` until held letters exist.
+- `watch` is served now (the CLI's `wait` and `wait --follow` need it); its events are `letter`, `pal` and `approval`, each with `seq` and `waits: true` when something now waits.
+- A side announces a changed address (a new port after a restart with `listen.port: 0`, a new `publicUrl`) to its approved pals with a `pal` `updated` event at start.
+- Not built yet from §8.5: the receiving rate limits and fold lines (increment 4). The pair limits are: 20 waiting requests (`429`), a wrong code answered after 1 s.
+- From the review of increments 1 and 2:
+  - A request's own message (the compositor's `…:req:<request>` on a route that cannot edit, a question's `…:question:<request>`) is never a candidate: a turn that ends with no final text after an approval sends nothing (it used to send `Approval needed: …` as the reply).
+  - A refused placing (`redispatch` answers not ok, or throws) leaves the letter `received` and is tried again with the push backoff until it is placed; the ingress remembers the envelope, so emitting it again in the same process would only be its duplicate. A letter a deployment's own rule took is recorded where `aio explain` says it went (needs `kernel:explain`): a `dispatch` rule's session (answering, its turn's reply chosen as usual), a `context` / `digest` rule's session (context), or the host's queue (`placed`, state left `delivered`, no reply chosen). Nothing took it: left `received`, emitted again at the next start.
+  - `agentSenders` gives a principal only to a `declared` id in the channel's namespace (`<channel>:<id>`): a bridge declaring the owner's id gets none (ID-7).
+  - A letter id is unique per pal only: `decide` and `history` refuse an id two pals hold (`ambiguous`) unless given `pal` (`--pal`); the CLI's hints name the pal.
+  - A reply `answer` mode could not queue (the pal's outbox full) keeps its text as the draft of a `failed` letter: `waiting` lists it (`failed: true`), `decide send` and `discard` take it.
+  - With `console.liveChannels`, a changed mailbox entry starts a new adapter for the same state directory; the module moves to it (stops the old mailbox, starts one on the new adapter with the new settings), so letters are placed and sends recorded again without a restart.
+
+

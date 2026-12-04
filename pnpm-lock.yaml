@@ -91,6 +91,15 @@ importers:
         specifier: ^7.0.0
         version: 7.0.12
 
+  channel/mailbox:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+
   channel/persona:
     dependencies:
       '@agents-io/protocol':
@@ -270,6 +279,9 @@ importers:
       '@agents-io/channel-mail':
         specifier: workspace:*
         version: link:../../channel/mail
+      '@agents-io/channel-mailbox':
+        specifier: workspace:*
+        version: link:../../channel/mailbox
       '@agents-io/channel-persona':
         specifier: workspace:*
         version: link:../../channel/persona

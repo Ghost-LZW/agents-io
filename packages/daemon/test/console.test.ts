@@ -38,7 +38,7 @@ describe('console auth', () => {
     const r = await w.api('/api/status');
     expect(r.status).toBe(200);
     expect(check(AdminStatus, r.body)).toBe(true);
-    expect(r.body).toMatchObject({ protocol: PROTOCOL_VERSION, pid: process.pid, socket: w.config.socketPath, host: { connected: false }, channels: [{ id: 'fake', account: 'default', state: 'running' }], agents: [{ name: 'default', default: true }] });
+    expect(r.body).toMatchObject({ protocol: PROTOCOL_VERSION, pid: process.pid, socket: w.config.socketPath, host: { connected: false }, channels: [{ id: 'mailbox', account: 'me', state: 'running' }, { id: 'fake', account: 'default', state: 'running' }], agents: [{ name: 'default', default: true }] });
     expect(r.headers.get('cache-control')).toBe('no-store');
   });
 

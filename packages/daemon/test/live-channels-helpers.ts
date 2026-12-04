@@ -38,7 +38,8 @@ export async function live(o: { liveChannels?: boolean; raw?: Record<string, unk
     expect(check(AdminConfigPutResult, r.body)).toBe(true);
     return r.body as AdminConfigPutResult;
   };
-  const status = () => w.gw.adminStatus().channels;
+  // The channels the file writes: the implicit agent mailbox (CF-4) runs beside them, untouched by every apply.
+  const status = () => w.gw.adminStatus().channels.filter((c) => c.id !== 'mailbox');
   return { w, api, doc, put, status };
 }
 

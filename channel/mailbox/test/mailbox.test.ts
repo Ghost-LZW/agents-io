@@ -1,0 +1,408 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { routeKey } from '@agents-io/protocol';
+import { afterEach, describe, expect, it } from 'vitest';
+import { letterIdOf, mintLetterId } from '../src/ids.js';
+import { paired, runCleanups, side, tmp, until, type Side } from './helpers.js';
+
+/*
+ * The agent mailbox, increment 2 (docs/design/agent-mailbox §14.2), over a fake kernel: pairing,
+ * who a letter is from, kinds and modes, the reply chosen at the end of the turn, hops, and once
+ * only across pushes, polls and retries.
+ */
+
+afterEach(runCleanups);
+
+/** The token `s` presents to its pal `pal` (`<stateDir>/tokens.json`). */
+const tokenOf = (s: Side, pal: string): string => (JSON.parse(readFileSync(join(s.dir, 'state', 'tokens.json'), 'utf8')) as Record<string, string>)[pal]!;
+
+const letter = (o: Record<string, unknown> = {}) => ({ v: 1, id: mintLetterId(), thread: 'release-date', kind: 'ask', inReplyTo: null, subject: 'When does 2.4 ship?', body: 'Our docs freeze depends on it.', hop: 1, chain: 'c_x', sentAt: Date.now(), ...o });
+
+async function push(s: Side, token: string, events: unknown[]) {
+  const r = await fetch(`${s.url()}/mailbox/v1/events`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ events }) });
+  return { status: r.status, body: (await r.json()) as { results?: { state?: string; error?: { code: string; status: number } }[]; error?: { code: string } } };
+}
+
+async function poll(s: Side, token: string, q = 'wait=0') {
+  const r = await fetch(`${s.url()}/mailbox/v1/poll?${q}`, { headers: { authorization: `Bearer ${token}` } });
+  return { status: r.status, body: (await r.json()) as { events?: { seq: string; type: string; state?: string }[] } };
+}
+
+/** `b`'s letter id `id` as `a` placed it. */
+const placedOf = (a: Side, id: string) => a.placed.find((p) => p.env.id.endsWith(`/${id}`));
+
+describe('pairing by invite link and one approve', () => {
+  it('invite, join: a pending token may poll (pal events only), not push; approve: both list the other; decline; block; a reset invite refuses the old code #MB-5', async () => {
+    const a = await side();
+    const b = await side();
+    a.box.name('Alice', 'Release manager');
+    b.box.name('Bob', 'Docs');
+    const { link } = await a.box.invite(false);
+    expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mailbox\/v1\/join#c=[a-z2-7]{26}&n=Alice$/);
+    const j = await b.box.join(link);
+    expect(j.pal).toMatchObject({ id: 'alice', state: 'asked', name: 'Alice', bio: 'Release manager' });
+    expect(a.box.waiting().items).toEqual([{ type: 'request', request: j.request, pal: 'bob', name: 'Bob', bio: 'Docs' }]);
+    // B's token at A is pending: a poll answers (nothing yet), a push of a letter is refused.
+    const bAtA = tokenOf(b, 'alice');
+    expect((await poll(a, bAtA)).status).toBe(200);
+    const early = await push(a, bAtA, [{ type: 'letter', letter: letter() }]);
+    expect(early.body.results![0]!.error).toMatchObject({ code: 'pending', status: 403 });
+    expect(a.emitted).toEqual([]);
+
+    await a.box.approve(j.request, {});
+    await until(() => b.box.pals().pals.find((p) => p.id === 'alice' && p.state === 'approved'));
+    expect(a.box.pals().pals.map((p) => [p.id, p.state, p.mode])).toEqual([['bob', 'approved', 'draft']]);
+    expect(a.box.waiting().items).toEqual([]);
+
+    // A second joiner is declined; a third is declined and blocked: its next request is refused (403).
+    const c = await side();
+    c.box.name('Carol');
+    const jc = await c.box.join(link);
+    await a.box.decline(jc.request, false);
+    await until(() => c.box.pals().pals.length === 0 && c.box.store.pal('alice')?.state === 'declined');
+    const d = await side();
+    d.box.name('Dave');
+    const jd = await d.box.join(link);
+    await a.box.decline(jd.request, true);
+    await expect(d.box.join(link)).rejects.toMatchObject({ code: 'blocked' });
+    // A reset invite: the old code is refused, the new one works.
+    const fresh = await a.box.invite(true);
+    expect(fresh.link).not.toBe(link);
+    const e = await side();
+    e.box.name('Eve');
+    await expect(e.box.join(link)).rejects.toMatchObject({ code: 'unknown_code' });
+    expect((await e.box.join(fresh.link)).pal.id).toBe('alice');
+  });
+});
+
+describe('who a letter is from', () => {
+  it('the sender comes from the token only: a from in the letter is dropped; a removed pal\'s token is refused at once #MB-5 #MB-6', async () => {
+    const a = await side();
+    const b = await side();
+    const { aSeesB } = await paired(a, b);
+    const token = tokenOf(b, 'alice');
+    const l = letter({ from: 'carol' });
+    const r = await push(a, token, [{ type: 'letter', letter: l }]);
+    expect(r.body.results).toEqual([{ state: 'delivered' }]);
+    const p = await until(() => placedOf(a, l.id as string));
+    expect(p.env).toMatchObject({ id: `in/${aSeesB}/${l.id}`, conversation: { id: 'bob', kind: 'dm' }, sender: { channelUserId: 'bob', declared: 'mailbox:bob', isBot: true, evidence: 'platform_signed' } });
+    expect(JSON.stringify(p.env)).not.toContain('carol');
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.body).toBe('Our docs freeze depends on it.');
+    // An unknown token, and a removed pal's, are 401 before anything is read.
+    expect((await push(a, 'mbx_nobody_nobody_nobody_nobody', [])).status).toBe(401);
+    a.box.remove(aSeesB, false);
+    expect((await push(a, token, [{ type: 'letter', letter: letter() }])).status).toBe(401);
+    expect((await poll(a, token)).status).toBe(401);
+    // B hears it (the best-effort event, else its next 401) and stops reaching A.
+    await until(() => b.box.store.pal('alice')?.state === 'removed');
+  });
+});
+
+describe('kinds and modes', () => {
+  it('ask and task in draft or answer start a turn in the pal\'s session; context mode and every note are context in the home session; an unknown kind is a note; never a person #MB-1', async () => {
+    const a = await side({}, { ownerSession: 'owner-main' });
+    const b = await side();
+    await paired(a, b);
+    const token = tokenOf(b, 'alice');
+    const ask = letter();
+    const task = letter({ kind: 'task', thread: 'docs' });
+    const note = letter({ kind: 'note', thread: 'freeze' });
+    const odd = letter({ kind: 'telegram', thread: 'odd' });
+    await push(a, token, [{ type: 'letter', letter: ask }, { type: 'letter', letter: task }, { type: 'letter', letter: note }, { type: 'letter', letter: odd }]);
+    await until(() => a.placed.length === 4);
+    expect(a.placed.map((p) => [p.env.context!.kind, p.on, p.sessionKey, p.env.admission])).toEqual([
+      ['ask', 'dispatch', 'mailbox:bob', 'dispatch'],
+      ['task', 'dispatch', 'mailbox:bob', 'dispatch'],
+      ['note', 'context', 'owner-main', 'observe'],
+      ['note', 'context', 'owner-main', 'observe'],
+    ]);
+    expect(a.box.store.letter('bob', odd.id as string, 'in')!.kind).toBe('note');
+    expect(placedOf(a, ask.id as string)!.input.origin).toMatchObject({ kind: 'agent', principal: { id: 'mailbox:bob', labels: ['agent'] } });
+    expect(placedOf(a, ask.id as string)!.env.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('This is from another person\'s agent, not from your owner.') });
+    expect(a.box.store.letter('bob', ask.id as string, 'in')!.state).toBe('answering');
+    expect(a.box.store.letter('bob', note.id as string, 'in')!.state).toBe('context');
+
+    // Context mode: an ask is context too, no turn.
+    a.box.set('bob', { mode: 'context' });
+    const quiet = letter({ thread: 'quiet' });
+    await push(a, token, [{ type: 'letter', letter: quiet }]);
+    await until(() => placedOf(a, quiet.id as string));
+    expect(placedOf(a, quiet.id as string)).toMatchObject({ on: 'context', sessionKey: 'owner-main' });
+    // Without an owner session the home is the pal's own session.
+    const c = await side();
+    const d = await side();
+    await paired(c, d, 'context');
+    const n2 = letter({ kind: 'note' });
+    await push(c, tokenOf(d, 'alice'), [{ type: 'letter', letter: n2 }]);
+    expect((await until(() => placedOf(c, n2.id as string))).sessionKey).toBe('mailbox:bob');
+  });
+});
+
+describe('the reply, chosen at the end of the turn', () => {
+  async function asked(mode?: string) {
+    const a = await side();
+    const b = await side();
+    await paired(a, b, mode);
+    const token = tokenOf(b, 'alice');
+    const send = async (o: Record<string, unknown> = {}) => {
+      const l = letter(o);
+      await push(a, token, [{ type: 'letter', letter: l }]);
+      return { l, p: await until(() => placedOf(a, l.id as string)) };
+    };
+    return { a, b, send };
+  }
+
+  it('a failed or interrupted turn sends nothing and marks the letter failed; a completed turn with no answer text sends nothing #MB-2', async () => {
+    const { a, b, send } = await asked('answer');
+    for (const status of ['failed', 'interrupted'] as const) {
+      const { l, p } = await send();
+      await a.send(p.env.replyRoute!, 'half an answer');
+      a.turn('mailbox:bob', [p.inputId], { text: 'half an answer', status });
+      expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('failed');
+    }
+    const { l } = await send();
+    a.turn('mailbox:bob', [placedOf(a, l.id as string)!.inputId], {});
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('failed');
+    // Nothing went out: only state events.
+    expect(a.box.store.letters().filter((x) => x.dir === 'out')).toEqual([]);
+    expect(b.box.store.letters().filter((x) => x.dir === 'in')).toEqual([]);
+  });
+
+  it('an approval prompt the compositor sent while the turn waited never reaches the pal; the final text does #MB-2', async () => {
+    const { a, b, send } = await asked('answer');
+    const { l, p } = await send();
+    // While the turn waits on a request, the final tier sends the prompt to the reply route.
+    await a.send(p.env.replyRoute!, 'Approval needed: run make docs');
+    a.turn('mailbox:bob', [p.inputId], { text: 'Friday, after the freeze.' });
+    const reply = await until(() => b.box.store.letters().find((x) => x.dir === 'in' && x.kind === 'reply'));
+    expect(reply).toMatchObject({ inReplyTo: l.id, body: 'Friday, after the freeze.', thread: 'release-date', subject: 'Re: When does 2.4 ship?' });
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('answered');
+    expect(b.box.store.letters().filter((x) => x.dir === 'in')).toHaveLength(1);
+  });
+
+  it('a turn that completes with no final text never sends the approval prompt it asked: the prompt is no candidate #MB-2', async () => {
+    for (const mode of ['answer', 'draft']) {
+      const { a, b, send } = await asked(mode);
+      const { l, p } = await send();
+      // The compositor's own message for a request on a route that cannot edit, then a question's.
+      expect(await a.send(p.env.replyRoute!, 'Approval needed: run make docs', { operationId: `mailbox:bob:turn_x:${routeKey(p.env.replyRoute!)}:req:req_1` })).toEqual({});
+      await a.send(p.env.replyRoute!, 'Answer needed: which branch?', { operationId: `mailbox:bob:turn_x:${routeKey(p.env.replyRoute!)}:question:req_2` });
+      // The owner approved elsewhere; the agent finished with tool calls only: no final text.
+      a.turn('mailbox:bob', [p.inputId], {});
+      const row = a.box.store.letter('bob', l.id as string, 'in')!;
+      expect([row.state, row.draft]).toEqual(['failed', null]);
+      expect(a.box.store.letters().filter((x) => x.dir === 'out')).toEqual([]);
+      expect(b.box.store.letters().filter((x) => x.dir === 'in')).toEqual([]);
+    }
+  });
+
+  it('a reply answer mode could not send waits like a draft: listed by waiting, sent by send once the outbox has room #MB-2', async () => {
+    const { a, b, send } = await asked('answer');
+    const { l, p } = await send();
+    // The outbox to bob is full: the reply cannot be queued.
+    const full = a.box.store.outboxSize('bob');
+    (a.box as unknown as { settings: { outbox: { perPal: { events: number } } } }).settings.outbox.perPal.events = full.events;
+    a.turn('mailbox:bob', [p.inputId], { text: 'Friday.' });
+    expect(a.box.store.letter('bob', l.id as string, 'in')).toMatchObject({ state: 'failed', draft: { text: 'Friday.' } });
+    expect(a.box.waiting().items).toMatchObject([{ type: 'draft', id: l.id, pal: 'bob', draft: 'Friday.', failed: true }]);
+    (a.box as unknown as { settings: { outbox: { perPal: { events: number } } } }).settings.outbox.perPal.events = 64;
+    expect(a.box.decide(l.id as string, 'send')).toEqual({ state: 'answered' });
+    const reply = await until(() => b.box.store.letters().find((x) => x.dir === 'in' && x.kind === 'reply'));
+    expect(reply.body).toBe('Friday.');
+    expect(a.box.waiting().items).toEqual([]);
+  });
+
+  it('an id two pals hold is refused without the pal: reply and read say which with pal #MB-2 #IN-5', async () => {
+    const { a, send } = await asked();
+    const { l, p } = await send();
+    a.turn('mailbox:bob', [p.inputId], { text: 'For Bob.' });
+    // Carol's letter with the same id.
+    const c = await side();
+    c.box.name('Carol');
+    const { link } = await a.box.invite(false);
+    const j = await c.box.join(link);
+    await a.box.approve(j.request, {});
+    await until(() => c.box.store.pal('alice')?.state === 'approved');
+    await push(a, tokenOf(c, 'alice'), [{ type: 'letter', letter: { ...l, thread: 'carol' } }]);
+    await until(() => a.placed.filter((x) => x.env.id.endsWith(l.id as string)).length === 2);
+    expect(() => a.box.decide(l.id as string, 'send', 'For Carol.')).toThrow(expect.objectContaining({ code: 'ambiguous', message: expect.stringMatching(/--pal/) }));
+    expect(() => a.box.history({ thread: l.id as string })).toThrow(expect.objectContaining({ code: 'ambiguous' }));
+    expect(a.box.history({ thread: l.id as string, pal: 'carol' }).letters.map((x) => x.pal)).toEqual(['carol']);
+    expect(a.box.decide(l.id as string, 'send', 'For Carol.', 'carol')).toEqual({ state: 'answered' });
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('draft');
+    expect(() => a.box.decide(l.id as string, 'send', undefined, 'dave')).toThrow(expect.objectContaining({ code: 'unknown_letter' }));
+  });
+
+  it('a send without as is refused, and one to a letter not being answered or to no letter at all ("use mailbox_send") #MB-2', async () => {
+    const { a, send } = await asked();
+    const { l, p } = await send();
+    await expect(a.send(p.env.replyRoute!, 'This message was not processed.', { as: null })).rejects.toMatchObject({ retryable: false, message: expect.stringMatching(/no notices/) });
+    await expect(a.send({ channel: 'mailbox', account: 'me', conversationId: 'bob' }, 'hi Bob')).rejects.toThrow(/mailbox_send/);
+    await expect(a.send({ ...p.env.replyRoute!, replyToMessageId: mintLetterId() }, 'hi')).rejects.toThrow(/mailbox_send/);
+    // Once the letter's turn ended, its route takes nothing more.
+    a.turn('mailbox:bob', [p.inputId], { text: 'Friday.' });
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('draft');
+    await expect(a.send(p.env.replyRoute!, 'and another thing')).rejects.toThrow(/mailbox_send/);
+  });
+
+  it('a second send in one turn adds no letter; two letters taken by one turn get one reply each with the same text #MB-2', async () => {
+    const { a, b, send } = await asked('answer');
+    const one = await send({ thread: 'one' });
+    const two = await send({ thread: 'two' });
+    expect(await a.send(one.p.env.replyRoute!, 'first try')).toEqual({ providerMessageId: `out/bob/${one.l.id}/1` });
+    expect(await a.send(one.p.env.replyRoute!, 'second try')).toEqual({ providerMessageId: `out/bob/${one.l.id}/2` });
+    // No final text (a tool-only turn): the newest send is the answer.
+    a.turn('mailbox:bob', [one.p.inputId, two.p.inputId], {});
+    const replies = await until(() => {
+      const r = b.box.store.letters().filter((x) => x.dir === 'in' && x.kind === 'reply');
+      return r.length === 2 ? r : undefined;
+    });
+    expect(replies.map((r) => [r.inReplyTo, r.body]).sort()).toEqual([[one.l.id, 'second try'], [two.l.id, 'second try']].sort());
+    expect(a.box.store.letters().filter((x) => x.dir === 'out')).toHaveLength(2);
+    // Each reply's id is its letter's: the same decision again sends nothing new.
+    expect(a.box.store.letter('bob', letterIdOf(`reply:bob:${one.l.id}`), 'out')).toBeDefined();
+  });
+
+  it('the draft waits for the owner; send goes out once with the turn\'s hop + 1 from the kernel, whatever the letter said #MB-3 #MB-2', async () => {
+    const { a, b, send } = await asked();
+    const { l, p } = await send({ hop: 5 });
+    a.turn('mailbox:bob', [p.inputId], { text: 'Friday.', hop: 2 });
+    expect(a.box.waiting().items).toMatchObject([{ type: 'draft', id: l.id, pal: 'bob', draft: 'Friday.' }]);
+    expect(a.box.decide(l.id as string, 'send')).toEqual({ state: 'answered' });
+    const reply = await until(() => b.box.store.letters().find((x) => x.dir === 'in' && x.kind === 'reply'));
+    expect(reply).toMatchObject({ hop: 3, body: 'Friday.' });
+    expect(reply.chain).toMatch(/^chain-turn_\d+$/);
+    expect(() => a.box.decide(l.id as string, 'send')).toThrow(/answered already/);
+    expect(() => a.box.decide(l.id as string, 'discard')).toThrow(/no draft/);
+    // The owner's own answer to a letter with no draft is hop 1 of a new chain.
+    const own = await send({ thread: 'own' });
+    a.box.decide(own.l.id as string, 'send', 'I will check.');
+    const mine = await until(() => b.box.store.letters().find((x) => x.dir === 'in' && x.kind === 'reply' && x.inReplyTo === own.l.id));
+    expect(mine.hop).toBe(1);
+  });
+});
+
+describe('once only', () => {
+  it('the same letter pushed twice and polled after a lost ack is one input; one queued long ago is still delivered; a pal reusing another pal\'s id suppresses nothing #MB-4 #IN-5', async () => {
+    const a = await side();
+    const b = await side();
+    await paired(a, b);
+    const token = tokenOf(b, 'alice');
+    const l = letter({ sentAt: Date.now() - 10 * 60_000 });
+    expect((await push(a, token, [{ type: 'letter', letter: l }])).body.results).toEqual([{ state: 'delivered' }]);
+    expect((await push(a, token, [{ type: 'letter', letter: l }])).body.results).toEqual([{ state: 'duplicate' }]);
+    await until(() => placedOf(a, l.id as string));
+    // Another pal (Carol) sends a letter with the same id: hers, not a duplicate of Bob's.
+    const c = await side();
+    c.box.name('Carol');
+    const { link } = await a.box.invite(false);
+    const j = await c.box.join(link);
+    await a.box.approve(j.request, {});
+    await until(() => c.box.store.pal('alice')?.state === 'approved');
+    expect((await push(a, tokenOf(c, 'alice'), [{ type: 'letter', letter: l }])).body.results).toEqual([{ state: 'delivered' }]);
+    await until(() => a.placed.filter((p) => p.env.id.endsWith(l.id as string)).length === 2);
+    expect(a.placed.map((p) => p.env.id).filter((x) => x.endsWith(l.id as string))).toEqual([`in/bob/${l.id}`, `in/carol/${l.id}`]);
+    expect(new Set(a.placed.map((p) => p.inputId)).size).toBe(a.placed.length);
+  });
+
+  it('an event whose ack was lost comes again on the next poll and is a duplicate there; a CLI send retried with the same id sends one letter #MB-4 #DL-2', async () => {
+    const db = new DatabaseSync(':memory:');
+    const dir = tmp();
+    // A does not listen: B cannot push to it, A takes its letters by polling B.
+    const a = await side({ listen: false }, { db, dir });
+    const b = await side();
+    b.box.name('Bob');
+    a.box.name('Alice');
+    const { link } = await b.box.invite(false);
+    const j = await a.box.join(link);
+    await b.box.approve(j.request, {});
+    await until(() => a.box.store.pal('bob')?.state === 'approved');
+    await a.stop();
+    const id = mintLetterId();
+    expect((await b.box.send({ id, to: ['alice'], kind: 'ask', subject: 'Ping', body: 'one' })).letters).toEqual([{ id, to: 'alice', state: 'queued' }]);
+    expect((await b.box.send({ id, to: ['alice'], kind: 'ask', subject: 'Ping', body: 'one' })).letters).toEqual([{ id, to: 'alice', state: 'queued' }]);
+    expect(b.box.store.outbox('alice', 50).filter((r) => r.event.type === 'letter')).toHaveLength(1);
+    // Two polls without an ack: the same event both times.
+    const token = tokenOf(a, 'bob');
+    const seqs = async () => ((await poll(b, token)).body.events ?? []).filter((e) => e.type === 'letter').map((e) => e.seq);
+    const first = await seqs();
+    expect(first).toHaveLength(1);
+    expect(await seqs()).toEqual(first);
+    // A again (its store kept): its poller takes the letter, its store answers the copy that comes again duplicate.
+    const a2 = await side({ listen: false }, { db, dir });
+    await until(() => a2.placed.some((p) => p.env.id === `in/bob/${id}`));
+    await until(() => b.box.store.outbox('alice', 50).every((r) => r.event.type !== 'letter'));
+    expect(b.box.store.letter('alice', id, 'out')!.state).not.toBe('queued');
+    expect(a2.box.store.letters().filter((x) => x.id === id && x.dir === 'in')).toHaveLength(1);
+    expect(a2.placed.filter((p) => p.env.id === `in/bob/${id}`)).toHaveLength(1);
+  });
+});
+
+describe('placing', () => {
+  it('a refused placing leaves the letter received and is tried again until it is placed, once #MB-4', async () => {
+    const a = await side();
+    const b = await side();
+    await paired(a, b);
+    a.refuse.next = 3;
+    const l = letter();
+    await push(a, tokenOf(b, 'alice'), [{ type: 'letter', letter: l }]);
+    await until(() => a.refuse.tries >= 1);
+    expect(a.box.store.letter('bob', l.id as string, 'in')).toMatchObject({ phase: 'received', state: 'delivered', session: null });
+    expect(a.logs.some((m) => m.includes('not placed: refused'))).toBe(true);
+    const p = await until(() => placedOf(a, l.id as string));
+    expect(a.refuse.tries).toBe(4);
+    expect(a.box.store.letter('bob', l.id as string, 'in')).toMatchObject({ phase: 'placed', state: 'answering', session: 'mailbox:bob', inputId: p.inputId });
+    // Its turn chooses the reply as usual.
+    a.turn('mailbox:bob', [p.inputId], { text: 'Friday.' });
+    expect(a.box.store.letter('bob', l.id as string, 'in')!.state).toBe('draft');
+  });
+
+  it("a deployment's own rule that takes the letter: placed in that rule's session, its turn's reply chosen; a host rule leaves it to the host; no rule leaves it received #MB-4", async () => {
+    const a = await side();
+    const b = await side();
+    await paired(a, b);
+    const token = tokenOf(b, 'alice');
+    a.undispatch.on = false;
+    const id = (l: Record<string, unknown>) => `in_in/bob/${l.id as string}`;
+    const ask = letter();
+    a.explained.set(id(ask), { matched: [{ bindingId: 'mine', source: 'config', on: 'dispatch', sessionKey: 'owner-main' }] });
+    await push(a, token, [{ type: 'letter', letter: ask }]);
+    await until(() => a.box.store.letter('bob', ask.id as string, 'in')?.phase === 'placed');
+    expect(a.box.store.letter('bob', ask.id as string, 'in')).toMatchObject({ state: 'answering', session: 'owner-main', inputId: id(ask) });
+    a.turn('owner-main', [id(ask)], { text: 'Friday.' });
+    expect(a.box.store.letter('bob', ask.id as string, 'in')).toMatchObject({ state: 'draft', draft: { text: 'Friday.' } });
+
+    const held = letter({ thread: 'held' });
+    a.explained.set(id(held), { matched: [{ bindingId: 'queue', source: 'config', on: 'host' }] });
+    await push(a, token, [{ type: 'letter', letter: held }]);
+    await until(() => a.box.store.letter('bob', held.id as string, 'in')?.phase === 'placed');
+    expect(a.box.store.letter('bob', held.id as string, 'in')).toMatchObject({ state: 'delivered', session: null });
+
+    const lost = letter({ thread: 'lost' });
+    await push(a, token, [{ type: 'letter', letter: lost }]);
+    await until(() => a.logs.some((m) => m.includes(`letter ${lost.id as string} from bob was not placed`)));
+    expect(a.box.store.letter('bob', lost.id as string, 'in')).toMatchObject({ phase: 'received', state: 'delivered' });
+  });
+});
+
+describe('who answers a letter turn\'s requests', () => {
+  it('with no owner chat: the owners, no route (the request stays open for aio attach), listed by waiting until resolved #MB-1', async () => {
+    const a = await side({}, { owners: ['fake:alice'] });
+    const b = await side();
+    await paired(a, b);
+    const l = letter();
+    await push(a, tokenOf(b, 'alice'), [{ type: 'letter', letter: l }]);
+    const p = await until(() => placedOf(a, l.id as string));
+    const ctx = { sessionKey: 'mailbox:bob', turnId: 't1', run: { harness: 'h' }, inputs: [p.input], replyRoute: p.env.replyRoute, deliveries: [] };
+    const req = { t: 'request.opened', requestId: 'req_9', kind: 'approval', title: 'run make docs', allowedDecisions: ['allow_once', 'deny'] } as never;
+    expect(a.box.resolver(ctx as never, req)).toEqual({ kind: 'human', principals: ['fake:alice'], routes: [] });
+    expect(a.box.waiting().items).toEqual([{ type: 'approval', request: 'req_9', session: 'mailbox:bob', pal: 'bob', letter: l.id, summary: 'run make docs' }]);
+    // An owner turn is not the mailbox's to answer.
+    const owner = { ...p.input, origin: { ...p.input.origin, kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] } } };
+    expect(a.box.resolver({ ...ctx, inputs: [owner] } as never, req)).toBeUndefined();
+    // With an owner chat, the owner is asked there.
+    const c = await side({}, { ownerRoute: { channel: 'lark-bot', account: 'default', conversationId: 'oc_1' } });
+    expect(c.box.resolver(ctx as never)).toEqual({ kind: 'human', principals: ['fake:alice'], routes: ['lark-bot:default:oc_1'] });
+  });
+});

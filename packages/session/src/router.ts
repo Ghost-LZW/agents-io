@@ -637,7 +637,7 @@ export class Router {
 
   /**
    * Where a host redispatches a queued input (`inbound.redispatch`): the session
-   * a `dispatch` rule for `agent` (default: the default agent) with `session`
+   * a `dispatch` rule (or with `on: "context"`, a module's, a `context` rule) for `agent` (default: the default agent) with `session`
    * (default `per-conversation`) would pick for this envelope, and `launch`
    * checked as a callout answer's would be. The origin is the one the input was
    * stamped with when it arrived; the deployment's own echo is recorded as
@@ -647,13 +647,15 @@ export class Router {
   redirect(
     env: InboundEnvelope,
     origin: Origin,
-    o: { inputId: string; agent?: string; session?: SessionScope; launch?: SessionLaunch; redispatchOf: NonNullable<Explanation['redispatchOf']> },
+    o: { inputId: string; agent?: string; session?: SessionScope; launch?: SessionLaunch; on?: 'dispatch' | 'context'; redispatchOf: NonNullable<Explanation['redispatchOf']> },
   ): { ok: true; delivery: RouteDelivery; explanation: Explanation } | { ok: false; code: string; message: string } {
     if (o.session !== undefined && errors(SessionScope, o.session).length) throw new RouterError('invalid', `session ${JSON.stringify(o.session)}`);
     if (o.session === 'front') throw new RouterError('invalid', 'inbound.redispatch does not support session: "front"');
     if (o.launch !== undefined && errors(SessionLaunch, o.launch).length) throw new RouterError('invalid', `launch ${JSON.stringify(Object.keys(o.launch ?? {}))}`);
     const agent = this.target(o.agent ?? this.o.defaultAgent, 'inbound.redispatch');
-    const r: Resolved = { binding: { id: REDISPATCH_RULE, match: {}, on: 'dispatch' }, source: 'host', on: 'dispatch', agent: agent.name, ...(o.session !== undefined ? { session: o.session } : {}) };
+    const on = o.on ?? 'dispatch';
+    if (on !== 'dispatch' && on !== 'context') throw new RouterError('invalid', `on ${JSON.stringify(on)}`);
+    const r: Resolved = { binding: { id: REDISPATCH_RULE, match: {}, on }, source: 'host', on, agent: agent.name, ...(o.session !== undefined ? { session: o.session } : {}) };
     const { entry, delivery } = this.place(r, env, origin);
     if (!delivery) throw new RouterError('invalid', 'redispatch has no target session');
     if (delivery.sessionKey.startsWith('run:')) throw new RouterError('invalid', `${delivery.sessionKey} is a task run session key (task runs use run.start)`);
