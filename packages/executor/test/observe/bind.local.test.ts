@@ -1,0 +1,273 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
+import { ancestry, argvSessionId, Discovery, harnessOf, isAgentsIo, parsePs, parseUtcStart, type PsRow } from '../../src/observe/discover.js';
+import { claudeDir, lstart, psText, tmp, type FakeProc } from './helpers.js';
+
+const T = 1_796_000_000; // a process start, epoch seconds
+const CWD = '/home/dev/src/app';
+
+/** Fake files: explicit ids → path, candidates per cwd. */
+function files(found: Record<string, string>, cands: BindCandidate[] = [], gone: string[] = []): BindFiles {
+  return {
+    find: (_p, id) => found[id],
+    exists: (path) => !gone.includes(path),
+    candidates: (p) => cands.filter((c) => c.path.startsWith(`/t/${p.cwd}/`)),
+  };
+}
+const proc = (n: number, extra: Partial<BindProc> = {}): BindProc => ({ owner: `pid:${n}:${T + n}`, kind: 'claude-code', startSec: T + n, cwd: CWD, ...extra });
+const cand = (id: string, birth: number, extra: Partial<BindCandidate> = {}): BindCandidate => ({ path: `/t/${CWD}/${id}.jsonl`, nativeId: id, birthSec: birth, mtimeSec: birth + 60, ...extra });
+const view = (b: Binding | undefined) => (!b ? 'none' : !b.listed ? `hidden: ${b.reason}` : b.bound ? `bound ${b.nativeId}` : `unbound${b.nativeId ? ` ${b.nativeId}` : ''}: ${b.note}`);
+
+describe('binding (observe-only §3.3, Claude cases)', () => {
+  it('the registry id wins over a newer file in the same folder and over argv', () => {
+    const b = new Binder();
+    const r = b.round([proc(1, { explicitId: 'A', argvId: 'B' })], files({ A: '/t/A.jsonl', B: '/t/B.jsonl' }, [cand('C', T + 30)]));
+    expect(view(r.get(proc(1).owner))).toBe('bound A');
+  });
+
+  it('an explicit id with no file yet stays unbound and is never a candidate for another process', () => {
+    const b = new Binder();
+    const p1 = proc(1, { explicitId: 'X' });
+    const p2 = proc(2, { cwd: '/home/dev/other' });
+    const c = { ...cand('X', T + 3), path: `/t//home/dev/other/X.jsonl` };
+    const r = b.round([p1, p2], files({}, [c]));
+    expect(view(r.get(p1.owner))).toBe('unbound X: starting: no transcript yet');
+    expect(view(r.get(p2.owner))).toBe('unbound: no conversation of its own yet');
+  });
+
+  it('one process, one candidate born with it: bound; it stays bound (sticky) while the file exists', () => {
+    const b = new Binder();
+    const p = proc(1);
+    const r = b.round([p], files({}, [cand('K', T + 3)]));
+    expect(view(r.get(p.owner))).toBe('bound K');
+    expect(view(b.round([p], files({}, [])).get(p.owner))).toBe('bound K');
+    // The file is gone: unbound, and the path is retired.
+    expect(view(b.round([p], files({}, [], [cand('K', 0).path])).get(p.owner))).toBe('unbound: no conversation of its own yet');
+    expect(b.claims.get(cand('K', 0).path)).toBe('');
+  });
+
+  it('two processes in one cwd started together: both unbound, with a reason', () => {
+    const b = new Binder();
+    const r = b.round([proc(1), proc(2)], files({}, [cand('K', T + 3)]));
+    expect(view(r.get(proc(1).owner))).toBe(`unbound: 2 agents in ${CWD} started within 5 s: can't tell them apart`);
+    expect(view(r.get(proc(2).owner))).toBe(`unbound: 2 agents in ${CWD} started within 5 s: can't tell them apart`);
+    // Two candidates for one process: unbound too.
+    expect(view(new Binder().round([proc(1)], files({}, [cand('K', T + 3), cand('L', T + 4)])).get(proc(1).owner))).toBe(
+      `unbound: 2 conversations in ${CWD} could be its: can't tell them apart`,
+    );
+  });
+
+  it('a process with an explicit id but no file counts as a rival; one bound to its own file does not', () => {
+    const r = new Binder().round([proc(1), proc(2, { explicitId: 'Z' })], files({}, [cand('K', T + 3)]));
+    expect(view(r.get(proc(1).owner))).toMatch(/^unbound: 2 agents/);
+    const r2 = new Binder().round([proc(1), proc(2, { explicitId: 'Z' })], files({ Z: '/t/Z.jsonl' }, [cand('K', T + 3)]));
+    expect(view(r2.get(proc(1).owner))).toBe('bound K');
+  });
+
+  it('candidates: empty, side chains, SDK runs, older than the process, or not written since it started are never taken', () => {
+    const cases: [BindCandidate, string][] = [
+      [cand('E', T + 3, { empty: true }), 'empty'],
+      [cand('S', T + 3, { sidechain: true }), 'side chain'],
+      [cand('N', T + 3, { notOurs: true }), 'sdk'],
+      [cand('O', T - 100), 'born before'],
+      [cand('M', T + 3, { mtimeSec: T }), 'not written since'],
+    ];
+    for (const [c, why] of cases) expect(view(new Binder().round([proc(1)], files({}, [c])).get(proc(1).owner)), why).toBe('unbound: no conversation of its own yet');
+    // A conversation that started long after the process: whose it is can't be told.
+    expect(view(new Binder().round([proc(1)], files({}, [cand('L', T + 600)])).get(proc(1).owner))).toBe("unbound: its conversation did not start with it: can't tell whose it is");
+  });
+
+  it('/clear re-binds in place: the new id is bound, the old path retired and never guessed again', () => {
+    const b = new Binder();
+    const p = proc(1, { explicitId: 'A' });
+    b.round([p], files({ A: `/t/${CWD}/A.jsonl` }));
+    const r = b.round([{ ...p, explicitId: 'B' }], files({ A: `/t/${CWD}/A.jsonl`, B: `/t/${CWD}/B.jsonl` }));
+    expect(view(r.get(p.owner))).toBe('bound B');
+    expect(b.claims.get(`/t/${CWD}/A.jsonl`)).toBe('');
+    // A new process in that cwd: the retired file is no candidate.
+    const q = { ...proc(2), startSec: T - 10 };
+    expect(view(b.round([{ ...p, explicitId: 'B' }, q], files({ B: `/t/${CWD}/B.jsonl` }, [cand('A', T - 8)])).get(q.owner))).toBe('unbound: no conversation of its own yet');
+  });
+
+  it('pid reuse is a new process: the old one is gone, its path retired', () => {
+    const b = new Binder();
+    const old = proc(1);
+    b.round([old], files({}, [cand('K', T + 3)]));
+    const reused: BindProc = { ...old, owner: `pid:1:${T + 900}`, startSec: T + 900 };
+    expect(view(b.round([reused], files({}, [cand('K', T + 3)])).get(reused.owner))).toBe('unbound: no conversation of its own yet');
+    expect(b.claims.get(cand('K', 0).path)).toBe('');
+    expect(b.bound.has(old.owner)).toBe(false);
+  });
+
+  it('a second process on the same conversation is listed unbound, never given the same file', () => {
+    const b = new Binder();
+    const r = b.round([proc(1, { explicitId: 'A' }), proc(2, { explicitId: 'A' })], files({ A: '/t/A.jsonl' }));
+    expect(view(r.get(proc(1).owner))).toBe('bound A');
+    expect(view(r.get(proc(2).owner))).toBe('unbound A: the same conversation is open in another terminal');
+  });
+
+  it('two live processes on one id: the one started first has it, whatever order they are listed in', () => {
+    const first = proc(1, { explicitId: 'A' });
+    const later = proc(2, { explicitId: 'A' });
+    for (const order of [[first, later], [later, first]]) {
+      const r = new Binder().round(order, files({ A: '/t/A.jsonl' }));
+      expect([view(r.get(first.owner)), view(r.get(later.owner))]).toEqual(['bound A', 'unbound A: the same conversation is open in another terminal']);
+    }
+  });
+
+  it('a live registry file without a usable id is final too: unbound with its note, never guessed', () => {
+    const p = proc(1, { blocked: 'its registry file names no session id' });
+    const r = new Binder().round([p], files({}, [cand('K', T + 3)]));
+    expect(view(r.get(p.owner))).toBe('unbound: its registry file names no session id');
+    expect(new Binder().round([p], files({}, [cand('K', T + 3)])).get(p.owner)).toMatchObject({ bound: false });
+  });
+
+  it('a process left out of the list (cwd outside the roots) keeps its id reserved and its file claimed', () => {
+    const b = new Binder();
+    const away = proc(1, { explicitId: 'A', unlisted: 'its working directory is outside cwdRoots' });
+    const here = proc(2, { cwd: '/home/dev/other' });
+    const fs = files({ A: '/t//home/dev/other/A.jsonl' }, [{ ...cand('A', T + 3), path: '/t//home/dev/other/A.jsonl' }]);
+    const r = b.round([away, here], fs);
+    expect(view(r.get(away.owner))).toBe('hidden: its working directory is outside cwdRoots');
+    expect(view(r.get(here.owner))).toBe('unbound: no conversation of its own yet');
+  });
+
+  it('agents-io descendants and SDK sessions are never listed, even with --resume in argv; their ids stay reserved', () => {
+    const b = new Binder();
+    const driven = proc(1, { explicitId: 'D', argvId: 'D', agentsIo: true });
+    const sdk = proc(2, { explicitId: 'S', notOurs: 'started by entrypoint sdk-ts' });
+    const other = proc(3, { cwd: '/x' });
+    const r = b.round([driven, sdk, other], files({ D: '/t/D.jsonl' }, [{ ...cand('D', T + 4), path: '/t//x/D.jsonl' }]));
+    expect(view(r.get(driven.owner))).toBe('hidden: agents-io runs it');
+    expect(view(r.get(sdk.owner))).toBe('hidden: started by entrypoint sdk-ts');
+    expect(view(r.get(other.owner))).toBe('unbound: no conversation of its own yet');
+  });
+
+  it('excluded ids are not listed, unless a person resumed it by hand (argv names it, no agents-io ancestor)', () => {
+    const b = new Binder();
+    const quiet = proc(1, { explicitId: 'E' });
+    const resumed = proc(2, { explicitId: 'F', argvId: 'F' });
+    const r = b.round([quiet, resumed], files({ E: '/t/E.jsonl', F: '/t/F.jsonl' }), ['claude-code:E', 'claude-code:F']);
+    expect(view(r.get(quiet.owner))).toBe('hidden: agents-io drives this session');
+    expect(view(r.get(resumed.owner))).toBe('bound F');
+  });
+});
+
+describe('discovery (observe-only §3.1, §3.2)', () => {
+  const tz = process.env.TZ;
+  afterEach(() => {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  });
+
+  it('reads ps start times and the registry procStart as UTC, whatever TZ the observer runs under', () => {
+    process.env.TZ = 'Asia/Tokyo';
+    expect(parseUtcStart('Thu Dec  3 14:01:38 2026')).toBe(Date.UTC(2026, 11, 3, 14, 1, 38) / 1000);
+    expect(parseUtcStart(lstart(T))).toBe(T);
+    const rows = parsePs(psText([{ pid: 42, ppid: 1, startSec: T, command: 'claude --model x' }, { pid: 43, ppid: 1, tty: null, startSec: T, command: 'claude -p hi' }]));
+    expect(rows).toEqual([
+      { pid: 42, ppid: 1, tty: 'ttys001', startSec: T, command: 'claude --model x' },
+      { pid: 43, ppid: 1, tty: null, startSec: T, command: 'claude -p hi' },
+    ]);
+  });
+
+  it('argv gives a session id hint only for the session flags; values that look like paths or options are refused', () => {
+    expect(argvSessionId('claude --resume abc-123')).toBe('abc-123');
+    expect(argvSessionId('claude --session-id=abc')).toBe('abc');
+    expect(argvSessionId('claude -r abc')).toBe('abc');
+    expect(argvSessionId('claude --resume --verbose')).toBeUndefined();
+    expect(argvSessionId('claude --resume ../x')).toBeUndefined();
+    expect(argvSessionId('claude --continue')).toBeUndefined();
+  });
+
+  it('where it runs: the first multiplexer and the first terminal up the chain; an agents-io ancestor', () => {
+    const rows: PsRow[] = parsePs(
+      psText([
+        { pid: 1, ppid: 0, startSec: T, command: '/sbin/launchd' },
+        { pid: 10, ppid: 1, startSec: T, command: '/Applications/Ghostty.app/Contents/MacOS/ghostty' },
+        { pid: 11, ppid: 10, startSec: T, command: '/usr/bin/login -flp dev' },
+        { pid: 12, ppid: 11, startSec: T, command: '-zsh' },
+        { pid: 13, ppid: 12, startSec: T, command: 'herdr' },
+        { pid: 14, ppid: 13, startSec: T, command: '-zsh' },
+        { pid: 15, ppid: 14, startSec: T, command: 'claude' },
+        { pid: 20, ppid: 1, startSec: T, command: 'sshd: dev@pts/0' },
+        { pid: 21, ppid: 20, startSec: T, command: '-bash' },
+        { pid: 22, ppid: 21, startSec: T, command: 'claude --resume abc' },
+        { pid: 30, ppid: 1, startSec: T, command: 'node /opt/agents-io/packages/executor/dist/main.js run' },
+        { pid: 31, ppid: 30, startSec: T, command: 'claude --resume abc' },
+      ]),
+    );
+    const by = new Map(rows.map((r) => [r.pid, r]));
+    expect(ancestry(by.get(15)!, by)).toEqual({ agentsIo: false, where: { mux: 'herdr', terminal: 'Ghostty' }, parentSame: false });
+    expect(ancestry(by.get(22)!, by)).toEqual({ agentsIo: false, where: { mux: 'none', terminal: 'ssh' }, parentSame: false });
+    expect(ancestry(by.get(31)!, by).agentsIo).toBe(true);
+    // agents-io run from a checkout, relative or with runtime options before the script.
+    for (const cmd of ['node packages/daemon/dist/cli.js tui', 'node -r ./trace.cjs /src/agents-io/packages/daemon/dist/cli.js tui', 'node --import tsx packages/daemon/src/cli.ts tui', 'tsx packages/executor/src/main.ts run']) {
+      expect(isAgentsIo(cmd), cmd).toBe(true);
+    }
+    expect(isAgentsIo('node --import tsx ./scripts/other.ts')).toBe(false);
+    expect(harnessOf('node --max-old-space-size=4096 /opt/claude-code/node_modules/@anthropic-ai/claude-code/cli.js')).toBe('claude-code');
+  });
+
+  it('lists hand-started Claude Code bound by its registry; stale registry files, no tty, inner processes, SDK runs and agents-io children are not explicit or not listed', () => {
+    const base = tmp();
+    const c = claudeDir(base);
+    const app = join(base, 'app');
+    const fakes: FakeProc[] = [
+      { pid: 100, ppid: 1, startSec: T, command: '-zsh' },
+      { pid: 101, ppid: 100, startSec: T + 1, command: 'claude' }, // live registry: bound
+      { pid: 102, ppid: 101, startSec: T + 2, tty: null, command: 'claude bg-spare' }, // no tty
+      { pid: 103, ppid: 101, startSec: T + 2, command: 'claude --bg-pty-host' }, // inner: parent is claude
+      { pid: 104, ppid: 100, startSec: T + 5, command: 'claude' }, // stale registry (start differs)
+      { pid: 105, ppid: 100, startSec: T + 6, command: 'claude' }, // SDK entrypoint
+      { pid: 106, ppid: 107, startSec: T + 7, command: 'claude --resume s-6' }, // under aio
+      { pid: 107, ppid: 1, startSec: T, command: 'aio tui' },
+      { pid: 108, ppid: 100, startSec: T + 8, command: 'claude' }, // no registry at all
+      { pid: 109, ppid: 100, startSec: T + 9, command: 'claude' }, // cwd outside the roots
+    ];
+    c.registry(101, { sessionId: 's-1', cwd: app, procStartSec: T + 1, status: 'busy' });
+    c.registry(104, { sessionId: 's-4', cwd: app, procStartSec: T + 300 });
+    c.registry(105, { sessionId: 's-5', cwd: app, procStartSec: T + 6, entrypoint: 'sdk-ts' });
+    c.registry(106, { sessionId: 's-6', cwd: app, procStartSec: T + 7 });
+    c.registry(109, { sessionId: 's-9', cwd: '/elsewhere', procStartSec: T + 9 });
+    c.transcript(app, 's-1', [{ type: 'user', message: { content: 'hi' }, uuid: 'u1' }]);
+    const d = new Discovery({ claudeConfigDirs: [c.dir], ps: () => psText(fakes), home: base, cwdRoots: [base] });
+    const list = d.scan();
+    expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.state, l.entry.note ?? ''])).toEqual([
+      [101, true, 's-1', 'running', ''],
+      [104, false, '-', 'unknown', "its registry file is from another process (stale): can't tell which conversation is its"],
+      [108, false, '-', 'unknown', expect.stringMatching(/^no registry file in ~\/claude \(started with another CLAUDE_CONFIG_DIR\? give aio-exec the same one; or Claude Code before 2\.1\)/)],
+    ]);
+    // 109 is left out (its cwd is outside the roots), and counted.
+    expect(d.outside).toBe(1);
+    expect(list[0]!.entry).toMatchObject({ harness: 'observe-claude', kind: 'claude-code', cwd: '~/app', input: 'none', live: true, startedAt: (T + 1) * 1000 });
+    expect(list[0]!.entry.ref).toMatch(/^d_[a-z2-7]{10}$/);
+    // The ref is stable across scans while the process lives.
+    expect(d.scan()[0]!.entry.ref).toBe(list[0]!.entry.ref);
+  });
+
+  it('with several config dirs, the registry file whose start matches wins over a stale one in an earlier dir; a live one without an id is not guessed', () => {
+    const base = tmp();
+    const old = claudeDir(join(base, 'a'));
+    const cur = claudeDir(join(base, 'b'));
+    const app = join(base, 'app');
+    const fakes: FakeProc[] = [
+      { pid: 100, ppid: 1, startSec: T, command: '-zsh' },
+      { pid: 201, ppid: 100, startSec: T + 1, command: 'claude' },
+      { pid: 202, ppid: 100, startSec: T + 2, command: 'claude' },
+    ];
+    old.registry(201, { sessionId: 'crashed', cwd: app, procStartSec: T - 5000 }); // left by a crash, same pid
+    cur.registry(201, { sessionId: 's-live', cwd: app, procStartSec: T + 1 });
+    cur.transcript(app, 's-live', [{ type: 'user', message: { content: 'hi' }, uuid: 'u1' }]);
+    const reg = cur.registry(202, { sessionId: 'x', cwd: app, procStartSec: T + 2 });
+    writeFileSync(reg, JSON.stringify({ ...JSON.parse(readFileSync(reg, 'utf8')), sessionId: undefined }));
+    cur.transcript(app, 'k-fits', [{ type: 'user', message: { content: 'hi' }, uuid: 'u2' }]); // would be a unique candidate for 202
+    const list = new Discovery({ claudeConfigDirs: [old.dir, cur.dir], ps: () => psText(fakes), home: base, cwdRoots: [base] }).scan();
+    expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.note ?? ''])).toEqual([
+      [201, true, 's-live', ''],
+      [202, false, '-', "its registry file names no session id: can't tell which conversation is its"],
+    ]);
+  });
+});

@@ -1,0 +1,456 @@
+import { inputSummary, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
+import type { Body, HarnessEvent, ItemSummary } from '@agents-io/protocol';
+
+/*
+ * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
+ * §4.7). An allow-list: a line type or value not handled here emits nothing (account lines such as
+ * `session-owner` included, OV-1). Deterministic: the same lines give the same events and ids, never
+ * byte offsets, and a turn's id comes from its opening line alone (`o:<turnPromptId>`, else
+ * `o:<promptId>`, else `o:<fileKey>:<uuid>`), so a turn read again from its start, by a fresh parser,
+ * gets the same ids.
+ *
+ * Shapes, as Claude Code 2.1 writes them: one content block per `assistant` line, several lines
+ * sharing a `message.id` (their reasoning and text are buffered until that message closes, so one
+ * message gives one reasoning item and one text); `tool_result` blocks arrive in `user` lines that
+ * are never a turn's start; a prompt typed while a turn runs is an `attachment` `queued_command`
+ * when the running turn takes it, a `user` line with `promptSource: "queued"` when it starts a turn
+ * of its own (one or the other, never both); `system` `turn_duration` ends a turn.
+ */
+
+type Line = Record<string, any>;
+
+export interface ClaudeParserOptions {
+  /** §4.7: 8 base32 characters of a hash of the native id and the transcript's file name. */
+  fileKey: string;
+  /** For display paths in tool results. */
+  cwd?: string;
+  /** `result.preview` length. Default 400. */
+  previewChars?: number;
+  now?: () => number;
+}
+
+/** Tighter is lower; an unknown mode never counts as a tightening. */
+const MODE_RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5 };
+
+const PASTED = /<\/?pasted_content\b[^>]*>/g;
+const INTERRUPTED = /^\[Request interrupted by user/;
+const CONTINUED = 'This session is being continued';
+const TITLE_MAX = 200;
+
+/** What a `user` line is. */
+type UserKind =
+  | { k: 'results'; blocks: Line[]; interrupted: boolean }
+  | { k: 'interrupted' }
+  | { k: 'compact' }
+  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string }
+  | { k: 'none' };
+
+function textOf(content: unknown): { text?: string; images: number } {
+  if (typeof content === 'string') return { text: content, images: 0 };
+  if (!Array.isArray(content)) return { images: 0 };
+  const texts = content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string);
+  const images = content.filter((b) => b?.type === 'image').length;
+  return { ...(texts.length ? { text: texts.join('\n') } : {}), images };
+}
+
+const unwrap = (s: string) => s.replace(PASTED, '').trim();
+
+function promptTitle(text: string | undefined, images: number): string {
+  const t = oneLine(unwrap(text ?? ''), TITLE_MAX);
+  const img = images ? `[${images} image${images > 1 ? 's' : ''}]` : '';
+  return [t, img].filter(Boolean).join(' ') || '(empty)';
+}
+
+function classifyUser(v: Line): UserKind {
+  const content = v.message?.content;
+  const { text, images } = textOf(content);
+  if (Array.isArray(content) && content.some((b) => b?.type === 'tool_result')) {
+    return { k: 'results', blocks: content.filter((b) => b?.type === 'tool_result'), interrupted: !!text && INTERRUPTED.test(text) };
+  }
+  if (text === undefined && !images) return { k: 'none' };
+  if (v.isCompactSummary === true || text?.startsWith(CONTINUED)) return { k: 'compact' };
+  if (text !== undefined && INTERRUPTED.test(text)) return { k: 'interrupted' };
+  const origin = v.origin?.kind;
+  const source = v.promptSource;
+  // A peer agent's message (written as meta) and a background task's notification wake the agent by themselves.
+  if (origin === 'peer') return { k: 'open', initiator: 'harness', title: 'a message from another agent' };
+  if (v.isMeta === true) return { k: 'none' };
+  if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished' };
+  if (source === 'system' || source === 'sdk') return { k: 'open', initiator: 'harness', title: source === 'sdk' ? promptTitle(text, images) : 'a system prompt' };
+  const plain = unwrap(text ?? '');
+  // Noise the terminal writes as user lines: slash-command records and their output, caveats, instruction files.
+  if (!images && (plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
+  return { k: 'open', initiator: 'foreign', title: promptTitle(text, images) };
+}
+
+/** A line that starts a turn (for `findOpening`): a typed, queued or background prompt. */
+export function claudeOpensTurn(value: unknown): boolean {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object' || v.type !== 'user' || v.isSidechain === true) return false;
+  return classifyUser(v).k === 'open';
+}
+
+/** A line whose tool call carries a plan. */
+export function claudeIsPlan(value: unknown): boolean {
+  const v = value as Line | null;
+  if (!v || v.type !== 'assistant' || v.isSidechain === true || !Array.isArray(v.message?.content)) return false;
+  return v.message.content.some((b: Line) => b?.type === 'tool_use' && planSteps(String(b.name), b.input) !== undefined);
+}
+
+export const CLAUDE_PLAN_HINT = '"TodoWrite"';
+
+function levelOf(b: Body): HarnessEvent['level'] {
+  switch (b.t) {
+    case 'permission.mode':
+    case 'item.started':
+    case 'item.completed':
+    case 'plan.updated':
+    case 'usage':
+      return 'detail';
+    default:
+      return 'primary';
+  }
+}
+
+function audienceOf(b: Body): HarnessEvent['audience'] {
+  switch (b.t) {
+    case 'text.snapshot':
+      return 'answer';
+    case 'item.started':
+    case 'item.completed':
+    case 'plan.updated':
+      return 'commentary';
+    default:
+      return 'status';
+  }
+}
+
+interface Turn {
+  turnId: string;
+  /** The text of each closed message, in order. */
+  text: string[];
+  /** The text since the last tool call: the answer so far. */
+  lastWords?: string;
+  /** `message.id` → its last usage. */
+  usage: Map<string, Record<string, unknown>>;
+  apiError?: string;
+  lastStop?: string | null;
+}
+
+interface Pending {
+  msgId: string;
+  thinking: string[];
+  thinkingKey?: string;
+  text: string[];
+  ts: number;
+}
+
+interface OpenTool {
+  item: ItemSummary;
+  name: string;
+  input: unknown;
+}
+
+export class ClaudeTranscriptParser {
+  private turn: Turn | undefined;
+  private pending: Pending | undefined;
+  private readonly tools = new Map<string, OpenTool>();
+  /** This transcript writes `turn_duration`: turns end there, never on the idle signal. */
+  private timed = false;
+  /** The mode the terminal is in, and the last one reported. */
+  private mode: string | undefined;
+  private reported: string | undefined;
+  private model = '';
+  /** A `compact_boundary` was seen: its summary line says nothing new. */
+  private compacted = false;
+  private out: HarnessEvent[] = [];
+  private ts = 0;
+
+  constructor(private readonly o: ClaudeParserOptions) {}
+
+  get turnOpen(): boolean {
+    return this.turn !== undefined;
+  }
+
+  get turnId(): string | undefined {
+    return this.turn?.turnId;
+  }
+
+  /** The events one transcript line gives. */
+  line(value: unknown): HarnessEvent[] {
+    this.out = [];
+    const v = value as Line | null;
+    if (!v || typeof v !== 'object' || v.isSidechain === true) return this.out;
+    const ts = typeof v.timestamp === 'string' ? Date.parse(v.timestamp) : NaN;
+    this.ts = Number.isFinite(ts) ? ts : (this.o.now ?? Date.now)();
+    switch (v.type) {
+      case 'user':
+        this.onUser(v);
+        break;
+      case 'assistant':
+        this.onAssistant(v);
+        break;
+      case 'system':
+        if (v.subtype === 'turn_duration') {
+          this.timed = true;
+          this.complete('completed', undefined, typeof v.durationMs === 'number' ? v.durationMs : undefined);
+        }
+        else if (v.subtype === 'compact_boundary') this.compaction(v, true);
+        break;
+      case 'attachment':
+        this.onAttachment(v);
+        break;
+      case 'permission-mode':
+        if (typeof v.permissionMode === 'string') this.setMode(v.permissionMode);
+        break;
+      default:
+        break;
+    }
+    return this.out;
+  }
+
+  /** The plan line found before the opening (§4.2): only its plan, outside any turn. */
+  plan(value: unknown): HarnessEvent[] {
+    this.out = [];
+    const v = value as Line | null;
+    for (const b of (v?.message?.content ?? []) as Line[]) {
+      const steps = b?.type === 'tool_use' ? planSteps(String(b.name), b.input) : undefined;
+      if (steps) this.emit({ t: 'plan.updated', steps });
+    }
+    return this.out;
+  }
+
+  /**
+   * A live signal that the agent is idle (the registry says `idle`): for transcripts without
+   * `turn_duration`, the turn ends when its last message ended the turn and no tool is open. Once a
+   * `turn_duration` line was seen it does nothing (the registry may say idle before that line is
+   * written, and the line carries the duration).
+   */
+  idle(): HarnessEvent[] {
+    this.out = [];
+    this.ts = (this.o.now ?? Date.now)();
+    if (!this.timed && this.turn && this.tools.size === 0 && this.turn.lastStop === 'end_turn') this.complete('completed');
+    return this.out;
+  }
+
+  /** The conversation ended under the observer: the process exited, or `/clear` started another one. */
+  end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[] {
+    this.out = [];
+    this.ts = (this.o.now ?? Date.now)();
+    if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
+    else this.complete('interrupted', { code: 'conversation_cleared', retryable: false, message: 'the conversation was cleared in the terminal' });
+    return this.out;
+  }
+
+  // ---------- lines ----------
+
+  private onUser(v: Line): void {
+    const u = classifyUser(v);
+    switch (u.k) {
+      case 'results':
+        this.flush();
+        for (const b of u.blocks) this.result(b, v);
+        if (u.interrupted) this.complete('interrupted');
+        return;
+      case 'interrupted':
+        this.complete('interrupted');
+        return;
+      case 'compact':
+        if (!this.compacted) this.compaction(v, false);
+        this.compacted = false;
+        return;
+      case 'open': {
+        const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
+        this.open(v, u.initiator, base);
+        if (typeof v.uuid === 'string') this.emit({ t: 'item.completed', item: { itemId: `user:${v.uuid}:0`, type: 'user_message', title: u.title, status: 'completed' } }, `user:${v.uuid}:0`);
+        return;
+      }
+      default:
+        this.flush();
+    }
+  }
+
+  private onAttachment(v: Line): void {
+    const a = v.attachment as Line | undefined;
+    if (a?.type !== 'queued_command' || a.isMeta === true) return;
+    const origin = a.origin?.kind;
+    if (!(origin === 'human' || (origin === undefined && a.commandMode === 'prompt'))) return;
+    if (typeof v.uuid !== 'string') return;
+    // Taken by the running turn, or (none running) a turn of its own.
+    if (!this.turn) this.open(v, 'foreign', undefined);
+    else this.flush();
+    const { text, images } = textOf(a.prompt);
+    const itemId = `user:${v.uuid}:0`;
+    this.emit({ t: 'item.completed', item: { itemId, type: 'user_message', title: promptTitle(text, images), status: 'completed' } }, itemId);
+  }
+
+  private onAssistant(v: Line): void {
+    const m = v.message as Line | undefined;
+    if (!m || !Array.isArray(m.content)) return;
+    if (!this.turn) this.open(v, 'harness', undefined); // output no prompt started: the agent went on by itself
+    const turn = this.turn!;
+    if (typeof m.model === 'string' && m.model && m.model !== '<synthetic>') this.model = m.model;
+    if (v.isApiErrorMessage === true || v.apiError !== undefined) {
+      this.flush();
+      const said = textOf(m.content).text;
+      const msg = oneLine((said ?? '').split('\n')[0] || `API error${typeof v.error === 'string' ? `: ${v.error}` : ''}`, 300);
+      turn.apiError = msg;
+      this.emit({ t: 'notice', code: 'other', message: msg });
+      return;
+    }
+    turn.apiError = undefined;
+    const msgId = String(m.id ?? v.uuid);
+    if (this.pending && this.pending.msgId !== msgId) this.flush();
+    if (m.usage && typeof m.usage === 'object') turn.usage.set(msgId, m.usage);
+    const base = typeof v.apiBlockIndex === 'number' ? v.apiBlockIndex : 0;
+    (m.content as Line[]).forEach((b, i) => {
+      if (b?.type === 'thinking' || b?.type === 'redacted_thinking') {
+        const p = this.pendingFor(msgId);
+        p.thinking.push(typeof b.thinking === 'string' ? b.thinking : '');
+        p.thinkingKey ??= `reasoning:${v.uuid}:${base + i}`;
+      } else if (b?.type === 'text' && typeof b.text === 'string') {
+        this.pendingFor(msgId).text.push(b.text);
+      } else if (b?.type === 'tool_use' || b?.type === 'server_tool_use' || b?.type === 'mcp_tool_use') {
+        this.flush();
+        turn.lastWords = undefined; // what it said before a call is not its answer
+        this.toolStarted(b);
+      } else if (typeof b?.type === 'string' && b.type.endsWith('_tool_result') && b.tool_use_id !== undefined) {
+        // A server tool's result (web search, web fetch, code execution) comes in the assistant message itself.
+        const failed = typeof b.content?.type === 'string' && b.content.type.endsWith('_error');
+        const said = failed ? String(b.content.error_code ?? 'error') : Array.isArray(b.content) ? `${b.content.length} result${b.content.length === 1 ? '' : 's'}` : '';
+        this.result({ tool_use_id: b.tool_use_id, content: said, is_error: failed }, v);
+      }
+    });
+    if (m.stop_reason !== undefined) turn.lastStop = m.stop_reason;
+    if (m.stop_reason === 'refusal') this.complete('failed', { code: 'refusal', retryable: false });
+  }
+
+  // ---------- pieces ----------
+
+  private pendingFor(msgId: string): Pending {
+    this.pending ??= { msgId, thinking: [], text: [], ts: this.ts };
+    return this.pending;
+  }
+
+  /** The buffered message closes: one reasoning item, and the turn's text so far. */
+  private flush(): void {
+    const p = this.pending;
+    this.pending = undefined;
+    if (!p || !this.turn) return;
+    if (p.thinking.length && p.thinkingKey) {
+      const said = p.thinking.join('\n\n');
+      const item: ItemSummary = { itemId: p.thinkingKey, type: 'reasoning', title: oneLine(said, 120) || 'thinking', status: 'completed' };
+      this.emit({ t: 'item.completed', item }, p.thinkingKey);
+    }
+    if (p.text.length) {
+      const t = p.text.join('\n\n');
+      this.turn.text.push(t);
+      this.turn.lastWords = this.turn.lastWords ? `${this.turn.lastWords}\n\n${t}` : t;
+      this.emit({ t: 'text.snapshot', text: this.turn.text.join('\n\n'), final: false });
+    }
+  }
+
+  private toolStarted(b: Line): void {
+    const id = String(b.id);
+    const name = String(b.name);
+    const tool = mcpTool(name);
+    const summary = inputSummary(name, b.input);
+    const item: ItemSummary = {
+      itemId: id,
+      type: itemType(name),
+      title: itemTitle(name, b.input),
+      status: 'running',
+      ...(summary ? { inputSummary: summary } : {}),
+      ...(tool ? { tool } : {}),
+    };
+    this.tools.set(id, { item, name, input: b.input });
+    this.emit({ t: 'item.started', item }, id);
+    const steps = planSteps(name, b.input);
+    if (steps) this.emit({ t: 'plan.updated', steps });
+  }
+
+  private result(b: Line, v: Line): void {
+    if (!this.turn) return;
+    const id = String(b.tool_use_id);
+    const known = this.tools.get(id);
+    this.tools.delete(id);
+    const isError = b.is_error === true;
+    const text = resultPreviewText(known?.name ?? '', known?.input, b.content, v.toolUseResult, isError, this.o.cwd);
+    const p = preview(text, this.o.previewChars ?? 400);
+    const item: ItemSummary = {
+      ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
+      status: isError ? 'failed' : 'completed',
+      result: { preview: p.preview, truncated: p.truncated, isError },
+    };
+    this.emit({ t: 'item.completed', item }, id);
+  }
+
+  private compaction(v: Line, boundary: boolean): void {
+    this.flush();
+    this.compacted = boundary;
+    const itemId = `compaction:${v.uuid}:0`;
+    this.emit({ t: 'item.completed', item: { itemId, type: 'compaction', title: 'compacted the conversation', status: 'completed' } }, itemId);
+    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' });
+  }
+
+  private open(v: Line, initiator: 'foreign' | 'harness', base: string | undefined): void {
+    if (this.turn) this.complete('completed');
+    else this.flush();
+    const turnId = base !== undefined ? `o:${base}` : `o:${this.o.fileKey}:${v.uuid}`;
+    this.turn = { turnId, text: [], usage: new Map() };
+    this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
+    if (typeof v.permissionMode === 'string') this.mode = v.permissionMode;
+    if (this.mode !== undefined) {
+      this.emit({ t: 'permission.mode', mode: this.mode, previous: this.reported ?? '', model: this.model, trigger: 'terminal' });
+      this.reported = this.mode;
+    }
+  }
+
+  /** A mode line: within a turn a tightening is reported now; a loosening shows at the next turn's start. */
+  private setMode(mode: string): void {
+    this.mode = mode;
+    if (!this.turn || this.reported === undefined) return;
+    const now = MODE_RANK[mode];
+    const was = MODE_RANK[this.reported];
+    if (now !== undefined && was !== undefined && now < was) {
+      this.emit({ t: 'permission.mode', mode, previous: this.reported, model: this.model, trigger: 'terminal' });
+      this.reported = mode;
+    }
+  }
+
+  private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }, durationMs?: number): void {
+    const t = this.turn;
+    if (!t) return;
+    this.flush();
+    for (const [id, open] of this.tools) this.emit({ t: 'item.completed', item: { ...open.item, status: 'skipped' } }, id);
+    this.tools.clear();
+    if (t.lastWords && status !== 'ambiguous') this.emit({ t: 'text.snapshot', text: t.lastWords, final: true });
+    const usage = sumUsage(t.usage);
+    const whole = usage || durationMs !== undefined ? { ...(usage ? { usage } : {}), ...(durationMs !== undefined ? { durationMs } : {}) } : undefined;
+    if (whole) this.emit({ t: 'usage', usage: whole });
+    if (status === 'completed' && t.apiError) (status = 'failed'), (error = { code: 'api_error', retryable: false, message: t.apiError });
+    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}) });
+    this.turn = undefined;
+  }
+
+  private emit(body: Body, itemId?: string): void {
+    const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
+    this.out.push({
+      ts: this.ts,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(itemId !== undefined ? { itemId } : {}),
+      level: levelOf(body),
+      audience: audienceOf(body),
+      durability: 'durable',
+      body,
+    });
+  }
+}
+
+/** The turn's tokens: each message's last usage, summed over its distinct `message.id`s (numbers only). */
+function sumUsage(per: Map<string, Record<string, unknown>>): Record<string, number> | undefined {
+  if (!per.size) return undefined;
+  const sum: Record<string, number> = {};
+  for (const u of per.values()) for (const [k, n] of Object.entries(u)) if (typeof n === 'number') sum[k] = (sum[k] ?? 0) + n;
+  return sum;
+}

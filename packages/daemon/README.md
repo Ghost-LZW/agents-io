@@ -690,6 +690,14 @@ machine); `aio executor list` shows each machine, connected or away. Without the
 section a `remote` instance refuses to open. Not yet: approval cards, revocation, TLS on the
 listener, and a queue for a machine that is away (its turns wait for it).
 
+On any machine with `aio-exec`, `aio-exec observe` lists the Claude Code sessions someone started by
+hand in a terminal there (bound to their conversation, or unbound with the reason), and
+`aio-exec observe --follow <ref>` prints one's turns, tools and answers as they happen (`--json`:
+one session event per line). It reads only Claude's per-process registry files and transcripts,
+never its sign-in, and sends nothing anywhere; following from the host comes later
+(`docs/design/observe-only/`). A terminal started with another `CLAUDE_CONFIG_DIR` is seen when
+`aio-exec observe` runs with the same one.
+
 What changed for embedders with executors (2026-12-04): a fifth built-in harness kind, `remote`
 (`@agents-io/harness-remote`), and a built-in feature module, `executors` (off unless its section
 is in the config); `builtinHarnesses.kinds` ends with `remote`.
