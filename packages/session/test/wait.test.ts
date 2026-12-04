@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Body, Wait } from '@agents-io/protocol';
-import { Hub, SqliteSessionLog, WaitDispatcher, WaitRegistry, type ChildEnd } from '../src/index.js';
+import type { Body, ReplyRoute, Wait } from '@agents-io/protocol';
+import { Hub, SqliteSessionLog, WaitDispatcher, WaitRegistry, waitNoticeLine, type ChildEnd, type WaitChannel, type WaitRate } from '../src/index.js';
 import { draft } from './helpers.js';
 
 /*
@@ -16,7 +16,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; now?: () => number; keepDoneMs?: number } = {}) {
+function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; now?: () => number; keepDoneMs?: number; channel?: WaitChannel; rate?: WaitRate } = {}) {
   const log = new SqliteSessionLog(o.path ? { path: o.path } : {});
   const hub = new Hub(log);
   const registry = new WaitRegistry({ db: log.db, ...(o.now ? { now: o.now } : {}) });
@@ -28,6 +28,8 @@ function world(o: { path?: string; ended?: (k: string) => ChildEnd | undefined; 
     ...(o.ended ? { ended: o.ended } : {}),
     ...(o.now ? { now: o.now } : {}),
     ...(o.keepDoneMs !== undefined ? { keepDoneMs: o.keepDoneMs } : {}),
+    ...(o.channel ? { channel: o.channel } : {}),
+    ...(o.rate ? { rate: o.rate } : {}),
   });
   const add = (b: Body, extra: Parameters<typeof draft>[1] = {}, key = 's') => hub.append(key, draft(b, extra));
   const turn = (id: string, text: string, key = 's', inputIds: string[] = [], status: 'completed' | 'failed' = 'completed') => {
@@ -270,5 +272,183 @@ describe('wait dispatcher: stop, resume, limits, pruning', () => {
     w.waits.start();
     expect(w.registry.get('wt_away')).toBeUndefined();
     expect(w.feed()).toEqual([]);
+  });
+});
+
+/** A channel that records what the dispatcher asks of it (docs/design/waited-on §6.1). */
+function recorder(to: ReplyRoute | null = { channel: 'fake', account: 'default', conversationId: 'dm-owner' }) {
+  const route = to ?? undefined;
+  const mirrors: string[] = [];
+  const lines: { operationId: string; text: string; actions?: { id: string; label: string }[] }[] = [];
+  const channel: WaitChannel = {
+    route: () => route,
+    mirrorable: () => true,
+    mirror: (child, turnId) => (mirrors.push(`${child}:${turnId}`), true),
+    send: async (_w, _r, l) => void lines.push(l),
+  };
+  return { channel, mirrors, lines };
+}
+
+/** `human`: asked of a person (`me`, the waiter, or the principals named); `false`: answered by the policy. */
+const question = (requestId: string, human: boolean | string[] = true): Body => ({
+  t: 'request.opened',
+  requestId,
+  kind: 'question',
+  title: 'Which branch?',
+  risk: {},
+  questions: [{ id: '0', text: 'Rebase onto which branch?', options: [{ label: 'main' }, { label: 'release' }], multiSelect: false }],
+  allowedDecisions: ['answer', 'deny'],
+  allowAlways: false,
+  defaultDeny: false,
+  resolver: human ? { kind: 'human', principals: human === true ? ['me'] : human, routes: [] } : { kind: 'auto', decision: { kind: 'deny', message: 'no' } },
+});
+
+describe('wait dispatcher: needs_you (increment 2)', () => {
+  it('a request a person is asked is one needs_you (not the end); auto-answered ones, a re-opened one and one answered before it is read are not; the turn after it is still told #WN-2', async () => {
+    const w = world();
+    w.waits.start();
+    w.person('wt_q', { child: 's' });
+    w.add({ t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: null }, { turnId: 't1' });
+    w.add(question('q_auto', false), { turnId: 't1' });
+    w.add(question('q1'), { turnId: 't1' });
+    await settle();
+    w.add(question('q1'), { turnId: 't1' });
+    w.add({ t: 'request.resolved', requestId: 'q1', decision: { kind: 'answer', answers: { '0': 'main' } }, by: { kind: 'human', id: 'me' } }, { turnId: 't1' });
+    await settle();
+    expect(w.feed()).toEqual([
+      expect.objectContaining({
+        eventId: 'needs_you:s:q1',
+        event: 'needs_you',
+        final: false,
+        block: expect.objectContaining({ event: 'agent.needs_you', turnId: 't1', request: { requestId: 'q1', kind: 'question', title: 'Which branch?', questions: [expect.objectContaining({ text: 'Rebase onto which branch?' })], answerable: true } }),
+      }),
+    ]);
+    expect(w.registry.get('wt_q')).toMatchObject({ state: 'active' });
+    expect(waitNoticeLine(w.feed()[0]!)).toBe('s (main) needs you: Rebase onto which branch?  1) main  2) release');
+    w.add({ t: 'text.snapshot', text: 'on main now', final: true }, { turnId: 't1', audience: 'answer' });
+    w.add({ t: 'turn.completed', turnId: 't1', status: 'completed' }, { turnId: 't1' });
+    await settle();
+    expect(w.feed().map((n) => n.eventId)).toEqual(['needs_you:s:q1', 'turn:s:t1']);
+    expect(w.feed()[1]!.block.lastText).toBe('on main now');
+
+    // Read late (after a restart): a request already answered is not told.
+    w.person('wt_late', { child: 's', until: 'end' });
+    w.waits.stop();
+    w.add({ t: 'turn.started', turnId: 't2', inputIds: [], replyRoute: null }, { turnId: 't2' });
+    w.add(question('q2'), { turnId: 't2' });
+    w.add({ t: 'request.resolved', requestId: 'q2', decision: null, by: 'timeout' }, { turnId: 't2' });
+    w.waits.start();
+    expect(w.feed().filter((n) => n.wait === 'wt_late').map((n) => n.eventId)).toEqual([]);
+  });
+
+  it('a run child\'s question is needs_you, then its end is finished; only an observed child\'s stall is needs_you with no request #WN-2', async () => {
+    const w = world({ ended: () => ({ status: 'completed', exitCode: 0 }) });
+    w.waits.start();
+    w.person('wt_run_r', { child: 'run:r', until: 'end' });
+    w.add({ t: 'turn.started', turnId: 'tr', inputIds: [], replyRoute: null }, { turnId: 'tr' }, 'run:r');
+    w.add(question('q9'), { turnId: 'tr' }, 'run:r');
+    // Asked of someone else (a chat identity): told, but the waiter may not answer it.
+    w.add(question('q10', ['lark-bot:ou_x']), { turnId: 'tr' }, 'run:r');
+    await settle();
+    expect(w.feed().filter((n) => n.child === 'run:r').map((n) => n.block.request?.answerable)).toEqual([true, false]);
+    w.add({ t: 'turn.completed', turnId: 'tr', status: 'completed' }, { turnId: 'tr' }, 'run:r');
+    w.add({ t: 'notice', code: 'session_ended', message: 'run r completed' }, {}, 'run:r');
+    await settle();
+    expect(w.feed().filter((n) => n.child === 'run:r').map((n) => `${n.event}:${n.final}`)).toEqual(['needs_you:false', 'needs_you:false', 'finished:true']);
+
+    const obs = 'observe:m1/abc';
+    w.person('wt_obs', { child: obs, until: 'end' });
+    w.person('wt_plain', { child: 'p', until: 'end' });
+    w.add({ t: 'notice', code: 'stalled', message: 'no visible progress for 12 min' } as never, {}, obs);
+    w.add({ t: 'session.state', state: 'stalled' }, {}, obs);
+    w.add({ t: 'session.state', state: 'stalled' }, {}, 'p');
+    await settle();
+    const stalled = w.feed().filter((n) => n.child === obs);
+    expect(stalled).toEqual([expect.objectContaining({ event: 'needs_you', final: false, block: expect.objectContaining({ request: null, state: 'stalled', message: 'no visible progress for 12 min' }) })]);
+    expect(stalled[0]!.eventId).toMatch(/^needs_you:observe:m1\/abc:stalled:\d+$/);
+    expect(w.feed().filter((n) => n.child === 'p')).toEqual([]);
+    // Read again: the claim holds.
+    w.waits.pumpChild(obs);
+    expect(w.feed().filter((n) => n.child === obs)).toHaveLength(1);
+  });
+});
+
+describe('wait dispatcher: a person\'s channel (increment 2)', () => {
+  it('a covered turn is mirrored once and the end is one line, both only after the row; a re-read or a restart asks neither again #WN-7', async () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'aio-wait-ch-')), 'log.sqlite');
+    dirs.push(join(path, '..'));
+    const r = recorder();
+    const a = world({ path, channel: r.channel });
+    a.waits.start();
+    a.person('wt_m', { child: 's' });
+    a.add({ t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: null }, { turnId: 't1' });
+    await settle();
+    expect(r.mirrors).toEqual(['s:t1']);
+    a.waits.pumpChild('s');
+    a.waits.stop();
+    a.log.close();
+
+    const b = world({ path, channel: r.channel });
+    b.waits.start();
+    b.add({ t: 'text.snapshot', text: 'done it', final: true }, { turnId: 't1', audience: 'answer' });
+    b.add({ t: 'turn.completed', turnId: 't1', status: 'completed' }, { turnId: 't1' });
+    await settle();
+    b.waits.pumpChild('s');
+    expect(r.mirrors).toEqual(['s:t1']);
+    expect(r.lines).toEqual([{ operationId: 'wait:wt_m:turn:s:t1', text: 's (main) turn completed. done it' }]);
+    b.log.close();
+  });
+
+  it('no route: the feed only; a run\'s own wait is not mirrored by the dispatcher (its route is one of the run\'s observe routes) #WN-7', async () => {
+    const none = recorder(null);
+    const w = world({ channel: none.channel });
+    w.waits.start();
+    w.person('wt_n', { child: 's' });
+    w.turn('t1', 'x');
+    await settle();
+    expect(none.mirrors).toEqual([]);
+    expect(none.lines).toEqual([]);
+    expect(w.feed()).toHaveLength(1);
+
+    const r = recorder();
+    const v = world({ channel: r.channel, ended: () => ({ status: 'completed', exitCode: 0 }) });
+    v.waits.start();
+    v.waits.register({ id: 'wt_run_r1', child: { sessionKey: 'run:r1' }, waiter: { person: 'me' }, events: ['needs_you', 'finished'], until: 'end', answerBy: 'person', madeBy: 'run.start', cursor: 0 });
+    v.add({ t: 'turn.started', turnId: 'tr', inputIds: [], replyRoute: null }, { turnId: 'tr' }, 'run:r1');
+    v.add({ t: 'turn.completed', turnId: 'tr', status: 'completed' }, { turnId: 'tr' }, 'run:r1');
+    v.add({ t: 'notice', code: 'session_ended', message: 'run r1 completed' }, {}, 'run:r1');
+    await settle();
+    expect(r.mirrors).toEqual([]);
+    expect(r.lines.map((l) => l.operationId)).toEqual([expect.stringMatching(/^wait:wt_run_r1:ended:run:r1:\d+$/)]);
+    expect(r.lines[0]!.text).toBe('run:r1 (dev) finished: completed.');
+  });
+
+  it('past waits.rate.perChild, mirrors fold into one digest line per window with a Stop notices button; the feed still gets every row; the end line is always sent #WN-7', async () => {
+    let now = 1_000_000;
+    const r = recorder();
+    const w = world({ channel: r.channel, rate: { count: 2, windowMs: 60_000 }, now: () => now });
+    w.waits.start();
+    w.person('wt_r', { child: 's', until: 'end' });
+    for (const t of ['t1', 't2', 't3', 't4']) w.turn(t, t);
+    await settle();
+    expect(r.mirrors).toEqual(['s:t1', 's:t2']);
+    expect(r.lines).toEqual([
+      {
+        operationId: `wait:wt_r:digest:${now}`,
+        text: 's: more than 2 notices in 1 min; the rest of them are in /waits (aio notify) until the window ends. Stop them: /waits stop wt_r',
+        actions: [{ id: 'wait:wt_r:stop', label: 'Stop notices' }],
+      },
+    ]);
+    expect(w.feed()).toHaveLength(4);
+    now += 61_000;
+    w.turn('t5', 't5');
+    await settle();
+    expect(r.mirrors).toEqual(['s:t1', 's:t2', 's:t5']);
+    // An until-"turn" wait's end line goes out whatever the rate says (the same person and child: past it, its mirror folds).
+    w.person('wt_end', { child: 's' });
+    w.person('wt_end2', { child: 's' });
+    w.turn('t6', 't6');
+    await settle();
+    expect(r.lines.filter((l) => l.operationId.includes(':turn:')).map((l) => l.operationId)).toEqual(['wait:wt_end:turn:s:t6', 'wait:wt_end2:turn:s:t6']);
   });
 });

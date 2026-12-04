@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { SessionEvent, Wait, WaitEvent, WaitNotice, WaitNoticeBlock, WaitState, Waiter } from '@agents-io/protocol';
+import { waitActionId, type ReplyRoute, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { SessionLog } from './log.js';
 
 /*
@@ -7,9 +7,12 @@ import type { SessionLog } from './log.js';
  * goes. `WaitRegistry` keeps the waits, the claims of what each one already told
  * (`wait_delivered`) and every person's feed (`wait_notices`) in SQLite, next to the session log.
  * `WaitDispatcher` reads each waited child's committed log after the wait's cursor and derives
- * the events (`turn`, `finished`); for a person waiter the feed row, the claim and the cursor are
- * written in one transaction, so a notice is never lost across a restart and never told twice.
- * The hub's event listener only wakes a pump: the pump reads the log, a missed wake-up loses nothing.
+ * the events (`needs_you`, `turn`, `finished`); for a person waiter the feed row, the claim and the
+ * cursor are written in one transaction, so a notice is never lost across a restart and never told
+ * twice. Only then is the person's channel touched, at most once (`WaitChannel`): the child's covered
+ * turn is mirrored onto their route (claimed `mirror:<turnId>` first), and the line that ends the
+ * wait goes through the outbox under `wait:<waitId>:<eventId>`. The hub's event listener only wakes
+ * a pump: the pump reads the log, a missed wake-up loses nothing.
  */
 
 const DAY = 86_400_000;
@@ -50,7 +53,13 @@ export interface WaitRegistryOptions {
   now?: () => number;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'pruneClaims' | 'pruneNotices';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+
+/** `waits.rate.perChild`: at most `count` channel notices per (waiter, child) in `windowMs`; past it one digest line per window. */
+export interface WaitRate {
+  count: number;
+  windowMs: number;
+}
 
 export class WaitRegistry {
   readonly db: DatabaseSync;
@@ -77,6 +86,9 @@ export class WaitRegistry {
         UNIQUE (wait_id, event_id)
       );
       CREATE INDEX IF NOT EXISTS wait_notices_principal ON wait_notices (principal, seq);
+      CREATE TABLE IF NOT EXISTS wait_rates (
+        key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL, folded INTEGER NOT NULL
+      ) WITHOUT ROWID;
     `);
     const p = (sql: string) => this.db.prepare(sql);
     const cols = 'seq, at, wait_id, event_id, event, child, final, block, read_at';
@@ -96,6 +108,9 @@ export class WaitRegistry {
       pruneClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
       // Only read rows: an unread one is what someone has not been told yet (WN-2), kept until read.
       pruneNotices: p('DELETE FROM wait_notices WHERE read_at IS NOT NULL AND read_at < ?'),
+      rateGet: p('SELECT window_start, count, folded FROM wait_rates WHERE key = ?'),
+      ratePut: p('INSERT INTO wait_rates (key, window_start, count, folded) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count, folded = excluded.folded'),
+      pruneRates: p('DELETE FROM wait_rates WHERE window_start < ?'),
     };
     for (const r of this.q.all.all() as { json: string }[]) {
       const w = JSON.parse(r.json) as Wait;
@@ -166,6 +181,28 @@ export class WaitRegistry {
     return seq;
   }
 
+  /** Claim `eventId` for a wait outside a feed row (`mirror:<turnId>`): true the first time only. */
+  claim(waitId: string, eventId: string): boolean {
+    return Number(this.q.claim.run(waitId, eventId, this.now()).changes) > 0;
+  }
+
+  /**
+   * Count one channel notice under `key` (a waiter and a child) in the current window of `r`:
+   * `ok` while within `r.count`; past it `fold` is true once per window (the digest line goes out
+   * then), and the window's start names that line. Kept in SQLite: a restart resets nothing.
+   */
+  rate(key: string, r: WaitRate): { ok: boolean; fold: boolean; windowStart: number } {
+    const now = this.now();
+    const row = this.q.rateGet.get(key) as { window_start: number; count: number; folded: number } | undefined;
+    const fresh = !row || now - Number(row.window_start) >= r.windowMs;
+    const windowStart = fresh ? now : Number(row!.window_start);
+    const count = (fresh ? 0 : Number(row!.count)) + 1;
+    const ok = count <= r.count;
+    const fold = !ok && (fresh || Number(row!.folded) === 0);
+    this.q.ratePut.run(key, windowStart, count, fold ? 1 : fresh ? 0 : Number(row!.folded));
+    return { ok, fold, windowStart };
+  }
+
   notices(person: string, o: NoticeQuery = {}): WaitNotice[] {
     const after = o.after ?? 0;
     const all = o.all ? 1 : 0;
@@ -207,6 +244,7 @@ export class WaitRegistry {
         this.q.pruneClaims.run(id);
       }
       this.q.pruneNotices.run(before);
+      this.q.pruneRates.run(before);
     });
     for (const id of gone) this.waits.delete(id);
     return gone;
@@ -244,6 +282,21 @@ export interface ChildEnd {
   error?: { code: string; message?: string };
 }
 
+/**
+ * Where a person waiter is told besides the feed (docs/design/waited-on §6.1): the kernel's side of
+ * a channel. Called only after the feed row, the claim and the cursor are written, at most once each.
+ */
+export interface WaitChannel {
+  /** The wait's route now (its own, or the deployment's default for the person); undefined: the feed only. */
+  route(w: Wait): ReplyRoute | undefined;
+  /** Whether the child's turn can be mirrored on `route` now: it runs, and does not reach the route already (its reply route, a mirror, a request's card). */
+  mirrorable(child: string, turnId: string, route: ReplyRoute): boolean;
+  /** Render the child's running turn on `route` too (`Lane.mirror`); false when it cannot. */
+  mirror(child: string, turnId: string, route: ReplyRoute): boolean;
+  /** One plain line on `route` through the outbox (once per `operationId`, whatever it settles). */
+  send(w: Wait, route: ReplyRoute, line: { operationId: string; text: string; actions?: { id: string; label: string }[] }): Promise<unknown>;
+}
+
 export interface WaitDispatcherOptions {
   registry: WaitRegistry;
   /** The session log (committed events) and the hub's listener of them. */
@@ -265,12 +318,48 @@ export interface WaitDispatcherOptions {
   maxChildren?: number;
   /** `lastText`: at most this many characters of the end of the child's answer (default 1000). */
   lastTextChars?: number;
+  /** A person waiter's channel (mirrored turns, the end line, digest lines); without it, the feed only. */
+  channel?: WaitChannel;
+  /** `waits.rate.perChild` (default 10 per 15 min): channel notices per (waiter, child) before they fold into a digest line. */
+  rate?: WaitRate;
   onError?(err: unknown, waitId: string): void;
 }
 
 export type RegisterResult = { ok: true; wait: Wait; created: boolean } | { ok: false; code: 'limit'; message: string };
 
 const isRunKey = (key: string) => key.startsWith('run:');
+/** An agent someone started in a terminal, followed by an executor's observe mode. */
+const isObservedKey = (key: string) => key.startsWith('observe:');
+
+const oneLine = (s: string, n: number) => {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/**
+ * One notice as one line, the same in a chat and a terminal: `run:r_42 (dev) finished: completed.
+ * Done: …`, `run:r_42 (dev) needs you: Rebase onto which branch?  1) main  2) release`. The child's
+ * words (`lastText`, a question) are shown, never interpreted.
+ */
+export function waitNoticeLine(n: { event: WaitEvent; block: WaitNoticeBlock }, textChars = 400): string {
+  const b = n.block;
+  const who = `${b.child.sessionKey}${b.child.agent !== undefined ? ` (${b.child.agent})` : ''}`;
+  if (n.event === 'needs_you') {
+    const r = b.request;
+    if (!r) return `${who} needs you: ${b.state ?? 'waiting'}${b.message ? ` (${oneLine(b.message, 200)})` : ''}.`;
+    const q = r.questions?.[0];
+    const options = q?.options?.length ? `  ${q.options.map((o, i) => `${i + 1}) ${oneLine(o.label, 60)}`).join('  ')}` : '';
+    const more = (r.questions?.length ?? 0) > 1 ? ` (+${r.questions!.length - 1} more question${r.questions!.length > 2 ? 's' : ''})` : '';
+    return `${who} needs you: ${oneLine(q?.text ?? r.title, 300)}${more}${options}`;
+  }
+  const what =
+    n.event === 'finished'
+      ? `finished: ${b.status ?? 'ended'}${b.exitCode !== undefined && b.exitCode !== 0 ? ` (exit ${b.exitCode})` : ''}`
+      : `turn ${b.status ?? 'completed'}`;
+  const error = b.error ? ` [${b.error.code}${b.error.message ? `: ${oneLine(b.error.message, 200)}` : ''}]` : '';
+  const text = b.lastText ? ` ${oneLine(b.lastText, textChars)}` : '';
+  return `${who} ${what}${error}.${text}`;
+}
 
 export class WaitDispatcher {
   readonly registry: WaitRegistry;
@@ -278,6 +367,7 @@ export class WaitDispatcher {
   private readonly keepDoneMs: number;
   private readonly maxChildren: number;
   private readonly lastTextChars: number;
+  private readonly rate: WaitRate;
   /** Children with a scheduled pump. */
   private readonly due = new Set<string>();
   /** Long polls on a person's feed. */
@@ -292,6 +382,7 @@ export class WaitDispatcher {
     this.keepDoneMs = o.keepDoneMs ?? 7 * DAY;
     this.maxChildren = o.maxChildren ?? 100;
     this.lastTextChars = o.lastTextChars ?? 1000;
+    this.rate = o.rate ?? { count: 10, windowMs: 900_000 };
   }
 
   /** Listen to the log and pump every active wait from its cursor (what was committed while stopped too). */
@@ -442,8 +533,10 @@ export class WaitDispatcher {
 
   /**
    * Derive this wait's events from its child's log after its cursor and tell them. The cursor
-   * moves only with a notice or to a `turn.completed` (never into a turn still going, whose start
-   * and text the next read needs); a `run:` child's only with its end (its log is one turn).
+   * moves only with a notice that ends a turn or the wait, or to a `turn.completed` (never into a
+   * turn still going, whose start and text the next read needs); a `run:` child's only with its end
+   * (its log is one turn). A `needs_you` and a mirror are claimed by id instead, so reading the same
+   * turn again tells neither twice.
    */
   private pump(w: Wait): void {
     if (!('person' in w.waiter)) return; // session waiters: a later increment
@@ -454,6 +547,7 @@ export class WaitDispatcher {
     const inputId = typeof w.until === 'object' ? w.until.inputId : undefined;
     let inputTurn: string | undefined;
     let lastAnswer: string | undefined;
+    let lastNotice: string | undefined;
     const texts = new Map<string, string>();
     let safe = cursor;
     let info: WaitNoticeBlock['child'] | undefined;
@@ -462,14 +556,22 @@ export class WaitDispatcher {
       const agent = this.o.agentOf?.(child);
       return (info = { sessionKey: child, ...(agent !== undefined ? { agent } : {}) });
     };
-    const tell = (d: Omit<WaitDelivery, 'tell'>, seq: number): boolean => {
-      const told = this.registry.deliver(w, { ...d, tell: d.final || w.events.includes(d.event) }, seq);
+    const events = this.o.log.read(child, cursor);
+    // Requests answered (or gone) by the end of what is read: a late read does not tell them.
+    const closed = new Set(events.flatMap((e) => (e.body.t === 'request.resolved' ? [e.body.requestId] : [])));
+    /** `advance`: the cursor moves to `seq` (a turn's end, the wait's end); else it stays and the claim dedupes. */
+    const tell = (d: Omit<WaitDelivery, 'tell'>, seq: number, advance = true): boolean => {
+      const told = this.registry.deliver(w, { ...d, tell: d.final || w.events.includes(d.event) }, advance ? seq : w.cursor);
       w = this.registry.get(w.id)!;
-      cursor = seq;
-      if (told !== undefined) this.wakeFeed((w.waiter as { person: string }).person);
+      if (advance) cursor = seq;
+      if (told !== undefined) {
+        this.wakeFeed((w.waiter as { person: string }).person);
+        this.onTold(w, d);
+      }
       return d.final;
     };
-    for (const e of this.o.log.read(child, cursor)) {
+    const covers = (turnId: string) => w.until === 'end' || w.until === 'turn' || (inputId !== undefined && inputTurn === turnId);
+    for (const e of events) {
       const b = e.body;
       switch (b.t) {
         case 'text.snapshot':
@@ -481,10 +583,71 @@ export class WaitDispatcher {
         case 'turn.started':
         case 'turn.adopted':
           if (inputId !== undefined && b.inputIds.includes(inputId)) inputTurn = b.turnId;
+          if (covers(b.turnId)) this.mirror(w, b.turnId);
           break;
         case 'input.consumed':
-          if (inputId !== undefined && b.inputIds.includes(inputId)) inputTurn = b.turnId;
+          if (inputId !== undefined && b.inputIds.includes(inputId)) {
+            inputTurn = b.turnId;
+            this.mirror(w, b.turnId);
+          }
           break;
+        case 'notice':
+          if (b.code !== 'session_ended') {
+            lastNotice = b.message;
+            break;
+          }
+          {
+            const end = this.o.ended?.(child);
+            const block: WaitNoticeBlock = {
+              event: 'agent.finished',
+              wait: w.id,
+              child: childInfo(),
+              ...(end ? { status: end.status, ...(end.exitCode !== undefined ? { exitCode: end.exitCode } : {}), ...(end.error ? { error: end.error } : {}) } : { status: 'ended' }),
+              ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
+            };
+            tell({ eventId: `ended:${child}:${e.seq}`, event: 'finished', block, final: true }, e.seq);
+            return;
+          }
+        case 'request.opened': {
+          // The attention rule (attention.ts): a request a person is asked is `needs_you`.
+          if (b.resolver?.kind !== 'human' || closed.has(b.requestId)) break;
+          if (!run && e.turnId !== undefined && !covers(e.turnId)) break;
+          const block: WaitNoticeBlock = {
+            event: 'agent.needs_you',
+            wait: w.id,
+            child: childInfo(),
+            ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+            request: {
+              requestId: b.requestId,
+              kind: b.kind,
+              title: b.title,
+              ...(b.expiresAt !== undefined ? { expiresAt: b.expiresAt } : {}),
+              // A secret question's text is shown; its answer never is (it is not in the log).
+              ...(b.questions?.length ? { questions: b.questions.slice(0, 8).map((q) => ({ ...q, ...(q.options ? { options: q.options.slice(0, 8) } : {}) })) } : {}),
+              // The lane answers only a listed principal (`resolveCommand`): the waiter may answer
+              // when it is one (the resolver step lists the person waiters, and every owner for an owner).
+              answerable: b.resolver.principals.includes((w.waiter as { person: string }).person),
+            },
+            ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
+          };
+          tell({ eventId: `needs_you:${child}:${b.requestId}`, event: 'needs_you', block, final: false }, e.seq, false);
+          break;
+        }
+        case 'session.state': {
+          // An observed child that shows no progress (observe-only §7): `needs_you`, with no request.
+          if (b.state !== 'stalled' || !isObservedKey(child)) break;
+          const block: WaitNoticeBlock = {
+            event: 'agent.needs_you',
+            wait: w.id,
+            child: childInfo(),
+            request: null,
+            state: 'stalled',
+            ...(lastNotice !== undefined ? { message: lastNotice } : {}),
+            ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
+          };
+          tell({ eventId: `needs_you:${child}:stalled:${e.seq}`, event: 'needs_you', block, final: false }, e.seq, false);
+          break;
+        }
         case 'input.rejected':
         case 'input.cancelled':
           if (!run && inputId !== undefined && inputTurn === undefined && b.inputIds.includes(inputId)) {
@@ -500,8 +663,7 @@ export class WaitDispatcher {
           break;
         case 'turn.completed': {
           if (run) break; // a run's one turn is its end: `finished`
-          const covered = w.until === 'end' || w.until === 'turn' || (inputId !== undefined && inputTurn === b.turnId);
-          if (covered) {
+          if (covers(b.turnId)) {
             const text = texts.get(b.turnId);
             const block: WaitNoticeBlock = {
               event: 'turn.completed',
@@ -517,23 +679,69 @@ export class WaitDispatcher {
           safe = e.seq;
           break;
         }
-        case 'notice': {
-          if (b.code !== 'session_ended') break;
-          const end = this.o.ended?.(child);
-          const block: WaitNoticeBlock = {
-            event: 'agent.finished',
-            wait: w.id,
-            child: childInfo(),
-            ...(end ? { status: end.status, ...(end.exitCode !== undefined ? { exitCode: end.exitCode } : {}), ...(end.error ? { error: end.error } : {}) } : { status: 'ended' }),
-            ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
-          };
-          tell({ eventId: `ended:${child}:${e.seq}`, event: 'finished', block, final: true }, e.seq);
-          return;
-        }
       }
     }
     if (!run && safe > cursor) this.registry.update({ ...w, cursor: safe });
     else if (w.cursor < cursor) this.registry.update({ ...w, cursor });
+  }
+
+  /**
+   * A covered turn of the child, on the person's route (WN-7): one rendering, by the turn mirror
+   * the compositor already draws (progress, the request's buttons and forms, the answer). Claimed
+   * first, so a re-read or a restart never asks twice. A run's own wait has its route among the
+   * run's observe routes already (`run.start`).
+   */
+  private mirror(w: Wait, turnId: string): void {
+    const ch = this.o.channel;
+    if (!ch || (w.madeBy === 'run.start' && isRunKey(w.child.sessionKey))) return;
+    const route = ch.route(w);
+    if (!route || !this.registry.claim(w.id, `mirror:${turnId}`)) return;
+    try {
+      // Counted against the rate only when it would show something.
+      if (!ch.mirrorable(w.child.sessionKey, turnId, route) || !this.allowed(w, route)) return;
+      ch.mirror(w.child.sessionKey, turnId, route);
+    } catch (err) {
+      this.o.onError?.(err, w.id);
+    }
+  }
+
+  /**
+   * After a row was written: the person's channel, at most once. The line that ends the wait is
+   * always sent; a stalled child's `needs_you` is a line too (its request card is the mirrored turn
+   * otherwise), within the rate.
+   */
+  private onTold(w: Wait, d: Omit<WaitDelivery, 'tell'>): void {
+    const ch = this.o.channel;
+    if (!ch) return;
+    const route = ch.route(w);
+    if (!route) return;
+    const stalled = d.event === 'needs_you' && d.block.request === null;
+    if (!d.final && !stalled) return;
+    if (!d.final && !this.allowed(w, route)) return;
+    this.line(w, route, { operationId: `wait:${w.id}:${d.eventId}`, text: waitNoticeLine({ event: d.event, block: d.block }) });
+  }
+
+  /** Within `waits.rate.perChild`? Past it, one digest line per window with a Stop notices button. */
+  private allowed(w: Wait, route: ReplyRoute): boolean {
+    const r = this.registry.rate(`${waiterKey(w.waiter)}|${w.child.sessionKey}`, this.rate);
+    if (r.ok) return true;
+    if (r.fold) {
+      const minutes = Math.max(1, Math.round(this.rate.windowMs / 60_000));
+      this.line(w, route, {
+        operationId: `wait:${w.id}:digest:${r.windowStart}`,
+        text: `${w.child.sessionKey}: more than ${this.rate.count} notices in ${minutes} min; the rest of them are in /waits (aio notify) until the window ends. Stop them: /waits stop ${w.id}`,
+        actions: [{ id: waitActionId(w.id, 'stop'), label: 'Stop notices' }],
+      });
+    }
+    return false;
+  }
+
+  private line(w: Wait, route: ReplyRoute, l: { operationId: string; text: string; actions?: { id: string; label: string }[] }): void {
+    try {
+      void this.o.channel!.send(w, route, l).catch((err: unknown) => this.o.onError?.(err, w.id));
+    } catch (err) {
+      this.o.onError?.(err, w.id);
+    }
   }
 
   private cut(text: string): string {
@@ -545,8 +753,25 @@ export class WaitDispatcher {
   }
 }
 
-/** Events that can end a covered turn or the child: the only ones that wake a pump. */
+/** Events that can be told (or start a covered turn that is mirrored): the only ones that wake a pump. */
 function wakes(e: SessionEvent): boolean {
-  const t = e.body.t;
-  return t === 'turn.completed' || t === 'input.rejected' || t === 'input.cancelled' || (t === 'notice' && e.body.code === 'session_ended');
+  const b = e.body;
+  switch (b.t) {
+    case 'turn.completed':
+    case 'input.rejected':
+    case 'input.cancelled':
+    // A covered turn starting (mirrored), an input taken into one (`until: { inputId }`).
+    case 'turn.started':
+    case 'turn.adopted':
+    case 'input.consumed':
+      return true;
+    case 'request.opened':
+      return b.resolver?.kind === 'human';
+    case 'session.state':
+      return b.state === 'stalled';
+    case 'notice':
+      return b.code === 'session_ended';
+    default:
+      return false;
+  }
 }
