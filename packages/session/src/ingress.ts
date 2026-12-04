@@ -276,6 +276,13 @@ export interface EmitSource {
   evidence: readonly Evidence[];
   /** `caps.declaresSender`: whether it may attach a declared identity to inbound messages. */
   declaresSender: boolean;
+  /**
+   * `caps.agentSenders`: every sender is another party's agent, authenticated by the channel.
+   * Applied after `Policy.identify` (which cannot undo it): kind `agent`, principal its `declared`
+   * with label `agent` when that is in the channel's namespace (`<channel>:<id>`; null otherwise or
+   * without one), `trustedAgent`, never `self` (ID-7). Default false.
+   */
+  agentSenders?: boolean;
 }
 
 /**
@@ -384,7 +391,7 @@ export class Ingress {
       const first = await running.catch(() => undefined);
       return first?.accepted ? { ...first, action: 'duplicate', envelope: norm, ...capped } : this.accept(env, source);
     }
-    const p = this.process(norm, capped.claimedEvidence).then((r) => ({ ...r, envelope: norm, ...capped }));
+    const p = this.process(norm, capped.claimedEvidence, source).then((r) => ({ ...r, envelope: norm, ...capped }));
     this.inflight.set(key, p);
     try {
       const r = await p;
@@ -410,8 +417,8 @@ export class Ingress {
    * (this deployment's own message back is `self`, from the agent whose turn sent it), then the
    * backends' deliveries (a backend's own message back is `self` and nobody's, PB-8: `echoOf`).
    */
-  private async stamp(env: InboundEnvelope): Promise<{ origin: Origin; cause?: InputCause; sent?: ProducingTurn; echoOf?: string[]; pending?: EchoPending }> {
-    const identity = await this.policy.identify({
+  private async stamp(env: InboundEnvelope, source?: Pick<EmitSource, 'agentSenders'>): Promise<{ origin: Origin; cause?: InputCause; sent?: ProducingTurn; echoOf?: string[]; pending?: EchoPending }> {
+    const identified = await this.policy.identify({
       channel: env.channel,
       account: env.account,
       channelUserId: env.sender.channelUserId,
@@ -419,6 +426,18 @@ export class Ingress {
       ...(env.sender.isBot !== undefined ? { isBot: env.sender.isBot } : {}),
       ...(env.sender.declared !== undefined ? { declared: env.sender.declared } : {}),
     });
+    // ID-7: on a channel whose senders are all other parties' agents (`agentSenders`), the channel's
+    // authentication decides, after `identify`: no identity entry and no embedder Policy makes one a
+    // person, a member or the owner, and none is our own (its ids are never this deployment's sends).
+    // Its declared id is a principal only in the channel's own namespace (`<channel>:<id>`): a bridge
+    // declaring a member's or the owner's id (`fake:alice`) gets no principal, as a trusted agent
+    // account's declaration naming a member does (`IdentityMap.identify`).
+    const agentOnly = source?.agentSenders === true;
+    const declared = env.sender.declared;
+    const own = declared !== undefined && declared.length > env.channel.length + 1 && declared.startsWith(`${env.channel}:`);
+    const identity: Awaited<ReturnType<FullPolicy['identify']>> = agentOnly
+      ? { kind: 'agent', principal: own ? { id: declared!, labels: ['agent'] } : null, ...(declared !== undefined ? { declared } : {}), trustedAgent: true }
+      : identified;
     let origin: Origin = {
       kind: identity.kind,
       principal: identity.principal,
@@ -430,10 +449,10 @@ export class Ingress {
     };
     // Our own message back through a channel: found in the outbound index, never by what the envelope says.
     const authentic = RECOVERABLE.includes(env.sender.evidence);
-    const sent = authentic ? this.o.recover?.(env.channel, env.id) : undefined;
+    const sent = authentic && !agentOnly ? this.o.recover?.(env.channel, env.id) : undefined;
     // PB-8: or a message a backend delivered (no turn made it, so it is not in that index). A click is never one:
     // it belongs to the sender of the clicked message (PB-1), whatever id its envelope carries.
-    const echoable = !sent && this.o.deliveredBy !== undefined && mayBeEcho(env);
+    const echoable = !sent && !agentOnly && this.o.deliveredBy !== undefined && mayBeEcho(env);
     const echoOf = echoable ? this.deliverers(env) : [];
     // Not on record: it may still be the message of a deliver in flight. Asked in this same step, so a
     // delivery is always either on record above or in flight here.
@@ -504,8 +523,8 @@ export class Ingress {
     return out;
   }
 
-  private async process(env: InboundEnvelope, claimedEvidence?: Evidence): Promise<IngressResult> {
-    const { origin, cause, echoOf, pending } = await this.stamp(env);
+  private async process(env: InboundEnvelope, claimedEvidence?: Evidence, source?: EmitSource): Promise<IngressResult> {
+    const { origin, cause, echoOf, pending } = await this.stamp(env, source);
 
     // A click on an approval or stop button acts on a request or turn: it goes to the session that
     // owns it (Hub index), which re-checks who may act (resolver eligibility, Policy.control, still
@@ -696,7 +715,8 @@ export class Ingress {
   /**
    * Deliver a queued host-inbound item to a session the host names (`inbound.redispatch`),
    * as the input it was when it arrived: same origin (sender, evidence, route), content,
-   * reply route and channel context, plus `channelContext.redispatchedBy`. Its input id is
+   * reply route and channel context, plus `channelContext.redispatchedBy`; as a turn's input, or
+   * (`on: "context"`, a module's `KernelContext.redispatch`) as context (IN-6). Its input id is
    * `<original>~r<cursor>`. Both explanations are recorded: the new input's
    * (`redispatchOf`), and the original's gains a `redispatched` entry. Idempotency
    * per cursor is the caller's (the queue records it, pending from `beforeDeliver`).
@@ -711,6 +731,8 @@ export class Ingress {
       launch?: SessionLaunch;
       /** U21: `false` = this dispatch hands no channel history. */
       history?: boolean;
+      /** Default `dispatch`; `context` records it as context of the session (IN-6), never a turn's input. */
+      on?: 'dispatch' | 'context';
       by: string;
       /** Called with the placed delivery before it is made: a refusal stops it (nothing delivered or recorded). */
       beforeDeliver?: (d: RouteDelivery, inputId: string, launch?: { cwd?: string; envKeys: string[]; outcome: string }) => { ok: true } | { ok: false; code: string; message: string };
@@ -726,6 +748,7 @@ export class Ingress {
         ...(o.agent !== undefined ? { agent: o.agent } : {}),
         ...(o.session !== undefined ? { session: o.session } : {}),
         ...(o.launch !== undefined ? { launch: o.launch } : {}),
+        ...(o.on !== undefined ? { on: o.on } : {}),
         redispatchOf: { inputId: item.input.inputId, cursor: item.cursor, by: o.by },
       });
     } catch (e) {

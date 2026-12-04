@@ -206,6 +206,9 @@
     "openInbox": {
       "type": "boolean"
     },
+    "agentSenders": {
+      "type": "boolean"
+    },
     "pacing": {
       "type": "object",
       "properties": {

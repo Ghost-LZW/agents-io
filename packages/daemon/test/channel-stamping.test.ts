@@ -123,7 +123,7 @@ describe('channel-stamping: F4 in the config', () => {
   it('two different bridge programs may not share a channel id; one program with two accounts may #ID-3', () => {
     expect(() => resolve([bridge('a', {}, { id: 'web' }), { ...bridge('b', {}, { id: 'web' }), args: ['other.mjs'] }])).toThrow(ConfigError);
     expect(() => resolve([bridge('a', {}, { id: 'web' }), { ...bridge('b', {}, { id: 'web' }), args: ['other.mjs'] }])).toThrow(/different programs under one channel id "web"/);
-    expect(resolve([bridge('a', {}, { id: 'web' }), bridge('b', {}, { id: 'web' })]).channels).toHaveLength(2);
+    expect(resolve([bridge('a', {}, { id: 'web' }), bridge('b', {}, { id: 'web' })]).channels.filter((c) => c.type === 'bridge')).toHaveLength(2);
   });
 
   it('parses an evidence grant on any channel entry; entries without one are unchanged #ID-3', () => {

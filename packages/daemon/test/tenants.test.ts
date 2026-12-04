@@ -232,7 +232,8 @@ describe('TN-6: one platform account, one tenant', () => {
       },
     });
     const view = (name: string) => h.tenants.list().find((t) => t.name === name)!;
-    expect(view('').channels).toEqual(['lark-bot (default)']);
+    // The host's own config gets the implicit agent mailbox (CF-4); a tenant not in tenants.local none (TN-3).
+    expect(view('').channels).toEqual(['lark-bot (default)', 'mailbox (me)']);
     expect(view('alice')).toMatchObject({ state: 'running', channels: ['lark-bot (default)'] });
     // erin runs, without the two accounts others hold.
     expect(view('erin')).toMatchObject({ state: 'running', channels: ['lark-bot (b)', `lark-bot (x): ${ACCOUNT_HELD}`, `lark-bot (h): ${ACCOUNT_HELD}`] });
@@ -381,7 +382,7 @@ describe('TN-5: without tenants nothing changes', () => {
     const b = await LocalClient.connect(join(plain.dir, 'bare.sock'));
     cleanups.push(() => b.close());
     expect((await b.hello({ token: readTokenFile(tokenPath(join(plain.dir, 'bare.sock'))), name: 'test' })).features).toEqual(hello.features);
-    expect(await c.tenantList()).toEqual({ tenants: [{ name: '', state: 'running', local: true, owners: 0, channels: ['lark-bot (default)'] }] });
+    expect(await c.tenantList()).toEqual({ tenants: [{ name: '', state: 'running', local: true, owners: 0, channels: ['lark-bot (default)', 'mailbox (me)'] }] });
     await expect(c.tenantApply('carol')).rejects.toThrow(/serves no tenants/);
     expect(existsSync(join(plain.dir, 'tenants'))).toBe(false);
     expect(plain.lines).toEqual([]);

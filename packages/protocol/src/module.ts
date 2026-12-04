@@ -174,7 +174,8 @@ export interface ModuleRunDefaults<C = unknown> {
 
 /**
  * A model tool a module adds to the host's MCP endpoint, next to the host's own (`send_message`, …),
- * under the same per-agent switch (`agents.<name>.tools`: `true`, or a list naming it).
+ * under the same per-agent switch (`agents.<name>.tools`: `true`, or a list naming it; `defaultOn`
+ * also offers it to an agent whose `tools` is unset).
  */
 export interface ModuleToolDef {
   /** The tool's name: lower-case ASCII letters, digits and `_`, starting with a letter; never one of the host's own tools. */
@@ -187,6 +188,15 @@ export interface ModuleToolDef {
   readonly readOnly?: boolean;
   /** Works only while a turn runs in the caller's session (default true; the host refuses the call otherwise, as for its own tools). */
   readonly needsTurn?: boolean;
+  /**
+   * Offered by default (default false): while its module is on, to every agent whose
+   * `agents.<name>.tools` is unset, also when the top-level `outputTools` is false (then the
+   * default-on tools are the only ones that agent gets). An explicit `tools: false` turns it off;
+   * a list offers it only when it names it; `tools: true` (or `outputTools: true`) offers every
+   * tool anyway. For a tool safe in any turn, whoever started it (the agent mailbox's: the module
+   * itself scopes what a turn may do with it).
+   */
+  readonly defaultOn?: boolean;
 }
 
 /** A call of a module's tool, as its handler gets it. */
@@ -1098,9 +1108,20 @@ export interface KernelContext {
   /**
    * Deliver a held input to the session the binding table places it in (or `session` scope, or
    * `agent`), with its original origin, as the host's `inbound.redispatch` does; `by` is recorded.
+   * `on` (default `dispatch`): `context` records it as context of that session instead of a turn's
+   * input (IN-6: handed to its next turn, once, also across a restart). The input id is
+   * `<input>~r<item.cursor>`, so the same item placed again is the lane's duplicate (IN-5).
    * Refused when it cannot be placed, or by the session's lane (`code: "refused"`, its reason).
    */
-  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  /**
+   * The cause an agent-authored send of the turn `turnId` of a session carries (`SendOp.cause`):
+   * the turn's hop + 1 and its chain as an opaque id, the same value the outbox gives that turn's
+   * own sends (EX-5). For a module that carries such a message by itself (the agent mailbox: a
+   * reply it sends at the end of a turn, a draft that waits for the owner's tap). Read only;
+   * undefined when the session's lane does not know the turn (none open, or an unknown turn id).
+   */
+  causeOf(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined;
   /** `aio explain`: a routing record, a side effect by operationId, or (`chain`) an agent input's chain. */
   explain(inputId: string, chain?: boolean): KernelOutcome;
   /** The connected host (the local socket's host role). */

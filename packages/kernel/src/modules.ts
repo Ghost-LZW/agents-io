@@ -177,7 +177,7 @@ export interface ModuleRegistryOptions {
 /** What `kernel:<capability>` may name in `ModuleManifest.needs`: the members of `KernelContext`. */
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
-  'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'explain', 'host',
+  'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
   'schedules', 'subscribe', 'subscribeExternal', 'blobs',
 ];
 
@@ -239,7 +239,7 @@ function badManifest(m: ModuleManifest<any>): string | undefined {
       if (!isObject(t) || typeof t.name !== 'string' || !TOOL_NAME.test(t.name)) return `mcpTools: ${JSON.stringify(isObject(t) ? t.name : t)} is not a tool name (lower-case ASCII letters, digits and _, starting with a letter)`;
       if ((KERNEL_TOOL_NAMES as readonly string[]).includes(t.name)) return `mcpTools: ${t.name} is a kernel tool`;
       if (!nonEmpty(t.description)) return `mcpTools: ${t.name} needs a description`;
-      if (!optBool(t.readOnly) || !optBool(t.needsTurn)) return `mcpTools: ${t.name}: readOnly and needsTurn are booleans`;
+      if (!optBool(t.readOnly) || !optBool(t.needsTurn) || !optBool(t.defaultOn)) return `mcpTools: ${t.name}: readOnly, needsTurn and defaultOn are booleans`;
       try {
         moduleToolInput(t as unknown as ModuleToolDef);
       } catch (e) {
@@ -1088,7 +1088,9 @@ export interface KernelBackend {
   /** The owner's principals and fixed session (`KernelContext.owner`). */
   owner(): { principals: string[]; sessionKey?: string };
   ownerRoute(): ReplyRoute | null;
-  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
+  /** `KernelContext.causeOf`: the cause the outbox gives a send of that turn; undefined for a turn the session's lane does not know. */
+  causeOf(sessionKey: string, turnId: string): { hop: number; chain: string } | undefined;
   explain(inputId: string, chain: boolean): KernelOutcome;
   hostConnected(): boolean;
   hostAnswers(hook: string): boolean;
@@ -1313,7 +1315,14 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       return { principals: [...o.principals], ...(o.sessionKey !== undefined ? { sessionKey: o.sessionKey } : {}) };
     },
     ownerRoute: () => live().ownerRoute(),
-    redispatch: (item, o) => live().redispatch(item, o),
+    redispatch: (item, o) => {
+      if (o?.on !== undefined && o.on !== 'dispatch' && o.on !== 'context') throw new Error(`module ${id}: redispatch: on must be "dispatch" or "context"`);
+      return live().redispatch(item, o);
+    },
+    causeOf: (sessionKey, turnId) => {
+      const c = live().causeOf(text(sessionKey, 'causeOf: sessionKey'), text(turnId, 'causeOf: turnId'));
+      return c ? { hop: c.hop, chain: c.chain } : undefined;
+    },
     explain: (inputId, chain) => live().explain(inputId, chain ?? false),
     host: {
       connected: () => live().hostConnected(),

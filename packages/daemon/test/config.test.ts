@@ -91,7 +91,7 @@ describe('config', () => {
 
     it('the same appId on feishu and lark are two apps; one entry with ":" in its account only warns #CF-3', () => {
       const c = resolve({ channels: [bot('f', { appId: 'cli_x', appSecret: 'x' }), bot('l', { appId: 'cli_x', appSecret: 'y', domain: 'lark' })] }, ENV);
-      expect(c.channels).toHaveLength(2);
+      expect(c.channels.filter((ch) => ch.type === 'lark-bot')).toHaveLength(2);
       expect(c.warnings).toBeUndefined();
       const one = resolve({ channels: [bot('team:1', { appId: 'cli_x', appSecret: 'x' })] }, ENV);
       expect(one.warnings).toEqual([expect.stringContaining('makes route and session keys ambiguous')]);

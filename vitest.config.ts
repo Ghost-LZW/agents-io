@@ -24,6 +24,7 @@ const alias = [
   { find: /^@agents-io\/channel-jsonl-bridge$/, replacement: src('channel/jsonl-bridge') },
   { find: /^@agents-io\/channel-lark-bot$/, replacement: src('channel/lark-bot') },
   { find: /^@agents-io\/channel-mail$/, replacement: src('channel/mail') },
+  { find: /^@agents-io\/channel-mailbox$/, replacement: src('channel/mailbox') },
   { find: /^@agents-io\/channel-persona$/, replacement: src('channel/persona') },
   { find: /^@agents-io\/channel-provider$/, replacement: src('channel/provider') },
   { find: /^@agents-io\/harness-acp$/, replacement: src('harness/acp') },

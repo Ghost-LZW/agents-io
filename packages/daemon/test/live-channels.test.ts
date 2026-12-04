@@ -25,6 +25,8 @@ describe('console.liveChannels', () => {
 
     const r1 = await put({ ...d.config, channels: [one, two] });
     expect(r1).toMatchObject({ applied: 'live', channels: { started: [{ type: 'bridge', account: 'b1' }, { type: 'bridge', account: 'b2' }], stopped: [] } });
+    // The implicit mailbox is neither started nor stopped by an apply.
+    expect([...r1.channels!.started, ...r1.channels!.stopped].map((c) => c.type)).not.toContain('mailbox');
     await until(() => status().filter((c) => c.id === 'raw' && c.state === 'running').length === 2);
     await until(() => existsSync(pids) && readFileSync(pids, 'utf8').trim().split('\n').length === 2);
     const [p1, p2] = readFileSync(pids, 'utf8').trim().split('\n').map(Number);

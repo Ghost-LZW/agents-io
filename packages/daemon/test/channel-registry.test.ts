@@ -64,6 +64,7 @@ describe('the default evidence grant is the composition root\'s (channel-stampin
       ['persona', 'ungranted'],
       ['bridge', 'ungranted'],
       ['module', 'ungranted'],
+      ['mailbox', 'caps'],
     ]);
     const lark = new FakeChannel('lark-bot');
     const gw = await start([{ type: 'lark-bot' }], {

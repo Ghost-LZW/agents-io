@@ -11,6 +11,7 @@
     { "path": "channel/jsonl-bridge" },
     { "path": "channel/lark-bot" },
     { "path": "channel/mail" },
+    { "path": "channel/mailbox" },
     { "path": "channel/persona" },
     { "path": "channel/provider" },
     { "path": "harness/acp" },

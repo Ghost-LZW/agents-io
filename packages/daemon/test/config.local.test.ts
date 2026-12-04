@@ -26,7 +26,8 @@ describe('config', () => {
     expect(c.logPath).toBe(join(c.dataDir, 'log.sqlite'));
     expect(c.socketPath).toBe(join(c.dataDir, 'run', 'aio.sock'));
     expect(c.cwd).toBe('/work');
-    expect(c.channels).toEqual([]);
+    // Only the implicit agent mailbox (CF-4): idle until the owner's first aio mail invite or join.
+    expect(c.channels).toEqual([{ type: 'mailbox', account: 'me', enabled: true, listen: { host: '0.0.0.0', port: 7445 }, defaultMode: 'draft', outbox: { days: 7, perPal: { events: 64, bytes: 4194304 }, total: { events: 512, bytes: 33554432 } }, keepDays: 90 }]);
     expect(c.local).toEqual({ principal: { id: 'local:owner', labels: ['owner'] }, session: 'local:main' });
   });
 
@@ -235,7 +236,7 @@ describe('config', () => {
 
     it('explicit env: references per entry, the fallback for one, domain default feishu; encryptKey env: is substituted', () => {
       const c = resolve({ channels: [bot(undefined), bot('proj-a', { appId: 'env:A_ID', appSecret: 'env:A_SECRET', encryptKey: 'env:ENC' }), bot('intl', { appId: 'cli_lit', appSecret: 'env:B_SECRET', domain: 'lark' })] }, ENV);
-      expect(c.channels.map((ch) => [ch.account, ch.config])).toEqual([
+      expect(c.channels.filter((ch) => ch.type === 'lark-bot').map((ch) => [ch.account, ch.config])).toEqual([
         ['default', { appId: 'cli_d', appSecret: 's0', domain: 'feishu' }],
         ['proj-a', { appId: 'cli_a', appSecret: 'sa-secret', encryptKey: 'enc-value', domain: 'feishu' }],
         ['intl', { appId: 'cli_lit', appSecret: 'sb-secret', domain: 'lark' }],

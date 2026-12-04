@@ -1,0 +1,12 @@
+{
+  "name": "@agents-io/channel-mailbox",
+  "version": "0.1.0",
+  "description": "agents-io agent mailbox: letters between people's agents (channel type `mailbox` and feature module `mailbox`, `aio mail`; docs/design/agent-mailbox)",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0"
+  }
+}

@@ -19,6 +19,7 @@
     { "path": "../../channel/http-webhook" },
     { "path": "../../channel/lark-bot" },
     { "path": "../../channel/mail" },
+    { "path": "../../channel/mailbox" },
     { "path": "../../channel/persona" },
     { "path": "../../channel/provider" },
     { "path": "../../channel/jsonl-bridge" }
