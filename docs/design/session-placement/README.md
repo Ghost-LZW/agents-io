@@ -2,7 +2,8 @@
 
 > Status: design (2026-12-05), revised after review. Increment 1 (§6 item 1, placement) is built:
 > see the as-built notes under §1.5. Increment 2 (§6 item 2, create with agents-io's own config)
-> is built: see the as-built notes under §2.6. The rest is not implemented. Written against
+> is built: see the as-built notes under §2.6. Step 1a of §5 (a pane, read only, from the CLI) is
+> built: see the as-built notes under §5.6. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -488,7 +489,7 @@ with these differences:
      `started`, `waiting` (the person answers a startup screen in the tab, §5.2 step 6), `failed`
      with `paneStart.error` (`pane_start_failed`, §5.3), or `pending` for an unchecked create (below).
      A failed start keeps the session (the values were checked; like a first open's `start_failed`);
-     its next input tries again in a new tab.
+     its next input tries again in a new tab (not in step 1a: see "As built (step 1a)" in §5.6).
 
   **Unchecked creates.** Step 4 needs the machine to answer. It is skipped, and the answer says
   `"checked": false`, in two cases: `whenAway: "queue"` with the machine away (the session is pinned
@@ -1397,7 +1398,8 @@ answers `pane_unsupported`.
    is the foreground process group with no other foreground process, as `agent.start` requires, so
    the line is not typed while an rc file or a prompt framework still reads input. Timeout:
    `pane_start_failed` (`detail.step: "tab"`, "the new tab's shell never reached its prompt").
-4. **Launch.** Mint the uuid and a launch id (single use, 60 s). Journal the step `launch` with the
+4. **Launch.** Mint the uuid and a launch id (single use, good while the executor waits for the
+   launcher, from its report to its `exec`: 10 s). Journal the step `launch` with the
    uuid, pane, terminal id and launch id (fsync); from that record on the uuid is in the bindings'
    exclusion set (observe-only §3.5), so the observe scan never offers the new process as a
    hand-started agent and an `open` resuming that uuid is refused `native_in_use` by the executor.
@@ -1619,7 +1621,8 @@ aio: herdr_unavailable: herdr is not running on box-c. Start herdr there, or dro
 - `aio new … [--pane | --pane-required | --headless]`; none: the machine's default, and the placement
   line says which it got and, when a pane was wanted, why it is headless. Exit 65 for
   `herdr_unavailable` and `pane_unsupported` (only with `--pane-required`), 70 for `pane_start_failed`
-  (the session key is printed first; the next input tries again in a new tab). `waiting` prints
+  (the session key is printed first; the next input tries again in a new tab; step 1a: the
+  machine's message says whether it does, §5.6 as built). `waiting` prints
   "waiting in herdr w1:p3: answer its startup screen there" and follows the first turn once it starts.
 - `aio sessions` "where" column `· pane herdr w1:p3` (§1.3); `aio attach` on it behaves as on an
   observed session (typed input refused with the reason in steps 1a-1c; `/interrupt`, `/choose` from
@@ -1707,6 +1710,110 @@ With a fake `herdr` binary (as observe-only §12's herdr row) and a fake termina
 - **Step 4. Codex in a pane** (the shared app-server join; or the rollout parser after observe-only
   increment 3) and a model switch by a `/model` typed through the input path
   (`modelSwitch: "turn"` for pane sessions).
+
+**As built (step 1a, 2026-12-05).** As above (docs/HOSTS.md §4.21; INVARIANTS PL-9), with these
+differences and the choices the design left open:
+
+- **Who sees the new fields.** The daemon lists `session.pane` in `client.features`; clients do not
+  declare it. A create that says `pane` gets `hosting` and `paneStart` or `paneSkipped`; one that
+  does not gets an answer without them and runs headless (there is no `pane.default` yet: §5.6
+  step 1b). `paneStart` also carries the `pane` (as `placement.pane` does once it is bound).
+- **Where the codes come from.** The pane is decided last, after every §2.6 check passed (so the
+  order is §2.6's, then `pane_unsupported`, `herdr_unavailable`). The host refuses or skips itself:
+  `local` (`detail.reason: "local"`, the pane-only instances are step 1b), an executor without the
+  feature `pane` or one that could not be asked (`executor_too_old`), a host connection
+  (`"required"` → `launch_not_allowed`; `true` → headless, `reason: "not_allowed"`; there is no
+  `sessionParams.panes` yet). The kind is the executor's to judge: `place.check` with `pane: true`
+  answers `pane_unsupported` (`reason: "kind"`) for a kind not in its `pane.kinds` (Claude Code
+  only), so the kernel names no harness kind. `herdr_unavailable` comes from the same `place.check`
+  (herdr `session list` only).
+- **When the tab opens.** The host always sends `start: "turn"`, and a lane opens with its first
+  input, so the tab opens when the first message is sent. A create without a first message answers
+  `paneStart: { state: "pending" }` and opens the tab with the first message (§2.2 step 8's "the tab
+  appears even without a first input" is not built). The create waits for the start by reading the
+  session's log, at most 60 s: `session.bound` with `origin: "pane"` (`started`, or `waiting` when
+  the declaration says `starting`), else the first message rejected or its turn failing (`failed`,
+  with `pane_start_failed` unless the error says `herdr_unavailable` or `pane_unsupported`); past
+  60 s, `pending`. `start: "now"` is built on the executor (the open waits for ready or waiting, its
+  deadline the open's plus the start timeout) and not used by the host.
+- **The start on the executor.** `pane:<instance>` is a `PaneHarness` served like an instance (not in
+  the inventory); its steps journal `tab` and `launch` (fsync) and `tab.done` under the open's `cid`
+  (`Journal.panes`). `pane.workspace` is not built: herdr picks the workspace. The shell wait polls
+  every 250 ms for 10 s; ready when the registry file of the launcher's pid names the uuid (its
+  `procStart` is not compared); `agent list` (`blocked`) is asked every second, before ready (a
+  startup screen) and after (the choiceless request, as observe-only 1c). The owner key and the
+  terminal id are journaled only as far as `tab.done` / `launch` say (the pid's start, for restarts,
+  comes with step 1c).
+- **The launch line** carries the launcher, its socket's path and the id: ` exec '<node>' [<node
+  flags>] '<aio-exec>' 'pane-launch' '--socket' '<path>' <id>` (a compiled binary: itself alone). The
+  socket path is in it because the launcher runs in the pane's environment, which need not name
+  the executor's state directory; it is not a setting (PL-2 holds). The socket is `<state>/pane.sock`
+  (0600), or one in a private temporary directory when that path is too long for a socket. The
+  launcher `exec`s with `process.execve` (Node ≥ 24), after telling the executor `exec` on the
+  socket; the socket closing with the old image is the bind's success.
+- **The command line.** `claude --session-id <uuid> [--model <id>] --permission-mode <m>
+  [--disallowedTools …] [--append-system-prompt <instructions>] [-- <first message>]`: the model is
+  `run.model` as the executor reads it for the headless adapter (the host's, else the instance's
+  `run.model`); the permission mode is the instance profile's as the headless adapter derives it
+  (the default agent's `bypass` profile gives `bypassPermissions`, whose warning is a startup
+  screen); the instructions go inline (no file); the first message after `--`, at most 16 KiB
+  (more: `pane_start_failed launch`). An effort is not given (the interactive CLI's flag is not
+  checked) and the declaration's note names it. `--effort`, `--disallowedTools` and the initial
+  prompt's transcript line are still to be checked against the interactive CLI.
+- **What the host sees.** `session.bound` with the declaration is sent at ready (or at a startup
+  screen with `starting: true`, then again without it once ready), not at the bind; `session.ready
+  { model }` whenever the transcript's main-thread model changes, so `placement.modelId` follows it.
+  The first turn the transcript opens after the launch takes the host turn's id (its receipt; no
+  text comparison). A pane-hosted session has `placement.observed: false`, its model fields, the
+  pane, `caps.readOnly`, and no `SessionInfo.observed`. Its lane reads its declaration from the log
+  after a daemon restart (`observable`, from the `place:` record's `pane`), so typed input is refused
+  `read_only: type in herdr w1:p3; input from here comes next` before it reaches the machine; the
+  executor answers any later `startTurn` `input_unavailable`.
+- **The observed list** never offers the launched process: discovery hides it (`launched`, from the
+  journals' `launch` records: the uuid and the pid it runs as, the tab's shell pid, which the
+  launcher and the terminal UI keep) when a process of that pid names the uuid by its argv
+  (`--session-id`, there from the start, so also at a startup screen before any registry file and
+  after a `/clear` whose registry names a new id) or by its registry file. This holds across an
+  executor restart. Another process holding the uuid (a `claude --resume <uuid>` typed by hand once
+  the pane's agent exited) is the person's, as for any excluded id. It is hidden instead of listed
+  bound with its session key (that listing comes with `machines[].pane`, step 1b).
+- **A failed start.** The first message must be text (a turn whose input has an image, a file or
+  no text is refused `input_unavailable` and nothing starts: the next message starts it); a first
+  message over 16 KiB or no `claude` on the PATH is `pane_start_failed` with nothing typed, and the
+  next message tries again in the same tab. Once the launch line is typed, a launch that fails
+  (herdr did not take the line, the launcher's report refused or late, the launcher failed before
+  its `exec`) ends the pane session: the binding closes ("the agent in herdr w1:p3 did not start"),
+  its harness slot is free, a later input is `input_unavailable` ("did not start; this session
+  cannot start again: create a new one"), and a reopen is `pane_start_failed` (`step: "tab"`) with
+  no second tab. `aio new` prints the machine's message as it is (exit 70). Starting again in a new
+  tab is step 1c.
+- **Rebind.** An `open` naming the esid of a pane binding this executor follows (a host restart, a
+  lane reopened) is `rebound` like any live binding: no tab, no launch.
+- **The launch id** is good from the launch line until the launcher's `exec`, at most the pane
+  session's `reportMs` (10 s); a launch the executor gives up on or calls off (the binding closed
+  while it launched, the startTurn deadline) is refused to a launcher that comes later, and a
+  launcher that had its answer loses its connection and fails in the tab before its `exec`.
+- **Where panes are on.** The executor lists `pane` only when `process.execve` exists (Node 24, or
+  22.15+ / 23.11+) and the launcher's socket listens; otherwise it says why in its log once and runs
+  headless sessions as before (an `open` with `pane` is `pane_unsupported`, `executor_too_old`).
+- **Refusals a retry may pass.** `herdr_unavailable` is not kept against a create's `opId` (herdr
+  may be started in the meantime): the same create retried asks again. A `place.check` refused for
+  the pane only says the directory it checked first (`detail.cwd`, home shortened), so a create
+  that falls back to headless keeps it for its placement and log line.
+- **What the host reads of the open's answer.** `ExecOpenValue.hosting`, `.pane`, `.cwd` and
+  `.paneStart` are sent but not read by the host in step 1a: the pane reaches `placement.pane` from
+  `session.bound`, and the create's `paneStart` comes from the session log. Between the tab and the
+  launch (`paneStart: pending`) the host does not know the pane yet.
+- **Exit and restarts (step 1c).** When the terminal UI exits, the binding closes with one notice
+  ("the agent in herdr w1:p3 exited") and the host session ends its binding as for any remote
+  harness that ended. A pane binding is never rebuilt: a `startTurn` while it is not followed here is
+  `input_unavailable`, and an open of a binding whose pane start is journaled (a copy, a reopen, an
+  executor restart) is `pane_start_failed` (`step: "tab"`) without a second tab; `open` with
+  `resume` and `pane` is `pane_unsupported` (`reason: "resume"`).
+- **CLI.** `aio new --pane | --pane-required | --headless` (two of them: usage error 2); the line
+  ends `in herdr w1:p3 (new tab)`, `in a new herdr tab with the first message`, or `headless (<why>)`;
+  `waiting` prints a line on stderr and follows the turn; `failed` exits 70 after the key; a daemon
+  without `session.pane` (the answer has no `hosting`) is said on stderr.
 
 ## 6. Proposed invariants (PL)
 

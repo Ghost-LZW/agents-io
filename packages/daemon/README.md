@@ -1004,6 +1004,17 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   lists the names a machine knows. In a chat, `/new --on <machine> --cwd <dir> --model <name>
   [title]` starts a topic placed so, `/model list` lists the names, and `/model <name as listed>`
   (`preset:<p>`, `instance:<i>`, `id:<x>`) sets one.
+- `aio new … --pane | --pane-required | --headless` (feature `session.pane`, docs/HOSTS.md §4.21):
+  `--pane` runs the session's Claude Code in its own terminal UI in a new herdr tab on that machine
+  (another machine, whose executor lists `pane`, with herdr running there), started by that
+  machine's executor on the model name given and a session id it chose; the first message is its
+  initial prompt and its turns show here (`aio attach`), read only from here until pane input lands
+  (typed input is refused `read_only: type in herdr w1:p3; …`). The line says where: `in herdr
+  w1:p3 (new tab)`. Where a tab cannot be had it runs headless and says why (`headless (herdr is
+  not running on box-c)`); `--pane-required` refuses then (65, `herdr_unavailable` or
+  `pane_unsupported` first on stderr). A tab that did not start exits 70 after the key (the session
+  stays; the machine's message says whether the next message tries again or a new session is
+  needed). The first message is text only. None of the three: headless, as before.
 - `aio attach` prints what the session can do under its first line (`can: steer at tool
   boundaries, stop, approvals`, what it cannot after `; cannot:`; `read only: <why>`), again when it
   changes; `/help` leaves out `/steer` where it cannot work and offers only `/interrupt --clear` where the
