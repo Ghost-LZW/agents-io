@@ -867,7 +867,11 @@ goes to its current topic, also from `per-thread` rules such as the default
 ```
 aio serve | attach | input | sessions | watch …                 (as aio-dev; `aio-dev send` is `aio input`)
 aio run --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--timeout 10m] [--observe <route json> …]
-        [--preset <name>] [--model <m>] [--effort <e>] [--profile <p>] [--input-id <id>] [--correlation <id>] -- <instruction>
+        [--preset <name>] [--model <m>] [--effort <e>] [--profile <p>] [--input-id <id>] [--correlation <id>] [--detach] -- <instruction>
+aio wait <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner]
+aio wait list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>
+aio notify [--all] [--follow]
+aio input … --notify <text>
 aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
 aio tail --consumer <name> [--from <cursor>] [--once]
 aio ack --consumer <name> <cursor>
@@ -916,6 +920,18 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   line per tool call / request / notice to stderr, prints the final answer to
   stdout, and exits with the run's exit code. Ctrl-C cancels the run (twice:
   stop waiting).
+- Waits (feature `waits`; docs/HOSTS.md §4.15, docs/design/waited-on): `aio run --detach` makes
+  you the run's waiter and returns at once; `aio wait <run id | session key>` blocks until the run
+  ends (or the session's turn does) and prints it (exit 0 completed, 1 failed, 124 `--timeout`,
+  69 no daemon or one without waits, 75 too many waits; across a daemon restart it reconnects and
+  goes on with the same wait);
+  `aio notify` prints your unread notices and marks them read (`--all`, `--follow`); `aio input
+  --notify` registers the wait before it sends the input; `aio wait list | remove | resume` manage
+  waits, as `/waits` does in `aio attach`. A blocking `aio run` registers a feed-only wait too and
+  marks it read once it printed the end, so a closed terminal loses nothing (past the limit of
+  active waits it runs without one, with a note). Notices are durable: never lost across a daemon
+  restart, never told twice, and an unread one never expires. On a daemon without the feature,
+  `--detach` and `--notify` refuse (nothing runs, nothing is sent).
 - `aio sessions` prints one line per session, tab-separated: key, state, `seq <head>`, then
   `turn`, `requests`, `cwd`, `env` when there are any, and last `attention <state>` with what is
   pending in parentheses (e.g. `attention needs_you (request r1, 2 queued)`; LN-11).

@@ -7,6 +7,7 @@ import { RunSpec } from './run.js';
 import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
+import { WaitEvent, Waiter } from './wait.js';
 import { Watch, WatchAgentEventSource, WatchSourceKind } from './watch.js';
 import { BLOB_FRAME_MAX_BYTES, ResultFrame } from './wire.js';
 
@@ -455,6 +456,18 @@ export const RunStart = Type.Object({
    * shown to the model.
    */
   correlation: Type.Optional(Type.String()),
+  /**
+   * Who must hear how the run goes (feature `waits`, docs/design/waited-on; an older daemon ignores
+   * it and runs with no waiter, so check the feature first): a wait `wt_run_<runId>` is registered
+   * before the run's lane opens, or the run is refused and nothing runs (`unsupported` for a
+   * session waiter, which this version does not deliver to; `forbidden`, `limit`). A re-sent
+   * `run.start` makes no second wait: the first request's `upstream` holds.
+   */
+  upstream: Type.Optional(Waiter),
+  /** With `upstream`: what the waiter hears (default all; a run yields `finished`, never `turn`). */
+  waitFor: Type.Optional(Type.Array(WaitEvent, { minItems: 1 })),
+  /** With `upstream`: who may answer the run's questions (default `person`). */
+  answerBy: Type.Optional(Type.Union([Type.Literal('person'), Type.Literal('upstream')])),
 });
 export type RunStart = Static<typeof RunStart>;
 
@@ -1106,6 +1119,8 @@ export const RunStartResult = Type.Object({
   inputId: Type.Optional(Type.String()),
   /** What the run's turn runs with: the agent's defaults with the overrides applied (`started`, `running`; feature `run.overrides`). */
   run: Type.Optional(RunSpec),
+  /** The run's wait (`wt_run_<runId>`), when it has one (`upstream`, feature `waits`). */
+  wait: Type.Optional(Type.String()),
 });
 export type RunStartResult = Static<typeof RunStartResult>;
 

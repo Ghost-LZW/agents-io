@@ -283,7 +283,11 @@ export const Body = Type.Union([
       Type.Literal('run_timeout'),
       /** The daemon is stopping while a task run goes; the run is interrupted and ends `interrupted` with `daemon_stopping`. */
       Type.Literal('run_stopping'),
-      /** An observed terminal agent's session ended for good (it exited, or was forgotten): written by the host (observe-only §2.5). */
+      /**
+       * The session ended for good, written by the host: an observed terminal agent's session (it exited,
+       * or was forgotten; observe-only §2.5), or a task run's end, written before any cleanup. Its waits
+       * hear `finished` (feature `waits`).
+       */
       Type.Literal('session_ended'),
       Type.Literal('other'),
     ]),

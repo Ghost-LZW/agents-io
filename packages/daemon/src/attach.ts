@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline';
 import type { Tier } from '@agents-io/protocol';
 import { CommandError, type LocalClient } from '@agents-io/kernel';
 import { EventRenderer } from './render.js';
+import { formatNotice, formatWait } from './wait-format.js';
 import { WatchSpecError, formatWatch, parseWatchSpec } from './watch-spec.js';
 
 export type AttachAction =
@@ -15,6 +16,8 @@ export type AttachAction =
   | { kind: 'watch'; op: 'add'; tokens: string[] }
   | { kind: 'watch'; op: 'list'; all: boolean }
   | { kind: 'watch'; op: 'remove'; id: string }
+  | { kind: 'waits'; op: 'list' }
+  | { kind: 'waits'; op: 'stop' | 'resume'; id: string }
   | { kind: 'help' }
   | { kind: 'quit' }
   | { kind: 'none' }
@@ -30,6 +33,8 @@ export const ATTACH_HELP = [
   '/sessions       list sessions',
   '/watch add k=v… watch inputs into this session (e.g. channel=lark-bot conversation=oc_1 mode=digest every=30m)',
   '/watch list     watches into this session (/watch list all: every watch); /watch remove <id>',
+  '/waits          the sessions and runs you wait on, and your unread notices (aio notify reads them)',
+  '/waits stop <id> | /waits resume <id>   stop telling you about one; tell again from where it stopped',
   '/quit           detach (Ctrl-D too); //text sends text starting with /',
 ].join('\n');
 
@@ -70,6 +75,13 @@ export function parseAttachLine(line: string): AttachAction {
       if (op === 'list' || op === 'ls') return { kind: 'watch', op: 'list', all: more[0] === 'all' };
       if ((op === 'remove' || op === 'rm') && more[0]) return { kind: 'watch', op: 'remove', id: more[0] };
       return { kind: 'error', message: 'usage: /watch add k=v… | /watch list [all] | /watch remove <id>' };
+    }
+    case 'waits': {
+      const [op = 'list', id] = rest;
+      if (op === 'list' || op === 'ls') return { kind: 'waits', op: 'list' };
+      if ((op === 'stop' || op === 'remove' || op === 'rm') && id) return { kind: 'waits', op: 'stop', id };
+      if (op === 'resume' && id) return { kind: 'waits', op: 'resume', id };
+      return { kind: 'error', message: 'usage: /waits | /waits stop <id> | /waits resume <id>' };
     }
     case 'help':
     case '?':
@@ -162,6 +174,22 @@ export async function runAttach(o: AttachOptions): Promise<void> {
           }
         } catch (e) {
           out(`   (watch failed: ${e instanceof CommandError ? e.message : e instanceof WatchSpecError ? e.message : (e as Error).message})\n`);
+        }
+        break;
+      case 'waits':
+        try {
+          if (a.op === 'list') {
+            const feed = await client.noticesRead({ limit: 5 });
+            const ws = (await client.waitList({ waiter: feed.person })).filter((w) => w.state !== 'done');
+            out(ws.length ? ws.map((w) => `   ${formatWait(w)}\n`).join('') : '   (no active waits)\n');
+            out(`   ${feed.unread} unread notice${feed.unread === 1 ? '' : 's'}${feed.unread ? ' (aio notify reads them)' : ''}\n`);
+            for (const n of feed.notices) out(`   ${formatNotice(n, { textChars: 160 })}\n`);
+          } else {
+            const w = a.op === 'stop' ? await client.waitRemove(a.id) : await client.waitResume(a.id);
+            out(`   ${w.id} ${w.state}\n`);
+          }
+        } catch (e) {
+          out(`   (waits failed: ${e instanceof CommandError ? (e.code === 'invalid_frame' ? 'this daemon has no waits; upgrade it' : e.message) : (e as Error).message})\n`);
         }
         break;
       case 'choose':

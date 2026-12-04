@@ -165,6 +165,7 @@ import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
+import { KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandTable } from './commands.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
@@ -518,6 +519,8 @@ export class Gateway {
   readonly testHooks: TestHooks | undefined;
   /** Task runs (`run.start`). */
   readonly runs: Runs;
+  /** Waits (docs/design/waited-on): who is told how a session goes; a person's feed. */
+  readonly waits: KernelWaits;
   /** Topics of flat conversations (decision 6), in the log's database. */
   readonly topics: TopicRegistry;
   /** Secret a host presents in `host.hello` (written 0600 next to the socket). */
@@ -778,6 +781,10 @@ export class Gateway {
       recordRunInput: (r) => this.recordRunInput(r),
       hostPeer: () => this.host.hostPeer(),
       onRunEnded: (frame, info) => this.onRunEnded(frame, info),
+      // WN-1: run.start.upstream becomes the run's wait before its lane opens.
+      registerWait: (o) => this.waits.registerRun(o),
+      waitOf: (runId) => this.waits.waitOf(runId),
+      dropWait: (id) => this.waits.drop(id),
       log: (level, msg, data) => this.log(level, msg, data),
     });
     this.host = new HostService({
@@ -862,6 +869,14 @@ export class Gateway {
       lanes: (key) => this.laneAfterClose(key),
       replyRoute: (w) => this.homeRoute(w.target.sessionKey),
       onError: (err, id) => this.log('warn', `watch ${id}: ${(err as Error).message}`),
+    });
+    // Waits live next to the log too: their cursors, claims and the person feed survive a restart (WN-2).
+    this.waits = new KernelWaits({
+      hub: this.hub,
+      ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
+      agentOf: (key) => this.agentOfSession(key),
+      runSettled: (runId) => this.runs.settled(runId),
+      log: (level, msg, data) => this.log(level, msg, data),
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
     this.schedules = new ScheduleDispatcher({
@@ -1219,6 +1234,8 @@ export class Gateway {
       }
       gw.watches.start();
       gw.runs.settleAllDangling();
+      // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
+      gw.waits.start();
       // Sends an earlier process left in flight: unknown, never resent (decision 13).
       for (const r of gw.outbox.recover()) gw.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown, not resent`);
       // PB-8: queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
@@ -1624,6 +1641,11 @@ export class Gateway {
   /** Topic frames on the local socket (LocalHost). */
   get topicFrames(): Pick<Gateway, 'topicList' | 'topicSwitch'> {
     return this;
+  }
+
+  /** `wait.*` and `notices.*` frames on the local socket (LocalHost; feature `waits`). */
+  get waitFrames(): KernelWaits {
+    return this.waits;
   }
 
   /** Host frames on the local socket (LocalHost). */
@@ -5046,6 +5068,8 @@ ${a.summary}` }],
   }
 
   private onRunEnded(frame: RunEnded, info: { agent: string }): void {
+    // Before any cleanup: the run's waits hear `finished` (a person's row is in the feed before run.ended goes out).
+    this.waits.runEnded(frame.sessionKey, `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`);
     this.cleanupSessionWatches(frame.sessionKey, `run ${frame.runId} ${frame.status}`);
     this.emitAgentEvent({
       event: 'agent.finished',
@@ -5311,6 +5335,7 @@ ${a.summary}` }],
     if (this.tokenFile) removeTokenFile(this.tokenFile, this.token);
     if (this.consoleFile && this.console) removeTokenFile(this.consoleFile, this.console.url);
     this.watches.stop();
+    this.waits.stop();
     // A live channel apply in progress finishes (it sees `stopped` and launches nothing more)
     // before the channels are aborted, so none starts after the snapshot below.
     await within(this.applying, 5000);
@@ -5353,6 +5378,7 @@ ${a.summary}` }],
     await within(this.mcp?.close(), 2000);
     await within(new Promise(() => {}), 50);
     this.watches.registry.close();
+    this.waits.close();
     this.hostQueue.close();
     // Anything still sending keeps its in-flight mark; the next start settles it as unknown.
     this.outbox.close();
