@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionCaps",
+  "type": "object",
+  "properties": {
+    "input": {
+      "anyOf": [
+        {
+          "const": "full",
+          "type": "string"
+        },
+        {
+          "const": "limited",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        }
+      ]
+    },
+    "readOnly": {
+      "type": "boolean"
+    },
+    "observed": {
+      "type": "boolean"
+    },
+    "steer": {
+      "anyOf": [
+        {
+          "const": "native",
+          "type": "string"
+        },
+        {
+          "const": "tool_boundary",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        }
+      ]
+    },
+    "interrupt": {
+      "type": "boolean"
+    },
+    "cancelQueued": {
+      "type": "boolean"
+    },
+    "approvals": {
+      "type": "boolean"
+    },
+    "questions": {
+      "type": "boolean"
+    },
+    "resume": {
+      "type": "boolean"
+    },
+    "compact": {
+      "type": "boolean"
+    },
+    "plan": {
+      "type": "boolean"
+    },
+    "tui": {
+      "anyOf": [
+        {
+          "const": "join",
+          "type": "string"
+        },
+        {
+          "const": "takeover",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        }
+      ]
+    },
+    "available": {
+      "anyOf": [
+        {
+          "const": "ready",
+          "type": "string"
+        },
+        {
+          "const": "away",
+          "type": "string"
+        }
+      ]
+    }
+  }
+}

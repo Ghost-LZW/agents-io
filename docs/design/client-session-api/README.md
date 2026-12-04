@@ -1,6 +1,7 @@
 # What a client can rely on: capabilities, history, item output, unconfirmed sends, queue edits
 
-> Status: design (2026-12-05), revised after review the same day. Nothing here is implemented.
+> Status: design (2026-12-05), revised after review the same day. §1's first increment is built (2026-12-05;
+> as built: §1.5, docs/HOSTS.md §4.18, INVARIANTS CL-1); nothing else here is implemented.
 > Written against `origin/main` at `9677262`; every `file:line` below was read then. Nothing was run.
 > Inputs: a study of two MIT-licensed agent clients (an open-source agent desktop and an open-source
 > agent web app). Their mechanisms are described here in agents-io's own terms; no code is taken.
@@ -202,6 +203,40 @@ One PR: `SessionCaps` schema, `client.features`, `Gateway.sessionCaps` with the 
 map, `caps` on `sessions` and `subscribe`, `aio sessions` (column and `--json`) / `aio attach` /
 `/status`. Then the ephemeral `session.caps` event; then the `stableIds` declaration (key, bridge
 feature, adapters).
+
+**As built (first increment, 2026-12-05).** As above, with these differences:
+
+- Every `SessionCaps` field is optional in the schema: a field the daemon cannot tell is left out
+  (an observed session's `input` value it does not know, and the fields below), not only the whole
+  object.
+- `ids` is not sent yet: nothing declares `stableIds`, so it would always say `per_open`; it comes
+  with the `stableIds` step.
+- `tui` is `takeover` or `none` only. Whether a harness can `join` depends on its transport and on a
+  running session (Codex over unix, a bridge program's `nativeClient`), which `sessions` cannot tell
+  without asking the harness; until then it is left out for those.
+- The lane honours `interrupt: false` (CL-1 needs it; before, the interrupt went to the harness
+  anyway: the Claude Code terminal's adapter throws, an observed session's does nothing and the
+  command answered success): a plain `interrupt` is answered `unsupported`; with `cancelQueue` the
+  queue is cleared and the turn goes on (the chat `/stop --clear` says so); a `mode: "interrupt"`
+  input is queued. Each writes a `notice`. (Lane commands are serial with a turn's start, so an
+  interrupt always meets a turn whose binding, and so its caps, is settled.)
+- Caps are never guessed: a probe answer may say `assumed` (the remote harness's fallback before its
+  machine reported the target); the lane goes by it and probes again each turn, the gateway keeps
+  nothing meanwhile. Kept caps carry the instance probed; while it is not the one the session is
+  bound to and runs next (after `/preset`, before the next turn) `caps` is left out, so one
+  instance's probe never goes with another's `compact` and `plan`.
+- `aio attach` sends a `/steer` as a steer even where the caps say `steer: none` (the lane queues
+  it; the client's caps may be stale) and keeps `/interrupt --clear` in `/help` where the session
+  cannot be stopped. It reads `sessions` again after `turn.started` too: `session.bound` reaches
+  only tier `full`. Each such read lists every session (there is no one-session read yet), one at
+  a time per attach. The chat `/status` names `compact` and `plan mode` only where the chat has
+  those commands, and builds only its own session's `SessionInfo`.
+- `available` reads the live lane's adapter, else the instance's (or the launched session's).
+- No kernel scenario `kernel/session-caps.ndjson`: the steer-degrade and interrupt cases are daemon
+  tests (`packages/daemon/test/session-caps.test.ts`), the observed derivation a unit test
+  (`packages/kernel/test/session-caps.test.ts`).
+- The chat stop button is still drawn for every session (a click where `interrupt` is false is now
+  answered `unsupported`); drawing it only where the caps say so is a later step, with §6's queue card.
 
 ## 2. Recorded harness transcripts replayed in tests
 

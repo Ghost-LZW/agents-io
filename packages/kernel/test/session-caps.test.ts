@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vitest';
+import { SessionCaps, errors, type HarnessCaps, type ObserveDeclaration } from '@agents-io/protocol';
+import { capsColumn, capsLine, deriveSessionCaps } from '../src/session-caps.js';
+
+/*
+ * How `SessionInfo.caps` is derived (feature `session.caps`, INVARIANTS CL-1): from the probed caps
+ * and an observed session's declaration only, never guessed; what is unknown is left out.
+ */
+
+const probed: HarnessCaps = {
+  steer: 'tool_boundary',
+  interrupt: true,
+  approvals: true,
+  questions: true,
+  tokenDeltas: false,
+  cancelQueued: true,
+  injectWithoutTurn: false,
+  resume: true,
+  switchModelMidSession: true,
+  switchProfileMidSession: false,
+};
+/** What an observe instance probes (nothing can be done to the terminal agent from here). */
+const observeProbe: HarnessCaps = { ...probed, steer: 'none', interrupt: false, approvals: false, questions: false, resume: false };
+const decl = (o: Partial<ObserveDeclaration>): ObserveDeclaration => ({ input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', ...o });
+
+describe('session caps derivation', () => {
+  it('a session that is not observed: input full, the probed steer, interrupt, approvals, questions and resume, the queue cancellable; what the daemon honours for compact, plan and the terminal UI #CL-1', () => {
+    const c = deriveSessionCaps({ probed, compact: true, plan: false, tui: 'takeover', available: 'ready' });
+    expect(c).toEqual({ input: 'full', readOnly: false, observed: false, steer: 'tool_boundary', interrupt: true, cancelQueued: true, approvals: true, questions: true, resume: true, compact: true, plan: false, tui: 'takeover', available: 'ready' });
+    expect(errors(SessionCaps, c)).toEqual([]);
+    expect(capsColumn(c)).toBe('can steer,stop,queue');
+    expect(capsLine(c)).toBe('can: steer at tool boundaries, stop, approvals, questions, compact, terminal UI');
+  });
+
+  it('what the daemon cannot tell is left out: no compact, plan, tui or available given, none said #CL-1', () => {
+    const c = deriveSessionCaps({ probed: { ...probed, steer: 'none', interrupt: false } });
+    expect(Object.keys(c).sort()).toEqual(['approvals', 'cancelQueued', 'input', 'interrupt', 'observed', 'questions', 'readOnly', 'resume', 'steer']);
+    expect(capsColumn(c)).toBe('can queue');
+    expect(capsLine(c)).toBe('can: approvals, questions; cannot: steer (queued instead), stop');
+  });
+
+  it('an observed session takes input as its declaration says: none is read only (nothing to steer, stop, compact or cancel), pane is limited, native is full; its declaration narrows interrupt and answers; an input value not known is left out #CL-1', () => {
+    const none = deriveSessionCaps({ probed: observeProbe, observe: decl({ note: 'read only: a terminal; type in its terminal' }), compact: true, plan: true });
+    expect(none).toMatchObject({ input: 'none', readOnly: true, observed: true, steer: 'none', interrupt: false, cancelQueued: false, approvals: false, questions: false, compact: false, plan: false });
+    expect(capsColumn(none)).toBe('read only');
+    expect(capsLine(none, 'read only: a terminal; type in its terminal')).toBe('read only: a terminal; type in its terminal');
+    expect(capsLine(none)).toBe('read only: this session takes no input from here');
+
+    // As an observe instance probes it: nothing to steer (the probe says so; the derivation passes it on).
+    const pane = deriveSessionCaps({ probed: observeProbe, observe: decl({ input: 'pane', answers: 'none', interrupt: 'none' }) });
+    expect(pane).toMatchObject({ input: 'limited', readOnly: false, observed: true, steer: 'none', interrupt: false, approvals: false, questions: false, cancelQueued: true });
+    expect(capsColumn(pane)).toBe('can owner input');
+
+    const native = deriveSessionCaps({ probed, observe: decl({ input: 'native', answers: 'native', interrupt: 'native' }) });
+    expect(native).toMatchObject({ input: 'full', readOnly: false, observed: true, interrupt: true, approvals: true, questions: true });
+
+    const future = deriveSessionCaps({ probed, observe: decl({ input: 'voice' }) });
+    expect(future).not.toHaveProperty('input');
+    expect(future).not.toHaveProperty('readOnly');
+    expect(future).not.toHaveProperty('cancelQueued');
+    expect(errors(SessionCaps, future)).toEqual([]);
+  });
+
+  it('a session whose machine is away says so: its inputs wait #CL-1', () => {
+    const c = deriveSessionCaps({ probed: { ...probed, steer: 'none' }, available: 'away' });
+    expect(capsColumn(c)).toBe('can stop,queue (away)');
+    expect(capsLine(c)).toBe('can: stop, approvals, questions; cannot: steer (queued instead); its machine is away (inputs wait)');
+  });
+});

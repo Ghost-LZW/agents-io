@@ -95,6 +95,9 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
 
     const harness = new RemoteHarness({ name: 'claude-a', launch: { machine: 'box-a', target: 'fake' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0) }, log });
     expect((await harness.probe()).caps.steer).toBe('none');
+    // A target the machine never reported: the fallback caps are a stand-in, said so (`assumed`), never told as the session's (CL-1).
+    const unreported = new RemoteHarness({ name: 'claude-b', launch: { machine: 'box-a', target: 'never-reported' }, kernel: { db: h.db, events: (k, from) => h.log.events(k, from ?? 0) }, log });
+    expect(await unreported.probe()).toMatchObject({ version: 'unknown', assumed: true });
     // What the lane would send: a host cwd and the host's MCP endpoint, neither of which may reach the machine.
     const session = await harness.open({ sessionKey: KEY, generation: 1, cwd: '/host/only', run: { harness: 'claude-a', model: 'm', profile: 'default' }, mcp: { url: 'http://127.0.0.1:1/mcp', token: 'host-secret' } });
     const rows: HarnessEvent[] = [];

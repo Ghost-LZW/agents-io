@@ -125,6 +125,12 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('command'), id: Type.String(), command: ClientCommand, opId: Type.Optional(OpId) }),
   /** Value: `SessionInfo[]`. */
   Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String() }),
+  /**
+   * What this daemon speaks (docs/HOSTS.md §4.18). Value: `ClientFeatures`, the kernel's features
+   * and the running modules' as `host.hello` lists them; a client checks a feature here before using
+   * it. An older daemon answers `invalid_frame`: the client takes that as none of them.
+   */
+  Type.Object({ v: V, type: Type.Literal('client.features'), id: Type.String() }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -211,6 +217,43 @@ export const TuiAttach = Type.Object({
 });
 export type TuiAttach = Static<typeof TuiAttach>;
 
+/**
+ * What a session can do (feature `session.caps`, INVARIANTS CL-1): derived by the daemon from what
+ * the harness, its executor and an observed session's declaration say, never from the harness's
+ * name. A field the daemon cannot tell is left out (a client then behaves as without it); the
+ * whole object is absent until the session's harness was probed (or its instance's probe does not
+ * depend on the session). It says what the session can do, not what the caller may do (that stays
+ * `forbidden` at the action). Fields are added only once the daemon honours them.
+ */
+export const SessionCaps = Type.Object({
+  /** `full`; `limited`: typed into an observed agent's terminal pane, owner only; `none`: read only. */
+  input: Type.Optional(Type.Union([Type.Literal('full'), Type.Literal('limited'), Type.Literal('none')])),
+  /** `input` is `none`. */
+  readOnly: Type.Optional(Type.Boolean()),
+  /** A terminal agent a person started by hand, adopted through an executor (`SessionInfo.observed`). */
+  observed: Type.Optional(Type.Boolean()),
+  /** `native`: into the running turn; `tool_boundary`: between its tool calls; `none`: a steer is queued instead. */
+  steer: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('tool_boundary'), Type.Literal('none')])),
+  /** The running turn can be stopped from here; false: an interrupt is answered `unsupported`. */
+  interrupt: Type.Optional(Type.Boolean()),
+  /** Inputs waiting in the session's queue can be cancelled (the daemon's queue: unless read only). */
+  cancelQueued: Type.Optional(Type.Boolean()),
+  /** The harness asks for approvals / asks questions that a client can answer. */
+  approvals: Type.Optional(Type.Boolean()),
+  questions: Type.Optional(Type.Boolean()),
+  /** The harness session can be resumed after its binding closed. */
+  resume: Type.Optional(Type.Boolean()),
+  /** `/compact` (`session.compact`) is honoured. */
+  compact: Type.Optional(Type.Boolean()),
+  /** Plan mode (`/plan`) is honoured. */
+  plan: Type.Optional(Type.Boolean()),
+  /** The harness's own terminal UI on the session (`tui.attach`): `takeover`, `join`, or `none`. */
+  tui: Type.Optional(Type.Union([Type.Literal('join'), Type.Literal('takeover'), Type.Literal('none')])),
+  /** `away`: its machine is not connected; inputs wait in the queue. */
+  available: Type.Optional(Type.Union([Type.Literal('ready'), Type.Literal('away')])),
+});
+export type SessionCaps = Static<typeof SessionCaps>;
+
 export const SessionInfo = Type.Object({
   sessionKey: Type.String(),
   harness: Type.String(),
@@ -234,8 +277,14 @@ export const SessionInfo = Type.Object({
   observed: Type.Optional(
     Type.Object({ machine: Type.String(), input: Type.String(), where: Type.Optional(Type.String()), pane: Type.Optional(ObservePane), note: Type.Optional(Type.String()) }),
   ),
+  /** Feature `session.caps`: what the session can do (`SessionCaps`); absent while unknown, and from a daemon without the feature. */
+  caps: Type.Optional(SessionCaps),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
+
+/** `client.features`'s answer: the features this daemon speaks (as `host.hello` lists them). */
+export const ClientFeatures = Type.Object({ features: Type.Array(Type.String()) });
+export type ClientFeatures = Static<typeof ClientFeatures>;
 
 /**
  * Answer to a client request: a `ResultFrame`. To a frame whose `opId` the daemon honoured
@@ -255,7 +304,8 @@ export type ClientResultFrame = Static<typeof ClientResultFrame>;
 export const ServerFrame = Type.Union([
   /**
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
-   * `{ head }`; sessions → `SessionInfo[]`; topic.list → `Topic[]`; topic.switch →
+   * `{ head, caps? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known); sessions →
+   * `SessionInfo[]`; client.features → `ClientFeatures`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -268,5 +318,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

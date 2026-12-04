@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -17,6 +17,7 @@ import {
   LocalClient,
   TokenError,
   canonical,
+  capsColumn,
   consoleUrlPath,
   harnessModuleCommands,
   readConfigFile,
@@ -56,7 +57,8 @@ local ends (as the local principal)
   aio answer    <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
                                                                       (answers what a child you wait on asks, as you; --choose: the
                                                                        options as numbered, one question; ";" between questions)
-  aio sessions                                                        (one line each; last column: attention, what is pending now)
+  aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
+                                                                       then attention, what is pending now; --json: SessionInfo[] as is)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
 
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
@@ -680,9 +682,23 @@ async function tui(a: CliArgs): Promise<number> {
 
 async function sessions(a: CliArgs): Promise<number> {
   const client = await LocalClient.connect(socketOf(a));
-  for (const s of await client.sessions()) console.log(`${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}`);
+  const list = await client.sessions();
   client.close();
+  if (a.values.json) {
+    console.log(JSON.stringify(list, null, 2));
+    return 0;
+  }
+  for (const s of list) console.log(sessionLine(s));
   return 0;
+}
+
+/**
+ * One line of `aio sessions`: key, state, seq, then what applies of turn, requests, launch, what the
+ * session can do (feature `session.caps`: `can steer,stop,queue`, `read only`; no column while
+ * unknown) and attention (feature `attention`).
+ */
+export function sessionLine(s: SessionInfo): string {
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}`;
 }
 
 /**

@@ -11,7 +11,7 @@ import { cleanups, tmp, until } from './helpers.js';
 /*
  * A harness in another process (`use: "bridge"`, harness/jsonl-bridge) gets what an in-process one
  * gets: what its program declares in its hello reaches the chat commands and `session.compact`
- * (CT-2, CT-3), stop and restart follow its `detach` / `adopts` (RS-2, RS-4, RS-5, RS-8), it reads
+ * (CT-2, CT-3), what its probe says it can do reaches `SessionInfo.caps` (CL-1), stop and restart follow its `detach` / `adopts` (RS-2, RS-4, RS-5, RS-8), it reads
  * the daemon's blob store (MD-1), a launched session's env reaches it as it declares (LA-3), and a
  * hello of the wrong shape fails the start (CF-4). The program is harness/jsonl-bridge's fixture
  * (`serveHarness` over a FakeHarness), which records every call it gets.
@@ -131,6 +131,22 @@ describe('a bridge harness: its declarations', () => {
     const w = await start(tmp(), { ok: bridge(join(dir, 'ok2.jsonl')), later: bridge(later, { TOKEN: 'env:AIO_TEST_UNSET_BRIDGE_TOKEN' }) });
     expect(w.gw.harness('ok').displayName).toBeUndefined();
     expect(calls(later)).toEqual([]);
+  });
+
+  it('what its program says it can do, probed at start, is what a session of it can do before its own lane probed: a steer it cannot do is queued, an interrupt answered unsupported #CL-1', async () => {
+    const dir = tmp();
+    const w = await start(dir, { plug: bridge(join(dir, 'record.jsonl'), { CAPS: JSON.stringify({ steer: 'none', interrupt: false }) }) });
+    const h = await w.host();
+    // Never opened: the instance's probe does not depend on the session. Whether its terminal UI can join depends on the program: left out.
+    const sub = await h.subscribe({ sessionKey: 'local:x', tier: 'card' });
+    expect(sub.caps).toMatchObject({ input: 'full', steer: 'none', interrupt: false, cancelQueued: true });
+    expect(sub.caps).not.toHaveProperty('tui');
+    await sub.close();
+    expect(await h.input('local:x', 'long one')).toMatchObject({ disposition: 'new_turn' });
+    await until(() => !!w.gw.sessions().find((s) => s.sessionKey === 'local:x')?.turnId, 5000);
+    expect(await h.input('local:x', 'and this', 'steer')).toMatchObject({ disposition: 'queued' });
+    await expect(h.command({ type: 'interrupt', sessionKey: 'local:x' })).rejects.toMatchObject({ code: 'unsupported' });
+    expect(w.gw.sessions().find((s) => s.sessionKey === 'local:x')!.caps).toMatchObject({ steer: 'none', interrupt: false });
   });
 });
 

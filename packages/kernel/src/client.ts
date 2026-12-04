@@ -18,6 +18,7 @@ import {
   type ContentBlock,
   type InboundItem,
   type InboundRedispatchResult,
+  type SessionCaps,
   type SessionCompactResult,
   type SessionPrewarmResult,
   type TestFaultResult,
@@ -79,6 +80,8 @@ export interface ClientSubscription extends AsyncIterable<SessionEvent> {
   readonly sessionKey: string;
   /** Log head when the subscription started. */
   readonly head: number;
+  /** Feature `session.caps`: what the session can do, from `subscribe`'s answer; absent while unknown or from an older daemon. */
+  readonly caps?: SessionCaps;
   /** Stop receiving (sends `unsubscribe`). */
   close(): Promise<void>;
 }
@@ -216,6 +219,17 @@ export class LocalClient {
       mode,
       input: { content: [{ type: 'text', text }], ...(inputId ? { inputId } : {}) },
     });
+  }
+
+  /**
+   * What the daemon speaks (`client.features`): its features as `host.hello` lists them. An older
+   * daemon answers `invalid_frame`: none of them (the client behaves as before them).
+   */
+  async features(): Promise<string[]> {
+    const r = await this.request({ type: 'client.features' });
+    if (r.ok) return (r.value as { features?: string[] } | undefined)?.features ?? [];
+    if (r.error?.code === 'invalid_frame') return [];
+    throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
   }
 
   async sessions(): Promise<SessionInfo[]> {
@@ -509,10 +523,11 @@ export class LocalClient {
     const q = new AsyncQueue<SessionEvent>();
     this.subs.get(o.sessionKey)?.close();
     this.subs.set(o.sessionKey, q);
-    const { head } = await this.command<{ head: number }>({ type: 'subscribe', sessionKey: o.sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
+    const { head, caps } = await this.command<{ head: number; caps?: SessionCaps }>({ type: 'subscribe', sessionKey: o.sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
     return {
       sessionKey: o.sessionKey,
       head,
+      ...(caps ? { caps } : {}),
       [Symbol.asyncIterator]: () => q[Symbol.asyncIterator](),
       close: async () => {
         if (this.subs.get(o.sessionKey) === q) this.subs.delete(o.sessionKey);

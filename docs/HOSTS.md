@@ -279,6 +279,7 @@
 - **2026-12-04（观察模式第 1b、1c 增量：把终端里手动启动的 agent 收进宿主，§4.14；INVARIANTS OV-3、OV-6、OV-8、OV-9、OV-10）对严格校验的宿主可见的协议变化**：都是追加的。会话事件：`session.bound` 多可选的 `observe`（`ObserveDeclaration`：`input`、`answers`、`interrupt`、`fidelity`、`where?`、`pane?{mux, server?, id}`、`note?`），`notice.code` 多一个值 `session_ended`（宿主写：观察的会话结束了，那个 agent 退出或被 `aio observe forget`）。`SessionInfo`（`sessions`、`/api/sessions`）多可选的 `observed{machine, input, where?, pane?, note?}`。执行端链路（`exec-wire.ts`）：清单项的 `mode` 多一个值 `"observe"`；`hello` 多可选的 `observed[]`、`observedRev`；执行端 → 宿主多一种帧 `observed{rev, list}`（`ExecObserved`：只有元数据，没有标题，至多 64 条，至多每 2 秒一次）；错误码多 `observe_gone`、`input_unavailable`，结果不明的码多 `process_exited`；`open` 在观察实例上必须带 `resume`（`run` 只是占位）。内核接口（`KernelContext`）：`lanes.open` 的 `opts` 多可选的 `resume`；`agents` 多可选的 `provide(name, adapter)`（模块提供配置里没有的 agent）。JSON Schema 随之更新（`packages/protocol/schema/`）。会话声明 `observe.answers: "none"` 时，它的 `request.opened` 不经 policy，`resolver` 是没有人的 `human`（`principals: []`、`routes: []`，`note` 是那一行说明）：显示为需要人处理，但这里谁都答不了（`resolve` 答 `not_eligible`），不计时、不被自动拒绝，只由执行端的 `request.resolved` 或那一轮结束收尾。没有执行端、或执行端没开观察的部署发出的帧与事件不变。
 - **2026-12-04（插件走公开的模块契约；`external` 回调的 `endpoint` 是任意功能模块的 id）对严格校验的宿主可见的协议变化**：只有一处。`policy { hook: "external" }` 的 `args.endpoint` 原先是 `acp-server` 或 `ag-ui` 两个字面量之一，现在是发起这次询问的功能模块的 id（`ModuleManifest.id`）：一个形如模块 id 的字符串（`^[a-z0-9][a-z0-9._-]*$`，至多 128 个字符；JSON Schema `HostEventFrame.json` 随之更新）。内建的两个北向端点发的值不变；对外 MCP 端点照旧不带这个字段；配置文件 `modules` 条目加载的第三方模块（插件，例如放在别的仓库里、把会话交给某个前端的模块）现在也用它说明自己是谁：`endpoint` 是它的模块 id，`client` 是它给自己那一侧的客户端起的名字，它知道是哪个用户时可另带 `declared`（只是说明，主体仍是插件配置的那一个）。按 `endpoint` 做判断的宿主遇到不认识的值应当按“不认识的来源”处理（拒绝是安全的缺省）。内核保证一个模块只能报自己的 id（`KernelContext.host.external` 遇到别的值直接抛错，不问宿主），所以宿主看到的 `endpoint` 不会被另一个模块冒用。嵌入方：`KernelContext` 新增 `subscribeExternal(sessionKey, { fromSeq? })`（返回 `KernelExternalSubscription`：`head`、`replayed`，然后迭代出后续事件），给把会话展示给守护进程之外的读者的模块用，内核替它过 U20 的门（DL-7：受检的一轮的回答放行之后才给，扣下的永远不给，`internal` 的不给）；`KERNEL_CAPABILITIES` 多了 `subscribeExternal`，`KernelBackend` 不变；`ExternalView`、`replay` 从 `@agents-io/daemon` 的源文件搬到 `@agents-io/kernel`（`external-view.ts`）并由它导出，内建的 ACP 服务端与 AG-UI 端点照旧用它们，行为不变。没有新增内建模块、配置段或 feature：这样的插件不在 `@agents-io/daemon` 里，不写 `modules` 条目的守护进程里没有它。
 - **2026-12-05（agent 邮箱第 1、2 增量，§4.17；INVARIANTS MB-1 到 MB-6）对严格校验的宿主可见的变化**：都是追加的。`ChannelCaps` 多可选的 `agentSenders`（JSON Schema `ChannelCaps`、`ChannelHello` 跟着多了它；bridge 对端也可以在 hello 里声明：它上面的发送者从此都是 agent，永远不是人或主人，主体只认 `<通道>:<id>` 形式的 `declared`，别的声明没有主体，ID-7）。配置文件多一个通道类型 `mailbox`（可选条目，§4.17），没写时守护进程有一条隐式条目 `{ type: "mailbox", account: "me" }`：`GET /api/status` 的 `channels` 多一行 `mailbox`（账号 `me`），`modules` 多一行 `{ id: "mailbox", origin: "builtin", enabled: true, status: { on, pals, port?, url? } }`，`tenant.list` 里宿主自己的 `channels` 多 `mailbox (me)`；它空闲时不开端口。命令行多 `aio mail`。会话：一封开轮的信在 `mailbox:<笔友>` 会话里，来源 `kind: "agent"`、主体 `mailbox:<笔友>`、`adapter: "mailbox"`。嵌入方：`KernelContext` 多 `causeOf(sessionKey, turnId)`（能力 `kernel:causeOf`）、`redispatch` 的选项多 `on: "dispatch" | "context"`，`KernelBackend` 多必填的 `causeOf`；`ModuleToolDef` 多 `defaultOn`；`ChannelRegistryOptions` 多 `implicit`（`ChannelRegistry.implicitEntries()`，配置解析把隐式条目补在写出的条目之后，`isImplicitChannel` 认它，网关只经类型的 `create` 建它，不调 `GatewayOptions.channelAdapter`）；`EmitSource` 多可选的 `agentSenders`；`Router.redirect` / `Ingress.redispatch` 的选项多 `on`。
+- **2026-12-05（会话能做什么，§4.18；INVARIANTS CL-1）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `client.features`（答 `ClientFeatures { features }`，JSON Schema `ClientFeatures.json`；`ClientFrame.json` 随之变）；`SessionInfo` 多可选的 `caps`（`SessionCaps`，JSON Schema `SessionCaps.json`；`SessionInfo.json`、`AdminSessions.json` 随之变）；`subscribe` 的答复多可选的 `caps`；`features` 多 `session.caps`；进程内 harness 的 `HarnessAdapter.probe` 结果多可选的 `assumed`（`remote` 的兜底 caps）。行为：harness 说自己停不下来（`caps.interrupt: false`，例如 Claude Code 的终端接管、观察的终端 agent）时，不带 `cancelQueue` 的 `interrupt` 答 `unsupported`、什么都不做（原先照样交给 harness：终端接管的 adapter 抛错，观察的什么都不做却答成功）；带 `cancelQueue` 的照旧清队列，那一轮继续跑，记一条 `notice`；`mode: "interrupt"` 的输入改为排队（`notice` "interrupt degraded to queue: unsupported"）。`aio sessions` 在 attention 列之前多一列（`can steer,stop,queue` / `read only`），新加 `--json`；`aio attach` 多一行 `can: …`；聊天的 `/status` 多一行 `can: …`，`/stop`、`/steer` 在做不到时如实说。
 
 ### 4.6 模型生成的话题标题（模块 `topic-title`）
 
@@ -311,7 +312,7 @@
 - **没记下的**：守护进程正在停止（`stopped`），或者应答记下之前命令内部出错（`internal`）：重发照常执行。回执本身写不进库时命令答 `internal`，和它一起提交的事件随它回滚：输入没有被接纳，队列没有被清，话题和监听没有建，守护进程的内存里也没有（原来的话题仍是当前的，监听不路由消息）；重发照常执行一次，带着自己 `inputId` 的输入这时照常接纳，不答 `duplicate`。只有 `mode: "steer"` 的 `input` 例外：harness 已经收下这条输入，收不回来，它照样被接纳（这一轮照常结算它），命令仍答 `internal`。这时重发没有应答可答，照常执行：输入带着自己的 `inputId` 时，lane 认得它（重启之后也从日志认得），重发答 `duplicate`，不会再 steer 一次；不带的，重发另取一个 `inputId`，会再 steer 一次。所以 steer 的输入最好带上 `inputId`。
 - 回执不删，不随日志压缩删除，也不随 30 天的保留期清理（同 outbox 的结算记录，INVARIANTS DL-2）。
 - 不带 `opId` 的帧与以前完全一样，应答里也没有这几个字段。别的帧和命令（`resolve`、`subscribe`、`watch.remove`、`tui.attach` 等）重发本来就不会做两次，上面的 `opId` 当作未知字段忽略，应答不带 `opId`。
-- **怎么知道守护进程支持**：`host.hello` 的 `features` 里有 `"client.opId"`。不说 `hello` 的本机客户端看应答：旧守护进程把 `opId` 当未知字段忽略，应答里没有 `opId`；应答带着 `opId` 的，守护进程认了这个 op id（是不是记下了见上面两条）。
+- **怎么知道守护进程支持**：`host.hello` 的 `features` 里有 `"client.opId"`；不说 `hello` 的客户端问 `client.features`（§4.18），旧守护进程答 `invalid_frame`。更旧的连这个也不认时看应答：旧守护进程把 `opId` 当未知字段忽略，应答里没有 `opId`；应答带着 `opId` 的，守护进程认了这个 op id（是不是记下了见上面两条）。
 
 ### 4.8 进程外 harness（`use: "bridge"`，JSONL harness 帧）
 
@@ -686,6 +687,42 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 - 邮箱通道的 `send` 从不直接发给笔友：轮次结束时模块选定回信（MB-2），所以宿主 `deliver` 到 `mailbox` 路由的消息会被拒（`rejected`，"use mailbox_send"）。
 - 两边之间的线上契约（`/mailbox/v1/pair`、`/events`、`/poll`，Bearer 令牌）是包自己的，不是宿主协议：见设计 §5。
 - `aio mail` 经本地 socket 的 `module.connect`（`module: "mailbox"`，`hello` 是设计 §13.1 的操作：`pals`、`name`、`invite`、`join`、`approve`、`decline`、`set`、`remove`、`threads`、`history`、`send`、`decide`、`waiting`、`watch`）；谁能连 socket 谁就能用（SE-2），与 `aio executor` 一样。
+
+### 4.18 会话能做什么（feature `session.caps`；INVARIANTS CL-1）
+
+`docs/design/client-session-api/` §1 的第一个增量。原先客户端看不出一个会话能做什么：`aio attach` 对每个会话都列 `/steer`、`/interrupt`，界面只能按 harness 的名字猜。现在守护进程从已经声明的东西推出来（harness 的 `probe()`、它在另一台机器上时执行端报的、观察的终端 agent 的 `ObserveDeclaration`，再加守护进程自己按什么办事），从不按名字猜：
+
+```jsonc
+// sessions 的答复里每个 SessionInfo，subscribe 的答复 { head, caps } 里同一个对象
+"caps": {
+  "input": "full",            // full | limited（打进观察的终端 agent 的窗格，只有主人）| none（只读）
+  "readOnly": false,          // input 为 none
+  "observed": false,          // 执行端收进来的、人在终端里手动启动的 agent
+  "steer": "tool_boundary",   // native | tool_boundary | none：none 时 steer 排队（lane 本来就这么做）
+  "interrupt": true,          // false：interrupt 答 unsupported
+  "cancelQueued": true,       // 守护进程自己的队列：只读的会话之外都能取消
+  "approvals": true, "questions": true,
+  "resume": true,             // HarnessCaps.resume
+  "compact": true,            // /compact、session.compact 有效
+  "plan": false,              // /plan 有效
+  "tui": "takeover",          // takeover | none；join 这一版不说（见下）
+  "available": "ready"        // ready | away：它的机器不在，输入在队列里等
+}
+```
+
+- **从哪里来**：`steer`、`interrupt`、`approvals`、`questions`、`resume` 是这个会话的 lane 上一次 probe 到的（守护进程按会话记下，lane 关掉之后照样答）。守护进程启动以来这个会话还没 probe 过：只有实例的 probe 与会话无关时（启动时就 probe 的实例，即 `use: "bridge"`）用实例的；`remote` 与观察的会话的 probe 取决于会话，没 probe 过就**没有** `caps`。`remote` 会话的机器还没对这个 target 报过（没有 `hello` 里的清单）时，它的 probe 答的是兜底值，并带 `assumed: true`（`HarnessAdapter.probe` 的结果多一个可选字段）：lane 照它办事、之后每一轮再问一次，直到机器报了为止；这期间守护进程不记它，**没有** `caps`。所有字段都说的是同一个实例：会话现在绑定的、也是它下一轮要跑的那个。`/preset` 把会话换到另一个实例之后、下一轮绑上它之前，或任务运行的实例不是 agent 自己的，**没有** `caps`（不会把一个实例的 probe 和另一个的 `compact`、`plan` 拼在一起）。观察的会话再按它的声明收窄（`interrupt: none` → `interrupt: false`，`answers: none` → `approvals`、`questions` 为 false）；`input` 按声明（`none` → `none`、`pane` → `limited`、`native` → `full`，别的值不说）。`compact`、`plan` 与 `/status`、`/compact`、`/plan` 用的是同一个判断；`tui` 与 `tui.attach` 的判断相同：会接管的是 `takeover`（守护进程没有 CLI 时 `none`），harness 根本没有终端客户端的是 `none`；能不能以另一个客户端加入（Codex 的 unix 传输）要看传输和正在跑的会话，这一版不说（没有这个字段）。`available` 是会话当前绑定的 adapter 的 `availability`。
+- **不知道就不说**：上面推不出来的字段不出现，整个 `caps` 也可能不出现；客户端这时照旧（CL-1）。`caps` 说的是会话能做什么，不是调用者可以做什么：权限照旧在动作上答 `forbidden`。字段只在守护进程确实按它办事之后才加（`queueOps` 等随后面的增量）。
+- **它说做不到的，守护进程也不做**：`steer: none` 的 steer 排队（`input.admitted` 的 `disposition: "queued"`，`notice` "steer degraded to queue: unsupported"）；`interrupt: false` 时不带 `cancelQueue` 的 `interrupt` 答 `unsupported`、什么都不做，带 `cancelQueue` 的清队列、那一轮接着跑（`notice` "interrupt unsupported: …"），`mode: "interrupt"` 的输入排队（`notice` "interrupt degraded to queue: unsupported"）。lane 的命令与一轮的开始是串行的：`interrupt` 看到的总是已经开始、绑定已定的一轮，判断用的就是这个绑定 probe 到的 caps。
+- **变了怎么知道**：这一版没有专门的事件。客户端在已有的事件之后再列一次 `sessions`：`session.bound`（新的绑定；观察的会话的声明随它来）、`turn.started`（绑定在一轮开始前换；`session.bound` 只在 `full` 层，`turn.started` 每一层都有）、`notice { code: "executor_away" }`（不在 `headline`、`final` 层）、`turn.completed`（终端接管在一轮之后离开）。机器重新连上、终端接管离开都没有事件：`available: "away"` 和终端的 `interrupt: false` 要等下一轮开始或结束才刷新。`aio attach` 就这样做（每层都能看到 `turn.started`、`turn.completed`），变了才多打一行。
+- **守护进程说什么 feature：`client.features`**。原先 feature 列表只给说 `host.hello` 的宿主；本机客户端、控制台的 `/ws`、CLI 不说 hello。现在任何客户端连接都可以问：
+
+  ```jsonc
+  { "v": 1, "type": "client.features", "id": "f1" }
+  // → { "v": 1, "type": "result", "id": "f1", "ok": true, "value": { "features": ["session.launch", …, "client.opId", "attention", …, "session.caps"] } }
+  ```
+
+  答的与这个守护进程的 `host.hello` 列的一样（内核的 `FEATURES` 里适用的、后端与租户的、在跑的模块的）。旧守护进程不认这种帧，答 `invalid_frame`：客户端当作一个都没有，照旧行事（`LocalClient.features()` 就这样答 `[]`）。后端钥匙的连接问它答 `forbidden`（PB-1，和别的客户端帧一样）。
+- **命令行与聊天**：`aio sessions` 在 attention 列之前多一列（`can steer,stop,queue`，能做的才写；只读的是 `read only`；机器不在时后面加 `(away)`；没有 `caps` 时没有这一列），`aio sessions --json` 原样打出 `SessionInfo[]`。`aio attach` 连上之后打一行 `can: steer at tool boundaries, stop, approvals`（做不到的写在后面：`; cannot: steer (queued instead), stop`；只读的打 `read only: <原因>`），变了再打一行；`/help` 不列做不到的 `/steer`，停不下来的会话里 `/interrupt` 一行换成 `/interrupt --clear  drop what waits (this session cannot be stopped)`（清队列照样有效）；在不能 steer 的会话里打 `/steer` 先说 "this session cannot steer; the daemon queues it instead"，照样以 steer 发出（lane 会排队；客户端读到的 caps 可能已经过期）。聊天的 `/status` 多一行同样的话，只是 `compact`、`plan mode` 只在聊天里有 `/compact`、`/plan`（模块 `owner-commands` 开着）时列出；停不下来的会话里 `/stop` 答 "This session cannot be stopped from here …"（原先 "Not done: …"），`/stop --clear` 答 "The queue is cleared; the running turn cannot be stopped from here."（不说 "Stopped"），不能 steer 时 `/steer` 答 "This session cannot steer now: queued after the running turn."（原先误答 "Nothing was running: it starts a turn."）。停止按钮、队列卡片只在能做时画，是后面的增量。
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
