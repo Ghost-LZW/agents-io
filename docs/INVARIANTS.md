@@ -60,6 +60,7 @@
 > 2026-11-25：后端钥匙分两级（`docs/design/persona-backend/` §3.2）：一个后端除了原来的读写钥匙，可以另有一把只读钥匙。新增 PB-7（只读钥匙是这个后端的旁观者：`inbound.read` 只看不消费，`blob.stat` / `blob.get`、放开时的 `history.read`，其余一律 `forbidden`，文字固定）；PB-1（hello 应答的 `backend.access`、宿主 hello 的 feature `backends.access`、只读连接不算推送连接）、PB-3（每个后端每级至多一把，各自签发、轮换、作废，只关本级的连接；只读钥匙存在新表 `daemon_backend_access_keys`，旧表不动）、PB-6（`blob.put` 只给读写钥匙）、HQ-1（`peek` 不是消费者）随之更新。原有测试里对 hello、钥匙应答、`verify`、`list` 的全等断言各多了 `access` 一项，没有别的改动。没有配置后端时行为不变。
 > 2026-11-25（评审后）：PB-7 的只读连接从“数量不限”改为有界：每条只读连接至多 4 个在等的长轮询、每个后端至多 32 条说过 hello 的只读连接，超出的答 `busy`（每个等待者在每次入队时都被唤醒重读队列，原先一把只读钥匙可以让每次入队变慢到任意程度）；读写钥匙与宿主 token 的连接不变。PB-3 / PB-7 的注意写明回退窗口：旧版本不删、不作废只读钥匙，回退前先 `aio backend revoke <id> --read`。RS-1 的表补上只读钥匙那张表与两条测试。本次改动挪动了行号的 `文件:行号` 引用（`host.ts`、`gateway.ts`、`records.ts`、`cli.ts`、`local-server.ts`、`host-queue.ts`）按改后的代码更正。
 > 2026-11-25：后端自己发出的消息的回声（`docs/design/persona-backend/` §3.6）：新增 PB-8。凭后端钥匙 `deliver` 的消息没有 turn，不在 ID-8 的出站索引里，经通道回来时原先按那个账号发的普通消息路由，可能进发它的后端的队列（后端回自己的话，成环），也可能命中 `dispatch` 规则开一轮。现在按 `(channel, 消息 id)` 在出站记录里认出它：盖章为本部署自己的（`origin.self`，不带主体），带 `to` 指向发它的后端的规则一律跳过（`explain` 里记 `rejected.code: "own_echo"`，整条解释带 `echoOf`），别的规则照 ID-5 对待回流（要 `includeSelf` 才命中，`dispatch` 降为 `context`）；回声先于投递记录到达时分两步：那个会话的入站先短等进行中的后端投递结算（一次投递合计至多 `backendEchoWaitMs`，缺省 2 秒，只在等了能认出来的地方等），过了之后对别的规则按普通消息放行，但给正在发送的那个后端的队列条目搁置到它的投递结算，结算后是它自己的回声就丢弃、不是就入队（`HostQueue.defer`，持久）。ID-5、ID-8、EX-1、RS-1、IN-7 随之各加一句。协议多两个可选字段 `RouteExplanation.echoOf { backends, late? }`、`RouteExplanation.deferred { backends }` 和 `matched[].rejected.code` 的一个值 `own_echo`。没有配置后端的部署、宿主 token 的 `deliver`、谁都没发过的消息都不变。原有测试只改了一处夹具：`backends.test.ts` 的一条测试在后端发过 `m1`、`m2` 之后又注入同名 id 的入站消息（假通道给发出的消息编号 m1、m2…），按 PB-8 那是回声，入站 id 改名为 `in-1`、`in-2`，断言不变。`gateway.ts`、`ingress.ts`、`router.ts`、`host-queue.ts` 里被这次改动挪动的行号引用按改后的代码更正。
+> 2026-12-04：观察模式第 1a 增量（`docs/design/observe-only/` §11）：执行端 `aio-exec observe` 只读地列出本机手动启动的 Claude Code、跟读其中一个的会话记录。新增 §12b 观察（OV）的 OV-1（只读会话记录与注册文件，从不读凭据、key 文件、设置与进程环境）、OV-2（不跨会话猜测）；OV-3 到 OV-8 随让它们成立的增量加入。没有改线协议、协议包和宿主。
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
 
 ## 0. 怎么读
@@ -1197,6 +1198,27 @@
 - **实现**：`packages/session/src/lane.ts` `dispatchDurably`；`packages/kernel/src/gateway.ts` `WrappedHarness.dispatch`；`harness/remote/src/session.ts` `prepareTurn`；`harness/remote/src/host.ts` `answer`、`lose`；`packages/executor/src/bindings.ts` `onClosed`、`closeLive`。
 - **测试**：标签 `#HX-8`；`packages/session/test/durable-dispatch.test.ts` "writes turn.started and the dispatch in one transaction, then runs the turn to its end"、"a start that fails after turn.started committed ends the turn failed{start_failed, retryable}; requeued once, then rejected"；`packages/executor/test/run.local.test.ts` "a harness that exits mid-turn ends that turn ambiguous harness_closed; the next turn rebuilds it and runs, not busy"。
 - **状态**：部分覆盖（机器离开时的闸门与过期（IN-1 的离开过期）在 §12.3 (2)：现在离线机器上的轮次等它回来）。
+
+---
+
+## 12b. 观察（OV）
+
+有人在终端里手动启动的 harness，由执行端 `aio-exec` 只读地发现、绑定和解析（`docs/design/observe-only`）。第 1a 增量只有 Claude Code、只在执行端本机（`aio-exec observe [--follow <ref>] [--json]`），不经链路；OV-3 到 OV-8 在让它们成立的增量里加入。
+
+### OV-1 只读会话记录，从不读凭据
+
+- **承诺**：观察者只打开 Claude 的注册文件 `sessions/<pid>.json`（按列出的进程的 pid 直接取名，不列目录）、会话记录 `projects/<slug>/<id>.jsonl`，以及执行端自己的配置文件（取 `cwdRoots`）；从不打开 key 文件（`<pid>.*.key`）、`.credentials*`、设置文件，也从不读任何进程的环境：进程只来自一次 `ps -U <自己的 uid> -ww -o pid=,ppid=,tty=,lstart=,command=`（不带 `e`，环境只有 `LC_ALL`、`TZ`、`PATH`）。argv 只看程序名与会话参数（`--resume`、`-r`、`--session-id`），不保存、不输出；注册文件的标题（`name`）与会话记录里的账号行（`session-owner`）从不输出。
+- **实现**：`packages/executor/src/observe/discover.ts` `runPs`、`psArgs`、`Discovery.registry`、`argvSessionId`；`packages/executor/src/observe/tail.ts` `JsonlTail`、`findOpening`；`packages/executor/src/observe/parse-claude.ts`（白名单：不在表里的行类型什么都不产生）。
+- **测试**：标签 `#OV-1`；`packages/executor/test/observe/observe.test.ts` "lists and follows a terminal agent opening only its registry file, its transcript and the executor's own config: never a key file, credentials, settings or any process environment"（同步的 `node:fs` 调用逐个记下路径；`node:fs/promises` 与 `fs.promises` 一被调用就失败）、"discovery never reads a registry file it was not asked for by pid, nor any file of a process it does not list"。
+- **状态**：有测试。
+- **注意**：Linux 上第 1a 增量也用 `ps`（设计写的 `/proc` 直读在以后）；Codex 的 `auth.json` 在第 3 增量随 Codex 一起守。
+
+### OV-2 不跨会话猜测
+
+- **承诺**：活着的进程持有的显式 id（pid 与启动时间都对得上的注册文件里的 `sessionId`；几个配置目录里都有这个 pid 的注册文件时，取启动时间对得上的那个）是定论：文件还没有时不绑定（"starting"），绝不换成猜的；这个 id 按 id 保留，不会成为别的进程的候选（不列出的进程，如 cwd 在 `cwdRoots` 之外的，也照样保留）；两个活进程持有同一个 id 时归先启动的那个。活的注册文件里没有可用的 `sessionId` 时同样是定论：不绑定、附原因，不去猜。没有显式 id 时，只有恰好一个未被认领的候选、且恰好一个同类进程在它诞生前 5 秒内启动且没有自己的文件时才绑定；认领是独占的，显式 id 能从猜的那里收回文件；退役的路径不再被猜中。
+- **实现**：`packages/executor/src/observe/bind.ts` `Binder.round`、`guess`、`claim`、`drop`；`packages/executor/src/observe/discover.ts` `Discovery.scan`、`Discovery.registry`（注册文件的 `procStart` 按 UTC 与 `ps` 的启动时间比对，差一秒以内）。
+- **测试**：标签 `#OV-2`；`packages/executor/test/observe/observe.test.ts` "an explicit id held by a live process is final: with its file missing it stays unbound, never replaced by a guess, and no one else guesses its id"、"without an explicit id, exactly one candidate and exactly one process in its window bind; two of either bind nothing"、"claims are exclusive: an explicit id takes its file back from a guess; a retired path is never claimed by a guess again"。
+- **状态**：有测试。
 
 ---
 

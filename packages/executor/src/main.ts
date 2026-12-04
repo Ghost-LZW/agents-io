@@ -15,24 +15,36 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *   aio-exec join <invite link> [--no-run]   join a host (the owner approves with one tap), then run
  *   aio-exec run                             serve the hosts this machine joined
  *   aio-exec status                          which hosts, and whether this machine has their token
+ *   aio-exec observe [--follow <ref>] [--json]  the terminal agents started by hand here, and the
+ *                                            parsed events of one (docs/design/observe-only §8.1)
  *
  * Common: --state <dir> (default $XDG_STATE_HOME/aio-exec), --config <file> (default
  * $XDG_CONFIG_HOME/aio-exec/config.json), --verbose.
  */
 
-const USAGE = `usage: aio-exec join <invite link> [--no-run] | run | status   [--state <dir>] [--config <file>] [--verbose]`;
+const USAGE = `usage: aio-exec join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]   [--state <dir>] [--config <file>] [--verbose]`;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...argv],
     allowPositionals: true,
-    options: { state: { type: 'string' }, config: { type: 'string' }, 'no-run': { type: 'boolean' }, verbose: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    options: {
+      state: { type: 'string' },
+      config: { type: 'string' },
+      'no-run': { type: 'boolean' },
+      verbose: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+      follow: { type: 'string' },
+      json: { type: 'boolean' },
+    },
   });
   const [cmd, ...rest] = positionals;
   if (values.help || !cmd) {
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
+  if (cmd !== 'observe' && (values.follow !== undefined || values.json)) return (process.stderr.write(`aio-exec: --follow and --json are options of observe\n${USAGE}\n`), 2);
+  if (cmd === 'observe' && rest.length) return (process.stderr.write(`aio-exec observe: unexpected "${rest[0]}" (follow one with --follow <ref>)\n`), 2);
   const stateDir = values.state ?? defaultStateDir(env);
   const configPath = values.config ?? defaultConfigPath(env);
   const log: ExecLog = (level, msg) => {
@@ -61,6 +73,13 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
   }
   if (cmd === 'run') return serve(stateDir, configPath, log);
+  if (cmd === 'observe') {
+    // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
+    const { observeCommand } = await import('./observe/cli.js');
+    const stop = new AbortController();
+    process.once('SIGINT', () => stop.abort());
+    return observeCommand({ configPath, signal: stop.signal, ...(values.follow !== undefined ? { follow: values.follow } : {}), ...(values.json ? { json: true } : {}) });
+  }
   if (cmd === 'status') {
     if (!existsSync(configPath)) return (process.stdout.write(`no executor config at ${configPath}\n`), 1);
     const cfg = readConfigFile(configPath);

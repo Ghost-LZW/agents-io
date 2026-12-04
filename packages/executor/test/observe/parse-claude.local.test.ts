@@ -1,0 +1,229 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import type { HarnessEvent } from '@agents-io/protocol';
+import { ClaudeTranscriptParser, claudeOpensTurn } from '../../src/observe/parse-claude.js';
+import { fixture } from './helpers.js';
+
+/** Every event of a fixture, line by line; `after` runs once the lines are read. */
+function parse(name: string, after?: (p: ClaudeTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
+  const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk', cwd: '/home/dev/src/app', now: () => 0 });
+  const lines = readFileSync(fixture(name), 'utf8').split('\n').filter(Boolean);
+  const out = lines.flatMap((l) => p.line(JSON.parse(l)));
+  return after ? [...out, ...after(p)] : out;
+}
+
+/** One short line per event, for whole-sequence assertions. */
+function brief(e: HarnessEvent): string {
+  const b = e.body;
+  switch (b.t) {
+    case 'turn.started':
+      return `turn.started ${b.turnId} ${b.initiator}`;
+    case 'turn.completed':
+      return `turn.completed ${b.turnId} ${b.status}${b.error ? ` ${b.error.code}` : ''}`;
+    case 'item.started':
+      return `item.started ${b.item.itemId} ${b.item.type} ${b.item.title}`;
+    case 'item.completed':
+      return `item.completed ${b.item.itemId} ${b.item.type} ${b.item.status} ${b.item.type === 'user_message' || b.item.type === 'reasoning' ? b.item.title : (b.item.result?.preview ?? '')}`;
+    case 'text.snapshot':
+      return `text${b.final ? ' final' : ''}: ${b.text}`;
+    case 'plan.updated':
+      return `plan ${b.steps.map((s) => `${s.status}:${s.text}`).join(' | ')}`;
+    case 'permission.mode':
+      return `mode ${b.previous}->${b.mode} (${b.model || '-'}, ${b.trigger})`;
+    case 'notice':
+      return `notice ${b.code}: ${b.message}`;
+    case 'usage':
+      return `usage`;
+    default:
+      return b.t;
+  }
+}
+
+describe('Claude Code transcript parser (observe-only §4.3)', () => {
+  it('a typed turn: one reasoning and one text per message.id, interim and final text, a command, a plan; noise, meta and side chains give nothing', () => {
+    const events = parse('typed-turn.jsonl');
+    expect(events.map(brief)).toEqual([
+      'turn.started o:p-0001 foreign',
+      'mode ->default (-, terminal)',
+      'item.completed user:u-0001:0 user_message completed Run the tests and tell me what fails',
+      'item.completed reasoning:a-0001:0 reasoning completed I should run the test suite first.',
+      'text: Running the tests.',
+      'item.started toolu_bash1 command Bash: npm test',
+      'item.completed toolu_bash1 command completed 1 failing: parses dates',
+      'item.started toolu_todo1 tool TodoWrite: 2 todos',
+      'plan in_progress:Fix the date parser | pending:Run the tests again',
+      'item.completed toolu_todo1 tool completed Todos have been modified successfully.',
+      'item.completed reasoning:a-0005:0 reasoning completed The date parser is off by one.',
+      'text: Running the tests.\n\nOne test fails: parses dates.\n\nIt is off by one day.',
+      'text final: One test fails: parses dates.\n\nIt is off by one day.',
+      'usage',
+      'turn.completed o:p-0001 completed',
+    ]);
+    // Every event of the turn carries its id; timestamps come from the lines.
+    expect(events.every((e) => e.turnId === 'o:p-0001')).toBe(true);
+    expect(events[0]!.ts).toBe(Date.parse('2026-12-04T10:00:00.000Z'));
+    // Usage: each message's last usage, summed over the turn's distinct message ids.
+    const done = events.at(-1)!.body as { usage?: { usage: Record<string, number>; durationMs: number } };
+    expect(done.usage).toEqual({ usage: { input_tokens: 80, output_tokens: 47 }, durationMs: 6200 });
+    expect(events.find((e) => e.body.t === 'permission.mode')!.body).toMatchObject({ mode: 'default', previous: '', model: '', trigger: 'terminal' });
+  });
+
+  it('a prompt taken by the running turn is one user_message, a removed one none; a queued prompt starts its own turn; a background task and a peer start harness turns', () => {
+    const events = parse('queued-background.jsonl');
+    const lines = events.map(brief);
+    const users = lines.filter((l) => l.includes(' user_message '));
+    expect(users).toEqual([
+      'item.completed user:u-0101:0 user_message completed Refactor the config loader',
+      'item.completed user:u-0103:0 user_message completed also keep the old names working',
+      'item.completed user:u-0105:0 user_message completed and update the docs',
+      'item.completed user:u-0106:0 user_message completed a background task finished',
+      'item.completed user:u-0107:0 user_message completed a message from another agent',
+    ]);
+    expect(events.find((e) => e.itemId === 'user:u-0103:0')!.turnId).toBe('o:p-0101');
+    expect(lines.filter((l) => l.startsWith('turn.'))).toEqual([
+      'turn.started o:p-0101 foreign',
+      'turn.completed o:p-0101 completed',
+      'turn.started o:p-0102 foreign',
+      'turn.completed o:p-0102 completed',
+      'turn.started o:p-0103 harness',
+      'turn.completed o:p-0103 completed',
+      'turn.started o:p-0104 harness',
+      'turn.completed o:p-0104 completed',
+    ]);
+    // A Read result shows the file without line numbers (the driven adapter's helper).
+    expect(lines).toContain('item.completed toolu_read1 tool completed export const config = {};');
+    expect(lines.filter((l) => l.startsWith('mode '))).toEqual([
+      'mode ->acceptEdits (-, terminal)',
+      'mode acceptEdits->acceptEdits (claude-test-1, terminal)',
+      'mode acceptEdits->acceptEdits (claude-test-1, terminal)',
+      'mode acceptEdits->acceptEdits (claude-test-1, terminal)',
+    ]);
+  });
+
+  it('an interrupted tool call, an API error that ends the turn failed, a refusal, a pasted prompt unwrapped, a tightening reported within the turn, noise dropped', () => {
+    const lines = parse('interrupt-error.jsonl').map(brief);
+    expect(lines).toEqual([
+      'turn.started o:p-0201 foreign',
+      'mode ->bypassPermissions (-, terminal)',
+      'item.completed user:u-0201:0 user_message completed Clean the build folder',
+      'item.started toolu_rm1 command Bash: rm -rf build',
+      'mode bypassPermissions->default (claude-test-1, terminal)',
+      "item.completed toolu_rm1 command failed The user doesn't want to proceed with this tool use.",
+      'usage',
+      'turn.completed o:p-0201 interrupted',
+      'turn.started o:p-0202 foreign',
+      'mode default->default (claude-test-1, terminal)',
+      'item.completed user:u-0203:0 user_message completed summarise this log line',
+      'notice other: API Error: 500 the server had an error',
+      'turn.completed o:p-0202 failed api_error',
+      'turn.started o:p-0203 foreign',
+      'mode default->default (claude-test-1, terminal)',
+      "item.completed user:u-0204:0 user_message completed write something you should not",
+      'text: I can\'t help with that.',
+      "text final: I can't help with that.",
+      'usage',
+      'turn.completed o:p-0203 failed refusal',
+    ]);
+  });
+
+  it('a question answered in the terminal completes its item; a compaction (boundary and summary) is one item and one notice, not a turn; continued-in and images', () => {
+    const events = parse('compact-question.jsonl');
+    const lines = events.map(brief);
+    expect(lines).toContain('item.completed user:u-0301:0 user_message completed Which database should we use? [1 image]');
+    expect(lines).toContain('item.started toolu_ask1 tool AskUserQuestion: Which one do you prefer?');
+    expect(lines.filter((l) => l.startsWith('item.completed toolu_ask1'))).toHaveLength(1);
+    expect(lines.slice(-2)).toEqual(['item.completed compaction:s-0302:0 compaction completed ', 'notice compacting: the conversation was compacted']);
+    expect(lines.filter((l) => l.startsWith('turn.'))).toEqual(['turn.started o:p-0301 foreign', 'turn.completed o:p-0301 completed']);
+    expect(events.find((e) => e.body.t === 'permission.mode')!.body).toMatchObject({ mode: 'plan' });
+  });
+
+  it('without turn_duration (older format): a later typed line completes the turn, tool_result lines never do, the live idle signal completes the last one', () => {
+    const lines = parse('older.jsonl', (p) => p.idle()).map(brief);
+    expect(lines.filter((l) => l.startsWith('turn.') || l.startsWith('text final'))).toEqual([
+      'turn.started o:p-0401 foreign',
+      'text final: It starts the CLI.',
+      'turn.completed o:p-0401 completed',
+      'turn.started o:p-0402 foreign',
+      'text final: It reads the config file.',
+      'turn.completed o:p-0402 completed',
+    ]);
+    // No idle signal while a tool is open.
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+    const all = readFileSync(fixture('older.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    for (const v of all.slice(0, 5)) p.line(v);
+    expect(p.idle()).toEqual([]);
+    expect(p.turnOpen).toBe(true);
+  });
+
+  it('an exit or a /clear ends the open turn (ambiguous process_exited, interrupted conversation_cleared); open tools end skipped', () => {
+    const all = readFileSync(fixture('typed-turn.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const cut = all.findIndex((v) => v.uuid === 'a-0003') + 1;
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+    for (const v of all.slice(0, cut)) p.line(v);
+    expect(p.end('process_exited').map(brief)).toEqual(['item.completed toolu_bash1 command skipped ', 'usage', 'turn.completed o:p-0001 ambiguous process_exited']);
+    const q = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+    for (const v of all.slice(0, cut)) q.line(v);
+    expect(q.end('conversation_cleared').map(brief).at(-1)).toBe('turn.completed o:p-0001 interrupted conversation_cleared');
+  });
+
+  it('is deterministic: the same lines give the same ids, and a turn read again from its start by a fresh parser gets the same ids', () => {
+    expect(parse('typed-turn.jsonl')).toEqual(parse('typed-turn.jsonl'));
+    const typed = (uuid: string, ids: Record<string, string>) => ({ type: 'user', promptSource: 'typed', origin: { kind: 'human' }, message: { role: 'user', content: 'hi' }, uuid, ...ids });
+    const lines = [typed('u-a', { promptId: 'p-x', turnPromptId: 'tp-a' }), typed('u-b', { promptId: 'p-x', turnPromptId: 'tp-b' }), typed('u-c', {}), typed('u-d', { promptId: 'p-d' })];
+    const turnIds = (from: number) => {
+      const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+      return lines.slice(from).flatMap((l) => p.line(l)).filter((e) => e.body.t === 'turn.started').map((e) => (e.body as { turnId: string }).turnId);
+    };
+    // turnPromptId when the line has one (promptId repeats across turns), else promptId, else the line.
+    expect(turnIds(0)).toEqual(['o:tp-a', 'o:tp-b', 'o:fkfkfkfk:u-c', 'o:p-d']);
+    for (let from = 1; from < lines.length; from++) expect(turnIds(from)).toEqual(turnIds(0).slice(from));
+  });
+
+  it('with turn_duration in the transcript, the idle signal never ends a turn (the line that carries the duration does)', () => {
+    const all = readFileSync(fixture('typed-turn.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+    // A first turn ends on its turn_duration line; the second has its answer written, the registry says idle before its turn_duration.
+    for (const v of all) p.line(v);
+    const second = all.filter((v) => v.uuid !== undefined && v.type !== 'system').map((v) => JSON.parse(JSON.stringify(v).replaceAll('p-0001', 'p-0002').replace(/"uuid":"([^"]+)"/, '"uuid":"$1-2"').replaceAll('toolu_', 'toolu_2_')));
+    for (const v of second) p.line(v);
+    expect(p.idle()).toEqual([]);
+    expect(p.turnOpen).toBe(true);
+    const done = p.line({ type: 'system', subtype: 'turn_duration', durationMs: 900, uuid: 's-2', timestamp: '2026-12-04T10:02:00.000Z' });
+    expect(done.at(-1)!.body).toMatchObject({ t: 'turn.completed', turnId: 'o:p-0002', status: 'completed', usage: { durationMs: 900 } });
+  });
+
+  it('a server tool (web search) completes from its result in the same assistant message; a prompt from an accepted suggestion is the person\'s', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkfkfkfk' });
+    const events = [
+      { type: 'user', promptId: 'p-s', promptSource: 'suggestion_accepted', message: { role: 'user', content: 'yes, look it up' }, uuid: 'u-s' },
+      {
+        type: 'assistant',
+        uuid: 'a-s',
+        message: {
+          id: 'msg_s',
+          model: 'claude-test-1',
+          content: [
+            { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'release notes' } },
+            { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [{ type: 'web_search_result', title: 'a', url: 'https://example.invalid/a' }, { type: 'web_search_result', title: 'b', url: 'https://example.invalid/b' }] },
+            { type: 'server_tool_use', id: 'srvtoolu_2', name: 'web_search', input: { query: 'more' } },
+            { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_2', content: { type: 'web_search_tool_result_error', error_code: 'max_uses_exceeded' } },
+          ],
+          stop_reason: 'end_turn',
+        },
+      },
+    ].flatMap((l) => p.line(l));
+    expect(events.map(brief)).toEqual([
+      'turn.started o:p-s foreign',
+      'item.completed user:u-s:0 user_message completed yes, look it up',
+      expect.stringMatching(/^item\.started srvtoolu_1 /),
+      'item.completed srvtoolu_1 ' + (events.find((e) => e.itemId === 'srvtoolu_1')!.body as { item: { type: string } }).item.type + ' completed 2 results',
+      expect.stringMatching(/^item\.started srvtoolu_2 /),
+      'item.completed srvtoolu_2 ' + (events.find((e) => e.itemId === 'srvtoolu_2')!.body as { item: { type: string } }).item.type + ' failed max_uses_exceeded',
+    ]);
+  });
+
+  it('knows which lines open a turn (for the opening window)', () => {
+    const all = readFileSync(fixture('queued-background.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    expect(all.filter(claudeOpensTurn).map((v) => v.uuid)).toEqual(['u-0101', 'u-0105', 'u-0106', 'u-0107']);
+  });
+});

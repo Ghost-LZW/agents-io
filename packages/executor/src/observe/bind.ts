@@ -1,0 +1,206 @@
+/*
+ * Which transcript belongs to which terminal agent (docs/design/observe-only §3.3, OV-2). Pure: the
+ * process list and the file questions come in, the bindings go out; the claim table is the state.
+ *
+ * Each round, in order:
+ *   1. explicit ids first, for everyone: an id a live process holds (the Claude registry, checked
+ *      against the process list by discovery) is final and reserved by id; its file is claimed for
+ *      its owner before anything else; a missing file leaves it unbound ("starting"), never guessed;
+ *      when two live processes hold one id, the one started first has it; a live registry file
+ *      without a usable id is final too: unbound, never guessed;
+ *   2. sticky: an owner without an explicit id keeps a bound path that still exists;
+ *   3. a unique candidate, only without any explicit id: exactly one unclaimed transcript of that
+ *      kind in the process's cwd fits, and exactly one process of that kind there started in
+ *      [file birth - 5 s, file birth] without a bound file;
+ *   4. otherwise unbound, with a one-line note.
+ * Claims are exclusive; `claim` retires every other path its owner held, and a retired path (`""`)
+ * is never claimed by a guess again (an explicit id may still take it).
+ */
+
+export type ObservedKind = 'claude-code';
+
+/** One process discovery lists this round. `owner` is stable while the process lives (`pid:<pid>:<start>`). */
+export interface BindProc {
+  owner: string;
+  kind: ObservedKind;
+  /** Process start, epoch seconds. */
+  startSec: number;
+  /** Its working directory (and its realpath), when known. */
+  cwd?: string;
+  cwdReal?: string;
+  /** The session id a live, start-checked registry file names: explicit (rule 1). */
+  explicitId?: string;
+  /** A session id from argv (`--resume X`): only a hint (rule 5), never a binding of its own. */
+  argvId?: string;
+  /** It runs under an agents-io process (`aio`, `aio-exec`): never listed (§3.5). */
+  agentsIo?: boolean;
+  /** Someone else's: a registry `entrypoint` other than `cli`, a `kind` other than `interactive` (§3.5). */
+  notOurs?: string;
+  /** Not listed for another reason (its cwd is outside `cwdRoots`); its explicit id stays reserved. */
+  unlisted?: string;
+  /** A live registry file that names no usable session id: unbound with this note, never guessed (OV-2). */
+  blocked?: string;
+  /** What discovery could not find, said when it stays unbound ("no registry file: …"). */
+  note?: string;
+}
+
+export interface BindCandidate {
+  /** Realpath. */
+  path: string;
+  nativeId: string;
+  /** File birth and last write, epoch seconds. */
+  birthSec: number;
+  mtimeSec: number;
+  /** No user or assistant line yet. */
+  empty?: boolean;
+  /** A side chain (`isSidechain`). */
+  sidechain?: boolean;
+  /** Written by a non-`cli` entrypoint (an SDK run). */
+  notOurs?: boolean;
+}
+
+export interface BindFiles {
+  /** The realpath of the transcript of `id` for this process, or undefined when there is none (yet). */
+  find(p: BindProc, id: string): string | undefined;
+  exists(path: string): boolean;
+  /** The transcripts of the process's kind in its cwd's transcript folder (rule 3); only asked without an explicit id. */
+  candidates(p: BindProc): BindCandidate[];
+}
+
+export type Binding =
+  | { owner: string; listed: false; reason: string }
+  | { owner: string; listed: true; bound: true; kind: ObservedKind; nativeId: string; path: string }
+  | { owner: string; listed: true; bound: false; kind: ObservedKind; nativeId?: string; note: string };
+
+const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
+const WINDOW_SEC = 5;
+
+export class Binder {
+  /** realpath → owner, or `""`: retired (taken once, owned by nobody now). */
+  readonly claims = new Map<string, string>();
+  readonly bound = new Map<string, { kind: ObservedKind; nativeId: string; path: string }>();
+  /** `kind:nativeId` → the owner holding it explicitly, this round. */
+  readonly explicit = new Map<string, string>();
+
+  /**
+   * One round over the processes listed now. `excluded`: `kind:nativeId` of sessions agents-io runs
+   * through another path (the executor's own driven bindings; the host's `exclude` later).
+   */
+  round(procs: readonly BindProc[], files: BindFiles, excluded: Iterable<string> = []): Map<string, Binding> {
+    const out = new Map<string, Binding>();
+    const live = new Set(procs.map((p) => p.owner));
+    // Gone owners: their paths are retired, their bindings dropped.
+    for (const owner of [...this.bound.keys()]) if (!live.has(owner)) this.drop(owner);
+    for (const [path, owner] of this.claims) if (owner && !live.has(owner)) this.claims.set(path, '');
+
+    // Excluded first, before any claim is taken this round.
+    const excl = new Set(excluded);
+    const hidden = new Set<string>();
+    for (const p of procs) {
+      if (p.agentsIo) (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io runs it' }));
+      else if (p.notOurs) (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: p.notOurs }));
+      else if (p.unlisted) (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: p.unlisted }));
+    }
+    for (const p of procs) {
+      if (hidden.has(p.owner) || p.explicitId === undefined || !excl.has(key(p.kind, p.explicitId))) continue;
+      // A person resuming it by hand (the id came by argv, no agents-io ancestor): it is theirs now.
+      if (p.argvId === p.explicitId) excl.delete(key(p.kind, p.explicitId));
+      else (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io drives this session' }));
+    }
+    for (const owner of hidden) this.drop(owner);
+
+    // 1. Explicit ids, for everyone (hidden ones too: their ids are reserved, never a candidate). Two
+    // live holders of one id: the one started first has it, whatever order `ps` printed them in.
+    this.explicit.clear();
+    const byStart = [...procs].sort((a, b) => a.startSec - b.startSec || (a.owner < b.owner ? -1 : a.owner > b.owner ? 1 : 0));
+    for (const p of byStart) {
+      if (p.explicitId !== undefined && !this.explicit.has(key(p.kind, p.explicitId))) this.explicit.set(key(p.kind, p.explicitId), p.owner);
+    }
+    for (const p of procs) {
+      if (hidden.has(p.owner) || p.explicitId === undefined) continue;
+      const id = p.explicitId;
+      if (this.explicit.get(key(p.kind, id)) !== p.owner) {
+        this.drop(p.owner);
+        out.set(p.owner, { owner: p.owner, listed: true, bound: false, kind: p.kind, nativeId: id, note: 'the same conversation is open in another terminal' });
+        continue;
+      }
+      const path = files.find(p, id);
+      if (path === undefined) {
+        this.drop(p.owner);
+        out.set(p.owner, { owner: p.owner, listed: true, bound: false, kind: p.kind, nativeId: id, note: 'starting: no transcript yet' });
+        continue;
+      }
+      this.claim(p.owner, path, { kind: p.kind, nativeId: id, path });
+      out.set(p.owner, { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: id, path });
+    }
+
+    // 2. Sticky, and 3. a unique candidate: only for processes without any explicit id.
+    const rest = procs.filter((p) => !hidden.has(p.owner) && p.explicitId === undefined);
+    for (const p of rest) {
+      if (p.blocked !== undefined) {
+        this.drop(p.owner);
+        out.set(p.owner, { owner: p.owner, listed: true, bound: false, kind: p.kind, note: p.blocked });
+        continue;
+      }
+      const b = this.bound.get(p.owner);
+      if (b && this.claims.get(b.path) === p.owner && files.exists(b.path)) {
+        out.set(p.owner, { owner: p.owner, listed: true, bound: true, ...b });
+        continue;
+      }
+      if (b) this.drop(p.owner);
+      out.set(p.owner, this.guess(p, procs, hidden, files, excl));
+    }
+    return out;
+  }
+
+  private guess(p: BindProc, procs: readonly BindProc[], hidden: Set<string>, files: BindFiles, excl: Set<string>): Binding {
+    const unbound = (note: string): Binding => ({ owner: p.owner, listed: true, bound: false, kind: p.kind, note });
+    if (p.cwd === undefined) return unbound(p.note ?? "its working directory is unknown: can't tell which conversation is its");
+    const fits = files.candidates(p).filter(
+      (c) =>
+        !this.claims.has(c.path) &&
+        !this.explicit.has(key(p.kind, c.nativeId)) &&
+        !excl.has(key(p.kind, c.nativeId)) &&
+        !c.empty &&
+        !c.sidechain &&
+        !c.notOurs &&
+        c.birthSec >= p.startSec - WINDOW_SEC &&
+        c.mtimeSec > p.startSec,
+    );
+    const where = p.cwd;
+    if (fits.length === 0) return unbound(p.note ?? 'no conversation of its own yet');
+    if (fits.length > 1) return unbound(`${fits.length} conversations in ${where} could be its: can't tell them apart`);
+    const c = fits[0]!;
+    const same = (q: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
+    // Processes of that kind there that could have written it: started just before it was born, without a file of their own.
+    const rivals = procs.filter(
+      (q) =>
+        q.kind === p.kind &&
+        !hidden.has(q.owner) &&
+        same(q) &&
+        q.startSec >= c.birthSec - WINDOW_SEC &&
+        q.startSec <= c.birthSec &&
+        !(this.bound.get(q.owner) && this.claims.get(this.bound.get(q.owner)!.path) === q.owner),
+    );
+    if (rivals.length !== 1 || rivals[0] !== p) {
+      return unbound(rivals.length > 1 ? `${rivals.length} agents in ${where} started within ${WINDOW_SEC} s: can't tell them apart` : `its conversation did not start with it: can't tell whose it is`);
+    }
+    this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path });
+    return { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: c.nativeId, path: c.path };
+  }
+
+  /** Take `path` for `owner`: every other path it held is retired; an owner that had `path` loses its binding. */
+  private claim(owner: string, path: string, b: { kind: ObservedKind; nativeId: string; path: string }): void {
+    for (const [p, o] of this.claims) if (o === owner && p !== path) this.claims.set(p, '');
+    const prev = this.claims.get(path);
+    if (prev && prev !== owner) this.bound.delete(prev);
+    this.claims.set(path, owner);
+    this.bound.set(owner, b);
+  }
+
+  /** The owner holds nothing now: its paths are retired. */
+  private drop(owner: string): void {
+    for (const [p, o] of this.claims) if (o === owner) this.claims.set(p, '');
+    this.bound.delete(owner);
+  }
+}

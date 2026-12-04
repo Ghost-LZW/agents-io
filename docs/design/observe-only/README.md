@@ -1,6 +1,8 @@
 # Observe-only executor mode: agents a person started by hand in a terminal (phase 3)
 
-> Status: design, not implemented (2026-12-04). Written against `main` at `fb96b2b`; every
+> Status: increment 1a built (2026-12-04): `aio-exec observe [--follow <ref>] [--json]`, Claude Code,
+> read only, on the executor alone; OV-1 and OV-2 in `docs/INVARIANTS.md`. Where it differs from
+> this text, see "As built (1a)" at the end of §11. The rest is design. Written against `main` at `fb96b2b`; every
 > `file:line` below was read then. Nothing was built or run. Builds on
 > `docs/design/host-executor/` (phase 2: host, executor, `exec-wire.ts`, HX-1..HX-8), which reserved
 > this mode in its §11.1, and on `docs/design/waited-on/`, which expects outside agents to join
@@ -914,6 +916,26 @@ Exact scope:
 - Done when: on a machine where someone started `claude` by hand, `aio-exec observe` lists it bound
   (or unbound with a reason), and `--follow` prints its turns, tools, answers and (in fixtures) plan
   exactly once each, including across a rewritten transcript.
+
+**As built (1a)**, where it differs from the text above:
+- The command lives in `observe/cli.ts` (so `main.ts` gains one branch). Linux uses `ps` too; `/proc`
+  comes later. The list has no `#` column: with no `rev` on the machine itself, `--follow` takes a
+  ref, a conversation id, or a prefix of either (4 and 6 characters), never a position.
+- The 1a command reads no executor journal, so it passes no `excluded`; agents-io descendants and
+  non-`cli` entrypoints are excluded as designed. `continued-in` is not handled yet.
+- Turn ids: `o:<turnPromptId>`, else `o:<promptId>`, else `o:<fileKey>:<uuid>`, from the opening line
+  alone (current transcripts repeat `promptId` across turns where `turnPromptId` tells them apart).
+- Registry: with several config dirs, the file whose `procStart` matches wins over a stale one in an
+  earlier dir; a live file without a usable `sessionId` is final (unbound, never guessed); two live
+  holders of one id: the one started first has it. Processes outside `cwdRoots` are not listed but
+  keep their ids reserved, and the list says how many were left out.
+- Tail: a rewrite is also a file whose byte before the offset is no longer `\n`. After a rewrite the
+  search for the last key goes on while the new file grows (a rewrite seen half done); `lost` only
+  once it stops growing, and then the last turn is read again by a fresh parser, whose ids are the
+  same, so `--follow` prints nothing twice. The idle signal ends a turn only in transcripts without
+  `turn_duration`. Server tool results (web search) complete from the same assistant message.
+- `--follow --json` prints one `HarnessEvent` per line; when the agent exits, the last line is a
+  `notice` "the terminal agent exited" (there is no `closed` body in the protocol yet; 1b adds it).
 
 **1b. Adoption over the link.** `mode` on instances and the `observe-claude` instance; caps all
 false; `hello.observed` and the `observed` frame (no title, 64 cap with bound first); `open` with

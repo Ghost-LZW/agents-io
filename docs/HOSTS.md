@@ -610,6 +610,8 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 
 会话仍由这个守护进程持有（日志、队列、路由都在这里），harness 由另一台机器上的 `aio-exec` 跑；那台机器上的订阅登录不离开那台机器。宿主看到的会话与本机的一样：事件、审批、结局照常进日志，只是 `nativeId` 带机器前缀（`<machineId>/<id>`），用量带 `reportedBy: "executor:<machineId>"`。执行端发来的事件进日志前由守护进程重建（HX-4）：它不能写人的输入、路由或投递。结果不明的轮次记 `ambiguous`（`executor_restarted`、`executor_reset`、`harness_closed`），从不自动重跑。登记一台机器：`aio executor invite <名>`，在那台机器上 `aio-exec join '<链接>'`，再 `aio executor approve <名>`。设计与线上格式：`docs/design/host-executor/`。
 
+那台机器上有人在终端里手动启动的 Claude Code，`aio-exec observe` 在本机列出、`--follow <ref>` 只读地跟读（`--json` 时每行一个会话事件）；第 1a 增量不经链路，宿主协议与会话事件都不变（`docs/design/observe-only/`，INVARIANTS OV-1、OV-2）。
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
