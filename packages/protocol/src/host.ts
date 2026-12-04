@@ -969,12 +969,14 @@ export const ExternalCallout = Type.Object({
     /** The send's operationId (`op: send`) or the input's id (`op: input`), as the daemon will record it. */
     id: Type.String(),
     /**
-     * Where the client came in when it is not the external MCP endpoint (absent), by the endpoint
-     * module's id: `acp-server` (the ACP server, `aio acp`), `ag-ui` (the AG-UI endpoint) or `xm-hub`
-     * (the xm hub provider). `client` is its name in that endpoint's `clients` (the xm hub provider
-     * has one: `hub`).
+     * Where the client came in when it is not the external MCP endpoint (absent): the id of the
+     * feature module that asks (`ModuleManifest.id`). The built-in north projections are `acp-server`
+     * (the ACP server, `aio acp`) and `ag-ui` (the AG-UI endpoint); a module of someone else's (a
+     * `modules` entry of the config) names itself the same way, so a host tells its clients from
+     * theirs. The kernel lets a module give only its own id (`KernelContext.host.external`).
+     * `client` is the client's name at that endpoint.
      */
-    endpoint: Type.Optional(Type.Union([Type.Literal('acp-server'), Type.Literal('ag-ui'), Type.Literal('xm-hub')])),
+    endpoint: Type.Optional(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]*$', maxLength: 128 })),
   }),
 });
 

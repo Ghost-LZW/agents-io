@@ -1077,7 +1077,11 @@ export interface KernelContext {
     answers(hook: string): boolean;
     /** The host that last connected declaring `hook`, while it is not answering it: what that hook decides is denied until it is back. */
     heldBy(hook: 'outbound' | 'external'): string | undefined;
-    /** Ask the host's `external` hook (while it `answers('external')`); throws when no valid answer comes in time. */
+    /**
+     * Ask the host's `external` hook (while it `answers('external')`); throws when no valid answer
+     * comes in time. `args.endpoint` says where the client came in: the module's own id (another
+     * throws), which a module that is not the external MCP endpoint always gives.
+     */
     external(args: ExternalCalloutArgs): Promise<ExternalCalloutAnswer>;
     /** Whether `token` is the host token (a module never gets the token itself). */
     isToken(token: string): boolean;

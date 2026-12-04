@@ -8158,20 +8158,9 @@
               "type": "string"
             },
             "endpoint": {
-              "anyOf": [
-                {
-                  "const": "acp-server",
-                  "type": "string"
-                },
-                {
-                  "const": "ag-ui",
-                  "type": "string"
-                },
-                {
-                  "const": "xm-hub",
-                  "type": "string"
-                }
-              ]
+              "pattern": "^[a-z0-9][a-z0-9._-]*$",
+              "maxLength": 128,
+              "type": "string"
             }
           }
         }
