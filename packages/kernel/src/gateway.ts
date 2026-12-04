@@ -149,7 +149,7 @@ import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, schedu
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
-import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, configTable, consoleSettings, resolveModules, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
+import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
@@ -159,7 +159,7 @@ import type { ImportConfigModules } from './config-modules.js';
 import { NamedRuns, type NamedRun } from './run-defaults.js';
 import type { ClientCommand, SessionInfo } from './frames.js';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
-import { HostService, isHostOrigin, type CalloutHook } from './host.js';
+import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
 import { LocalServer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
@@ -277,8 +277,22 @@ export interface GatewayOptions {
    * `console: true` fails the start (`ConfigError`), and there is no `configStore`.
    */
   consoleFactory?: ConsoleFactory;
-  /** Environment of provisioning children (default process.env; tests). */
+  /**
+   * Environment of provisioning children and admin contributions (`AdminContext.env`; default
+   * process.env, but for a tenant not in `tenants.local` its own env file only, TN-3; tests).
+   */
   consoleEnv?: NodeJS.ProcessEnv;
+  /**
+   * TN-6 (docs/design/tenants §2.4): the supervisor's account registry. Asked before the
+   * configured channels start (at boot and on every live apply) with each channel's platform
+   * account (`ChannelModule.platformAccount`; undefined: not claimed), in config order; answers,
+   * per channel, undefined (this kernel holds it now) or why not ("account held by another
+   * tenant"): that channel is not started, the others are. This kernel's claims missing from the
+   * list are released. Absent: nothing is claimed (a host without tenants).
+   */
+  claimAccounts?: (accounts: ReadonlyArray<{ type: string; account: string } | undefined>) => ReadonlyArray<string | undefined>;
+  /** `tenant.*` host frames (the supervisor of a shared host, on the host's own kernel only). */
+  tenantFrames?: TenantFrames;
   /**
    * `console.liveChannels`: how long a channel started live may take to fail its
    * `start` before it is reported `started` (default 1000). Bridges report their first
@@ -566,6 +580,8 @@ export class Gateway {
   private readonly channels: RunningChannel[] = [];
   /** Every (channel id, account) configured or injected and not removed from the config: stays when its instance failed or stopped. */
   private readonly configured = new Map<string, { id: string; account: string }>();
+  /** TN-6: configured channels not started because another tenant holds their platform account, by `<type>\0<account>`: why. */
+  private readonly accountRefused = new Map<string, string>();
   private server: LocalServer | undefined;
   private tokenFile: string | undefined;
   /** The console API server (`GatewayOptions.console`, made by `GatewayOptions.consoleFactory`). */
@@ -836,6 +852,8 @@ export class Gateway {
       answerOnBehalf: c.policy.answerOnBehalf,
       log: (level, msg, data) => this.log(level, msg, data),
       onScope: () => this.leaveScopedLives(),
+      ...(c.tenant ? { tenant: c.tenant.name } : {}),
+      ...(o.tenantFrames ? { tenants: o.tenantFrames } : {}),
       ...(o.hostPush?.timeoutMs !== undefined ? { pushTimeoutMs: o.hostPush.timeoutMs } : {}),
       ...(o.hostPush?.retryMs !== undefined ? { pushRetryMs: o.hostPush.retryMs } : {}),
     });
@@ -989,16 +1007,19 @@ export class Gateway {
         : {}),
     });
     if (c.source && o.consoleFactory) {
+      // TN-3: a tenant not trusted like the operator has its own env file only and never imports a module file.
+      const untrusted = c.tenant !== undefined && !c.tenant.local;
       this.configStore = o.consoleFactory.configStore({
         path: c.source.path,
         ...(c.source.envFile ? { envFile: c.source.envFile } : {}),
         ...(o.consoleEnv ? { env: o.consoleEnv } : {}),
+        ...(c.tenant ? { tenant: c.tenant } : {}),
         // The console validates and redacts the file against the kinds and types this daemon runs,
         // with the module files a document names imported as the next start would (`importModules`).
         harnessRegistry: this.harnessRegistry,
         channelRegistry: this.channelRegistry,
         moduleRegistry: this.moduleRegistry,
-        ...(o.importModules ? { importModules: o.importModules } : {}),
+        ...(o.importModules && !untrusted ? { importModules: o.importModules } : {}),
       });
     }
   }
@@ -1344,7 +1365,7 @@ export class Gateway {
         console: consoleSettings(c.console, admin.console),
         dir,
         log: (level, msg, data) => this.log(level, msg, data),
-        env: this.o.consoleEnv ?? process.env,
+        env: this.adminEnv(),
         ...(this.configStore ? { config: this.configStore } : {}),
         ...(this.configStore && c.console.liveChannels ? { applyChannels: () => this.applyChannels() } : {}),
       };
@@ -1365,6 +1386,18 @@ export class Gateway {
       }
     }
     return routes;
+  }
+
+  /**
+   * What admin contributions and provisioning children get as the deployment's environment:
+   * `consoleEnv`, else the process's; for a tenant not in `tenants.local` never the process's
+   * (it holds the operator's secrets, TN-3), only the tenant's own env file.
+   */
+  private adminEnv(): NodeJS.ProcessEnv {
+    if (this.o.consoleEnv) return this.o.consoleEnv;
+    const c = this.o.config;
+    if (c.tenant === undefined || c.tenant.local) return process.env;
+    return tenantEnv(c.source?.envFile);
   }
 
   /** End what `mountAdmin` mounted (the console is gone). */
@@ -3889,8 +3922,21 @@ ${a.summary}` }],
     const all: BuiltChannel[] = [];
     const closeAll = () => Promise.all(all.map((c) => c.close?.().catch(() => undefined)));
     try {
+      const refused = this.claimAccounts(this.o.config.channels, this.channelRegistry);
       let i = 0;
-      for (const ch of this.o.config.channels) all.push(await this.buildConfigChannel(ch, i++));
+      for (const ch of this.o.config.channels) {
+        const index = i++;
+        const why = refused[index];
+        if (why !== undefined) {
+          // TN-6: the holder keeps it; this channel only is not started.
+          const id = this.channelRegistry.idOf(ch) ?? ch.type;
+          this.configured.set(`${id}\0${ch.account}`, { id, account: ch.account });
+          this.accountRefused.set(`${ch.type}\0${ch.account}`, why);
+          this.log('error', `channel ${ch.type} (${ch.account}) not started: ${why}`);
+          continue;
+        }
+        all.push(await this.buildConfigChannel(ch, index));
+      }
       // The embedder's own adapters: as trusted as the daemon's code, so their caps are their evidence (ID-3 boundary 2).
       for (const x of this.o.channels ?? []) all.push({ adapter: x.adapter, account: x.account ?? 'default', owner: x.adapter.constructor, defaultEvidence: 'caps', ...(x.tier ? { tier: x.tier } : {}) });
       // Only now is a module channel's id known: one channel id belongs to one adapter, one (channel, account)
@@ -4115,7 +4161,10 @@ ${a.summary}` }],
       return undefined;
     }
     const ref = (c: ResolvedChannel) => ({ type: c.type, account: c.account });
-    const want = next.map((c, index) => ({ c, index, key: canonical(c), kept: false }));
+    // TN-6: the accounts of the file's channels, claimed before any starts; a refused one is not started.
+    const refused = this.claimAccounts(next, registry);
+    this.accountRefused.clear();
+    const want = next.map((c, index) => ({ c, index, key: canonical(c), kept: false, refused: refused[index] }));
     const stop: RunningChannel[] = [];
     for (const e of this.channels) {
       if (!e.source) continue;
@@ -4141,6 +4190,10 @@ ${a.summary}` }],
       if (w.kept) continue;
       if (this.stopped) break;
       try {
+        if (w.refused !== undefined) {
+          this.accountRefused.set(`${w.c.type}\0${w.c.account}`, w.refused);
+          throw new ConfigError(w.refused);
+        }
         const admin = descriptorAdmin(registry, w.c);
         if (admin && !mounted.has(admin))
           throw new ConfigError(`channels[${w.index}]: its module file's descriptor adds admin routes, which the console mounts when the daemon starts: restart the daemon to run it`);
@@ -4178,6 +4231,27 @@ ${a.summary}` }],
       this.log('info', `channels applied live: started ${list(out.started)}; stopped ${list(out.stopped)}${failed.length ? `; failed ${list(failed)}` : ''}`);
     }
     return { applied: store.appliedOf(cur.raw), channels: out };
+  }
+
+  /**
+   * TN-6: claim the platform accounts of `channels` (`GatewayOptions.claimAccounts`); per channel,
+   * why it may not start (undefined: it may). A kept channel whose account was claimed before is
+   * claimed again, unchanged.
+   */
+  private claimAccounts(channels: readonly ResolvedChannel[], registry: ChannelRegistry): (string | undefined)[] {
+    const claim = this.o.claimAccounts;
+    if (!claim) return channels.map(() => undefined);
+    const accounts = channels.map((ch) => {
+      const account = registry.get(ch.type)?.platformAccount?.(ch);
+      return account !== undefined ? { type: ch.type, account } : undefined;
+    });
+    const answers = claim(accounts);
+    return channels.map((_, i) => answers[i]);
+  }
+
+  /** The channels not started because another tenant holds their platform account (TN-6), as `<type> (<account>)` → why. */
+  refusedAccounts(): ReadonlyMap<string, string> {
+    return new Map([...this.accountRefused].map(([k, why]) => [k.replace('\0', ' (') + ')', why]));
   }
 
   /** Stop one running channel and the compositors rendering to it, and forget it. */

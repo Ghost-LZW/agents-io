@@ -12,6 +12,7 @@ import {
   findEnvFile,
   loadEnvFile,
   resolveConfig,
+  tenantRefusals,
   type ChannelRegistry,
   type Config,
   type ConfigStoreOptions,
@@ -307,7 +308,8 @@ export class ConfigStore implements ConsoleConfigStore {
    * that cannot be found now is the resolution's issue, never a reason to show what it marked.
    */
   private async registriesOf(raw: Json): Promise<{ regs: Registries; issues: ConfigIssue[] }> {
-    if (!this.o.importModules) return { regs: this.daemon, issues: [] };
+    // TN-3: a tenant not trusted like the operator never gets a module file imported, whatever its document names.
+    if (!this.o.importModules || this.untrusted) return { regs: this.daemon, issues: [] };
     try {
       const r = await this.o.importModules(raw, { baseDir: dirname(this.o.path), harnessRegistry: this.daemon.harnesses });
       const marks = r.channelRegistry === this.daemon.channels ? this.daemon.marks : [r.channelRegistry, this.daemon.channels];
@@ -338,7 +340,29 @@ export class ConfigStore implements ConsoleConfigStore {
 
   /** `resolve` with `regs`. */
   private resolveWith(raw: Json, regs: Registries): Config {
-    return resolveConfig(raw, { env: this.env(), baseDir: dirname(this.o.path), ...(this.o.cwd ? { cwd: this.o.cwd } : {}), harnessRegistry: regs.harnesses, channelRegistry: regs.channels, moduleRegistry: regs.modules });
+    const tenant = this.o.tenant;
+    return resolveConfig(raw, {
+      env: this.env(),
+      baseDir: dirname(this.o.path),
+      ...(this.o.cwd ? { cwd: this.o.cwd } : tenant ? { cwd: dirname(this.o.path) } : {}),
+      harnessRegistry: regs.harnesses,
+      channelRegistry: regs.channels,
+      moduleRegistry: regs.modules,
+      ...(tenant ? { tenant } : {}),
+    });
+  }
+
+  /** A tenant not in `tenants.local` (TN-3). */
+  private get untrusted(): boolean {
+    return this.o.tenant !== undefined && !this.o.tenant.local;
+  }
+
+  /** TN-3 on the document as written, before anything is imported or resolved: one issue per refused key. */
+  private refusals(raw: Json): ConfigIssue[] {
+    const tenant = this.o.tenant;
+    if (!tenant) return [];
+    const file = configFileSchema(this.daemon.harnesses, this.daemon.channels, this.daemon.modules);
+    return tenantRefusals(raw, tenant, { harnessRegistry: this.daemon.harnesses, channelRegistry: this.daemon.channels, moduleRegistry: this.daemon.modules }).map((message) => ({ path: pathOfMessage(message, file), code: 'refused', message, severity: 'error' as const }));
   }
 
   /**
@@ -347,6 +371,8 @@ export class ConfigStore implements ConsoleConfigStore {
    * applied live is built with. Throws `ConfigError` (a file that does not import too).
    */
   async resolveImported(raw: Json): Promise<{ config: Config; channelRegistry: ChannelRegistry }> {
+    const refused = this.refusals(raw);
+    if (refused.length) throw new ConfigError(`refused: ${refused.map((i) => i.message).join('; ')}`);
     const { regs, issues } = await this.registriesOf(raw);
     if (issues.length) throw new ConfigError(issues[0]!.message);
     return { config: this.resolveWith(raw, regs), channelRegistry: regs.channels };
@@ -358,17 +384,24 @@ export class ConfigStore implements ConsoleConfigStore {
 
   /** The env file provisioning writes to: the one in use, else `.env.live` next to the config. */
   envFilePath(): string {
-    return this.o.envFile ?? findEnvFile({ configDir: dirname(this.o.path), ...(this.o.cwd ? { cwd: this.o.cwd } : {}) }) ?? join(dirname(this.o.path), '.env.live');
+    return this.o.envFile ?? this.foundEnvFile() ?? join(dirname(this.o.path), '.env.live');
+  }
+
+  /** The env file next to the config, else (not for a tenant: TN-3) the nearest one up from `cwd`. */
+  private foundEnvFile(): string | undefined {
+    return findEnvFile({ configDir: dirname(this.o.path), ...(this.o.cwd ? { cwd: this.o.cwd } : {}), ...(this.o.tenant ? { pinned: true } : {}) });
   }
 
   private env(): Record<string, string | undefined> {
-    const file = this.o.envFile ?? findEnvFile({ configDir: dirname(this.o.path), ...(this.o.cwd ? { cwd: this.o.cwd } : {}) });
+    const file = this.o.envFile ?? this.foundEnvFile();
     let fileEnv: Record<string, string> = {};
     try {
       if (file && existsSync(file)) fileEnv = loadEnvFile(file);
     } catch {
       // an unreadable env file: references show as unset
     }
+    // TN-3: a tenant not trusted like the operator reads its own env file only, never the process env.
+    if (this.untrusted) return { ...fileEnv, ...(this.o.env ?? {}) };
     return { ...fileEnv, ...(this.o.env ?? process.env) };
   }
 
@@ -428,6 +461,9 @@ export class ConfigStore implements ConsoleConfigStore {
 
   /** `next` as it would replace `stored`, and its issues, read with the registries of its module files. */
   private async prepare(next: Record<string, unknown>, stored: Json): Promise<{ doc: Json; issues: ConfigIssue[] }> {
+    // TN-3 before anything is imported: a refused document is never written (`put` stops on errors).
+    const refused = this.refusals(next);
+    if (refused.length) return { doc: next, issues: refused };
     const { regs, issues: unimported } = await this.registriesOf(next);
     const { doc, kept, issues } = unredact(next, stored, regs.marks);
     return { doc, issues: distinct([...unimported, ...issues, ...this.check(doc, kept, regs)]) };
@@ -435,7 +471,8 @@ export class ConfigStore implements ConsoleConfigStore {
 
   /** Schema issues (with paths), literal secrets, then the startup checks (with `regs`). */
   private check(raw: Json, kept: Set<string> | 'all', regs: Registries): ConfigIssue[] {
-    const issues: ConfigIssue[] = [];
+    const issues: ConfigIssue[] = [...this.refusals(raw)];
+    if (issues.length) return issues;
     const file = configFileSchema(regs.harnesses, regs.channels, regs.modules);
     for (const e of Value.Errors(file, raw)) {
       issues.push({ path: e.path, code: 'schema', message: e.message, severity: 'error' });
