@@ -2,27 +2,50 @@ import { describe, expect, it } from 'vitest';
 import type { ModuleManifest } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry } from '@agents-io/kernel';
-import { daemon, until } from './helpers.js';
+import { daemon, until, type World } from './helpers.js';
 
 // Config schedules reach their session as a turn, survive a restart, and a host schedule lands in the host queue.
 
 const text = (i: { content: { type: string; text?: string }[] }) => i.content.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
 
+/**
+ * A daemon whose config one-shot `id` is due a little after the daemon loaded it. Its `at` is fixed
+ * before the daemon starts, and a one-shot already past when it is loaded never fires (`nextFire`):
+ * on a runner slower to start than the lead, that start is dropped and a new one, on fresh data,
+ * gets twice the lead. Which time was loaded is read from the daemon's log line for it, so a
+ * schedule that fired before `daemon()` returned is not mistaken for one that never will.
+ */
+async function startDueSoon(id: string, start: (at: number, logger: (level: string, msg: string) => void) => Promise<World>): Promise<{ w: World; at: number }> {
+  for (let lead = 400; ; lead *= 2) {
+    const at = Date.now() + lead;
+    const logs: string[] = [];
+    const w = await start(at, (_level, msg) => logs.push(msg));
+    const loaded = logs.find((m) => m.startsWith(`schedule ${id}: `) && m.includes(', next '));
+    if (loaded?.endsWith(`, next ${new Date(at).toISOString()}`)) return { w, at };
+    await w.stop();
+    if (!loaded?.endsWith(', next never') || lead >= 3200) throw new Error(`schedule ${id} was not loaded with its time: ${loaded ?? 'no log line'}`);
+  }
+}
+
 describe('config schedules', () => {
   it('fire a turn in their session at their time; their next time survives a restart #SC-1', async () => {
     const seen: string[] = [];
+    let firstAt = 0;
     const script: FakeTurnScript = async (t) => {
+      firstAt ||= Date.now();
       seen.push(...t.inputs.map(text));
       t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
     };
-    const at = Date.now() + 400;
-    const raw = {
+    const config = (at: number) => ({
       agents: { chat: { harness: 'claude-code' } },
       schedules: [{ id: 'soon', when: { at }, target: { sessionKey: 'main' }, text: 'look at the calendar' }],
-    };
-    const w = await daemon({ raw, script });
+    });
+    const { w, at } = await startDueSoon('soon', (at, logger) => daemon({ raw: config(at), script, gateway: { logger } }));
+    const raw = config(at);
     await until(() => seen.length > 0, 5000);
     expect(seen).toEqual(['[schedule soon] look at the calendar']);
+    // At its time, not before.
+    expect(firstAt).toBeGreaterThanOrEqual(at);
     // A one-shot is gone once fired, so a restart on the same data does not fire it again.
     const dir = w.dir;
     await w.stop();
@@ -30,18 +53,18 @@ describe('config schedules', () => {
     expect(again.gw.schedules.registry.list()).toEqual([]);
     await new Promise((r) => setTimeout(r, 300));
     expect(seen).toHaveLength(1);
-  });
+    // Room for a slow runner's restarts (startDueSoon) and two daemon starts; the waits above bound each step.
+  }, 20_000);
 
   it('a host schedule puts one item into the host queue #SC-1 #HQ-2', async () => {
-    const at = Date.now() + 300;
-    const w = await daemon({ raw: { schedules: [{ id: 'nudge', when: { at }, action: 'host', text: 'time to sync' }] } });
+    const { w } = await startDueSoon('nudge', (at, logger) => daemon({ raw: { schedules: [{ id: 'nudge', when: { at }, action: 'host', text: 'time to sync' }] }, gateway: { logger } }));
     const t = await w.host({ name: 'tail' });
     // Long-poll: the item arrives when the schedule fires.
     const { items } = await t.inboundRead({ consumer: 'pull', waitMs: 5000 });
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ bindingId: 'schedule:nudge', channelRef: expect.stringMatching(/^schedule:schedule:nudge:\d+$/) });
     expect(text(items[0]!.input)).toBe('[schedule nudge] time to sync');
-  });
+  }, 20_000);
 
   // INVARIANTS SC-1 不成立 (2026-11-24): the schedules stop after the modules; a firing due meanwhile fails (the modules are stopping) and is redone at once, again and again.
   it('a schedule due while the daemon stops is not fired then (the schedules stop before the modules); the next start fires it, once #SC-1', async () => {
