@@ -1,0 +1,32 @@
+{
+  "dataDir": "~/.agents-io/xm-hub",
+  "defaultHarness": "claude",
+  "harnesses": {
+    "claude": {
+      "use": "claude-code",
+      "profiles": {
+        "bypass": { "permissionMode": "bypassPermissions" },
+        "restricted": { "permissionMode": "default" }
+      }
+    }
+  },
+  "agents": {
+    "assistant": { "harness": "claude" }
+  },
+  "modules": [
+    {
+      "use": "module",
+      "module": "../../plugin/xm-hub",
+      "config": {
+        "url": "env:XM_HUB_URL",
+        "token": "env:XM_HUB_TOKEN",
+        "scopes": ["read", "input:*"],
+        "agent": "assistant",
+        "approvals": true,
+        "personTyping": true,
+        "limits": { "maxTextChars": 16000, "inputsPerMinute": 30, "replayMaxEvents": 500, "maxSubscriptions": 256 },
+        "reconnect": { "minMs": 1000, "maxMs": 30000 }
+      }
+    }
+  ]
+}
