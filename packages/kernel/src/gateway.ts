@@ -1189,6 +1189,7 @@ export class Gateway {
       agentOf: (key) => gw().agentOfSession(key),
       placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
       machines: () => gw().machines(),
+      features: () => gw().clientFeatures(),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       models: async (q) => {
         const r = gw().modelsAnswer(q);

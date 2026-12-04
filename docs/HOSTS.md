@@ -733,6 +733,7 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
   ```
 
   答的与这个守护进程的 `host.hello` 列的一样（内核的 `FEATURES` 里适用的、后端与租户的、在跑的模块的）。旧守护进程不认这种帧，答 `invalid_frame`：客户端当作一个都没有，照旧行事（`LocalClient.features()` 就这样答 `[]`）。后端钥匙的连接问它答 `forbidden`（PB-1，和别的客户端帧一样）。
+  插件读同一个列表：`KernelContext.features()`（2026-12-05 起，追加），把一个 feature 转给自己的客户端之前先看它在不在；没有这个调用的旧守护进程当作一个都没有。
 - **命令行与聊天**：`aio sessions` 在 attention 列之前多一列（`can steer,stop,queue`，能做的才写；只读的是 `read only`；机器不在时后面加 `(away)`；没有 `caps` 时没有这一列），`aio sessions --json` 原样打出 `SessionInfo[]`。`aio attach` 连上之后打一行 `can: steer at tool boundaries, stop, approvals`（做不到的写在后面：`; cannot: steer (queued instead), stop`；只读的打 `read only: <原因>`），变了再打一行；`/help` 不列做不到的 `/steer`，停不下来的会话里 `/interrupt` 一行换成 `/interrupt --clear  drop what waits (this session cannot be stopped)`（清队列照样有效）；在不能 steer 的会话里打 `/steer` 先说 "this session cannot steer; the daemon queues it instead"，照样以 steer 发出（lane 会排队；客户端读到的 caps 可能已经过期）。聊天的 `/status` 多一行同样的话，只是 `compact`、`plan mode` 只在聊天里有 `/compact`、`/plan`（模块 `owner-commands` 开着）时列出；停不下来的会话里 `/stop` 答 "This session cannot be stopped from here …"（原先 "Not done: …"），`/stop --clear` 答 "The queue is cleared; the running turn cannot be stopped from here."（不说 "Stopped"），不能 steer 时 `/steer` 答 "This session cannot steer now: queued after the running turn."（原先误答 "Nothing was running: it starts a turn."）。停止按钮、队列卡片只在能做时画，是后面的增量。
 
 ### 4.19 会话在哪里跑（feature `session.placement`；INVARIANTS PL-1、PL-6）
