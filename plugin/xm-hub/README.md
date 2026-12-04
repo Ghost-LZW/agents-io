@@ -274,6 +274,14 @@ a stand-in hub (`test/xm-hub-helpers.ts`: an in-process WebSocket server speakin
 with the `FakeHarness` behind every session: that a daemon without the entry knows nothing of it,
 the settings, the round trip, a retried input, approvals and questions, interrupt, replay from
 `fromSeq`, scopes, limits, the host's `external` callout, `by`, and what is never sent.
+`test/claude-shaped.test.ts` and `test/claude-shaped.local.test.ts` put a harness shaped like the
+Claude Code adapter behind the sessions instead (`test/cc-harness.ts`: the events, envelopes and
+order real turns of the CLI give, written by hand): an approval as the CLI asks it (with what it
+approves) and a denial's message, text per message and the seq jumping over the CLI's own events,
+a subagent, a question, a failure, an interrupt, a steer, "always" (kept, logged, forgotten with the
+harness binding, allow once where the harness does not say the call), a replay cut short, events
+over the hub's frame limit, deltas held together; and the session list (sessions nobody subscribes
+to, `head` alone, automatic titles).
 `test/xm-hub.local.test.ts` covers the connection: `gone`, reconnect and its backoff, a rejected
 token, a peer that never welcomes, a hub that stops answering or stops reading, a dial with no
 answer, and a frame over the hub's limit. `test/plugin.e2e.test.ts` builds the package and loads

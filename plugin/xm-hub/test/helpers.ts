@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach } from 'vitest';
-import type { Policy } from '@agents-io/protocol';
+import type { HarnessAdapter, Policy } from '@agents-io/protocol';
 import { FakeChannel, FakeHarness, type FakeTurnScript } from '@agents-io/testkit';
 import { type Config, Gateway, type GatewayOptions, type HarnessInstance, InstanceHarness, LocalClient, importConfigModules, readTokenFile, resolveConfig, tokenPath } from '@agents-io/daemon';
 
@@ -44,7 +44,7 @@ export interface World {
   gw: Gateway;
   dir: string;
   config: Config;
-  harness: FakeHarness;
+  harness: HarnessAdapter;
   client(): Promise<LocalClient>;
   /** A connection that said host.hello with the daemon's token. */
   host(o?: { name?: string; callouts?: boolean | string[] }): Promise<LocalClient>;
@@ -71,7 +71,7 @@ export async function resolved(raw: Record<string, unknown>, o: { dir: string; e
 
 /**
  * A daemon over a SQLite log in `dir` (reuse `dir` to restart it), a FakeChannel `fake` (owner
- * fake:alice) and a FakeHarness behind every instance.
+ * fake:alice) and a FakeHarness behind every instance (or `harness`, e.g. `CcShapedHarness`).
  */
 export async function daemon(
   o: {
@@ -79,6 +79,8 @@ export async function daemon(
     /** The plugin's settings (its `modules` entry's `config`); without them the config names no module. */
     plugin?: Record<string, unknown>;
     script?: FakeTurnScript;
+    /** The adapter behind every instance instead of a FakeHarness running `script`. */
+    harness?: HarnessAdapter;
     dir?: string;
     policy?: Partial<Policy>;
     /** The environment the config is resolved with (`env:NAME` values); default none. */
@@ -90,7 +92,7 @@ export async function daemon(
   mkdirSync(join(dir, 'work'), { recursive: true });
   const { registries, config: base } = await resolved(rawConfig(dir, o), { dir, ...(o.env ? { env: o.env } : {}) });
   const config = { ...base, socketPath: join(dir, 'run', 'aio.sock') };
-  const harness = new FakeHarness(o.script);
+  const harness = o.harness ?? new FakeHarness(o.script);
   const gw = await Gateway.start({
     config,
     buildHarness: (i: HarnessInstance) => new InstanceHarness(i, harness),

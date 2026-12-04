@@ -1,10 +1,11 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { InputRecord, Policy } from '@agents-io/protocol';
+import type { HarnessAdapter, InputRecord, Policy } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { xmHubTiming } from '../src/xm-hub.js';
 import { cleanups, daemon, until, type World } from './helpers.js';
+import { CcShapedHarness } from './cc-harness.js';
 
 /*
  * A stand-in for the xm hub (its protocol: `/ws`, subprotocol `xm.v1`, `Authorization: Bearer`,
@@ -248,7 +249,7 @@ export const script: FakeTurnScript = async (t) => {
   t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
 };
 
-export async function world(o: { plugin?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; mode?: FakeXmHub['mode']; connect?: boolean; policy?: Partial<Policy>; dir?: string } = {}) {
+export async function world(o: { plugin?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; mode?: FakeXmHub['mode']; connect?: boolean; policy?: Partial<Policy>; dir?: string; harness?: HarnessAdapter } = {}) {
   const hub = await new FakeXmHub(o.hubToken ?? TOKEN).listen();
   if (o.role) hub.role = o.role;
   if (o.mode) hub.mode = o.mode;
@@ -256,7 +257,7 @@ export async function world(o: { plugin?: Record<string, unknown>; raw?: Record<
   const w = await daemon({
     ...(o.policy ? { policy: o.policy } : {}),
     ...(o.dir ? { dir: o.dir } : {}),
-    script,
+    ...(o.harness ? { harness: o.harness } : { script }),
     env: { XM_HUB_TOKEN: TOKEN },
     gateway: { logger: (level, msg) => void lines.push(`${level} ${msg}`) },
     raw: { agents: { dev: { harness: 'claude-code' } }, ...(o.raw ?? {}) },
@@ -265,6 +266,12 @@ export async function world(o: { plugin?: Record<string, unknown>; raw?: Record<
   });
   if (o.connect !== false) await until(() => hub.connected && status(w).connected);
   return { w, hub, lines };
+}
+
+/** `world` with a harness shaped like Claude Code's adapter behind every session (`cc-harness.ts`). */
+export async function ccWorld(o: Parameters<typeof world>[0] = {}) {
+  const harness = new CcShapedHarness();
+  return { ...(await world({ ...o, harness })), harness };
 }
 
 export const status = (w: World) => (w.gw.adminStatus().modules!.find((m) => m.id === 'xm-hub')!.status ?? {}) as { url?: string; connected?: boolean; name?: string; subscriptions?: number };
