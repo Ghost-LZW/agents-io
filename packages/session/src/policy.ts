@@ -168,11 +168,15 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       return own.some((r) => r && routeKey(r) === k) ? 'allow' : 'deny';
     },
 
-    async control({ origin, turn }: ControlArgs): Promise<'allow' | 'deny'> {
+    async control({ origin, turn, op, holder }: ControlArgs): Promise<'allow' | 'deny'> {
       const owner = turn?.owner ?? null;
       const p = origin.principal;
       if (!p) return 'deny';
-      return isOwner(origin) || (owner !== null && p.id === owner) ? 'allow' : 'deny';
+      if (isOwner(origin) || (owner !== null && p.id === owner)) return 'allow';
+      // A session's run config (feature `session.config`): also the principal that holds it, the only
+      // one that has had turns there (`ControlArgs.holder`; what it may choose is the agent's `sessionParams.models`).
+      const config = op === 'set_model' || op === 'set_effort';
+      return config && holder !== undefined && p.id === holder ? 'allow' : 'deny';
     },
 
     async escalate(_req: BodyOf<'request.opened'>, ctx: TurnContext): Promise<Resolver> {

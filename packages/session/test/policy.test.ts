@@ -96,6 +96,21 @@ describe('defaultPolicy.plan / resolve / outbound', () => {
     expect(await p.control({ sessionKey: 's', op: 'interrupt', origin: origin('y', []), turn: turnOwnedBy('x') })).toBe('deny');
     expect(await p.control({ sessionKey: 's', op: 'interrupt', origin: origin(null), })).toBe('deny');
   });
+
+  it('control: the principal that holds a session (ControlArgs.holder) may change its model and effort, nothing else #PL-4 #CT-1', async () => {
+    const holder = 'external:display';
+    for (const op of ['set_model', 'set_effort'] as const) {
+      expect(await p.control({ sessionKey: 's', op, origin: origin('external:display', []), holder })).toBe('allow');
+      expect(await p.control({ sessionKey: 's', op, origin: origin('external:other', []), holder })).toBe('deny');
+      expect(await p.control({ sessionKey: 's', op, origin: origin('external:display', []) })).toBe('deny');
+      expect(await p.control({ sessionKey: 's', op, origin: origin(null), holder })).toBe('deny');
+      expect(await p.control({ sessionKey: 's', op, origin: origin('fake:alice') })).toBe('allow');
+    }
+    // Interrupt, the queue, reset and resume keep their rules: holding the session gives none of them.
+    for (const op of ['interrupt', 'cancel_queue', 'reset', 'resume_interrupted'] as const) {
+      expect(await p.control({ sessionKey: 's', op, origin: origin('external:display', []), holder })).toBe('deny');
+    }
+  });
 });
 
 function turnOwnedBy(owner: string) {

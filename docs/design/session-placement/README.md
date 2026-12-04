@@ -1129,6 +1129,25 @@ PL-4), local reopen included, with these differences:
   agent's `sessionParams.models` (absent: no `model` or `effort`, `launch_not_allowed`; a list: the
   names as written; `"*"`: listed names, no free `id:`); `null` (back to the agent's own) and `mode`
   need no grant. `Policy.control` first (`forbidden`).
+- **Who holds a session** (added after increment 5): for a non-owner's `set_model` / `set_effort`,
+  `runConfigChange` passes `Policy.control` the session's holder (`ControlArgs.holder`, one
+  principal id, additive): the principal every turn in the session's log was started for
+  (`turn.started.owner`), provided it created the session (`session.create`, kept in its place
+  record as `PlaceRecord.creator`; it holds it before any turn) or has had a turn there. Any turn
+  of someone else (the owner, another principal, a turn without an owner such as one its terminal
+  started, a `turn.adopted` whose `turn.started` is not in the log), a trimmed log (earlier turns
+  unknown) or an owner id gives nobody; a later input of the plugin does not give it back. So the
+  owner's chat, and a plugin's session the owner has talked in, stay `forbidden` to the plugin;
+  "the last turn" alone was not enough, since a plugin can put one peer input into any session
+  (`KernelContext.lanes.input`). The log is the source because the lane forgets a finished turn
+  and the snapshot clears `turn`; it survives restarts. The scan reads back from the head and
+  stops at the first other turn; only a plugin's own session is read to its start; an owner's call
+  skips it. The default policy allows the holder, also while the session is idle, within the
+  grant; `mode` (`default` / `plan`) and `newContext` need no grant. Interrupt, the queue, reset
+  and resume are unchanged. A deployment's `Policy.control` decides for itself; host connections
+  are allowed as before. `KernelContext.runConfig.change` takes the origin the plugin gives
+  (unlike `lanes.input` it does not refuse an owner's label or id), so this guards plugins that
+  keep to the rules.
 - `model_other_harness` only once the session has a native session (`session.bound` in its index):
   before that there is no context to lose. Also for another instance **of the same kind** that has
   no native session of this host session yet (it would start the conversation anew;

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { ClientResultFrame, SessionConfig, SessionEvent as SessionEventSchema, errors, type HarnessCaps, type SessionEvent } from '@agents-io/protocol';
-import { FEATURES } from '@agents-io/kernel';
+import { ClientResultFrame, SessionConfig, SessionEvent as SessionEventSchema, errors, type HarnessCaps, type KernelContext, type ModuleManifest, type Origin, type SessionEvent } from '@agents-io/protocol';
+import { FEATURES, ModuleRegistry } from '@agents-io/kernel';
 import { fakeHarnessCaps, type FakeTurnScript } from '@agents-io/testkit';
+import { builtinModules } from '../src/bundle.js';
 import { cli } from './cli-helpers.js';
 import { daemon, until, type World } from './helpers.js';
 
@@ -288,6 +289,72 @@ describe('session.config', () => {
     expect(await gh.exchange({ type: 'session.config.set', opId: 'g2', sessionKey: 's', model: 'fast' })).toMatchObject({ ok: true, value: { preset: 'fast' } });
     expect(await gh.exchange({ type: 'session.config.set', opId: 'g3', sessionKey: 's', model: 'preset:fast' })).toMatchObject({ ok: false, error: { code: 'launch_not_allowed', detail: { model: 'preset:fast' } } });
     expect(changes(g, 's').at(-1)!.body).toMatchObject({ by: expect.stringMatching(/^host:/) });
+  });
+
+  it('a display\'s plugin acting as its own principal changes, while idle, the model and effort of a session it holds (every turn there is its own, and it created it or has had one) within the agent\'s grant; once anyone else (the owner) had a turn there, injecting another gives it back to nobody; it survives a restart #PL-4', async () => {
+    let k!: KernelContext;
+    const display: ModuleManifest<undefined> = { id: 'display', kind: 'feature', setup: (ctx) => ((k = ctx), {}) };
+    const grant = { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], models: ['id:opus-x', 'fast'] } } } };
+    const moduleRegistry = new ModuleRegistry([...builtinModules.modules, display]);
+    let w = await daemon({ raw: grant, script: script(), moduleRegistry });
+    const as = (id: string, kind: Origin['kind'] = 'human'): Origin => ({ kind, principal: { id, labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' });
+    const me = as('external:display');
+    const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+    const peerInput = (key: string, id: string) => k.lanes.input(key, { inputId: id, origin: as('external:display', 'peer'), content: text('psst').content, replyRoute: null, channelContext: {} });
+    const turns = (key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length;
+    // Created through session.create: its first turn ran (its own), it is idle.
+    expect(await k.sessions.create({ opId: 'd-1', sessionKey: 'display:x', input: text('hi') }, me)).toMatchObject({ ok: true, value: { created: true } });
+    await settled(w, 'display:x');
+    expect(await k.runConfig.change('display:x', { model: 'id:opus-x' }, me)).toMatchObject({ ok: true, value: { modelId: 'opus-x', applies: 'next_turn' } });
+    expect(await k.runConfig.change('display:x', { effort: 'high' }, me)).toMatchObject({ ok: true, value: { effort: 'high' } });
+    expect(changes(w, 'display:x').slice(-2).map((e) => e.body)).toMatchObject([{ modelId: 'opus-x', by: 'external:display' }, { effort: 'high', by: 'external:display' }]);
+    // Outside its grant: launch_not_allowed; another principal (not the owner): forbidden; nothing written.
+    const n = changes(w, 'display:x').length;
+    expect(await k.runConfig.change('display:x', { model: 'id:opus-y' }, me)).toMatchObject({ ok: false, code: 'launch_not_allowed', detail: { model: 'id:opus-y' } });
+    expect(await k.runConfig.change('display:x', { model: 'fast' }, as('external:other'))).toMatchObject({ ok: false, code: 'forbidden', detail: { op: 'set_model' } });
+    expect(await k.runConfig.change('display:x', { effort: 'low' }, as('external:other'))).toMatchObject({ ok: false, code: 'forbidden', detail: { op: 'set_effort' } });
+    expect(changes(w, 'display:x')).toHaveLength(n);
+    // Created without a first message: no turn yet, its creator holds it.
+    expect(await k.sessions.create({ opId: 'd-2', sessionKey: 'display:w' }, me)).toMatchObject({ ok: true, value: { created: true } });
+    expect(await k.runConfig.change('display:w', { model: 'fast' }, me)).toMatchObject({ ok: true, value: { preset: 'fast' } });
+    // Opened with lanes.open: nobody holds it before a turn; with its own (peer) input it owns the only turn.
+    await k.lanes.open('display:y', 'coder');
+    expect(await k.runConfig.change('display:y', { model: 'fast' }, me)).toMatchObject({ ok: false, code: 'forbidden' });
+    await peerInput('display:y', 'p-1');
+    await settled(w, 'display:y');
+    expect(w.gw.hub.log.read('display:y', 0).find((e) => e.body.t === 'turn.started')!.body).toMatchObject({ owner: 'external:display' });
+    expect(await k.runConfig.change('display:y', { model: 'fast' }, me)).toMatchObject({ ok: true, value: { preset: 'fast' } });
+    expect(await k.runConfig.change('display:y', { model: 'id:opus-x' }, as('external:other'))).toMatchObject({ ok: false, code: 'forbidden' });
+
+    // Survives a restart: the place record keeps the creator, the log the turns.
+    await w.stop();
+    w = await daemon({ raw: grant, script: script(), moduleRegistry, dir: w.dir });
+    expect(await k.runConfig.change('display:x', { effort: 'low' }, me)).toMatchObject({ ok: true, value: { effort: 'low' } });
+    expect(await k.runConfig.change('display:w', { model: 'id:opus-x' }, me)).toMatchObject({ ok: true, value: { modelId: 'opus-x' } });
+    expect(await k.runConfig.change('display:y', { model: 'id:opus-x' }, me)).toMatchObject({ ok: true, value: { modelId: 'opus-x' } });
+
+    // The owner talks in a session the plugin created, and in one it opened: neither is held any more,
+    // and the plugin's next input (the last turn its own again) does not give it back.
+    const c = await w.client();
+    for (const key of ['display:x', 'display:y']) {
+      const before = turns(key);
+      await c.input(key, 'mine now');
+      await until(() => turns(key) === before + 1);
+      expect(await k.runConfig.change(key, { model: 'fast' }, me)).toMatchObject({ ok: false, code: 'forbidden' });
+      await peerInput(key, `p-${key}`);
+      await until(() => turns(key) === before + 2);
+      expect(w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.started').at(-1)!.body).toMatchObject({ owner: 'external:display' });
+      expect(await k.runConfig.change(key, { model: 'fast' }, me)).toMatchObject({ ok: false, code: 'forbidden' });
+    }
+    // The owner's own chat: closed to the plugin, also after it slips an input in; the owner changes it.
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    await peerInput('s', 'p-s');
+    await until(() => turns('s') === 2);
+    expect(await k.runConfig.change('s', { model: 'id:opus-x' }, me)).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(await k.runConfig.change('s', { effort: 'high' }, me)).toMatchObject({ ok: false, code: 'forbidden' });
+    expect(await c.exchange({ type: 'session.config.set', opId: 'o-1', sessionKey: 's', model: 'id:opus-x' })).toMatchObject({ ok: true, value: { modelId: 'opus-x' } });
+    await w.stop();
   });
 
   it('a backend key gets forbidden; a create with a model writes config.changed with the session.placed #PL-4', async () => {
