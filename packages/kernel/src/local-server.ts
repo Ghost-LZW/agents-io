@@ -6,6 +6,7 @@ import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERS
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
+import { ConfigError } from './config-error.js';
 import { parseClientFrame, type ClientCommand, type ClientFrame, type ServerFrame, type SessionInfo } from './frames.js';
 import type { Outcome } from './gateway.js';
 
@@ -108,7 +109,7 @@ export class LocalServer {
     const old = lstatOrUndefined(this.path);
     if (old) {
       if (!old.isSocket()) throw new Error(`${this.path} exists and is not a socket; refusing to remove it (set socketPath to a dedicated path)`);
-      if (await canConnect(this.path)) throw new Error(`another gateway is listening on ${this.path}`);
+      if (await canConnect(this.path)) throw new ConfigError(`another gateway is listening on ${this.path} (stop it, or give this one its own dataDir or socketPath)`);
       assertOwned(old, `stale socket ${this.path}`);
       unlinkSync(this.path); // stale socket from a crashed process
     }

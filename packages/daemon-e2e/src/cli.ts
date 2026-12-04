@@ -36,9 +36,17 @@ export async function main(argv: string[]): Promise<number> {
   const harness = str(a.values.harness);
   const c = loadConfig({ ...(config ? { path: config } : {}), ...(envFile ? { envFile } : {}), ...(harness ? { harness } : {}), channels: false });
   const inst = defaultInstance(c);
-  const probe = await buildHarness(inst).probe();
+  let version: string;
+  try {
+    version = (await buildHarness(inst).probe()).version;
+  } catch (e) {
+    // Usually the agent CLI is not installed or not logged in: one line, no stack.
+    console.error(`aio-e2e: the harness ${inst.name} (${inst.kind}) does not start: ${(e as Error).message}`);
+    console.error('aio-e2e: these scenarios need a real, logged-in Claude Code or Codex; pass --harness <instance> for another one (docs/E2E.md §1.1)');
+    return 2;
+  }
   const modelFrom = process.env[inst.kind === 'codex' ? 'AGENTS_IO_LIVE_CODEX_MODEL' : 'AGENTS_IO_LIVE_CLAUDE_MODEL'] ? 'env' : 'config/default';
-  console.log(`e2e against ${inst.name} (${inst.kind}): ${probe.version}; model ${inst.run.model || '(codex default)'} from ${modelFrom}`);
+  console.log(`e2e against ${inst.name} (${inst.kind}): ${version}; model ${inst.run.model || '(codex default)'} from ${modelFrom}`);
   const only = str(a.values.only)?.split(',').map((s) => s.trim());
   const root = str(a.values['data-dir']);
   const results = await runScenarios(c, { ...(only ? { only } : {}), ...(root ? { root: resolve(root.replace(/^~(?=$|\/)/, homedir())) } : {}), verbose: a.values.verbose === true });

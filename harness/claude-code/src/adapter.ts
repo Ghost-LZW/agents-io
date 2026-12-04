@@ -164,7 +164,7 @@ export class ClaudeCodeHarness implements HarnessAdapter {
 
   private claudePath(): string {
     const p = this.config.claudePath ?? findOnPath('claude');
-    if (!p) throw new Error('@agents-io/harness-claude-code: `claude` CLI not found on PATH; set claudePath');
+    if (!p) throw new Error('@agents-io/harness-claude-code: `claude` CLI not found on PATH; install Claude Code, or set `executable` on its harness entry in aio.config.json (`claudePath` in the adapter options)');
     return p;
   }
 

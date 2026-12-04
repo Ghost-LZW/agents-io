@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
 import {
@@ -128,7 +129,7 @@ export function spawnChannel(opts: SpawnChannelOptions): Promise<BridgedChannel>
         child.once('close', (code, sig) => done(`exited (${sig ?? code})`));
       });
       child.once('error', (err) => {
-        reject(err);
+        reject(withCwdHint(err, opts.cwd));
         // `close` may never fire when spawn itself failed.
         child.emit('close', null, 'spawn_error');
       });
@@ -143,6 +144,12 @@ export function spawnChannel(opts: SpawnChannelOptions): Promise<BridgedChannel>
       );
     });
   });
+}
+
+/** spawn reports a missing `cwd` as the command's ENOENT: say which one it is. */
+function withCwdHint(err: Error, cwd: string | undefined): Error {
+  if ((err as NodeJS.ErrnoException).code === 'ENOENT' && cwd !== undefined && !existsSync(cwd)) err.message += ` (its cwd ${cwd} does not exist; a relative cwd is resolved against the config file's directory)`;
+  return err;
 }
 
 /** The child process could not be started at all (ENOENT, EACCES, …): retrying will not help. */
