@@ -4,10 +4,10 @@ import type { AddressInfo } from 'node:net';
 import { Type, type Static, type TObject } from '@sinclair/typebox';
 import type { ContentBlock, KernelContext, ModuleManifest, ModuleResolveContext, SessionEvent } from '@agents-io/protocol';
 import { isLoopback } from '@agents-io/host-mcp';
+import { ExternalView, replay } from '@agents-io/kernel';
 import { EventType, type RunAgentInput } from '@ag-ui/core';
 import { RunAgentInputSchema } from '@ag-ui/core/schemas';
 import { AgUiProjection, type AgUiEvent } from './ag-ui-projection.js';
-import { ExternalView, replay } from './external-view.js';
 import { PeerRefusal, PeerTokens, RateWindow, checkText, inlineImage, mayRead, peerClientSchema, peerInput, resolveListen, resolvePeerClients, sessionFor, type PeerClient } from './peers.js';
 
 /*

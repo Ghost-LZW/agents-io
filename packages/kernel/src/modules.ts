@@ -58,6 +58,7 @@ import type {
 } from '@agents-io/protocol';
 import { AdminStatus as AdminStatusSchema, IdentityEntry as IdentityEntrySchema, Resolver as ResolverSchema } from '@agents-io/protocol';
 import { Value } from '@sinclair/typebox/value';
+import { ExternalView, replay, type ExternalSource } from './external-view.js';
 import { KERNEL_TOOL_NAMES, moduleToolInput, type ModuleTools } from '@agents-io/host-mcp';
 import { FinalFiringError, OWNER_LABEL } from '@agents-io/session';
 import { CommandTable, KERNEL_COMMAND_NAMES, type ModuleCommand } from './commands.js';
@@ -174,7 +175,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'explain', 'host',
-  'schedules', 'subscribe', 'blobs',
+  'schedules', 'subscribe', 'subscribeExternal', 'blobs',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1098,6 +1099,25 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       const fromSeq = o?.fromSeq;
       if (fromSeq !== undefined && (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0)) throw new Error(`module ${id}: subscribe: fromSeq must be a seq (an integer, 0 or more)`);
       return live().subscribe(text(sessionKey, 'subscribe: sessionKey'), fromSeq);
+    },
+    subscribeExternal: (sessionKey, o) => {
+      const key = text(sessionKey, 'subscribeExternal: sessionKey');
+      const fromSeq = o?.fromSeq ?? 0;
+      if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw new Error(`module ${id}: subscribeExternal: fromSeq must be a seq (an integer, 0 or more)`);
+      const k = live();
+      const source: ExternalSource = { events: (s, from) => k.events(s, from ?? 0), subscribe: (s, a) => k.subscribe(s, a?.fromSeq) };
+      // The log is read and the subscription opened with nothing in between: every event after `fromSeq`, once.
+      const r = replay(source, key, fromSeq);
+      const view = new ExternalView(source, key, { fromSeq: r.head, waiting: r.waiting });
+      return {
+        head: r.head,
+        replayed: r.shown,
+        get dropped() {
+          return view.dropped;
+        },
+        close: () => view.close(),
+        [Symbol.asyncIterator]: () => view[Symbol.asyncIterator](),
+      };
     },
     blobs: {
       put: async (bytes, meta) => {

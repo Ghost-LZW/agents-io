@@ -13,7 +13,7 @@
 |---|---|---|
 | 接缝（内核与协议） | `packages/protocol/src/module.ts`、`client.ts`、`host.ts`；`packages/kernel/src/modules.ts`、`local-server.ts`、`gateway.ts` | `KernelContext.subscribe`（会话事件按到来的顺序，tier `full`；从头时第一条是 `session.snapshot`）、`KernelContext.blobs.put`（客户端发来的图片）、`KernelContext.lanes.withdraw`（把 peer 自己还排着的输入撤出队列：取消的 prompt，`input.cancelled` `withdrawn`）、`ModuleInstance.connect` 与客户端帧 `module.connect`（本地 socket 的一条连接交给模块，之后两边都是模块的 JSON 值）、`ModuleManifest.cli`（模块给 `aio` 加命令，`ModuleRegistry.cliCommand`）、`external` 回调的可选 `endpoint` |
 | 客户端的规则 | `packages/daemon/src/peers.ts` | 配置客户端（schema、解析、主体规则、令牌、频率窗口）、盖章（`peerOrigin`）、会话归属（`mayRead`、`mayInput`、`sessionFor`、`newOwnSession`）、宿主的 `external` 钩子（`hostAllows`）、交给 lane 的输入（`peerInput`：路由记录、`cause`、`local` 回复路由） |
-| U20 的门 | `packages/daemon/src/external-view.ts` | 外部读取面的流式版本：受检的一轮被遮的事件等它放行（之后的也等着，顺序照日志），扣下的丢掉；开始时读一次日志，之后按到来的持久事件折叠（`withholdingFold`），文字增量不读日志；`replay`（日志里外部读者现在能读的：不含扣下的与 `internal` 的）给 `session/load` 和 AG-UI 续读接上开着的一轮用 |
+| U20 的门 | `packages/kernel/src/external-view.ts`（2026-12-04 从 `packages/daemon/src/` 搬来；插件经 `KernelContext.subscribeExternal` 用同一道门） | 外部读取面的流式版本：受检的一轮被遮的事件等它放行（之后的也等着，顺序照日志），扣下的丢掉；开始时读一次日志，之后按到来的持久事件折叠（`withholdingFold`），文字增量不读日志；`replay`（日志里外部读者现在能读的：不含扣下的与 `internal` 的）给 `session/load` 和 AG-UI 续读接上开着的一轮用 |
 | ACP | `acp-projection.ts`（映射，纯）、`acp-server.ts`（模块、每条连接一个 `AcpLink`、`aio acp` 与 `acpPipe`） | 见 §3 |
 | AG-UI | `ag-ui-projection.ts`（映射，纯）、`ag-ui.ts`（模块、HTTP 服务器 `AgUiEndpoint`） | 见 §4 |
 | fixture | `packages/testkit/conformance/projections/{acp,ag-ui}/`，读法 `packages/testkit/src/conformance/projection.ts` | `docs/design/conformance-fixtures/` §4a |
