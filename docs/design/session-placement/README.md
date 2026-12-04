@@ -1,0 +1,1141 @@
+# Where a session runs, on which model, and its earlier sessions: placement, create, run config, past sessions
+
+> Status: design (2026-12-05), revised after review. Nothing here is implemented. Written against
+> `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
+> Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
+> `session.history`; the caps increment is being implemented now: this page adds fields to its
+> `SessionCaps`, it does not redo it), docs/design/host-executor (machines, the pin, the executor
+> config), docs/design/observe-only (observed sessions, panes, §10.5 `held_by_terminal`, §10.8
+> `resume_missing`) and docs/design/session-launch (`SessionLaunch`, `sessionParams`). The proposed
+> invariant group is **PL** (placement, §5).
+
+A display that is built around the agent needs four things from the io, in this order:
+
+1. on every session (driven, remote, or a terminal agent a person started by hand): **where it runs**
+   (machine, directory), **the pane** it lives in when it has one (so a conversation and a pane's live
+   terminal can be joined), **the harness**, and **the model** (or the named settings) in use;
+2. **create a session somewhere with something**: a machine, a directory, a model name and the first
+   message, with a clear error when one of them is not available;
+3. **read and change** a session's model and effort where the harness allows, with a capability flag
+   where it does not;
+4. **the earlier sessions** of an agent, or of a directory on a machine, with titles and times, and a
+   way to open one (resume it, or read it), with history paging.
+
+Every item works standalone, from the terminal and from a chat, with zero config. A display gets the
+same frames (or, for its plugin, the same `KernelContext` calls, §2.2 "Plugins") and needs nothing else.
+
+**Architecture guard.** agents-io executes and hosts; it never schedules and keeps no memory.
+- **No scheduling.** agents-io never picks a machine or a model. A session runs where its caller or
+  its config says (host-executor §2.3 "No scheduling"); `machine` absent means the agent's configured
+  place, never "the first machine where the model is ready". No failover.
+- **No memory.** What is kept is the session log, the pin and launch tables it already keeps, and
+  what is derived from them (the session index of §1.2.2 is rebuilt from the log plus those tables).
+  A model catalog's entries are never stored: agents-io keeps a model's *name* with the session and
+  asks the machine again when it needs the settings.
+- **The catalog stays the display's.** agents-io knows model names through a **model source** (§2.3):
+  its own config (presets, harness instances), or a resolver. On the host a display's catalog meets
+  agents-io through a plugin (`ModuleManifest.models`); on an executor machine, where no plugin host
+  exists, the owner points the executor at a catalog's command (`aio exec models set …`). agents-io
+  does not copy, edit or merge a catalog, and a display's installer never edits agents-io's config.
+- **Sign-ins and keys never leave their machine.** A model name is turned into harness settings on the
+  machine that runs the harness (§2.3); the settings (which may hold a key) go into that harness's
+  process environment only, and never cross the link, the log, the journal, argv or a listing.
+- **Additive only.** New optional fields, new frame types, new event bodies, new executor features. A
+  client that knows none of them sees what it sees today. Each item has a feature name, listed in
+  `client.features` (client-session-api §0.1).
+
+**Who reads what.** As in client-session-api ("Who reads what"): the new client frames serve the
+owner, hosts and the console; a backend key gets `forbidden` (PB-1, `packages/kernel/src/local-server.ts:362-368`);
+nothing here is exposed to external readers. Titles of earlier sessions and pages of their
+transcripts (§4) are conversation content: owner principals, host connections and the console only;
+in a chat, only to an owner in a one-to-one chat (§4.3).
+
+## 0. Summary
+
+| # | Feature | Wire | CLI | Chat | What a display gets |
+|---|---|---|---|---|---|
+| 1 | `session.placement` | `SessionInfo.placement`; `machines` frame; `session.placed` event; `ObserveDeclaration.cwd`; `ExecOpenValue.cwd` | `aio sessions` "where" column (and `--json`); `aio executor list --json` | `/status` "Where:" line | machine, directory, pane, harness, model, effort on every session, from one typed object; observed agents with their pane, native id and model before adoption |
+| 2 | `session.create` | `session.create` frame; `models` frame; `SessionLaunch.machine` / `.model` / `.harness` / `.resume`; errors with `detail`; executor `q`/`qr` query frames; model source seam; `open.namedModel` | `aio new --on <m> --cwd <d> --model <name> "…"`; `aio models [--on <m>]`; `aio exec models set …` | `/new @agent --on <m> --cwd <d> --model <name> title`; `/model list` | a create dialog: where (computer, directory), with what (a model name), first message; a named error per field |
+| 3 | `session.config` | `session.config` / `session.config.set` frames; `control set_model` / `set_effort` implemented; `config.changed` event; `SessionCaps.modelSwitch` / `.effortSwitch` / `.efforts` | `aio model [name]`, `aio effort [level]` | `/model`, `/effort` (same validation, same event) | a model and effort picker that is shown only where it works and says when a change applies |
+| 4 | `sessions.past` | `sessions.past`, `sessions.open` frames; `HarnessAdapter.pastSessions` / `readPast`; executor queries `past.list`, `past.read`, `held.check` | `aio sessions --past --on <m> --cwd <d>`; `aio open <n> [--view]` | `/past` (owner, one-to-one) with Resume and View buttons | an agent's or a directory's earlier sessions with titles and times, resumable or readable, paged back to the first turn |
+
+Order (§6): §1, then §2 with agents-io's own config as the model source, then the pluggable model
+source, then §3, then §4's listing, then §4's open. §1 needs the caps increment's `client.features`
+and `sessions --json`; §4's open needs observe-only §10.5 and §10.8; nothing else here waits on
+another design.
+
+## 1. Placement on every session (`session.placement`)
+
+### 1.1 Today
+
+- `SessionInfo` (`packages/protocol/src/client.ts:214-237`) has `harness` (the **instance** name),
+  `launch` (`cwd` and env keys of a pinned launch, `:226`) and, for an observed terminal agent,
+  `observed { machine, input, where?, pane?, note? }` (`:234-236`). There is no machine for driven or
+  remote sessions, no cwd unless a launch was pinned, no harness kind, no model.
+- `observed.machine` is the part of the native id before `/` (`packages/kernel/src/gateway.ts:5524-5530`),
+  which is the machine **id** (`m_…`, host-executor §2.2), not its name; and `observedInfo` reads the
+  session's whole log on every `sessions` call (`gateway.ts:5517-5519`).
+- The gateway knows the rest, scattered: the lane's cwd (`laneInfo`, `gateway.ts:572`, set at `:2084`
+  from the launch, a module's pinned cwd, the agent's, the instance's or the top-level cwd, `:2006`);
+  what the next turn runs (`sessionRun`, `gateway.ts:4849-4873`: instance, kind, preset, model,
+  effort); the native id (`nativeIdOf`, `gateway.ts:3735-3741`, also a full log read). `/status`
+  prints these as lines (`gateway.ts:4760-4775`). Agent, launch and pin live in tables
+  (`daemon_session_agents`, `daemon_session_launch`, the executor pin rows), not in events:
+  `session.bound` carries only `nativeId` and `observe` (`packages/protocol/src/events.ts:76-88`).
+- A remote instance's machine and working directory are the instance's `RemoteLaunch { machine, target, remoteCwd? }`
+  (`harness/remote/src/session.ts:46-53`); its `displayName` is `"<target> on <machine>"` (`:96`). The
+  executor's answer to `open` returns no path (`packages/protocol/src/exec-wire.ts:586-593`); the
+  default cwd is in `hello.defaults.cwd` (`exec-wire.ts:393`).
+- The model a harness actually used reaches the log as `session.ready.model` (`events.ts:213`),
+  `turn.started.run` (`events.ts:134`), `model.fallback` (`events.ts:219`); for an observed Claude
+  Code agent, `permission.mode.model` (`events.ts:227`, written by `packages/executor/src/observe/parse-claude.ts:420`, `:432`).
+- The bound pane of an observed agent: `session.bound.observe.pane`, shape `ObservePane { mux, server?, id }`
+  (`events.ts:67`, `:83`). The executor's observed entry names the pane differently,
+  `ExecObservedWhere { mux, server?, pane?, terminal? }` (`exec-wire.ts:344-347`).
+  `ObserveDeclaration` has no cwd (`events.ts:76-88`); the executor's observed entry does
+  (`ExecObserved.cwd`, `exec-wire.ts:356-371`, home shortened to `~`).
+- The host machine has no name of its own except the local observe child's machine row `local`
+  (observe-only §8.4).
+- Session logs can be retention-bounded (`packages/session/src/log.ts:347-365`, `retain`).
+- `aio sessions` prints key, state, seq, turn, requests, launch cwd/env keys and attention
+  (`packages/daemon/src/cli.ts:681-685`).
+
+### 1.2 Change
+
+`SessionInfo` gains an optional `placement`; `subscribe`'s answer carries it too (beside `caps`).
+
+```jsonc
+// SessionInfo.placement, feature `session.placement`
+"placement": {
+  "machine": "box-a",                 // the machine's name on this host; "local" for the host's own
+  "self": false,                      // true: the host's own machine (in-process harness, or the local observe child)
+  "hostname": "box-a.example",        // what the machine said at join (host-executor §4.1); for a display's own join
+  "state": "ready",                   // ready | away: the same function as caps.available (§1.2, "One source")
+  "cwd": "~/src/app",                 // home shortened to `~` on every machine; absent: not known yet
+  "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },   // ObservePane shape; only when it lives in a pane
+  "harness": { "kind": "claude-code", "instance": "@box-a/claude", "target": "claude" },  // target: the executor's instance
+  "model": "fast",                    // the chosen name, as in session.config (§3.2); absent: the agent's own
+  "modelSource": "catalog",           // catalog | preset | instance | id (§2.3)
+  "profile": "claude-code/default",   // the named settings the name came from
+  "modelId": "<model id the harness last reported>",
+  "effort": "high",
+  "nativeId": "5b1e…",                // without the machine prefix
+  "observed": false                   // a terminal agent a person started by hand
+}
+```
+
+- **`model`, `modelSource`, `profile`** are what the session's next turn runs, as it was chosen
+  (flat, the same fields as `session.config` and `config.changed`, §3.2): `model` the name,
+  `modelSource` where it came from (§2.3), `profile` the named settings the name came from (a
+  catalog's profile, or the preset's name). `profile` is **not** `RunSpec.profile`, the permission
+  profile, which stays out of placement. `modelId` is what the harness last reported running
+  (`session.ready.model`, else `turn.started.run.model`, else `model.fallback.to`, else
+  `permission.mode.model` for an observed agent); absent until it reported one. An observed agent
+  has only `modelId` (its settings are the terminal's own).
+- **`machine`** is always a name. `self` and `hostname` let a display join its own notion of a
+  computer to agents-io's without agents-io knowing the display.
+- **`cwd`** is never an absolute home path from another machine: the executor shortens it, as it does
+  for `ExecObserved.cwd`. A local session's cwd is shortened the same way.
+- **`pane`** has the `ObservePane` shape everywhere (here, `machines.observed[].pane`, §1.2.3, and
+  `sessions.past` `live.pane`, §4.2). **The join key of a conversation and a pane is
+  `(machine, pane.server, pane.id)`.**
+- **One source.** `placement.state` and `caps.available` (client-session-api §1) are both derived by
+  the same function (the adapter's `availability`); neither is computed on its own.
+
+**Where each field comes from** (one function, `Gateway.placement(sessionKey)`, beside `sessionCaps`):
+
+| Field | Driven, host machine | Remote (executor) | Observed, other machine | Observed, host machine (local observe child) |
+|---|---|---|---|---|
+| `machine`, `self`, `hostname`, `state` | `local`, true, `os.hostname()`, `ready` | the adapter's new optional `placeOf(sessionKey)` (§1.2.1): machine name and id from the pin, `hostname` from the machine row, `state` from `availability` | the same, through the observe adapter's `placeOf` (the adoption row has the machine) | `local`, true, `os.hostname()`, `state` from the local child's `availability` |
+| `cwd` | `laneInfo` cwd, else the launch's, else what `lane()` would choose (`gateway.ts:2006`) | the executor's answer: `ExecOpenValue.cwd` (new, shortened), else the launch's or `remoteCwd`, else `hello.defaults.cwd` | `session.bound.observe.cwd` (new, from `ExecObserved.cwd`) | the same |
+| `pane` | none for a headless harness; a TUI in a pane once observe-only §10.1 reports it | none (headless) | `session.bound.observe.pane` | the same |
+| `harness` | `sessionRun` kind and instance | kind from the machine's inventory entry (`exec-wire.ts:279-294`), `target` from the launch | `claude-code` / `codex` from the inventory entry of the observe instance | the same, from the local child's inventory |
+| `model`, `modelSource`, `profile`, `effort` | `sessionRun` plus the session's chosen name (`KernelRunOverrides.named`, §2.3) | the same | none | none |
+| `modelId` | from the session's events | the same | the same | the same |
+| `nativeId` | `nativeIdOf` | `nativeIdOf` without the `<machineId>/` prefix | the same | the same |
+
+**1.2.1 The generic seam.** The kernel knows no executor. A harness adapter that runs sessions
+elsewhere says where, per session:
+
+```ts
+// packages/protocol/src/harness.ts, HarnessAdapter (optional, static per adapter, called per session)
+placeOf?(sessionKey: string): { machine: string; machineId?: string; hostname?: string; cwd?: string; target?: string; kind?: string; self?: boolean } | undefined;
+```
+
+`RemoteHarness` implements it from its launch and the pin row (`host.bindingOf`); the observe
+adapter from its adoption row (the local observe child answers `machine: "local"`, `self: true`). An
+adapter without it is on the host's machine.
+
+**1.2.2 The session index.** Placement is read on every `sessions` call, and §4 lists ended sessions
+by machine, directory and agent; reading every log for that does not scale (`observedInfo` and
+`nativeIdOf` already read whole logs). New table in the log's database:
+
+```sql
+session_index (session_key PRIMARY KEY, agent, machine, machine_id, cwd, kind, instance, native_id,
+               pane_json, model_name, model_source, profile, model_id, effort, mode, title,
+               created_at, last_at)
+```
+
+So that the index is derived from the log rather than from tables alone, one new durable event
+carries what today lives only in the pin and launch tables:
+
+```jsonc
+// session.placed, durable, card tier, never withheld (no content beyond the title the creator gave)
+{ "t": "session.placed", "agent": "coder", "machine": "box-a", "machineId": "m_…", "cwd": "~/src/app",
+  "kind": "claude-code", "instance": "@box-a/claude", "title": "Fix the README" }
+```
+
+written at `session.create` (§2.2), at a session's first open (from what `lane()` chose), and at
+every rebind that changes one of its fields (a harness switch, a view turned into a resume, §4.2).
+`config.changed` (§3.2) carries the model fields, `profile` and `mode`.
+
+- Written by the gateway in the transaction of the events that change it (`session.placed`,
+  `session.bound`, `session.ready`, `turn.started`, `model.fallback`, `permission.mode`,
+  `config.changed`, `topic.changed`, the first and the last durable event's `ts`), through the
+  existing `onHarnessEvent` hook (`gateway.ts:2068-2073`) and the hub's append.
+- Built at open by one scan of each session's log when the table is new (the same migration pattern
+  as client-session-api §3.2's epochs), so no read path writes. A session older than this change has
+  no `session.placed` and maybe no `config.changed`: the migration fills its row from the pin and
+  launch tables and `sessionRun` (`modelSource: "id"` for a stored `run:<key>` model, `"preset"` for a
+  stored preset).
+- **Trimming.** A log trimmed by retention keeps its index row: trimming never deletes index rows, and
+  a rebuild only fills rows that are missing. So `createdAt` and `title` survive a trim.
+- `title` is the topic's title (`packages/protocol/src/topic.ts:25`), else `session.placed.title`,
+  else none.
+
+**1.2.3 Machines, for the "where" of a create dialog.** One new client frame:
+
+```jsonc
+{ "v": 1, "type": "machines", "id": "m1" }
+// →
+{ "machines": [
+  { "name": "local", "self": true, "hostname": "host.example", "state": "ready",
+    "kinds": ["claude-code", "codex"], "defaultCwd": "~",
+    "observed": [ /* from the local observe child, same entry shape as below */ ] },
+  { "name": "box-a", "self": false, "hostname": "box-a.example", "state": "away", "lastSeen": 1764900000000,
+    "kinds": ["claude-code"], "defaultCwd": "~", "features": ["query", "models", "past"],
+    "instances": [ { "target": "claude", "kind": "claude-code" } ],
+    "observed": [ { "ref": "d_k3q…", "kind": "claude-code", "cwd": "~/src/app", "startedAt": 1764830000000,
+                    "where": { "mux": "herdr", "server": "default", "pane": "w1:p1" },
+                    "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" },
+                    "nativeId": "9c2a…", "modelId": "<id>", "state": "running",
+                    "bound": true, "sessionKey": "observe:…" } ] } ] }
+```
+
+- `observed[].pane` is the `ObservePane` shape, the join key with `placement.pane` (§1.2);
+  `where` stays as the executor sends it. `nativeId` (when bound) lets a display open the agent
+  (`sessions.open`, §4.2) before adoption; `modelId` is the model the agent last reported, when the
+  executor read one (metadata, as OV-8 allows; never a title).
+- Answered by the kernel for `local` (its configured instances' kinds) and by a **placement
+  provider** for the others: a new optional module seam (at most one provider, like `runDefaults`,
+  `packages/protocol/src/module.ts:168-173`):
+
+  ```ts
+  // ModuleManifest.placement (the executors module provides it)
+  interface ModulePlacement {
+    machines(): PlacementMachine[];        // other machines, and the local observe child's `observed` for `local`
+    adapterFor(machine: string, kind: string, opts: { cwd?: string; target?: string }): HarnessAdapter; // §2.2
+    query(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.read' | 'held.check',
+          args: unknown, signal: AbortSignal): Promise<unknown>; // §2.3, §4.2
+  }
+  ```
+
+  Without a provider (no `executors` section) the answer is `local` alone. The executors module
+  fills it from its machine rows (`harness/remote/src/enroll.ts:46-56`), the cached inventory
+  (`host.inventory`, `harness/remote/src/host.ts:372`) and the last `observed` lists (unadopted
+  entries are the "hand-started agents you observe" before adoption; adopted ones carry their
+  `sessionKey`). Metadata only, as the observed list already is (OV-8).
+- **`local` is one entry.** The local observe child's machine row is named `local` (observe-only
+  §8.4); the provider merges that child's observed list into the kernel's `local` entry instead of
+  listing a second machine, and sessions observed through it have `placement.machine: "local"`,
+  `self: true`. `local` is reserved: `aio executor invite local` is refused ("`local` is this host's
+  own machine").
+- Machines are per tenant, as their rows already are (tenants §2.4).
+
+**Changes while subscribed.** First step: the client re-reads `sessions` on the events that change
+placement (`session.placed`, `session.bound`, `config.changed`, `notice executor_away`). Later, with
+client-session-api §1's ephemeral `session.caps` event: an ephemeral `session.placement { placement }`
+event (card tier, never logged) when the derived object differs, for example a herdr `pane move`
+(observe-only §3.4).
+
+### 1.3 CLI and chat
+
+- `aio sessions`: a "where" column before attention: `box-a:~/src/app claude-code fast/high`, or
+  `local:~/repo codex (preset deep)`, or `box-a:~/src/app claude (observed, herdr w1:p1)`. `--json`
+  (from the caps increment) prints `placement` as is.
+- `aio executor list` (`harness/remote/src/feature.ts:124-129`) gains the kinds, default cwd and
+  `--json` (the `machines` value).
+- Chat: `/status` gets one line, `Where: box-a ~/src/app · claude-code (claude) · model fast (catalog, claude-code/default) · effort high`,
+  replacing the separate `cwd` line (`gateway.ts:4769`); an observed one adds `· pane herdr w1:p1`.
+
+### 1.4 Tests
+
+- Gateway: `placement` for a driven local session (launch cwd, agent cwd, preset, `/model` set), a
+  remote session (machine name not id; `state: away` equal to `caps.available`; cwd from
+  `ExecOpenValue.cwd`, from `remoteCwd`, from `defaults.cwd`), an observed session on another machine
+  (pane, cwd from the declaration, model id from `permission.mode`), an observed session through the
+  local observe child (`machine: "local"`, `self: true`), a session never opened (no `modelId`, cwd
+  from the agent).
+- Index: built at open from existing logs; equal to a rebuild from the log plus the pin and launch
+  tables after random event sequences (property test); a session with an old `run:<key>` flag and no
+  `config.changed` falls back to `sessionRun` with `modelSource: "id"`; a trimmed log keeps its row
+  (`createdAt`, `title`); `sessions` never reads a whole log (a spy on `log.read`).
+- `machines` without the executors module (`local` alone), with it (away machine with `lastSeen`,
+  observed entries with `pane`, `nativeId`, `modelId` and without titles; the local child's observed
+  agents under `local`, no second `local`), a backend key `forbidden`; `aio executor invite local`
+  refused.
+- Executor: `ExecOpenValue.cwd` and `observe.cwd` never contain the home path (#PL-1).
+- CLI line and `--json`; `/status` line on `FakeChannel`.
+
+### 1.5 Increment
+
+One PR: `placeOf` on the remote and observe adapters, `ObserveDeclaration.cwd`, `ExecOpenValue.cwd`,
+`session.placed`, the session index with its migration, `Gateway.placement`, `SessionInfo.placement`
+and on `subscribe`, the `machines` frame with `ModulePlacement.machines` (local child merged;
+`pane`, `nativeId`, `modelId` on observed entries), `KernelContext.placement.of` and `.machines`
+(§2.2 "Plugins"), `aio sessions` column, `aio executor list --json`, `/status` line. Then the
+ephemeral `session.placement` event.
+
+## 2. Creating a session on a machine, in a directory, with a model (`session.create`)
+
+### 2.1 Today
+
+- No client frame creates a session. A session exists when an input opens it (`lane()`,
+  `gateway.ts:1990-2090`); `session.prepare` (a **host** frame, `packages/protocol/src/host.ts:585`)
+  pins an agent and a `SessionLaunch { cwd?, env? }` (`host.ts:156-162`) to a key, checked against
+  the agent's `sessionParams` (fail closed; `packages/kernel/src/launch.ts`, `gateway.ts:2136-2160`).
+- `SessionLaunch.machine` is reserved by host-executor §9.2 ("Caller placement"), not in the schema.
+- A remote session's machine comes from its instance only (`harness/remote/src/module.ts:15-22`);
+  a session on another machine needs one configured instance per (machine, harness).
+- `remote` opens already fail with named codes: `machine_unknown`, `machine_revoked`,
+  `machine_pending`, `unavailable` (`harness/remote/src/session.ts:196-200`); the executor answers
+  `cwd_refused`, `cwd_missing`, `harness_unknown` (`exec-wire.ts:464-503`). They surface as a failed
+  turn, after the input was admitted, not as an answer to the caller.
+- A model is a free string: `/model <x>` stores it for the session (`packages/daemon/src/owner-commands.ts:113-120`),
+  the lane's plan puts it over the agent's (`withRunOverride`, `gateway.ts:4714-4735`), the harness
+  gets it as `RunSpec.model` (`packages/protocol/src/run.ts:8-17`). Named model settings exist as
+  presets (`packages/daemon/src/presets.ts:20-50`: instance + model + effort) through the
+  `runDefaults` seam (`module.ts:146-173`). Nothing turns a name into a harness's environment or
+  arguments.
+- A preset replaces the run's **instance** (`withRunOverride`, `sessionRun`, `gateway.ts:4714`,
+  `:4849`), and the lane switches adapters through `harnessFor(run.harness)` (`lane.ts:1566-1574`),
+  which is the agent's local `wrapAdapter` (`gateway.ts:2018-2045`, `:2057`). `/preset` already
+  warns that context is lost when the harness kind changes.
+- The executor builds open arguments from its own config plus closed lists of host fields
+  (`EXEC_OPEN_FIELDS`, `EXEC_START_TURN_FIELDS`, `EXEC_RUN_FIELDS`, `exec-wire.ts:620-625`; refused:
+  `env`, … `:632`). Its `hello.exec.features` is empty (`packages/executor/src/bindings.ts:360`).
+- The result frame's error is `{ code, message, retryable? }` (`packages/protocol/src/wire.ts:18-25`),
+  shared by the client wire (`ClientResultFrame`, `client.ts:248-252`), the host wire
+  (`host.ts:1046`) and the bridge.
+- `KernelContext.sessions` has `list`, `known`, `agentOf` (`module.ts:785-792`); a plugin cannot
+  create or place a session.
+
+### 2.2 Change: the frame
+
+```jsonc
+{ "v": 1, "type": "session.create", "id": "c1", "opId": "7d1e…",
+  "agent": "coder",                 // optional: the default agent
+  "machine": "box-a",               // optional: the agent's configured place
+  "cwd": "~/src/app",               // optional: the agent's / the machine's default
+  "harness": "claude",              // optional: the machine's driven instance (executor target) to use
+  "model": "fast",                  // optional: a model name (§2.3); "preset:deep", "instance:claude", "id:<model id>" also
+  "effort": "high",                 // optional
+  "title": "Fix the README",        // optional, ≤ 200 characters
+  "sessionKey": "s:coder:readme",   // optional: else minted `s:<agent>:<12 base32>`
+  "whenAway": "fail",               // fail (default) | queue
+  "input": { "content": [ { "type": "text", "text": "Fix the README" } ] } }   // optional first message
+// →
+{ "v": 1, "type": "result", "id": "c1", "ok": true, "opId": "7d1e…", "value": {
+    "sessionKey": "s:coder:readme", "created": true, "checked": true,
+    "placement": { /* §1.2, before the harness opened: modelId absent */ },
+    "input": { "inputId": "in_…", "disposition": "new_turn" } } }
+```
+
+- In `CLIENT_FRAME_TYPES` (`client.ts:271`), honours `opId` (PR-3): the same `opId` again answers the
+  kept answer, so a retried create never makes two sessions. Feature `session.create`.
+- **Steps, in this order, each failing with its code before anything is written:**
+  1. agent: `no_agent` (existing code) when named and unknown;
+  2. machine: `machine_unknown` (no such machine, or pending, or revoked: `detail.state`),
+     `machine_away` (approved, not connected; `detail.lastSeen`) unless `whenAway: "queue"`;
+  3. harness kind on that machine: the kind is the model's harness when a model is named (§2.3), else
+     the agent's instance kind. `harness_unavailable` when the machine has no driven instance of that
+     kind (`detail.kinds`: the kinds it has; `detail.harness` when `harness` named a target that is
+     not there or of another kind). `machine: "local"` with an agent whose instance is remote uses
+     the host's first configured in-process instance of that kind (config order) and says so in
+     `placement.harness`; none: `harness_unavailable`;
+  4. cwd and model, checked **on the machine that will run the harness** (`place.check`, §2.3):
+     `cwd_refused` (`detail.reason`: `outside_roots` | `missing` | `not_a_directory`, and the path as
+     sent), `model_unknown` (no source knows the name; `detail.sources` lists which were asked),
+     `model_unavailable` (known, not ready there: `detail.why` from the source, for example "not
+     signed in" or "no claude-code on box-a"), `model_source_failed` (the resolver timed out, exited
+     non-zero or printed something unparsable: `detail.source`, its one stderr line), so a display
+     can tell "not signed in" from "the resolver broke";
+  5. key: `session_exists` when `sessionKey` is given and in use;
+  6. then, in one transaction: for a `resume` (§4.2), the native id is looked up in `session_index`
+     by `(machine_id, kind, native_id)`, and another key holding it refuses `native_in_use`
+     (`detail.sessionKey`; #PL-7); the agent pin (`daemon_session_agents`), the launch
+     `{ machine?, cwd?, harness?, model?, resume? }` (`daemon_session_launch`, session-launch §5.3),
+     the effort and the chosen name as the session's run override (`run:<key>`, `gateway.ts:4960-4969`,
+     §2.3 `named`), a `session.placed` event (§1.2.2), a `config.changed` event (§3.2), and the
+     `session_index` row;
+  7. the first input, if any, through the normal `input` path (admission, opId receipt).
+
+  **Unchecked creates.** Step 4 needs the machine to answer. It is skipped, and the answer says
+  `"checked": false`, in two cases: `whenAway: "queue"` with the machine away (the session is pinned
+  and its input waits in the host's queue, host-executor §9.3), and a machine whose executor does
+  not list the `query` feature (an older executor). A cwd or model refusal then ends the first turn
+  `start_failed` with the same code. Steps 1-3, 5 and 6 always run.
+- The error object gains an optional `detail` **on the client wire only**: `ClientResultFrame`'s
+  `error` is redefined as `{ code, message, retryable?, detail? }`; the shared `ResultFrame`
+  (`wire.ts:18-25`, also the host wire's and the bridge's) is unchanged, so bridge frames neither
+  carry nor read it, and a host gets the code and message. Codes are stable; `message` is one human
+  line naming the value and what to do ("box-a is offline since 10:02; add --queue-if-away to start
+  when it is back").
+- **Who may.** Owner principals (local socket, console, a module acting for an owner through
+  `KernelContext`) may name any machine, any cwd the machine's roots allow, any model the source
+  lists. Host connections and channel callouts go through the agent's `sessionParams`
+  (session-launch §5.2), extended with `machines: string[] | "*"` (absent: `machine` refused
+  `launch_not_allowed`) and `models: string[] | "*"` (absent: `"*"`). A backend key: `forbidden`.
+- **Owner's cwd on the host machine.** The owner's own create on `local` checks only that the path,
+  after `~` expansion and realpath, is an existing directory: the owner can start a harness there by
+  hand anyway. Hosts stay inside `sessionParams.cwdRoots` (fail closed, unchanged).
+- **Plugins.** A display's plugin serves its own clients through `KernelContext`, so every feature
+  here has a call there, with the same arguments, answers and codes as the frame:
+
+  ```ts
+  // KernelContext, additive
+  placement: { of(sessionKey: string): Placement | undefined; machines(): PlacementMachine[] };
+  models: { list(q: { machine?: string; kind?: string; sessionKey?: string }): Promise<ModelsAnswer> };
+  sessions: { /* existing list, known, agentOf */
+    create(args: SessionCreateArgs, origin: Origin): Promise<SessionCreateAnswer>;
+    past(q: SessionsPastQuery, origin: Origin): Promise<SessionsPastAnswer>;
+    open(args: SessionsOpenArgs, origin: Origin): Promise<SessionsOpenAnswer> };
+  ```
+
+  `KernelContext.runConfig.set` is routed through the same validating function as
+  `session.config.set` (§3.2), so a plugin's set is checked, mapped and announced (`config.changed`)
+  the same way.
+
+**What runs it.** The agent's config (instructions, tools, policy) applies; its harness instance is
+replaced for this session only:
+- `local` or no `machine` (and the agent's instance is local): the agent's own instance (a model of
+  the same kind may name another local instance, §2.3), with the launch's cwd and the model's
+  settings through the existing launch adapters (`withLaunch`, `ownProcess`, `gateway.ts:2016-2041`).
+- another machine: `ModulePlacement.adapterFor(machine, kind, { cwd, target })`, a per-session
+  `RemoteHarness` whose launch comes from the session's launch row (as the observe adapter's does,
+  `harness/remote/src/session.ts:74-78`, `:190`). `target` is the one `harness` names, else the
+  machine's first driven instance of that kind in its config order. Its adapter id is deterministic,
+  **`@<machine>/<target>`**, so `nativeIdOf` and `resumeFor` (keyed on the adapter id,
+  `gateway.ts:2061`) find the native session again after a daemon restart. The pin rules of
+  host-executor §9.2 hold (first value wins; `machine_mismatch` after).
+- **A placed session's later runs stay placed.** Today a preset or an `instance:` name replaces the
+  run's instance with a local one (`withRunOverride`, `sessionRun`) and the lane would reopen the
+  session on the host machine. For a session whose launch names a machine, config-source names
+  contribute **kind, model and effort only**: the instance is mapped to that machine's target of that
+  kind (the session's current target when the kind is unchanged). `instance:<name>` naming an
+  instance on another machine is refused `machine_mismatch`. A name of another kind is §3.2's
+  cross-kind switch. `wrapAdapter` of a placed session resolves `@<machine>/<target>` names through
+  `ModulePlacement.adapterFor`, never through `agentHarness`.
+
+`SessionLaunch` (`host.ts:156`) gains `machine?`, `harness?` (a target), `model?` (a name) and
+`resume?` (§4.2), so `session.prepare`, route callout answers and `inbound.redispatch` place sessions
+the same way and run the same checks (steps 1-6, including `native_in_use`); a host sees the feature
+`session.create` (and `session.launch` as today) in `host.hello`.
+
+### 2.3 The model source seam
+
+**A model name** is what a person picks. It resolves on a machine, for a harness kind, to **harness
+settings**: environment to set, variables to unset, arguments, and (for display) the model id, effort
+and profile name. Two kinds of source, both kept working:
+
+| Source | Names | Resolves to | Where it runs |
+|---|---|---|---|
+| **agents-io's own config** (`config`, always there) | presets (`preset:<name>`; `presets.ts`), harness instances (`instance:<name>`, the instance's own `run.model`; on another machine `instance:<target>`, the executor's own instance with its own config, model and env), and `id:<model id>` (a harness's own model id, passed through as today's `/model <x>`) | `RunSpec.harness`, `.model`, `.effort` (no env; an executor instance's env stays its own) | the host, from its config, as today; an executor's instances from its inventory |
+| **a resolver** (`catalog`, optional) | what its list command prints | `{ harness, env, unset, args, warn, model?, effort?, profile? }` | **on the machine that runs the harness**: the executor for a remote session, the daemon (through a plugin, or its own `models` section) for `local` |
+
+A bare name looks in the resolver first when one is configured for that machine, then in presets,
+then instances. A collision is listed once with its `source`; the preset stays reachable as
+`preset:<name>`. A bare name nobody knows is `model_unknown` on the protocol (strict, so a misspelling
+is never sent to a harness); `/model <x>` in a chat keeps today's behaviour and reads it as `id:<x>`,
+saying so (§3.3). Both the lookup order and the strict/lenient split are open questions (§8): the same
+input does different things in a display and in a chat until the owner decides.
+
+**The chosen name is kept beside the id.** `KernelRunOverrides` (`module.ts:670-675`, the `run:<key>`
+flag) gains `named?: { name: string; source: 'catalog' | 'preset' | 'instance' | 'id'; profile?: string } | null`,
+distinct from `model` (the id handed to the harness). Existing readers of `run:<key>` keep reading
+`model` as before; `named` is what placement, `session.config` and the executor's `namedModel` use.
+
+**Why the resolver runs on the harness's machine.** The settings depend on the machine: a model can
+be a sign-in on one machine and an endpoint on another, a machine can override single fields, and
+an endpoint's key is given to that machine only. Running the resolver there means a key is read
+where it is used and goes into the harness's process environment only. The host sends a **name**,
+never settings; the executor never sends settings back, only the display fields.
+
+**Configuration.** On the host a display's catalog meets agents-io through a plugin:
+`ModuleManifest.models` (`list()`, `resolve(name, { kind, machine: 'local', env })`), at most one
+provider, like `runDefaults`. On a machine with no plugin host (an executor), and for an owner who
+wants a resolver on the host without a plugin, the same thing is a config section the **owner** sets
+(`aio exec models set --list "<program> <args…> --json" --resolve "<program> <args…> {name} --json"`
+on an executor; `aio config` on the host). That command form is the only seam where no plugin host
+exists; a display's installer does not write it.
+
+```jsonc
+"models": {
+  "list":    ["<program>", "<args…>", "--json"],          // prints [{name, harness, ready?, why?, description?, profile?}]
+  "resolve": ["<program>", "<args…>", "{name}", "--json"],  // prints {harness, env?, unset?, args?, warn?, model?, effort?, profile?}
+  "timeoutMs": 5000
+}
+```
+
+- A catalog's command (one that turns a model name into harness settings) is used as is when its
+  output has this shape; another shape is adapted by a wrapper; a wrong shape answers
+  `model_source_invalid` naming the field. A timeout, a non-zero exit or unparsable output is
+  `model_source_failed`.
+- `{name}` is replaced by the name as one argv element (no shell); names match
+  `^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$`. Output capped at 64 KiB. Its stderr is logged as one line,
+  never its stdout.
+- **The resolver runs in the environment the harness will get**: the process environment plus the
+  instance's env, minus the instance's own unset list, so a sign-in check sees the address and key
+  variables the harness would see (an instance env that sets `ANTHROPIC_BASE_URL` or
+  `OPENAI_BASE_URL` is what the resolver judges, not the bare process env). The plugin form gets
+  that environment's **key names** only (`env` above), never values, and answers `model_unavailable`
+  when it cannot judge.
+- **Tenants.** A tenant's kernel runs no host command (TN rules), so `models` on the host is refused
+  for a tenant not in `tenants.local`, as `executors.listen` is (`harness/remote/src/feature.ts:116-120`);
+  its machines' executors resolve.
+- **Cached per binding.** A resolution is kept in memory per open binding and re-run only at `open`,
+  at a rebuild and at `session.config.set`; `startTurn` sends the name and the executor uses the
+  cached settings, so a turn never waits on the command.
+
+**What the resolver may set** (#PL-8). The resolved `args` are not passed through: each adapter has a
+closed allowlist with a mapping, in the spirit of `execRefusedField` (`exec-wire.ts:638`):
+
+| Adapter | Argument | Becomes |
+|---|---|---|
+| Claude Code | `--settings <file>` | passed to the CLI (the file stays on that machine) |
+| Claude Code | `--model <id>` | `RunSpec.model` |
+| Claude Code | `--effort <level>` | `RunSpec.effort`; the session's own effort override wins |
+| Codex | `-m <id>` / `--model <id>` | `RunSpec.model` (not an app-server flag) |
+| Codex | `-c model_reasoning_effort=<level>` | `RunSpec.effort`; the session's override wins |
+| Codex | `-c <other key>=<value>` | the app-server's command line (`harness/codex/src/harness.ts:251`) |
+| any | permission mode, allowed/disallowed tools, MCP config, system prompt, anything else | refused `model_source_invalid` naming the argument |
+
+So a resolver can never weaken `RunSpec.profile`, `isolatedPosture` (`harness/claude-code/src/adapter.ts:218`)
+or the session's tools. The refusal of secret-looking values (today Codex's `-c`, `harness.ts:228`)
+applies to every resolved argument of every adapter: a key goes in `env`, never in `args`. The
+resolver's `warn` lines reach the session as one `notice` (`model_warn`) at open.
+
+**Listing** (new client frame, feature `models`):
+
+```jsonc
+{ "v": 1, "type": "models", "id": "l1", "machine": "box-a", "kind": "claude-code", "sessionKey": "s" }   // all optional
+// →
+{ "machine": "box-a", "at": 1764900000000, "stale": false,
+  "sources": [ { "source": "catalog", "state": "ok" }, { "source": "config", "state": "ok" } ],
+  "models": [
+    { "name": "fast", "source": "catalog", "harness": "claude-code", "profile": "claude-code/default", "ready": true },
+    { "name": "deep", "source": "catalog", "harness": "codex", "ready": false, "why": "not signed in",
+      "otherHarness": true },
+    { "name": "instance:claude", "source": "instance", "harness": "claude-code", "model": "<id>", "effort": "medium",
+      "ready": true },
+    { "name": "preset:review", "source": "preset", "harness": "claude-code", "model": "<id>", "effort": "high",
+      "description": "…", "ready": true } ] }
+```
+
+- `machine` absent: `local`, or the session's machine when `sessionKey` is given. With `sessionKey`,
+  a name of another harness kind than the session's is marked `otherHarness: true` (§3.2's
+  cross-kind switch).
+- **Every machine lists its own driven instances** as `instance:<target>` (source `instance`, with
+  their model and effort), with or without a resolver, so a machine's own config is a choice in the
+  standalone path; `session.create` and `session.config.set` accept them.
+- For an away machine: the last answer, `stale: true` with its `at` (kept in memory, never on disk).
+  A failed resolver shows `state: "failed"` with its one line, and the config names are still listed.
+  Per machine only: "where is this name ready" across machines is a scheduler's question, not
+  agents-io's.
+
+**Executor link** (additive, gated by executor features):
+
+```jsonc
+// host → executor: an unbound, read-only query (not journaled, not in the outbox; deadline 10 s)
+{ "t": "q", "qid": "q_7", "op": "place.check",
+  "args": { "kind": "claude-code", "cwd": "~/src/app", "namedModel": "fast", "bid": "b_3" } }   // bid: optional
+// executor → host
+{ "t": "qr", "qid": "q_7", "ok": true, "value": {
+    "cwd": "~/src/app", "target": "claude",
+    "model": { "name": "fast", "harness": "claude-code", "model": "<id>", "effort": "high",
+               "profile": "claude-code/default", "ready": true, "envKeys": ["ANTHROPIC_MODEL", "…"] },
+    "process": "differs" } }          // with bid: same | differs (the binding's process settings vs the name's)
+{ "t": "qr", "qid": "q_8", "ok": false, "error": { "code": "model_unavailable", "message": "…", "retryable": false } }
+```
+
+- `EXEC_HOST_FRAMES` gains `q`, `EXEC_EXECUTOR_FRAMES` gains `qr` (`exec-wire.ts:659-661`). Ops and
+  their features: `place.check` (feature `query`; cwd only without `models`), `models.list` and
+  `place.check` with `namedModel` (`models`), `past.list`, `past.read`, `held.check` (`past`, §4.2).
+  The executor lists them in `hello.exec.features`; the host never sends an op whose feature is
+  missing: without `query` a create is unchecked (§2.2); without `models` a catalog name is
+  `model_unavailable` "box-a's executor is too old to resolve model names; update it"; without
+  `past`, `unsupported`.
+- `place.check` uses the same cwd check as `open` (`cwd_refused` / `cwd_missing`, host-executor
+  §4.7) and the same resolution as `open`. `envKeys` are names only, never values (#PL-2). With a
+  `bid`, `process` tells the host whether a switch to that name needs a new process; the executor
+  compares the settings itself, the host never sees them or a hash of them.
+- **`namedModel` is a top-level command field**, not a `RunSpec` field: `EXEC_OPEN_FIELDS` and
+  `EXEC_START_TURN_FIELDS` gain `namedModel` (`exec-wire.ts:620-622`), sent only to a machine that
+  lists `models`; `EXEC_RUN_FIELDS` and `RunSpec` are unchanged. The executor resolves it at `open`
+  (and again at a rebuild: the journal keeps the name, never the settings), and builds the harness's
+  open arguments from its config **plus** the resolved settings: `env` over the instance env, `unset`
+  removed after all layers, `args` through the allowlist above, `model`/`effort` into `RunSpec`.
+- A `startTurn` whose `namedModel` has the same process settings as the binding sets only
+  `model`/`effort` (a switch within the session); one whose process settings differ is answered
+  `reopen_needed` (new code, not retryable). The host normally avoids it by asking `place.check`
+  with the `bid` at set time (§3.2); when it does get `reopen_needed` (the catalog changed between
+  set and turn), it closes the binding and reopens with `resume` once, then runs the turn; a second
+  `reopen_needed` ends the turn `start_failed`.
+- **A name that no longer resolves.** A rebuild or reopen whose name is now unknown or unavailable
+  ends the turn `start_failed` with `model_unknown` / `model_unavailable` (not retried, never replaced
+  by another model, #PL-3); the session keeps its name until someone sets another.
+
+**Harness seam for process settings.** `HarnessOpenArgs` (`packages/protocol/src/harness.ts:7-40`)
+gains `unsetEnv?: string[]` and `launchArgs?: string[]` (already filtered through the allowlist);
+`HarnessAdapter` declares `modelLaunch?: 'open' | 'own-process'` (a new key in
+`HARNESS_DECLARATION_KEYS` and a bridge feature, the same procedure as client-session-api §1.2's
+`stableIds`) and its allowlist. Claude Code: `'open'` (one CLI per session; env is its top per-open
+layer, `harness/claude-code/src/adapter.ts:186-188`, `:260`; allowed `launchArgs` go to `extraArgs`,
+`:74`, after `filterExtraArgs`, `:335-343`); Codex: `'own-process'` (`ownProcess({ env, cwd, args })`,
+its `-c` flags are on the app-server's command line, `harness/codex/src/harness.ts:251`); an adapter
+without it accepts config-source models only (`model_unavailable` "codex on box-a cannot take a
+resolved model's settings").
+
+### 2.4 CLI and chat
+
+```text
+$ aio new --on box-a --cwd ~/src/app --model fast "Fix the README"
+s:coder:k3q7xa2m4b1e  box-a:~/src/app  claude-code (claude)  fast (catalog, claude-code/default)
+… the first turn, as aio input --wait shows it …
+$ aio new --on box-b --model fast "…"
+aio: machine_away: box-b is offline since 10:02. Start when it is back: add --queue-if-away
+$ aio models --on box-a
+  fast             catalog   claude-code  claude-code/default  ready
+  deep             catalog   codex                             not ready: not signed in
+  instance:claude  instance  claude-code  <id> · medium        ready
+  preset:review    preset    claude-code  <id> · high          ready
+```
+
+- `aio new [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <target>] [--model <name>]
+  [--effort <e>] [--title <t>] [--key <k>] [--queue-if-away] [--detach | --attach] [<first message…>]`:
+  creates, prints the key and the placement line (and "not checked: box-a's executor is older" when
+  `checked: false`), then follows the first turn like `aio input --wait` (`--attach` stays attached,
+  `--detach` returns at once). Exit codes: 65 for a refused value (with the code as the first word on
+  stderr), 69 no daemon, 75 machine away. Without a message it creates and attaches.
+- `aio models [--on <m>] [--kind <k>] [--session <k>] [--json]`.
+- `aio exec models set --list "<cmd>" --resolve "<cmd>"` / `aio exec models clear` on an executor
+  machine (the executor's config; owner only).
+- Chat (`/new`, `packages/session/src/ingress.ts:882`): `/new @coder --on box-a --cwd ~/src/app
+  [--harness claude] --model fast Fix the README` starts a new topic of this conversation placed so
+  (the topic's session gets the launch; later topics inherit it, session-launch §5.5). The flags are
+  the owner's (`Policy.control`); anyone else's flags are refused with one line. `/new --on` alone
+  lists the machines. The errors are the same codes, as one line each.
+- Chat: `/model list [--on <m>]` lists the names (owner-commands module, `owner-commands.ts:33`).
+
+### 2.5 Tests
+
+- Frame: each error code in step order (§2.2), with `detail`; `harness_unavailable` with
+  `detail.kinds`; `harness` naming a missing target; `machine: "local"` with a remote-instance agent
+  (local instance of the kind, or `harness_unavailable`); `opId` replay makes one session;
+  `session_exists`; `whenAway: queue` pins and queues, then a refused cwd ends the first turn
+  `start_failed cwd_refused`; an executor without `query`: `checked: false`, then a refused model ends
+  the first turn `start_failed`; a host connection outside `sessionParams.machines` refused; a
+  backend key `forbidden`; `detail` present on the client wire, absent from bridge frames.
+- `session.prepare`, a route callout and `inbound.redispatch` with `SessionLaunch.machine` / `.model`
+  / `.harness` run the same checks.
+- Model source matrix, each with and without the other ("keep both working"): config only (presets,
+  instances, `id:`, a remote machine's `instance:<target>` without a resolver); resolver on the
+  daemon (plugin and config section); resolver on an executor only; both, with a name collision
+  (`fast` → catalog, `preset:fast` → preset); a failing resolver (`model_source_failed`, listing still
+  has config names); a resolver printing a wrong shape (`model_source_invalid`).
+- Resolver environment: an instance env setting a base-URL variable is visible to the resolver; the
+  plugin form gets key names only.
+- Arguments (#PL-8): `--permission-mode`, `--allowedTools`, `--mcp-config`, `--system-prompt` refused
+  `model_source_invalid`; `--effort` and `-c model_reasoning_effort` become `RunSpec.effort` and lose
+  to the session's override; `-m` becomes `RunSpec.model`, never an app-server flag; a secret-looking
+  value in any adapter's args refused; `isolatedPosture` holds with a resolver; `warn` → one `notice`.
+- Secrets (#PL-2): a resolver printing `env: { KEY: "sk-…" }`: the value is in the fake harness
+  child's environment and nowhere else: not in the log, the journal, `qr`, `aio models`, argv, the
+  daemon log (a scan of all of them for the value).
+- Executor: `q`/`qr` only with the feature; `namedModel` as a top-level field, refused by an executor
+  without `models`, never in `run`; a rebuild re-resolves by name, and a name gone ends the turn
+  `start_failed model_unavailable` without retry; `unset` removes a variable the instance env set;
+  `startTurn` with a cached resolution runs no command (spy); `reopen_needed` → one close and reopen
+  with `resume`.
+- Remote placement: a session created `--on box-a` with an agent whose instance is local runs on a
+  per-session remote adapter `@box-a/claude`; after a daemon restart the native id resumes; the pin
+  holds; a second create with another machine and the same key is `launch_conflict`; `/preset deep`
+  on it keeps it on box-a (target mapped); `instance:<host instance>` on it is `machine_mismatch`.
+- `KernelContext.sessions.create` / `.placement.of` / `.models.list` answer as the frames;
+  `runConfig.set` with an unknown name is refused as `session.config.set` is.
+- CLI exit codes; `/new --on --cwd --harness --model` on `FakeChannel` (owner and non-owner);
+  `aio exec models set` writes the executor's config.
+
+### 2.6 Increments
+
+1. `session.create` with `machine` (`local` and existing remote instances), `cwd`, `harness`, `model`
+   from agents-io's own config (`preset:`, `instance:` including a machine's `instance:<target>`,
+   `id:`), `effort`, `title`, first input; the codes (including `harness_unavailable`,
+   `native_in_use` for later resumes, `checked: false`); `ClientResultFrame.error.detail`;
+   `SessionLaunch.machine` / `.harness` / `.model`; `KernelRunOverrides.named`;
+   `ModulePlacement.adapterFor` (per-session remote adapter `@<machine>/<target>`) and placed-session
+   mapping of config names; the executor `q`/`qr` frames with the `query` feature and `place.check`
+   for cwd only (without `query`: unchecked); `models` frame (config source, `instance:<target>`
+   entries); `KernelContext.sessions.create`, `.models.list`; `aio new`, `aio models`, `/new` flags,
+   `/model list`.
+2. The resolver: `ModuleManifest.models` on the host, the `models` config section on the daemon and
+   the executor with `aio exec models set`, the executor feature `models`, `models.list` and
+   `place.check` with `namedModel` and `bid`, `namedModel` on `open` / `startTurn`, the per-binding
+   cache, the argument allowlist, `HarnessOpenArgs.unsetEnv` / `launchArgs`, `modelLaunch` for Claude
+   Code and Codex, `model_source_failed`, `reopen_needed` handling.
+
+## 3. Reading and changing a session's model and effort (`session.config`)
+
+### 3.1 Today
+
+- Chat: `/model [name]`, `/effort [level]`, `/preset [name]` set the session's next turns
+  (`owner-commands.ts:86-120`) through `KernelContext.runConfig.set` (`module.ts:1053-1067`), stored as
+  the flag `run:<key>` (`gateway.ts:4960-4969`; `KernelRunOverrides { preset, model, effort, mode, … }`,
+  `module.ts:670-675`) and applied over the agent's plan (`gateway.ts:4714-4735`). Any string is
+  accepted; nothing is written to the log, so no other client learns of a change.
+- Protocol: `control { op: "set_model" | "set_effort" }` exists (`client.ts:47-52`) and the lane
+  answers `unsupported` (`packages/session/src/lane.ts:1119-1120`).
+- Harness support: `HarnessCaps.switchModelMidSession` (`run.ts:30`): Claude Code true
+  (`adapter.ts:34`; `setModel` per turn, `harness/claude-code/src/session.ts:540-552`), Codex true
+  (`harness/codex/src/caps.ts:77`; `turn/start.model`), ACP false (`harness/acp/src/harness.ts:306`),
+  the Claude TUI false (`harness/claude-code/src/tui.ts:59`), an observed session false
+  (`harness/remote/src/session.ts:172`). Effort has no flag: Claude Code applies it per turn
+  (`session.ts:554-561`, levels `low`…`max`, `:144`), Codex per turn (`reasoning_effort`,
+  `harness/codex/src/session.ts:271`, `:1058`).
+- A turn whose run names another instance switches the binding (`lane.ts:1566-1574`, a
+  `runtime_restart` notice); the native id resumes because the adapter id is the instance name
+  (`resumeFor`, `gateway.ts:2061`). The adapter cache is keyed on the instance name only
+  (`gateway.ts:2015-2045`), so a plain model-id change on a harness without
+  `switchModelMidSession` opens nothing new.
+- A display's plugin already projects run configuration to its clients as `session.config` with a
+  flat `model`, `effort`, `mode` (`default` / `plan`), `preset`, `presets` and `harness { kind, plan,
+  compact }`, over `KernelContext.runConfig`; the shape below matches it.
+
+### 3.2 Change
+
+**Caps** (fields added to client-session-api §1's `SessionCaps`, the same derivation function; the
+answer below carries them only inside `caps`):
+
+```jsonc
+"modelSwitch":  "turn",    // turn | reopen | none   (same-kind switches; another kind: below)
+"effortSwitch": "turn",    // turn | reopen | none
+"efforts": ["low", "medium", "high", "xhigh", "max"]   // when the adapter declares them
+```
+
+- `turn`: the next turn runs the new value in the same harness process (Claude Code `setModel` /
+  `applyFlagSettings`, Codex per-turn overrides). `reopen`: the next turn reopens the harness on the
+  same native session first (`resume`), so the conversation continues. `none`: refused `unsupported`.
+- `modelSwitch` describes switches to a name of the **same harness kind** only.
+- Derivation: `modelSwitch` from `switchModelMidSession` (true → `turn`; false and `resume` true →
+  `reopen` once the reopen path below exists with model and effort in the adapter cache key, else
+  `none`, CL-1); observed sessions and a TUI takeover → `none`. `effortSwitch` from a new optional
+  `HarnessCaps.switchEffortMidSession` (Claude Code and Codex true; absent → `none`). `efforts` from a
+  new static declaration `HarnessAdapter.efforts`. Remote: from the machine's inventory caps
+  (`exec-wire.ts:291`), unknown → omitted (CL-1).
+
+**Frames** (feature `session.config`; in `CLIENT_FRAME_TYPES`):
+
+```jsonc
+{ "v": 1, "type": "session.config", "id": "g1", "sessionKey": "s" }
+// →
+{ "model": "fast", "modelSource": "catalog", "profile": "claude-code/default", "modelId": "<id>",
+  "effort": "high", "mode": "default", "preset": null, "overridden": true,
+  "presets": [ { "name": "review", "model": "<id>", "effort": "high", "description": "…" } ],
+  "harness": { "kind": "claude-code", "plan": true, "compact": true },
+  "caps": { "modelSwitch": "turn", "effortSwitch": "turn", "efforts": ["low", "medium", "high", "xhigh", "max"] },
+  "machine": "box-a" }
+
+{ "v": 1, "type": "session.config.set", "id": "s1", "opId": "…", "sessionKey": "s",
+  "model": "fast-2", "effort": null, "mode": "plan" }          // optional: "newContext": true (below)
+// → the same object as `session.config`, plus
+  "applies": "next_turn"          // next_turn | next_turn_reopen | next_turn_new_context
+```
+
+- `null` clears (back to the agent's own), a key not given stays. `mode` is `default` | `plan`, as
+  `KernelRunOverrides.mode`. Same names as §2.3; the model is resolved on the session's machine **at
+  set time** (`place.check` with the name and the binding's `bid`), so a wrong name is
+  `model_unknown` / `model_unavailable` / `model_source_failed` now, not at the next turn, and
+  `process` says whether it is `next_turn` or `next_turn_reopen`. On a placed session, config-source
+  names are mapped to the machine's target as in §2.2 ("A placed session's later runs stay placed").
+- **Another harness kind.** A name whose harness is another kind (a codex name on a claude-code
+  session) can neither switch per turn nor reopen into the same native session. It is refused
+  `model_other_harness` (`detail.kind`, `detail.sessionKind`), unless the set says
+  `"newContext": true`: then it applies from the next turn on a new harness process of that kind on
+  the same machine, with a new native session (the host session and its log continue; the harness
+  starts without the earlier context), `applies: "next_turn_new_context"`. This is today's `/preset`
+  behaviour across kinds, made explicit.
+- Errors: `unsupported` (caps `none`, with the reason: "an observed terminal agent: change the model
+  in its terminal"), `model_unknown`, `model_unavailable`, `model_source_failed`,
+  `model_other_harness`, `machine_mismatch` (`instance:` on another machine), `effort_unknown` (not
+  in `efforts`, when declared), `forbidden` (`Policy.control`, op `set_model` / `set_effort`),
+  `machine_away` (only for a catalog name, which must be checked there; `id:` and presets need no
+  machine).
+- `control set_model` / `set_effort` (`client.ts:50`) and `KernelContext.runConfig.set` are answered
+  by the same function, so the existing protocol stops answering `unsupported` (recorded in the HOSTS
+  changelog).
+- **When it applies: from the next turn, always.** A running turn keeps its model; queued inputs not
+  yet started take the new one (the plan is made at a batch's start, `gateway.ts:4714`).
+- **Reopen.** A switch that needs a new process closes the old binding and opens a new one with the
+  same native id (`resume`), never inside a turn:
+  - `local`: the launch adapter is cached per (instance, process-settings digest) instead of per
+    instance (`gateway.ts:2015-2045`), so the lane's existing switch (`lane.ts:1566-1574`) does it;
+    `resumeFor` keys on the instance name, unchanged. For a harness without
+    `switchModelMidSession` (ACP), model and effort are part of the cache key, which gives it
+    `reopen`.
+  - remote: the host cannot see the settings, so it uses `place.check`'s `process` answer at set
+    time (and `reopen_needed` at turn time, §2.3) to close and reopen the `@<machine>/<target>`
+    binding with `resume`.
+
+**Event.** `config.changed` (durable, card tier, never withheld: no content):
+
+```jsonc
+{ "t": "config.changed", "model": "fast-2", "modelSource": "catalog", "profile": "claude-code/default",
+  "modelId": "<id>", "effort": null, "mode": "plan", "preset": null,
+  "applies": "next_turn", "by": "local:owner" }
+```
+
+written by every path that changes it (`session.config.set`, `control`, `/model`, `/effort`,
+`/preset`, `/plan`, `KernelContext.runConfig.set`, `session.create`), so every client of the session
+follows without polling, and the session index (§1.2.2) is rebuilt from it. `modelId` is the resolved
+display id when the source gave one (never settings). `turn.started.run` already carries what each
+turn ran.
+
+### 3.3 CLI and chat
+
+- `aio model [<name> | default] [--new-context] [--session <k>]` and
+  `aio effort [<level> | default] [--session <k>]`: without a value, the current one and what is
+  available (`aio models` for that session's machine); with one, the answer line including when it
+  applies.
+- Chat, aligned: `/model` and `/effort` call the same gateway function as the frame. Differences kept
+  on purpose: a bare unknown name in chat is taken as `id:<name>` with the line "not a listed model
+  name; passed to claude-code as its model id" (today's behaviour, `owner-commands.ts:117-119`); on a
+  session whose caps say `none`, the reply says so instead of storing a value that will never apply;
+  a name of another kind answers with the line and a **Start fresh with it** button (the
+  `newContext` set); `/model` without a value adds "Models here: fast, deep, preset:review (/model
+  list)". The replies name when it applies ("from the next turn" / "from the next turn, restarting
+  claude-code on the same conversation" / "from the next turn, in a new codex conversation").
+- `/model list` is the listing; a model id literally named `list` is reached as `/model id:list`.
+
+### 3.4 Tests
+
+- Caps per harness: Claude Code, Codex, ACP (`none` before the reopen path, `reopen` with model and
+  effort in the cache key), Claude TUI, observed, remote with and without inventory; `efforts` only
+  inside `caps`.
+- `session.config` matches the plugin's projection fields (`model`, `effort`, `mode`, `preset`,
+  `presets`, `harness`).
+- `session.config.set` on a running turn: the running turn's `turn.started.run.model` is the old one,
+  the next the new one; a queued input takes the new one.
+- Reopen: local, a catalog switch across process settings closes and reopens with the same native id
+  (fake adapter records `resume`), one `runtime_restart` notice, no input lost; remote, `place.check`
+  `process: "differs"` reopens `@box-a/claude` with `resume`; ACP model change reopens.
+- Cross kind: refused `model_other_harness`; with `newContext` a new native session of the other
+  kind on the same machine, same host session key.
+- `config.changed` written by each path (including `runConfig.set` and `/plan`), once, with `mode`
+  and `profile`; `control set_model` no longer `unsupported`.
+- `/model x` (unknown name) stores `id:x` and says so; `/model id:list` sets the id `list`; `/model`
+  on an observed session refuses.
+
+### 3.5 Increment
+
+One PR: caps fields and `switchEffortMidSession` / `efforts`, the two frames (with `mode`, `presets`,
+flat model fields), `control` and `runConfig.set` answered by the same function, `config.changed`,
+`model_other_harness` and `newContext`, `/model` `/effort` `/preset` `/plan` aligned, `aio model`,
+`aio effort`. Then the reopen path: the per-digest launch adapter on `local` (model and effort in the
+key for harnesses without `switchModelMidSession`), `place.check` `process` and `reopen_needed`
+handling for remote, which need §2.6 step 2 for catalog names.
+
+## 4. Earlier sessions: listing and opening (`sessions.past`)
+
+### 4.1 Today
+
+- `sessions` lists every session the log knows, with no time, title, agent or place, and no filter or
+  paging (`gateway.ts:5490-5512`). Topics have titles and times (`topic.ts:20-32`), `aio` has no
+  list of them across conversations.
+- Native sessions are on each machine in the harness's own files: Claude Code
+  `<config dir>/projects/<slug(cwd)>/<id>.jsonl` (slug rule `packages/executor/src/observe/discover.ts:226-227`,
+  config dirs `:229-245`, lookup by id `:348-360`); Codex `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`
+  with a `session_meta` line (`id`, `cwd`, `timestamp`, `originator`) and `session_index.jsonl`
+  (`id`, `thread_name`, `updated_at`) (observe-only §1, `README.md:155`). The executor reads these
+  for observing only; its observed list is live processes only and has no titles (OV-8).
+- A driven `open` may already resume any native id of that harness on the machine (host-executor §4.7,
+  `exec-wire.ts:536-541`). Observe-only §10.5 (refuse while a terminal process holds it,
+  `held_by_terminal`, OV-7) and §10.8 (check the transcript first, `resume_missing`) are **design
+  only**: no code refuses either today. Local driven resumes run in the daemon, not through the local
+  observe child, so they would get no check even then.
+- Nothing stops two host sessions from being bound to the same native id: a resume from another
+  create, `session.prepare`, a callout or a redispatch would drive it twice.
+- Importing a transcript's last turns into a host session exists for observed sessions (observe-only
+  §4.2); the Claude parser is built (`parse-claude.ts`), Codex's is observe-only increment 3.
+
+### 4.2 Change
+
+**Listing** (client frame, feature `sessions.past`; readers as at the top):
+
+```jsonc
+{ "v": 1, "type": "sessions.past", "id": "p1",
+  "machine": "box-a", "cwd": "~/src/app", "under": false,     // directory filter; under: include subdirectories
+  "agent": "coder", "kind": "claude-code",                     // optional filters
+  "before": "c_…", "limit": 30 }                               // limit ≤ 100; before: the last answer's cursor
+// →
+{ "sessions": [
+    { "hosted": { "sessionKey": "s:coder:k3q…", "agent": "coder", "state": "idle" },
+      "machine": "box-a", "cwd": "~/src/app", "kind": "claude-code", "nativeId": "5b1e…",
+      "title": "Fix the README", "titleSource": "topic", "createdAt": 1764800000000, "lastAt": 1764830000000 },
+    { "native": { "live": { "ref": "d_k3q…", "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" } } },
+      "machine": "box-a", "cwd": "~/src/app", "kind": "claude-code", "nativeId": "9c2a…",
+      "title": "Refactor the parser", "titleSource": "native", "createdAt": …, "lastAt": …, "bytes": 812345 } ],
+  "next": "c_…",                                  // absent: no more
+  "partial": [ { "machine": "box-b", "reason": "away" } ] }
+```
+
+- **Two sources, merged by `lastAt` descending, deduplicated by machine-qualified native id** (a
+  native session a hosted session is bound to is listed once, as hosted, with its `nativeId`):
+  1. **hosted**: the session index (§1.2.2), filtered by machine, cwd, agent, kind;
+  2. **native**: the harness adapters of that machine list their own sessions, through new optional
+     adapter methods (the adapter knows its config dir or home):
+
+     ```ts
+     pastSessions?(q: { cwd?: string; under?: boolean; before?: { lastAt: number; id: string }; limit: number }):
+       Promise<{ sessions: NativePast[]; next?: { lastAt: number; id: string } }>;
+     readPast?(nativeId: string, q: { before?: number; limit: number }):          // before: a turn index
+       Promise<{ turns: ForeignTurn[]; first: number; more: boolean }>;          // oldest-first; more: older turns exist
+     ```
+
+     on `local` by the daemon's in-process instances; on another machine by the executor, for the
+     query ops `past.list` and `past.read` (§2.3's `q`/`qr`, feature `past`), over its driven
+     instances' kinds. `readPast` uses the observe parsers (observe-only §4.2).
+- **What a native entry reads.** Claude Code: the project folder of the cwd (and its realpath; the
+  slug is lossy, so each file's own `cwd` field is checked) or every project folder without a cwd;
+  files are `stat`ed and sorted by mtime; only the page's files are opened: at most 64 KiB from the start
+  (created time, cwd, the first user line) and 64 KiB from the end (the harness's own title line when
+  it writes one). Side chains and subagent transcripts are skipped. Codex: `session_index.jsonl` for
+  names and times, the rollout's first line for `cwd` and `originator`. Without a cwd filter the
+  scan is bounded (the newest 2000 files by mtime).
+- **Titles**: the harness's own title when it wrote one (`titleSource: "native"`), else the first
+  line of the first user message, 80 characters (`"first_message"`); hosted: the topic's or session's
+  title (`"topic"` / `"session"`), else the first input's first line. Titles are content: this amends
+  **OV-8** (proposed; owner to confirm, §8): the pushed `observed` list still carries no titles; a
+  title, or a page of a transcript, crosses the link only in a `qr` answer to a `past.list` or
+  `past.read` the host sent for an owner, host or console reader, and is never written to the log or
+  the index for a session that is not hosted.
+- `live`: the entry's native id is held by a terminal process the machine observes (its `ref` and
+  pane, `ObservePane` shape), so a display can offer Follow instead of Resume.
+- `agent` filter: the agent's hosted sessions, plus native sessions of its harness kind in its cwd on
+  its machine (the sessions it could resume); `kind` filters both.
+- The cursor is opaque (`c_` + base64url of `{ lastAt, id }` per source); a page asks each source with
+  it; an away machine's native part is left out and named in `partial`, never guessed.
+
+**Opening** (client frame, feature `sessions.past`, honours `opId`):
+
+```jsonc
+{ "v": 1, "type": "sessions.open", "id": "o1", "opId": "…",
+  "machine": "box-a", "nativeId": "9c2a…", "kind": "claude-code",   // or "sessionKey": "s:coder:k3q…" (hosted)
+  "mode": "resume",                                                 // resume | view
+  "agent": "coder", "history": 20 }                                 // turns to import; "all" up to 16 MiB
+// → { "sessionKey": "s:coder:9c2a…", "placement": { … }, "mode": "resume", "imported": { "turns": 20, "more": true } }
+```
+
+- **Hosted** (`sessionKey`): nothing is created; the answer is its `SessionInfo`; its lane reopens on
+  the next input as today. `mode: "resume"` on a hosted view session (below) turns it into a driven
+  one in the same host session (closes the view binding, opens a driven one with `resume`), after the
+  same checks as a native resume (`native_in_use`, the held check) and with a `session.placed` event.
+- **Native already bound.** A native id that `session_index` has under another key
+  (`(machine_id, kind, native_id)`) is never opened twice: `resume` is refused `native_in_use` with
+  `detail.sessionKey` (#PL-7); `view` answers that key's `SessionInfo` with `mode: "hosted"`.
+- **Native, `resume`**: a `session.create` with `SessionLaunch.resume = <machineId>/<nativeId>` and the
+  entry's machine, cwd and kind (the same steps, including `native_in_use` inside the transaction);
+  the driven `open` resumes it (host-executor §4.7). The executor also refuses `open { resume: X }`
+  while another of its live bindings holds X (`native_in_use`), for opens that reach it some other way.
+  Before opening, the last `history` turns are imported into the new session's log as `foreign`
+  turns (the observe parsers, observe-only §4.2), so the chat view shows what came before.
+- **Paging past the import.** `session.history` (client-session-api §3) on a resumed or view session
+  pages the imported turns, and before the first imported one falls through to the transcript
+  (`readPast` locally, `past.read` on the executor): those older pages are read on demand,
+  read-only, never written to the log, and served to the same readers as §4's listing (owner, host,
+  console). So the whole conversation is reachable without importing it, and no turn lands out of
+  seq order.
+- **Held by a terminal** (needs observe-only §10.5 and §10.8). Before a native resume the machine
+  checks that no terminal process holds the native id:
+  - another machine: the executor's own §10.5 check at `open` (`held_by_terminal`, with the
+    `live.ref`: Follow it, or `aio observe takeover`) and §10.8 (`resume_missing`, the transcript is
+    gone);
+  - `local`: the daemon asks the local observe child (`q` op `held.check { kind, cwd, nativeId }`), or
+    uses its last observed list when fresh; the transcript check is the daemon's own;
+  - **fail closed**: a live process of that kind in that cwd whose native id is unknown refuses
+    `held_unknown` ("a claude-code process in ~/src/app may hold it; close it or Follow it"); with no
+    observe on that machine (no local observe child, or an executor without `past`), a native session
+    that is not hosted is refused `held_unknown` ("enable observing on this machine to resume
+    sessions started elsewhere"). A resume never goes ahead blindly.
+- **Instructions.** Resuming a hand-started native session drives it as the chosen agent: that
+  agent's instructions, tools and policy apply to that conversation from the next turn on (the
+  answer and `aio open` say so in one line).
+- **Native, `view`**: a read-only host session (`caps.readOnly`, `input: "none"`) on the observe
+  instance with the same import, no harness process started; the observe instance accepts `open`
+  with `resume` and `view: true` for a native id no process holds (today it requires a live one,
+  `observe_gone`). Later `resume` continues it in the same host session.
+- Codex native sessions: listed from the first step; imported once the Codex parser exists
+  (observe-only increment 3); until then `resume` opens with `imported: { "turns": 0, "reason": "no parser" }`
+  and `readPast` answers no turns.
+- The default `agent` is the one whose harness kind matches on that machine (the configured default
+  agent if it matches, else refused `no_agent` naming the kinds that would): agents-io never invents
+  an agent's instructions or tools.
+
+### 4.3 CLI and chat
+
+```text
+$ aio sessions --past --on box-a --cwd ~/src/app
+  #  when           agent  kind         title                    state
+  1  today 10:02    coder  claude-code  Fix the README           idle (hosted)
+  2  yesterday      –      claude-code  Refactor the parser      live in herdr w1:p1
+  3  12-01 16:40    –      codex        Add retries              –
+  (more: aio sessions --past … --before c_…)
+$ aio open 3                  # resume into a host session, then attach
+$ aio open 2 --view           # read only
+```
+
+- `aio sessions --past [--on <m>] [--cwd <d> [--under]] [--agent <a>] [--kind <k>] [--limit n]
+  [--before <cursor>] [--json]`; numbers resolve against the listing the terminal was last shown, as
+  `aio observe` does (observe-only §8.1: a changed entry is refused, a native id always works).
+- `aio open <n | machine/nativeId | session key> [--view] [--history <turns|all>] [--agent <a>]
+  [--detach]`: opens and attaches (`aio attach --history` with the imported turns; scrolling back
+  further pages through `readPast`).
+- Chat (owner-commands module, so no `KERNEL_COMMANDS` change): `/past [--on <m>] [--cwd <d>]` for an
+  owner in a one-to-one chat only (titles of other conversations; as `/history all`,
+  client-session-api §3.3), one line each with **Resume here** (a new topic of this chat whose session
+  resumes it; the topic keeps the placement) and **View** (follow read only, as observe-only §8.2's
+  Follow) buttons; an "Earlier" button pages by cursor. Elsewhere `/past` answers with one line saying
+  where it works.
+
+### 4.4 Tests
+
+- Listing: hosted only (no executor); native only on a fixture config dir (Claude projects with a slug
+  collision, a side chain, a title line, no title; Codex index and rollouts); dedup of a hosted
+  session's native id; `under`; cursor paging across both sources equals one big page; an away machine
+  in `partial`; the file reads bounded (spy: at most 128 KiB per listed file, none for unlisted).
+- OV-8 as amended: no title in `observed`; titles and pages only in `qr` to `past.list` / `past.read`;
+  nothing written to the log for a native entry that is not opened, nor for a `readPast` page.
+- Opening: `resume` imports N turns then resumes (fake executor records `resume`); `held_by_terminal`;
+  `resume_missing`; `held_unknown` for an unknown live process and without observe; local resume asks
+  `held.check`; `native_in_use` from `sessions.open`, from `session.prepare` with `SessionLaunch.resume`,
+  from a view turned into a resume, and from the executor for a second `open { resume }`; `view` of a
+  bound native id answers the hosted key; `view` starts no harness process and refuses input
+  `read_only`; view → resume in the same session key; `opId` replay opens once.
+- Paging: `session.history` before the first imported turn returns `readPast` pages back to turn 0,
+  read-only, with no log append (spy).
+- `/past` refused in a group; buttons on `FakeChannel` create a topic with the launch.
+
+### 4.5 Increments
+
+1. `sessions.past` over the session index (hosted) and the local adapters' `pastSessions` (Claude Code,
+   Codex), `KernelContext.sessions.past`, `aio sessions --past`, `/past` (list only).
+2. `past.list` over the executor link; `live` from the observed lists; the OV-8 amendment.
+3. `sessions.open` resume (with `SessionLaunch.resume`) and view, after observe-only §10.5 and §10.8:
+   `native_in_use` (#PL-7) in the create transaction and in the executor, the held check (executor
+   §10.5, `held.check` on the local observe child, `held_unknown` fail-closed), the import, `readPast`
+   / `past.read` and `session.history` falling through to the transcript, `KernelContext.sessions.open`,
+   `aio open`, the chat buttons; Codex import after observe-only increment 3.
+
+## 5. Proposed invariants (PL)
+
+Added to docs/INVARIANTS.md with the increments that make them true:
+
+- **PL-1** Placement never claims what is not known: a field the host cannot derive is omitted, never
+  guessed; `machine` is a name; no absolute home path of any machine crosses the executor link or
+  reaches a client (cwd shortened to `~`).
+- **PL-2** A model's resolved settings exist only on the machine that runs the harness and in that
+  harness's process environment and arguments: never in a frame, the log, the index, the executor
+  journal, a listing, argv of agents-io's own processes, or a log line. Only names, the display fields
+  and env **keys** leave the machine.
+- **PL-3** agents-io never chooses a machine or a model: a session runs where its caller or its config
+  says, and stays there (a later preset or model name never moves it to another machine); a name that
+  does not resolve there is refused (`model_unknown` / `model_unavailable`), never replaced by another.
+- **PL-4** A model or effort change applies from the next turn, never inside one; a same-kind change
+  that needs a new process reopens the same native session (`resume`), and the session's caps say
+  beforehand whether it can (`turn` / `reopen` / `none`); a change of harness kind happens only when
+  the caller asks for a new context.
+- **PL-5** `session.create` and `sessions.open` act at most once per `opId`, check before writing
+  anything every refusable value that can be checked then (a value only an away or older machine can
+  check is refused at the first open, `start_failed`, and the answer says `checked: false`), and pin
+  agent, launch and placement in one transaction.
+- **PL-6** The session index is rebuilt from the log plus the pin and launch tables: rebuilding gives
+  the same rows for every session whose log is whole; trimming a log never removes its row.
+- **PL-7** A native session is driven by at most one host session: a resume of a native id another
+  host session is bound to is refused (`native_in_use`) by the host in the create transaction and by
+  the executor at `open`; a resume whose holder cannot be checked is refused (`held_unknown`).
+- **PL-8** A resolver can only choose a model: its arguments pass through a closed per-adapter
+  allowlist, so it never sets permissions, tools, MCP or the system prompt, and never weakens
+  `RunSpec.profile` or an isolated posture.
+
+## 6. Increments, in order of what a display needs first
+
+1. **Placement** (§1.5): `SessionInfo.placement` (flat model fields), `session.placed`, the index
+   (with `profile`, `mode`; migration from pin, launch and `run:<key>`; kept across trimming),
+   `machines` (local child merged into `local`; observed `pane`, `nativeId`, `modelId`),
+   `KernelContext.placement`, `aio sessions` column, `aio executor list --json`, `/status` line.
+   Needs the caps increment's `client.features` and `sessions --json`.
+2. **Create, own config** (§2.6 step 1): `session.create` with `machine`, `cwd`, `harness`, config
+   names (including a machine's `instance:<target>`), the codes and `ClientResultFrame.error.detail`,
+   per-session remote placement `@<machine>/<target>` and placed-session name mapping,
+   `KernelRunOverrides.named`, executor `q`/`qr` with `query` and `place.check` for cwd (unchecked
+   fallback), `models` (config source), `KernelContext.sessions.create` / `.models.list`, `aio new`,
+   `aio models`, `/new` flags, `/model list`.
+3. **Model source** (§2.6 step 2): `ModuleManifest.models` on the host, the `models` section and
+   `aio exec models set` on executors, `namedModel` on `open` / `startTurn`, the per-binding cache,
+   the argument allowlist (#PL-8), the harness seam, `model_source_failed`, `reopen_needed`. From here
+   a display's catalog names work end to end.
+4. **Run config** (§3.5): `session.config` frames (with `mode`, `presets`), caps fields,
+   `config.changed`, `control` and `runConfig.set` through one function, `model_other_harness` and
+   `newContext`, `/model` `/effort` `/preset` `/plan` aligned, `aio model` `aio effort`; then the
+   reopen path (local digest cache with model and effort for ACP; remote `place.check` `process`).
+5. **Past sessions, listing** (§4.5 steps 1-2), `KernelContext.sessions.past`.
+6. **Past sessions, opening** (§4.5 step 3): after observe-only §10.5 and §10.8; `native_in_use`
+   (#PL-7), the held check with `held_unknown`, the import, `readPast` / `past.read` paging,
+   `KernelContext.sessions.open`.
+
+Steps 4 and 5 do not depend on 3 (config-source names work without a resolver) and can go in
+parallel with it; step 4's remote reopen for catalog names needs 3. Each is one PR with its docs:
+docs/HOSTS.md §4 (frames, the §4.5 changelog: the `control` answer change, `SessionLaunch` fields,
+`ClientResultFrame.error.detail`), the executor section (`q`/`qr`, features, `namedModel`,
+`ExecOpenValue.cwd`, `native_in_use`), docs/CHANNELS.md (`/new` flags, `/model list`, `/past`), the
+config reference (`models`, `sessionParams.machines` / `.models`), this page's status line.
+
+## 7. Not adopted
+
+- **Picking a machine or a model for the caller** ("first ready", failover, "where is this model
+  ready" across machines): scheduling (PL-3). A display or a scheduler asks `models` per machine.
+- **Storing or syncing a catalog**: the catalog stays the display's; agents-io keeps names.
+- **Settings or keys from the host**: the host never sends env, args or keys for a model; a host-side
+  catalog would put a key on the wire (R14, host-executor §4.8).
+- **Passing a resolver's arguments through unchecked**: they could weaken the posture (PL-8).
+- **A live terminal stream of a pane**: the display's node (observe-only §9, OV-10); agents-io gives
+  the pane id for the join.
+- **Rename and archive of sessions**: a title is set at create; renaming is a separate feature.
+
+## 8. Open questions for the owner
+
+- **Owner's cwd on the host machine** (§2.2): any existing directory for an owner's own create
+  (recommended, function first), or the agent's `sessionParams.cwdRoots` as for hosts.
+- **Name lookup and strictness** (§2.3, §3.3): a bare name looks in the resolver before presets, and
+  a bare unknown name is `model_unknown` for frames but `id:<name>` in chat, so the same input does
+  different things in a display and in a chat. Alternatives: presets before the resolver; strict
+  everywhere once a resolver is configured; lenient everywhere with the answer saying "passed as an
+  id".
+- **OV-8 amendment** (§4.2): titles and transcript pages of not-hosted native sessions cross the link
+  on an owner's explicit listing or paging. Proposed; owner to confirm.
+- **Resume without observe** (§4.2): refusing `held_unknown` when a machine has no observe is the
+  safe default; the alternative is a forced resume flag for the owner.
+- **A driven session's terminal view on another machine**: `tui.attach` answers only for local
+  sessions today (`gateway.ts:4576-4600`); a display that wants the harness's own TUI of a remote
+  session in a pane needs it run on that machine (an executor op, or the display's node running the
+  command `tui.attach` returns). Not designed here; once a TUI runs in a pane, observe-only §10.1
+  reports the pane and `placement.pane` shows it.
