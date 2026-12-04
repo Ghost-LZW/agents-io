@@ -88,6 +88,8 @@ export class Hub {
   private deferred: Sub[] = [];
   /** `onAttention` listeners. */
   private readonly attentionListeners = new Set<(sessionKey: string, attention: Attention) => void>();
+  /** `onAppend` listeners (durable events as appended, before commit). */
+  private readonly appendListeners = new Set<(event: SessionEvent) => void>();
   /** `onEvent` listeners (durable committed events). */
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
   /** Per session, the `seq` of the last attention told to them. */
@@ -100,6 +102,14 @@ export class Hub {
 
   append(sessionKey: string, draft: EventDraft): SessionEvent {
     const e = this.log.append(sessionKey, draft);
+    // In the append's own transaction (inside a batch: rolled back with it); a writer that fails is told, never the appender.
+    if (e.durability !== 'ephemeral') for (const fn of this.appendListeners) {
+      try {
+        fn(e);
+      } catch {
+        // a derived record that missed this event is caught up from the log (its writer's job)
+      }
+    }
     if (this.frame) this.frame.events.push(e);
     else this.publish(e);
     return e;
@@ -239,6 +249,17 @@ export class Hub {
   onAttention(fn: (sessionKey: string, attention: Attention) => void): () => void {
     this.attentionListeners.add(fn);
     return () => this.attentionListeners.delete(fn);
+  }
+
+  /**
+   * `fn` hears every durable event as it is appended, synchronously and before it is published:
+   * inside a `batch` it runs in the batch's transaction, so what it writes to the log's database
+   * commits or rolls back with the event (a derived index, `session.placement`'s). A throw is
+   * swallowed (the append stands). Returns the function that removes it.
+   */
+  onAppend(fn: (event: SessionEvent) => void): () => void {
+    this.appendListeners.add(fn);
+    return () => this.appendListeners.delete(fn);
   }
 
   /**

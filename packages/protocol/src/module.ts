@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, WatchDraft } from './client.js';
+import type { ClientCommand, Placement, PlacementMachine, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -501,6 +501,13 @@ export interface ModuleInstance {
   /** What the host's status (`GET /api/status` `modules[]`) shows of it; plain JSON (undefined: nothing). */
   status?(): unknown;
   /**
+   * The machines other than the host's own (feature `session.placement`; docs/HOSTS.md §4.19): at
+   * most one running module provides them (the executors module). Asked at every `machines` frame
+   * and `KernelContext.placement.machines()`, from what it keeps (no network): quick, never throws
+   * for a machine that is away.
+   */
+  placement?: ModulePlacement;
+  /**
    * A local socket connection asks to be the module's (the client frame `module.connect` naming its
    * id; `hello` as the far end sent it, unchecked JSON): answer `{ ok: true, value }` to take it
    * (the frame's result carries `value`, and from then on the connection is `conn`), or
@@ -515,6 +522,15 @@ export interface ModuleInstance {
   start?(): Promise<void>;
   /** When the host stops, in reverse registration order, before its channels and lanes; bounded by the host. */
   stop?(): Promise<void>;
+}
+
+/**
+ * What a module that runs sessions on other machines says of them (`ModuleInstance.placement`). A
+ * machine named `local` is the host's own (its local observe child): the kernel merges its
+ * `observed` into its own `local` entry instead of listing a second one.
+ */
+export interface ModulePlacement {
+  machines(): PlacementMachine[];
 }
 
 /**
@@ -789,6 +805,14 @@ export interface KernelContext {
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */
     agentOf(sessionKey: string): string | undefined;
+  };
+  /**
+   * Where sessions run (feature `session.placement`): `of` is a session's `SessionInfo.placement`
+   * (undefined for a session the daemon does not know), `machines` the `machines` frame's answer.
+   */
+  readonly placement: {
+    of(sessionKey: string): Placement | undefined;
+    machines(): PlacementMachine[];
   };
   /** The daemon's status, as `GET /api/status` shows it. */
   status(): AdminStatus;

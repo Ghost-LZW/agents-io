@@ -131,6 +131,12 @@ export const ClientFrame = Type.Union([
    * it. An older daemon answers `invalid_frame`: the client takes that as none of them.
    */
   Type.Object({ v: V, type: Type.Literal('client.features'), id: Type.String() }),
+  /**
+   * The machines a session can run on (feature `session.placement`, docs/HOSTS.md §4.19). Value:
+   * `MachinesAnswer`: `local` first, then each approved executor machine with its kinds, default
+   * directory and the terminal agents it sees. Owner and host connections; a backend key `forbidden`.
+   */
+  Type.Object({ v: V, type: Type.Literal('machines'), id: Type.String() }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -254,6 +260,108 @@ export const SessionCaps = Type.Object({
 });
 export type SessionCaps = Static<typeof SessionCaps>;
 
+/**
+ * Where a session runs, on which harness and model (feature `session.placement`, INVARIANTS PL-1;
+ * docs/HOSTS.md §4.19): one object for a driven local session, a session on another machine
+ * (`remote`) and an observed terminal agent. Derived by the daemon from what it knows; a field it
+ * cannot derive is left out, never guessed. `machine` is always a name (`local`: the daemon's own
+ * machine); `cwd` has the home shortened to `~` where the daemon knows that home. `pane` is in the
+ * `ObservePane` shape everywhere: a display joins a conversation and a pane's live terminal by
+ * `(machine, pane.server, pane.id)`. `model`, `modelSource` and `profile` are what the session's next
+ * turn runs as it was chosen for the session (absent: the agent's own, also when a preset set is no
+ * longer given); `modelId` what the harness last reported running, or the model a turn planned when
+ * it differs from the turn before's (a `/model` the harness did not report again), until the next
+ * report. `state` is the same as `caps.available` (one function derives both).
+ */
+export const Placement = Type.Object(
+  {
+    /** The machine's name on this host; `local` for the daemon's own. */
+    machine: Type.String(),
+    /** The daemon's own machine (an in-process harness, or its local observe child). */
+    self: Type.Boolean(),
+    /** What the machine said it is called (its join; `os.hostname()` for the daemon's own). */
+    hostname: Type.Optional(Type.String()),
+    /** `ready`, or `away`: its machine is not connected (inputs wait). */
+    state: Type.Optional(Type.Union([Type.Literal('ready'), Type.Literal('away')])),
+    /** The working directory, the home shortened to `~`; absent: not known yet. */
+    cwd: Type.Optional(Type.String()),
+    /** The terminal pane it runs in, when it runs in one. */
+    pane: Type.Optional(ObservePane),
+    /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine. */
+    harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()) })),
+    /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
+    model: Type.Optional(Type.String()),
+    /** Where `model` came from: `id` (a model id as given), `preset`; later `catalog`, `instance`. */
+    modelSource: Type.Optional(Type.String()),
+    /** The named settings `model` came from (a preset's name); not `RunSpec.profile`. */
+    profile: Type.Optional(Type.String()),
+    /** The model the harness last reported running (`session.ready`, `model.fallback`, `permission.mode`; else the turn's planned model). */
+    modelId: Type.Optional(Type.String()),
+    effort: Type.Optional(Type.String()),
+    /** `default` | `plan`, when set for the session. */
+    mode: Type.Optional(Type.String()),
+    /** The harness's own session id, without a machine prefix. */
+    nativeId: Type.Optional(Type.String()),
+    /** A terminal agent a person started by hand (`SessionInfo.observed`). */
+    observed: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type Placement = Static<typeof Placement>;
+
+/**
+ * A terminal agent a machine sees (the executor's `observed` entry, metadata only, OV-8), as the
+ * `machines` answer lists it: `pane` in the `ObservePane` shape (the join key with `placement.pane`),
+ * `where` (the multiplexer, server, pane and terminal the executor sent; nothing else of it), `nativeId` when it is bound to a conversation, `modelId` when the
+ * executor read one, `sessionKey` once adopted.
+ */
+export const PlacementObserved = Type.Object(
+  {
+    ref: Type.String(),
+    kind: Type.String(),
+    cwd: Type.Optional(Type.String()),
+    startedAt: Type.Number(),
+    where: Type.Record(Type.String(), Type.Unknown()),
+    pane: Type.Optional(ObservePane),
+    nativeId: Type.Optional(Type.String()),
+    modelId: Type.Optional(Type.String()),
+    state: Type.String(),
+    input: Type.Optional(Type.String()),
+    bound: Type.Boolean(),
+    sessionKey: Type.Optional(Type.String()),
+    note: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type PlacementObserved = Static<typeof PlacementObserved>;
+
+/**
+ * One machine a session can run on (the `machines` answer): `local` (the daemon's own, always
+ * first) and each approved executor machine. `kinds`: the harness kinds it can drive; `instances`:
+ * its driven instances (`target`: the name a create names); `lastSeen` while it is away;
+ * `observed`: the terminal agents it sees (the local observe child's under `local`).
+ */
+export const PlacementMachine = Type.Object(
+  {
+    name: Type.String(),
+    self: Type.Boolean(),
+    hostname: Type.Optional(Type.String()),
+    state: Type.Union([Type.Literal('ready'), Type.Literal('away')]),
+    lastSeen: Type.Optional(Type.Number()),
+    kinds: Type.Array(Type.String()),
+    defaultCwd: Type.Optional(Type.String()),
+    features: Type.Optional(Type.Array(Type.String())),
+    instances: Type.Optional(Type.Array(Type.Object({ target: Type.String(), kind: Type.String() }, { additionalProperties: true }))),
+    observed: Type.Optional(Type.Array(PlacementObserved)),
+  },
+  { additionalProperties: true },
+);
+export type PlacementMachine = Static<typeof PlacementMachine>;
+
+/** `machines`'s answer (feature `session.placement`). */
+export const MachinesAnswer = Type.Object({ machines: Type.Array(PlacementMachine) });
+export type MachinesAnswer = Static<typeof MachinesAnswer>;
+
 export const SessionInfo = Type.Object({
   sessionKey: Type.String(),
   harness: Type.String(),
@@ -279,6 +387,8 @@ export const SessionInfo = Type.Object({
   ),
   /** Feature `session.caps`: what the session can do (`SessionCaps`); absent while unknown, and from a daemon without the feature. */
   caps: Type.Optional(SessionCaps),
+  /** Feature `session.placement`: where it runs, on which harness and model (`Placement`); absent from a daemon without the feature. */
+  placement: Type.Optional(Placement),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
@@ -304,8 +414,9 @@ export type ClientResultFrame = Static<typeof ClientResultFrame>;
 export const ServerFrame = Type.Union([
   /**
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
-   * `{ head, caps? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known); sessions →
-   * `SessionInfo[]`; client.features → `ClientFeatures`; topic.list → `Topic[]`; topic.switch →
+   * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
+   * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
+   * `ClientFeatures`; machines → `MachinesAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -318,5 +429,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

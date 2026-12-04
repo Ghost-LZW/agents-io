@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
+import { hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
   InboundEnvelope,
@@ -15,6 +16,8 @@ import {
   type ObserveDeclaration,
   type OverviewReadResult,
   type SessionCaps,
+  type Placement,
+  type PlacementMachine,
   type AdminSession,
   type AdminSessions,
   type AdminChannelsApplied,
@@ -30,6 +33,7 @@ import {
   type EffectExplanation,
   type Evidence,
   type HarnessAdapter,
+  type HarnessPlace,
   type HarnessAvailability,
   type HarnessCaps,
   type HarnessEvent,
@@ -171,6 +175,8 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
+import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
+import { SessionIndex, type IndexRow } from './session-index.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -339,6 +345,21 @@ interface RunOverride {
   effort?: string;
   mode?: 'default' | 'plan';
   profile?: 'bypass' | 'restricted';
+}
+
+/**
+ * A session's run override as placement says it (feature `session.placement`): the model chosen
+ * (`id`: a model id as given; `preset`: a preset's name, also its `profile`), effort and mode. A
+ * preset no longer given (`stalePreset`: the agent's own model runs) is not said.
+ */
+function runPlacement(o: RunOverride, presetGiven: boolean): { modelName?: string; modelSource?: string; profile?: string; effort?: string; mode?: string } {
+  const preset = presetGiven ? o.preset : undefined;
+  return {
+    ...(o.model !== undefined ? { modelName: o.model, modelSource: 'id' } : preset !== undefined ? { modelName: preset, modelSource: 'preset' } : {}),
+    ...(preset !== undefined ? { profile: preset } : {}),
+    ...(o.effort !== undefined ? { effort: o.effort } : {}),
+    ...(o.mode !== undefined ? { mode: o.mode } : {}),
+  };
 }
 
 interface RunningChannel {
@@ -572,6 +593,10 @@ export class Gateway {
   private readonly lives = new Map<string, { liveId: string; endpoint: LiveEndpoint; channel: RunningChannel }>();
   /** Agent and working directory of each live lane. */
   private readonly laneInfo = new Map<string, { agent: AgentConfig; cwd?: string }>();
+  /** Feature `session.placement`: one row per session, derived from its log and the tables (PL-6). */
+  private readonly index: SessionIndex;
+  /** Lanes opened for a session not placed yet: `session.placed` is written once one records an event (PL-6). */
+  private readonly unplaced = new Map<string, AgentConfig>();
   /** Per-session adapters of launched sessions (decision 7), closed with their lane. */
   private readonly launched = new Map<string, LaunchAdapters>();
   private readonly compositors: Compositor[] = [];
@@ -662,6 +687,27 @@ export class Gateway {
     for (const id of this.backends.pruneUnconfigured()) this.log('warn', `backend ${id} is no longer in the config: its keys are revoked (its queue items, cursor and send grants are kept; aio backend forget ${id} removes them)`);
     // Every topic change is recorded (topic.changed) in the session left and the one now current.
     this.topics = new TopicRegistry({ ...db, hub: this.hub, onChange: (ch) => this.topicChanged(ch) });
+    // Feature `session.placement` (PL-6): the session index, from the logs and the pin, launch and run tables, then each append.
+    this.index = new SessionIndex(this.records.db, {
+      heads: () => (log instanceof SqliteSessionLog && log.db === this.records.db ? log.heads() : new Map(log.sessions().map((k) => [k, log.head(k)]))),
+      read: (key, fromSeq) => log.read(key, fromSeq),
+      tableSessions: () => this.records.launchedSessions(),
+      tables: (key) => this.indexTables(key),
+      warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
+    });
+    this.hub.onAppend((e) => {
+      try {
+        this.index.fold(e);
+      } catch (err) {
+        this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
+      }
+      // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping does not.
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' ? this.unplaced.get(e.sessionKey) : undefined;
+      if (agent) {
+        this.unplaced.delete(e.sessionKey);
+        queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
+      }
+    });
     // Agents: the configured ones, or `default` on the default instance with sessions keyed by bare route keys as before.
     const legacyAdmit = o.policy?.admit;
     const table = configTable(c);
@@ -1066,6 +1112,8 @@ export class Gateway {
       sessions: () => gw().adminSessions().sessions,
       knownSession: (key) => gw().isOurSession(key),
       agentOf: (key) => gw().agentOfSession(key),
+      placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
+      machines: () => gw().machines(),
       status: () => gw().adminStatus(),
       stopping: () => gw().stopped,
       policy: () => gw().policy,
@@ -2095,6 +2143,9 @@ export class Gateway {
     this.laneInfo.set(sessionKey, { agent, ...(agent.configured ? { cwd } : {}) });
     if (launched) this.launched.set(sessionKey, launched);
     this.moduleOwnedAdapters.set(sessionKey, moduleOwned);
+    // Feature `session.placement` (PL-6): what this first open chose goes in the log with its first event
+    // (a lane opened for a stray command on an unknown key records none, and leaves no session behind).
+    if (!this.index.get(sessionKey)?.placed) this.unplaced.set(sessionKey, agent);
     for (const ch of this.channels) this.compose(sessionKey, ch);
     // A parked topic's lane opened again (an answer to a question it asked): it idles out like any parked one.
     if (this.topics.bySession(sessionKey)?.state === 'parked') this.idleOut(sessionKey);
@@ -3690,6 +3741,7 @@ ${a.summary}` }],
     this.lanes.delete(sessionKey);
     this.laneModuleFingerprint.delete(sessionKey);
     this.laneInfo.delete(sessionKey);
+    this.unplaced.delete(sessionKey);
     const launched = this.launched.get(sessionKey);
     this.launched.delete(sessionKey);
     const ownedAdapters = this.moduleOwnedAdapters.get(sessionKey);
@@ -4781,7 +4833,8 @@ ${a.summary}` }],
           `agent ${d.agent ?? agentOf(key).name}${run.preset ? ` · preset ${run.preset}` : ''} · ${run.harness} (${run.kind}) · model ${run.model ?? 'default'}${run.effort ? ` · effort ${run.effort}` : ''}${run.overridden ? ' (set here)' : ''}`,
           // The modules' lines (the owner commands': Plan mode and bypass), after what the session runs.
           ...this.modules.statusLines(key),
-          `cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`,
+          // Feature `session.placement`: where it runs, in one line (the machine, directory, harness, what it reported running); the directory alone without it.
+          ...((where) => (where ? [whereLine(where)] : [`cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`]))(info ? info.placement : this.placement(key)),
           `state ${info?.state ?? 'not open'}${info?.turnId ? ` · turn ${info.turnId}` : ''}${info?.queued ? ` · ${info.queued} queued` : ''}${info?.pendingRequests.length ? ` · waiting on ${info.pendingRequests.length} approval(s)` : ''}`,
           // Feature `session.caps`: what the session can do, in the words `aio attach` uses; none while unknown.
           ...(caps ? [capsLine(caps, info?.observed?.note)] : []),
@@ -5516,12 +5569,14 @@ ${a.summary}` }],
     return this.lanes.has(key) || this.hub.log.sessions().includes(key) || this.records.launchedSessions().includes(key);
   }
 
-  /** One `SessionInfo` of `sessions()`. */
+  /** One `SessionInfo` of `sessions()`: from the snapshot, the tables and the index, never a read of the whole log. */
   private sessionInfo(sessionKey: string): SessionInfo {
     const s = this.hub.snapshot(sessionKey);
     const launch = this.records.launchOf(sessionKey);
-    const bound = this.observeBound(sessionKey);
+    const row = this.index.get(sessionKey);
+    const bound = this.observeBound(sessionKey, row);
     const caps = this.capsOf(sessionKey, bound?.observe, s.harness);
+    const placement = this.placementOf(sessionKey, s.harness, row);
     return {
       sessionKey,
       harness: s.harness,
@@ -5535,18 +5590,212 @@ ${a.summary}` }],
       ...(s.attention ? { attention: s.attention } : {}),
       ...this.observedInfo(bound),
       ...(caps ? { caps } : {}),
+      ...(placement ? { placement } : {}),
     };
   }
 
   /**
    * The latest `session.bound` that carries `observe` of a module agent's session (an adopted
-   * terminal agent, observe-only §2.5). Other sessions' logs are not read.
+   * terminal agent, observe-only §2.5), from the session index (no log is read).
    */
-  private observeBound(sessionKey: string): { nativeId: string; observe: ObserveDeclaration } | undefined {
+  private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
     if (![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
-    let found: { nativeId: string; observe: ObserveDeclaration } | undefined;
-    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t === 'session.bound' && e.body.observe) found = { nativeId: e.body.nativeId, observe: e.body.observe };
-    return found;
+    return row?.observe && row.observeNative !== undefined ? { nativeId: row.observeNative, observe: row.observe } : undefined;
+  }
+
+  /** The module agent a session runs on (`agents.provide`): its lane's agent, or its key's prefix. */
+  private providedOf(sessionKey: string): { agent: AgentConfig; adapter: HarnessAdapter } | undefined {
+    const byLane = this.moduleAgents.get(this.laneInfo.get(sessionKey)?.agent.name ?? '');
+    return byLane ?? [...this.moduleAgents.entries()].find(([n]) => sessionKey.startsWith(`${n}:`))?.[1];
+  }
+
+  /**
+   * Whether the session's machine is there (`caps.available` and `placement.state`, one function):
+   * the open binding's adapter (a launched session's, a terminal's that holds it) wins; else the
+   * adapter of the instance its next turn runs on. Undefined: not known (a module agent's without a lane).
+   */
+  private availableOf(sessionKey: string, run: KernelSessionRun | undefined, provided: boolean): 'ready' | 'away' | undefined {
+    let available: 'ready' | 'away' | undefined;
+    if (run !== undefined && !provided) {
+      const a = this.adapterOf(sessionKey, run.harness);
+      if (a) available = a.availability?.state() ?? 'ready';
+    }
+    const lane = this.lanes.get(sessionKey);
+    if (lane) available = lane.available();
+    return available;
+  }
+
+  /** The adapter a session's turns on `instance` run on (its launch's, else the instance's); undefined when there is none now. */
+  private adapterOf(sessionKey: string, instance: string): HarnessAdapter | undefined {
+    try {
+      return this.launched.get(sessionKey)?.adapter(instance) ?? this.declared(instance);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** `subscribe`'s answer (LocalHost): a known session's `placement`, the same object as its `SessionInfo.placement`. */
+  sessionPlacement(sessionKey: string): Placement | undefined {
+    return this.isOurSession(sessionKey) ? this.placement(sessionKey) : undefined;
+  }
+
+  /** Feature `session.placement` (PL-1): where the session runs (`SessionInfo.placement`, the chat `/status`); undefined when it cannot be placed. */
+  placement(sessionKey: string): Placement | undefined {
+    return this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, this.index.get(sessionKey));
+  }
+
+  /**
+   * `placement` from what is known, never guessed (PL-1): a session whose adapter runs it elsewhere
+   * (`HarnessAdapter.placeOf`: `remote`, the executors' observe adapter) is on that machine; any
+   * other on the daemon's own (`local`). A local one's directory is its open lane's, else where a
+   * lane would open now (the launch, a `cwd:` pin, the agent's), else (no agent any more) what its
+   * first open chose (`session.placed`); the model fields from what is set for the session
+   * (`run:<key>`; a preset no longer given is not said), what the harness reported from the index.
+   */
+  private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined): Placement | undefined {
+    // A task run's session: what it was bound to (its agent and overrides are the run's, not what `sessionRun` would pick).
+    const taskRun = sessionKey.startsWith('run:');
+    let run: KernelSessionRun | undefined;
+    try {
+      run = taskRun ? undefined : this.sessionRun(sessionKey);
+    } catch {
+      run = undefined;
+    }
+    const provided = this.providedOf(sessionKey);
+    const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
+    if (instance === undefined) return undefined;
+    const place = this.placeFor(sessionKey, instance, provided);
+    const observed = row?.observe !== undefined;
+    const self = place ? place.self === true : true;
+    const hostname = self ? (place?.hostname ?? osHostname()) : place?.hostname;
+    let cwd: string | undefined;
+    if (place) cwd = place.cwd ?? row?.cwd;
+    else {
+      const open = this.laneInfo.get(sessionKey)?.cwd;
+      cwd = open !== undefined ? shortenHome(open) : ((taskRun ? undefined : this.chosenCwd(sessionKey)) ?? row?.cwd);
+    }
+    const kind = place ? place.kind : provided ? undefined : (run?.kind ?? this.o.config.harnesses[instance]?.kind);
+    const state = this.availableOf(sessionKey, run, !!provided);
+    const o = observed || taskRun ? undefined : this.runOverride(sessionKey);
+    const chosen = o ? runPlacement(o, this.overridePreset(o) !== undefined) : {};
+    let nativeId = (observed ? row?.observeNative : undefined) ?? row?.natives[instance];
+    if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
+    const effort = observed ? undefined : (run?.effort ?? chosen.effort);
+    return {
+      machine: place?.machine ?? LOCAL_MACHINE,
+      self,
+      ...(hostname ? { hostname } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(row?.pane ? { pane: row.pane } : {}),
+      harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}) },
+      ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
+      ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
+      ...(chosen.profile !== undefined ? { profile: chosen.profile } : {}),
+      // What the harness reported, of the instance it runs on now (a switched session's earlier one is not said).
+      ...(row?.modelId !== undefined && (row.modelHarness === undefined || row.modelHarness === instance || observed) ? { modelId: row.modelId } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
+      ...(nativeId !== undefined ? { nativeId } : {}),
+      observed,
+    };
+  }
+
+  /** Where the session's adapter on `instance` says it runs (`HarnessAdapter.placeOf`); undefined: on this machine. */
+  private placeFor(sessionKey: string, instance: string, provided = this.providedOf(sessionKey)): HarnessPlace | undefined {
+    const adapter = provided ? provided.adapter : this.adapterOf(sessionKey, instance);
+    try {
+      return adapter ? innerAdapter(adapter).placeOf?.(sessionKey) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * A session's first open (PL-6): `session.placed` says what it chose (agent, machine, directory,
+   * harness), so the index is rebuilt from the log. Once per session: a session the index has as
+   * placed (written before, or one from before the event) gets none. Never fails the open.
+   */
+  private placeOnFirstOpen(sessionKey: string, agent: AgentConfig): void {
+    const row = this.index.get(sessionKey);
+    if (row?.placed) return;
+    try {
+      const p = this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, row);
+      if (!p) return;
+      const place = p.self && p.machine === LOCAL_MACHINE && !p.observed ? undefined : this.placeFor(sessionKey, p.harness?.instance ?? '');
+      this.hub.append(sessionKey, {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: {
+          t: 'session.placed',
+          ...(agent.configured ? { agent: agent.name } : {}),
+          machine: p.machine,
+          ...(place?.machineId !== undefined ? { machineId: place.machineId } : {}),
+          ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
+          ...(p.harness?.kind !== undefined ? { kind: p.harness.kind } : {}),
+          ...(p.harness ? { instance: p.harness.instance } : {}),
+        },
+      });
+    } catch (e) {
+      this.log('warn', `${sessionKey}: session.placed not written: ${(e as Error).message}`);
+    }
+  }
+
+  /** The working directory a lane of the session would open in (as `lane()` chooses it), home shortened; undefined without an agent. */
+  private chosenCwd(sessionKey: string): string | undefined {
+    const c = this.o.config;
+    let agent: AgentConfig;
+    try {
+      agent = this.laneInfo.get(sessionKey)?.agent ?? this.pickAgent(sessionKey, undefined);
+    } catch {
+      return undefined;
+    }
+    const pinned = agent.configured ? this.records.launchOf(sessionKey)?.cwd : undefined;
+    const cwd = pinned ?? this.records.flag(`cwd:${sessionKey}`) ?? (agent.configured ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd) : c.cwd);
+    return cwd !== undefined ? shortenHome(cwd) : undefined;
+  }
+
+  /** What the launch and pin tables say of a session's directory (the index's build, PL-6). */
+  private indexTables(sessionKey: string): { cwd?: string } {
+    const cwd = this.records.launchOf(sessionKey)?.cwd ?? this.records.flag(`cwd:${sessionKey}`);
+    return cwd !== undefined ? { cwd: shortenHome(cwd) } : {};
+  }
+
+  /**
+   * Feature `session.placement`: the machines a session can run on (the `machines` frame,
+   * `KernelContext.placement.machines`): `local` first, with the kinds of the instances that run
+   * here, then those of the module that provides other machines (the executors'), whose `local`
+   * (the local observe child) is merged into this one instead of listed twice.
+   */
+  machines(): PlacementMachine[] {
+    const c = this.o.config;
+    const instances: { target: string; kind: string }[] = [];
+    for (const inst of Object.values(c.harnesses)) {
+      // A `remote` instance is never this machine's, also when its adapter cannot be built now.
+      if (inst.unavailable || inst.kind === 'remote') continue;
+      const a = this.declared(inst.name);
+      // An instance whose adapter runs its sessions elsewhere is that machine's, not this one's.
+      if (a && typeof innerAdapter(a).placeOf === 'function') continue;
+      instances.push({ target: inst.name, kind: inst.kind });
+    }
+    const others = this.modules.placementMachines();
+    // The provider's `local` (the local observe child, or an executor enrolled under that name): its agents, kinds and targets join this one's.
+    const own = others.find((m) => m.name === LOCAL_MACHINE);
+    const all = [...instances, ...(own?.instances ?? [])];
+    const defaultCwd = c.cwd !== undefined ? shortenHome(c.cwd) : own?.defaultCwd;
+    const local: PlacementMachine = {
+      name: LOCAL_MACHINE,
+      self: true,
+      hostname: osHostname(),
+      state: 'ready',
+      kinds: [...new Set([...all.map((i) => i.kind), ...(own?.kinds ?? [])])],
+      ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+      instances: all,
+      ...(own?.observed ? { observed: own.observed } : {}),
+    };
+    return [local, ...others.filter((m) => m.name !== LOCAL_MACHINE)];
   }
 
   /**
@@ -5600,23 +5849,15 @@ ${a.summary}` }],
     const kept = this.probedCaps.get(sessionKey);
     const probed = kept ? (kept.harnessId === instance ? kept.caps : undefined) : observe === undefined ? this.instanceCaps.get(instance) : undefined;
     if (!probed) return undefined;
-    const provided = !!this.moduleAgents.get(this.laneInfo.get(sessionKey)?.agent.name ?? '') || [...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`));
+    const provided = this.providedOf(sessionKey) !== undefined;
     let tui: SessionCaps['tui'];
-    let available: SessionCaps['available'];
     if (run !== undefined && !provided) {
-      let a: HarnessAdapter | undefined;
-      try {
-        a = this.launched.get(sessionKey)?.adapter(run.harness) ?? this.declared(run.harness);
-      } catch {
-        a = undefined;
-      }
+      const a = this.adapterOf(sessionKey, run.harness);
       if (this.takeoverAdapter(sessionKey, run.harness)) tui = this.o.cli !== undefined ? 'takeover' : 'none';
       else if (a && typeof innerAdapter(a).nativeClient !== 'function') tui = 'none';
-      if (a) available = a.availability?.state() ?? 'ready';
     }
-    // The open binding's adapter (a launched session's, a terminal's that holds the session) wins.
-    const lane = this.lanes.get(sessionKey);
-    if (lane) available = lane.available();
+    // One function for `caps.available` and `placement.state`.
+    const available = this.availableOf(sessionKey, run, provided);
     return deriveSessionCaps({
       probed,
       ...(observe ? { observe } : {}),

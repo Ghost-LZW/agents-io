@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/PlacementMachine",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "name",
+    "self",
+    "state",
+    "kinds"
+  ],
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "self": {
+      "type": "boolean"
+    },
+    "hostname": {
+      "type": "string"
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "ready",
+          "type": "string"
+        },
+        {
+          "const": "away",
+          "type": "string"
+        }
+      ]
+    },
+    "lastSeen": {
+      "type": "number"
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "defaultCwd": {
+      "type": "string"
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "target",
+          "kind"
+        ],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "observed": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ref",
+          "kind",
+          "startedAt",
+          "where",
+          "state",
+          "bound"
+        ],
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "startedAt": {
+            "type": "number"
+          },
+          "where": {
+            "type": "object",
+            "patternProperties": {
+              "^(.*)$": {}
+            }
+          },
+          "pane": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "mux",
+              "id"
+            ],
+            "properties": {
+              "mux": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          },
+          "nativeId": {
+            "type": "string"
+          },
+          "modelId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          },
+          "bound": {
+            "type": "boolean"
+          },
+          "sessionKey": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

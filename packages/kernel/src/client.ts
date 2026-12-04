@@ -18,6 +18,8 @@ import {
   type ContentBlock,
   type InboundItem,
   type InboundRedispatchResult,
+  type PlacementMachine,
+  type Placement,
   type SessionCaps,
   type SessionCompactResult,
   type SessionPrewarmResult,
@@ -82,6 +84,8 @@ export interface ClientSubscription extends AsyncIterable<SessionEvent> {
   readonly head: number;
   /** Feature `session.caps`: what the session can do, from `subscribe`'s answer; absent while unknown or from an older daemon. */
   readonly caps?: SessionCaps;
+  /** Feature `session.placement`: where the session runs, from `subscribe`'s answer; absent from an older daemon. */
+  readonly placement?: Placement;
   /** Stop receiving (sends `unsubscribe`). */
   close(): Promise<void>;
 }
@@ -230,6 +234,16 @@ export class LocalClient {
     if (r.ok) return (r.value as { features?: string[] } | undefined)?.features ?? [];
     if (r.error?.code === 'invalid_frame') return [];
     throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+  }
+
+  /**
+   * The machines a session can run on (`machines`, feature `session.placement`): `local` first. An
+   * older daemon answers `invalid_frame`: thrown as a `CommandError` like any refusal.
+   */
+  async machines(): Promise<PlacementMachine[]> {
+    const r = await this.request({ type: 'machines' });
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+    return (r.value as { machines?: PlacementMachine[] } | undefined)?.machines ?? [];
   }
 
   async sessions(): Promise<SessionInfo[]> {
@@ -523,11 +537,12 @@ export class LocalClient {
     const q = new AsyncQueue<SessionEvent>();
     this.subs.get(o.sessionKey)?.close();
     this.subs.set(o.sessionKey, q);
-    const { head, caps } = await this.command<{ head: number; caps?: SessionCaps }>({ type: 'subscribe', sessionKey: o.sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
+    const { head, caps, placement } = await this.command<{ head: number; caps?: SessionCaps; placement?: Placement }>({ type: 'subscribe', sessionKey: o.sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
     return {
       sessionKey: o.sessionKey,
       head,
       ...(caps ? { caps } : {}),
+      ...(placement ? { placement } : {}),
       [Symbol.asyncIterator]: () => q[Symbol.asyncIterator](),
       close: async () => {
         if (this.subs.get(o.sessionKey) === q) this.subs.delete(o.sessionKey);

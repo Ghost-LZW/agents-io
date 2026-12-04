@@ -27,6 +27,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'notice',
   'delivery.settled',
   'render.anchor',
+  // Feature `session.placement`: where the session runs (no content), so a card client re-reads it.
+  'session.placed',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

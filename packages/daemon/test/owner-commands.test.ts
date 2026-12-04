@@ -144,7 +144,8 @@ describe('run-config chat commands', () => {
     expect(off.models()).toEqual(['haiku', ...said.map(() => 'opus')]);
     const status = (await off.say('/status')).split('\n');
     expect(status[1]).toBe('agent helper · claude-code (claude-code) · model opus (set here)');
-    expect(status[2]).toBe('cwd <dir>');
+    // Where it runs (feature session.placement): the directory with the machine, harness and what the harness runs (the turn's planned model, none reported since).
+    expect(status[2]).toBe('Where: local <dir> · claude-code (claude-code) · running opus');
     expect(status.join('\n')).not.toContain('Plan mode');
     // What the session can do names no /compact the chat does not have (CL-1).
     expect(status[4]).toBe('can: stop, approvals, questions; cannot: steer (queued instead)');
@@ -160,7 +161,7 @@ describe('run-config chat commands', () => {
     expect(bare.models()).toEqual(['haiku']);
     const lines = (await bare.say('/status')).split('\n');
     expect(lines[1]).toBe('agent helper · claude-code (claude-code) · model haiku');
-    expect(lines[2]).toBe('cwd <dir>');
+    expect(lines[2]).toBe('Where: local <dir> · claude-code (claude-code) · running haiku');
   });
 
   it('after /preset switches the session to another instance, its caps are left out until a turn binds that one; then they are all of it, never one instance\'s probe with the other\'s compact and plan #CL-1', async () => {

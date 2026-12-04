@@ -16,6 +16,10 @@ import type { KernelDatabase } from '@agents-io/protocol';
  * sessions adopted from them (`observe:<machineId>/<nativeId>`): the machine, its observe instance,
  * the native ids it had (a `/clear` adds one), who adopted it and when, and when it ended (the
  * terminal agent exited) or was forgotten.
+ *
+ * Session placement (docs/design/session-placement §1.2.3): a machine's row keeps what its last
+ * `hello` said of the executor (`exec_json`: its default directory and features), so the host can
+ * say where a session runs while the machine is away.
  */
 
 export const TENANT = '';
@@ -61,6 +65,9 @@ const created = new WeakSet<KernelDatabase>();
 export function ensureTables(db: KernelDatabase): void {
   if (created.has(db)) return;
   db.exec(DDL);
+  // `exec_json` (what the machine's last `hello` said of itself: its default directory and features; session.placement) came later.
+  const cols = (db.prepare('PRAGMA table_info(module_executors_machines)').all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes('exec_json')) db.exec('ALTER TABLE module_executors_machines ADD COLUMN exec_json TEXT');
   created.add(db);
 }
 
@@ -80,6 +87,8 @@ export interface MachineRow {
   sync_n: number;
   inventory_json: string | null;
   link_epoch: number;
+  /** `{ defaultCwd?, features? }` from the machine's last `hello` (absent before its first one since). */
+  exec_json?: string | null;
 }
 
 export interface InviteRow {

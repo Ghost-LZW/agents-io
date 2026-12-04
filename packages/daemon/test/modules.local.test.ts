@@ -361,7 +361,7 @@ const KERNEL_HELLO = [
   'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
   'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
   'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -371,7 +371,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
       'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
       'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps',
+      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);
@@ -722,7 +722,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
     const status = (await until(() => replies(w.chat).find((t) => t.startsWith('session ')))).split('\n');
     expect(status.slice(2, 4)).toEqual([`first for ${asked[0]}`, 'first again']);
     expect(status[1]).toMatch(/^agent /);
-    expect(status[4]).toMatch(/^cwd /);
+    expect(status[4]).toMatch(/^Where: local /);
     expect(status).toHaveLength(6);
     expect(asked).toHaveLength(1);
     expect(status[0]!.startsWith(`session ${asked[0]} · topic `)).toBe(true);

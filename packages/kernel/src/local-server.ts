@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type ResultFrame, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -57,6 +57,10 @@ export interface LocalHost {
   sessionCaps?(sessionKey: string): SessionCaps | undefined;
   /** `client.features`: what this daemon speaks (as `host.hello` lists it); without it the answer lists none. */
   clientFeatures?(): string[];
+  /** Feature `session.placement` (PL-1): where a session runs, for `subscribe`'s answer; undefined when it cannot be placed. */
+  sessionPlacement?(sessionKey: string): Placement | undefined;
+  /** Feature `session.placement`: the `machines` frame's answer; without it the frame is `unsupported`. */
+  machines?(): PlacementMachine[];
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
   removeWatch(by: Origin, id: string): Promise<RemoveWatchResult>;
   listWatches(filter?: string | WatchListFilter): Watch[];
@@ -380,6 +384,14 @@ export class FrameConn implements Peer {
     const f: ClientFrame = p.frame;
     if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions() });
     if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
+    if (f.type === 'machines') {
+      if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
+      try {
+        return this.result(f.id, { ok: true, value: { machines: this.host.machines() } });
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
     if (f.type === 'module.connect') return this.onModuleConnect(f);
     const op = this.opFrame(f);
     if (op) return this.onOp(op);
@@ -527,7 +539,9 @@ export class FrameConn implements Peer {
     queueMicrotask(() => void this.pump(sub));
     // Feature `session.caps`: the same object as the session's `SessionInfo.caps`, when it is known.
     const caps = this.host.sessionCaps?.(cmd.sessionKey);
-    return { ok: true, value: { head: this.host.hub.log.head(cmd.sessionKey), ...(caps ? { caps } : {}) } };
+    // Feature `session.placement`: the same object as the session's `SessionInfo.placement`.
+    const placement = this.host.sessionPlacement?.(cmd.sessionKey);
+    return { ok: true, value: { head: this.host.hub.log.head(cmd.sessionKey), ...(caps ? { caps } : {}), ...(placement ? { placement } : {}) } };
   }
 
   private async pump(sub: Subscription): Promise<void> {

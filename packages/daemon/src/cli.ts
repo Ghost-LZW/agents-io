@@ -18,6 +18,7 @@ import {
   TokenError,
   canonical,
   capsColumn,
+  placementColumn,
   consoleUrlPath,
   harnessModuleCommands,
   readConfigFile,
@@ -695,10 +696,11 @@ async function sessions(a: CliArgs): Promise<number> {
 /**
  * One line of `aio sessions`: key, state, seq, then what applies of turn, requests, launch, what the
  * session can do (feature `session.caps`: `can steer,stop,queue`, `read only`; no column while
- * unknown) and attention (feature `attention`).
+ * unknown), where it runs (feature `session.placement`: `box-a:~/src/app claude-code fast/high`) and
+ * attention (feature `attention`).
  */
 export function sessionLine(s: SessionInfo): string {
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}`;
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}`;
 }
 
 /**

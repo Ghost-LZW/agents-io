@@ -1656,6 +1656,37 @@
                 {
                   "type": "object",
                   "required": [
+                    "t",
+                    "machine"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.placed",
+                      "type": "string"
+                    },
+                    "agent": {
+                      "type": "string"
+                    },
+                    "machine": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "instance": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
                     "t"
                   ],
                   "properties": {

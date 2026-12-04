@@ -144,6 +144,17 @@ export class SqliteSessionLog extends BaseSessionLog {
     return (this.q.sessions.all() as { session_key: string }[]).map((r) => r.session_key);
   }
 
+  /**
+   * Every session's last durable seq (its `head`), from the store in one query: without loading
+   * any session's fold (a derived index catching up at start, `session.placement`).
+   */
+  heads(): Map<string, number> {
+    const rows = this.db
+      .prepare('SELECT session_key, MAX(seq) AS head FROM (SELECT session_key, seq FROM events UNION ALL SELECT session_key, seq FROM snapshots) GROUP BY session_key')
+      .all() as { session_key: string; head: number }[];
+    return new Map(rows.map((r) => [r.session_key, r.head]));
+  }
+
   close(): void {
     this.db.close();
   }

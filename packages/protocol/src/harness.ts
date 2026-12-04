@@ -113,6 +113,23 @@ export interface HarnessLive {
   stop(): Promise<void>;
 }
 
+/** Where an adapter's session runs (`HarnessAdapter.placeOf`). */
+export interface HarnessPlace {
+  /** The machine's name on this host (`local`: the host's own machine). */
+  machine: string;
+  /** The machine's id (`m_…`), the prefix of its native ids. */
+  machineId?: string;
+  /** What the machine said it is called at its join. */
+  hostname?: string;
+  cwd?: string;
+  /** The executor's instance on that machine. */
+  target?: string;
+  /** The harness kind behind `target`. */
+  kind?: string;
+  /** It is the host's own machine (the local observe child's). */
+  self?: boolean;
+}
+
 export type SteerResult = 'steered' | 'stale' | 'not_steerable' | 'no_active_turn' | 'unsupported';
 
 /** Every `SteerResult` (what a bridged harness's `steer` may answer). */
@@ -132,6 +149,15 @@ export interface HarnessAdapter {
    */
   probe(): Promise<{ version: string; caps: HarnessCaps; assumed?: boolean }>;
   open(args: HarnessOpenArgs): Promise<HarnessSession>;
+  /**
+   * Where a session of this adapter runs, when that is not the host's own machine (feature
+   * `session.placement`, PL-1): an adapter that runs its sessions elsewhere (`remote`, the
+   * executors' observe adapter) says so per session, from what it knows without the network (its
+   * launch, the pin, the machine's last `hello`). Fields it cannot tell are left out; `cwd` with
+   * the home shortened to `~` where it knows that home, else as written. Undefined: it does not
+   * know the session. An adapter without it runs on the host's machine.
+   */
+  placeOf?(sessionKey: string): HarnessPlace | undefined;
   /**
    * How to start the harness's own terminal UI as another client of an open session
    * (decision 15), when the harness has several clients per session (Codex: `--remote` on
