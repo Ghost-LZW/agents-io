@@ -396,7 +396,7 @@ describe('xm hub provider: who may read and write what', () => {
   });
 });
 
-describe('xm hub provider: the host decides', () => {
+describe('xm hub provider: the host decides, and who asked is recorded', () => {
   it('the host that declared the external hook decides every input, told it came in through this module (endpoint xm-hub, client hub); denied, or the host away, nothing goes in #CF-10', async () => {
     const { w, hub } = await world();
     const host = await w.host({ callouts: ['external'] });
@@ -416,6 +416,60 @@ describe('xm hub provider: the host decides', () => {
     await until(() => w.gw.host.hostPeer() === undefined);
     expect((await hub.req(A, 'session.input', { session, inputId: 'm-3', text: 'and again' })).error).toMatchObject({ code: 'denied', message: expect.stringContaining('is not connected') });
     expect(admitted(w, session).map((i) => i.inputId)).toEqual(['xm:m-1']);
+  });
+
+  it('by (the hub user the hub says asked): recorded with the input and in the daemon\'s log, told to the deciding host, never deciding anything and never sent back to the hub\'s clients; a hub that sends none, or sends nonsense, changes nothing #ID-10', async () => {
+    const { w, hub, lines } = await world();
+    const host = await w.host({ callouts: ['external'] });
+    const asked: { args: Record<string, unknown> }[] = [];
+    host.onRequest('policy', (f) => (asked.push(f as never), { verdict: 'allow' }));
+
+    // An older hub: no `by`. The input is as it always was.
+    const session = await chat(hub);
+    await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'one' });
+    await done(w, session);
+    expect(admitted(w, session)[0]!.channelContext).toEqual({ channel: 'xm-hub', client: 'hub' });
+    expect(lines.some((l) => l.includes('asked by'))).toBe(false);
+
+    // A hub with tenants stamps who asks on every relayed request.
+    hub.by = { tenant: 't_home', user: 'sso:4f2a', via: 'token:my-phone' };
+    const mine = await chat(hub);
+    await hub.ask(A, 'session.input', { session: mine, inputId: 'm-2', text: 'tool please' });
+    const opened = await hub.got(A, 'request.opened');
+    await hub.ask(A, 'session.resolve', { session: mine, requestId: opened.body.requestId, decision: { kind: 'allow_once' } });
+    await done(w, mine);
+    const input = admitted(w, mine)[0]!;
+    expect(input.channelContext).toEqual({ channel: 'xm-hub', client: 'hub', hubUser: 'sso:4f2a', hubTenant: 't_home', hubVia: 'token:my-phone' });
+    // Who the daemon takes it for is unchanged: the provider's one principal, a peer, never a person.
+    expect(input.origin).toEqual({ kind: 'peer', principal: { id: 'external:xm-hub', labels: ['external'] }, evidence: 'device_only', via: 'xm-hub:hub', adapter: 'xm-hub' });
+    expect(asked.at(-1)!.args).toMatchObject({ principal: 'external:xm-hub', declared: 'sso:4f2a', endpoint: 'xm-hub' });
+    expect(lines.some((l) => l.includes(`module xm-hub: session.create ${mine} asked by sso:4f2a (tenant t_home, via token:my-phone)`))).toBe(true);
+    expect(lines.some((l) => l.includes(`module xm-hub: session.resolve ${mine} request ${String(opened.body.requestId)} asked by sso:4f2a`))).toBe(true);
+    // Nothing of it goes back out: another hub user reading the session does not learn who wrote.
+    expect(JSON.stringify(hub.events)).not.toContain('sso:4f2a');
+    expect(JSON.stringify(hub.events)).not.toContain('t_home');
+
+    // It is a note, not a permission: the scopes decide as before, whoever the hub says asks.
+    const local = await w.client();
+    await local.input('S2', 'the owner\'s own session');
+    await done(w, 'S2');
+    hub.by = { tenant: 't_home', user: 'fake:alice', via: 'sso' };
+    expect((await hub.req(A, 'session.input', { session: 'S2', inputId: 'm-3', text: 'x' })).error).toMatchObject({ code: 'forbidden' });
+    expect((await hub.req(A, 'session.subscribe', { session: 'elsewhere' })).error).toMatchObject({ code: 'not_found' });
+
+    // Not what the protocol says: left out field by field, and the request is served all the same.
+    for (const by of ['sso:someone', 7, null, [], { user: 7, tenant: { id: 'x' }, via: 'a\nb' }, { user: 'u'.repeat(300) }]) {
+      hub.by = by as never;
+      const key = await chat(hub);
+      await hub.ask(A, 'session.input', { session: key, inputId: 'm-4', text: 'four' });
+      await done(w, key);
+      expect(admitted(w, key)[0]!.channelContext).toEqual({ channel: 'xm-hub', client: 'hub' });
+    }
+    hub.by = { user: 'sso:4f2a', workspace: 'w_work', extra: 'ignored' };
+    const last = await chat(hub);
+    await hub.ask(A, 'session.input', { session: last, inputId: 'm-5', text: 'five' });
+    await done(w, last);
+    expect(admitted(w, last)[0]!.channelContext).toEqual({ channel: 'xm-hub', client: 'hub', hubUser: 'sso:4f2a', hubWorkspace: 'w_work' });
   });
 });
 

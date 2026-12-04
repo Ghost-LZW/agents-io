@@ -210,6 +210,7 @@ interface HubFrame {
   type?: unknown;
   id?: unknown;
   from?: unknown;
+  by?: unknown;
   method?: unknown;
   params?: unknown;
   role?: unknown;
@@ -227,6 +228,39 @@ export class XmError extends Error {
 }
 
 const invalid = (message: string) => new XmError('invalid', message);
+
+/**
+ * Who asked, as the hub says on a relayed request (`req.by`; xm's tenants: the hub stamps it, a
+ * client cannot set it): the tenant, the person (`sso:<id>`, else the tenant's id), the workspace
+ * when the request names one, and how the connection got in (`token:<name>`, `sso`). A hub that
+ * does not send it (an older one) leaves everything as it was.
+ *
+ * Recorded, never obeyed: it says which hub user a message or an answer came from, in the session's
+ * log and the daemon's log. Who the daemon takes the hub's clients for stays the provider's one
+ * principal, and what they may do stays its scopes.
+ */
+export interface HubBy {
+  tenant?: string;
+  user?: string;
+  workspace?: string;
+  via?: string;
+}
+
+const BY_KEYS = ['tenant', 'user', 'workspace', 'via'] as const;
+
+/** `req.by` as far as it is what the protocol says (short printable strings); undefined when nothing of it is. */
+export function hubBy(v: unknown): HubBy | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: HubBy = {};
+  for (const k of BY_KEYS) {
+    const x = (v as Record<string, unknown>)[k];
+    if (typeof x === 'string' && x.length > 0 && x.length <= 256 && !/[\u0000-\u001f\u007f]/.test(x)) out[k] = x;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** `by` for a log line: `sso:… (tenant t_…, via token:phone)`. */
+const byLine = (by: HubBy) => `${by.user ?? 'unknown user'} (${[by.tenant !== undefined ? `tenant ${by.tenant}` : '', by.workspace !== undefined ? `workspace ${by.workspace}` : '', by.via !== undefined ? `via ${by.via}` : ''].filter(Boolean).join(', ')})`;
 
 // ---- the connection ------------------------------------------------------------------------
 
@@ -432,7 +466,7 @@ export class XmHubLink {
     let res: Record<string, unknown>;
     try {
       if (!from) throw invalid('the request names no client connection');
-      const value = await this.provider.request(from, method, f.params);
+      const value = await this.provider.request(from, method, f.params, hubBy(f.by));
       res = { type: 'res', id: f.id, ok: true, value };
     } catch (e) {
       const known = e instanceof XmError || e instanceof PeerRefusal;
@@ -560,27 +594,36 @@ export class XmProvider {
     this.announceTimer.unref();
   }
 
-  /** Answer one request of the client connection `from`; a refusal is thrown (`XmError`, `PeerRefusal`). */
-  async request(from: string, method: string, raw: unknown): Promise<unknown> {
+  /**
+   * Answer one request of the client connection `from`; a refusal is thrown (`XmError`, `PeerRefusal`).
+   * `by`: who asked, when the hub says (`hubBy`); recorded with what is written, never deciding anything.
+   */
+  async request(from: string, method: string, raw: unknown, by?: HubBy): Promise<unknown> {
     const p = obj(raw);
     switch (method) {
       case 'sessions.list':
         return { sessions: this.list() };
       case 'session.create':
-        return this.create(p);
+        return this.noted(by, method, await this.create(p), (v) => v.session);
       case 'session.subscribe':
         return this.subscribe(from, p);
       case 'session.unsubscribe':
         return this.unsubscribe(from, p);
       case 'session.input':
-        return this.input(p);
+        return this.input(p, by);
       case 'session.interrupt':
-        return this.interrupt(p);
+        return this.noted(by, method, await this.interrupt(p), () => str(p.session));
       case 'session.resolve':
-        return this.resolve(p);
+        return this.noted(by, method, await this.resolve(p), () => `${str(p.session)} request ${str(p.requestId)}`);
       default:
         throw new XmError('unknown_method', `this provider does not answer ${JSON.stringify(method.slice(0, 64))}`);
     }
+  }
+
+  /** A write that went through, in the daemon's log with who asked (an input's is in the session's log, with the input). */
+  private noted<T>(by: HubBy | undefined, method: string, value: T, what: (v: T) => string | undefined): T {
+    if (by) this.k.log('info', `${method} ${what(value) ?? ''} asked by ${byLine(by)}`);
+    return value;
   }
 
   // ---- sessions ----------------------------------------------------------------------------
@@ -745,7 +788,7 @@ export class XmProvider {
 
   // ---- writes --------------------------------------------------------------------------------
 
-  private async input(p: Record<string, unknown>): Promise<{ inputId: string }> {
+  private async input(p: Record<string, unknown>, by?: HubBy): Promise<{ inputId: string }> {
     const clientId = str(p.inputId, 200);
     if (!clientId || typeof p.text !== 'string') throw invalid('session.input needs inputId and text');
     const mode = p.mode ?? 'queue';
@@ -759,7 +802,7 @@ export class XmProvider {
     // The client's id, under this endpoint's prefix: the lane takes the same id once (a retry is a duplicate, IN-5), and it never collides with another end's.
     const inputId = `${INPUT_PREFIX}${clientId}`;
     // The host that declared the `external` hook decides every write; then the lane, as for any outside agent's input.
-    await hostAllows(this.k, this.c, { sessionKey: s.key, content, id: inputId });
+    await hostAllows(this.k, this.c, { sessionKey: s.key, content, id: inputId, ...(by?.user !== undefined ? { declared: by.user } : {}) });
     await this.open(s.key, s.agent);
     const input: InputRecord = {
       inputId,
@@ -769,7 +812,15 @@ export class XmProvider {
       replyRoute: { channel: 'local', account: 'local', conversationId: s.key },
       // Where the hub's clients sit in a chain of agents is unknown; `personTyping` says there is none.
       ...(this.cfg.personTyping ? {} : { cause: { peer: VIA, basis: 'none' as const } }),
-      channelContext: { channel: ENDPOINT, client: CLIENT },
+      // Which hub user sent it, when the hub says: with the input in the session's log. The origin stays the provider's.
+      channelContext: {
+        channel: ENDPOINT,
+        client: CLIENT,
+        ...(by?.user !== undefined ? { hubUser: by.user } : {}),
+        ...(by?.tenant !== undefined ? { hubTenant: by.tenant } : {}),
+        ...(by?.workspace !== undefined ? { hubWorkspace: by.workspace } : {}),
+        ...(by?.via !== undefined ? { hubVia: by.via } : {}),
+      },
     };
     const agent = this.k.sessions.agentOf(s.key) ?? s.agent;
     this.k.router.record({

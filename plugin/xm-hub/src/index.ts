@@ -8,7 +8,7 @@
  */
 import { xmHubModule } from './xm-hub.js';
 
-export { xmHubModule, xmHubModule as manifest, resolveHubUrl, resolveXmHub, xmHubTiming, XmError, type XmHubConfig, type XmHubSettings } from './xm-hub.js';
+export { xmHubModule, xmHubModule as manifest, resolveHubUrl, resolveXmHub, hubBy, xmHubTiming, XmError, type HubBy, type XmHubConfig, type XmHubSettings } from './xm-hub.js';
 export { toXmEvent, type XmProjectionOptions, type XmSessionEvent } from './projection.js';
 export type { HubPeer } from './peer.js';
 export default xmHubModule;

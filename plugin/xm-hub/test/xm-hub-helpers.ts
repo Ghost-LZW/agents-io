@@ -136,6 +136,9 @@ export class FakeXmHub {
     });
   }
 
+  /** What the hub stamps on every request it relays (`by`: who asks), when it is one that does; undefined: an older hub. */
+  by: Record<string, unknown> | undefined;
+
   /** A request of the client connection `from`, relayed to the provider; its answer. */
   req(from: string, method: string, params?: unknown): Promise<HubAnswer> {
     const p = this.provider;
@@ -143,7 +146,7 @@ export class FakeXmHub {
     const id = `h${++this.next}`;
     return new Promise((resolve) => {
       this.pending.set(id, resolve);
-      p.send(JSON.stringify({ type: 'req', id, from, method, ...(params !== undefined ? { params } : {}) }));
+      p.send(JSON.stringify({ type: 'req', id, from, ...(this.by !== undefined ? { by: this.by } : {}), method, ...(params !== undefined ? { params } : {}) }));
     });
   }
 

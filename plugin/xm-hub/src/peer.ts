@@ -138,9 +138,10 @@ export function newOwnSession(c: HubPeer): { key: string; agent: string } {
 
 /**
  * The host that declared the `external` hook decides every write (`op: input`, `endpoint` this
- * module's id); it being away, or failing, denies. A host without the hook: the scopes decide.
+ * module's id, `declared` the hub user the hub says asked, when it says); it being away, or failing,
+ * denies. A host without the hook: the scopes decide.
  */
-export async function hostAllows(k: KernelContext, c: HubPeer, a: { sessionKey: string; content: ContentBlock[]; id: string }): Promise<void> {
+export async function hostAllows(k: KernelContext, c: HubPeer, a: { sessionKey: string; content: ContentBlock[]; id: string; declared?: string }): Promise<void> {
   const held = k.host.heldBy('external');
   if (held !== undefined) {
     k.log('warn', `host ${held} decides external writes and is not connected: input denied`);
@@ -149,7 +150,7 @@ export async function hostAllows(k: KernelContext, c: HubPeer, a: { sessionKey: 
   if (!k.host.answers('external')) return;
   let v;
   try {
-    v = await k.host.external({ client: CLIENT, principal: c.principal.id, op: 'input', sessionKey: a.sessionKey, content: a.content, id: a.id, endpoint: ENDPOINT });
+    v = await k.host.external({ client: CLIENT, principal: c.principal.id, ...(a.declared !== undefined ? { declared: a.declared } : {}), op: 'input', sessionKey: a.sessionKey, content: a.content, id: a.id, endpoint: ENDPOINT });
   } catch (e) {
     k.log('warn', `host external callout for an input failed (${(e as Error).message}); denied`);
     throw new PeerRefusal('denied', 'denied: the host did not answer whether this is allowed; try again later');

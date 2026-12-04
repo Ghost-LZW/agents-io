@@ -114,6 +114,25 @@ label and is none of the owners):
 
 Give out the hub's client tokens with that in mind, and keep `scopes` as narrow as the use needs.
 
+### Which hub user asked (`by`)
+
+A hub with tenants stamps who is asking on every request it relays:
+`"by": { "tenant": "t_…", "user": "sso:…", "via": "token:my-phone" }` (xm's
+`docs/design/tenants-and-models.md`, "Identity on every relayed request"; `workspace` when the
+request names one). The hub sets it; a client cannot. When it is there, the plugin **records** it:
+
+- with a message, in the session's log: the input's `channelContext` gains `hubUser`, `hubTenant`,
+  `hubWorkspace` and `hubVia` (those the hub gave). Like the rest of an input's context it is part
+  of what the agent is told about the message;
+- to the host that decides external writes: the `external` callout's `declared` is the hub user;
+- for `session.create`, `session.interrupt` and `session.resolve`, in the daemon's log:
+  `module xm-hub: session.resolve <session> request <id> asked by sso:… (tenant t_…, via token:my-phone)`.
+
+It decides nothing. The principal stays the settings' one, the scopes stay the settings', an
+interrupt or an answer is allowed or refused as before, and nothing of `by` is sent back to the
+hub's clients. A field that is not a short printable string is left out; a hub that sends no `by`
+(an older one) changes nothing at all.
+
 ## 3. What a client is sent
 
 The xm session event `{ session, seq, ts, turnId?, body }` mirrors agents-io's `SessionEvent`:
@@ -215,7 +234,7 @@ npx vitest run --project e2e plugin/xm-hub                      # builds the pac
 a stand-in hub (`test/xm-hub-helpers.ts`: an in-process WebSocket server speaking the hub's frames)
 with the `FakeHarness` behind every session: that a daemon without the entry knows nothing of it,
 the settings, the round trip, a retried input, approvals and questions, interrupt, replay from
-`fromSeq`, scopes, limits, the host's `external` callout, and what is never sent.
+`fromSeq`, scopes, limits, the host's `external` callout, `by`, and what is never sent.
 `test/xm-hub.local.test.ts` covers the connection: `gone`, reconnect and its backoff, a rejected
 token, a peer that never welcomes, a hub that stops answering or stops reading, a dial with no
 answer, and a frame over the hub's limit. `test/plugin.e2e.test.ts` builds the package and loads
