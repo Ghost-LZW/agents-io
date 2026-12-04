@@ -36,7 +36,8 @@ daemon
 local ends (as the local principal)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
   aio tui       [--session <key>]                                   (the harness's own terminal UI on the session: Codex over unix, Claude Code)
-  aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait] <text…>
+  aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait [--timeout 2m]] <text…>
+                                                                      (--wait: prints the answer; exits 1 if the input is rejected, 124 on --timeout)
   aio sessions                                                        (one line each; last column: attention, what is pending now)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
 
@@ -320,24 +321,45 @@ async function input(a: CliArgs): Promise<number> {
   const text = a.rest.join(' ').trim();
   if (!text) throw new ConfigError('input: nothing to send');
   const sessionKey = str(a, 'session') ?? c.local.session;
+  const limit = str(a, 'timeout');
+  const timeoutMs = a.values.wait && limit !== undefined ? parseDuration(limit) : undefined;
   const client = await LocalClient.connect(str(a, 'socket') ?? process.env.AIO_SOCKET ?? c.socketPath);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const sub = a.values.wait ? await client.subscribe({ sessionKey, tier: 'final', fromSeq: (await client.sessions()).find((s) => s.sessionKey === sessionKey)?.head ?? 0 }) : undefined;
+    // `card`, not `final`: it also carries `input.rejected` / `input.cancelled`, so a wait for an input
+    // that never starts a turn (e.g. the harness failed to start) ends instead of blocking forever.
+    const sub = a.values.wait ? await client.subscribe({ sessionKey, tier: 'card', fromSeq: (await client.sessions()).find((s) => s.sessionKey === sessionKey)?.head ?? 0 }) : undefined;
     const r = await client.input(sessionKey, text, (str(a, 'mode') ?? 'queue') as 'queue');
     console.log(`${r.inputId} ${r.disposition}`);
     if (!sub) return 0;
+    let timedOut = false;
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void sub.close();
+      }, timeoutMs);
+    }
     let turnId: string | undefined;
     for await (const e of sub) {
       const b = e.body;
       if (b.t === 'turn.started' && b.inputIds.includes(r.inputId)) turnId = b.turnId;
-      if (b.t === 'text.snapshot' && b.final && e.turnId === turnId) console.log(b.text);
+      if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) console.log(b.text);
+      if ((b.t === 'input.rejected' || b.t === 'input.cancelled') && b.inputIds.includes(r.inputId) && turnId === undefined) {
+        console.error(`${b.t === 'input.rejected' ? 'rejected' : 'cancelled'}: ${b.reason}`);
+        return 1;
+      }
       if (b.t === 'turn.completed' && b.turnId === turnId) {
         if (b.status !== 'completed') console.error(`turn ${b.status}`);
         return b.status === 'completed' ? 0 : 1;
       }
     }
+    if (timedOut) {
+      console.error(`input: no answer within ${limit}`);
+      return 124;
+    }
     return 1;
   } finally {
+    if (timer) clearTimeout(timer);
     client.close();
   }
 }

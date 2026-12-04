@@ -20,6 +20,11 @@ console served by the gateway (`src/defaults.ts`), and the built-in modules ("Li
 It grew out of `examples/dev-gateway`; that example is now a thin `aio-dev`
 wrapper around this CLI.
 
+From a clone, after `pnpm install && pnpm build`, `aio` is `node packages/daemon/dist/cli.js`
+(the build does not put it on `PATH`; in an interactive shell,
+`alias aio="node $PWD/packages/daemon/dist/cli.js"`). The repository README's quick start runs
+it with a stub agent and no account (`examples/quickstart/`).
+
 ## Configuration (`aio.config.json`)
 
 `--config <path>`, `$AIO_CONFIG`, or `./aio.config.json`. Everything from the dev
@@ -41,7 +46,7 @@ see `docs/E2E.md` §0). New:
   "defaultAgent": "assistant",          // default: the first interactive agent
   "bindings": [                         // the local binding table (docs/HOSTS.md §2)
     { "id": "owner-dm", "match": { "conversationKind": "dm", "labels": ["owner"] }, "on": "dispatch", "agent": "assistant", "session": "main" },
-    { "id": "clicks",   "match": { "actionPrefix": "xwo:" }, "on": "host" }
+    { "id": "clicks",   "match": { "actionPrefix": "myhost:" }, "on": "host" }
   ],
   "identities": [                       // identity map entries next to policy.owners
     { "channel": "lark-bot", "channelUserId": "ou_x", "principal": "member-7", "labels": ["team"] }
@@ -809,6 +814,11 @@ aio acp --client <name> [--token-file <path>] [--session <key>]   (module acp-se
   with the options `aio e2e` had. `aio e2e` only says so and exits 2.
 - Host commands find the socket from `--socket`, `$AIO_SOCKET`, or the config, and
   read the token next to it; `--name` sets the host name (default `aio-<command>`).
+- `aio input --wait` prints the input's id and disposition, then the turn's final answer, and
+  exits 0 when that turn completes (1 when it ends otherwise). An input that never starts a turn
+  (`input.rejected`, e.g. `start_failed` when the harness does not start, or `input.cancelled`)
+  ends the wait at once: `rejected: <reason>` on stderr, exit 1. `--timeout <duration>` (`90s`,
+  `2m`) stops waiting with exit 124.
 - `aio run` subscribes to `run:<runId>` first, starts the run, streams one short
   line per tool call / request / notice to stderr, prints the final answer to
   stdout, and exits with the run's exit code. Ctrl-C cancels the run (twice:

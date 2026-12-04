@@ -42,18 +42,76 @@ Lark / email / private channel (JSONL) / terminal
 | `packages/daemon` | The `aio` daemon and CLI: the composition root that registers the built-in channels, harnesses and feature modules (topic titles, model tool groups, owner commands, presets, stranger approval, and an optional external MCP endpoint for agents outside the daemon) on the kernel, wires in the console, and re-exports the kernel's and the console's API with them as the defaults. |
 | `packages/daemon-e2e` | `aio-e2e` (`pnpm e2e`): end-to-end scenarios against the real Claude Code or Codex from the config, each in its own in-process daemon. Private; not part of the daemon package. |
 | `examples/dev-gateway` | `aio-dev`, a compatibility wrapper for the former name of `aio`. |
+| `examples/quickstart` | The quick start's config and stub agent (below). |
+
+Optional integrations. None of them is needed to run the daemon:
+
+| Package | Purpose |
+| --- | --- |
+| `channel/http-webhook` | Inbound HTTP webhooks with HMAC-SHA256 verification, replay protection and SQLite durability. |
+| `channel/provider` | A runtime for custom event-source providers (daemon and poll modes) with a durable cursor and dedup; `examples/providers` has one. |
+| `packages/native-dispatch` | Message dispatch between Codex and Claude Code sessions that were opened by hand. |
+| `channel/persona`, `harness/persona`, `packages/persona-runtime` | Connections to a [Persona](https://github.com/nwverse/persona) hub: a channel, a harness for the sessions it manages, and agents-io sessions as a Persona runtime. |
+| `persona-plugin` | A Persona extension (Go) that connects a Persona assistant to the daemon as a backend. |
 
 ## Getting started
 
-Requires **Node.js 24+** and **pnpm**.
+You need **Node.js 24 or later** (`node --version`) and **pnpm**. No pnpm? `corepack enable` provides the version this repository pins (`packageManager` in `package.json`). Corepack ships with Node.js 24; a later Node.js may leave it out (`npm install -g corepack`). Without root, run `corepack enable --install-directory ~/bin` and put `~/bin` on your `PATH`. Corepack asks before its first download; `export COREPACK_ENABLE_DOWNLOAD_PROMPT=0` skips the question. You can also skip corepack and run each `pnpm` command below as `npx pnpm@11.28.6 …`.
 
+### Quick start (no account needed)
+
+This runs the daemon with a stub agent that answers `echo: <your text>`. It needs no model, no account, no network, and nothing but Node.js. From a clone of this repository:
+
+<!-- quickstart timeout=1200 -->
 ```sh
 pnpm install
 pnpm build
+```
+
+Start the daemon in the background with [`examples/quickstart/aio.config.json`](examples/quickstart/aio.config.json). That config has one harness, the stub agent [`stub-agent.mjs`](examples/quickstart/stub-agent.mjs), and keeps its data in `~/.agents-io/quickstart`, apart from any other `aio` daemon. The `aio` command is `node packages/daemon/dist/cli.js`; the build does not put it on your `PATH`.
+
+<!-- quickstart background ready="serving on" -->
+```sh
+export AIO_CONFIG="$PWD/examples/quickstart/aio.config.json"
+node packages/daemon/dist/cli.js serve &
+```
+
+When it says `serving on …`, send a message and wait for the answer:
+
+<!-- quickstart expect="echo: hello" -->
+```sh
+node packages/daemon/dist/cli.js input --wait "hello"
+```
+
+It prints the input's id and `new_turn`, then `echo: hello`. If the input is rejected, `input --wait` prints why and exits 1. `node packages/daemon/dist/cli.js attach` talks to the same session interactively: type a line, `/help` lists the terminal's commands, and Ctrl-D leaves. Stop the daemon:
+
+<!-- quickstart -->
+```sh
+kill $!
+```
+
+CI runs this quick start as written, in a clean environment (`pnpm standalone:check`; see [Testing](docs/TESTING.md)).
+
+### A real agent
+
+Write your own `aio.config.json` with a real harness as the default, for example:
+
+```json
+{ "harnesses": { "claude": { "use": "claude-code" } }, "defaultHarness": "claude" }
+```
+
+- `{ "use": "claude-code" }` runs Claude Code. It needs the `claude` CLI on your `PATH` (or `"executable": "<path>"` in the entry) and its login.
+- `{ "use": "codex" }` runs Codex. It needs the `codex` CLI and its login.
+
+The daemon reads `--config <path>`, then `$AIO_CONFIG` (unset it if you exported it above), then `./aio.config.json`. With no config file at all it runs Claude Code with no channels. The [daemon's README](packages/daemon/README.md) covers the configuration, the CLI and the host protocol. [`packages/daemon/aio.config.example.json`](packages/daemon/aio.config.example.json) is a fuller example, but it does not run as is: its `lark-bot` channel needs `LARK_APP_ID` and `LARK_APP_SECRET`, and its `bridge` channel needs `python3` and a `cwd` that is relative to the file.
+
+### Tests
+
+```sh
 pnpm test                 # Unit tests; live tests are skipped by default
 ```
 
-For a full setup and end-to-end tests with real Claude Code, Codex, and Lark, see the [E2E guide](docs/E2E.md). The [documentation index](docs/README.md) covers the design and research. These detailed guides are currently in Chinese.
+The [E2E guide](docs/E2E.md) covers end-to-end tests with real Claude Code, Codex, and Lark, and the [documentation index](docs/README.md) covers the design and research. Both are currently in Chinese.
 
 ## License
 

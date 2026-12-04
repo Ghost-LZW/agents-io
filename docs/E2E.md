@@ -13,14 +13,18 @@ channels(lark-bot / mail / bridge…) ─▶ Ingress ─▶ Lane(每 session 一
 
 ## 0. 准备
 
+只想先看守护进程答一句话、不要任何账号：照 README 的 [Quick start](../README.md#quick-start-no-account-needed)（桩 agent，只要 Node.js）。本文大多数清单要登录过的 Claude Code / Codex 或飞书应用；不要外部账号的是 §1.5。没有 pnpm 时见 README 的 Getting started（corepack）。
+
 ```sh
 pnpm install && pnpm build
-cp packages/daemon/aio.config.example.json aio.config.json   # 已 gitignore
-alias aio="node $PWD/packages/daemon/dist/cli.js"        # examples/dev-gateway 的 aio-dev 是同一个 CLI
+cp packages/daemon/aio.config.example.json aio.config.json   # 已 gitignore；拷过来要先改，见下面第一条
+alias aio="node $PWD/packages/daemon/dist/cli.js"        # 交互 shell 用；脚本里直接写 node <克隆目录>/packages/daemon/dist/cli.js。examples/dev-gateway 的 aio-dev 是同一个 CLI
 alias aio-e2e="node $PWD/packages/daemon-e2e/dist/cli.js"   # §1.1 的自动场景（原来的 aio e2e）
 ```
 
-- 配置文件：`--config <path>`、`$AIO_CONFIG` 或当前目录的 `aio.config.json`（不存在就全用默认值：claude-code + haiku、无通道）。相对路径按配置文件所在目录解析。
+- 示例配置不能原样跑：`lark-bot` 通道要 `LARK_APP_ID` / `LARK_APP_SECRET`（环境变量或 `.env.live`），没有飞书应用就删掉这一项，否则 `aio serve` 立刻退出；`bridge` 通道的 `cwd` 写的是 `../../channel/jsonl-bridge/examples`（相对 `packages/daemon/`），拷到仓库根之后改成 `channel/jsonl-bridge/examples`，它还要 `python3`，不用就删掉。默认 harness `claude` 要 `claude` CLI 在 PATH 上并已登录（或在实例上写 `executable`）。
+- 配置文件：`--config <path>`、`$AIO_CONFIG` 或当前目录的 `aio.config.json`（不存在就全用默认值：claude-code + haiku、无通道；机器上没有 `claude` 时 `aio serve` 照样起来，但每条输入都被拒，`start_failed`）。相对路径按配置文件所在目录解析。
+- 看会话里发生了什么用 `aio attach [--session <key>] [--from 0] [-v]`：每轮开头一行 `── turn … started (…) <harness>/<model> <profile>`，输入的去向（`· input … new_turn` / `observe_only` / `rejected: …`）、审批的处理（`· request … (by …)`）各一行，`-v` 再加上 headline、`native` 等细节。`aio tail` 是宿主入站队列（要 `--consumer`），看不到会话事件。
 - 密钥只放环境变量或 `.env.live`（KEY=VALUE，已 gitignore）。查找顺序：`--env-file`、配置文件同目录、从当前目录向上最近的一个。自动找到的文件必须属于当前用户、别人不可写（否则报错，`chmod 600`），且所在目录不是所有人可写（`/tmp` 这类目录里的 `.env.live` 会被跳过：别的用户能放一个进去给自己加主人身份）；`--env-file` 指定的文件按原样使用。进程环境变量优先于文件。通道配置里的字符串 `"env:NAME"` 会替换成该变量。
 - 会出现在子进程命令行上的设置（`ps` 对本机其他用户可见）不会拿到密钥本身：claude 的 `mcpServers` 里 `"env:NAME"` 写成 `${NAME}`、值放进子进程环境（CLI 自己展开）；内联 `settings` 只允许在 `settings.env` 里用 `"env:"`（移到子进程环境）；codex 的 `config` 里 `"env:"` 会改写成 Codex 按变量名取值的设置（`http_headers.H` → `env_http_headers.H`，`bearer_token` → `bearer_token_env_var`，`experimental_bearer_token` → `env_key`，`mcp_servers.<id>.env.VAR` → `env_vars`），其他位置的 `"env:"` 是配置错误。
 - 会话日志（log.sqlite 及 -wal/-shm）是 0600，网关新建的数据目录是 0700；已有的宽松文件会被收紧，已有目录不会被 chmod，只在日志里警告。本地 socket 的目录若是已有目录，必须已属于当前用户且为 0700，否则拒绝启动；socket 路径上已有的非 socket 文件绝不删除。
@@ -94,12 +98,14 @@ alias aio-e2e="node $PWD/packages/daemon-e2e/dist/cli.js"   # §1.1 的自动场
 - 预设名的规则同实例名，`default` 保留。配置里删掉某个会话正在用的预设后，这个会话回到 agent 自己的设置（`/preset` 会说明）。
 - 预设由内建功能模块 `presets` 提供（core-slimming，2026-11-25；`packages/daemon/src/presets.ts`），打包的 `aio` 里总是开着，上面的写法与行为都不变；不带这个模块的嵌入方没有预设，配置写了 `agents.<n>.preset` 加载即失败（`no registered module provides presets`）。
 
-## Tier 1：本地（不需要任何外部账号）
+## Tier 1：本地（不需要通道账号）
 
 ### 1.1 自动场景
 
+要真实的 harness：登录过的 Claude Code（默认）或 Codex，或者网关的 key（示例配置的 `claude-gateway`）；不要通道账号。完全不要账号的是 §1.5。默认 harness 起不来（比如没装 `claude`）时打印原因、不打印堆栈，退出码 2。
+
 ```sh
-pnpm e2e                                   # 根目录：build 后跑 claude-code
+AIO_CONFIG=$PWD/aio.config.json pnpm e2e   # 根目录：build 后跑默认实例；pnpm e2e 在 packages/daemon-e2e 里运行，所以根目录的配置要用 $AIO_CONFIG 指过去
 pnpm e2e --harness codex                   # 实例名，或种类名（取该种类的第一个实例）
 aio-e2e --harness claude-gateway --only a
 aio-e2e --only a,d --verbose           # 只跑某几个；--verbose 打印过程
@@ -150,8 +156,8 @@ aio run --agent executor --profile nope -- x                            # bad_ov
 aio run --agent executor --input-id try-in-2 --correlation job-7 -- x && aio explain try-in-2   # explain 带 run: { runId, correlation: "job-7" }
 aio send --route '{"channel":"lark-bot","account":"default","conversationId":"oc_…"}' --operation-id op-1 --text hi
 aio bindings put --file table.json && aio bindings get
-aio tail --consumer xwo --once     # 命中 on: host 规则的输入，一行一条 JSON（带 cursor）
-aio ack --consumer xwo <cursor>
+aio tail --consumer myhost --once     # 命中 on: host 规则的输入，一行一条 JSON（带 cursor）
+aio ack --consumer myhost <cursor>
 aio explain <inputId>; aio verify channel:lark-bot/<message id>
 ```
 
@@ -207,7 +213,7 @@ attach 里直接输入文字就是 queue 输入；`/steer <text>`、`/interrupt 
 - [ ] Codex `requestUserInput` / Claude Code `AskUserQuestion`：提问时出现独立表单卡片；填写并提交后，同一轮继续运行。让非指定人员提交应无效；无表单通道用提示里的 `/answer <问题代码> <答案>`。
 - [ ] `/interrupt` 后卡片 finalize 为 `Interrupted`。
 - [ ] Ctrl-C 停 serve 再启动：之前的 session 用 `session.bound` 里的原生 id 续接（claude `--resume` / codex `thread/resume`）。
-- [ ] 表情回应（INVARIANTS RT-2；先在开放平台订阅 `im.message.reaction.created_v1` / `deleted_v1`，开 `im:message.reactions:read`、`im:chat:readonly` 并发布）：对机器人的一条回答点 👍 → 不开轮、卡片不动；`aio tail main` 里有一条 `input.admitted observe_only`，内容 `[event reaction] {"emoji":"THUMBSUP","action":"added",…}`；再私聊一句，这一轮的输入里它排在前面（context）。取消 👍 → 又一条 `"action":"removed"`。对自己发的消息点表情、机器人自己的确认表情（`ack`）都不出现。重启 serve 后对重启前的回答点表情：仍然交出（`im.v1.chat.get` 认出私聊）。群里对机器人在群里的回答点表情：进那个群的会话，同样只记录。
+- [ ] 表情回应（INVARIANTS RT-2；先在开放平台订阅 `im.message.reaction.created_v1` / `deleted_v1`，开 `im:message.reactions:read`、`im:chat:readonly` 并发布）：对机器人的一条回答点 👍 → 不开轮、卡片不动；`aio attach --session <那个会话> -v`（§0）里有一行 `· input … observe_only`，这条输入的内容是 `[event reaction] {"emoji":"THUMBSUP","action":"added",…}`；再私聊一句，这一轮的输入里它排在前面（context）。取消 👍 → 又一条 `"action":"removed"`。对自己发的消息点表情、机器人自己的确认表情（`ack`）都不出现。重启 serve 后对重启前的回答点表情：仍然交出（`im.v1.chat.get` 认出私聊）。群里对机器人在群里的回答点表情：进那个群的会话，同样只记录。
 - [ ] 两个机器人（同一守护进程，决定 8；`policy.selfAccounts` 里**不写**对方）进同一个群，主人 @ 机器人 a 说一句：先核实飞书是否把 a 的回复卡片推给 b（b 的 `lark-bot:b:<群>` 会话日志里有没有那条 `input.admitted`）。推的话，那条输入应是 `self`、主体 `agent:<agent>`、`aio explain <它的 inputId>` 里 `cause.basis: "recovered"`、`hop: 1`；`aio explain --chain <它>` 走回主人那条消息（`end: "root"`）；b 不开轮（agent-messaging，INVARIANTS ID-8）。不推的话，在 ROADMAP §4"被外部条件挡住"记下结论。
 
 ### 1.4 手动：每会话 launch（决定 7，多租户）
@@ -230,11 +236,21 @@ attach 里直接输入文字就是 queue 输入；`/steer <text>`、`/interrupt 
 
 自动测试（`harness/jsonl-bridge/test/`、`packages/daemon/test/harness-bridge.test.ts`；Python 例子在 e2e 层）用的是假程序；下面在真的守护进程上核对一遍，不需要外部账号。
 
-1. 配置一个 bridge 实例并设为默认：`"harnesses": { "py": { "use": "bridge", "command": "python3", "args": ["<仓库>/harness/jsonl-bridge/examples/echo_harness.py"] } }, "defaultHarness": "py"`，`aio serve`。
+不想装 Python：README 的 Quick start 是同一回事，程序换成 Node 写的 `examples/quickstart/stub-agent.mjs`（`"command": "node"`），下面的第 1、2、4 步照样适用（它没声明 `compact`）。
+
+1. 在克隆目录里写一份配置并启动（`$PWD` 由 shell 展开成绝对路径）：
+   ```sh
+   cat > aio.config.json <<EOF
+   { "harnesses": { "py": { "use": "bridge", "command": "python3",
+       "args": ["$PWD/harness/jsonl-bridge/examples/echo_harness.py"] } },
+     "defaultHarness": "py" }
+   EOF
+   aio serve
+   ```
    - [ ] 启动日志里没有错误；`ps` 里有 `echo_harness.py` 进程（启动时就拉起，问它声明什么）。
-2. `aio attach`，说一句 hello。
-   - [ ] 回答 `echo: hello`；`aio tail` 的 `turn.started` 里 `harness` 是 `py`。
-3. 主人在对话里发 `/plan on`、`/compact`。
+2. `aio attach`，说一句 hello（或者 `aio input --wait hello`）。
+   - [ ] 回答 `echo: hello`；`aio attach` 里这一轮开头那行 `── turn … started (…) py/…` 的 harness 是 `py`。
+3. 主人从一个通道发 `/plan on`、`/compact`（聊天命令只认通道上的主人，即 `policy.owners` 里的人，例如飞书私聊）。本地端不走聊天命令：`aio attach` 自己答 `unknown command /plan (try /help)`；`//plan on` 或 `aio input "/plan on"` 当普通文字交给 harness，回答 `echo: /plan on`；`aio input "/compact"` 直接交给 harness，回答 `compacted`，没有下面那句。
    - [ ] `/plan on` 答 `/plan is available only on Codex (this session runs bridge).`（例子没声明 Plan 模式）；`/compact` 答 `Compacting (queued behind anything running).`，随后一轮的回答是 `compacted`（例子声明了 `compact: { command: "/compact" }`）。
 4. Ctrl-C 停 serve。
    - [ ] `echo_harness.py` 进程退出（例子没有 `detach`：先关会话，再 `shutdown`）。
@@ -257,12 +273,12 @@ export AIO_ACP_COMMAND=/tmp/acp-agents/node_modules/.bin/claude-agent-acp CLAUDE
    - [ ] 一致性套件在真实 agent 上全部通过（一轮、steer 答 `unsupported`、`session/cancel` 后这一轮 `interrupted`、`close` 结束事件流、事件流合规，#HC-1）。
    - [ ] 第二条：同一会话在新的 agent 进程上经 `session/load` 续上，第二轮答得出第一轮让它记住的词（#RS-1），重放的历史不在事件流里。
 2. 在真的守护进程上：配置 `"harnesses": { "acp": { "use": "acp", "command": "<上面的 claude-agent-acp>", "env": { "CLAUDE_CONFIG_DIR": "/tmp/acp-claude-config", "ANTHROPIC_BASE_URL": "…", "ANTHROPIC_AUTH_TOKEN": "env:MODEL_GATEWAY_KEY", "ANTHROPIC_MODEL": "…" }, "profiles": { "bypass": { "mode": "bypassPermissions" } } } }, "defaultHarness": "acp"`，`aio serve`，`aio attach`。
-   - [ ] 说一句 hello：有回答；`aio tail` 的 `turn.started` 里 `harness` 是 `acp`；`ps` 里有 `claude-agent-acp`（第一次用到时才拉起）。
+   - [ ] 说一句 hello：有回答；`aio attach` 里这一轮开头那行 `── turn … started (…) acp/…` 的 harness 是 `acp`；`ps` 里有 `claude-agent-acp`（第一次用到时才拉起）。
    - [ ] 第一轮之后主人发 `/plan on`：答 `Plan mode on from the next turn.`（会话的 `availableModes` 里有 `plan`，第一个会话打开之后才可用），下一轮 agent 只做计划、不改文件；`/compact` 答 `Compacting (queued behind anything running).`（agent 公布了 `compact` 命令），随后一轮的输入是 `/compact`。
    - [ ] 非主人（restricted，没配 `mode`：agent 打开时在 `auto`，这一轮之前 `session/set_mode` 到 `default`）让它跑一条命令：卡片上出现审批（Allow once / Deny），允许后命令执行。
-   - [ ] 让它跑一条长命令（`sleep 30` 之后再回答）时主人发 `/stop`，随即再发一句别的：第一轮记 `interrupted`，第二轮的回答只有它自己的内容（#LN-2、#DL-3）。agent 15 s 内没停时，第一轮是 `cancel_timeout`，`aio tail` 里第二轮之前它还流出的只是 `native`，第二轮等它回答，至多再 15 s，还不回答就有一条 `continuity` 提示（关掉会话再打开）。
+   - [ ] 让它跑一条长命令（`sleep 30` 之后再回答）时主人发 `/stop`，随即再发一句别的：第一轮记 `interrupted`，第二轮的回答只有它自己的内容（#LN-2、#DL-3）。agent 15 s 内没停时，第一轮是 `cancel_timeout`，`aio attach -v` 里第二轮之前它还流出的只是 `native`，第二轮等它回答，至多再 15 s，还不回答就有一条 `continuity` 提示（关掉会话再打开）。
    - [ ] 同样让它跑长命令、`/stop`，它 15 s 内没停（第一轮 `cancel_timeout`）之后，主人发 `/preset <用另一个 harness 的预设>`、说一句（切走：ACP 会话关闭），再发 `/preset default`（或等停放话题空闲关闭，`topics.parkedIdleMs`），再说一句：这一轮的回答只有它自己的内容；agent 那时还没回答旧的 prompt 时，续接等它至多 15 s，还不回答就开新会话、有一条 `continuity` 提示（#LN-2、#DL-3）。
-   - [ ] Ctrl-C 停 serve：`claude-agent-acp` 进程退出；再 `aio serve` 后发一条，回答接得上前面的对话（`session/load`），`aio tail` 里没有重放的旧消息。
+   - [ ] Ctrl-C 停 serve：`claude-agent-acp` 进程退出；再 `aio serve` 后发一条，回答接得上前面的对话（`session/load`），`aio attach -v` 里没有重放的旧消息。
 3. 重新录 transcript（适配器写出的帧有意变了时；同样要真模型）：`node --experimental-transform-types --disable-warning=ExperimentalWarning --import ./scripts/source-loader.mjs harness/acp/scripts/record-transcripts.ts`，写进 `packages/testkit/conformance/transcripts/acp/`，再跑 `harness/acp/test/transcripts.test.ts`。2026-11-25 的录制：claude-agent-acp 0.110.1、模型 `gpt-6-sol`（模型网关的 Gemini Flash 当时答 503）。
 
 ### 1.7 手动：会话作为 ACP agent（`aio acp`：t3code、Zed）与 AG-UI 事件流
@@ -274,13 +290,13 @@ export AIO_ACP_COMMAND=/tmp/acp-agents/node_modules/.bin/claude-agent-acp CLAUDE
    - [ ] 命令行自检：`aio acp --client t3 --token-file <上面的文件> --socket <socket>` 不退出（等 stdin）；Ctrl-D 退出码 0。令牌文件换成别的客户端的：退出码 77，stderr `refused: unauthorized`。
 2. **t3code**：在它的设置里加一个通用 ACP agent（provider 的命令 `aio`，参数 `acp --client t3 --token-file <路径> --socket <socket>`），开一个新线程，说一句 hello。
    - [ ] 回答流式出现；`aio sessions` 多了 `acp-server:t3:<uuid>`；`aio explain <那条输入的 id>` 是 `bindingId: acp-server:t3`、主体 `external:t3`（不是人）。
-   - [ ] 让它改一个文件：t3code 里出现权限对话框（Allow once / Allow for this session / Deny），允许后改了；`aio tail` 里 `request.resolved` 的 `by` 是 `{ kind: human, id: external:t3 }`，没有 `via`。
+   - [ ] 让它改一个文件：t3code 里出现权限对话框（Allow once / Allow for this session / Deny），允许后改了；`aio attach` 里 `· request … (by …)` 那行的 `by` 是 `{ kind: human, id: external:t3 }`，没有 `via`。
    - [ ] 一个长回答进行中按 t3code 的停止：这一轮 `interrupted`，t3code 显示已取消。
    - [ ] 关掉 t3code 再打开、回到这个线程（它用 `session/load`）：之前的对话重放出来，之前答过的权限对话框不再弹出，接着说一句，回答接得上。
 3. **Zed**：`settings.json` 的 `agent_servers` 加 `"agents-io": { "command": "aio", "args": ["acp", "--client", "zed", "--token-file", "<路径>", "--socket", "<socket>"] }`，在 Agent 面板里新开一个 agents-io 线程。
    - [ ] 一轮能完成；Zed 的历史里能看到客户端可读的会话（`session/list`），打开主人在飞书里的那个会话（`read` scope）能看到它的历史，飞书里接着说的话、agent 的回答实时出现在 Zed 里（用户消息前面带 `[<主体>]`）。
    - [ ] zed 没有 `approvals`：让它跑要审批的命令时 Zed 里不弹权限框，那个请求显示为失败的工具调用（缺省策略拒绝 peer 的 restricted 轮次里的审批）。
-   - [ ] 编辑器支持表单（ACP 的 `elicitation` 能力）时：在 zed 自己开的线程里让 agent 问一个问题（Claude Code 的 AskUserQuestion），没有 `approvals` 也弹出表单（缺省策略把提问交给这一轮的人，即客户端自己），答了这一轮接着跑；`aio tail` 里 `request.resolved` 的 `by` 是 `{ kind: human, id: external:zed }`。
+   - [ ] 编辑器支持表单（ACP 的 `elicitation` 能力）时：在 zed 自己开的线程里让 agent 问一个问题（Claude Code 的 AskUserQuestion），没有 `approvals` 也弹出表单（缺省策略把提问交给这一轮的人，即客户端自己），答了这一轮接着跑；`aio attach` 里 `· request … (by …)` 那行的 `by` 是 `{ kind: human, id: external:zed }`。
 4. **AG-UI**：配置 `"agUi": { "listen": "127.0.0.1:7466", "clients": { "web": { "tokenFile": "agui/web.token", "scopes": [], "agent": "dev" } } }`，重启。
    - [ ] `curl -N -H "Authorization: Bearer $(cat <路径>)" -H 'content-type: application/json' -d '{"threadId":"t1","runId":"r1","messages":[{"id":"m1","role":"user","content":"hello"}],"tools":[],"context":[]}' http://127.0.0.1:7466/ag-ui` 依次看到 `RUN_STARTED`、`STATE_SNAPSHOT`、`TEXT_MESSAGE_*`、`RUN_FINISHED`；不带令牌 401，`-H 'Origin: http://evil.example'` 403。
    - [ ] 有 CopilotKit 一类的界面时：它的运行时用 `HttpAgent` 指到这个 URL（带 `Authorization` 头），对话能完成，工具调用显示为已完成的调用。

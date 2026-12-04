@@ -1,0 +1,8 @@
+{
+  "dataDir": "~/.agents-io/quickstart",
+  "defaultHarness": "stub",
+  "harnesses": {
+    "stub": { "use": "bridge", "command": "node", "args": ["stub-agent.mjs"], "cwd": "." }
+  },
+  "console": { "port": 0 }
+}

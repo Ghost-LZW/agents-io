@@ -44,6 +44,8 @@
 - `pnpm boundaries:check`：核心文件新增了不该有的包引用（`import:<包>`），或多了具体模块的名字（`vendor`：标识符里带 lark / codex / claude 等词，字符串等于模块 id）；包的 `package.json` 依赖了不该依赖的工作区包（`dep:<包>`：生产依赖不在它的许可列表里，或者组合根之外的核心包在任何依赖里写了模块包，没有 import 也算）。分类在 `scripts/boundaries.json`，已知违例在 `scripts/boundaries.baseline.json`。计数高于基线就报错，退出码 1。守卫自己的测试是 `packages/kernel/test/boundaries.local.test.ts`（`--root` 指向临时的工作区）。
 - 基线只降不升：修掉违例后跑 `node scripts/boundaries.mjs shrink` 把新计数写进基线。新违例不许加进基线，要在代码里修掉。`report` 按文件列出现有计数。
 
+`scripts/standalone-check.mjs` 守"agents-io 自己就能用"：不装、不配、不跑任何兄弟项目（CI 的 `standalone` 任务；`pnpm standalone:check` 两步都跑）。兄弟项目的名字不写进本仓库（其中有私有的）：由环境变量 `STANDALONE_SIBLINGS`（逗号分隔；CI 里是同名的仓库变量）给出，脚本里只存它们的 SHA-256，名单缺了、多了或写错都直接失败。`scan` 只读文本：核心源码、脚本、例子、清单、工作流和 README 里不许 import、运行兄弟项目的程序、读它的环境变量或配置，连提到也不行；有正当理由的提及写进 `scripts/standalone-allowlist.json`（带理由，匹配不到任何行的条目也报错）。`quickstart` 照 README 的"Quick start"原样跑一遍：工作树复制到临时目录、全新的 HOME、最小的环境变量，PATH 最前面是以兄弟项目程序命名的绊线（被调用就记一笔并退出 97），依次执行 `<!-- quickstart … -->` 标记后的 sh 代码块（安装、构建、带桩 agent 起守护进程、`aio input --wait` 等到 `echo: hello`、停掉），任一块失败、回答没出现、守护进程没停或绊线被碰都失败。它要完整的安装与构建，本机只跑 `scan`；改了 README 的快速上手就让 CI 跑。中文 README 的标记块必须与英文的一字不差（`scan` 检查）。
+
 ## 给改 agents-io 的人和 agent 的规则
 
 1. 改之前：`pnpm invariants:affected <要改的文件>`，读命中的那几节 INVARIANTS。

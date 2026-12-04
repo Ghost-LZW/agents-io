@@ -1,11 +1,12 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import type { FakeTurnScript } from '@agents-io/testkit';
 import { faultRequest, parseCli, parseEnvPairs, replayRequest, runRequest, socketOf } from '../src/cli.js';
 import { ConfigError, configTable } from '@agents-io/kernel';
 import { resolveConfig } from '../src/defaults.js';
 import { cli } from './cli-helpers.js';
-import { tmp } from './helpers.js';
+import { daemon, tmp } from './helpers.js';
 
 const ctx = (dir: string) => ({ env: {}, baseDir: dir, cwd: dir });
 
@@ -108,5 +109,27 @@ describe('aio replay / aio fault (test hooks)', () => {
     expect(() => faultRequest(parseCli(['fault', 'drop-response', '--channel', 'lark-bot']))).toThrow(ConfigError);
     expect(() => faultRequest(parseCli(['fault', 'nope']))).toThrow(ConfigError);
     expect(() => parseCli(['fault', 'drop-response', '--channel', 'x', '--next', '-1'])).toThrow(ConfigError);
+  });
+});
+
+describe('aio input --wait', () => {
+  const echo: FakeTurnScript = async (t) => {
+    const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+    t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
+  };
+
+  it('prints the answer and exits 0 when the turn completes', async () => {
+    const w = await daemon({ script: echo });
+    const r = await cli(['input', '--socket', w.config.socketPath, '--wait', 'hello']);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/new_turn\n/);
+    expect(r.out).toContain('echo: hello\n');
+  });
+
+  it('an input that never starts a turn (input.rejected) ends the wait with exit 1 and the reason, not a hang', async () => {
+    const w = await daemon({ script: echo, policy: { plan: async () => Promise.reject(new Error('no harness here')) } });
+    const r = await cli(['input', '--socket', w.config.socketPath, '--wait', '--timeout', '20s', 'hello']);
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/rejected: start_failed: .*no harness here/);
   });
 });

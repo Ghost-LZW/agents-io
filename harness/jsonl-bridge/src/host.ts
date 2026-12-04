@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   BLOB_GET_MAX_BYTES,
   HARNESS_ADAPTER_FRAME_TYPES,
@@ -296,6 +297,8 @@ class HarnessBridge implements BridgedHarness {
     await new Promise<void>((resolve, reject) => {
       child.once('spawn', resolve);
       child.once('error', (err) => {
+        // spawn reports a missing cwd as the command's ENOENT: say which one it is.
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT' && o.cwd !== undefined && !existsSync(o.cwd)) err.message += ` (its cwd ${o.cwd} does not exist; a relative cwd is resolved against the config file's directory)`;
         reject(err);
         // `close` may never fire when spawn itself failed.
         child.emit('close', null, 'spawn_error');
