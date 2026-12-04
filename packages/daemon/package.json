@@ -35,13 +35,13 @@
     "@agents-io/protocol": "workspace:*",
     "@agents-io/session": "workspace:*",
     "@sinclair/typebox": "^0.34.0",
-    "ws": "^8.22.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@ag-ui/client": "^1.0.5",
     "@agents-io/testkit": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.1",
-    "@types/ws": "^8.18.2"
+    "@types/ws": "^8.18.2",
+    "ws": "^8.22.0"
   }
 }

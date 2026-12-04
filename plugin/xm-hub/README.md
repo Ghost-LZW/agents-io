@@ -1,23 +1,37 @@
-# xm hub provider (`xmHub`)
+# xm hub provider (`@agents-io/plugin-xm-hub`)
 
-`xmHubModule` is a built-in feature module of `@agents-io/daemon`, off by default. With it, this
-daemon's sessions are a **provider** of an [xm](https://github.com/Ghost-LZW/xm) hub: xm's clients (a
-browser, a phone) list the sessions, read them as they are written, send messages, stop a turn and
-answer approvals, all through the hub.
+A **plugin** for the agents-io daemon. With it, the daemon's sessions are a **provider** of an
+[xm](https://github.com/Ghost-LZW/xm) hub: xm's clients (a browser, a phone) list the sessions, read
+them as they are written, send messages, stop a turn and answer approvals, all through the hub.
+
+It is not part of the daemon. agents-io transports and delivers what goes into and comes out of an
+agent; what one frontend needs lives outside it. This package is a feature module
+(`ModuleManifest`, `@agents-io/protocol`) that the daemon loads **only** when its config file names
+it in a `modules` entry, exactly as it loads a module from outside this repository. A daemon
+without that entry has no xm hub provider: no module, no config key, no feature, nothing dialing.
+The package imports nothing of the daemon; everything it does goes through the public module
+contract (`KernelContext`).
 
 xm is a thin shell: its hub only relays frames, and keeps no chat. The daemon stays what holds the
-sessions; the module is an adapter between the daemon's session log and the provider side of xm's
+sessions; the plugin is an adapter between the daemon's session log and the provider side of xm's
 protocol.
 
 ```text
 xm client ──▶ xm hub ◀── (outbound WebSocket) ── aio daemon ── session log ── Claude Code / Codex
-            relays only                          module xm-hub
+            relays only                          plugin xm-hub
 ```
 
 The daemon **dials out** to the hub's `/ws`. Nothing listens on the daemon's side, so the machine it
 runs on needs no inbound port: only the hub has to be reachable from it.
 
-## 1. Enable
+## 1. Build and enable
+
+Build the package (in this repository `pnpm build` builds it with everything else; the output is
+`plugin/xm-hub/dist/`):
+
+```sh
+pnpm build
+```
 
 On the hub, make a provider token (its name is how clients address this daemon):
 
@@ -32,50 +46,68 @@ in the config file:
 XM_HUB_TOKEN=<the key>
 ```
 
-Then add the section to `aio.config.json`:
+Then name the package in the daemon's `aio.config.json`, with its settings as the entry's `config`
+(a full file: `examples/xm-hub/aio.config.example.json`):
 
 ```jsonc
-"xmHub": {
-  "url": "https://<hub address>",       // http(s):// or ws(s)://, with or without /ws; or "env:NAME"
-  "token": "env:XM_HUB_TOKEN",          // always an env reference; a literal fails the config
-  "scopes": ["read", "input:*"],        // what the hub's clients may do (see below)
-  "agent": "dev",                       // optional: session.create opens sessions with this agent
-  "approvals": true,                    // optional: ask the hub's clients the approvals of the turns they start
-  "personTyping": true                  // optional: every message from the hub is a person typing (loop guard)
-}
+"modules": [
+  {
+    "use": "module",
+    "module": "<path to>/plugin/xm-hub",    // the package directory (its exports["."]), a file, or a package name;
+                                            // a relative path is relative to the config file
+    "config": {
+      "url": "https://<hub address>",       // http(s):// or ws(s)://, with or without /ws; or "env:NAME"
+      "token": "env:XM_HUB_TOKEN",          // always an env reference; a literal fails the config
+      "scopes": ["read", "input:*"],        // what the hub's clients may do (see below)
+      "agent": "dev",                       // optional: session.create opens sessions with this agent
+      "approvals": true,                    // optional: ask the hub's clients the approvals of the turns they start
+      "personTyping": true                  // optional: every message from the hub is a person typing (loop guard)
+    }
+  }
+]
 ```
 
-The config change takes effect at the next start. `GET /api/status` shows the module's
-`{ url, connected, name, subscriptions }`; the feature `xm-hub` is listed while it is connected.
+`aio serve` imports the package before it resolves the config, checks `config` against the
+plugin's schema (an unknown key is a config error, named `modules[<i>].config…`) and registers the
+module after the daemon's own, origin `module`. `"enabled": false` in `config` keeps the entry and
+turns the module off. A change takes effect at the next start. `GET /api/status` lists the module
+(`{ id: "xm-hub", origin: "module", enabled }`) with its `{ url, connected, name, subscriptions }`;
+the feature `xm-hub` is advertised while it is connected.
+
+The package exports the manifest as `manifest` and as the default export, which is what a `modules`
+entry looks for; no `export` key is needed.
 
 | Key | Meaning |
 | --- | --- |
 | `url` | The hub's address. A hub that is not on this machine must be reached over TLS (`https://` / `wss://`): the token travels in the first request. No credentials, query or fragment in it. |
-| `token` | `env:NAME`. The value is sent as `Authorization: Bearer`, and appears in no log line, status or error. It must not be the daemon's host token. |
+| `token` | `env:NAME`; a literal is refused. The variable holds at least 16 characters. The value is sent as `Authorization: Bearer`, and appears in no log line, status or error. It must not be the daemon's host token. |
 | `scopes` | `read` (every session), `read:<pattern>`, `input:<pattern>`; `*` matches any run of characters. No scope, no access. Sessions created from the hub are always readable and writable. |
-| `principal`, `labels` | The principal everything from the hub is stamped with (default `external:xm-hub`). Always `external:…`; never an owner, never the `owner` label. |
+| `principal`, `labels` | The principal everything from the hub is stamped with (default `external:xm-hub`), and extra labels for it (`external` is always there). Always `external:…`; never an owner, never the `owner` label. |
 | `agent` | An agent of the deployment. With it, `session.create` opens a session `xm-hub:hub:<id>`; without it the hub's clients create none. |
 | `approvals` | Default `false`: the policy decides, which denies the tools of a restricted turn nobody of the deployment started. `true`: the approvals of turns started from the hub alone are asked of the hub's clients. |
 | `personTyping` | Default `false`: messages from the hub count against the loop guard's same-pair limit like any outside agent's (`policy.loopGuard.pair`: 10 turns in 15 minutes by default). `true`: they are not counted. |
 | `limits` | `maxTextChars` (16000), `inputsPerMinute` (30, all hub clients together, `session.create` included), `replayMaxEvents` (500; keep it well under 1024, see section 5), `maxSubscriptions` (256). |
 | `reconnect` | `minMs` (1000), `maxMs` (30000): the wait before dialing again, doubling from one to the other. |
+| `enabled` | The daemon's own key for every module's settings: `false` turns the module off. |
 
 ## 2. Who the hub's clients are to the daemon
 
 The hub checks its clients' tokens and tells a provider only a connection id. The daemon cannot tell
 the people behind the hub apart, so **everyone who holds a client token of that hub acts as the same
-principal**, the one in this section. The rules are those of the other north endpoints (the ACP
-server, the AG-UI endpoint; `packages/daemon/src/peers.ts`):
+principal**, the one in the settings. The rules are those of the daemon's own north endpoints (the
+ACP server, the AG-UI endpoint), kept in `src/peer.ts`; the kernel holds the same line whatever a
+module says (it takes an input or a command from a module only as a peer that carries no `owner`
+label and is none of the owners):
 
-- An input is stamped by the daemon: `kind: "peer"`, the section's principal, evidence
-  `device_only`, `via: "xm-hub:hub"`, `adapter: "xm-hub"`. Never a person, never the owner
-  (INVARIANTS ID-10). A host that declared the `external` callout decides every input
-  (`args.endpoint: "xm-hub"`, `args.client: "hub"`).
+- An input is stamped: `kind: "peer"`, the settings' principal, evidence `device_only`,
+  `via: "xm-hub:hub"`, `adapter: "xm-hub"`. Never a person, never the owner (INVARIANTS ID-10). A
+  host that declared the `external` callout decides every input (`args.endpoint: "xm-hub"`, the
+  module's own id, which is the only one the kernel lets it give; `args.client: "hub"`).
 - Reading and writing are bounded by `scopes` (CF-10). A session outside them is not listed, and
   asking for it answers the same `not_found` as a session that does not exist.
 - `session.interrupt` stops a turn the hub started. A turn someone else started (the owner in a
   chat channel) answers `forbidden` (CT-1).
-- `session.resolve` answers a request only when its resolver names the section's principal
+- `session.resolve` answers a request only when its resolver names the settings' principal
   (RQ-1); with `approvals: true` that is every approval of a turn started from the hub alone. A
   request asked of someone else is still shown, with no decision to choose (`allowedDecisions: []`),
   and an answer to it is refused `not_eligible`.
@@ -87,7 +119,7 @@ Give out the hub's client tokens with that in mind, and keep `scopes` as narrow 
 The xm session event `{ session, seq, ts, turnId?, body }` mirrors agents-io's `SessionEvent`:
 `session` is the session key, `seq` the session log's (a passing event such as `text.delta` carries
 the seq of the durable event before it), and most bodies pass through. What is left out
-(`packages/daemon/src/xm-hub-projection.ts`):
+(`src/projection.ts`):
 
 - Events that are not for participants: `internal` and `operators` visibility, `debug` level. An
   approval asked of a person is shown whatever its visibility, unless it is `internal`.
@@ -103,7 +135,8 @@ the seq of the durable event before it), and most bodies pass through. What is l
   `request.resolved` (the decision's kind; a question's answers unless the question is secret),
   `notice`, `model.fallback`.
 - A turn whose answer waits for a host's exit check (U20, INVARIANTS DL-7) reaches the hub only once
-  it is past the check; a held one never does (`packages/daemon/src/external-view.ts`).
+  it is past the check; a held one never does. The plugin reads every session through the kernel's
+  gate for a reader outside the daemon (`KernelContext.subscribeExternal`), never the raw log.
 
 A message sent from the hub keeps the client's own `inputId` in `input.admitted`, `turn.started`
 and `input.rejected`, so a client matches the message it already shows. In the session log the id
@@ -151,12 +184,39 @@ the session's lane, or the loop guard), `not_eligible`, `already_resolved`, `rat
   value risks a slow client being dropped by the hub while it opens a long chat (it subscribes
   again from what it has).
 
-## 6. Tests
+## 6. What the plugin uses of the daemon
 
-`packages/daemon/test/xm-hub.test.ts` drives the module against a stand-in hub
-(`xm-hub-helpers.ts`: an in-process WebSocket server speaking the hub's frames) with the
-`FakeHarness` behind every session: the round trip, a retried input, approvals and questions,
-interrupt, replay from `fromSeq`, `gone`, scopes, limits, and what is never sent.
-`xm-hub.local.test.ts` covers the connection: reconnect and its backoff, a rejected token, a peer
-that never welcomes, a hub that stops answering or stops reading, a dial with no answer, and a
-frame over the hub's limit.
+Only `@agents-io/protocol` (types), through the `KernelContext` its `setup` is given:
+
+| Need | Contract |
+| --- | --- |
+| Settings, checked and resolved | `ModuleManifest.config` (`schema`, `resolve` with `ctx.where`, `substitute`, `valueAt`, `fail`) |
+| Sessions in scope, their agent | `sessions.list` / `known` / `agentOf` |
+| A session for a remote reader, past the host's exit check | `subscribeExternal` |
+| Open a session, queue an input, interrupt, resolve | `lanes.open` / `input` / `command`, as a peer origin |
+| The input's routing record (`aio explain`) | `router.record` |
+| The host's say on a write | `host.heldBy` / `answers` / `external` (`endpoint`: the module's id) |
+| Approvals asked of the hub's clients | `ModuleHooks.resolver` |
+| Announce the session list after a turn | `ModuleHooks.onTurnCompleted` |
+| Titles and the keys `session.create` gave out, across restarts | `records` |
+| Status, feature, log | `ModuleInstance.status` / `features`, `log` |
+
+Runtime dependencies besides that: `ws` and `@sinclair/typebox`.
+
+## 7. Tests
+
+```sh
+npx vitest run --project core --project local plugin/xm-hub     # no build needed
+npx vitest run --project e2e plugin/xm-hub                      # builds the package, then loads dist/ from a config file
+```
+
+`test/xm-hub.test.ts` loads the plugin the way a deployment does (a `modules` entry, the daemon's
+`importConfigModules`, `resolveConfig` and `Gateway.start`; `test/helpers.ts`) and drives it against
+a stand-in hub (`test/xm-hub-helpers.ts`: an in-process WebSocket server speaking the hub's frames)
+with the `FakeHarness` behind every session: that a daemon without the entry knows nothing of it,
+the settings, the round trip, a retried input, approvals and questions, interrupt, replay from
+`fromSeq`, scopes, limits, the host's `external` callout, and what is never sent.
+`test/xm-hub.local.test.ts` covers the connection: `gone`, reconnect and its backoff, a rejected
+token, a peer that never welcomes, a hub that stops answering or stops reading, a dial with no
+answer, and a frame over the hub's limit. `test/plugin.e2e.test.ts` builds the package and loads
+`dist/` from a config file on disk through `loadConfigModules`, `loadConfig` and `Gateway.start`.

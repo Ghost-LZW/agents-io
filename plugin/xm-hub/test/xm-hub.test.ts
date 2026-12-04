@@ -1,28 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import type { InputRecord, SessionEvent } from '@agents-io/protocol';
-import { resolveConfig } from '../src/defaults.js';
-import { toXmEvent } from '../src/xm-hub-projection.js';
-import { daemon, tmp, until } from './helpers.js';
+import { ConfigFile, builtinModules, resolveConfig } from '@agents-io/daemon';
+import { toXmEvent } from '../src/projection.js';
+import { daemon, rawConfig, resolved, tmp, until } from './helpers.js';
 import { A, B, TOKEN, admitted, chat, done, log, passing, settle, status, types, world } from './xm-hub-helpers.js';
 
 /*
- * The xm hub provider (module `xm-hub`, section `xmHub`): this daemon's sessions for the clients of
- * an xm hub. Driven against a stand-in hub (`xm-hub-helpers.ts`: the hub's `/ws` and frames, the test
- * in the place of its clients) and the FakeHarness behind every session.
+ * The xm hub provider (plugin `@agents-io/plugin-xm-hub`, module `xm-hub`): this daemon's sessions
+ * for the clients of an xm hub. Loaded as a deployment loads it, through a `modules` entry of the
+ * config (`helpers.ts`), and driven against a stand-in hub (`xm-hub-helpers.ts`: the hub's `/ws`
+ * and frames, the test in the place of its clients) with the FakeHarness behind every session.
  */
 
-const cfg = (xmHub: Record<string, unknown>, env: Record<string, string> = { XM_HUB_TOKEN: TOKEN }) =>
-  resolveConfig({ agents: { dev: { harness: 'claude-code' } }, policy: { owners: ['fake:alice'] }, xmHub }, { env, baseDir: tmp(), cwd: tmp() });
-const section = (o: Record<string, unknown> = {}) => ({ url: 'https://hub.example', token: 'env:XM_HUB_TOKEN', scopes: [], ...o });
+/** The config with the plugin's settings `plugin` in its `modules` entry, resolved as `aio serve` does. */
+const cfg = async (plugin: Record<string, unknown>, env: Record<string, string> = { XM_HUB_TOKEN: TOKEN }) => {
+  const dir = tmp();
+  return (await resolved(rawConfig(dir, { raw: { agents: { dev: { harness: 'claude-code' } } }, plugin }), { dir, env })).config;
+};
+const settings = (o: Record<string, unknown> = {}) => ({ url: 'https://hub.example', token: 'env:XM_HUB_TOKEN', scopes: [], ...o });
 
-describe('xm hub provider: off by default, the token is an env reference, TLS off this machine', () => {
-  it('is off without xmHub: nothing dials and hello does not advertise xm-hub; on, it dials the hub\'s /ws with its token in the Authorization header and the xm.v1 subprotocol, and says hello #SE-5', async () => {
+describe('xm hub provider: a plugin, the token is an env reference, TLS off this machine', () => {
+  it('a daemon whose config names no modules entry knows nothing of it: no module, no config key, no feature, nothing dials; with the entry it is a module of origin "module" that dials the hub\'s /ws with its token in the Authorization header and the xm.v1 subprotocol, and says hello #SE-5', async () => {
+    // Not one of the daemon's own modules, and no key of its config file.
+    expect(builtinModules.modules.map((m) => m.manifest.id)).not.toContain('xm-hub');
+    expect(Object.keys(ConfigFile.properties)).not.toContain('xmHub');
+    expect(() => resolveConfig({ xmHub: settings() }, { env: { XM_HUB_TOKEN: TOKEN }, baseDir: tmp(), cwd: tmp() })).toThrow(/xmHub/);
     const off = await daemon();
-    expect(off.gw.adminStatus().modules!.find((m) => m.id === 'xm-hub')).toEqual({ id: 'xm-hub', origin: 'builtin', enabled: false });
+    expect(off.gw.adminStatus().modules!.some((m) => m.id === 'xm-hub')).toBe(false);
+    expect(off.config.moduleEntries).toBeUndefined();
     const c = await off.client();
     expect((await c.hello({ token: off.gw.token, name: 'probe' })).features).not.toContain('xm-hub');
 
     const { w, hub, lines } = await world();
+    expect(w.config.moduleEntries).toHaveLength(1);
+    expect(w.gw.adminStatus().modules!.find((m) => m.id === 'xm-hub')).toMatchObject({ id: 'xm-hub', origin: 'module', enabled: true });
     expect(hub.dials).toEqual([{ authorization: `Bearer ${TOKEN}`, protocols: ['xm.v1'], path: '/ws', upgrade: true }]);
     expect(hub.hellos).toEqual([{ type: 'hello', v: 1 }]);
     expect(status(w)).toEqual({ url: `ws://127.0.0.1:${hub.port}/ws`, connected: true, name: 'aio', subscriptions: 0 });
@@ -32,30 +43,44 @@ describe('xm hub provider: off by default, the token is an env reference, TLS of
     expect(lines.join('\n')).not.toContain(TOKEN);
     expect(JSON.stringify(w.gw.adminStatus())).not.toContain(TOKEN);
     expect(lines.some((l) => l.includes('connected to the xm hub'))).toBe(true);
+
+    // The entry is there and switched off: the module is listed off, and nothing dials.
+    const dials = hub.dials.length;
+    const disabled = await daemon({ raw: { agents: { dev: { harness: 'claude-code' } } }, plugin: { ...settings({ url: hub.url }), enabled: false } });
+    expect(disabled.gw.adminStatus().modules!.find((m) => m.id === 'xm-hub')).toEqual({ id: 'xm-hub', origin: 'module', enabled: false });
+    await settle();
+    expect(hub.dials).toHaveLength(dials);
   });
 
-  it('the config: token only as env:NAME (never a literal), a hub off this machine only over TLS, no credentials in the URL, the principal always external:… and never an owner; errors name keys, never values #SE-5 #CF-10', () => {
-    const ok = cfg(section({ url: 'https://hub.example/base/', scopes: ['read', 'input:S*'] }));
+  it('the settings (the modules entry\'s config): token only as env:NAME (never a literal), a hub off this machine only over TLS, no credentials in the URL, the principal always external:… and never an owner, no key the plugin does not know; errors name keys, never values #SE-5 #CF-10', async () => {
+    const at = 'modules\\[0\\]\\.config';
+    const fails = (plugin: Record<string, unknown>, what: string, env?: Record<string, string>) => expect(cfg(plugin, env)).rejects.toThrow(new RegExp(what.replace('@', at)));
+    const ok = await cfg(settings({ url: 'https://hub.example/base/', scopes: ['read', 'input:S*'] }));
     const mod = ok.modules!.find((m) => m.id === 'xm-hub')!;
     expect(mod.enabled).toBe(true);
-    expect(mod.config).toMatchObject({ url: 'wss://hub.example/base/ws', approvals: false, personTyping: false, client: { name: 'hub', principal: { id: 'external:xm-hub', labels: ['external'] }, scopes: { read: ['*'], input: ['S*'] } } });
-    expect((cfg(section({ url: 'env:HUB', scopes: [] }), { XM_HUB_TOKEN: TOKEN, HUB: 'ws://[::1]:7480/ws' }).modules!.find((m) => m.id === 'xm-hub')!.config as { url: string }).url).toBe('ws://[::1]:7480/ws');
-    expect(() => cfg(section({ token: TOKEN }))).toThrow(/xmHub\.token must be "env:NAME"/);
-    expect(() => cfg(section(), {})).toThrow(/environment variable XM_HUB_TOKEN is not set/);
-    expect(() => cfg(section({ url: 'http://hub.example' }))).toThrow(/xmHub\.url: a hub that is not on this machine must be reached over TLS/);
-    expect(() => cfg(section({ url: 'https://someone:pw@hub.example' }))).toThrow(/xmHub\.url must carry no credentials/);
-    expect(() => cfg(section({ url: 'ftp://hub.example' }))).toThrow(/xmHub\.url must be an http\(s\):\/\/ or ws\(s\):\/\/ address/);
-    expect(() => cfg(section({ principal: 'fake:alice' }))).toThrow(/xmHub\.principal must be "external:<id>"/);
-    expect(() => cfg(section({ labels: ['owner'] }))).toThrow(/xmHub\.labels: an external client never carries the owner label/);
-    expect(() => cfg(section({ scopes: ['send:*'] }))).toThrow(/xmHub\.scopes\[0\]: "send:\*" is not a scope of this endpoint/);
-    expect(() => cfg(section({ agent: 'nobody' }))).toThrow(/xmHub\.agent: no agent "nobody" in agents/);
-    for (const bad of [() => cfg(section({ token: TOKEN })), () => cfg(section({ url: 'https://someone:pw@hub.example' }))]) {
-      try {
-        bad();
-      } catch (e) {
-        expect((e as Error).message).not.toContain(TOKEN);
-        expect((e as Error).message).not.toContain('someone:pw');
-      }
+    expect(mod.config).toMatchObject({ url: 'wss://hub.example/base/ws', approvals: false, personTyping: false, client: { principal: { id: 'external:xm-hub', labels: ['external'] }, scopes: { read: ['*'], input: ['S*'] } } });
+    expect(((await cfg(settings({ url: 'env:HUB', scopes: [] }), { XM_HUB_TOKEN: TOKEN, HUB: 'ws://[::1]:7480/ws' })).modules!.find((m) => m.id === 'xm-hub')!.config as { url: string }).url).toBe('ws://[::1]:7480/ws');
+    await fails(settings({ token: TOKEN }), '@\\.token must be "env:NAME"');
+    await fails(settings(), 'environment variable XM_HUB_TOKEN is not set', {});
+    await fails(settings(), '@\\.token: the variable XM_HUB_TOKEN must hold at least 16 characters', { XM_HUB_TOKEN: 'short' });
+    await fails(settings({ url: 'http://hub.example' }), '@\\.url: a hub that is not on this machine must be reached over TLS');
+    await fails(settings({ url: 'https://someone:pw@hub.example' }), '@\\.url must carry no credentials');
+    await fails(settings({ url: 'ftp://hub.example' }), '@\\.url must be an http\\(s\\):\\/\\/ or ws\\(s\\):\\/\\/ address');
+    await fails(settings({ principal: 'fake:alice' }), '@\\.principal must be "external:<id>"');
+    await fails(settings({ labels: ['owner'] }), '@\\.labels: an external client never carries the owner label');
+    await fails(settings({ scopes: ['send:*'] }), '@\\.scopes\\[0\\]: "send:\\*" is not a scope of this endpoint');
+    await fails(settings({ agent: 'nobody' }), '@\\.agent: no agent "nobody" in agents');
+    // The settings are closed: the daemon checks them against the plugin's schema.
+    await fails(settings({ tokenFile: './hub.token' }), 'invalid config: @');
+    await fails({ url: 'https://hub.example', token: 'env:XM_HUB_TOKEN' }, 'invalid config: @');
+    for (const bad of [settings({ token: TOKEN }), settings({ url: 'https://someone:pw@hub.example' })]) {
+      const e = await cfg(bad).then(
+        () => undefined,
+        (x: Error) => x,
+      );
+      expect(e).toBeInstanceOf(Error);
+      expect(e!.message).not.toContain(TOKEN);
+      expect(e!.message).not.toContain('someone:pw');
     }
   });
 });
@@ -277,7 +302,7 @@ describe('xm hub provider: who may read and write what', () => {
     expect((await hub.req(A, 'terminal.open', { pane: 'w1:p1' })).error).toMatchObject({ code: 'unknown_method' });
     expect((await hub.req(A, 'session.subscribe')).error).toMatchObject({ code: 'invalid' });
 
-    const none = await world({ xmHub: { agent: undefined, scopes: ['read:S*'] } });
+    const none = await world({ plugin: { agent: undefined, scopes: ['read:S*'] } });
     expect((await none.hub.req(A, 'session.create', {})).error).toMatchObject({ code: 'forbidden' });
   });
 
@@ -308,7 +333,7 @@ describe('xm hub provider: who may read and write what', () => {
   });
 
   it('limits: text longer than maxTextChars and more than inputsPerMinute inputs are refused, nothing queued #SE-5', async () => {
-    const { w, hub } = await world({ xmHub: { limits: { maxTextChars: 10, inputsPerMinute: 2 } } });
+    const { w, hub } = await world({ plugin: { limits: { maxTextChars: 10, inputsPerMinute: 2 } } });
     const session = await chat(hub);
     expect((await hub.req(A, 'session.input', { session, inputId: 'long', text: 'x'.repeat(11) })).error).toMatchObject({ code: 'invalid' });
     // session.create counted one; one input more, then no more this minute.
@@ -333,7 +358,7 @@ describe('xm hub provider: who may read and write what', () => {
     expect(log(counted.w, s1).filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
     expect(JSON.stringify(counted.hub.session(A))).not.toContain('m-2');
 
-    const typing = await world({ raw: guard, xmHub: { personTyping: true } });
+    const typing = await world({ raw: guard, plugin: { personTyping: true } });
     const s2 = await chat(typing.hub);
     for (const id of ['m-1', 'm-2', 'm-3']) {
       await typing.hub.ask(A, 'session.input', { session: s2, inputId: id, text: id });
@@ -368,6 +393,29 @@ describe('xm hub provider: who may read and write what', () => {
     expect(hub.session(B).filter((e) => e.body.t === 'notice')).toHaveLength(1);
     const sent = JSON.stringify(hub.events);
     for (const never of [SECRET, 'internal note', 'operators note', 'debug note', '"native"', 'replyRoute', '"origin"', '"run"', '"resolver"', 'external:xm-hub', '"visibility"', '"harness"']) expect(sent).not.toContain(never);
+  });
+});
+
+describe('xm hub provider: the host decides', () => {
+  it('the host that declared the external hook decides every input, told it came in through this module (endpoint xm-hub, client hub); denied, or the host away, nothing goes in #CF-10', async () => {
+    const { w, hub } = await world();
+    const host = await w.host({ callouts: ['external'] });
+    const asked: { hook: string; args: Record<string, unknown> }[] = [];
+    let verdict: Record<string, unknown> = { verdict: 'allow' };
+    host.onRequest('policy', (f) => (asked.push(f as never), verdict));
+    const session = await chat(hub);
+    expect(await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'hello' })).toEqual({ inputId: 'm-1' });
+    await done(w, session);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({ hook: 'external', args: { client: 'hub', principal: 'external:xm-hub', op: 'input', sessionKey: session, id: 'xm:m-1', endpoint: 'xm-hub', content: [{ type: 'text', text: 'hello' }] } });
+    expect(asked[0]!.args).not.toHaveProperty('declared');
+
+    verdict = { verdict: 'deny', reason: 'not now' };
+    expect((await hub.req(A, 'session.input', { session, inputId: 'm-2', text: 'again' })).error).toEqual({ code: 'denied', message: 'denied by the host: not now' });
+    host.close();
+    await until(() => w.gw.host.hostPeer() === undefined);
+    expect((await hub.req(A, 'session.input', { session, inputId: 'm-3', text: 'and again' })).error).toMatchObject({ code: 'denied', message: expect.stringContaining('is not connected') });
+    expect(admitted(w, session).map((i) => i.inputId)).toEqual(['xm:m-1']);
   });
 });
 

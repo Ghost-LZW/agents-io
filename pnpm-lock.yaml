@@ -299,9 +299,6 @@ importers:
       '@sinclair/typebox':
         specifier: ^0.34.0
         version: 0.34.52
-      ws:
-        specifier: ^8.22.0
-        version: 8.22.0
       zod:
         specifier: ^4.0.0
         version: 4.6.5
@@ -318,6 +315,9 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
 
   packages/daemon-e2e:
     dependencies:
@@ -434,6 +434,28 @@ importers:
       '@agents-io/protocol':
         specifier: workspace:*
         version: link:../protocol
+
+  plugin/xm-hub:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@agents-io/daemon':
+        specifier: workspace:*
+        version: link:../../packages/daemon
+      '@agents-io/testkit':
+        specifier: workspace:*
+        version: link:../../packages/testkit
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
 
 packages:
 

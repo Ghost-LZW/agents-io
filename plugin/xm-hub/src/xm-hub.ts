@@ -1,11 +1,8 @@
 import WebSocket from 'ws';
 import { Type, type Static, type TObject } from '@sinclair/typebox';
-import type { BodyOf, ContentBlock, InputRecord, KernelContext, ModuleManifest, ModuleResolveContext, Origin, Resolver, SessionEvent, TurnContext } from '@agents-io/protocol';
-import { LaneUnavailableError } from '@agents-io/session';
-import { isLoopback } from '@agents-io/host-mcp';
-import { ExternalView, replay } from '@agents-io/kernel';
-import { PeerRefusal, RateWindow, checkText, hostAllows, mayInput, mayRead, newOwnSession, ownPrefix, peerOrigin, peerVia, resolvePeerClients, type PeerClient } from './peers.js';
-import { toXmEvent, type XmSessionEvent } from './xm-hub-projection.js';
+import type { BodyOf, ContentBlock, InputRecord, KernelContext, KernelExternalSubscription, ModuleManifest, ModuleResolveContext, Origin, Resolver, SessionEvent, TurnContext } from '@agents-io/protocol';
+import { CLIENT, ENDPOINT, OWN_PREFIX, PeerRefusal, RateWindow, VIA, checkText, hostAllows, isLoopback, mayInput, mayRead, newOwnSession, peerOrigin, resolveHubPeer, type HubPeer } from './peer.js';
+import { toXmEvent, type XmSessionEvent } from './projection.js';
 
 /*
  * The xm hub provider (north): this daemon's sessions as an xm provider. xm is a thin multi-client
@@ -13,21 +10,22 @@ import { toXmEvent, type XmSessionEvent } from './xm-hub-projection.js';
  * dials the hub's `/ws` (outbound only: nothing listens here), says hello, and answers the session
  * methods the hub relays from its clients (`sessions.list`, `session.subscribe`, `session.input`,
  * `session.interrupt`, `session.resolve`, `session.create`); a session's events go back on the
- * `session` stream, addressed to the client that subscribed (`xm-hub-projection.ts`, through the U20
- * gate of `external-view.ts`). Off unless the section `xmHub` is in the config.
+ * `session` stream, addressed to the client that subscribed (`projection.ts`, through the kernel's
+ * U20 gate: `KernelContext.subscribeExternal`).
+ *
+ * A plugin: the daemon knows nothing of it unless its config file names this package in a `modules`
+ * entry (`{ "use": "module", "module": "<this package>", "config": { … } }`), and it uses only the
+ * public module contract (`@agents-io/protocol`: `ModuleManifest`, `KernelContext`).
  *
  * The hub checks its clients' tokens, and tells a provider only a connection id: the daemon cannot
  * tell the people behind the hub apart. So everything a hub client does is stamped as one principal,
- * the provider's own (`peer`, never a person, ID-10), bounded by the section's scopes (CF-10) like a
- * client of the other north endpoints (`peers.ts`): it reads and writes only the sessions its scopes
+ * the provider's own (`peer`, never a person, ID-10), bounded by the settings' scopes (CF-10) like a
+ * client of the daemon's own north endpoints (`peer.ts`): it reads and writes only the sessions its scopes
  * name and the ones it opened itself, interrupts only turns it started (CT-1), and answers only the
  * requests asked of it (RQ-1; `approvals`).
  */
 
-const ENDPOINT = 'xm-hub' as const;
 const FEATURE = 'xm-hub';
-/** The one client of this endpoint: the hub (`via: "xm-hub:hub"`, own sessions `xm-hub:hub:<id>`). */
-const CLIENT = 'hub';
 const SUBPROTOCOL = 'xm.v1';
 const PROTOCOL_VERSION = 1;
 /** The hub closes a connection that sends a frame over 4 MiB (bytes). */
@@ -61,7 +59,7 @@ const INPUT_PREFIX = 'xm:';
 
 const Closed = { additionalProperties: false } as const;
 
-/** The keys of the `xmHub` section (the daemon adds `enabled`). */
+/** The keys of the plugin's settings: its `modules` entry's `config` (the daemon adds `enabled`). */
 const XmHubKeys = {
   /** The hub's address (`https://…`, `wss://…`; with or without `/ws`), or `env:NAME`. Plain `http://` / `ws://` only to a loopback address. */
   url: Type.String({ minLength: 1 }),
@@ -104,54 +102,50 @@ const XmHubKeys = {
   reconnect: Type.Optional(Type.Object({ minMs: Type.Optional(Type.Integer({ minimum: 10 })), maxMs: Type.Optional(Type.Integer({ minimum: 10 })) }, Closed)),
 };
 
-/** The `xmHub` section of the config file, as written. */
-export type XmHubSection = Static<TObject<typeof XmHubKeys>> & { enabled?: boolean };
+/** The plugin's settings as written (its `modules` entry's `config`). */
+export type XmHubSettings = Static<TObject<typeof XmHubKeys>> & { enabled?: boolean };
 
 /** The xm hub provider's settings, resolved. */
 export interface XmHubConfig {
   /** The WebSocket address dialed (`ws(s)://…/ws`). No credentials in it. */
   url: string;
   /** The hub as a client of this daemon: its token (SECRET: never log it), principal, scopes and agent. */
-  client: PeerClient & { token: string };
+  client: HubPeer;
   approvals: boolean;
   personTyping: boolean;
   limits: { maxTextChars: number; inputsPerMinute: number; replayMaxEvents: number; maxSubscriptions: number };
   reconnect: { minMs: number; maxMs: number };
 }
 
-/** The hub's address as the WebSocket URL to dial; errors name the key, never the value. */
-export function resolveHubUrl(given: string, fail: (msg: string) => never): string {
+/** The hub's address as the WebSocket URL to dial; errors name the key (`at`: where the settings are), never the value. */
+export function resolveHubUrl(given: string, at: string, fail: (msg: string) => never): string {
   let u: URL;
   try {
     u = new URL(given.trim());
   } catch {
-    return fail('xmHub.url is not a URL (https://<hub address>)');
+    return fail(`${at}.url is not a URL (https://<hub address>)`);
   }
   const scheme = { 'http:': 'ws:', 'https:': 'wss:', 'ws:': 'ws:', 'wss:': 'wss:' }[u.protocol];
-  if (!scheme) return fail('xmHub.url must be an http(s):// or ws(s):// address');
-  if (u.username || u.password || u.search || u.hash) return fail('xmHub.url must carry no credentials, query or fragment (the token goes in xmHub.token)');
+  if (!scheme) return fail(`${at}.url must be an http(s):// or ws(s):// address`);
+  if (u.username || u.password || u.search || u.hash) return fail(`${at}.url must carry no credentials, query or fragment (the token goes in ${at}.token)`);
   // The token is a bearer credential sent with the first request: in clear text only to this machine.
-  if (scheme === 'ws:' && !isLoopback(u.hostname.replace(/^\[|\]$/g, '')) && u.hostname !== 'localhost') return fail('xmHub.url: a hub that is not on this machine must be reached over TLS (https:// or wss://)');
+  if (scheme === 'ws:' && !isLoopback(u.hostname.replace(/^\[|\]$/g, '')) && u.hostname !== 'localhost') return fail(`${at}.url: a hub that is not on this machine must be reached over TLS (https:// or wss://)`);
   const path = u.pathname.replace(/\/+$/, '');
   return `${scheme}//${u.host}${path.endsWith('/ws') ? path : `${path}/ws`}`;
 }
 
-/** The section's value as the provider's settings; errors name keys, never values. */
-export function resolveXmHub(c: Omit<XmHubSection, 'enabled'>, ctx: Pick<ModuleResolveContext, 'substitute' | 'path' | 'valueAt' | 'fail'>): XmHubConfig {
-  if (!c.token.startsWith('env:')) ctx.fail('xmHub.token must be "env:NAME" (a literal token does not belong in the config)');
-  const url = resolveHubUrl(String(ctx.substitute(c.url, 'xmHub.url')), (m) => ctx.fail(m));
-  // The rules of every north endpoint's client (`peers.ts`), told with this section's own keys.
-  const at = (msg: string) => msg.replaceAll(`xmHub.clients.${CLIENT}`, 'xmHub').replaceAll('xmHub.clients', 'xmHub');
-  const [client] = resolvePeerClients(
-    'xmHub',
-    { [CLIENT]: { token: c.token, scopes: c.scopes, principal: c.principal ?? 'external:xm-hub', ...(c.labels ? { labels: c.labels } : {}), ...(c.agent !== undefined ? { agent: c.agent } : {}) } },
-    { ...ctx, fail: (msg: string) => ctx.fail(at(msg)) },
-  );
+/** The settings as written, resolved; errors name keys (under `ctx.where`: `modules[<i>].config`), never values. */
+export function resolveXmHub(c: Omit<XmHubSettings, 'enabled'>, ctx: Pick<ModuleResolveContext, 'where' | 'substitute' | 'valueAt' | 'fail'>): XmHubConfig {
+  const at = ctx.where;
+  // First of all: a literal token fails before anything is read from it.
+  if (!c.token.startsWith('env:')) ctx.fail(`${at}.token must be "env:NAME" (a literal token does not belong in the config)`);
+  const url = resolveHubUrl(String(ctx.substitute(c.url, `${at}.url`)), at, (m) => ctx.fail(m));
+  const client = resolveHubPeer(at, { token: c.token, scopes: c.scopes, ...(c.principal !== undefined ? { principal: c.principal } : {}), ...(c.labels ? { labels: c.labels } : {}), ...(c.agent !== undefined ? { agent: c.agent } : {}) }, ctx);
   const l = c.limits ?? {};
   const minMs = c.reconnect?.minMs ?? 1000;
   return {
     url,
-    client: client as PeerClient & { token: string },
+    client,
     approvals: c.approvals === true,
     personTyping: c.personTyping === true,
     limits: { maxTextChars: l.maxTextChars ?? 16_000, inputsPerMinute: l.inputsPerMinute ?? 30, replayMaxEvents: l.replayMaxEvents ?? 500, maxSubscriptions: l.maxSubscriptions ?? 256 },
@@ -160,19 +154,22 @@ export function resolveXmHub(c: Omit<XmHubSection, 'enabled'>, ctx: Pick<ModuleR
 }
 
 /**
- * The xm hub provider as a module: section `xmHub` (off unless present; `enabled: false` turns it
- * off), feature `xm-hub` while it is connected, status `{ url, connected, name, subscriptions }`.
- * It dials when the daemon's modules start and keeps dialing; a hub that is away, or one that
- * rejects the token, is logged, never fatal.
+ * The xm hub provider as a feature module (`ModuleManifest`), for a `modules` entry of the daemon's
+ * config: its settings are the entry's `config` (`enabled: false` turns it off), feature `xm-hub`
+ * while it is connected, status `{ url, connected, name, subscriptions }`. It dials when the
+ * daemon's modules start and keeps dialing; a hub that is away, or one that rejects the token, is
+ * logged, never fatal.
  */
 export const xmHubModule: ModuleManifest<XmHubConfig> = {
   id: ENDPOINT,
   kind: 'feature',
   config: {
+    // The key an embedder's own registry would read the settings from. The daemon reads no such key for a
+    // `modules` entry: the settings are the entry's `config`.
     section: 'xmHub',
     schema: XmHubKeys,
     defaultEnabled: false,
-    resolve: (raw, ctx) => resolveXmHub(raw as Omit<XmHubSection, 'enabled'>, ctx),
+    resolve: (raw, ctx) => resolveXmHub(raw as Omit<XmHubSettings, 'enabled'>, ctx),
   },
   features: [FEATURE],
   setup: (kernel, cfg) => {
@@ -180,7 +177,7 @@ export const xmHubModule: ModuleManifest<XmHubConfig> = {
     const principal = cfg.client.principal.id;
     return {
       start: async () => {
-        if (kernel.host.isToken(cfg.client.token)) throw new Error('xmHub.token: its variable holds the host token; give the hub provider a token of its own');
+        if (kernel.host.isToken(cfg.client.token)) throw new Error('token: its variable holds the host token; give the hub provider a token of its own');
         link = new XmHubLink(kernel, cfg);
         link.start();
       },
@@ -304,7 +301,7 @@ export class XmHubLink {
       if (this.stopped || this.k.stopping()) return;
       if (Date.now() - started > xmHubTiming.stableMs) wait = this.cfg.reconnect.minMs;
       // A token the hub does not know is not fixed by retrying fast (it may be added later: keep trying, slowly).
-      const why = end.rejected ? 'the hub rejected this token (xmHub.token: a provider token of that hub)' : end.reason;
+      const why = end.rejected ? 'the hub rejected this token (token: a provider token of that hub)' : end.reason;
       const slow = end.rejected === true || end.fatal === true;
       const delay = slow ? this.cfg.reconnect.maxMs : wait;
       // One line per distinct failure: a hub that is away is retried for as long as it takes.
@@ -408,7 +405,7 @@ export class XmHubLink {
         if (f.type === 'welcome') {
           clearTimeout(hello);
           // A client's or a node's token: the hub would never relay a session request here.
-          if (f.role !== 'provider') return giveUp(`the hub knows xmHub.token as a ${typeof f.role === 'string' ? f.role.slice(0, 32) : 'non-provider'} token, not a provider's`, true);
+          if (f.role !== 'provider') return giveUp(`the hub knows the token as a ${typeof f.role === 'string' ? f.role.slice(0, 32) : 'non-provider'} token, not a provider's`, true);
           this.welcomed = { name: typeof f.name === 'string' ? f.name.slice(0, 128) : '' };
           this.lastFailure = '';
           this.k.log('info', `connected to the xm hub at ${this.cfg.url} as provider ${JSON.stringify(this.welcomed.name)}`);
@@ -484,7 +481,7 @@ export class XmHubLink {
 
 /** One client's subscription to one session. */
 interface Subscription {
-  view: ExternalView;
+  view: KernelExternalSubscription;
   closed: boolean;
 }
 
@@ -500,7 +497,7 @@ const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 
 /** What the hub's clients ask of this daemon, and the events they subscribed to. */
 export class XmProvider {
-  private readonly c: PeerClient;
+  private readonly c: HubPeer;
   private readonly origin: Origin;
   /** Client connection id → session key → subscription. */
   private readonly subs = new Map<string, Map<string, Subscription>>();
@@ -516,7 +513,7 @@ export class XmProvider {
     private readonly out: { connected(): boolean; event(to: string | undefined, stream: string, data: unknown): 'sent' | 'too_large' | 'closed'; drained(): Promise<void> },
   ) {
     this.c = cfg.client;
-    this.origin = peerOrigin(this.c, ENDPOINT);
+    this.origin = peerOrigin(this.c);
   }
 
   get subscriptions(): number {
@@ -593,7 +590,7 @@ export class XmProvider {
     const titles = this.titles();
     return this.k.sessions
       .list()
-      .filter((s) => mayRead(this.c, ENDPOINT, s.sessionKey))
+      .filter((s) => mayRead(this.c, s.sessionKey))
       .sort((a, b) => (b.lastEventAt ?? 0) - (a.lastEventAt ?? 0) || (a.sessionKey < b.sessionKey ? -1 : 1))
       .map((s) => {
         const title = s.topic?.title ?? titles[s.sessionKey];
@@ -614,9 +611,9 @@ export class XmProvider {
   private async create(p: Record<string, unknown>): Promise<{ session: string }> {
     if (this.k.stopping()) throw new PeerRefusal('stopping', 'the daemon is stopping; try again later');
     if (p.title !== undefined && typeof p.title !== 'string') throw invalid('session.create: title is a string');
-    const rate = this.inputs.take(CLIENT, this.cfg.limits.inputsPerMinute);
+    const rate = this.inputs.take(this.cfg.limits.inputsPerMinute);
     if (!rate.ok) throw new PeerRefusal('rate_limited', `rate limited: at most ${this.cfg.limits.inputsPerMinute} inputs and new sessions per minute; retry in ${Math.ceil(rate.retryMs / 1000)} s`);
-    const s = newOwnSession(this.c, ENDPOINT);
+    const s = newOwnSession(this.c);
     await this.open(s.key, s.agent);
     const title = (p.title as string | undefined)?.trim().slice(0, 200);
     if (title) {
@@ -644,7 +641,9 @@ export class XmProvider {
     try {
       await this.k.lanes.open(key, agent, this.cfg.personTyping ? { loopGuardExemptPrincipals: [this.c.principal.id] } : undefined);
     } catch (e) {
-      throw new PeerRefusal('unavailable', e instanceof LaneUnavailableError ? `${e.code}: ${e.message}` : (e as Error).message);
+      // The kernel's refusal carries a `code` (the session's agent is gone, the daemon is stopping).
+      const code = (e as { code?: unknown }).code;
+      throw new PeerRefusal('unavailable', typeof code === 'string' ? `${code}: ${(e as Error).message}` : (e as Error).message);
     }
   }
 
@@ -659,14 +658,14 @@ export class XmProvider {
     if (!key) throw invalid(`${method} needs session`);
     const known = this.k.sessions.known(key);
     if (need === 'read') {
-      if (known && mayRead(this.c, ENDPOINT, key)) return { key };
+      if (known && mayRead(this.c, key)) return { key };
       throw new PeerRefusal('not_found', 'no such session');
     }
-    if (known && mayInput(this.c, ENDPOINT, key)) return { key };
+    if (known && mayInput(this.c, key)) return { key };
     // One it gave out that the daemon's session store no longer has: opened again.
-    if (!known && reopen && this.c.agent !== undefined && key.startsWith(ownPrefix(CLIENT, ENDPOINT)) && this.issued().includes(key)) return { key, agent: this.c.agent };
-    if (!known || !mayRead(this.c, ENDPOINT, key)) throw new PeerRefusal('not_found', 'no such session');
-    throw new PeerRefusal('forbidden', 'this session is read-only from the hub (not in xmHub.scopes input)');
+    if (!known && reopen && this.c.agent !== undefined && key.startsWith(OWN_PREFIX) && this.issued().includes(key)) return { key, agent: this.c.agent };
+    if (!known || !mayRead(this.c, key)) throw new PeerRefusal('not_found', 'no such session');
+    throw new PeerRefusal('forbidden', 'this session is read-only from the hub (not in the provider\'s input scopes)');
   }
 
   // ---- subscriptions -------------------------------------------------------------------------
@@ -677,17 +676,18 @@ export class XmProvider {
     if (typeof fromSeq !== 'number' || !Number.isInteger(fromSeq) || fromSeq < 0) throw invalid('session.subscribe: fromSeq is a seq (an integer, 0 or more)');
     this.drop(from, key);
     if (this.subscriptions >= this.cfg.limits.maxSubscriptions) throw new PeerRefusal('rate_limited', `too many open subscriptions (at most ${this.cfg.limits.maxSubscriptions})`);
-    // Read and subscribe with nothing in between: every event after `fromSeq`, once.
-    const r = replay(this.k, key, fromSeq);
-    const sub: Subscription = { view: new ExternalView(this.k, key, { fromSeq: r.head, waiting: r.waiting }), closed: false };
+    // Through the kernel's gate for a reader outside the daemon (U20): read and subscribed with nothing in
+    // between, every event after `fromSeq` once, a checked turn's only once it is past the host's check.
+    const view = this.k.subscribeExternal(key, { fromSeq });
+    const sub: Subscription = { view, closed: false };
     let m = this.subs.get(from);
     if (!m) this.subs.set(from, (m = new Map()));
     m.set(key, sub);
     // The last of what the client is given (mapped first: the log holds much a client never gets).
-    const shown = r.shown.flatMap((e) => this.project(e) ?? []).slice(-this.cfg.limits.replayMaxEvents);
+    const shown = view.replayed.flatMap((e) => this.project(e) ?? []).slice(-this.cfg.limits.replayMaxEvents);
     // After this request's answer: the client learns the head, then gets the events.
     setImmediate(() => void this.pump(from, sub, shown));
-    return { head: r.head };
+    return { head: view.head };
   }
 
   private async pump(to: string, sub: Subscription, shown: XmSessionEvent[]): Promise<void> {
@@ -754,14 +754,13 @@ export class XmProvider {
     const content: ContentBlock[] = [{ type: 'text', text: p.text }];
     checkText(content, this.cfg.limits.maxTextChars);
     if (this.k.stopping()) throw new PeerRefusal('stopping', 'the daemon is stopping; try again later');
-    const rate = this.inputs.take(CLIENT, this.cfg.limits.inputsPerMinute);
+    const rate = this.inputs.take(this.cfg.limits.inputsPerMinute);
     if (!rate.ok) throw new PeerRefusal('rate_limited', `rate limited: at most ${this.cfg.limits.inputsPerMinute} inputs and new sessions per minute; retry in ${Math.ceil(rate.retryMs / 1000)} s`);
     // The client's id, under this endpoint's prefix: the lane takes the same id once (a retry is a duplicate, IN-5), and it never collides with another end's.
     const inputId = `${INPUT_PREFIX}${clientId}`;
     // The host that declared the `external` hook decides every write; then the lane, as for any outside agent's input.
-    await hostAllows(this.k, this.c, ENDPOINT, { sessionKey: s.key, content, id: inputId });
+    await hostAllows(this.k, this.c, { sessionKey: s.key, content, id: inputId });
     await this.open(s.key, s.agent);
-    const via = peerVia(CLIENT, ENDPOINT);
     const input: InputRecord = {
       inputId,
       origin: this.origin,
@@ -769,14 +768,14 @@ export class XmProvider {
       // The answer stays in the session's log: the hub's clients read it there.
       replyRoute: { channel: 'local', account: 'local', conversationId: s.key },
       // Where the hub's clients sit in a chain of agents is unknown; `personTyping` says there is none.
-      ...(this.cfg.personTyping ? {} : { cause: { peer: via, basis: 'none' as const } }),
+      ...(this.cfg.personTyping ? {} : { cause: { peer: VIA, basis: 'none' as const } }),
       channelContext: { channel: ENDPOINT, client: CLIENT },
     };
     const agent = this.k.sessions.agentOf(s.key) ?? s.agent;
     this.k.router.record({
       inputId,
       tableVersions: [],
-      matched: [{ bindingId: via, source: 'config', on: 'dispatch', ...(agent !== undefined ? { agent } : {}), sessionKey: s.key }],
+      matched: [{ bindingId: VIA, source: 'config', on: 'dispatch', ...(agent !== undefined ? { agent } : {}), sessionKey: s.key }],
       principal: this.c.principal.id,
       evidence: this.origin.evidence,
       at: Date.now(),
@@ -821,7 +820,7 @@ export class XmProvider {
 }
 
 const guardRefusal = () =>
-  new PeerRefusal('denied', 'kept as context only: the loop guard stopped it (too many turns started from outside without a person writing in this session; policy.loopGuard.pair, or xmHub.personTyping)');
+  new PeerRefusal('denied', 'kept as context only: the loop guard stopped it (too many turns started from outside without a person writing in this session; policy.loopGuard.pair, or the provider\'s personTyping)');
 
 function end(s: Subscription): void {
   if (s.closed) return;

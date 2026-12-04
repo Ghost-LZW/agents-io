@@ -209,7 +209,7 @@ export function timing(o: Partial<typeof xmHubTiming>): void {
   Object.assign(xmHubTiming, o);
 }
 
-// ---- a daemon with the module on, dialing a stand-in hub --------------------------------
+// ---- a daemon whose config loads the plugin, dialing a stand-in hub --------------------------------
 
 export const TOKEN = 'xm-provider-token-0123456789';
 /** Two client connections of the hub, as the hub names them in `from` / `to`. */
@@ -245,7 +245,7 @@ export const script: FakeTurnScript = async (t) => {
   t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
 };
 
-export async function world(o: { xmHub?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; mode?: FakeXmHub['mode']; connect?: boolean; policy?: Partial<Policy>; dir?: string } = {}) {
+export async function world(o: { plugin?: Record<string, unknown>; raw?: Record<string, unknown>; hubToken?: string; role?: string; mode?: FakeXmHub['mode']; connect?: boolean; policy?: Partial<Policy>; dir?: string } = {}) {
   const hub = await new FakeXmHub(o.hubToken ?? TOKEN).listen();
   if (o.role) hub.role = o.role;
   if (o.mode) hub.mode = o.mode;
@@ -256,11 +256,9 @@ export async function world(o: { xmHub?: Record<string, unknown>; raw?: Record<s
     script,
     env: { XM_HUB_TOKEN: TOKEN },
     gateway: { logger: (level, msg) => void lines.push(`${level} ${msg}`) },
-    raw: {
-      agents: { dev: { harness: 'claude-code' } },
-      xmHub: { url: hub.url, token: 'env:XM_HUB_TOKEN', scopes: ['read:S*', 'input:S1'], agent: 'dev', approvals: true, reconnect: { minMs: 20, maxMs: 60 }, ...(o.xmHub ?? {}) },
-      ...(o.raw ?? {}),
-    },
+    raw: { agents: { dev: { harness: 'claude-code' } }, ...(o.raw ?? {}) },
+    // The plugin's settings: its `modules` entry's `config`.
+    plugin: { url: hub.url, token: 'env:XM_HUB_TOKEN', scopes: ['read:S*', 'input:S1'], agent: 'dev', approvals: true, reconnect: { minMs: 20, maxMs: 60 }, ...(o.plugin ?? {}) },
   });
   if (o.connect !== false) await until(() => hub.connected && status(w).connected);
   return { w, hub, lines };

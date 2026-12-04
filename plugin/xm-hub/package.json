@@ -1,0 +1,18 @@
+{
+  "name": "@agents-io/plugin-xm-hub",
+  "version": "0.1.0",
+  "description": "agents-io plugin: the daemon's sessions as a provider of an xm hub, so the hub's clients (a browser, a phone) chat with them. A feature module loaded only through a `modules` entry of the daemon's config",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*",
+    "@sinclair/typebox": "^0.34.0",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@agents-io/daemon": "workspace:*",
+    "@agents-io/testkit": "workspace:*",
+    "@types/ws": "^8.18.2"
+  }
+}

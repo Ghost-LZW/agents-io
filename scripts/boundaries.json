@@ -30,6 +30,7 @@
     "channel/persona": { "role": "module", "may": ["packages/protocol"] },
     "channel/provider": { "role": "module", "may": ["packages/protocol"] },
     "channel/jsonl-bridge": { "role": "module", "may": ["packages/protocol"] },
+    "plugin/xm-hub": { "role": "plugin", "may": ["packages/protocol"] },
     "examples/dev-gateway": { "role": "example", "may": ["*"] }
   },
   "vendor": {

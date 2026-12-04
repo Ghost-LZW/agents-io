@@ -11,7 +11,7 @@ import { A, B, FakeXmHub, TOKEN, chat, done, settle, status, timing, types, worl
 
 describe('xm hub provider: clients and the connection come and go', () => {
   it('replayMaxEvents: a long session replays only its last durable events', async () => {
-    const { w, hub } = await world({ xmHub: { limits: { replayMaxEvents: 3 } } });
+    const { w, hub } = await world({ plugin: { limits: { replayMaxEvents: 3 } } });
     const session = await chat(hub);
     await hub.ask(A, 'session.input', { session, inputId: 'm-1', text: 'one' });
     await done(w, session);
@@ -95,14 +95,14 @@ describe('xm hub provider: clients and the connection come and go', () => {
     const dead = await new FakeXmHub(TOKEN).listen();
     const url = dead.url;
     await dead.close();
-    const away = await world({ connect: false, xmHub: { url } });
+    const away = await world({ connect: false, plugin: { url } });
     await until(() => away.lines.some((l) => l.includes('xm hub connection lost')));
     await new Promise((r) => setTimeout(r, 150));
     expect(away.lines.filter((l) => l.includes('xm hub connection lost')).length).toBe(1);
   });
 
   it('the wait between dials: minMs after the first failure, then twice as long each time, never past maxMs', async () => {
-    const { hub } = await world({ mode: 'refuse', connect: false, xmHub: { reconnect: { minMs: 100, maxMs: 400 } } });
+    const { hub } = await world({ mode: 'refuse', connect: false, plugin: { reconnect: { minMs: 100, maxMs: 400 } } });
     const at = await until(() => (hub.dialedAt.length >= 6 ? hub.dialedAt : undefined), 8000);
     const gaps = at.slice(1, 6).map((t, i) => t - at[i]!);
     // A timer is never early by more than a few ms; a dial on this machine takes a few.
@@ -140,7 +140,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
 
   it('a hub that stops reading while a subscription is sent much: past the unsent bound the connection is given up at once and dialed again, never waiting for a close the hub will not answer', async () => {
     timing({ maxBufferedBytes: 64 * 1024 });
-    const { w, hub, lines } = await world({ xmHub: { personTyping: true, limits: { maxTextChars: 2_000_000 } } });
+    const { w, hub, lines } = await world({ plugin: { personTyping: true, limits: { maxTextChars: 2_000_000 } } });
     const { session } = (await hub.ask(A, 'session.create', {})) as { session: string };
     // About 16 MB of durable events: more than any socket buffer between the two takes.
     for (let i = 1; i <= 8; i++) {
@@ -164,7 +164,7 @@ describe('xm hub provider: clients and the connection come and go', () => {
       return new Promise<void>((r) => hole.close(() => r()));
     });
     timing({ dialMs: 150 });
-    const { w, lines } = await world({ connect: false, xmHub: { url: `http://127.0.0.1:${(hole.address() as AddressInfo).port}` } });
+    const { w, lines } = await world({ connect: false, plugin: { url: `http://127.0.0.1:${(hole.address() as AddressInfo).port}` } });
     await until(() => lines.some((l) => l.includes('xm hub connection lost (the hub did not answer)')));
     // Dialed again after the wait, and given up again: said once.
     const n = taken.length;
