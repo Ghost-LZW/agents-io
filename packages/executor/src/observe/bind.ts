@@ -44,6 +44,12 @@ export interface BindProc {
   note?: string;
 }
 
+/** A terminal UI agents-io started in a herdr tab: `kind:nativeId` and the pid it runs as (the tab's shell's, kept by `exec`). */
+export interface LaunchedPane {
+  id: string;
+  pid?: number;
+}
+
 export interface BindCandidate {
   /** Realpath. */
   path: string;
@@ -73,6 +79,8 @@ export type Binding =
   | { owner: string; listed: true; bound: false; kind: ObservedKind; nativeId?: string; note: string };
 
 const key = (kind: ObservedKind, id: string) => `${kind}:${id}`;
+/** The pid of an owner (`pid:<pid>:<start>`). */
+const pidOf = (owner: string) => Number(owner.split(':')[1]);
 const WINDOW_SEC = 5;
 
 export class Binder {
@@ -85,8 +93,13 @@ export class Binder {
   /**
    * One round over the processes listed now. `excluded`: `kind:nativeId` of sessions agents-io runs
    * through another path (the executor's own driven bindings; the host's `exclude` later).
+   * `launched`: terminal UIs agents-io started in a herdr tab (its pane bindings,
+   * docs/design/session-placement §5.2 step 4), by `kind:nativeId` and the pid they run as: that
+   * process is never listed, by its argv id (`--session-id`, there before the registry file and
+   * after a `/clear`) or its registry id; their ids are excluded like `excluded` otherwise (never a
+   * candidate; another process holding one by hand, `--resume`, is the person's).
    */
-  round(procs: readonly BindProc[], files: BindFiles, excluded: Iterable<string> = []): Map<string, Binding> {
+  round(procs: readonly BindProc[], files: BindFiles, excluded: Iterable<string> = [], launched: Iterable<LaunchedPane> = []): Map<string, Binding> {
     const out = new Map<string, Binding>();
     const live = new Set(procs.map((p) => p.owner));
     // Gone owners: their paths are retired, their bindings dropped.
@@ -101,6 +114,16 @@ export class Binder {
       else if (p.notOurs) (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: p.notOurs }));
       else if (p.unlisted) (hidden.add(p.owner), out.set(p.owner, { owner: p.owner, listed: false, reason: p.unlisted }));
     }
+    const mine = [...launched];
+    for (const p of procs) {
+      if (hidden.has(p.owner)) continue;
+      const pid = pidOf(p.owner);
+      const ids = [p.argvId, p.explicitId].filter((i): i is string => i !== undefined).map((i) => key(p.kind, i));
+      if (!mine.some((l) => l.pid === pid && ids.includes(l.id))) continue;
+      hidden.add(p.owner);
+      out.set(p.owner, { owner: p.owner, listed: false, reason: 'agents-io started it in a pane' });
+    }
+    for (const l of mine) excl.add(l.id);
     for (const p of procs) {
       if (hidden.has(p.owner) || p.explicitId === undefined || !excl.has(key(p.kind, p.explicitId))) continue;
       // A person resuming it by hand (the id came by argv, no agents-io ancestor): it is theirs now.

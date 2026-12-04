@@ -19,8 +19,8 @@ export function base32(bytes: Uint8Array): string {
   return out;
 }
 
-/** `<prefix>_` + 128 random bits in base32 (26 characters): `esid`, `jid`, `instanceId`. */
-export const randomId = (prefix: 'e' | 'j' | 'i'): string => `${prefix}_${base32(randomBytes(16))}`;
+/** `<prefix>_` + 128 random bits in base32 (26 characters): `esid`, `jid`, `instanceId`, a pane's launch id (`l`). */
+export const randomId = (prefix: 'e' | 'j' | 'i' | 'l'): string => `${prefix}_${base32(randomBytes(16))}`;
 
 /** 128 random bits, base64url: a join's `joinNonce`. */
 export const randomNonce = (): string => randomBytes(16).toString('base64url');

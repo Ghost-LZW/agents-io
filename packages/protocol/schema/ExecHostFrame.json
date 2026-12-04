@@ -287,6 +287,35 @@
               "patternProperties": {
                 "^(.*)$": {}
               }
+            },
+            "pane": {
+              "type": "object",
+              "required": [
+                "start"
+              ],
+              "properties": {
+                "server": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 40,
+                  "type": "string"
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "const": "now",
+                      "type": "string"
+                    },
+                    {
+                      "const": "turn",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
             }
           }
         },

@@ -86,7 +86,7 @@ export interface RemoteHarnessOptions {
    * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
    * absent: the instance's `remoteCwd`, else the machine's default).
    */
-  placed?: { cwdOf(sessionKey: string): string | undefined };
+  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -248,6 +248,9 @@ export class RemoteHarness implements HarnessAdapter {
     if (!m) throw new RemoteError('machine_unknown', `machine ${name} is not enrolled: run aio executor invite ${name} on the host, then aio exec join <link> on that machine`);
     if (m.state === 'revoked') throw new RemoteError('machine_revoked', `machine ${name} was revoked: invite it again`);
     if (m.state !== 'approved') throw new RemoteError('machine_pending', `machine ${name} is not approved yet: aio executor approve ${name}`);
+    // Feature `session.pane` (docs/design/session-placement §5.2): a session created to run in a new herdr tab there.
+    // The tab opens at this open; the terminal UI starts with the first turn, whose input is its initial prompt.
+    const pane = this.o.placed?.paneOf?.(args.sessionKey);
     const row = host.pin(args.sessionKey, this.id, m);
     let resume: string | undefined;
     if (args.resume !== undefined) {
@@ -272,6 +275,7 @@ export class RemoteHarness implements HarnessAdapter {
       ...(args.instructions !== undefined ? { instructions: args.instructions } : {}),
       ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),
       ...(args.isolatedPosture ? { isolatedPosture: true } : {}),
+      ...(pane ? { pane: { start: 'turn', ...(pane.label ? { label: pane.label.slice(0, 40) } : {}) } } : {}),
     });
     if (!host.isLive(m.machine_id)) {
       host.pump();

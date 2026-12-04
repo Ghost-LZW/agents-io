@@ -40,6 +40,11 @@ export interface PlaceRecord {
   unchecked?: true;
   /** A create under a key its caller named (`sessionKey`): who and which `opId` made it (`createdBy`), so only their retry finds it again. */
   by?: string;
+  /**
+   * Feature `session.pane`: it runs its harness's own terminal UI in a new herdr tab on its machine
+   * (docs/design/session-placement §5), labelled so (its title, else its agent's name).
+   */
+  pane?: { label?: string };
 }
 
 export const placeFlag = (sessionKey: string): string => `place:${sessionKey}`;

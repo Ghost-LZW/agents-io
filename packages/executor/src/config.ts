@@ -64,6 +64,24 @@ export const ExecutorConfigSchema = Type.Object(
         { additionalProperties: false },
       ),
     ),
+    /**
+     * Agents in herdr tabs (docs/design/session-placement §5.3); every key optional. `observe.herdr`
+     * and `observe.herdrPath` apply (`observe.herdr: "off"` turns panes off), and so do
+     * `observe.claudeConfigDirs`, also when observing is off.
+     */
+    pane: Type.Optional(
+      Type.Object(
+        {
+          /** The herdr server (its session name) new tabs open in; default herdr's default server. */
+          server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+          /** Kinds that may run in a pane (default: every kind that can; only `claude-code` so far). */
+          kinds: Type.Optional(Type.Array(Type.Literal('claude-code'))),
+          /** How long a terminal UI has to come up before it counts as waiting at a startup screen (default 30 s). */
+          startTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600_000 })),
+        },
+        { additionalProperties: false },
+      ),
+    ),
     // `journal` (byte bounds), `blobCacheMax` and `mcpRelay` (§4.7) come with what they control (§12.3 (4), (5)); until then the closed schema refuses them.
   },
   { additionalProperties: false },
@@ -120,6 +138,8 @@ export interface Instance {
   profiles: Record<string, Record<string, unknown>>;
   options: Record<string, unknown>;
   run: { model?: string; effort?: string };
+  /** What the kind's `resolve` made of the entry (Claude Code: `claudePath`, `configDir`): a pane's command line reads it. */
+  launch?: unknown;
   /** The adapter, built once. */
   adapter(log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void): HarnessAdapter;
 }
@@ -138,6 +158,21 @@ export interface ExecutorConfig {
   warnings?: string[];
   /** Observe settings resolved; `undefined` when observing is off. */
   observe?: ObserveSettings;
+  /** Pane settings resolved (always: whether herdr answers is asked when a pane is wanted). */
+  pane?: PaneSettings;
+}
+
+/** The `pane` section resolved (docs/design/session-placement §5.3). */
+export interface PaneSettings {
+  /** `off`: `observe.herdr` is `off` (no pane opens; `herdr_unavailable` reason `off`). */
+  herdr: 'auto' | 'off';
+  herdrPath?: string;
+  /** Absent: herdr's default server. */
+  server?: string;
+  kinds: 'claude-code'[];
+  startTimeoutMs: number;
+  /** `observe.claudeConfigDirs` (absent: the defaults), where a pane's registry file and transcript are looked for besides its own `CLAUDE_CONFIG_DIR`. */
+  claudeConfigDirs?: string[];
 }
 
 /** The `observe` section resolved (observe-only §2.2). */
@@ -186,6 +221,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig));
   }
   const observe = observeSettings(file, env, fromConfig);
+  const pane = paneSettings(file, fromConfig);
   return {
     path,
     hosts: file.hosts,
@@ -195,7 +231,22 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     maxBindings: file.limits?.maxBindings ?? 32,
     maxConcurrentHarnesses: file.limits?.maxConcurrentHarnesses ?? 4,
     ...(observe ? { observe } : {}),
+    pane,
     ...(warnings.length ? { warnings } : {}),
+  };
+}
+
+/** The `pane` section with its defaults; herdr's switch and binary are `observe`'s. */
+export function paneSettings(file: ExecutorConfigFile, path: (p: string) => string): PaneSettings {
+  const o = file.observe ?? {};
+  const p = file.pane ?? {};
+  return {
+    herdr: o.herdr ?? 'auto',
+    ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
+    ...(p.server ? { server: p.server } : {}),
+    kinds: [...(p.kinds ?? ['claude-code'])],
+    startTimeoutMs: p.startTimeoutMs ?? 30_000,
+    ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(path) } : {}),
   };
 }
 
@@ -286,6 +337,7 @@ async function resolveInstance(
     profiles,
     options: common.options ?? {},
     run: common.run ?? {},
+    launch: resolved.launch,
     adapter(log) {
       adapter ??= module.create({
         name,

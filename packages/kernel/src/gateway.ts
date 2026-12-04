@@ -369,11 +369,16 @@ interface PlacePlan {
   run: RunOverride;
   /** False: the machine's executor is too old to check the directory first. */
   checked: boolean;
+  /** Feature `session.pane`, when the create said `pane`: `pane` it runs in a new herdr tab; `skipped` it runs headless, and why. */
+  hosting?: { pane: true } | { pane: false; skipped?: { reason: string; message: string } };
 }
 
 /** The instance (or another machine's target) an `instance:` name chose (`RunOverride.named`). */
-/** A create's refusals that may pass later (the machine away or late, the executors module down): not kept against its `opId` (PL-5). */
-const CREATE_UNDECIDED: ReadonlySet<string> = new Set(['machine_away', 'timeout', 'aborted', 'unavailable', 'place_check_failed']);
+/** A create's refusals that may pass later (the machine away or late, the executors module down, herdr not running there): not kept against its `opId` (PL-5). */
+const CREATE_UNDECIDED: ReadonlySet<string> = new Set(['machine_away', 'timeout', 'aborted', 'unavailable', 'place_check_failed', 'herdr_unavailable']);
+
+/** How long a pane-hosted create waits for its start (the machine's start timeout, 30 s by default, plus the tab and the shell). */
+const PANE_CREATE_WAIT_MS = 60_000;
 
 const namedInstance = (o: RunOverride): string | undefined => (o.named?.source === 'instance' ? o.named.name.replace(/^instance:/, '') : undefined);
 
@@ -1875,7 +1880,11 @@ export class Gateway {
   private placedHarness(name: string, machine: string, target: string): HarnessAdapter {
     const p = this.modules.placementProvider();
     if (!p?.adapterFor) throw new Error(`harness ${name}: no module runs sessions on other machines here (an executors section in the config)`);
-    const inner = p.adapterFor(machine, target, { cwdOf: (key) => this.placeRecord(key)?.cwd });
+    const inner = p.adapterFor(machine, target, {
+      cwdOf: (key) => this.placeRecord(key)?.cwd,
+      // Feature `session.pane`: its first open asks that machine's executor for a new herdr tab.
+      paneOf: (key) => this.placeRecord(key)?.pane,
+    });
     const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
     return new InstanceHarness(inst, inner);
   }
@@ -2203,7 +2212,8 @@ export class Gateway {
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
-      ...(provided ? { observable: true } : {}),
+      // A pane-hosted session declares itself read only (`session.bound.observe`), read from the log again after a restart.
+      ...(provided || this.placeRecord(sessionKey)?.pane ? { observable: true } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -5770,6 +5780,8 @@ ${a.summary}` }],
     const bound = this.observeBound(sessionKey, row);
     const caps = this.capsOf(sessionKey, bound?.observe, s.harness);
     const placement = this.placementOf(sessionKey, s.harness, row);
+    // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
+    const observed = bound?.observe.origin === 'pane' ? undefined : bound;
     return {
       sessionKey,
       harness: s.harness,
@@ -5781,7 +5793,7 @@ ${a.summary}` }],
       live: this.lanes.has(sessionKey),
       ...(launch ? { launch: launchView(launch) } : {}),
       ...(s.attention ? { attention: s.attention } : {}),
-      ...this.observedInfo(bound),
+      ...this.observedInfo(observed),
       ...(caps ? { caps } : {}),
       ...(placement ? { placement } : {}),
     };
@@ -5789,11 +5801,14 @@ ${a.summary}` }],
 
   /**
    * The latest `session.bound` that carries `observe` of a module agent's session (an adopted
-   * terminal agent, observe-only §2.5), from the session index (no log is read).
+   * terminal agent, observe-only §2.5), or of any session whose binding declares it started in a
+   * pane (`origin: "pane"`, a pane-hosted session, session-placement §5.3), from the session index
+   * (no log is read).
    */
   private observeBound(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): { nativeId: string; observe: ObserveDeclaration } | undefined {
-    if (![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
-    return row?.observe && row.observeNative !== undefined ? { nativeId: row.observeNative, observe: row.observe } : undefined;
+    if (!row?.observe || row.observeNative === undefined) return undefined;
+    if (row.observe.origin !== 'pane' && ![...this.moduleAgents.keys()].some((n) => sessionKey.startsWith(`${n}:`))) return undefined;
+    return { nativeId: row.observeNative, observe: row.observe };
   }
 
   /** The module agent a session runs on (`agents.provide`): its lane's agent, or its key's prefix. */
@@ -5858,7 +5873,8 @@ ${a.summary}` }],
     const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
     if (instance === undefined) return undefined;
     const place = this.placeFor(sessionKey, instance, provided);
-    const observed = row?.observe !== undefined;
+    // A pane-hosted session (`origin: "pane"`) is agents-io's own: its model fields stay; its pane is the index's.
+    const observed = row?.observe !== undefined && row.observe.origin !== 'pane';
     const self = place ? place.self === true : true;
     const hostname = self ? (place?.hostname ?? osHostname()) : place?.hostname;
     let cwd: string | undefined;
@@ -6048,9 +6064,46 @@ ${a.summary}` }],
       const r = await this.command({ type: 'input', sessionKey, input: { inputId, content: args.input.content }, mode: 'queue' }, origin);
       input = r.ok ? (r.value as { inputId: string; disposition: string }) : { inputId, disposition: 'rejected', error: { code: r.code, message: r.message } };
     }
+    // Feature `session.pane`: said only to a create that asked (N0). A pane start is answered once the
+    // terminal UI is up, waits at a startup screen, or failed (bounded); without a first message it starts with the first one.
+    let pane: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped'> = {};
+    if (args.pane !== undefined) {
+      const inPane = plan ? plan.hosting?.pane === true : prior?.pane !== undefined;
+      const skipped = plan?.hosting && !plan.hosting.pane ? plan.hosting.skipped : undefined;
+      if (!inPane) pane = { hosting: 'headless', ...(skipped ? { paneSkipped: skipped } : {}) };
+      else pane = { hosting: 'pane', paneStart: input && input.disposition !== 'rejected' ? await this.paneStarted(sessionKey, input.inputId, PANE_CREATE_WAIT_MS) : { state: 'pending' } };
+    }
     const placement = this.placement(sessionKey);
-    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
-    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}) } satisfies SessionCreateAnswer };
+    if (created && plan) this.log('info', `${sessionKey}: created for agent ${plan.agent.name} on ${plan.place.machine}${plan.cwdShown ? ` in ${plan.cwdShown}` : ''} (${plan.place.kind ?? plan.place.instance})${args.model ? `, model ${args.model}` : ''}${plan.place.pane ? ', in a new herdr tab' : ''}${plan.checked ? '' : ' (not checked: the executor is older)'}`);
+    return { ok: true, value: { sessionKey, created, checked, ...(placement ? { placement } : {}), ...(input ? { input } : {}), ...pane } satisfies SessionCreateAnswer };
+  }
+
+  /**
+   * How a pane-hosted session's start went (feature `session.pane`, §5.2 steps 6-7), from its log:
+   * `session.bound` of its pane (`started`, or `waiting` at a startup screen), the first message
+   * rejected or its turn failing before that (`failed`, the error as `pane_start_failed`); past
+   * `ms`, `pending` (still starting).
+   */
+  private async paneStarted(sessionKey: string, inputId: string, ms: number): Promise<NonNullable<SessionCreateAnswer['paneStart']>> {
+    const deadline = Date.now() + ms;
+    let seq = 0;
+    let turnId: string | undefined;
+    const failed = (message: string, code?: string, detail?: Record<string, unknown>): NonNullable<SessionCreateAnswer['paneStart']> => ({
+      state: 'failed',
+      error: { code: code === 'pane_start_failed' || code === 'herdr_unavailable' || code === 'pane_unsupported' ? code : 'pane_start_failed', message, ...(detail ? { detail } : {}) },
+    });
+    for (;;) {
+      for (const e of this.hub.log.read(sessionKey, seq)) {
+        seq = Math.max(seq, e.seq);
+        const b = e.body;
+        if (b.t === 'session.bound' && b.observe?.origin === 'pane') return { state: b.observe.starting ? 'waiting' : 'started', ...(b.observe.pane ? { pane: b.observe.pane } : {}) };
+        if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
+        if (b.t === 'input.rejected' && b.inputIds.includes(inputId)) return failed(b.reason);
+        if (b.t === 'turn.completed' && turnId !== undefined && b.turnId === turnId) return failed(b.error?.message ?? `the first turn ended ${b.status}`, b.error?.code);
+      }
+      if (Date.now() >= deadline || this.stopped) return { state: 'pending' };
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
 
   /** The agent a create names (else the default): an interactive one, or `no_agent`. */
@@ -6135,6 +6188,7 @@ ${a.summary}` }],
     }
     // The directory, on the machine that will run the harness.
     let checked = true;
+    let paneRefused: { code: string; message: string; detail: Record<string, unknown> } | undefined;
     let localCwd: string | undefined;
     let remoteCwd: string | undefined;
     let cwdShown: string | undefined;
@@ -6155,14 +6209,23 @@ ${a.summary}` }],
       // No directory given on the agent's own machine: the one its instance names there (its `remoteCwd`, else the machine's default).
       remoteCwd = args.cwd ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined);
       const provider = this.modules.placementProvider();
+      // Feature `session.pane`: the same question asks that machine's executor whether its herdr can open a tab for that kind there.
+      const askPane = args.pane !== undefined && args.pane !== false && owner && (m.features ?? []).includes('pane') && 'target' in harness;
       if ((m.features ?? []).includes('query') && provider?.query) {
         try {
-          const v = await provider.query(machine, 'place.check', { ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}) });
+          const v = await provider.query(machine, 'place.check', { ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}), ...(askPane ? { pane: true } : {}) });
           if (typeof v.cwd === 'string') cwdShown = v.cwd;
         } catch (e) {
           const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
           if (err.code === 'cwd_refused') return refusal('cwd_refused', `${machine}: ${err.message}`, { ...err.detail, path: remoteCwd ?? err.detail?.path, machine });
-          if (err.code === 'harness_unknown') harness = refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
+          // The directory and the instance passed (they are checked first there): only the pane cannot be had; said after the harness and the model.
+          if (err.code === 'herdr_unavailable' || err.code === 'pane_unsupported') {
+            // The directory was checked before the pane there (`detail.cwd`): kept for a create that runs headless.
+            const { cwd: shown, ...detail } = err.detail ?? {};
+            if (typeof shown === 'string') cwdShown = shown;
+            paneRefused = { code: err.code, message: `${machine}: ${err.message}`, detail: { ...detail, machine } };
+          }
+          else if (err.code === 'harness_unknown') harness = refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
           else if (err.code === 'machine_away') return refusal('machine_away', `${machine} went offline; start the session when it is back`, { machine });
           else if (err.code === 'unsupported') checked = false;
           else return refusal(err.code ?? 'place_check_failed', `${machine}: ${err.message}`, { machine });
@@ -6173,9 +6236,25 @@ ${a.summary}` }],
     if (!('target' in harness)) return harness;
     if (model && !model.ok) return model;
     if (model?.ok && !model.ready) return refusal('model_unavailable', `${args.model} is not ready on ${machine}: ${model.why ?? 'unknown'}`, { model: args.model, machine, why: model.why ?? 'unknown' });
+    // Feature `session.pane` (docs/design/session-placement §5.3): last, once everything else passed.
+    // `"required"` refuses what cannot host a pane; `true` runs headless and says why (`paneSkipped`).
+    let hosting: PlacePlan['hosting'];
+    if (args.pane === false) hosting = { pane: false };
+    else if (args.pane !== undefined) {
+      const required = args.pane === 'required';
+      let no: { code: string; message: string; detail: Record<string, unknown> } | undefined;
+      if (!owner) no = { code: 'launch_not_allowed', message: 'only the owner opens a session in a herdr tab', detail: { fields: ['pane'], reason: 'not_allowed' } };
+      else if (local) no = { code: 'pane_unsupported', message: 'a pane on this machine comes with a later step', detail: { reason: 'local', machine } };
+      else if (!(m.features ?? []).includes('pane')) no = { code: 'pane_unsupported', message: `${machine}'s aio-exec cannot open panes; update it`, detail: { reason: 'executor_too_old', machine } };
+      else if (paneRefused) no = paneRefused;
+      else if (!checked) no = { code: 'pane_unsupported', message: `${machine}'s executor could not be asked whether herdr runs there`, detail: { reason: 'executor_too_old', machine } };
+      if (no && required) return refusal(no.code, no.message, no.detail);
+      hosting = no ? { pane: false, skipped: { reason: String(no.detail.reason ?? no.code), message: `${no.message}; started headless` } } : { pane: true };
+    }
+    const paneLabel = (args.title ?? agent.name).slice(0, 40);
     const place: PlaceRecord = local
       ? { machine, instance: harness.target, kind: harness.kind }
-      : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }) };
+      : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
     const run: RunOverride = {};
     if (model?.ok) {
       run.named = model.named;
@@ -6183,7 +6262,7 @@ ${a.summary}` }],
       if (model.model !== undefined) run.model = model.model;
     }
     if (args.effort !== undefined) run.effort = args.effort;
-    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined ? { cwdShown } : {}), run, checked };
+    return { ok: true, agent, place, ...(localCwd !== undefined ? { localCwd } : {}), ...(cwdShown !== undefined ? { cwdShown } : {}), run, checked, ...(hosting ? { hosting } : {}) };
   }
 
   /** Write what `placePlan` decided for a new session, in one transaction (PL-5): agent and launch, place, chosen name, `session.placed`. */

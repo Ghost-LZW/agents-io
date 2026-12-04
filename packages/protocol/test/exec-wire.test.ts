@@ -113,7 +113,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query' });
     const q = { t: 'q', qid: 'q_1', op: 'place.check', args: { cwd: '~/src/app', kind: 'claude-code' } };
     expect(errors(ExecHostFrame, q)).toEqual([]);
@@ -121,6 +121,26 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(errors(ExecExecutorFrame, { t: 'qr', qid: 'q_1', ok: true, value: { cwd: '~/src/app', target: 'claude', kind: 'claude-code' } })).toEqual([]);
     expect(errors(ExecExecutorFrame, { t: 'qr', qid: 'q_1', ok: false, error: { code: 'cwd_refused', message: 'outside', retryable: false, detail: { reason: 'outside_roots', path: '/etc' } } })).toEqual([]);
     expect(check(ExecHostFrame, { t: 'qr', qid: 'q_1', ok: true })).toBe(false);
+  });
+
+  it('pane additions (docs/design/session-placement §5.3, step 1a): open.pane in the closed list with its own closed fields, the open answer with hosting, pane, cwd and paneStart, the three pane codes with detail #PR-1 #PL-9', () => {
+    const paneOpen = { ...open, pane: { start: 'turn', label: 'Fix the README' } };
+    expect(errors(ExecHostFrame, paneOpen)).toEqual([]);
+    expect(execRefusedField(paneOpen)).toBeUndefined();
+    expect(execRefusedField({ ...open, pane: { start: 'now', command: 'sh' } })).toBe('pane.command');
+    expect(execRefusedField({ ...open, pane: { start: 'now', env: { A: '1' } } })).toBe('pane.env');
+    expect(check(ExecHostFrame, { ...open, pane: { start: 'later' } })).toBe(false);
+    expect(check(ExecHostFrame, { ...open, pane: { start: 'now', label: 'x'.repeat(41) } })).toBe(false);
+    expect(wire.EXEC_OPEN_FIELDS).toContain('pane');
+    expect(wire.EXEC_PANE_FIELDS).toEqual(['server', 'label', 'start']);
+    const value = { esid: `e_${'a'.repeat(26)}`, mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p3' }, cwd: '~/src/app', paneStart: { state: 'pending' } };
+    expect(check(wire.ExecOpenValue, value)).toBe(true);
+    expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab' } } } })).toBe(true);
+    expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'gone' } })).toBe(false);
+    for (const code of ['herdr_unavailable', 'pane_unsupported', 'pane_start_failed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
+    expect(execError('pane_start_failed', 'x', { step: 'tab', pane: 'w1:p3' })).toEqual({ code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab', pane: 'w1:p3' } });
+    const res = { t: 'res', cid: 'o:x', ok: false, error: execError('herdr_unavailable', 'herdr is not running', { reason: 'not_running' }) };
+    expect(errors(ExecExecutorFrame, res)).toEqual([]);
   });
 
   it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 64; the new error codes #PR-1', () => {

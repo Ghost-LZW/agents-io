@@ -60,11 +60,15 @@ local ends (as the local principal)
                                                                       (answers what a child you wait on asks, as you; --choose: the
                                                                        options as numbered, one question; ";" between questions)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
-                [--detach] [--timeout 2m] [<first message…>]          (a session there: prints its key and where it runs, then follows
+                [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [<first message…>]
+                                                                      (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
-                                                                       65 a refused value (its code first: machine_unknown, cwd_refused,
-                                                                       harness_unavailable, model_unknown, …), 75 machine away, 69 no daemon
-                                                                       or an older one, 77 not allowed; a relative --cwd is this machine's)
+                                                                       --pane: in a new herdr tab on that machine, the first message as its
+                                                                       prompt, read only from here (else headless, saying why); --pane-required:
+                                                                       a tab or refused; 65 a refused value (its code first: machine_unknown,
+                                                                       cwd_refused, harness_unavailable, model_unknown, herdr_unavailable, …),
+                                                                       70 the tab did not start, 75 machine away, 69 no daemon or an older one,
+                                                                       77 not allowed; a relative --cwd is this machine's)
   aio models    [--on <machine>] [--kind <k>] [--session <key>] [--json]
                                                                       (the model names a machine knows: presets, its instances; --model takes them)
   aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
@@ -214,6 +218,9 @@ export function parseCli(argv: string[]): CliArgs {
         owner: { type: 'string', multiple: true },
         machine: { type: 'string' },
         json: { type: 'boolean' },
+        pane: { type: 'boolean' },
+        'pane-required': { type: 'boolean' },
+        headless: { type: 'boolean' },
         purge: { type: 'boolean' },
         allow: { type: 'boolean' },
         deny: { type: 'boolean' },
@@ -681,7 +688,7 @@ async function followTurn(sub: AsyncIterable<SessionEvent>, inputId: string): Pr
 }
 
 /** The codes of a value `aio new` was refused for (exit 65, the code first on stderr). */
-const REFUSED_VALUE = new Set(['no_agent', 'machine_unknown', 'cwd_refused', 'harness_unavailable', 'model_unknown', 'model_unavailable', 'launch_not_allowed', 'machine_mismatch']);
+const REFUSED_VALUE = new Set(['no_agent', 'machine_unknown', 'cwd_refused', 'harness_unavailable', 'model_unknown', 'model_unavailable', 'launch_not_allowed', 'machine_mismatch', 'herdr_unavailable', 'pane_unsupported']);
 
 /**
  * A refusal of `aio new` / `aio models` as the CLI's exit codes say it: `invalid_frame` from a
@@ -720,6 +727,13 @@ export function newCwd(cwd: string | undefined, on: string | undefined, base: st
  */
 async function newSession(a: CliArgs): Promise<number> {
   const text = a.rest.join(' ').trim();
+  const paneFlags = (['pane', 'pane-required', 'headless'] as const).filter((k) => a.values[k] === true);
+  if (paneFlags.length > 1) {
+    console.error(`aio new: --${paneFlags.join(' and --')} say different things; give one`);
+    return 2;
+  }
+  // Feature `session.pane`: none of them is the machine's default (headless until pane input lands).
+  const pane = a.values.pane ? true : a.values['pane-required'] ? ('required' as const) : a.values.headless ? false : undefined;
   const limit = str(a, 'timeout');
   const timeoutMs = limit !== undefined ? parseDuration(limit) : undefined;
   const client = await LocalClient.connect(socketOf(a));
@@ -736,13 +750,21 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
+        ...(pane !== undefined ? { pane } : {}),
       });
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
-      return await placeRefusal(client, e, 'new', 'session.create.place');
+      return await placeRefusal(client, e, 'new', pane !== undefined ? 'session.pane' : 'session.create.place');
     }
-    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(r.placement)}` : ''}`);
+    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(r.placement)}` : ''}${paneColumn(r)}`);
     if (!r.checked) console.error(`not checked: ${r.placement?.machine ?? 'that machine'}'s executor is older; a refused directory ends the first turn instead`);
+    if (pane !== undefined && r.hosting === undefined) console.error('this daemon is older: it has no session.pane, so the session runs headless');
+    if (r.paneStart?.state === 'failed') {
+      // The machine's message says what comes next (the next message tries again, or the session cannot start again).
+      console.error(`${r.paneStart.error?.code ?? 'pane_start_failed'}: ${r.paneStart.error?.message ?? 'the tab did not start'}`);
+      return 70;
+    }
+    if (r.paneStart?.state === 'waiting') console.error(`waiting in ${paneText(r.paneStart.pane ?? r.placement?.pane)}: answer its startup screen there`);
     if (r.input?.error) {
       console.error(`created; the first message was not taken: ${r.input.error.code}: ${r.input.error.message}`);
       return 1;
@@ -771,6 +793,25 @@ async function newSession(a: CliArgs): Promise<number> {
     if (timer) clearTimeout(timer);
     client.close();
   }
+}
+
+/** `herdr w1:p3` (the server named when it is not the default). */
+function paneText(p: { server?: string; id: string } | undefined): string {
+  return p ? `herdr ${p.server && p.server !== 'default' ? `${p.server} ` : ''}${p.id}` : 'its herdr tab';
+}
+
+/**
+ * What `aio new` adds to the placement line (feature `session.pane`): `in herdr w1:p3 (new tab)`, or
+ * `headless (herdr is not running on box-c)` when a pane was asked for and could not be had.
+ */
+export function paneColumn(r: Pick<SessionCreateAnswer, 'hosting' | 'paneStart' | 'paneSkipped' | 'placement'>): string {
+  if (r.hosting === 'pane') {
+    const p = r.paneStart?.pane ?? r.placement?.pane;
+    if (r.paneStart?.state === 'pending') return '  in a new herdr tab with the first message';
+    return p ? `  in ${paneText(p)} (new tab)` : '  in a new herdr tab';
+  }
+  if (r.hosting === 'headless') return `  headless${r.paneSkipped ? ` (${r.paneSkipped.message.replace(/; started headless$/, '')})` : ''}`;
+  return '';
 }
 
 /** `aio models` (feature `models`): the model names a machine knows, one line each (`--json`: the answer as is). */

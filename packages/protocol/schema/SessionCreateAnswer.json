@@ -141,6 +141,101 @@
           }
         }
       }
+    },
+    "hosting": {
+      "anyOf": [
+        {
+          "const": "headless",
+          "type": "string"
+        },
+        {
+          "const": "pane",
+          "type": "string"
+        }
+      ]
+    },
+    "paneStart": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "const": "started",
+              "type": "string"
+            },
+            {
+              "const": "waiting",
+              "type": "string"
+            },
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "type": "string"
+            }
+          ]
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "detail": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "paneSkipped": {
+      "type": "object",
+      "required": [
+        "reason",
+        "message"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
     }
   }
 }

@@ -14,7 +14,8 @@ import type { OpenBody } from './open-args.js';
  *
  * Records (`k`): `jid`, `bind`, `gen` (a rebind), `native`, `ev`, `intent`, `res`, `turn` (a turn
  * ended here without an event: its session was closed by the host), `ack` and `rack` (hints: the
- * authoritative values come with `resume`), `sync`, `epoch`, `forget`.
+ * authoritative values come with `resume`), `sync`, `epoch`, `forget`, and a pane start's `tab`,
+ * `tab.done` and `launch` (docs/design/session-placement §5.3).
  *
  * An observe session's `ev` carries `obs`, the transcript cursor its event came from
  * (docs/design/observe-only §4.6), in the same record, so the cursor and its event are journaled
@@ -43,7 +44,29 @@ export type JournalRecord =
   | { k: 'epoch'; he: number }
   | { k: 'forget'; bid: string }
   /** An observe binding the host closed: never reopened at start (a new `bind` opens it again). */
-  | { k: 'end'; bid: string };
+  | { k: 'end'; bid: string }
+  /**
+   * A pane start (docs/design/session-placement §5.2, §5.3), under the open's `cid`: `tab` before
+   * herdr is asked for a tab (fsynced), `tab.done` with what it opened, `launch` before the launch
+   * line (fsynced; the uuid is then excluded from the observe scan). Kept across `forget`.
+   */
+  | { k: 'tab'; bid: string; cid: string }
+  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string }
+  /** `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`). */
+  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; launchId: string };
+
+/** What the journal knows of a binding's pane start (the last open that asked for one). */
+export interface PaneRecord {
+  bid: string;
+  cid: string;
+  step: 'tab' | 'tab.done' | 'launch';
+  server?: string;
+  tab?: string;
+  pane?: string;
+  terminal?: string;
+  uuid?: string;
+  pid?: number;
+}
 
 export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
 
@@ -106,6 +129,8 @@ export class Journal {
   readonly bindings = new Map<string, BindingState>();
   /** The last observe cursor per `<harness>:<nativeId>`, whatever binding read it (kept across `forget`). */
   readonly obsCursors = new Map<string, ObsRecordCursor>();
+  /** Pane starts by binding (kept across `forget`): at most one tab per open, and the uuids agents-io launched. */
+  readonly panes = new Map<string, PaneRecord>();
   jid = '';
   syncN = 0;
   /** The highest `hostEpoch` this journal has seen; lower ones are refused (§4.4). */
@@ -259,6 +284,17 @@ export class Journal {
       case 'forget':
         this.bindings.delete(rec.bid);
         return;
+      case 'tab':
+        this.panes.set(rec.bid, { bid: rec.bid, cid: rec.cid, step: 'tab' });
+        return;
+      case 'tab.done':
+      case 'launch': {
+        const p = this.panes.get(rec.bid);
+        const base: PaneRecord = p && p.cid === rec.cid ? p : { bid: rec.bid, cid: rec.cid, step: 'tab' };
+        const { k, launchId: _l, ...rest } = rec as typeof rec & { launchId?: string };
+        this.panes.set(rec.bid, { ...base, ...rest, step: k });
+        return;
+      }
     }
     const b = this.bindings.get(rec.bid);
     if (!b) return;

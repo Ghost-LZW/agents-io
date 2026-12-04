@@ -41,8 +41,8 @@ describe('place.check', () => {
 
   it('answers a q with a qr of the same qid; an op it does not know is unsupported', async () => {
     const { cfg } = await config();
-    expect(answerQuery({ t: 'q', qid: 'q_1', op: 'place.check', args: {} }, cfg)).toMatchObject({ t: 'qr', qid: 'q_1', ok: true });
-    expect(answerQuery({ t: 'q', qid: 'q_2', op: 'past.list', args: {} }, cfg)).toMatchObject({ t: 'qr', qid: 'q_2', ok: false, error: { code: 'unsupported' } });
+    expect(await answerQuery({ t: 'q', qid: 'q_1', op: 'place.check', args: {} }, cfg)).toMatchObject({ t: 'qr', qid: 'q_1', ok: true });
+    expect(await answerQuery({ t: 'q', qid: 'q_2', op: 'past.list', args: {} }, cfg)).toMatchObject({ t: 'qr', qid: 'q_2', ok: false, error: { code: 'unsupported' } });
   });
 
   it('the home is shortened to ~, never a path under it #PL-1', () => {
