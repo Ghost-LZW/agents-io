@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
-import type { Tier } from '@agents-io/protocol';
-import { CommandError, type LocalClient } from '@agents-io/kernel';
+import type { SessionCaps, SessionEvent, Tier } from '@agents-io/protocol';
+import { CommandError, capsColumn, capsLine, type LocalClient } from '@agents-io/kernel';
 import { EventRenderer } from './render.js';
 import { formatNotice, formatWait } from './wait-format.js';
 import { WatchSpecError, formatWatch, parseWatchSpec } from './watch-spec.js';
@@ -37,6 +37,33 @@ export const ATTACH_HELP = [
   '/waits stop <id> | /waits resume <id>   stop telling you about one; tell again from where it stopped',
   '/quit           detach (Ctrl-D too); //text sends text starting with /',
 ].join('\n');
+
+/** The `/interrupt` line for a session that cannot be stopped: clearing the queue still works. */
+const CLEAR_ONLY = '/interrupt --clear  drop what waits (this session cannot be stopped)';
+
+/**
+ * `ATTACH_HELP` for a session that can do what `caps` says (feature `session.caps`): without
+ * `/steer` when it cannot steer, `/interrupt` only as `--clear` when it cannot be stopped; all of
+ * it while its caps are unknown.
+ */
+export function attachHelp(caps?: SessionCaps): string {
+  return ATTACH_HELP.split('\n')
+    .filter((l) => !(caps?.steer === 'none' && l.startsWith('/steer')))
+    .map((l) => (caps?.interrupt === false && l.startsWith('/interrupt') ? CLEAR_ONLY : l))
+    .join('\n');
+}
+
+/**
+ * The events after which what a session can do may have changed (`session.caps`'s first increment:
+ * the client reads `sessions` again): a new binding (an observed agent's declaration comes with it;
+ * `session.bound` reaches only tier `full`, so the turn it opens for, `turn.started`, on every tier),
+ * its machine going away (a notice: not on `headline` or `final`), a turn ending (a terminal UI that
+ * held the session leaves after one).
+ */
+export function capsMayChange(e: SessionEvent): boolean {
+  const t = e.body.t;
+  return t === 'session.bound' || t === 'turn.started' || t === 'turn.completed' || (e.body.t === 'notice' && e.body.code === 'executor_away');
+}
 
 /** One stdin line → what the attach end does with it. */
 export function parseAttachLine(line: string): AttachAction {
@@ -116,11 +143,43 @@ export async function runAttach(o: AttachOptions): Promise<void> {
   const renderer = new EventRenderer({ ...(o.color !== undefined ? { color: o.color } : {}), ...(o.verbose ? { verbose: true } : {}), tier: o.tier });
   const sub = await client.subscribe({ sessionKey, tier: o.tier, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) });
   out(`attached to ${sessionKey} (tier ${o.tier}, head ${sub.head}). Type to talk, /help for commands.\n`);
+  // Feature `session.caps`: what the session can do, from the subscribe answer; said once, and again when it changes.
+  let quitting = false;
+  let caps = sub.caps;
+  let said: string | undefined;
+  const sayCaps = (fresh: SessionCaps, note: string | undefined) => {
+    caps = fresh;
+    const line = capsLine(fresh, note);
+    if (line !== said) out(`${line}\n`);
+    said = line;
+  };
+  const info = async () => (await client.sessions().catch(() => undefined))?.find((s) => s.sessionKey === sessionKey);
+  // A read-only session's note (why, and where to type instead) is on its `SessionInfo`.
+  if (sub.caps) sayCaps(sub.caps, sub.caps.readOnly ? (await info())?.observed?.note : undefined);
+  // One `sessions` read at a time; changes that come meanwhile are read once after it.
+  let checking = false;
+  let again = false;
+  const recheck = async () => {
+    if (checking) return void (again = true);
+    checking = true;
+    try {
+      do {
+        again = false;
+        const i = await info();
+        if (i?.caps) sayCaps(i.caps, i.observed?.note);
+      } while (again && !quitting);
+    } finally {
+      checking = false;
+    }
+  };
 
   const rl = createInterface({ input: o.input, terminal: false });
-  let quitting = false;
   const events = (async () => {
-    for await (const e of sub) out(renderer.render(e));
+    for await (const e of sub) {
+      out(renderer.render(e));
+      // Only for what happens from now on: the replay before it is what the subscribe answer already reflects.
+      if (e.seq > sub.head && capsMayChange(e)) void recheck();
+    }
     if (!quitting) out('\n[subscription ended]\n');
     rl.close();
   })();
@@ -143,7 +202,7 @@ export async function runAttach(o: AttachOptions): Promise<void> {
         out(`   ${a.message}\n`);
         break;
       case 'help':
-        out(ATTACH_HELP + '\n');
+        out(attachHelp(caps) + '\n');
         break;
       case 'quit':
         quitting = true;
@@ -153,6 +212,8 @@ export async function runAttach(o: AttachOptions): Promise<void> {
         await report('input', client.input(sessionKey, a.text, 'queue'));
         break;
       case 'steer':
+        // Sent as a steer all the same: the lane queues one it cannot do (and the caps read here may be stale); said first.
+        if (caps?.steer === 'none') out('   this session cannot steer; the daemon queues it instead\n');
         await report('steer', client.input(sessionKey, a.text, 'steer'));
         break;
       case 'interrupt':
@@ -201,7 +262,7 @@ export async function runAttach(o: AttachOptions): Promise<void> {
       case 'sessions':
         try {
           for (const s of await client.sessions()) {
-            out(`   ${s.sessionKey === sessionKey ? '*' : ' '} ${s.sessionKey}  ${s.state}  seq ${s.head}${s.turnId ? `  turn ${s.turnId}` : ''}${s.queued ? `  ${s.queued} queued` : ''}${s.pendingRequests.length ? `  requests: ${s.pendingRequests.join(', ')}` : ''}\n`);
+            out(`   ${s.sessionKey === sessionKey ? '*' : ' '} ${s.sessionKey}  ${s.state}  seq ${s.head}${s.turnId ? `  turn ${s.turnId}` : ''}${s.queued ? `  ${s.queued} queued` : ''}${s.pendingRequests.length ? `  requests: ${s.pendingRequests.join(', ')}` : ''}${s.caps ? `  ${capsColumn(s.caps)}` : ''}\n`);
           }
         } catch (e) {
           out(`   (sessions failed: ${(e as Error).message})\n`);

@@ -984,8 +984,15 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   turn rendered there once, its questions asked there, one line when it ends. In a chat, the owner's
   `/run <agent> <text>` dispatches a task run and `/waits` lists and stops waits (docs/CHANNELS.md §2).
 - `aio sessions` prints one line per session, tab-separated: key, state, `seq <head>`, then
-  `turn`, `requests`, `cwd`, `env` when there are any, and last `attention <state>` with what is
-  pending in parentheses (e.g. `attention needs_you (request r1, 2 queued)`; LN-11).
+  `turn`, `requests`, `cwd`, `env` when there are any, what the session can do once its harness was
+  probed (`can steer,stop,queue`, only what it can; `read only`; feature `session.caps`, CL-1), and
+  last `attention <state>` with what is pending in parentheses (e.g.
+  `attention needs_you (request r1, 2 queued)`; LN-11). `--json` prints `SessionInfo[]` as is.
+- `aio attach` prints what the session can do under its first line (`can: steer at tool
+  boundaries, stop, approvals`, what it cannot after `; cannot:`; `read only: <why>`), again when it
+  changes; `/help` leaves out `/steer` where it cannot work and offers only `/interrupt --clear` where the
+  session cannot be stopped, and a `/steer` on a session that cannot steer says the daemon queues
+  it (docs/HOSTS.md §4.18).
 - `aio tail` prints one JSON `InboundItem` per line (with its `cursor`) and keeps
   long-polling; it never acks. `--once` prints what is pending and exits.
 - Exit codes besides a run's: 1 failed, 2 usage / config error (also an unknown
