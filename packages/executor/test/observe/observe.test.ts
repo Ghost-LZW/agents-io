@@ -132,13 +132,13 @@ describe('observe-only invariants', () => {
     for (const never of ['argv-token-xyz', '/secret/', 'a generated title from the conversation', 'acct-0000-fixture-owner', 'org-0000-fixture', 'inbox-token-never-read']) expect(all).not.toContain(never);
   });
 
-  it('discovery never reads a registry file it was not asked for by pid, nor any file of a process it does not list #OV-1', () => {
+  it('discovery never reads a registry file it was not asked for by pid, nor any file of a process it does not list #OV-1', async () => {
     const m = machine();
     const c = claudeDir(m.base);
     // Another process's registry and its key, and a pid that is not Claude Code at all.
     c.registry(4242, { sessionId: 'other', cwd: m.app, procStartSec: T });
     spy.paths.length = 0;
-    new Discovery({ claudeConfigDirs: [m.dir], uid: 501, cwdRoots: [m.base] }).scan();
+    await new Discovery({ claudeConfigDirs: [m.dir], uid: 501, cwdRoots: [m.base] }).scan();
     expect(spy.paths.filter((p) => p.includes(`${join('sessions', '4242')}`))).toEqual([]);
     expect(spy.paths.filter((p) => p.endsWith('.key'))).toEqual([]);
     expect(spy.paths.filter((p) => p.includes('900001'))).toEqual([]);

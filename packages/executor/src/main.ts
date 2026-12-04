@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, delimiter, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -80,7 +80,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
     if (values['no-run']) return 0;
     try {
-      return await serve(stateDir, configPath, log);
+      return await serve(stateDir, configPath, log, env);
     } catch (e) {
       // The executor already runs here: it reads the token at its next connection; a host it did not serve needs a restart.
       if (!(e instanceof LockError)) throw e;
@@ -88,7 +88,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       return 0;
     }
   }
-  if (cmd === 'run') return serve(stateDir, configPath, log);
+  if (cmd === 'run') return serve(stateDir, configPath, log, env);
   if (cmd === 'observe') {
     // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
     const { observeCommand } = await import('./observe/cli.js');
@@ -109,9 +109,21 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   return 2;
 }
 
+/**
+ * Test-only (the observe e2e, docs/design/observe-only §12): `AIO_EXEC_OBSERVE_PS` names a file of
+ * `ps` output read instead of running `ps`; `AIO_EXEC_OBSERVE_SCAN_MS` shortens the 4 s scan.
+ */
+function observeTestHooks(env: NodeJS.ProcessEnv) {
+  const ps = env.AIO_EXEC_OBSERVE_PS;
+  const scan = Number(env.AIO_EXEC_OBSERVE_SCAN_MS);
+  if (!ps && !(scan > 0)) return undefined;
+  return { ...(ps ? { ps: () => readFileSync(ps, 'utf8') } : {}), ...(scan > 0 ? { scanMs: scan, pace: { scanMs: scan, runningMs: 100, idleMs: 200 } } : {}) };
+}
+
 /** Run until SIGINT or SIGTERM. */
-async function serve(stateDir: string, configPath: string, log: ExecLog): Promise<number> {
-  const exec = await runExecutor({ stateDir, configPath, log });
+async function serve(stateDir: string, configPath: string, log: ExecLog, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const hooks = observeTestHooks(env);
+  const exec = await runExecutor({ stateDir, configPath, log, ...(hooks ? { observe: hooks } : {}) });
   log('info', `serving ${[...exec.runtimes.keys()].join(', ')}`);
   await new Promise<void>((done) => {
     const stop = () => void exec.stop().then(done);

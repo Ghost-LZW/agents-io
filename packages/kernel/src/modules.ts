@@ -9,6 +9,7 @@ import type {
   ExternalCalloutAnswer,
   ExternalCalloutArgs,
   ExternalSender,
+  HarnessAdapter,
   IdentifyArgs,
   Identity,
   IdentityEntry,
@@ -1033,8 +1034,11 @@ export interface KernelBackend {
       loopGuardExemptPrincipals?: readonly string[];
       eager?: boolean;
       reset?: boolean;
+      resume?: string;
     },
   ): Promise<{ workerPid?: number } | void>;
+  /** A module's agent outside the config (`KernelContext.agents.provide`). */
+  provideAgent?(name: string, adapter: HarnessAdapter): void;
   laneWorkerPid?(sessionKey: string): number | undefined;
   closeLane?(sessionKey: string, reason?: string): Promise<void>;
   setSessionInstructions?(sessionKey: string, instructions: string | null): Promise<void>;
@@ -1189,6 +1193,11 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
     agents: {
       names: () => [...live().agentNames()],
       tools: (agent) => live().agentTools(agent),
+      provide: (name, adapter) => {
+        const fn = live().provideAgent;
+        if (!fn) throw Object.assign(new Error('agents provided by a module are not supported by this kernel'), { code: 'unsupported' });
+        fn(text(name, 'agents.provide: name'), adapter);
+      },
     },
     router: {
       identify: async (a) => live().identify(a),

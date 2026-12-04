@@ -7,6 +7,8 @@ import {
   type ExecHello,
   type ExecHostFrame,
   type ExecInventoryEntry,
+  type ExecObserved,
+  type ExecObservedFrame,
   type ExecRes,
   type ExecResume,
   type HarnessEvent,
@@ -16,7 +18,7 @@ import {
 import { Enrollment } from './enroll.js';
 import { LogTurns } from './filter.js';
 import { newBid, newHostId } from './ids.js';
-import { ensureTables, TENANT, type CursorRow, type MachineRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
+import { ensureTables, TENANT, type CursorRow, type MachineRow, type ObserveRow, type OutboxRow, type OutboxState, type SessionRow } from './tables.js';
 
 /*
  * The session host's side of its executors (docs/design/host-executor §4.4, §5, §6.3, §7.1), one
@@ -31,7 +33,26 @@ import { ensureTables, TENANT, type CursorRow, type MachineRow, type OutboxRow, 
  *
  * First increment (§12.3): acks, racks and `welcome` follow a plain commit (no durability barrier
  * yet), so the guarantees hold against a process crash, not a power loss (§6.3).
+ *
+ * Observe-only (docs/design/observe-only §2.3): it keeps each machine's last `observed` list and the
+ * adopted sessions (`module_executors_observe`); the `executors` feature adopts from them.
  */
+
+/** An observed terminal agent as the host lists it: the machine's entry, and the session that adopted it. */
+export interface ObservedView extends ExecObserved {
+  machine: string;
+  machineId: string;
+  /** The machine's link is live now (else: the list is its last one, `at`). */
+  machineLive: boolean;
+  /** The machine's list `rev` and when it came. */
+  rev: number;
+  at: number;
+  /** The host session that adopted it, if any. */
+  session?: string;
+}
+
+/** The host session key of an observed terminal agent (waited-on §3.2's key). */
+export const observeSessionKey = (machineId: string, nativeId: string): string => `observe:${machineId}/${nativeId}`;
 
 export type HostLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
 
@@ -476,6 +497,8 @@ export class ExecutorHost {
       listed.set(b.bid, b);
     }
     this.db.prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(JSON.stringify(hello.inventory), Date.now(), Date.now(), TENANT, machineId);
+    // An executor that observes nothing (off, or older) has no terminal agents: its last list goes.
+    this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
 
     const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, machineId) as { bid: string }[]).map((r) => r.bid);
     const routes = bids.map((bid) => this.route(bid)!);
@@ -625,6 +648,98 @@ export class ExecutorHost {
     this.dirtyRacks.add(row.bid);
     this.scheduleFlush();
     for (const w of [...(this.waiters.get(res.cid) ?? [])]) w(res);
+  }
+
+  // ---- observe (docs/design/observe-only §2.3, §2.5) --------------------------------
+
+  /** An executor's `observed` frame: its whole list now. */
+  observed(link: LinkHandle, f: ExecObservedFrame): void {
+    this.storeObserved(link.machineId, f.rev, f.list);
+  }
+
+  private storeObserved(machineId: string, rev: number, list: ExecObserved[]): void {
+    this.db
+      .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
+      .run(TENANT, machineId, rev, JSON.stringify(list), Date.now());
+  }
+
+  /** Every approved machine's last list, machines by name, each list in the executor's order. */
+  observedLists(machineName?: string): ObservedView[] {
+    const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number }[];
+    const adopted = new Map<string, string>();
+    for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
+      for (const id of JSON.parse(r.native_ids) as string[]) adopted.set(`${r.machine_id}/${id}`, r.session_key);
+    }
+    const out: ObservedView[] = [];
+    const machines = rows
+      .map((r) => ({ r, m: this.enroll.machineById(r.machine_id) }))
+      .filter((x): x is { r: (typeof rows)[number]; m: MachineRow } => !!x.m && x.m.state === 'approved' && (machineName === undefined || x.m.name === machineName))
+      .sort((a, b) => (a.m.name < b.m.name ? -1 : a.m.name > b.m.name ? 1 : 0));
+    for (const { r, m } of machines) {
+      let list: ExecObserved[] = [];
+      try {
+        list = JSON.parse(r.list_json) as ExecObserved[];
+      } catch {}
+      for (const e of list) {
+        const session = e.nativeId !== undefined ? adopted.get(`${m.machine_id}/${e.nativeId}`) : undefined;
+        out.push({ ...e, machine: m.name, machineId: m.machine_id, machineLive: this.isLive(m.machine_id), rev: r.rev, at: r.at, ...(session ? { session } : {}) });
+      }
+    }
+    return out;
+  }
+
+  observeRow(sessionKey: string): ObserveRow | undefined {
+    return this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND session_key = ?').get(TENANT, sessionKey) as ObserveRow | undefined;
+  }
+
+  /** The adopted sessions to keep open (not ended, not forgotten). */
+  observeRows(): ObserveRow[] {
+    return this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[];
+  }
+
+  /** Record an adoption (again: a re-follow of a forgotten or ended one starts a new life of the same session). */
+  adoptObserved(o: { sessionKey: string; machineId: string; harness: string; nativeId: string; by: string }): void {
+    const row = this.observeRow(o.sessionKey);
+    if (!row) {
+      this.db
+        .prepare('INSERT INTO module_executors_observe (tenant, session_key, machine_id, harness, native_ids, adopted_by, adopted_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(TENANT, o.sessionKey, o.machineId, o.harness, JSON.stringify([o.nativeId]), o.by, Date.now());
+      return;
+    }
+    this.db.prepare('UPDATE module_executors_observe SET ended_at = NULL, forgotten_at = NULL, adopted_by = ?, adopted_at = ? WHERE tenant = ? AND session_key = ?').run(o.by, Date.now(), TENANT, o.sessionKey);
+    this.observedNative(o.sessionKey, o.nativeId);
+  }
+
+  /** The session now holds another native id too (a `/clear` in the same terminal). */
+  observedNative(sessionKey: string, nativeId: string): void {
+    const row = this.observeRow(sessionKey);
+    if (!row) return;
+    const ids = JSON.parse(row.native_ids) as string[];
+    if (ids.includes(nativeId)) return;
+    this.db.prepare('UPDATE module_executors_observe SET native_ids = ? WHERE tenant = ? AND session_key = ?').run(JSON.stringify([...ids, nativeId]), TENANT, sessionKey);
+  }
+
+  /** The terminal agent exited (`closed`), or the owner forgot it. */
+  observeEnded(sessionKey: string, how: 'ended' | 'forgotten'): void {
+    this.db.prepare(`UPDATE module_executors_observe SET ${how === 'ended' ? 'ended_at' : 'forgotten_at'} = ? WHERE tenant = ? AND session_key = ?`).run(Date.now(), TENANT, sessionKey);
+  }
+
+  /**
+   * `aio observe forget`: the session's stream says it ended (`session_ended`, written through its
+   * lane like the executor's events, before the lane closes the binding). False when it has no binding.
+   */
+  observeForget(sessionKey: string, instance: string, machineName: string): boolean {
+    this.observeEnded(sessionKey, 'forgotten');
+    const row = this.bindingOf(sessionKey, instance);
+    const r = row ? this.route(row.bid) : undefined;
+    if (!r) return false;
+    this.own(r, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: `forgotten: this session no longer follows the terminal agent on ${machineName}` } });
+    return true;
+  }
+
+  /** The binding of a session on an instance, if it has one. */
+  bindingOf(sessionKey: string, instance: string): SessionRow | undefined {
+    return this.db.prepare('SELECT * FROM module_executors_sessions WHERE tenant = ? AND session_key = ? AND instance = ?').get(TENANT, sessionKey, instance) as SessionRow | undefined;
   }
 
   // ---- acks (§6.3) -------------------------------------------------------------------

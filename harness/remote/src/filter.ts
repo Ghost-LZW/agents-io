@@ -16,6 +16,8 @@ export interface TurnView {
   opened(turnId: string): boolean;
   /** The status of this turn's `turn.completed` in the log, if it has one. */
   settled(turnId: string): string | undefined;
+  /** A host turn of the log carries this `nativeTurnId` (an observed delivery's turn, observe-only §4.6). */
+  nativeTurn?(nativeTurnId: string): boolean;
 }
 
 export interface FilterContext {
@@ -27,6 +29,11 @@ export interface FilterContext {
   dispatched(turnId: string): boolean;
   /** Turns already fenced with their one notice. */
   fenced: Set<string>;
+  /**
+   * The binding adopts a terminal agent (an observe instance, observe-only §2.3): a turn the host did
+   * not dispatch must be `o:<native turn id>`, started `foreign` or `harness`.
+   */
+  observe?: boolean;
 }
 
 /** What the proxy does with one executor event besides passing (a rebuilt copy of) it on. */
@@ -76,8 +83,8 @@ const HARNESS_BODIES = new Set([
   'notice',
 ]);
 
-/** Notice codes only the host writes about executors; an executor's are rewritten to `other` (§6.7). */
-const RESERVED_NOTICE = /^(continuity|executor_away|machine_.*)$/;
+/** Notice codes only the host writes about executors (and, observe-only §2.5, about an observed session's end); an executor's are rewritten to `other` (§6.7). */
+const RESERVED_NOTICE = /^(continuity|session_ended|executor_away|machine_.*)$/;
 
 /** Rebuild, fence and deduplicate one executor event (`jid` is the link's journal). */
 export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext): FilterResult {
@@ -131,6 +138,13 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     if (ctx.turns.opened(turnId) && settled === undefined) return { effects };
     if (settled === undefined) {
       const host = b.initiator === undefined || b.initiator === 'host';
+      if (ctx.observe && !ctx.dispatched(turnId)) {
+        // The `o:` rule: an observed terminal's own turns only, never one dressed as the host's.
+        if (host || !turnId.startsWith('o:')) return fence(e, b, turnId, 'not_observed', ctx, effects);
+        // A replay of a turn the host delivered there and already has under its own id.
+        if (ctx.turns.nativeTurn?.(turnId.slice(2))) return fence(e, b, turnId, 'delivered', ctx, effects);
+        return { event: e, effects };
+      }
       // A host turn the proxy never dispatched: the host lost it (restored from a backup).
       if (!host || ctx.dispatched(turnId)) return { event: e, effects };
       return fence(e, b, turnId, 'backup', ctx, effects);
@@ -138,8 +152,13 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     return fence(e, b, turnId, settled, ctx, effects);
   }
   if (settled !== undefined) return fence(e, b, turnId, settled, ctx, effects);
-  if (b.t === 'turn.adopted') return ctx.turns.opened(turnId) ? { effects } : { event: e, effects };
-  if (!ctx.turns.opened(turnId)) return fence(e, b, turnId, 'backup', ctx, effects);
+  if (b.t === 'turn.adopted') {
+    if (ctx.turns.opened(turnId)) return { effects };
+    // An observe binding's terminal turns arrive as `o:` `turn.started` only: an adoption the host did not dispatch would open a turn past the `o:` rule.
+    if (ctx.observe && !ctx.dispatched(turnId)) return fence(e, b, turnId, 'not_observed', ctx, effects);
+    return { event: e, effects };
+  }
+  if (!ctx.turns.opened(turnId)) return fence(e, b, turnId, ctx.observe && !ctx.dispatched(turnId) ? 'not_observed' : 'backup', ctx, effects);
   if (b.t === 'turn.completed') effects.turnDone = turnId;
   return { event: e, effects };
 }
@@ -157,7 +176,11 @@ function fence(e: HarnessEvent, b: Record<string, unknown> & { t: string }, turn
   const message =
     why === 'backup'
       ? `${turnId} ran on ${ctx.machineName} after the host's last backup: ${status}`
-      : `${turnId} finished on ${ctx.machineName} after it was settled: ${status}`;
+      : why === 'not_observed'
+        ? `${turnId} on ${ctx.machineName} is not a turn of its terminal: ${status}`
+        : why === 'delivered'
+          ? `${turnId} on ${ctx.machineName} is a turn the host already has: ${status}`
+          : `${turnId} finished on ${ctx.machineName} after it was settled: ${status}`;
   return {
     event: { ts: e.ts, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'continuity', message }, ...(e.src ? { src: e.src } : {}) },
     effects,
@@ -169,6 +192,7 @@ export class LogTurns implements TurnView {
   private seq = 0;
   private readonly open = new Set<string>();
   private readonly done = new Map<string, string>();
+  private readonly natives = new Set<string>();
 
   constructor(
     private readonly read: (sessionKey: string, fromSeq: number) => SessionEvent[],
@@ -180,8 +204,10 @@ export class LogTurns implements TurnView {
     for (const e of this.read(this.sessionKey, this.seq)) {
       this.seq = Math.max(this.seq, e.seq);
       const b = e.body;
-      if (b.t === 'turn.started' || b.t === 'turn.adopted') this.open.add(b.turnId);
-      else if (b.t === 'turn.completed') this.done.set(b.turnId, b.status);
+      if (b.t === 'turn.started' || b.t === 'turn.adopted') {
+        this.open.add(b.turnId);
+        if (b.nativeTurnId !== undefined && !b.turnId.startsWith('o:')) this.natives.add(b.nativeTurnId);
+      } else if (b.t === 'turn.completed') this.done.set(b.turnId, b.status);
     }
     return this;
   }
@@ -192,5 +218,9 @@ export class LogTurns implements TurnView {
 
   settled(turnId: string): string | undefined {
     return this.done.get(turnId);
+  }
+
+  nativeTurn(nativeTurnId: string): boolean {
+    return this.natives.has(nativeTurnId);
   }
 }

@@ -1,4 +1,5 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -45,6 +46,24 @@ export const ExecutorConfigSchema = Type.Object(
     limits: Type.Optional(
       Type.Object({ maxBindings: Type.Optional(Type.Integer({ minimum: 1 })), maxConcurrentHarnesses: Type.Optional(Type.Integer({ minimum: 1 })) }),
     ),
+    /** Terminal agents a person started by hand on this machine (docs/design/observe-only §2.2); every key optional. */
+    observe: Type.Optional(
+      Type.Object(
+        {
+          /** Default true: observe instances appear in the inventory and the observed list is sent. */
+          enabled: Type.Optional(Type.Boolean()),
+          /** Default: every observable kind that is installed (on PATH) or has a config dir here. Only `claude-code` so far. */
+          harnesses: Type.Optional(Type.Array(Type.Literal('claude-code'))),
+          /** Default: `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, those that exist. */
+          claudeConfigDirs: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+          /** `auto` (default: ask the machine's herdr when a terminal agent runs in it) or `off`. */
+          herdr: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('off')])),
+          /** Default `herdr` on PATH. */
+          herdrPath: Type.Optional(Type.String({ minLength: 1 })),
+        },
+        { additionalProperties: false },
+      ),
+    ),
     // `journal` (byte bounds), `blobCacheMax` and `mcpRelay` (§4.7) come with what they control (§12.3 (4), (5)); until then the closed schema refuses them.
   },
   { additionalProperties: false },
@@ -87,6 +106,8 @@ export function discoverHarnesses(path: string | undefined = process.env.PATH): 
 export interface Instance {
   name: string;
   kind: string;
+  /** `observe`: an observe instance the executor provides itself (`observe-<kind>`, observe-only §2.2); else `drive`. */
+  mode?: 'drive' | 'observe';
   module: HarnessModule<any>;
   /** Why it cannot run now (a missing variable), naming keys and variables, never values. */
   unavailable?: string;
@@ -108,7 +129,23 @@ export interface ExecutorConfig {
   defaultCwd: string;
   maxBindings: number;
   maxConcurrentHarnesses: number;
+  /** Config entries that were skipped, said once at start. */
+  warnings?: string[];
+  /** Observe settings resolved; `undefined` when observing is off. */
+  observe?: ObserveSettings;
 }
+
+/** The `observe` section resolved (observe-only §2.2). */
+export interface ObserveSettings {
+  kinds: 'claude-code'[];
+  /** Absent: the defaults (`defaultClaudeConfigDirs`). */
+  claudeConfigDirs?: string[];
+  herdr: 'auto' | 'off';
+  herdrPath?: string;
+}
+
+/** Instance names starting so are the executor's own observe instances: a configured one is skipped. */
+export const OBSERVE_PREFIX = 'observe-';
 
 export function readConfigFile(path: string): ExecutorConfigFile {
   let raw: unknown;
@@ -135,7 +172,15 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     return isAbsolute(e) ? resolve(e) : resolve(base, e);
   };
   const instances = new Map<string, Instance>();
-  for (const [name, entry] of Object.entries(file.harnesses)) instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig));
+  const warnings: string[] = [];
+  for (const [name, entry] of Object.entries(file.harnesses)) {
+    if (name.startsWith(OBSERVE_PREFIX)) {
+      warnings.push(`harnesses.${name}: names starting "${OBSERVE_PREFIX}" are this executor's observe instances; this one is skipped`);
+      continue;
+    }
+    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig));
+  }
+  const observe = observeSettings(file, env, fromConfig);
   return {
     path,
     hosts: file.hosts,
@@ -144,7 +189,24 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     defaultCwd: file.defaultCwd ?? '~',
     maxBindings: file.limits?.maxBindings ?? 32,
     maxConcurrentHarnesses: file.limits?.maxConcurrentHarnesses ?? 4,
+    ...(observe ? { observe } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
+}
+
+/**
+ * The `observe` section with its defaults: on, for Claude Code when `claude` is on PATH or one of
+ * its config dirs exists here (nothing to configure for the usual layouts, §8.4).
+ */
+export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<string, string | undefined>>, path: (p: string) => string): ObserveSettings | undefined {
+  const o = file.observe ?? {};
+  if (o.enabled === false) return undefined;
+  const dirs = o.claudeConfigDirs?.map(path);
+  const installed = (kind: 'claude-code') =>
+    kind === 'claude-code' && (findOnPath('claude', env.PATH) !== undefined || (dirs ?? [env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude'), join(homedir(), '.config', 'claude')]).some((d) => !!d && existsSync(d)));
+  const kinds = o.harnesses ?? (['claude-code'] as const).filter(installed);
+  if (!kinds.length) return undefined;
+  return { kinds: [...kinds], ...(dirs ? { claudeConfigDirs: dirs } : {}), herdr: o.herdr ?? 'auto', ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}) };
 }
 
 async function resolveInstance(

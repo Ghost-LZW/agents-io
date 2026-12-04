@@ -111,7 +111,7 @@ describe('aio-exec observe (observe-only §8.1)', () => {
     m.c.registry(4004, { sessionId: S3, cwd: m.app, procStartSec: T + 3 });
     m.c.transcript(m.app, S1, [{ type: 'user', message: { content: 'hi' }, uuid: 'u1' }]);
     m.c.transcript(m.app, S3, [{ type: 'user', message: { content: 'hi' }, uuid: 'u3' }]);
-    const list = new Discovery(m.opts().discover).scan();
+    const list = await new Discovery(m.opts().discover).scan();
     const [one, unbound, three] = list;
     expect(pick(list, one!.entry.ref)).toBe(one);
     expect(pick(list, one!.entry.ref.slice(0, 6))).toBe(one);

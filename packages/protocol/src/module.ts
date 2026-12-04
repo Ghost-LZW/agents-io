@@ -921,6 +921,14 @@ export interface KernelContext {
      * empty when it has none or no such agent runs. `undefined`: the default agent.
      */
     tools(agent: string | undefined): string[];
+    /**
+     * Provide an agent that is not in the config (the executors module's `observe`, observe-only
+     * §2.3): sessions opened with its name, and those whose key starts with `<name>:`, run on
+     * `adapter` whatever a turn's run names, with the deployment's policy, no profile, no
+     * instructions and no tools. Refused (a throw) when the config has an agent of that name. It is
+     * not offered to chats (`names()`).
+     */
+    provide?(name: string, adapter: HarnessAdapter): void;
   };
   /** The binding tables' router. */
   readonly router: {
@@ -957,6 +965,11 @@ export interface KernelContext {
         loopGuardExemptPrincipals?: readonly string[];
         eager?: boolean;
         reset?: boolean;
+        /**
+         * The native session to resume at the lane's first harness open, when its log names none yet
+         * (an adoption: an observed terminal agent's `<machineId>/<nativeId>`, observe-only §2.3).
+         */
+        resume?: string;
       },
     ): Promise<{ workerPid?: number } | void>;
     /** OS PID of the live harness child process backing this session's lane, when available. */

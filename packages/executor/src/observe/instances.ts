@@ -1,0 +1,67 @@
+import { Type } from '@sinclair/typebox';
+import type { HarnessModule } from '@agents-io/protocol';
+import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
+import { Observer } from './observer.js';
+import { ObserveHarness, type ObservePace } from './session.js';
+
+/*
+ * The observe instances an executor adds to its config (docs/design/observe-only §2.2): one per
+ * observed kind, `observe-claude`, `mode: "observe"`, served like any harness (`HostRuntime`,
+ * `HarnessServer`, journal, window) by an `ObserveHarness` over the executor's one `Observer`. Not
+ * a kind a config names: a configured instance named `observe-…` is skipped at load.
+ */
+
+export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude' };
+
+/** Never built from a config entry: its adapter comes from `observeInstance`. */
+const observeModule: HarnessModule<undefined> = {
+  kind: 'observe',
+  schema: Type.Object({}),
+  create: () => {
+    throw new Error('observe instances are the executor’s own; a config cannot name one');
+  },
+};
+
+export function observeInstance(kind: ObserveSettings['kinds'][number], observer: Observer, o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean } = {}): Instance {
+  const name = OBSERVE_INSTANCE[kind];
+  let adapter: ObserveHarness | undefined;
+  return {
+    name,
+    kind,
+    mode: 'observe',
+    module: observeModule,
+    env: {},
+    profiles: {},
+    options: {},
+    run: {},
+    adapter: (log) =>
+      (adapter ??= new ObserveHarness({
+        name,
+        observer,
+        log: (level, msg) => log(level, `${name}: ${msg}`),
+        ...(o.pace ? { pace: o.pace } : {}),
+        ...(o.alive ? { alive: o.alive } : {}),
+      })),
+  };
+}
+
+/** The executor's observer for its config's `observe` settings, and its instances added to the config. Undefined when observing is off. */
+export function addObserveInstances(
+  cfg: ExecutorConfig,
+  o: { ps?: () => string; excluded?: () => Iterable<string>; scanMs?: number; pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void } = {},
+): Observer | undefined {
+  const s = cfg.observe;
+  if (!s) return undefined;
+  const observer = new Observer({
+    ...(s.claudeConfigDirs ? { claudeConfigDirs: s.claudeConfigDirs } : {}),
+    cwdRoots: cfg.cwdRoots,
+    herdr: s.herdr,
+    ...(s.herdrPath ? { herdrPath: s.herdrPath } : {}),
+    ...(o.ps ? { ps: o.ps } : {}),
+    ...(o.excluded ? { excluded: o.excluded } : {}),
+    ...(o.scanMs !== undefined ? { scanMs: o.scanMs } : {}),
+    ...(o.log ? { log: o.log } : {}),
+  });
+  for (const kind of s.kinds) cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}) }));
+  return observer;
+}

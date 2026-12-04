@@ -62,6 +62,11 @@ export interface RemoteHarnessOptions {
   /** The instance name (`harnesses.<name>`). */
   name: string;
   launch: RemoteLaunch;
+  /**
+   * The observe adapter (observe-only §2.3): one for every machine, its launch per session from the
+   * adoption's row (`launchFor`), its sessions read only and filtered by the `o:` rule.
+   */
+  observe?: { launchFor(sessionKey: string): RemoteLaunch | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -87,6 +92,8 @@ export class RemoteHarness implements HarnessAdapter {
 
   /** Answered from the machine's last `hello`, also while it is away. */
   async probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    // An observed terminal agent: nothing can be done to it from here yet (observe-only §2.5 item 1).
+    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: false, approvals: false, questions: false, resume: false, switchModelMidSession: false, switchProfileMidSession: false } };
     const m = this.host.machine(this.o.launch.machine);
     const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
     const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };
@@ -104,7 +111,9 @@ export class RemoteHarness implements HarnessAdapter {
    */
   async open(args: HarnessOpenArgs): Promise<HarnessSession> {
     const host = this.host;
-    const { machine: name, target, remoteCwd } = this.o.launch;
+    const launch = this.o.observe ? this.o.observe.launchFor(args.sessionKey) : this.o.launch;
+    if (!launch) throw new RemoteError('observe_unknown', `session ${args.sessionKey} was never adopted (aio observe adopt)`);
+    const { machine: name, target, remoteCwd } = launch;
     // Without the listener no executor can connect: say so now instead of leaving the turn waiting.
     if (host.publicUrl === undefined) throw new RemoteError('unavailable', `harness instance ${this.id} runs on machine ${name}, but this daemon does not serve executors: add an "executors" section to its config`);
     const m = host.machine(name);
@@ -118,7 +127,7 @@ export class RemoteHarness implements HarnessAdapter {
       if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
       resume = args.resume.slice(slash + 1);
     }
-    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log);
+    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined);
     const cid = execCid.open(row.bid, host.hostEpoch, args.generation);
     host.enqueue(row.bid, 'open', cid, {
       gen: args.generation,
@@ -177,6 +186,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly gen: number,
     kernel: HarnessKernel,
     private readonly log: HostLog,
+    /** It adopts a terminal agent (observe-only §2.3). */
+    private readonly observe = false,
   ) {
     this.route = host.attach(bid, this);
     this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
@@ -243,6 +254,11 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.wake();
   }
 
+  /** A notice the host writes itself (not the executor's: it passes no filter). */
+  private hostNotice(code: 'continuity' | 'session_ended', message: string): HarnessEvent {
+    return { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code, message } };
+  }
+
   private alive(): void {
     if (this.ended || this.ending) throw new RemoteError('closed', `the session on ${this.machine.name} has ended`);
   }
@@ -277,12 +293,14 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       if (ev.x <= r.pulledX) continue; // already handed to the lane in this process
       r.pulledX = ev.x;
+      const known = r.nativeId;
       const out = filterExecutorEvent(ev, jid, {
         machineId: this.machine.machine_id,
         machineName: this.machine.name,
         turns: this.turns.refresh(),
         dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
         fenced: this.fenced,
+        ...(this.observe ? { observe: true } : {}),
       });
       const fx = out.effects;
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
@@ -293,6 +311,16 @@ export class RemoteSession implements HarnessSession, BindingSession {
       } else {
         yield out.event;
         this.host.handled(this.bid);
+      }
+      if (this.observe && fx.nativeId !== undefined && known !== undefined && fx.nativeId !== known) {
+        // Another conversation in the same terminal (`/clear`): the same host session goes on; the host says so (§2.3).
+        this.host.observedNative(this.sessionKey, fx.nativeId);
+        yield this.hostNotice('continuity', `the terminal started another conversation (${fx.nativeId}); this session follows it`);
+      }
+      if (ev.closed && this.observe) {
+        // The terminal agent exited (§2.5): the session ended for good; waits on it report `finished`.
+        this.host.observeEnded(this.sessionKey, 'ended');
+        yield this.hostNotice('session_ended', `the terminal agent on ${this.machine.name} exited`);
       }
       if (ev.closed) {
         // The harness ended by itself on the executor: the stream ends, the lane's onHarnessClosed applies.

@@ -1,8 +1,11 @@
 # Observe-only executor mode: agents a person started by hand in a terminal (phase 3)
 
-> Status: increment 1a built (2026-12-04): `aio-exec observe [--follow <ref>] [--json]`, Claude Code,
-> read only, on the executor alone; OV-1 and OV-2 in `docs/INVARIANTS.md`. Where it differs from
-> this text, see "As built (1a)" at the end of §11. The rest is design. Written against `main` at `fb96b2b`; every
+> Status: increments 1a, 1b and 1c built (2026-12-04). 1a: `aio-exec observe [--follow <ref>]
+> [--json]`, Claude Code, read only, on the executor alone. 1b: adoption over the executor link
+> (`aio observe`, `aio observe follow|adopt|forget` on the host). 1c: the machine's herdr read
+> directly (pane, server, agent state, the choiceless request). OV-1, OV-2, OV-3, OV-6, OV-8, OV-9,
+> OV-10 in `docs/INVARIANTS.md`. Where it differs from this text, see "As built (1a)", "As built
+> (1b)" and "As built (1c)" in §11. The rest is design. Written against `main` at `fb96b2b`; every
 > `file:line` below was read then. Nothing was built or run. Builds on
 > `docs/design/host-executor/` (phase 2: host, executor, `exec-wire.ts`, HX-1..HX-8), which reserved
 > this mode in its §11.1, and on `docs/design/waited-on/`, which expects outside agents to join
@@ -1119,6 +1122,78 @@ machine (no display, no node, no hub), `aio-exec observe` lists a `claude` start
 (in the default or a named herdr session) with its server and pane id, bound, and shows it
 `requires_action` within one scan when it stops on a permission prompt; with 1b, its adopted
 session gets the choiceless request, which a wait reports as `needs_you` (waited-on §3.1).
+
+**As built (1b)**, where it differs from the text above:
+- Host: one adapter for the agent `observe` on every machine (not one synthetic instance per
+  `(machine, observe-x)` pair): it is a `remote` adapter whose launch comes per session from the
+  adoption's row (`module_executors_observe`, which also keeps `harness` and `ended_at` /
+  `forgotten_at`); the binding is pinned as `(session, "observe")`. The kernel gained the generic seam
+  `KernelContext.agents.provide(name, adapter)` (a module's agent, outside the config, never pinned,
+  its sessions also found by the key prefix `<name>:`) beside `lanes.open`'s `opts.resume`; the lane
+  takes `observable` for such sessions so admission reads `session.bound.observe` from the log only
+  there. Adoption opens the lane eagerly (`opts.eager`), and the feature reopens the adopted lanes at
+  its start, since a read-only session gets no turn that would open it.
+- The machines' last lists are kept in `module_executors_observed`. `aio observe` keeps the list it
+  showed per terminal (a file in the temp dir keyed by the shell's pid) and resolves `#n` to that
+  entry's `ref`; the host refuses a `ref` no longer listed ("list changed"). `rev` is per executor
+  process and only shown in the frames. No `--all`, no `--history N` yet.
+- `follow` adopts, then runs `aio attach --session <key>` as a child in the same terminal.
+- `forget` writes `session_ended` through the binding's stream (an own event of the proxy) when the
+  lane is open, then closes the lane; the executor journals `{k:"end"}` for an observe binding the
+  host closed, so it is not reopened at start (a new `open` clears it). `adopt` of a forgotten or
+  ended session starts a new life of the same session (the executor continues from its per-native
+  cursor). The automatic re-binding of a `claude --resume X` elsewhere (§3.4) is not built.
+- Executor: the observe instances are added by `observe/instances.ts` (`addObserveInstances`), with
+  the one `Observer` (`observe/observer.ts`) shared by every host; `observe` config keys built:
+  `enabled`, `harnesses`, `claudeConfigDirs`, `herdr`, `herdrPath` (`input`, `stallMinutes` come with
+  their increments). On by default when `claude` is on PATH or a Claude config dir exists.
+- The cursor (§4.6): the restart point moves to a line read between turns and to the line that opens
+  a turn; events no line gave (the idle signal, the exit, `/clear`, herdr's state) carry the current
+  cursor within a turn and "after everything read" between turns, so a reopen never counts them
+  against a turn's lines. A reopen primes a fresh parser with the cross-turn state (mode, model,
+  `turn_duration`) from up to 1 MiB of lines before the restart point, then drops every event at or
+  below the cursor. The executor journals the last cursor per binding and per `<instance>:<nativeId>`.
+- The cursor also names the terminal agent's process (`owner`, `pid:<pid>:<start>`) and the
+  choiceless request open then (1c). A reopen whose terminal agent is not listed and bound right now
+  (the first scan failed, the registry file is being rewritten, a `/clear` while the executor was
+  down that only the binder's sticky rule could follow) waits while that process lives (signal 0),
+  looking again at each scan, and follows it to another conversation as a `/clear`; only a process
+  that is gone ends the session. A failed scan is never taken for an empty list.
+- A transcript rewritten under an adopted session (`lost`) is read again from its last turn's start;
+  what was sent of that turn is not sent again (the CLI's `onceKey`, now in `parse-claude.ts`), until
+  the first event not sent before.
+- Adopting a terminal agent the host already follows under an earlier id (it `/clear`ed; the row's
+  `native_ids` holds both) opens that session again, never a second one; `adopt` adds the id to the
+  row's `native_ids`.
+- On an observe binding a `turn.adopted` the host did not dispatch is fenced (`not_observed`) like a
+  `turn.started` that breaks the `o:` rule: the observe instance never adopts turns.
+- A lane change after all (against "No lane change for blocked" above): under the default policy a
+  choiceless request on an observed turn was auto-denied at once ("No reachable person": an `o:`
+  turn has no reply route, owner or inputs), so it never showed as waiting. On a session whose
+  `session.bound.observe` says `answers: "none"`, the lane now holds every request without the
+  policy: resolver `human` with no principals and no routes (shown as needing a person; nobody here
+  can resolve it), no deadline, until the harness's `request.resolved` or its turn's end.
+- Test-only executor hooks: `AIO_EXEC_OBSERVE_PS` (a file of `ps` output) and
+  `AIO_EXEC_OBSERVE_SCAN_MS` (a shorter scan), read by `aio-exec run`/`join`.
+- Not built in 1b: the host's automatic adoption (`observe.adopt: "all"`), the `exclude` frame (the
+  executor excludes only its own driven bindings), `SessionInfo.observed` rendering in `aio sessions`.
+  The `session_ended` notice code is added to the protocol here (waited-on §11.1 names it too).
+
+**As built (1c)**, where it differs from the text above:
+- Owner keys stay `pid:<pid>:<start>` for herdr panes too (the documented fallback while the
+  `terminal_id` check is open): the same process under a new pane id is the same owner, and its
+  adopted session re-emits `session.bound` with the new `observe.pane`.
+- `agent_session` kind `path` is taken only for a `.jsonl` under a configured Claude dir's `projects`.
+- herdr is asked only when a listed process has a `herdr` ancestor; a process herdr shows in no pane
+  gets the note "herdr does not show its pane" (herdr answered) or "herdr did not answer".
+- The choiceless request id is `b:<fileKey>:<turn id or idle:<offset>>:s<state_change_seq>`: the same
+  blocked period keeps its id across an executor restart (a herdr without `state_change_seq`: this
+  process's count `<k>`, which a restart may reuse). The open request rides in the cursor: reopened
+  while still blocked, no second request; reopened after herdr left `blocked`, it is resolved then.
+- herdr is run asynchronously (`execFile`, so a slow herdr never holds the executor's event loop,
+  its links, acks and pings), each call bounded (1 s) and a whole scan bounded (2 s: calls past it are
+  not made, as if herdr did not answer); one discovery scan runs at a time (`ps` stays synchronous,
+  bounded at 5 s). A `process-info` that did not answer is not cached.
 
 2. **Zero-step local observing and lark-bot.** The local child executor and the not-installed hint
    (§8.4); `/terminals`, Follow (person wait + mirror), Stop following; the `exclude` frame;

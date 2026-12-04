@@ -3,7 +3,8 @@ import type { HarnessEvent } from '@agents-io/protocol';
 import { readConfigFile } from '../config.js';
 import { expandHome } from '../paths.js';
 import { Discovery, fileKeyOf, type DiscoverOptions, type ObservedLocal } from './discover.js';
-import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn } from './parse-claude.js';
+import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
+import { whereLine } from './session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail } from './tail.js';
 
 /*
@@ -34,10 +35,10 @@ export interface ObserveCliOptions {
 export async function observeCommand(o: ObserveCliOptions): Promise<number> {
   const out = o.out ?? ((s) => void process.stdout.write(s));
   const err = o.err ?? ((s) => void process.stderr.write(s));
-  const d = new Discovery({ ...(o.discover ?? {}), ...(o.discover?.cwdRoots ? {} : cwdRootsOf(o.configPath, err)) });
+  const d = new Discovery({ ...configured(o.configPath, err), ...(o.discover ?? {}) });
   let list: ObservedLocal[];
   try {
-    list = d.scan();
+    list = await d.scan();
   } catch (e) {
     return (err(`aio exec observe: could not list processes: ${(e as Error).message}\n`), 1);
   }
@@ -52,12 +53,21 @@ export async function observeCommand(o: ObserveCliOptions): Promise<number> {
   return follow(d, target, o, out, err);
 }
 
-/** The executor config's `cwdRoots`, when there is a config: the same boundary as for what a host may run. */
-function cwdRootsOf(configPath: string | undefined, err: (s: string) => void): { cwdRoots?: string[] } {
+/**
+ * From the executor config, when there is one: its `cwdRoots` (the same boundary as for what a host
+ * may run) and its `observe` settings (config dirs, herdr).
+ */
+function configured(configPath: string | undefined, err: (s: string) => void): DiscoverOptions {
   if (!configPath || !existsSync(configPath)) return {};
   try {
-    const roots = readConfigFile(configPath).cwdRoots;
-    return roots ? { cwdRoots: roots.map(expandHome) } : {};
+    const f = readConfigFile(configPath);
+    const o = f.observe ?? {};
+    return {
+      ...(f.cwdRoots ? { cwdRoots: f.cwdRoots.map(expandHome) } : {}),
+      ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(expandHome) } : {}),
+      ...(o.herdr ? { herdr: o.herdr } : {}),
+      ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
+    };
   } catch (e) {
     err(`aio exec observe: ${(e as Error).message}; listing every directory\n`);
     return {};
@@ -88,7 +98,7 @@ function table(list: ObservedLocal[], outside: number): string {
   if (!list.length) return (outside ? 'no terminal agents to show here; ' : 'no terminal agents on this machine (Claude Code started by hand in a terminal shows here)\n') + hiddenNote;
   const rows = list.map((l) => {
     const e = l.entry;
-    const where = [e.where.mux !== 'none' ? e.where.mux : '', e.where.terminal ?? ''].filter(Boolean).join(' · ') || '-';
+    const where = whereLine(e.where).replace(/^its terminal$/, '-');
     return [e.ref, 'claude', where, e.cwd ?? '-', time(e.startedAt), e.state, e.input, e.bound ? 'yes' : `no  (${e.note})`];
   });
   const head = ['ref', 'harness', 'where', 'cwd', 'started', 'state', 'input', 'bound'];
@@ -181,7 +191,7 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
         let scanned = gone;
         if (!gone) {
           try {
-            now = d.scan().find((l) => l.owner === cur.owner);
+            now = (await d.scan()).find((l) => l.owner === cur.owner);
             scanned = true;
           } catch {
             // `ps` failed or timed out this once: look again at the next scan.
@@ -232,34 +242,6 @@ function alive(pid: number): boolean {
 
 const bound = (nativeId: string): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId } });
 const notice = (message: string): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });
-
-/** What makes an event the same one when a turn is read again (ids are deterministic, §4.7). */
-function onceKey(e: HarnessEvent): string | undefined {
-  const b = e.body;
-  const turn = e.turnId ?? '';
-  switch (b.t) {
-    case 'turn.started':
-    case 'turn.completed':
-      return `${b.t}:${b.turnId}`;
-    case 'item.started':
-    case 'item.completed':
-      return `${b.t}:${b.item.itemId}`;
-    case 'text.snapshot':
-      // The turn's text only grows: its length tells two snapshots of one turn apart.
-      return `${b.t}:${turn}:${b.final ? 'final' : b.text.length}`;
-    case 'usage':
-      return `${b.t}:${turn}`;
-    case 'permission.mode':
-      // At a turn's start and at each tightening within it: one mode once per turn.
-      return `${b.t}:${turn}:${b.mode}`;
-    case 'plan.updated':
-      return `${b.t}:${turn}:${JSON.stringify(b.steps)}`;
-    case 'notice':
-      return `${b.t}:${turn}:${e.ts}:${b.message}`;
-    default:
-      return undefined;
-  }
-}
 
 function render(e: HarnessEvent, initiators: ReadonlyMap<string, string>): string {
   const b = e.body;

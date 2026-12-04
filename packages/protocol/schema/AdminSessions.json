@@ -201,6 +201,46 @@
               }
             }
           },
+          "observed": {
+            "type": "object",
+            "required": [
+              "machine",
+              "input"
+            ],
+            "properties": {
+              "machine": {
+                "type": "string"
+              },
+              "input": {
+                "type": "string"
+              },
+              "where": {
+                "type": "string"
+              },
+              "pane": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "mux",
+                  "id"
+                ],
+                "properties": {
+                  "mux": {
+                    "type": "string"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          },
           "agent": {
             "type": "string"
           },

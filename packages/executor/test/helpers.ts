@@ -50,6 +50,8 @@ export function setup(url: string, extra: Record<string, unknown> = {}) {
       harnesses: { fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: record } } },
       cwdRoots: [work],
       defaultCwd: work,
+      // No terminal agents of the machine running the tests: a test that observes turns it on with its own dirs.
+      observe: { enabled: false },
       ...extra,
     }),
   );

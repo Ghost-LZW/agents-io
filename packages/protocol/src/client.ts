@@ -2,7 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { Attention } from './attention.js';
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
-import { Level, SessionEvent, Tier } from './events.js';
+import { Level, ObservePane, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
 import { ResultFrame } from './wire.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
@@ -194,6 +194,14 @@ export const SessionInfo = Type.Object({
   launch: Type.Optional(Type.Object({ cwd: Type.Optional(Type.String()), envKeys: Type.Array(Type.String()) })),
   /** Feature `attention`: what is pending in the session now (`Attention`, INVARIANTS LN-11); a daemon without it leaves it out. */
   attention: Type.Optional(Attention),
+  /**
+   * A terminal agent a person started by hand, adopted through an executor (docs/design/observe-only
+   * §2.5): the machine (the part of its native id before `/`), what input it takes, where it runs,
+   * and the pane, for a display's join; from its latest `session.bound.observe`.
+   */
+  observed: Type.Optional(
+    Type.Object({ machine: Type.String(), input: Type.String(), where: Type.Optional(Type.String()), pane: Type.Optional(ObservePane), note: Type.Optional(Type.String()) }),
+  ),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
