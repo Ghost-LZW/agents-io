@@ -1,8 +1,8 @@
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { KernelContext, KernelOutcome } from '@agents-io/protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { KernelContext, KernelOutcome, ModuleCliArgs } from '@agents-io/protocol';
 import { ask, executorsInstance, executorsModule } from '../src/feature.js';
 import { FakeLog, joinReq, tmp } from './helpers.js';
 
@@ -87,5 +87,22 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(await ask(path, { op: 'list' })).toEqual({ ok: true, value: [{ name: 'box-a' }] });
     expect(frames).toEqual([{ v: 1, type: 'module.connect', id: 'executor', module: 'executors', hello: { op: 'list' } }]);
     expect(await ask(join(tmp(), 'none.sock'), { op: 'list' })).toMatchObject({ ok: false, code: 'unreachable' });
+  });
+
+  it('aio executor invite tells the owner what to run on that machine: aio exec join', async () => {
+    const path = join(tmp(), 'aio.sock');
+    const link = 'http://127.0.0.1:7443/executor/join/aioi_x';
+    const server: Server = createServer((s) => {
+      s.on('data', () => void s.write(`${JSON.stringify({ v: 1, type: 'result', id: 'executor', ok: true, value: { link, expiresAt: Date.UTC(2026, 0, 1), rejoin: false } })}\n`));
+    });
+    await new Promise<void>((r) => server.listen(path, () => r()));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    let out = '';
+    const w = vi.spyOn(process.stdout, 'write').mockImplementation((s) => ((out += String(s)), true));
+    cleanup.push(() => w.mockRestore());
+    const a: ModuleCliArgs = { options: {}, positionals: ['invite', 'box-a'], env: {}, socket: () => path };
+    expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
+    w.mockRestore();
+    expect(out).toBe(`${link}\n\nOn box-a: aio exec join '${link}'\nthen approve it: aio executor approve box-a. The link is valid until 2026-01-01T00:00:00.000Z.\n`);
   });
 });

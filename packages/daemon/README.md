@@ -681,7 +681,7 @@ machine's executor config) and `remoteCwd`; `cwd`, `env`, `options` and `profile
 they belong in the executor config on that machine. Then:
 
 ```sh
-aio executor invite box-a        # prints a link; on box-a: aio-exec join '<link>'
+aio executor invite box-a        # prints a link; on box-a: aio exec join '<link>'
 aio executor approve box-a       # once box-a waits (aio executor list shows it)
 ```
 
@@ -690,13 +690,40 @@ machine); `aio executor list` shows each machine, connected or away. Without the
 section a `remote` instance refuses to open. Not yet: approval cards, revocation, TLS on the
 listener, and a queue for a machine that is away (its turns wait for it).
 
-On any machine with `aio-exec`, `aio-exec observe` lists the Claude Code sessions someone started by
+On any machine with the executor, `aio exec observe` lists the Claude Code sessions someone started by
 hand in a terminal there (bound to their conversation, or unbound with the reason), and
-`aio-exec observe --follow <ref>` prints one's turns, tools and answers as they happen (`--json`:
+`aio exec observe --follow <ref>` prints one's turns, tools and answers as they happen (`--json`:
 one session event per line). It reads only Claude's per-process registry files and transcripts,
 never its sign-in, and sends nothing anywhere; following from the host comes later
 (`docs/design/observe-only/`). A terminal started with another `CLAUDE_CONFIG_DIR` is seen when
-`aio-exec observe` runs with the same one.
+`aio exec observe` runs with the same one.
+
+On box-a everything is `aio exec <op> …` (`join`, `run`, `status`, `observe`; `aio exec --help`
+lists the options). A machine with only the executor needs no daemon package: install
+`@agents-io/executor` (or build `packages/executor` in a clone), then, only if no `aio` is on its
+`PATH` yet, make `aio` a link to the executor's program file, `dist/main.js`, in a directory on `PATH`:
+
+```sh
+# from a clone (after pnpm install && pnpm build):
+chmod +x packages/executor/dist/main.js
+ln -s "$PWD/packages/executor/dist/main.js" ~/.local/bin/aio
+# from a global npm install:
+ln -s "$(npm root -g)/@agents-io/executor/dist/main.js" "$(npm prefix -g)/bin/aio"
+```
+
+Link the file itself, not a shell wrapper of `aio-exec` (the name `aio` is lost through one). Do not
+make the link where the daemon's `aio` is installed: ahead of it on `PATH` it would hide the
+daemon's commands (that `aio` then says which other `aio` it hides).
+
+Implementation note: `aio exec` hands everything after `exec` over to the executor's own program,
+`aio-exec` (package `@agents-io/executor`, which keeps its own small dependency set): the daemon
+runs the executor package installed next to it, else an `aio-exec` on `PATH`; with neither it
+prints how to install the executor and exits 2. Where the platform allows (`process.execve`, not
+Windows), `aio` becomes the executor in the same process, so signals reach it once and nothing is
+left behind; otherwise it runs it as a child with the same arguments, terminal and exit code, and
+passes signals on. The package has no `aio` bin, which would clash with this package's `aio` where
+both are installed: on a machine with only the executor, the link above is that `aio`, and invoked
+as `aio` the program answers `aio exec …` itself.
 
 What changed for embedders with executors (2026-12-04): a fifth built-in harness kind, `remote`
 (`@agents-io/harness-remote`), and a built-in feature module, `executors` (off unless its section
@@ -833,6 +860,9 @@ aio backend list | key <id> [--read] | rotate <id> [--read] | revoke <id> [--rea
                                                                --read: the backend's read key, which only observes)
 aio console-link                                              (one-time console login URL)
 aio acp --client <name> [--token-file <path>] [--session <key>]   (module acp-server: ACP on stdio, for an editor or t3code)
+aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
+                                                              (the executor, on a machine that runs harnesses for a host
+                                                               elsewhere; hands over to its program, see "Executors" above)
 ```
 
 - A feature module may add commands (`ModuleManifest.cli`): a built-in one's (`aio acp`), or one a

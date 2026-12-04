@@ -66,7 +66,7 @@ export function acquireLock(stateDir: string): () => void {
       continue; // released meanwhile
     }
     const pid = holder(text);
-    if (pid !== undefined) throw new LockError(`another aio-exec (pid ${pid}) uses ${stateDir}`, pid);
+    if (pid !== undefined) throw new LockError(`another executor (pid ${pid}) uses ${stateDir}`, pid);
     // Stale: move it aside (one process wins the rename), then check what was moved was the stale one.
     const aside = `${path}.stale-${process.pid}`;
     try {
@@ -79,7 +79,7 @@ export function acquireLock(stateDir: string): () => void {
       // A live lock written in between: put it back.
       renameSync(aside, path);
       const p = holder(moved);
-      throw new LockError(`another aio-exec${p ? ` (pid ${p})` : ''} uses ${stateDir}`, p);
+      throw new LockError(`another executor${p ? ` (pid ${p})` : ''} uses ${stateDir}`, p);
     }
     rmSync(aside, { force: true });
   }

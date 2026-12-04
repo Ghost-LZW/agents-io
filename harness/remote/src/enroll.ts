@@ -257,7 +257,7 @@ export class Enrollment {
     if (inv) return { m, inv };
     const newest = this.db.prepare('SELECT * FROM module_executors_invites WHERE tenant = ? AND machine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(TENANT, m.machine_id) as InviteRow | undefined;
     if (newest && newest.join_nonce !== null && newest.approved_at === null && newest.used_at === null) throw new EnrollError('expired', `the invite expired; run aio executor invite ${name} again`);
-    throw new EnrollError('not_joined', `nothing waits for approval as ${name}: run aio-exec join <link> on that machine with the link of aio executor invite ${name}`);
+    throw new EnrollError('not_joined', `nothing waits for approval as ${name}: run aio exec join <link> on that machine with the link of aio executor invite ${name}`);
   }
 
   private wake(hash: string): void {

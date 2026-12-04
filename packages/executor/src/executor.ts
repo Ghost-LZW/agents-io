@@ -38,7 +38,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     const config = await loadConfig(o.configPath);
     for (const [hostId, { url }] of Object.entries(config.hosts)) {
       if (!existsSync(tokenPath(o.stateDir, hostId))) {
-        o.log('error', `no token for host ${hostId}: join it with an invite link (\`aio-exec join <link>\`)`);
+        o.log('error', `no token for host ${hostId}: join it with an invite link (\`aio exec join <link>\`)`);
         continue;
       }
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
@@ -50,7 +50,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);
     }
-    if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio-exec join <link>`)');
+    if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
   } catch (e) {
     for (const r of runtimes.values()) r.journal.close();
     release();

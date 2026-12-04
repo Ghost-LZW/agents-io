@@ -39,7 +39,7 @@ export async function observeCommand(o: ObserveCliOptions): Promise<number> {
   try {
     list = d.scan();
   } catch (e) {
-    return (err(`aio-exec observe: could not list processes: ${(e as Error).message}\n`), 1);
+    return (err(`aio exec observe: could not list processes: ${(e as Error).message}\n`), 1);
   }
   if (o.follow === undefined) {
     if (o.json) out(JSON.stringify({ list: list.map((l) => l.entry) }) + '\n');
@@ -47,8 +47,8 @@ export async function observeCommand(o: ObserveCliOptions): Promise<number> {
     return 0;
   }
   const target = pick(list, o.follow);
-  if (typeof target === 'string') return (err(`aio-exec observe: ${target}\n`), 1);
-  if (!target.path || !target.entry.nativeId) return (err(`aio-exec observe: ${target.entry.ref} is not bound to a conversation: ${target.entry.note ?? 'unknown'}\n`), 1);
+  if (typeof target === 'string') return (err(`aio exec observe: ${target}\n`), 1);
+  if (!target.path || !target.entry.nativeId) return (err(`aio exec observe: ${target.entry.ref} is not bound to a conversation: ${target.entry.note ?? 'unknown'}\n`), 1);
   return follow(d, target, o, out, err);
 }
 
@@ -59,7 +59,7 @@ function cwdRootsOf(configPath: string | undefined, err: (s: string) => void): {
     const roots = readConfigFile(configPath).cwdRoots;
     return roots ? { cwdRoots: roots.map(expandHome) } : {};
   } catch (e) {
-    err(`aio-exec observe: ${(e as Error).message}; listing every directory\n`);
+    err(`aio exec observe: ${(e as Error).message}; listing every directory\n`);
     return {};
   }
 }
@@ -72,8 +72,8 @@ export function pick(list: readonly ObservedLocal[], want: string): ObservedLoca
   if (prefix.length === 1) return prefix[0]!;
   if (prefix.length > 1) return `"${want}" names ${prefix.length} terminal agents; give more of its ref`;
   // A list position is not a name here: the list may have changed since it was shown.
-  if (/^\d{1,3}$/.test(want)) return `give the ref (the d_… column of \`aio-exec observe\`), not a position in the list`;
-  return `no terminal agent "${want}" here now (run \`aio-exec observe\` for the list)`;
+  if (/^\d{1,3}$/.test(want)) return `give the ref (the d_… column of \`aio exec observe\`), not a position in the list`;
+  return `no terminal agent "${want}" here now (run \`aio exec observe\` for the list)`;
 }
 
 const time = (ms: number) => {
@@ -94,7 +94,7 @@ function table(list: ObservedLocal[], outside: number): string {
   const head = ['ref', 'harness', 'where', 'cwd', 'started', 'state', 'input', 'bound'];
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => (c === head.length - 1 ? 0 : r[c]!.length))));
   const fmt = (r: string[]) => '  ' + r.map((s, c) => (c === r.length - 1 ? s : s.padEnd(widths[c]!))).join('  ');
-  return [fmt(head), ...rows.map(fmt)].join('\n') + '\n' + hiddenNote + `follow one: aio-exec observe --follow <ref> (a prefix of 4 or more characters is enough)\n`;
+  return [fmt(head), ...rows.map(fmt)].join('\n') + '\n' + hiddenNote + `follow one: aio exec observe --follow <ref> (a prefix of 4 or more characters is enough)\n`;
 }
 
 /** Prints the parsed events of one terminal agent until it exits (or the signal fires). */
@@ -131,7 +131,7 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
   try {
     first = opening(true);
   } catch (e) {
-    return (err(`aio-exec observe: cannot read its transcript: ${(e as Error).message}\n`), 1);
+    return (err(`aio exec observe: cannot read its transcript: ${(e as Error).message}\n`), 1);
   }
   print(bound(nativeId));
   if (first.plan) emit(parser.plan(first.plan.value));
