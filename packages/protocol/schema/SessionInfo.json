@@ -431,6 +431,30 @@
             }
           ]
         },
+        "running": {
+          "type": "boolean"
+        },
+        "tab": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "server",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "const": "herdr",
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
         "harness": {
           "type": "object",
           "required": [
@@ -444,6 +468,9 @@
               "type": "string"
             },
             "target": {
+              "type": "string"
+            },
+            "version": {
               "type": "string"
             }
           }
@@ -511,6 +538,12 @@
       }
     },
     "archivedAt": {
+      "type": "number"
+    },
+    "createdAt": {
+      "type": "number"
+    },
+    "lastAt": {
       "type": "number"
     }
   }

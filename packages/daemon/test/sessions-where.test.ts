@@ -1,0 +1,240 @@
+import { describe, expect, it, vi } from 'vitest';
+import { SessionInfo, SessionsPastAnswer, errors, type HarnessAdapter, type HarnessPlace, type KernelContext, type ModuleManifest, type ObserveDeclaration, type PlacementMachine, type PlacementObserved } from '@agents-io/protocol';
+import { FakeHarness } from '@agents-io/testkit';
+import { FEATURES, ModuleRegistry, placementColumn } from '@agents-io/kernel';
+import { builtinModules } from '../src/bundle.js';
+import { cli } from './cli-helpers.js';
+import { daemon, until } from './helpers.js';
+
+/*
+ * Machine and hosting on every list entry, and whether a harness process holds a session now
+ * (features `sessions.where` and `session.running`, INVARIANTS SI-1 and SI-7; docs/HOSTS.md §4.29;
+ * docs/design/session-info §1, increments 1a and 1b): every `sessions` and `sessions.past` entry
+ * says where it ran and what ran it, so a display groups by computer and badges rows without a
+ * second request; `running` is read only from what this host already holds, and is left out where it
+ * cannot be told. The other machine here is a module that provides it (as the executors module
+ * does) and answers as its executor would.
+ */
+
+const raw = () => ({
+  harnesses: { cc: { use: 'claude-code', run: { model: 'sonnet' } } },
+  agents: { coder: { harness: 'cc' } },
+  defaultAgent: 'coder',
+  topicTitles: { enabled: false },
+});
+
+const settled = (w: { gw: { sessions(): SessionInfo[] } }, key: string) => until(() => w.gw.sessions().find((s) => s.sessionKey === key)?.state === 'idle');
+const info = (w: { gw: { sessions(): SessionInfo[] } }, key: string) => w.gw.sessions().find((s) => s.sessionKey === key)!;
+
+/**
+ * `box-a`, as the executors module presents another machine: an adapter whose `placeOf` puts a
+ * session there, the `observed` entries its executor last pushed (`observed: undefined`: it sends no
+ * list at all), and a counted `query` so a test can prove a listing asks it nothing. `adopt`: it also
+ * provides a module agent, so a session of it can be an adopted terminal agent (`observed: true`).
+ */
+function boxA(o: { state?: 'ready' | 'away'; observed?: PlacementObserved[]; adopt?: boolean } = {}) {
+  const queries: string[] = [];
+  let kernel: KernelContext | undefined;
+  const observeDecl: ObserveDeclaration = { input: 'none', answers: 'screen', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p1', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } };
+  // An adopted agent's binding carries its `observe` with no `origin` (a pane-hosted one says `pane`).
+  const fake = new FakeHarness(async (t) => {
+    if (o.adopt) t.emit({ t: 'session.bound', nativeId: 'native-on-box-a', observe: observeDecl });
+    t.emit({ t: 'text.snapshot', text: 'echo', final: true }, { audience: 'answer' });
+  });
+  const machine: PlacementMachine = {
+    name: 'box-a',
+    self: false,
+    hostname: 'box-a.example',
+    state: o.state ?? 'ready',
+    kinds: ['claude-code'],
+    defaultCwd: '~',
+    features: ['query'],
+    instances: [{ target: 'claude', kind: 'claude-code' }],
+    ...(o.observed !== undefined ? { observed: o.observed } : {}),
+  };
+  const adapter = (m: string, target: string, x: { cwdOf(key: string): string | undefined }): HarnessAdapter => ({
+    id: `@${m}/${target}`,
+    probe: () => fake.probe(),
+    open: (args) => fake.open(args),
+    placeOf: (key: string): HarnessPlace => ({ machine: m, machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target, kind: 'claude-code', ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}) }),
+    // As the executors module's adapter does: the machine's own state is the session's (`placement.state`, `caps.available`).
+    availability: { state: () => machine.state, since: () => undefined, on: () => () => undefined, awayNotice: () => 'box-a is offline' },
+  });
+  const module: ModuleManifest = {
+    id: 'box',
+    kind: 'feature',
+    setup: (k) => {
+      kernel = k;
+      return {
+        // A module agent is provided once the kernel is up (it cannot be during setup), as the executors module adopts terminals.
+        start: async () => {
+          if (o.adopt) k.agents.provide('watched', adapter('box-a', 'observe-claude', { cwdOf: () => '~/src/app' }));
+        },
+        placement: {
+          machines: () => [machine],
+          adapterFor: adapter,
+          query: async (_m: string, op: string) => {
+            queries.push(op);
+            return { cwd: '~/src/app', target: 'claude', kind: 'claude-code' };
+          },
+        },
+      };
+    },
+  };
+  return { module, machine, queries, fake, kernel: () => kernel! };
+}
+
+const withBox = async (box: { module: ModuleManifest }, dir?: string) =>
+  daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]), ...(dir !== undefined ? { dir } : {}) });
+
+describe('machine and hosting on every list entry (sessions.where)', () => {
+  it('both features are listed; every entry carries placement with a machine and a hosting kind, its times, and the harness version the probe said; sessions.past says the same machine #SI-1', async () => {
+    const w = await daemon();
+    const c = await w.client();
+    const features = await c.features();
+    expect(features).toContain('sessions.where');
+    expect(features).toContain('session.running');
+    expect(FEATURES).toContain('sessions.where');
+    expect(FEATURES).toContain('session.running');
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    const s = info(w, 's');
+    expect(errors(SessionInfo, s)).toEqual([]);
+    // Every listed session has one: machine a name, hosting from the closed union (SI-1).
+    for (const e of w.gw.sessions()) {
+      expect(e.placement).toBeDefined();
+      expect(typeof e.placement!.machine).toBe('string');
+      expect(['headless', 'pane', 'terminal']).toContain(e.placement!.hosting);
+    }
+    expect(s.placement).toMatchObject({ machine: 'local', self: true, hosting: 'headless' });
+    // The version is the instance's, from the probe its lane already ran (nothing probes on a listing).
+    expect(s.placement!.harness).toMatchObject({ version: '0.0.0' });
+    // The index's own times, the same values its earlier-sessions entry has.
+    expect(s.createdAt).toEqual(expect.any(Number));
+    expect(s.lastAt).toEqual(expect.any(Number));
+    const past = await c.sessionsPast();
+    expect(errors(SessionsPastAnswer, past)).toEqual([]);
+    const entry = past.sessions.find((x) => x.hosted?.sessionKey === 's')!;
+    expect(entry.machine).toBe(s.placement!.machine);
+    expect(entry.hosting).toBe(s.placement!.hosting);
+    expect(entry.createdAt).toBe(s.createdAt);
+    expect(entry.lastAt).toBe(s.lastAt);
+    expect(entry.version).toBe('0.0.0');
+  });
+
+  it('a session that ran on another machine keeps that machine when its module is gone: from its own records, never local; self is false and no state is said; its earlier-sessions entry agrees #SI-1', async () => {
+    const box = boxA();
+    const w = await withBox(box);
+    const c = await w.client();
+    const a = await c.createSession({ machine: 'box-a', cwd: '~/src/app', input: { content: [{ type: 'text', text: 'hi' }] } });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(info(w, a.sessionKey).placement).toMatchObject({ machine: 'box-a', self: false, state: 'ready' });
+    await w.stop();
+    // The daemon comes back without the module that provides box-a (as a stopped executors module leaves it):
+    // no adapter answers for the session, so the machine comes from its records (SI-1), not from `local`.
+    const again = await daemon({ raw: raw(), dir: w.dir });
+    const p = info(again, a.sessionKey).placement!;
+    expect(p.machine).toBe('box-a');
+    expect(p.self).toBe(false);
+    expect(p).not.toHaveProperty('state');
+    // Nothing of that machine can be read now, so whether a process holds it cannot be told (SI-7).
+    expect(p).not.toHaveProperty('running');
+    const past = await (await again.client()).sessionsPast();
+    expect(past.sessions.find((x) => x.hosted?.sessionKey === a.sessionKey)!.machine).toBe('box-a');
+  });
+
+  it('a session whose agent is no longer configured is still listed with its machine and hosting #SI-1', async () => {
+    const w = await daemon({ raw: raw() });
+    const c = await w.client();
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    await w.stop();
+    // Its agent is gone from the config: `sessionRun` cannot plan it any more.
+    const again = await daemon({ raw: { ...raw(), agents: { other: { harness: 'cc' } }, defaultAgent: 'other' }, dir: w.dir });
+    const p = info(again, 's').placement!;
+    expect(p.machine).toBe('local');
+    expect(p.hosting).toBe('headless');
+  });
+});
+
+describe('whether a harness process holds the session (session.running)', () => {
+  it('true while its lane holds the harness, false once that lane is closed; a listing asks no machine for it #SI-7', async () => {
+    const box = boxA();
+    const w = await withBox(box);
+    const c = await w.client();
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    expect(info(w, 's').placement!.running).toBe(true);
+    expect(placementColumn(info(w, 's').placement!)).not.toContain('not running');
+    const gw = w.gw as unknown as { lanes: Map<string, { harnessOpen(): boolean }>; closeLane(key: string, lane: unknown, reason: string): Promise<void> };
+    await gw.closeLane('s', gw.lanes.get('s'), 'test');
+    const p = info(w, 's').placement!;
+    expect(p.running).toBe(false);
+    // The text says it too, for whoever reads the CLI rather than --json.
+    expect(placementColumn(p)).toContain('(not running)');
+    // SI-1: listing reads no whole log and asks no executor.
+    const read = vi.spyOn(w.gw.hub.log, 'read');
+    const before = box.queries.length;
+    w.gw.sessions();
+    await (await w.client()).sessionsPast();
+    expect(read).not.toHaveBeenCalled();
+    expect(box.queries.length).toBe(before);
+    read.mockRestore();
+  });
+
+  it('left out, never a string, while the machine is away #SI-7', async () => {
+    const box = boxA();
+    const w = await withBox(box);
+    const c = await w.client();
+    const a = await c.createSession({ machine: 'box-a', cwd: '~/src/app', input: { content: [{ type: 'text', text: 'hi' }] } });
+    await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
+    expect(info(w, a.sessionKey).placement!.running).toBe(true);
+    box.machine.state = 'away';
+    const p = info(w, a.sessionKey).placement!;
+    expect(p.state).toBe('away');
+    expect(p).not.toHaveProperty('running');
+    expect(placementColumn(p)).not.toContain('not running');
+  });
+
+  it('an adopted terminal agent runs while its machine still lists it, whatever its state; gone from the list it does not; a machine that sends no list cannot say #SI-7', async () => {
+    const entry = (state: string): PlacementObserved => ({ ref: 'd_aaaaaaaaaa', kind: 'claude-code', startedAt: 1, where: { mux: 'herdr' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p1' }, nativeId: 'native-on-box-a', state, bound: true, sessionKey: 'watched:one' });
+    const box = boxA({ adopt: true, observed: [entry('idle')] });
+    const w = await withBox(box);
+    const c = await w.client();
+    await c.input('watched:one', 'hi');
+    await settled(w, 'watched:one');
+    const p = info(w, 'watched:one').placement!;
+    expect(p).toMatchObject({ machine: 'box-a', hosting: 'terminal', observed: true });
+    // Its `state` is what the agent is doing, not whether its process lives: an idle terminal runs.
+    expect(p.running).toBe(true);
+    box.machine.observed = [entry('running')];
+    expect(info(w, 'watched:one').placement!.running).toBe(true);
+    // Gone from the latest list: nothing holds it any more.
+    box.machine.observed = [];
+    expect(info(w, 'watched:one').placement!.running).toBe(false);
+    // A machine that sends no list at all cannot say either way.
+    box.machine.observed = undefined;
+    expect(info(w, 'watched:one').placement!).not.toHaveProperty('running');
+  });
+
+  it('a native entry nothing hosted is never badged headless: terminal while a process holds it, else unknown #SI-1 #SI-7', async () => {
+    const w = await daemon();
+    const c = await w.client();
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    const past = await c.sessionsPast();
+    for (const e of past.sessions) {
+      if (e.hosted) expect(e.hosting).not.toBe('unknown');
+      else expect(e.hosting).not.toBe('headless');
+    }
+  });
+
+  it('aio sessions --json carries the new fields as the frame answered them #SI-1', async () => {
+    const w = await daemon();
+    const c = await w.client();
+    await c.input('s', 'hi');
+    await settled(w, 's');
+    const json = JSON.parse((await cli(['sessions', '--json', '--socket', w.config.socketPath])).out) as SessionInfo[];
+    expect(json.find((s) => s.sessionKey === 's')).toEqual(info(w, 's'));
+  });
+});
