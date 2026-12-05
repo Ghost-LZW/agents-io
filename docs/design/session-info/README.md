@@ -1,7 +1,8 @@
 # What a display needs to show about a session: title, where and how it started, its background work
 
-> Status: design (2026-12-05), reviewed once (§11). Nothing here is built. Written against `main` at `6850d4e`; every
-> `file:line` below was read then. Nothing was run.
+> Status: design (2026-12-05), reviewed once (§11) and aligned with a display's written needs (§12).
+> Nothing here is built. Written against `main` at `6850d4e`; every `file:line` below was read then.
+> Nothing was run.
 > Builds on docs/design/session-placement (§1 `placement`, §1.2.2 the session index and
 > `session.placed`, §4 `sessions.past`, §5 pane-hosted agents, §5.7 `session.close`, PL-1 to PL-11)
 > and docs/design/client-session-api (§0.1 `client.features`, §4 `item.get`, proposed CL-3). A launch-material
@@ -10,33 +11,41 @@
 > The proposed invariant group is **SI** (session info, §8).
 
 A display built around the agent says it lacks basic information about each session. It asks agents-io
-for four things:
+for these, in its own words and shapes (a display's written needs, which this page adopts on agents-io's
+wire unless it says why not; §7 lists every name a display's plugin maps):
 
-1. **A title the person sets** (`session.rename`): kept, and shown everywhere a session is named: the
+1. **Is it running** (`session.running`): one boolean on every list entry, so a row says "in a tab",
+   "without a terminal", "in a terminal opened by hand" or "earlier, not running" without guessing.
+2. **A title the person sets** (`session.rename`): kept, and shown everywhere a session is named: the
    session list, `sessions.past`, a chat's `/status`, a card's header.
-2. **What a session was started with** (`session.origin`), for sessions agents-io hosts and for earlier
+3. **What a session was started with** (`session.info`), for sessions agents-io hosts and for earlier
    native sessions where a transcript or agents-io's records hold it:
-   - the harness and its version, the model, the effort, the folder;
+   - the harness and its version, the model (the name chosen and the id run), the effort, the mode and
+     permission mode (at the start, and now when changed), the folder, the flags agents-io passed
+     (names from an allowlist), the names of the environment it was given (never values);
    - the hosting kind: a tab agents-io opened (with its tab id), headless, a terminal opened by hand and
      adopted, or an earlier session that is not running;
-   - the machine, when it started and when it was last active;
-   - the launch-material revision, when there is one.
+   - the machine, when it started and when it was last active, and how much has happened (counts);
+   - the catalog revisions the model resolver named, and the launch-material revision, when there are any.
    A value that is not known says `"unknown"`; it is never left out.
-3. **Cards in the stream** (`item.detail`, `session.tasks`, `item.get`):
-   - subagents: start, what each was asked, state, end, and its result or a pointer to it;
+   **This is for a person's display only. It is never put into an agent's context** (SI-6): an agent
+   that wants to know its own environment reads it on demand, like any other context.
+4. **Cards in the stream** (`item.links`, `item.detail`, `session.tasks`, `session.diff`,
+   `session.files`, `item.get`):
+   - subagents: start, what each was asked, state, end, its report, and its own steps nested;
    - background commands: the command, state, exit, and a tail of output on request;
-   - files the session changed or read.
+   - files the session changed or read, per turn and for the whole session.
    Each is given as far as each harness's transcript carries it, and §5.5 says per harness what is
    and is not available.
-4. **Every list entry carries machine and hosting kind** (`sessions.where`): every `sessions` entry and
+5. **Every list entry carries machine and hosting kind** (`sessions.where`): every `sessions` entry and
    every `sessions.past` entry, so a display can group by computer and badge rows without a second
    request. Today they do not always carry them (§1.1).
 
 Pins are out of scope: another component keeps them.
 
-Every item works without any display: from the CLI (`aio rename`, `aio origin`, `aio sessions`,
-`aio item --tail`), from a chat (`/rename`, `/status`), and over the client frames. A display's plugin
-gets the same answers through `KernelContext` (§7).
+Every item works without any display: from the CLI (`aio rename`, `aio info`, `aio sessions`,
+`aio tasks`, `aio files`, `aio item --tail`), from a chat (`/rename`, `/status`), and over the client
+frames. A display's plugin gets the same answers through `KernelContext` (§7).
 
 **Architecture guard.** As in session-placement and client-session-api:
 - **Additive only.** The changes are new optional fields, new frame types, new event bodies, and new
@@ -48,20 +57,23 @@ gets the same answers through `KernelContext` (§7).
   where they already are.
 - **agents-io never writes a harness's files.** A rename is agents-io's title. It never writes Claude
   Code's `custom-title` or Codex's `session_index.jsonl`.
-- **Never-hosted native sessions stay metadata (PL-10, OV-8 as amended).** Their origin fields (version,
+- **Never-hosted native sessions stay metadata (PL-10, OV-8 as amended).** Their launch fields (version,
   model, effort, entrypoint, times) are read from the bytes a listing already reads: the first 64 KiB of
   each file (Claude Code also reads its last 64 KiB today; Codex reads no tail, and none is added).
   The last-active time is the file's mtime, as `PastSession.lastAt` already is. They are given only in
   the answer to the caller who may read native sessions, and never stored.
+- **Reachable, never pushed.** Nothing on this page adds to what an agent is given at launch or with a
+  message: no preamble line, no instruction, no tool result unasked. Session info, titles, tasks and
+  files are for displays and for whoever asks (SI-6).
 - **Two new executor reads need the owner's approval (OV-1 amendment, §6).** They are a background
   task's output file and a subagent's transcript, both for a session the executor already follows.
 - **No scheduling, no memory.** Nothing here picks a machine or a model, and nothing is kept for a
   display beyond the session log.
 
 **Who reads what.** Readers are the same as for the frames each item extends:
-- `sessions` and `session.origin` of a hosted session: owner and host connections. Another principal
-  sees only the sessions it holds.
-- `sessions.past` and the origin of a native session: owners and hosts only (PL-10).
+- `sessions`, `session.info`, `session.tasks` and `session.files` of a hosted session: owner and host
+  connections. Another principal sees only the sessions it holds.
+- `sessions.past` and the info of a native session: owners and hosts only (PL-10).
 - `session.rename`: who may archive may rename (PL-11's rule, §2.3).
 - `item.get` and its tail: as a `full`-tier subscription (proposed CL-3, client-session-api; not yet
   in docs/INVARIANTS.md).
@@ -71,13 +83,15 @@ gets the same answers through `KernelContext` (§7).
 
 | # | Requirement | Feature | Wire | Kept as | CLI | Chat | § |
 |---|---|---|---|---|---|---|---|
-| 4 | machine and hosting on every list entry | `sessions.where` | `SessionInfo.placement` on every entry (its `hosting` union unchanged), `placement.running`, `placement.tab`; `SessionInfo.createdAt` / `.lastAt`; `PastSession.hosting` / `.running` | derived from the index and the tables already kept | `aio sessions` columns `machine`, `hosting` | `/status` "Where:" (already) | §1 |
-| 1 | a title the person sets | `session.rename` | `session.rename` frame; `SessionInfo.title` / `.titleSource`; `PastSession.titleSource: "person"` (declared); event `session.renamed` | `session.renamed` → index `renamed_title` | `aio rename <key> <title>` / `--clear`; title column in `aio sessions` | `/rename <title>`, `/status` line 1, card header | §2 |
-| 2 | what it was started with | `session.origin` | `SessionOrigin` on `SessionInfo.origin` and `PastSession.origin`; `session.origin` frame; event `session.started`; `session.ready.version`; `Placement.harness.version`; executor `ExecOpenValue.tab` / `.started`, `ExecObserved.version`, feature `past.origin` + query op `past.origin.get` | `session.started` (a start that differs from the last) → index `origin_json`, `start_json` | `aio origin <key>`; `aio origin --native <machine> <kind> <id>` | `/status` "Started:" line | §3 |
-| 3 | subagents, background commands, files as cards | `item.detail`, `session.tasks`, `item.get` (+ `item.get.tail`) | `ItemSummary.detail { subagent \| command \| files }`; event `task.updated`; `item.get` with `taskId` and `output.tail`; `HarnessSession.taskOutput`; executor query `task.output` (executor feature `task.output`); bridge feature `taskOutput` | `item.completed` / `task.updated` in the log; output tails are never stored | `aio tasks <key>`; `aio item <key> <id> [--tail n]` | process card steps (existing), `/status` "Background:" line | §4, §5 |
+| 5 | machine and hosting on every list entry | `sessions.where` | `SessionInfo.placement` on every entry (its `hosting` union unchanged), `placement.tab`; `SessionInfo.createdAt` / `.lastAt`; `PastSession.hosting`, `.model`, `.effort`, `.version`; `placement.harness.version` | derived from the index and the tables already kept | `aio sessions` columns `machine`, `hosting` | `/status` "Where:" (already) | §1 |
+| 1 | is it running | `session.running` | `placement.running: boolean` (absent when not known) on `sessions` entries, the `sessions` frame's answers and the subscribe answer's `placement`; `PastSession.running` | derived, never stored | `aio sessions` hosting column `(not running)` | `/status` "Where:" | §1 |
+| 2 | a title the person sets | `session.rename` | `session.rename` frame; `SessionInfo.title` / `.titleSource`; `PastSession.titleSource: "explicit"` (declared); event `session.titled` | `session.titled` → index `renamed_title` | `aio rename <key> <title>` / `--clear`; title column in `aio sessions` | `/rename <title>`, `/status` line 1, card header | §2 |
+| 3 | what it was started with | `session.info` | `session.info` frame → `{ sessionKey?, nativeId?, machine, createdAt, lastAt, launch: LaunchRecord, now?, counts, gitBranch, running? }`; event `session.started`; `session.ready.version`; executor `ExecOpenValue.tab` / `.started`, `ExecObserved.version`, feature `past.info` + query op `past.info.get` | `session.started` (a start that differs from the last) → index `origin_json`, `start_json`, counters | `aio info <key>`; `aio info --native <machine> <kind> <id>` | `/status` "Started:" line | §3 |
+| 4 | subagents, background commands, files as cards | `item.links`, `item.detail`, `session.tasks`, `session.diff`, `session.files`, `item.get` (+ `item.get.tail`) | envelope `itemId` / `parentItemId` (exist); `ItemSummary.detail: ItemDetail` (by `kind`); event `task.updated { task }`; frame `session.tasks`; `diff.updated` (exists); frame `session.files`; `item.get` with `taskId` and `output.tail`; `HarnessSession.taskOutput`; executor query `task.output`; bridge feature `taskOutput` | `item.completed` / `task.updated` / `diff.updated` in the log; output tails are never stored | `aio tasks <key>`; `aio files <key>`; `aio item <key> <id> [--tail n]` | process card steps (existing), `/status` "Background:" line | §4, §5 |
 
-Order (§9): §1 and §2 first, then §3, then §4 and §5 per harness. Every step is one PR and can be
-checked live on a development daemon.
+Order (§9): list entries, `running` and the cheap launch fields first, then rename, then `session.info`
+from what agents-io records, then cards per harness. Every step is one PR and can be checked live on a
+development daemon.
 
 ## 1. Machine and hosting on every list entry (`sessions.where`)
 
@@ -155,29 +169,39 @@ checked live on a development daemon.
   `headless` stays the value for any session that is neither pane-hosted nor in a terminal. That is a
   fact about agents-io, not a default: such a session is run by agents-io's own adapter, with no
   terminal, whenever it runs (SI-1). `unknown` exists only on the new unions, `PastSession.hosting` and
-  `SessionOrigin.hosting`.
+  `LaunchRecord.hosting`.
 
-**New fields on `Placement`** (feature `sessions.where`):
+**New fields on `Placement`** (features `session.running` and `sessions.where`):
 
 ```ts
 // packages/protocol/src/client.ts, Placement (additions)
 /**
- * Whether a process of its harness runs this session now, so a message is answered without starting
- * one. A listing is synchronous (`Gateway.sessions()` / `sessionInfo`, gateway.ts:6608-6645): this is
- * read only from what the host already holds, never queried (no `pane.tabs` call from a listing):
+ * Feature `session.running`: a process of its harness holds this session now, so a message is answered
+ * without starting one. Defined once, here, beside `state` and `caps.available` (the same function
+ * derives all three). Absent when it is not known (its machine is away, so the host's binding state is
+ * stale); never a string. A listing is synchronous (`Gateway.sessions()` / `sessionInfo`,
+ * gateway.ts:6608-6645): it is read only from what the host already holds, never queried (no
+ * `pane.tabs` call from a listing):
  *  - headless: its lane is open and the harness is open (`Lane.harnessOpen()`, session/src/lane.ts:649);
+ *    a lane closed by its idle timeout reads `false`;
  *  - pane: the same `harnessOpen()` of its lane, or the remote adapter's binding state for it, as
  *    `paneShown` already reads (gateway.ts:6749);
  *  - terminal (adopted): the entry is in the machine's latest observed list (`ObservedEntry.live: true`,
- *    executor/src/observe/discover.ts:283), whatever its `state`. `state` (running / idle /
- *    requires_action) is the agent's activity, not whether its process is alive: an idle adopted
- *    terminal is running.
- * `"unknown"`: its machine is away, so the host's binding state is stale.
+ *    executor/src/observe/discover.ts:283), whatever its `state`, until its `session_ended`. `state`
+ *    (running / idle / requires_action) is the agent's activity, not whether its process is alive: an
+ *    idle adopted terminal is running.
  */
-running: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('unknown')])),
+running: Type.Optional(Type.Boolean()),
 /** Feature `sessions.where`: the herdr tab agents-io opened for a pane-hosted session, only while `running` (herdr may give its ids to another tab after). */
 tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String() })),
+// Placement.harness gains `version` (feature `sessions.where`): the latest start's (§3.3), else the
+// instance's probe until `session.started` exists; absent when neither is known.
 ```
+
+`running` is given wherever a `placement` is: `sessions` entries, the answers to the `sessions` frame
+(each re-read of the list), and the subscribe answer's `placement`, which is the same object
+(`gateway.ts:6691`). It changes without an event of its own: a display re-reads the list, as it does for
+`state`.
 
 `tab` needs the executor to send the tab id, which is the additive `ExecOpenValue.tab` and
 `ExecPaneTab.tab` under the executor feature `pane.tab` (§3.4). An older executor's pane session has
@@ -188,26 +212,31 @@ tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String
 ```ts
 // SessionInfo (additions, feature `sessions.where`): from the index row, the same values as its `sessions.past` entry
 createdAt: Type.Optional(Type.Number()),  // its first durable event (epoch ms)
-lastAt: Type.Optional(Type.Number()),     // its latest durable event, `session.archived` not counted
+lastAt: Type.Optional(Type.Number()),     // its latest durable event; `session.archived`, `session.titled` and `session.started` not counted
 
 // PastSession (additions, feature `sessions.where`)
 /**
  * hosted: its `placement.hosting`.
  * native: `terminal` while `native.live`; else inferred from its file (§3.5: Claude Code's
- * `entrypoint`, Codex's `source`, with `origin.basis.hosting: "inferred"`); else `"unknown"`.
+ * `entrypoint`, Codex's `source`); else `"unknown"`.
  * A display badges a never-hosted native entry "earlier, not running" (or "live terminal"), never
  * "headless" (§7).
  */
 hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), Type.Literal('unknown')])),
-/** hosted: its `placement.running`. native: true while `native.live`, else false (no process holds it). */
-running: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('unknown')])),
+/** Feature `session.running`. hosted: its `placement.running`. native: true while `native.live`, else false. Absent when not known. */
+running: Type.Optional(Type.Boolean()),
+/** The cheap launch fields (feature `sessions.where`): hosted, from the index's start record; native, from the head the listing already reads (§3.5). `"unknown"` when not known. */
+version: Type.Optional(Type.String()),
+model: Type.Optional(Type.String()),      // the model id it started on
+effort: Type.Optional(Type.String()),
 ```
 
 - **The four hosting badges** a display draws (§7) come from `hosting` and `running`:
   - a tab agents-io opened: `pane`, with `tab` while it runs;
   - headless: `headless`;
   - a terminal opened by hand and adopted: `terminal`, with `observed: true`;
-  - an earlier session that is not running: `running: false`.
+  - an earlier session that is not running: `running: false` (absent `running`: not known, the
+    machine is away; a display says so instead of guessing).
 - **`AdminSession`:**
   - `lastEventAt` comes from the index's `lastAt` instead of a full log read.
   - `topic` is filled from `topics.bySession` (the fix for ACP titles).
@@ -225,7 +254,7 @@ running: Type.Optional(Type.Union([Type.Boolean(), Type.Literal('unknown')])),
 
 ### 1.4 Tests
 
-The tests below are tagged `#SI-1`.
+The tests below are tagged `#SI-1` (`running`: `#SI-7`).
 
 - A prepared session whose agent was removed is listed with `placement.machine` and `hosting`.
 - A remote session with the executors module stopped is listed with its machine (from `session.placed`),
@@ -233,6 +262,9 @@ The tests below are tagged `#SI-1`.
 - `sessions.past` gives the same machine for a hosted session as `sessions` does.
 - A pane session that exited has `hosting: "pane"`, `running: false`, and no `tab`. A listing sends no
   executor query (checked with a counting executor link).
+- A headless session whose lane was closed by its idle timeout has `running: false`; a remote session
+  whose machine is away has no `running` (never a string).
+- `sessions.past` entries carry `version`, `model` and `effort`, each a value or `"unknown"`.
 - An idle adopted terminal (`state: "idle"`, still `live`) has `running: true`; one gone from the
   observed list has `running: false`.
 - A native entry with `native.live` has `running: true` and `hosting: "terminal"`.
@@ -264,7 +296,7 @@ The tests below are tagged `#SI-1`.
 ### 2.2 Change
 
 **One frame** (in `CLIENT_FRAME_TYPES`; `OpFrameType` in `packages/kernel/src/client-ops.ts:29` gains
-`'session.rename'`):
+`'session.rename'`), in the display's shape with agents-io's `sessionKey`:
 
 ```jsonc
 { "v": 1, "type": "session.rename", "id": "r1", "sessionKey": "coder:abc", "title": "Fix the README", "opId": "…" }
@@ -272,16 +304,28 @@ The tests below are tagged `#SI-1`.
 //   control and bidi-override characters stripped;
 // null: clear the person's title (the session falls back, below).
 // →
-{ "sessionKey": "coder:abc", "title": "Fix the README", "titleSource": "person" }   // SessionRenameAnswer
+{ "sessionKey": "coder:abc", "title": "Fix the README", "titleSource": "explicit" }   // SessionRenameAnswer
+// after a clear: the title it falls back to, with its titleSource
 ```
 
+Refusals: `invalid_frame` (a title empty after trimming, or over 200), `forbidden` (with
+`detail.reason`: `not_holder`, or `backend_key`), `not_found` (no such session, or a never-hosted native
+one), `unsupported` (a task run's key).
+
 **One event, durable, card tier, never withheld.** It carries no content but the title the person
-gave, as `session.placed.title`:
+gave, as `session.placed.title`. Named `session.titled`, as the display asks:
 
 ```ts
 // packages/protocol/src/events.ts
-T('session.renamed', { title: Type.Union([Type.String(), Type.Null()]), by: Type.String() }),
+T('session.titled', {
+  title: Type.Union([Type.String(), Type.Null()]),   // null: the person's title was cleared
+  titleSource: Type.String(),                        // `explicit`, or after a clear the source it fell back to
+  by: Type.String(),                                 // the principal that renamed, as `config.changed.by`
+}),
 ```
+
+`by` is the principal string, as every agents-io event that names an actor carries it; a display's
+plugin reduces it to `{kind}` (owner, host, holder, …) as it already does for `config.changed.by` (§7).
 
 - Written by the daemon only. The lane drops one an adapter sends, as it does `session.placed` and
   `session.archived` (it joins that `case` list, `packages/session/src/lane.ts:2101`). A remote filter
@@ -301,13 +345,14 @@ of these that exists:
 
 | Source | `titleSource` |
 |---|---|
-| the person's title (`renamed_title`) | `person` |
+| the person's title (`renamed_title`) | `explicit` |
 | the topic's title | `topic` |
 | the create title (`session.placed.title`) | `session` |
 | the first line of the first input | `first_message` |
+| (a never-hosted native session, `sessions.past` only) its file's title | `native` |
 
 It feeds:
-- `SessionInfo.title` and `.titleSource` (new; `titleSource` is a new field whose union includes `person`);
+- `SessionInfo.title` and `.titleSource` (new; `titleSource` is a new field: `explicit | topic | session | first_message`);
 - hosted `sessions.past` entries;
 - `/status` line 1;
 - the card header (the compositor's `title()`, `gateway.ts:4314`);
@@ -327,11 +372,11 @@ title, which would still hold the person's. Instead:
   on a title nobody sees. After a clear, the topic's own title (auto or given) shows again, and the
   auto-title may run again at the next turn as today.
 
-So the person's title is kept only as `session.renamed` (SI-2), and a clear falls back as the
+So the person's title is kept only as `session.titled` (SI-2), and a clear falls back as the
 `titleOf` table above says.
 
 **`PastSession.titleSource` is a closed union** (`client.ts:713`). A `sessions.past` frame that says
-`declares: ["session.rename"]` gets `person`. Any other frame gets `session` for the same title. The
+`declares: ["session.rename"]` gets `explicit`. Any other frame gets `session` for the same title. The
 same goes for `KernelContext.sessions.past` with `declares`.
 
 **U20.** A person's title is not model output, so the rename is always kept. But showing it on a card
@@ -350,7 +395,7 @@ readers are never withheld. For a checked conversation:
   themselves. The gate adds the (conversation, title) pair at once.
 - **The operation id.** Today's `title:` id uses the turn (`title:<sessionKey>:<turnId>`,
   `gateway.ts:4186`); a rename has no turn. A rename's is `title:<sessionKey>:rename:<seq>`, where
-  `<seq>` is its `session.renamed` event's seq, and the request's `turnId` is `rename:<seq>` (the
+  `<seq>` is its `session.titled` event's seq, and the request's `turnId` is `rename:<seq>` (the
   `Delivery` shape keeps a required `turnId`).
 
 **Not done:**
@@ -391,10 +436,10 @@ Who may rename is the same as who may archive, decided by the same code as PL-11
 
 The tests below are tagged `#SI-2`.
 
-- A rename writes one `session.renamed`, and the same title again writes none.
+- A rename writes one `session.titled`, and the same title again writes none.
 - `null` clears it, and the title falls back to the topic's, then the create title, then the first line.
 - The index is rebuilt after a trim, and the title stays.
-- The same title shows in `sessions`, `sessions.past` (`person` only when declared), `/status`, the
+- The same title shows in `sessions`, `sessions.past` (`explicit` only when declared), `/status`, the
   card header (`FakeChannel`) and `AdminSession`.
 - A topic session's rename leaves the topic table unchanged. `/topics`, `topic.list` and `topic.changed`
   show the person's title, `setAutoTitle` skips the session, and `--clear` brings the topic's own
@@ -406,7 +451,7 @@ The tests below are tagged `#SI-2`.
   one. After a restart the host is asked again. A `/rename` typed in that conversation is not asked.
 - Control and bidi characters are stripped.
 
-## 3. What a session was started with (`session.origin`)
+## 3. What a session was started with (`session.info`)
 
 ### 3.1 Today
 
@@ -445,81 +490,141 @@ What agents-io keeps, and where (details in the survey behind this page; the mai
   - Codex (`harness/codex/src/past.ts:176-235`): `cwd`, `createdAt`, title, the subagent `source`.
   - Not read: version, model, `entrypoint`, `turn_context`.
 
-### 3.2 The shape: `SessionOrigin`
+### 3.2 The shape: `session.info` and its `LaunchRecord`
 
-A new object, on `SessionInfo.origin` and `PastSession.origin`, and as the `session.origin` frame's
-answer. Every field is present but two: a value that is not known is the string `"unknown"`, never
-left out. This differs on purpose from PL-1's "omitted", which stays the rule for `Placement`'s own
-fields. `basis` says how each value is known.
+One frame, `session.info`, answers "what is this, and how was it started", in the display's shape with
+agents-io's names (`sessionKey`, `machine`; §7 maps them):
 
-The two allowed omissions:
-- `harness.instance` is the host's instance name. A never-hosted native session has none, and there is
-  nothing for it to be unknown about.
-- `modelName` is the name a person chose. When nobody chose one (the agent's default), there is no name
-  to give. `model` says the id either way.
+```jsonc
+// → { "v": 1, "type": "session.info", "id": "i1", "sessionKey": "coder:abc" }
+//   | { …, "machine": "box-a", "kind": "claude-code", "nativeId": "5b1e…" }      // a native earlier entry
+// ←
+{ "sessionKey": "coder:abc", "nativeId": "5b1e…", "machine": "box-a",
+  "createdAt": 1764800000000, "lastAt": 1764830000000,
+  "launch": { /* LaunchRecord, below */ },
+  "now": { "harness": { "version": "2.1.3" }, "permissionMode": "default" },   // only what differs from launch; absent when nothing does
+  "counts": { "messages": 14, "turns": 13, "steps": 212, "requests": 6, "subagents": 3 },
+  "gitBranch": "main",                                                          // or "unknown"
+  "running": true,                                                              // as placement.running; absent when not known
+  "placement": { /* Placement, hosted sessions */ } }
+```
 
 ```ts
-// packages/protocol/src/client.ts (feature `session.origin`)
+// packages/protocol/src/client.ts (feature `session.info`)
 const Unknown = Type.Literal('unknown');
 // recorded | reported | transcript | asked | probe | inferred | not_yet (an older executor or daemon cannot tell yet) — open set; §3.3, §3.5
-export const OriginBasis = Type.String();
-export const SessionOrigin = Type.Object(
+export const InfoBasis = Type.String();
+export const LaunchRecord = Type.Object(
   {
+    /** When this start happened (epoch ms); for a native entry, its first line's time. */
+    at: Type.Union([Type.Number(), Unknown]),
+    /** Who started it: the principal kind (`owner`, `host`, `holder`, `agent`, `external`, `person` for a terminal started by hand); unknown. */
+    by: Type.String(),
+    /** The agent it runs as (hosted sessions). */
+    agent: Type.Optional(Type.String()),
     /** The machine's name on this host (`local` for the daemon's own). */
     machine: Type.String(),
+    /** The folder, the home shortened to `~` (PL-1); unknown. */
+    cwd: Type.String(),
+    harness: Type.Object({
+      kind: Type.String(),                       // claude-code | codex | … | unknown
+      instance: Type.Optional(Type.String()),    // the host's instance, hosted sessions only
+      target: Type.Optional(Type.String()),      // the executor's instance on that machine, placed sessions only
+      version: Type.String(),                    // e.g. "2.1.322"; unknown
+      /** What started it, as the harness names it (Claude Code `entrypoint`: cli, sdk-ts…; Codex `originator` / `source`); unknown when its files do not say. */
+      client: Type.Union([Type.String(), Unknown]),
+    }),
     /** How it was started: headless | pane (a tab agents-io opened) | terminal (a terminal a person started) | unknown. */
     hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), Unknown]),
     /** A terminal a person started by hand that agents-io adopted (`observed`); false for one agents-io started. */
     adopted: Type.Union([Type.Boolean(), Unknown]),
     /** The herdr tab agents-io opened at that start (historic: compare with `placement.tab` before joining); `none` when not pane-hosted. */
     tab: Type.Union([Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String(), pane: Type.Optional(Type.String()) }), Type.Literal('none'), Unknown]),
-    harness: Type.Object({
-      kind: Type.String(),                       // claude-code | codex | … | unknown
-      instance: Type.Optional(Type.String()),    // the host's instance, hosted sessions only
-      version: Type.String(),                    // e.g. "2.1.322"; unknown
-      /** What started it, as the harness names it (Claude Code `entrypoint`: cli, sdk-ts…; Codex `originator` / `source`); unknown when its files do not say. */
-      client: Type.Union([Type.String(), Unknown]),
-    }),
+    /** The name chosen (`placement.model` at the start: a preset, a catalog name); left out when nobody chose one (the agent's default). */
+    model: Type.Optional(Type.String()),
+    /** Where `model` came from, as `Placement.modelSource` (`id`, `preset`, `instance`, `catalog`). */
+    modelSource: Type.Optional(Type.String()),
+    /** The named settings it came from (`Placement.profile`). */
+    profile: Type.Optional(Type.String()),
     /** The model id it started on: the first the harness reported, else the first turn's planned one; unknown. */
-    model: Type.String(),
-    /** The name it was started with, when one was chosen (`placement.model` at the start: a preset, a catalog name). */
-    modelName: Type.Optional(Type.String()),
+    modelId: Type.String(),
     effort: Type.String(),                       // as the start asked or the harness reported; unknown
-    /** The folder, the home shortened to `~` (PL-1); unknown. */
-    cwd: Type.String(),
-    /** When its agent's own session began (epoch ms): may be before `SessionInfo.createdAt` (adopted, resumed). */
+    mode: Type.String(),                         // default | plan; unknown
+    /** The harness's permission mode at the start (Claude Code `default`, `acceptEdits`, `plan`, `bypassPermissions`; Codex the approval policy); unknown. */
+    permissionMode: Type.String(),
+    /**
+     * The flags agents-io passed to the harness, from an allowlist only: a flag's name, and its value only
+     * for a closed set of enum flags (`--permission-mode <mode>`, `--effort <level>`, `--resume`,
+     * `--continue`, `--fork-session`, `--model` as a name only). Never the model resolver's arguments,
+     * never a path given to `--settings`, never an environment value. `[]` when none; unknown for a
+     * session agents-io did not start.
+     */
+    flags: Type.Union([Type.Array(Type.String({ maxLength: 64 }), { maxItems: 32 }), Unknown]),
+    /** The names of the environment variables agents-io set for it (`SessionInfo.launch.envKeys`, plus a resolver's names); never values. unknown as `flags`. */
+    envKeys: Type.Union([Type.Array(Type.String({ maxLength: 128 }), { maxItems: 64 }), Unknown]),
+    /** The model resolver's revisions for this start, opaque, when its answer named them (§3.6); `none`: it named none; unknown: before the feature. */
+    catalog: Type.Union([Type.Object({ model: Type.String(), rev: Type.Optional(Type.String()), profile: Type.Optional(Type.String()), profileRev: Type.Optional(Type.String()) }), Type.Literal('none'), Unknown]),
+    /** The launch material it was started with (§3.6): its `v` and `rev`; `none`: agents-io gave none; unknown: before the feature. Separate from `catalog`. */
+    launchMaterial: Type.Union([Type.Object({ v: Type.Number(), rev: Type.String() }), Type.Literal('none'), Unknown]),
+    /** When its agent's own session began (epoch ms): may be before `createdAt` (adopted, resumed). */
     startedAt: Type.Union([Type.Number(), Unknown]),
     /** Its last activity (epoch ms): hosted, the index's `lastAt`; native, its file's mtime, the same value as its `PastSession.lastAt`. */
     lastActiveAt: Type.Union([Type.Number(), Unknown]),
-    /** The launch material it was started with (§3.6): its `v` and `rev`; `none`: agents-io gave none; unknown: before the feature. */
-    launchMaterial: Type.Union([Type.Object({ v: Type.Number(), rev: Type.String() }), Type.Literal('none'), Unknown]),
     /** How each field above is known, by field name. */
-    basis: Type.Record(Type.String(), OriginBasis),
+    basis: Type.Record(Type.String(), InfoBasis),
   },
   { additionalProperties: true },
 );
+export const SessionCounts = Type.Object({
+  messages: Type.Number(),   // inputs admitted (a person's, an agent's, a channel's)
+  turns: Type.Number(),      // turns started
+  steps: Type.Number(),      // items completed (tool calls, commands, file changes, subagents)
+  requests: Type.Number(),   // requests opened (approvals, questions)
+  subagents: Type.Number(),  // items of type `subagent`
+});
+// SessionInfoAnswer = { sessionKey?, nativeId?, machine, createdAt, lastAt, launch: LaunchRecord,
+//   now?: Partial<{ harness: { version }, model, modelId, effort, mode, permissionMode }>,
+//   counts: SessionCounts | 'unknown', gitBranch: string, running?: boolean, placement?: Placement }
 ```
 
-- **Origin and placement answer different questions.** `origin` is "what it started with".
-  `placement` is "where it runs now, and what its next turn runs". When a session's harness is started
-  again (a reopen after a model change, a pane restarted after an exit, a daemon restart), `origin`
-  stays the first start's. The latest start's version is `placement.harness.version` (new, optional).
-- **`model` and `modelName`.** `model` is an id the harness used. `modelName` is the name chosen
-  (session-placement §2.3).
+- **Every field is present but the named omissions.** A value that is not known is the string
+  `"unknown"`, never left out. This differs on purpose from PL-1's "omitted", which stays the rule for
+  `Placement`'s own fields. `basis` says how each value is known. The allowed omissions: `agent`,
+  `harness.instance` and `harness.target` (a never-hosted native session has none, and there is nothing
+  for them to be unknown about); `model`, `modelSource` and `profile` (nobody chose a name: `modelId`
+  says the id either way); `now` (nothing changed); `running` (not known, as `placement.running`);
+  `placement` (not hosted).
+- **`launch` and `now` answer different questions.** `launch` is "what it started with": the first
+  start's record (`origin_json`, §3.3). `now` lists only the fields whose current value differs: the
+  latest start's harness version (`start_json`), `placement`'s model, id, effort and mode, and the
+  latest `permission.mode`. When a session's harness is started again (a reopen after a model change, a
+  pane restarted after an exit, a daemon restart), `launch` stays the first start's.
+- **`counts`** is a fold of the log kept in the index (five counters, in `KEPT_GROUPS`), so the frame
+  reads no log. A never-hosted native session's counts are `"unknown"`: counting would read its whole
+  file, which PL-10 does not allow.
+- **`gitBranch`** is read on request, never stored: for a hosted Claude Code session from its bound
+  transcript's latest line that carries `gitBranch` (within the tail a listing reads), for a Codex one
+  from `session_meta.git.branch` when present (to confirm on a recorded rollout, §9 step 5), else
+  `"unknown"`. agents-io runs no `git` command.
 - **What the four requested hosting kinds map to:**
 
-  | Requested kind | `SessionOrigin` |
+  | Requested kind | `launch` and the entry |
   |---|---|
   | tab agents-io opened | `hosting: "pane"`, `tab` |
   | headless | `hosting: "headless"` |
   | terminal opened by hand and adopted | `hosting: "terminal"`, `adopted: true` |
-  | earlier session, not running | the entry's `running: false` (§1.2) with any of the above |
+  | earlier session, not running | the answer's `running: false` (§1.2) with any of the above |
 
   For a never-hosted native session: `hosting` is inferred from its file (§3.5, `basis.hosting:
   "inferred"`), and `adopted: false`.
-- **The `session.origin` frame's answer carries running state:** `{ origin: SessionOrigin, running:
-  boolean | "unknown", placement?: Placement }`. `running` is the entry's (§1.2). `placement` is given
-  for a hosted session. So "an earlier session, not running" needs no second request.
+- **Not in the agent's context (SI-6).** The launch record, `now`, `counts` and every other field here
+  are given to a display and to whoever asks through the frame, `KernelContext` or the CLI. agents-io
+  puts none of it into a harness's prompt, instructions, preamble or a message. An agent that wants its
+  own environment reads it on demand (`aio info` from its shell, with the in-harness session identity of
+  docs/design/session-references when that is built).
+- **The cheap part first** (§9 step 1b): before `session.info` exists, `createdAt` on list items,
+  `placement.harness.version` (from the probe), and `version`, `model` and `effort` on `sessions.past`
+  items give a display most of a row's "started with".
 
 ### 3.3 Where it is kept: `session.started`
 
@@ -548,10 +653,32 @@ T('session.started', {
   effort: Type.Optional(Type.String()),
   effortFrom: Type.Optional(Type.Union([Type.Literal('reported'), Type.Literal('asked')])),
   nativeStartedAt: Type.Optional(Type.Number()),    // the harness's own session began earlier (adopted, resumed): its first line / process start
+  by: Type.Optional(Type.String()),                 // the principal that caused the start (the creator, the input's sender), as `config.changed.by`
+  agent: Type.Optional(Type.String()),
+  target: Type.Optional(Type.String()),             // the executor's instance, placed sessions
+  modelSource: Type.Optional(Type.String()),
+  profile: Type.Optional(Type.String()),
+  mode: Type.Optional(Type.String()),               // default | plan, as asked
+  permissionMode: Type.Optional(Type.String()),     // as asked (the run's profile) or reported (`permission.mode`)
+  flags: Type.Optional(Type.Array(Type.String())),  // the allowlisted flag names (§3.2); never resolver arguments or values
+  envKeys: Type.Optional(Type.Array(Type.String())),// names only
+  catalog: Type.Optional(Type.Object({ model: Type.String(), rev: Type.Optional(Type.String()), profile: Type.Optional(Type.String()), profileRev: Type.Optional(Type.String()) })),
   launchMaterial: Type.Optional(Type.Object({ v: Type.Number(), rev: Type.String() })),
   restart: Type.Optional(Type.Boolean()),           // not the first start
 }),
 ```
+
+- **`flags` is built from the argv agents-io composes, never parsed from a process.** The adapter
+  passes the list of flag names it used through an allowlist (`--permission-mode` and `--effort` with
+  their value, `--resume`, `--continue`, `--fork-session`, `--model` without its value, `--settings`
+  without its path); everything else, and every model-resolver argument (`ModelArgRule`), is left out.
+  An adopted terminal's flags are `unknown` (the observe rules forbid reading its argv).
+- **`envKeys`** are the names agents-io set (the pinned launch's `envKeys`, plus the names a model
+  resolver's `env` set or `unset`), sorted; never a value. The overlay file's path is not a name and is
+  not listed.
+- **`catalog`** comes from the model resolver's answer (`ResolvedModel`, which gains optional opaque
+  `rev`, `profileRev`; `profile` exists) for the name asked; each at most 128 characters, refused
+  otherwise by `checkResolved`. agents-io never interprets them.
 
 - **Where its values come from.** The lane writes it after `open` answers, from:
   - what the gateway already derives for `session.placed` and `placement`: machine, cwd, kind,
@@ -561,11 +688,11 @@ T('session.started', {
 - **It is written at each start that differs, even after the first.** A pane restarted after an exit
   opens a new tab, and an upgrade can change the version, so each differing start is kept. The
   comparison leaves out `restart` and `nativeStartedAt`, which differ on every reopen.
-- **It moves no time.** Like `session.archived` and `session.renamed`, it does not move `lastAt` (the
+- **It moves no time.** Like `session.archived` and `session.titled`, it does not move `lastAt` (the
   rule at `session-index.ts:316` grows to these two). Otherwise a daemon restart, which reopens lanes,
   would re-order `sessions.past`.
 - **It does not place a session.** It joins the first-event exclusion list (`gateway.ts:847`) and the
-  lane's drop list (`lane.ts:2101`), beside `session.renamed`.
+  lane's drop list (`lane.ts:2101`), beside `session.titled`.
 - **The index folds two columns:**
   - `origin_json`: the first `session.started`, then filled in by later reports. The first
     `session.ready.model` or `permission.mode.model` after it sets `model` when the start had none or
@@ -574,6 +701,9 @@ T('session.started', {
     `placement.tab`'s join.
 
   Both are in `KEPT_GROUPS`. A rebuild gives the same rows (PL-6).
+  - Five counters for `counts` (§3.2): `input.admitted`, `turn.started`, `item.completed`,
+    `request.opened`, and `item.completed` of type `subagent`, each incremented by the fold, also in
+    `KEPT_GROUPS`. A trimmed log's rebuild keeps them (the kept row is the record of what was trimmed).
 - **Older sessions, with no `session.started`.** At the index's open, the migration fills `origin_json`
   from the log:
   - `session.placed` gives machine, cwd, kind and instance (`basis: recorded`).
@@ -651,15 +781,15 @@ It gives those to the host as metadata only, the kind OV-8 allows:
 
 ### 3.5 Earlier native sessions, without storing anything
 
-A never-hosted native session's origin is read from the same bytes a listing already reads (PL-10):
+A never-hosted native session's launch fields are read from the same bytes a listing already reads (PL-10):
 - Claude Code: each file's first 64 KiB, and its last 64 KiB as today;
 - Codex: each rollout's first 64 KiB only. The Codex reader reads no tail (`harness/codex/src/past.ts:11-21`),
   and none is added.
 
 The last-active time is not read from any line. It is the entry's mtime-based `lastAt`
-(`harness/claude-code/src/past.ts:200`, `harness/codex/src/past.ts:130`), so `origin.lastActiveAt`
-and `PastSession.lastAt` never disagree. It is returned in the `sessions.past` entry (`PastSession.origin`) to the
-caller who may read native sessions. It is never written to the log, the index or the journal (OV-8 as
+(`harness/claude-code/src/past.ts:200`, `harness/codex/src/past.ts:130`), so `launch.lastActiveAt`
+and `PastSession.lastAt` never disagree. The cheap three (`version`, `model`, `effort`) are returned on its `sessions.past` entry, and the whole
+record in a `session.info` answer, to the caller who may read native sessions. It is never written to the log, the index or the journal (OV-8 as
 amended). The fields come from:
 
 | Field | Claude Code transcript | Codex rollout |
@@ -688,17 +818,18 @@ Field names in the Codex rollout come from Codex's format (the repo has no rollo
   `native.live`), never "headless" (§7).
 
 - **Another machine.** Its `past.list` answer carries the same fields under a new executor **feature**
-  `past.origin` (a capability the executor's `hello` lists). `EXEC_PAST_LIMITS` (`exec-wire.ts:930`)
+  `past.info` (a capability the executor's `hello` lists). `EXEC_PAST_LIMITS` (`exec-wire.ts:930`)
   gains `versionChars: 64`, `modelChars: 128` and `clientChars: 64`. An older executor's entries have `cwd`, `startedAt` and `lastActiveAt`. Every
   other field is `unknown`, with `basis: "not_yet"` saying why.
-- **One session's origin on request.** A `session.origin` frame, `{ sessionKey }` or
-  `{ machine, kind, nativeId }`, answers `{ origin: SessionOrigin, running, placement? }` (§3.2):
-  - For a hosted session, it is the index's origin, with each `unknown` filled where the session's bound
+- **One session's info on request.** A `session.info` frame, `{ sessionKey }` or
+  `{ machine, kind, nativeId }`, answers `SessionInfoAnswer` (§3.2):
+  - For a hosted session, `launch` is the index's origin record, with each `unknown` filled where the session's bound
     native file holds it (`basis: "transcript"`). The file is read by a new optional
-    `HarnessAdapter.pastOrigin?(nativeId)` on this machine, or on another by a new executor **query op**
-    `past.origin.get { kind, nativeId }` (in `EXEC_QUERY_OPS`, `exec-wire.ts:919`, offered under
-    feature `past.origin`). The values are not stored.
-  - For a native session, it is the same reader.
+    `HarnessAdapter.pastInfo?(nativeId)` on this machine, or on another by a new executor **query op**
+    `past.info.get { kind, nativeId }` (in `EXEC_QUERY_OPS`, `exec-wire.ts:919`, offered under
+    feature `past.info`). The values are not stored.
+  - For a native session, it is the same reader; `counts` is `"unknown"`, `gitBranch` from the same
+    bytes or `"unknown"`.
 
   This fills a version for sessions hosted before `session.started`. It is never done on a `sessions`
   listing: listings read no files.
@@ -710,25 +841,32 @@ Field names in the Codex rollout come from Codex's format (the repo has no rollo
 
 When the parallel launch-material feature hands material to a start, `session.started.launchMaterial`
 carries `{ v, rev }` (never `instructions`):
-- the origin shows it;
+- `session.info`'s `launch.launchMaterial` shows it;
 - `/status` prints `launch material r<rev>`;
-- `aio origin` prints it.
+- `aio info` prints it.
 
 A session whose start had no material, from a daemon that has the feature, shows `none`. A session
 started before the feature shows `unknown`. If the other branch keeps `rev` in a record outside the log,
 `session.started` copies it there at the start, so the log stays the record (PL-6). This must be
 settled when the two branches meet (§10).
 
+**Catalog revisions are a separate thing.** The model resolver's `rev`, `profile` and `profileRev`
+(§3.3) say which catalog entry a model name resolved to; the launch material's `{ v, rev }` says which
+material an outside tool contributed. Both are opaque to agents-io, both are optional, and each has its
+own field (`launch.catalog`, `launch.launchMaterial`), with `none` and `unknown` as defined in §3.2.
+
 ### 3.7 CLI and chat
 
-- `aio origin <key>` prints one field per line with its basis. For example:
+- `aio info <key>` prints one field per line with its basis. For example:
   `version 2.1.322 (reported)`, `effort unknown (the transcript does not say)`.
-  `aio origin --native <machine> <kind> <nativeId>` does the same for a native session (owner).
-  `--json` gives `SessionOrigin`.
-- `aio sessions --past` gets `version`, `model` and `hosting` columns from `PastSession.origin`.
+  `aio info --native <machine> <kind> <nativeId>` does the same for a native session (owner).
+  `--json` gives `SessionInfoAnswer`. Run from a harness's shell, it is how an agent reads its own
+  environment on demand (SI-6).
+- `aio sessions --past` gets `version`, `model` and `hosting` columns from the entry's new fields.
 - `/status` gets one line after "Where:":
   `Started: claude-code 2.1.322 · model <id> · effort high (asked) · in a tab (herdr default, tab 3) · 5 Dec 10:02 · active 10:41 · launch material r12`.
-  It shows `unknown` where a value is unknown.
+  It shows `unknown` where a value is unknown. `/status` is answered to the person who typed it by the
+  daemon; it is never forwarded to the agent (SI-6).
 
 ### 3.8 Tests
 
@@ -753,9 +891,18 @@ The tests below are tagged `#SI-3`.
   - Nothing new is in the data directory after a listing, under the `#OV-8` / `#PL-10` tests' scrub
     check.
   - An older executor gives `basis: "not_yet"`.
-- **`session.origin`:**
+- **`session.info`:**
   - It fills a hosted session's unknown version from its bound file and stores nothing.
   - A non-owner's native request is `not_allowed`, and no query is sent.
+  - `flags` holds only allowlisted names (a resolver's `args` and a `--settings` path never appear);
+    `envKeys` holds names and no value (checked with a resolver that sets a secret-looking value).
+  - `catalog` and `launchMaterial` are separate, each `none` or `unknown` as defined.
+  - `counts` match a fold of the log, survive a trimmed rebuild, and are `unknown` for a native entry.
+  - `now` lists only what differs from `launch`.
+- **Never in the agent's context (`#SI-6`):** a recorded headless start and a pane start with every
+  field known: the harness's argv, environment, system prompt / appended instructions and first input
+  contain none of the launch record's values beyond what agents-io passed before this feature (the
+  test compares them with a run that has the feature off).
 
 ## 4. Cards in the stream: item detail, background tasks, output tails
 
@@ -784,110 +931,113 @@ The tests below are tagged `#SI-3`.
 - **`item.get` is designed (client-session-api §4) and not built.** `CLIENT_FRAME_TYPES` has no `item.get`
   (`client.ts:908`).
 
-### 4.2 Typed detail on items (`item.detail`)
+### 4.2 Links and typed detail on items (`item.links`, `item.detail`)
 
-`ItemSummary` gains one optional object. An adapter fills what its harness says and leaves out what it
-does not. The availability tables say per harness what is filled (§5.5).
+**Links (feature `item.links`).** The envelope of `item.started`, `item.updated`, `item.completed`,
+`item.progress` and `request.*` carries `itemId` and, where the harness nests it, `parentItemId`
+(each at most 128 characters). `parentItemId` exists on the envelope today (`events.ts:478-480`);
+the feature promises it is filled wherever §5.5 says the harness nests, and that `request.*` events
+raised inside a subagent carry the subagent item's id as `parentItemId`. A display draws a subagent's
+own steps under its card from these two ids alone.
+
+**Detail (feature `item.detail`).** `ItemSummary` gains one optional `detail`, a union on `kind`. An
+adapter fills what its harness says and leaves out what it does not (§5.5). `Clip` is a bounded text:
+`{ text: string, cut?: true, bytes?: number }` (`bytes`: the full length when cut).
 
 ```ts
-// packages/protocol/src/events.ts, ItemSummary (addition)
-detail: Type.Optional(Type.Object({
-  /** type `subagent` */
-  subagent: Type.Optional(Type.Object({
-    kind: Type.Optional(Type.String()),          // Claude `subagent_type`; Codex the collab tool
-    description: Type.Optional(Type.String()),   // ≤ 200
-    prompt: Type.Optional(Type.String()),        // what it was asked, ≤ 2000 characters (cut: `promptCut: true`)
-    promptCut: Type.Optional(Type.Boolean()),
+// packages/protocol/src/events.ts (addition)
+export const Clip = Type.Object({ text: Type.String(), cut: Type.Optional(Type.Literal(true)), bytes: Type.Optional(Type.Number()) });
+
+export const ItemDetail = Type.Union([
+  Type.Object({ kind: Type.Literal('subagent'),
+    agentType: Type.Optional(Type.String()),     // Claude `subagent_type`; Codex the collab tool
     agentId: Type.Optional(Type.String()),       // Claude `agentId`; Codex the child thread id
+    description: Type.Optional(Type.String()),   // ≤ 200
+    prompt: Type.Optional(Clip),                 // what it was asked, ≤ 2000 characters
+    report: Type.Optional(Clip),                 // its final report, ≤ 2000 characters; the rest through item.get
+    stats: Type.Optional(Type.Object({ durationMs: Type.Optional(Type.Number()), tokens: Type.Optional(Type.Number()), toolUses: Type.Optional(Type.Number()) })),
     model: Type.Optional(Type.String()),
-    background: Type.Optional(Type.Boolean()),
-    taskId: Type.Optional(Type.String()),        // its `task.updated` stream (§4.3), when it runs on after this item
-  }, { additionalProperties: true })),
-  /** type `command` */
-  command: Type.Optional(Type.Object({
+    background: Type.Optional(Type.Literal(true)),
+    taskId: Type.Optional(Type.String()),        // its task (§4.3) when it runs on after this item
+  }),
+  Type.Object({ kind: Type.Literal('command'),
     command: Type.String(),                      // ≤ 1000
     cwd: Type.Optional(Type.String()),           // home as `~`
-    background: Type.Optional(Type.Boolean()),
+    background: Type.Optional(Type.Literal(true)),
     taskId: Type.Optional(Type.String()),
-    exitCode: Type.Optional(Type.Union([Type.Number(), Type.Literal('unknown')])),
+    exitCode: Type.Optional(Type.Number()),      // absent when the harness gives none (Claude, §5.1)
     durationMs: Type.Optional(Type.Number()),
-  }, { additionalProperties: true })),
-  /** Files this item changed or read, at most 100 (then `filesCut: true`). */
-  files: Type.Optional(Type.Array(Type.Object({
-    path: Type.String(),                         // as the harness gave it, the session's cwd made relative where under it; ≤ 1024
-    op: Type.Union([Type.Literal('read'), Type.Literal('list'), Type.Literal('search'), Type.Literal('create'), Type.Literal('edit'), Type.Literal('delete'), Type.Literal('move')]),
-    to: Type.Optional(Type.String()),            // move
-    added: Type.Optional(Type.Number()),
-    removed: Type.Optional(Type.Number()),
-  }))),
-  filesCut: Type.Optional(Type.Boolean()),
-}, { additionalProperties: true })),
+  }),
+  Type.Object({ kind: Type.Literal('file'),      // a change: create, edit, delete, move
+    files: Type.Array(Type.Object({ path: Type.String(), op: Type.Union([Type.Literal('create'), Type.Literal('edit'), Type.Literal('delete'), Type.Literal('move')]),
+                                    to: Type.Optional(Type.String()), added: Type.Optional(Type.Number()), removed: Type.Optional(Type.Number()) }), { maxItems: 100 }),
+    cut: Type.Optional(Type.Literal(true)),
+  }),
+  Type.Object({ kind: Type.Literal('read'),      // files read, listed or searched
+    files: Type.Array(Type.Object({ path: Type.String(), op: Type.Union([Type.Literal('read'), Type.Literal('list'), Type.Literal('search')]) }), { maxItems: 100 }),
+    cut: Type.Optional(Type.Literal(true)),
+  }),
+], { additionalProperties: true });
+// ItemSummary gains: detail: Type.Optional(ItemDetail)
 ```
 
+- `agentType`, `description` and `prompt` are given on `item.started` already; `report`, `stats` and
+  the rest on `item.completed`.
+- Paths: as the harness gave them, made relative to the session's cwd where under it, else `~/…`;
+  at most 1024 characters each.
 - **It is no new data to agents-io, but it is new to some readers.** Every field is already in the
   harness event the adapter maps. Where that is the item's own input or result, `detail` has the
   item's visibility. Where today it is only in `native` (Claude's task messages, a launched result's
-  ids, Codex's post-turn completions), the source is internal and `full` tier only. `detail` makes
-  those fields participant-visible for the first time. That widening is deliberate: it is what the
-  person asks to see. It is bounded by the card-tier rule below (SI-4).
+  ids, Codex's post-turn completions), the source is internal and `full` tier only; `detail` makes
+  those fields participant-visible, deliberately, bounded by the card-tier rule below (SI-4).
 - **Card tier keeps no text from `detail`.** `project()` today drops only `inputSummary` and `result`
-  (`packages/session/src/tier.ts:80-87`). Card clients see an 80-character title
-  (`harness/claude-code/src/tools.ts:81`). They must not get more content through `detail`. At card
-  tier `project()` drops:
-  - `command.command` and `command.cwd`;
-  - `subagent.prompt` and `subagent.description`;
-  - every `files[].path` and `.to`.
-
-  It keeps `subagent.kind`, `.agentId`, `.model`, `.background` and `.taskId`; `command.background`,
-  `.taskId`, `.exitCode` and `.durationMs`; and per file `op`, `added` and `removed`, with `filesCut`.
-  Chat cards then get a step's kind, background flag, exit and file counts, and the title says the
-  rest as today. `full` keeps all of it. `project()` is extended in the same PR that adds `detail`
-  (§9 step 6), with its test.
-- **The size budget.** An `item.completed` row stays within 8 KiB without `native` (proposed CL-3).
-  The caps above keep `detail` within about 6 KiB in the worst case. The adapter cuts `files` first.
-- **Remote and bridge.** It crosses with the item: the remote filter passes item bodies as they are, and
-  a bridge program may set it.
+  (`packages/session/src/tier.ts:80-87`). At card tier it also drops `prompt`, `report`,
+  `description`, `command`, `cwd` and every `path` and `to`; it keeps kinds, ids, `model`,
+  `background`, `taskId`, `exitCode`, `durationMs`, `stats`, per-file `op`, `added`, `removed` and
+  `cut`. `full` keeps all. `project()` is extended in the same PR that adds `detail`, with its test.
+- **Size.** An `item.completed` row stays within 8 KiB without `native` (proposed CL-3); the caps keep
+  `detail` within about 6 KiB at worst; the adapter cuts `files` first.
+- **Remote and bridge.** It crosses with the item: the remote filter passes item bodies as they are,
+  and a bridge program may set it.
 
 ### 4.3 Background tasks (`session.tasks`)
 
-One new harness event body. It is durable on a change of state and ephemeral for progress text:
+One new harness event body, durable on a change of state, ephemeral for progress:
 
 ```ts
-T('task.updated', {
-  taskId: Type.String(),                        // Claude `task_id`; Codex the item id or `processId`
-  itemId: Type.Optional(Type.String()),         // the item that launched it (Claude `tool_use_id`)
-  kind: Type.Union([Type.Literal('command'), Type.Literal('subagent'), Type.Literal('workflow'), Type.Literal('other')]),
-  state: Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed'), Type.Literal('stopped'), Type.Literal('unknown')]),
-  summary: Type.Optional(Type.String()),        // ≤ 500: Claude's `summary` / `description`; Codex an agent state's message head
+T('task.updated', { task: Type.Object({
+  taskId: Type.String(),                        // Claude `task_id`; Codex the `processId` or item id
+  kind: Type.Union([Type.Literal('command'), Type.Literal('subagent')]),
+  itemId: Type.Optional(Type.String()),         // the item that launched it
+  title: Type.String(),                         // the command, or the subagent's description, ≤ 200
+  state: Type.Union([Type.Literal('running'), Type.Literal('exited'), Type.Literal('failed'), Type.Literal('killed'), Type.Literal('lost')]),
+  startedAt: Type.Number(),
+  endedAt: Type.Optional(Type.Number()),
   exitCode: Type.Optional(Type.Number()),
-  durationMs: Type.Optional(Type.Number()),
-  usage: Type.Optional(Type.Object({ tokens: Type.Optional(Type.Number()), toolUses: Type.Optional(Type.Number()) })),
-  output: Type.Optional(Type.Object({ available: Type.Boolean(), bytes: Type.Optional(Type.Number()) })), // a tail can be asked (§4.4)
-  reason: Type.Optional(Type.String()),         // `worker_restart`, `session_ended`, …
-}),
+  output: Type.Optional(Type.Object({ tail: Type.String(), bytes: Type.Number(), truncated: Type.Boolean() })),
+}) }),
 ```
 
-- **One end per task.** A task gets at most one durable event with an end state (`completed`, `failed`,
-  `stopped`, `unknown`).
-- **States.** A harness's own states map onto these five. Claude's `killed` is `stopped`; its
-  `pending` and `paused` are `running` (the task exists and has not ended); §5.1.
-- **A task whose end never comes.** The adapter closes it with `state: "unknown",
-  reason: "session_ended"` when the harness process that ran it ends: the session closes, the pane's
-  agent exits, or the adopted terminal ends.
-- **A display folds `task.updated` by `taskId`** into a card linked to its launching item (`itemId`).
-- **Where it goes.** It is added to the card tier's whitelist (`summary` is dropped there). It is added
-  to the remote filter's `HARNESS_BODIES` (`filter.ts:64-86`), so executors' sessions carry it, and to
-  the bridge's pass-through.
+```jsonc
+// → session.tasks {"sessionKey": "s7"}     ← {"tasks": [ /* the latest task.updated of each, running first */ ]}
+```
+
+- **States.** `exited`: ended by itself (with `exitCode` where the harness gives one); `failed`: the
+  harness says it failed; `killed`: stopped on request (Claude `killed`, a `KillShell`, an interrupt);
+  `lost`: its end never came (the harness process that ran it ended). Claude's `pending` and `paused`
+  are `running`. One durable end per task.
+- **`output`.** Only a tail of at most 8 KiB, and only on the event's durable end; the log keeps it as
+  item results are kept. A display's plugin passes it on only where its own setting asks (off by
+  default); larger or later tails come through `item.get` (§4.4).
+- **Where it goes.** Added to the card tier's whitelist (`title` and `output` dropped there), to the
+  remote filter's `HARNESS_BODIES` (`filter.ts:64-86`) and to the bridge's pass-through.
 - `SessionInfo.tasks { running: number }` (optional) lets a list badge "2 running" without a
-  subscription. It comes from the snapshot fold. Where the harness gives a level signal of the whole
-  set (Claude's `background_tasks_changed`, §5.1), that set replaces the fold's.
-- **No double rendering.** While a task's launching item is still open, its progress goes on as
-  `item.progress` on that item, as today, so a client that knows nothing of `task.updated` sees what
-  it sees now (additive). The same progress also comes as an ephemeral `task.updated`. A display that
-  declares `session.tasks` renders a task's progress from `task.updated` only, and ignores
-  `item.progress` on an item whose `detail` names a `taskId`.
-- **Not a scheduler.** agents-io starts no task and stops none. It reports what the harness does.
-  Stopping stays the harness's (`TaskStop`) or a turn's interrupt.
+  subscription; where the harness gives a level signal of the whole set (Claude's
+  `background_tasks_changed`, §5.1), that set replaces the fold's.
+- **No double rendering.** While a task's launching item is open its progress stays `item.progress` on
+  that item, as today (additive); a display that declares `session.tasks` renders it from
+  `task.updated` only.
+- **Not a scheduler.** agents-io starts and stops no task; it reports what the harness does.
 
 ### 4.4 A tail of output on request (`item.get`, `item.get.tail`)
 
@@ -936,43 +1086,60 @@ adds a tail for a running or ended background task, read where it runs:
   running first, with state, exit and summary). In a chat, a "Full output" button is client-session-api
   §4.3's, unchanged.
 
+### 4.5 Files changed and read (`session.diff`, `session.files`)
+
+- **`session.diff`.** The existing `diff.updated { files: [{ path, added, removed }] }` per turn, durable,
+  the latest per turn wins, at most 500 files. The feature only promises it to a display; agents-io
+  already writes it.
+- **`session.files`.** A frame folding the session's `detail` kinds `file` and `read`:
+
+```jsonc
+// → session.files {"sessionKey": "s7"}
+// ← {"files": [{"path": "src/app.ts", "changed": {"added": 12, "removed": 3}, "read": true, "lastAt": 1764830000000, "lastItemId": "call_a1"}],
+//    "outside": 2, "truncated": false}
+```
+
+- Paths relative to the session's cwd, else `~/…`; anything else is only counted in `outside`.
+  At most 500, newest first; `truncated` when there were more.
+- Kept in the index as a fold (one row per session and path), rebuilt from the log; no file content,
+  only names and counts. Readers as `full` tier.
+- `aio files <key>` prints the same.
+
 ## 5. How each harness fills §3 and §4
 
 ### 5.1 Claude Code headless (stream-json through the Agent SDK)
 
 - **Classification:** `itemType` (`harness/claude-code/src/tools.ts:16-23`): Bash and PowerShell are
   `command`; Edit, Write, MultiEdit and NotebookEdit are `file_change`; Agent and Task are `subagent`.
-- **`detail.subagent`:**
-  - `kind`, `description` and `prompt` come from the tool input, and from `task_started`'s
+- **`detail` kind `subagent`:**
+  - `agentType`, `description` and `prompt` come from the tool input, and from `task_started`'s
     `subagent_type` and `prompt` when the input was not seen (`sdk.d.ts:6056-6085`).
   - `background` comes from the input's `run_in_background`, `task_started.is_backgrounded`, or a
     launched result.
-  - `agentId` comes from `tool_use_result`.
+  - `agentId` comes from `tool_use_result`; `report` (≤ 2000) and `stats` from its result (`totalDurationMs`, `totalTokens`, `totalToolUseCount` where given).
   - `model` comes from `AgentOutput.resolvedModel` (`sdk-tools.d.ts:112`).
-- **`detail.command`:**
+- **`detail` kind `command`:**
   - `command` and `background` come from the input (`run_in_background`) and from the result: a
     command the person sent to the background (`backgroundedByUser`) or one that timed out into it
     (`timedOutAfterMs`) is background too (`sdk-tools.d.ts:3291-3300`).
   - `taskId` comes from `tool_use_result.backgroundTaskId` (`sdk-tools.d.ts:3291`).
-  - `exitCode` is `"unknown"`: BashOutput carries no numeric code, only `returnCodeInterpretation`,
-    `interrupted` and the error flag.
-- **`detail.files`:**
+  - `exitCode` is left out: BashOutput carries no numeric code, only `returnCodeInterpretation`,
+    `interrupted` and the error flag (the task's state says `exited` or `failed`).
+- **`detail` kinds `file` and `read`:**
   - Edit, Write and MultiEdit: from `tool_use_result` (`structuredPatch` counts; Write's create or
     update).
   - Read, NotebookRead, Glob, Grep and LS (`READ_TOOLS`, `tools.ts:7`): `read`, `list` or `search` with
     their path or pattern, as one entry.
 - **`task.updated`:** `task_started`, `task_progress`, `task_updated` and `task_notification` are mapped
   by `task_id` (SDK `sdk.d.ts:5999-6105`), whether the item is open or not:
-  - `task_type` gives `kind`: `local_bash` is `command`, `local_agent` is `subagent`, `local_workflow`
-    is `workflow`;
+  - `task_type` gives `kind`: `local_bash` is `command`, `local_agent` is `subagent`; other task types
+    (`local_workflow`, and tasks the SDK marks `ambient` or `skip_transcript`) are not reported as tasks;
   - `status` gives `state`. `task_updated.patch.status` also has `pending`, `killed` and `paused`
-    (`sdk.d.ts:6092-6105`): `killed` is `stopped`; `pending` and `paused` are `running`;
-  - `summary`, `usage`, `reason` and `output_file` are mapped (the last into `output.available`).
-  - Tasks the SDK marks `ambient` or `skip_transcript` are mapped with `kind: "other"` and are not
-    counted in `tasks.running`.
+    (`sdk.d.ts:6092-6105`): `completed` is `exited`, `failed` is `failed`, `killed` is `killed`; `pending` and `paused` are `running`;
+  - `description` gives `title`; at the durable end, an 8 KiB tail of `output_file` (when readable, §4.4) gives `output`; `summary` and `usage` go to the subagent item's `report` and `stats`.
   - `background_tasks_changed` (`sdk.d.ts:3704-3725`) is a level signal: it gives the whole set of
     running tasks. It replaces `SessionInfo.tasks.running`, and a task that was open in the fold but
-    is missing from the set is closed (`state: "unknown"`, `reason: "missed_end"`) when no end came
+    is missing from the set is closed (`state: "lost"`) when no end came
     for it. That closes a bookend the stream missed.
   - Progress: while the launching item is open, `item.progress` goes on as today, and the same text
     comes as an ephemeral `task.updated` (§4.3, no double rendering).
@@ -1010,7 +1177,7 @@ The same mapping functions as headless are applied to the transcript's `toolUseR
 
 Mapped in `harness/codex/src/map.ts:185-232`:
 
-- **`commandExecution` → `detail.command`:**
+- **`commandExecution` → `detail` kind `command`:**
   - `command`, `cwd`, `exitCode` and `durationMs` are all on the item.
   - `background` is not read from `source`: unified exec (`unifiedExecStartup`,
     `unifiedExecInteraction`) can be the ordinary command path. A command is background when it is
@@ -1021,7 +1188,7 @@ Mapped in `harness/codex/src/map.ts:185-232`:
   Codex's only record of reads, "as far as the command says".
 - **`fileChange` → `detail.files`:** add, update, delete and move with paths. The counts come from
   `turn/diff/updated` (already `diff.updated`).
-- **`collabAgentToolCall` → `detail.subagent`:**
+- **`collabAgentToolCall` → `detail` kind `subagent`:**
   - `prompt`, `model`, and `agentId` from `receiverThreadIds[0]`;
   - `agentsStates` gives each child's state and its message head, as `task.updated` (`kind: "subagent"`).
   - The `subAgentActivity` item (`map.ts:227`) is mapped onto the same task by its child thread id.
@@ -1035,7 +1202,7 @@ Mapped in `harness/codex/src/map.ts:185-232`:
     notifications would leave a child's approvals failing at expiry, as today.
 - **An `item/completed` after its turn ended:** it becomes `task.updated` (end state, exit, duration)
   for that item id instead of `native`. Only a `commandExecution` item closed `skipped` at the turn's
-  end gets `detail.command.background: true` and its `taskId`. Other items closed `skipped` (an
+  end gets `detail.background: true` (kind `command`) and its `taskId`. Other items closed `skipped` (an
   abandoned `agentMessage`) are unchanged.
 - **Tail:** the adapter's `command_output` buffer (§4.4).
 - **Origin:** `started` from `thread/start` or `thread/resume` (§3.3).
@@ -1045,10 +1212,10 @@ Mapped in `harness/codex/src/map.ts:185-232`:
 ### 5.4 ACP and the bridge
 
 - **ACP** (`harness/acp/src/map.ts:239-302`):
-  - `kind` `execute` → `detail.command` (from `rawInput`, no exit code). `edit`, `delete` and `move`
+  - `kind` `execute` → `detail` kind `command` (from `rawInput`, no exit code). `edit`, `delete` and `move`
     → `files` with their `locations`. `read` and `search` → `files` with op `read` or `search`.
     `fetch` stays `web_search`.
-  - `detail.subagent` comes only through a flavor that knows the agent's tool names (the Claude flavor's
+  - `detail` kind `subagent` comes only through a flavor that knows the agent's tool names (the Claude flavor's
     Agent and Task, `harness/acp/src/flavors.ts:128`).
   - There is no `parentItemId`, no background, no task stream and no exit code: the protocol does not
     carry them. The tail is the result preview.
@@ -1113,11 +1280,11 @@ is dropped by `project()` (§4.2). Kinds, states, flags, ids, exit codes, durati
 
 ## 6. Invariants: what stays, what is amended
 
-- **PL-1** stays for `Placement`'s existing fields. The new fields (`running`, `tab`) and `SessionOrigin`
+- **PL-1** stays for `Placement`'s existing fields. The new fields (`running`, `tab`) and `LaunchRecord`
   say `"unknown"` explicitly (SI-1, SI-3). `Placement.hosting` keeps its closed union. One known limit
   is written beside PL-1: a module agent's session whose module is gone and that left no
   `session.placed` machine or `place:` record is listed as `local` (§1.2).
-- **PL-6:** every new kept value is folded from the log (`session.renamed`, `session.started`). The
+- **PL-6:** every new kept value is folded from the log (`session.titled`, `session.started`). The
   index rebuild is checked by the existing rebuild tests, extended. The U20 allow for a rename's title
   is gate memory, not a record (§2.2).
 - **PL-9:** nothing here touches herdr. The tab id is read from the executor's own journal.
@@ -1145,7 +1312,8 @@ is dropped by `project()` (§4.2). Kinds, states, flags, ids, exit codes, durati
 ## 7. For a display's plugin
 
 **Features to check** (`KernelContext.features()`, or `client.features`): `sessions.where`,
-`session.rename`, `session.origin`, `item.detail`, `session.tasks`, `item.get`, `item.get.tail`. A plugin
+`session.running`, `session.rename`, `session.info`, `item.links`, `item.detail`, `session.tasks`,
+`session.diff`, `session.files`, `item.get`, `item.get.tail`. A plugin
 relays a feature to its own clients only when the daemon lists it.
 
 **Methods** (`packages/protocol/src/module.ts`, `KernelContext.sessions`, and a new `items` namespace):
@@ -1154,10 +1322,12 @@ relays a feature to its own clients only when the daemon lists it.
 sessions.list(): AdminSession[]                    // unchanged signature; each entry gains placement (machine, hosting, running, tab), title, titleSource, createdAt, lastAt, origin, tasks
 sessions.rename(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string })
   : Promise<{ ok: true; value: SessionRenameAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>
-sessions.past(q: SessionsPastQuery, origin: Origin, declares?: readonly string[])   // the existing signature (module.ts:901) gains a third argument; entries: machine, hosting, running, title (`person` when declared), origin
-sessions.origin(q: { sessionKey: string } | { machine: string; kind: string; nativeId: string }, origin: Origin)
-  : Promise<{ ok: true; value: SessionOriginAnswer } | { ok: false; code: string; message: string }>
-  // SessionOriginAnswer = { origin: SessionOrigin; running: boolean | 'unknown'; placement?: Placement }
+sessions.past(q: SessionsPastQuery, origin: Origin, declares?: readonly string[])   // the existing signature (module.ts:901) gains a third argument; entries: machine, hosting, running, model, effort, version, title (`explicit` when declared)
+sessions.info(q: { sessionKey: string } | { machine: string; kind: string; nativeId: string }, origin: Origin)
+  : Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string }>
+  // SessionInfoAnswer = { sessionKey?, nativeId?, machine, createdAt, lastAt, launch: LaunchRecord, now?, counts, gitBranch, running?, placement? } (§3.2)
+sessions.tasks(sessionKey: string, origin: Origin): Promise<{ ok: true; value: { tasks: Task[] } } | { ok: false; code: string; message: string }>
+sessions.files(sessionKey: string, origin: Origin): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string }>
 placement.of(sessionKey): Placement | undefined    // unchanged; now never undefined for a listed session
 subscribe(sessionKey, fromSeq?)                    // for the plugin's own use: `full` tier, everything the log has
 subscribeExternal(sessionKey, fromSeq?)            // for what the plugin shows outside the daemon (U20, DL-7, module.ts:846-860)
@@ -1189,7 +1359,7 @@ Under the owner's identity (a request the owner's identity covers, as OV-8 amend
 and reads native sessions' origins. Anything else is `forbidden` or `not_allowed`, and no executor is
 asked.
 
-The "holder only" rule applies to the frames and to `sessions.past`, `sessions.origin`,
+The "holder only" rule applies to the frames and to `sessions.past`, `sessions.info`, `sessions.tasks`, `sessions.files`,
 `sessions.rename` and `items.get`. It does not apply to `sessions.list()`, which takes no `origin` and
 returns every session, as today: a plugin that shows that list to an outside reader filters it itself.
 
@@ -1198,21 +1368,22 @@ returns every session, as today: a plugin that shows that list to an outside rea
 | Display element | Source |
 |---|---|
 | group by computer | `placement.machine` (a name); `placement.self` and `.hostname` to join its own notion of a computer |
-| row badge | `placement.hosting` + `.running` + `.tab` (sessions); `hosting` + `running` (past). A never-hosted native entry (no `hosted`) is badged "earlier, not running", or "live terminal" while `running`, never "headless": its `hosting` is only inferred (`origin.basis.hosting: "inferred"`) |
-| title | `title` + `titleSource` (`person` → "renamed") |
-| started-with panel | `session.origin` answer (`origin`, `running`, `placement`): each field with `basis`; `"unknown"` shown as such, with the basis saying why when it is `not_yet` (an older machine) |
-| subagent card | `item.started` / `item.completed` with `detail.subagent`, then `task.updated` by `detail.subagent.taskId` |
-| background command card | `detail.command` + `task.updated` (state, exit, duration); "show output" → `items.get({ taskId, output: { tail } })` |
-| files card | `detail.files` per item; a turn's totals from `diff.updated` |
+| row badge | `placement.hosting` + `.running` + `.tab` (sessions); `hosting` + `running` (past). A never-hosted native entry (no `hosted`) is badged "earlier, not running", or "live terminal" while `running`, never "headless": its `hosting` is only inferred (`launch.basis.hosting: "inferred"`) |
+| title | `title` + `titleSource` (`explicit` → "renamed") |
+| started-with panel | `session.info` answer (`launch`, `now`, `counts`, `running`, `placement`): each field with `basis`; `"unknown"` shown as such, with the basis saying why when it is `not_yet` (an older machine) |
+| subagent card | `item.started` / `item.completed` with `detail` kind `subagent`, then `task.updated` by `detail.taskId` (kind `subagent`) |
+| background command card | `detail` kind `command` + `task.updated` (state, exit, duration); "show output" → `items.get({ taskId, output: { tail } })` |
+| files card | `detail` kinds `file` / `read` per item; a turn's totals from `diff.updated`; the whole session from `session.files` |
+| background tasks list | `session.tasks`, then `task.updated` folded by `taskId` |
 
 **What the plugin relays and nothing more:**
 - the frames' answers;
-- `session.renamed` and `session.started` on the sessions it subscribes to, which its list re-reads;
+- `session.titled` and `session.started` on the sessions it subscribes to, which its list re-reads;
 - items and tasks as cards.
 
 It keeps no copy of titles or origins beyond its view. agents-io's log is the record. A rename made in
 the display goes through `sessions.rename`. A rename made in a chat or the CLI reaches the display as
-`session.renamed` on a subscribed session, else at its next `sessions.list()` read.
+`session.titled` on a subscribed session, else at its next `sessions.list()` read.
 
 ## 8. Proposed invariants (SI)
 
@@ -1224,9 +1395,9 @@ These are added to docs/INVARIANTS.md as each increment lands, each with its tes
   limit, written beside PL-1). `Placement.hosting` keeps its closed union: `headless` is the documented
   fact for any session that is neither pane-hosted nor in a terminal, because agents-io's own adapter
   runs it with no terminal whenever it runs. `unknown` exists only on `PastSession.hosting` and
-  `SessionOrigin.hosting`, and a running state that cannot be told (its machine away) is `"unknown"`.
+  `LaunchRecord.hosting`; `running` is left out when it cannot be told (its machine away).
   Listing reads no whole log, no native file, and sends no executor query.
-- **SI-2** A person's title is kept only as `session.renamed` in the session's log, written by the
+- **SI-2** A person's title is kept only as `session.titled` in the session's log, written by the
   daemon once per change; the topic table is not written. One function names a session everywhere,
   topic lists included (the person's title, then the topic's, then the create title, then the first
   line). Rebuilding or trimming keeps it. A rename moves no time and does not unarchive. Only an
@@ -1234,7 +1405,7 @@ These are added to docs/INVARIANTS.md as each increment lands, each with its tes
   agents-io never writes a harness's own title.
 - **SI-3** What a session was started with is kept only as `session.started`, written by the daemon
   at a harness start that differs from the last recorded one, never by a harness; it moves no time.
-  Every `SessionOrigin` field is present except `harness.instance` and `modelName`, and an unknown one
+  Every `LaunchRecord` field is present except `harness.instance` and `modelName`, and an unknown one
   is `"unknown"` with its basis. A value from a harness's probe is never shown as reported, and an
   inferred hosting is never shown as recorded. A never-hosted native session's origin is read within
   PL-10's bounds (no new tail read), given only to a caller who may read native sessions, and never
@@ -1243,12 +1414,20 @@ These are added to docs/INVARIANTS.md as each increment lands, each with its tes
   Where that event was the item's own input or result, they have the item's visibility. Where it was
   only in `native`, which is internal, they make it participant-visible: that widening is deliberate
   and limited to these fields. At card tier `project()` keeps no text of `detail` (no command, cwd,
-  prompt, description or path) and no `task.updated.summary`. A task has at most one durable end. A
-  task whose harness process ended without one is closed `unknown`.
+  prompt, report, description or path) and no `task.updated` `title` or `output`. A task has at most
+  one durable end. A task whose harness process ended without one is closed `lost`.
 - **SI-5** An output tail is read only on request, only from the file the harness named for that task
   in a structured field (under its own task-output directory, no symlink, a regular file; OV-1 as
   amended) or the adapter's own buffer, bounded (64 KiB), only for a reader of `full` tier, and never
   stored. A remote tail crosses only as the answer to the host's `task.output` query.
+- **SI-6** Session info (the launch record, `now`, `counts`), titles, tasks and file lists are for
+  displays and for whoever asks. agents-io never puts them into an agent's context: no preamble line,
+  no instruction, no tool result the agent did not ask for. An agent that wants its own environment
+  reads it on demand.
+- **SI-7** `placement.running` is true only while a harness process holds the session (headless: a
+  lane whose harness is open; pane: the pane is present; a terminal or observed agent: until
+  `session_ended`), false when none does, and absent when it cannot be told. It is derived, never
+  stored.
 
 ## 9. Increments, in order
 
@@ -1264,8 +1443,11 @@ line). Each can be checked live on a development daemon with the CLI alone, befo
      Live check: `aio sessions --all --json` shows `placement.machine` and `.hosting` on every entry;
      `aio sessions --past --json` shows `machine` and `hosting` on every entry; stopping the executors
      module (by config) leaves remote sessions on their machine.
-   - **1b**: `placement.running` (from what the host holds, §1.2) and `placement.tab` (when the
-     executor sends it, else left out until step 4b); `SessionInfo.createdAt` and `.lastAt`.
+   - **1b**: feature `session.running`: `placement.running` (from what the host holds, §1.2, SI-7)
+     and `placement.tab` (when the executor sends it, else left out until step 4b);
+     `SessionInfo.createdAt` and `.lastAt`; the cheap launch fields: `placement.harness.version` from
+     the probe, and `model`, `effort`, `version` on `sessions.past` entries where the listing already
+     reads them.
 
      Live check: a pane session whose agent exited shows `running: false`; an idle adopted terminal
      shows `running: true`.
@@ -1273,9 +1455,9 @@ line). Each can be checked live on a development daemon with the CLI alone, befo
 
      Live check: the ACP server's session list shows titles; a counting log shows no whole-log read.
 2. **Rename (§2)**, feature `session.rename`:
-   - the frame (`OpFrameType` gains it), the `session.renamed` event, the index column, `titleOf`
+   - the frame (`OpFrameType` gains it), the `session.titled` event, the index column, `titleOf`
      everywhere, topic lists included;
-   - `SessionInfo.title`, and `titleSource: person` when declared;
+   - `SessionInfo.title`, and `titleSource: explicit` when declared;
    - `setAutoTitle` skipping a renamed session;
    - the U20 path (in-memory allow per conversation and title);
    - `KernelContext.sessions.rename`, `aio rename`, `/rename`.
@@ -1283,7 +1465,7 @@ line). Each can be checked live on a development daemon with the CLI alone, befo
    Live check: `aio rename <key> "…"`, then the title appears in `aio sessions`,
    `aio sessions --past`, `/status`, `/topics` and the chat card header. Then `--clear` falls back to
    the topic's own title.
-3. **Origin, recorded (§3.3)**, feature `session.origin`, in three PRs:
+3. **Origin, recorded (§3.3)**, feature `session.info`, in three PRs:
    - **3a**: the `session.started` event (written only when a start differs; no `lastAt`; in the
      placement exclusion and lane drop lists) from what agents-io knows (probe version marked
      `probe`), and the index columns `origin_json` and `start_json`; `placement.harness.version`.
@@ -1293,33 +1475,34 @@ line). Each can be checked live on a development daemon with the CLI alone, befo
    - **3b**: the index migration that fills `origin_json` for older logs.
 
      Live check: an older session's origin has every field, with `unknown` explicit.
-   - **3c**: `SessionInfo.origin`, `PastSession.origin` for hosted entries, the `session.origin` frame
-     (index only, with `running` and `placement`), `aio origin`, `/status` "Started:"; launch material
+   - **3c**: `SessionInfo.origin`, `PastSession.origin` for hosted entries, the `session.info` frame
+     (index only, with `running` and `placement`), `aio info`, `/status` "Started:"; launch material
      when the parallel feature is in, else `unknown` / `none`.
 
-     Live check: `aio origin <key>` on a new headless session, an older session and a pane session.
+     Live check: `aio info <key>` on a new headless session, an older session and a pane session.
 4. **Origin, reported (§3.3, §3.4)**, one PR per harness group:
    - a: Claude Code headless (`session.ready.version`) and Codex (`HarnessSession.started`);
    - b: the executor (`ExecOpenValue.started` and `.tab`, executor features `origin` and `pane.tab`,
      `placement.tab`, `ExecObserved.version` and `client`, the pane transcript's version);
    - c: ACP and the bridge's `origin` feature.
 
-   Live check: `aio origin` says `reported` and `transcript` where §5.5 says H or T, and a pane
+   Live check: `aio info` says `reported` and `transcript` where §5.5 says H or T, and a pane
    session shows its tab id in `aio sessions`.
 5. **Origin of native sessions (§3.5)**:
    - the Claude and Codex readers' extra fields, with recorded fixtures for both formats;
-   - executor feature `past.origin` (fields on `past.list` entries) and its query op
-     `past.origin.get` (one session's fields);
-   - `session.origin` for native ids, and filling a hosted session's unknowns from its bound file
-     (`HarnessAdapter.pastOrigin`, `past.origin.get`).
+   - executor feature `past.info` (fields on `past.list` entries) and its query op
+     `past.info.get` (one session's fields);
+   - `session.info` for native ids, and filling a hosted session's unknowns from its bound file
+     (`HarnessAdapter.pastInfo`, `past.info.get`).
 
    Live check: `aio sessions --past --on <machine> --json` shows version, model and hosting.
-   `aio origin --native …` works. A scrub check finds no title or origin value in the data directory.
-6. **Cards, Claude Code headless (§4.2, §4.3, §5.1)**:
-   - `ItemSummary.detail`, `task.updated` (protocol, remote filter, bridge pass-through), and
-     `project()` extended for card tier in the same PR (§4.2);
-   - the Claude headless mapping;
-   - `SessionInfo.tasks`, `aio tasks`.
+   `aio info --native …` works. A scrub check finds no title or origin value in the data directory.
+6. **Cards, Claude Code headless (§4.2, §4.3, §4.5, §5.1)**:
+   - features `item.links`, `item.detail`, `session.tasks`, `session.diff`, `session.files`;
+   - `ItemSummary.detail` (by kind), `task.updated { task }` (protocol, remote filter, bridge
+     pass-through), and `project()` extended for card tier in the same PR (§4.2);
+   - the Claude headless mapping; `parentItemId` on `request.*` raised inside a subagent;
+   - `SessionInfo.tasks`, the `session.tasks` and `session.files` frames, `aio tasks`, `aio files`.
 
    Live check: a turn that starts a background Agent and a background Bash shows both in
    `aio tasks <key>` running, then completed, with the subagent's prompt and summary in
@@ -1409,7 +1592,7 @@ task states, `background_tasks_changed`, the background flags, `task_started` fi
 `resolvedModel`, and progress without double rendering (§4.3, §5.1); Codex background by turn end,
 `processId`, `skipped` limited to commands, child-thread approvals and `subAgentActivity` (§5.3);
 rename scope (§2.2, §2.3); "proposed CL-3" and the `item.get` dependency (§9); the plugin section
-(§7); split increments 1 and 3 and the `past.origin` feature and query op names (§9); NotebookRead,
+(§7); split increments 1 and 3 and the `past.info` feature and query op names (§9); NotebookRead,
 the executor `hello` version, and "today" on §5.5's last-active cell.
 
 One should-change was taken in a different form than suggested:
@@ -1418,3 +1601,26 @@ One should-change was taken in a different form than suggested:
   the additive rule. So `item.progress` goes on as today, the same text also comes as an ephemeral
   `task.updated`, and a display that declares `session.tasks` renders from `task.updated` only (§4.3).
 
+## 12. Review 2: aligned with the display's written needs
+
+The display has since written its needs as N11 (running), N12 (rename), N14 (the session's record),
+N15 (subagents), N16 (background tasks) and N17 (files). This page now uses its names and shapes on
+agents-io's wire:
+
+- `session.running` with `placement.running: boolean`, absent when not known (SI-7);
+- `session.rename` answering `{sessionKey, title, titleSource: "explicit"}`; the event is
+  `session.titled`; `titleSource` `explicit | topic | session | first_message`, plus `native` on
+  `sessions.past`;
+- `session.origin` became `session.info`, answering `{…, launch, now, counts, gitBranch, running,
+  placement}`, with `permissionMode`, `mode`, allowlisted `flags`, `envKeys` and the model resolver's
+  `catalog` revisions kept apart from the launch material's `{v, rev}`;
+- `item.links` (`itemId`, `parentItemId`) and `item.detail` as a union by `kind` (`subagent` with
+  `agentType`, `prompt`/`report` clips and `stats`; `command`; `file`; `read`);
+- `task.updated { task }` with states `running | exited | failed | killed | lost` and an 8 KiB
+  `output` tail at the durable end, plus the `session.tasks` frame;
+- `session.diff` and `session.files` (§4.5).
+
+The one name kept apart from the display is `sessionKey` (agents-io's) for the display's `session`;
+the display's plugin maps it, as it does today. The display's `by` on `session.titled` is a principal
+here and the plugin reduces it to `{kind}`, as for `config.changed`. SI-6 states, for every item on
+this page, that none of it is put into an agent's context.
