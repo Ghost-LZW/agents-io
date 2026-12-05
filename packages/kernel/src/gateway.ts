@@ -103,6 +103,13 @@ import {
   type WatchListFilter,
   type RunEnded,
   parseWaitActionId,
+  CommandModelSource,
+  hasProcessSettings,
+  sameModelProcess,
+  type CatalogEntry,
+  type ModelProcessSettings,
+  type ModelResolution,
+  type ModelSourceResult,
 } from '@agents-io/protocol';
 import {
   Compositor,
@@ -191,7 +198,27 @@ import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, type IndexPosition, type IndexRow } from './session-index.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
-import { checkLocalCwd, createdBy, createdInputId, createdSessionKey, modelEntries, parsePlace, parsePlacedInstance, placeFlag, placedInstance, refusal, resolveName, type ConfigName, type CreateRefusal, type PlaceRecord } from './session-create.js';
+import {
+  catalogEntries,
+  checkLocalCwd,
+  configBare,
+  createdBy,
+  createdInputId,
+  createdSessionKey,
+  mayBeCatalog,
+  modelEntries,
+  parsePlace,
+  parsePlacedInstance,
+  placeFlag,
+  placedInstance,
+  refusal,
+  resolveName,
+  type CatalogView,
+  type ConfigName,
+  type CreateRefusal,
+  type PlaceRecord,
+  type ResolvedName,
+} from './session-create.js';
 import { ModuleHost, ModuleRegistry, kernelContext, type KernelBackend, type ResolvedModule } from './modules.js';
 import { ephemeralTurn } from './ephemeral-turn.js';
 import { MAX_REPLAY_TIMES, TEST_HOOKS_ENV, TestHooks } from './test-hooks.js';
@@ -588,6 +615,20 @@ export class Gateway {
    * `overrides.preset` and `KernelContext.runConfig` ask them.
    */
   readonly namedRuns: NamedRuns;
+  /**
+   * Feature `models` (docs/design/session-placement §2.3; INVARIANTS PL-2, PL-8): this machine's
+   * model resolver (the config's `models` section; none: not configured), for the sessions this
+   * daemon runs in its own process. The executor's implementation (`CommandModelSource`).
+   */
+  readonly modelSource: CommandModelSource;
+  /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
+  private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
+  /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
+  private readonly plannedNamed = new Map<string, string>();
+  /** Per session on this machine: its catalog name's resolution (SECRET settings: memory only, never logged, PL-2), re-run at a plan for another name and at a set. */
+  private readonly localModels = new Map<string, ModelResolution>();
+  /** Per placed session: the catalog name a set-time `place.check` said needs another harness process there: its next turn reopens (`resume`). */
+  private readonly remoteReopen = new Map<string, string>();
   /** The chat commands: the kernel's, then the active modules'. */
   private readonly commandTable: CommandTable;
   /** Extra identity map entries by who set them (each module's: the stranger approval's guests), merged into the router's. */
@@ -722,6 +763,7 @@ export class Gateway {
     // What each preset gives names a configured instance (the config checked it; a value written since, or a config built by hand, is checked here).
     this.namedRuns = new NamedRuns(modules.runDefaults(), (n) => Object.hasOwn(c.harnesses, n));
     this.namedRuns.check();
+    this.modelSource = new CommandModelSource(() => c.models, (level, msg) => this.log(level, msg), process.env, { configure: 'the models section of the config' });
     // The default instance must be usable (e.g. its env refs set); others fail when a turn names them.
     // A module default is checked in `start`, once its module is loaded.
     if (o.harness || o.buildHarness || c.harnesses[c.defaultHarness]?.kind !== 'module') this.harness();
@@ -1198,7 +1240,7 @@ export class Gateway {
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
       models: async (q) => {
-        const r = gw().modelsAnswer(q);
+        const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
         return r.value as ModelsAnswer;
       },
@@ -1929,6 +1971,8 @@ export class Gateway {
       cwdOf: (key) => this.placeRecord(key)?.cwd,
       // Feature `session.pane`: its first open asks that machine's executor for a new herdr tab.
       paneOf: (key) => this.placeRecord(key)?.pane,
+      // Feature `models`: the catalog name the turn runs (its plan's), resolved there (`namedModel`: a name, never settings).
+      namedOf: (key) => this.plannedNamed.get(key),
     });
     const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
     return new InstanceHarness(inst, inner);
@@ -2218,6 +2262,64 @@ export class Gateway {
       adapterCache.set(name, wrapped);
       return wrapped;
     };
+    // Feature `models` (docs/design/session-placement §2.3; PL-2, PL-4): a catalog name resolved here runs on an adapter
+    // object of its own per process settings (the same id): `'open'` gives them to each open (the session's own CLI
+    // child), `'own-process'` to a harness process of this session's own (it ends with the lane). A turn whose name
+    // needs other settings gets another object, so the lane closes the binding and opens it again on the same native
+    // session (`resume`). The settings are never logged or written (PL-2).
+    const modelAdapters = new Map<string, { settings: ModelProcessSettings; adapter: HarnessAdapter }>();
+    const modelAdapter = (name: string, m: ModelProcessSettings): HarnessAdapter => {
+      const cur = modelAdapters.get(name);
+      if (cur && sameModelProcess(cur.settings, m)) return cur.adapter;
+      const how = innerAdapter(this.harness(name)).modelLaunch;
+      const raw = this.agentHarness(agent, name);
+      // The session's launch env under the resolved one: the resolver's variables win (as on an executor, PL-8), so a
+      // launch's endpoint never receives the resolver's key. Applied innermost, after every env layer of the session.
+      const launchEnv = { ...(pinned?.env ?? {}), ...(sessionEnv ?? {}) };
+      const env = { ...launchEnv, ...m.env };
+      let base: HarnessAdapter;
+      if (how === 'open') {
+        if (Object.keys(launchEnv).length) {
+          const refused = sessionEnvRefused(name, raw.sessionEnv);
+          if (refused) throw new Error(`launch_unsupported: ${refused}; this session's env cannot apply there`);
+        }
+        base = new ModelLaunchHarness(raw, { ...m, env });
+      } else {
+        if (how !== 'own-process' || typeof raw.ownProcess !== 'function') throw new Error(`model_unavailable: ${name} on this machine cannot take a resolved model's settings`);
+        base = raw.ownProcess({ env, ...(cwd !== undefined ? { cwd } : {}), unsetEnv: [...m.unset], launchArgs: [...m.launchArgs] });
+        if (!this.sharedAdapter(base)) moduleOwned.push(base);
+      }
+      if (pinned?.cwd !== undefined || pinnedCwd) base = withLaunch(base, pinned?.cwd ?? pinnedCwd, undefined);
+      if (extraInstr) base = withExtraInstructions(base, extraInstr);
+      if (sessionDisallowed && sessionDisallowed.length > 0) base = withDisallowedTools(base, sessionDisallowed);
+      if (isolatedPosture) base = withIsolatedPosture(base);
+      const wrapped = base;
+      modelAdapters.set(name, { settings: m, adapter: wrapped });
+      return wrapped;
+    };
+    // Feature `models`: a placed session (`@<machine>/<target>`) whose set-time check there said its new name needs
+    // another harness process (`place.check` `process: "differs"`) runs the next turn on another object (the same id),
+    // so the lane closes the binding and opens it again with `resume` (the open carries the name). Otherwise the
+    // binding takes the turn's name, and an executor that answers `reopen_needed` is reopened by the remote module.
+    const placedOpened = new Map<string, { named: string | undefined; adapter: HarnessAdapter }>();
+    const placedAdapter = (name: string): HarnessAdapter => {
+      const base = wrapAdapter(name);
+      const named = this.plannedNamed.get(sessionKey);
+      const cur = placedOpened.get(name);
+      if (!cur) {
+        placedOpened.set(name, { named, adapter: base });
+        return base;
+      }
+      if (cur.named === named) return cur.adapter;
+      if (named !== undefined && this.remoteReopen.get(sessionKey) === named) {
+        this.remoteReopen.delete(sessionKey);
+        const next = sameAdapter(base);
+        placedOpened.set(name, { named, adapter: next });
+        return next;
+      }
+      cur.named = named;
+      return cur.adapter;
+    };
     // Feature `session.config` (PL-4): a harness that cannot switch its model in-process but resumes
     // runs each model and effort on an adapter object of its own (the same id), so a turn planning
     // another one makes the lane close the binding and open it again on the same native session.
@@ -2258,12 +2360,15 @@ export class Gateway {
       // A created session's turns run where it was placed (`place:<key>`, feature `session.create.place`).
       harness: wrapAdapter(provided ? agent.harness : (this.placeRecord(sessionKey)?.instance ?? agent.harness)),
       // While a harness's own terminal UI holds the session, its instance is that terminal (decision 15).
-      harnessFor: (name: string, run?: RunSpec) =>
-        this.takeovers.get(sessionKey)?.instance === name
-          ? this.takeovers.get(sessionKey)!.takeover.harness
-          : provided || !run || !this.reopensLocally(name)
-            ? wrapAdapter(name)
-            : reopenAdapter(name, run),
+      harnessFor: (name: string, run?: RunSpec) => {
+        if (this.takeovers.get(sessionKey)?.instance === name) return this.takeovers.get(sessionKey)!.takeover.harness;
+        if (provided) return wrapAdapter(name);
+        // Feature `models`: a catalog name resolved here with process settings; a placed session's name on its machine.
+        const m = this.localModels.get(sessionKey);
+        if (m && m.instance === name && hasProcessSettings(m.settings)) return modelAdapter(name, m.settings);
+        if (parsePlacedInstance(name)) return placedAdapter(name);
+        return !run || !this.reopensLocally(name) ? wrapAdapter(name) : reopenAdapter(name, run);
+      },
       resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed) => this.keepCaps(sessionKey, caps, harnessId, assumed),
@@ -3893,6 +3998,11 @@ ${a.summary}` }],
     this.laneModuleFingerprint.delete(sessionKey);
     this.laneInfo.delete(sessionKey);
     this.unplaced.delete(sessionKey);
+    // Feature `models`: a local resolution (its settings) lives as long as the lane: the next lane's first plan resolves
+    // the name again (a rotated key is taken); a placed session's name and pending reopen are the next plan's and set's.
+    this.localModels.delete(sessionKey);
+    this.plannedNamed.delete(sessionKey);
+    this.remoteReopen.delete(sessionKey);
     const launched = this.launched.get(sessionKey);
     this.launched.delete(sessionKey);
     const ownedAdapters = this.moduleOwnedAdapters.get(sessionKey);
@@ -4942,6 +5052,28 @@ ${a.summary}` }],
           const { effort: _effort, ...rest } = run;
           run = { ...rest, ...agentRun(set.preset, set.inst) };
         }
+        // Feature `models`: a catalog name. On another machine its executor resolves it (`namedModel` on the open and
+        // each start); here this daemon's resolver does, once per name and instance (again at a set), and the
+        // turn runs its model and effort (the session's own effort wins). The settings stay in this process (PL-2).
+        const catalog = o.named?.source === 'catalog' ? o.named.name : undefined;
+        if (catalog === undefined || !parsePlacedInstance(run.harness)) this.plannedNamed.delete(sessionKey);
+        if (catalog !== undefined && parsePlacedInstance(run.harness)) this.plannedNamed.set(sessionKey, catalog);
+        if (catalog === undefined || parsePlacedInstance(run.harness)) this.localModels.delete(sessionKey);
+        else {
+          let r = this.localModels.get(sessionKey);
+          if (!r || r.name !== catalog || r.instance !== run.harness) {
+            const x = await this.localResolve(catalog, run.harness);
+            if (!x.ok) throw Object.assign(new Error(`${x.error.code}: ${x.error.message}`), { code: x.error.code });
+            r = x.value;
+            this.localModels.set(sessionKey, r);
+            if (r.warn.length) this.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'model_warn', message: `${r.name}: ${r.warn.join('; ')}`.slice(0, 2000) } });
+          }
+          const own = this.o.config.harnesses[run.harness];
+          const inst = own ? agentRun({}, own) : undefined;
+          const model = r.model ?? (inst?.model || undefined);
+          const effort = r.effort ?? inst?.effort;
+          run = { ...run, ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) };
+        }
         const allOwner = d.inputs.length > 0 && d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL));
         const forcedIsolated = this.moduleSessionIsolated.get(sessionKey) === true;
         return {
@@ -4968,7 +5100,9 @@ ${a.summary}` }],
     const c = this.o.config;
     const place = this.placeRecord(sessionKey);
     const named = namedInstance(o);
-    if (!place && named === undefined) return undefined;
+    // Feature `models`: a catalog name runs on an instance (another machine: a target) of the kind its resolver listed it for.
+    const catalog = o.named?.source === 'catalog' ? o.named : undefined;
+    if (!place && named === undefined && catalog === undefined) return undefined;
     let agent: AgentConfig | undefined;
     try {
       agent = this.laneInfo.get(sessionKey)?.agent ?? this.pickAgent(sessionKey, undefined);
@@ -4980,6 +5114,12 @@ ${a.summary}` }],
     const own = { ...(agent?.model !== undefined ? { model: agent.model } : {}), ...(agent?.effort !== undefined ? { effort: agent.effort } : {}) };
     const ownFor = (kind: string | undefined) => (kind !== undefined && kind === agentKind ? own : {});
     if (!place || inProcess(place)) {
+      if (catalog) {
+        // The model and effort are the resolution's, made at the plan (`withRunOverride`), else that instance's own: not known before (PL-1).
+        const kind = catalog.kind ?? place?.kind ?? agentKind;
+        const inst = kind !== undefined ? this.localInstanceOf(kind, place?.instance, agent?.harness) : undefined;
+        if (inst) return { run: { harness: inst.name, model: '' }, kind: inst.kind };
+      }
       if (set) return { run: agentRun(set.preset, set.inst), kind: set.inst.kind };
       // Created where the agent runs anyway: its own plan, as before.
       if (named === undefined && (!place || place.instance === agent?.harness)) return undefined;
@@ -4998,6 +5138,18 @@ ${a.summary}` }],
       kind = this.targetsOf(place.machine).find((t) => t.target === named)?.kind ?? kind;
       model = undefined;
       effort = undefined;
+    } else if (catalog) {
+      // The model and effort are that machine's resolution's (the executor's), unless the session sets them.
+      model = undefined;
+      effort = undefined;
+      const k = catalog.kind ?? kind;
+      if (k !== undefined && k !== place.kind) {
+        const mapped = this.targetsOf(place.machine).find((t) => t.kind === k);
+        if (mapped) {
+          target = mapped.target;
+          kind = mapped.kind;
+        }
+      }
     } else if (set) {
       const r = agentRun(set.preset, set.inst);
       model = r.model || undefined;
@@ -5289,7 +5441,7 @@ ${a.summary}` }],
    * `config.changed` in one transaction (`within` runs in it: a frame's kept answer, PR-3). Nothing
    * applies inside a turn: the next turn's plan reads it (PL-4).
    */
-  private changeRun(key: string, o: KernelRunOverrides, a: { by: string; newContext?: boolean; within?: (applies: RunConfigApplies, seq: number) => void }): { applies: RunConfigApplies; seq: number } {
+  private changeRun(key: string, o: KernelRunOverrides, a: { by: string; newContext?: boolean; reopen?: boolean; within?: (applies: RunConfigApplies, seq: number) => void }): { applies: RunConfigApplies; seq: number } {
     const no = (code: string, message: string, detail?: Record<string, unknown>): never => {
       throw Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
     };
@@ -5346,6 +5498,8 @@ ${a.summary}` }],
     let applies: RunConfigApplies = 'next_turn';
     if (hasContext && (kindChanged || !sameInstance)) applies = natives[after.harness] !== undefined ? 'next_turn_reopen' : 'next_turn_new_context';
     else if (hasContext && ((modelChanged && caps?.modelSwitch === 'reopen') || (effortChanged && caps?.effortSwitch === 'reopen'))) applies = 'next_turn_reopen';
+    // Feature `models`: a catalog name whose process settings differ from what the binding runs reopens it (`resume`).
+    else if (hasContext && a.reopen) applies = 'next_turn_reopen';
     return this.writeRun(key, next, applies, a);
   }
 
@@ -5484,20 +5638,29 @@ ${a.summary}` }],
     }
     const o: KernelRunOverrides = {};
     let takenAsId = false;
+    /** Feature `models`: the session's machine said the name needs another harness process for this session (`process: "differs"`). */
+    let reopen = false;
     if (set.model === null) Object.assign(o, { model: null, preset: null, named: null });
     else if (set.model !== undefined) {
       const machine = this.placement(key)?.machine ?? LOCAL_MACHINE;
       const names = this.configNames(machine);
-      const prefixed = /^(preset|instance|id):/.test(set.model);
-      let r = resolveName(set.model, machine, names);
-      // A free model id only for the owner (a grant never gives one: `"*"` is every listed name).
-      if (!r.ok && opts.lenient && owner && !prefixed) {
+      const prefixed = /^(preset|instance|id|catalog):/.test(set.model);
+      // Agents-io's own names first, then the machine's catalog (feature `models`).
+      let r = await this.resolveModel(set.model, machine, names);
+      // A free model id only for the owner (a grant never gives one: `"*"` is every listed name); never for a resolver that failed.
+      if (!r.ok && r.code === 'model_unknown' && opts.lenient && owner && !prefixed) {
         r = resolveName(`id:${set.model}`, machine, names);
         takenAsId = true;
       }
       if (!r.ok) return r;
       if (!r.ready) return refusal('model_unavailable', `${set.model} is not ready on ${machine}: ${r.why ?? 'unknown'}`, { model: set.model, machine, why: r.why ?? 'unknown' });
-      if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
+      if (r.catalog !== undefined) {
+        // Resolved now where it will run (on the session's binding there), so a wrong name is refused now, not at the next turn.
+        const c = await this.catalogCheck(key, r, set.model);
+        if (!c.ok) return c;
+        reopen = c.reopen;
+        Object.assign(o, { named: c.named, preset: null, model: null, effort: null });
+      } else if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
       else if (r.instance !== undefined) Object.assign(o, { named: r.named, preset: null, model: null, effort: null });
       else Object.assign(o, { model: r.model ?? null });
     }
@@ -5517,6 +5680,7 @@ ${a.summary}` }],
       const { applies } = this.changeRun(key, o, {
         by: origin.principal?.id ?? 'local',
         newContext: set.newContext === true,
+        ...(reopen ? { reopen } : {}),
         ...(opts.within ? { within: (applies, seq) => opts.within!({ ok: true, value: { ...this.sessionConfig(key), applies } }, seq) } : {}),
       });
       return { ok: true, value: { ...this.sessionConfig(key), applies }, ...(takenAsId ? { takenAsId } : {}) };
@@ -5525,6 +5689,80 @@ ${a.summary}` }],
       if (err.code === undefined) throw e;
       return refusal(err.code, err.message, err.detail);
     }
+  }
+
+  /**
+   * A catalog name set for a session (feature `models`, §3.2): resolved now on the session's machine.
+   * Another machine: `place.check` with the name, on the target of its kind there, and the session's
+   * binding there (`process`: whether it needs a new harness process; `differs` makes the next turn
+   * reopen it with `resume`); its refusals as it says them, `machine_away` when it is away. This
+   * machine: this daemon's resolver, for the instance of its kind the session runs on (the result is
+   * kept for the next turn's plan; settings in memory only, PL-2).
+   */
+  private async catalogCheck(key: string, r: Extract<ResolvedName, { ok: true }>, raw: string): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean } | CreateRefusal> {
+    const name = r.catalog!;
+    const kind = r.kind!;
+    const place = this.placeRecord(key);
+    // A session on another machine through a configured instance (no `session.create` place): its binding carries no
+    // name there, and this machine's catalog is not where it runs, so a catalog name is refused, never run here instead.
+    const away = this.configuredElsewhere(key);
+    if (away !== undefined)
+      return refusal('model_unavailable', `${raw} is a name of ${away}'s model catalog; session ${key} runs there on a configured instance, which takes agents-io's own model names only (a session created there with session.create takes catalog names)`, { model: raw, machine: away, reason: 'configured_instance' });
+    if (place && !inProcess(place)) {
+      const machine = place.machine;
+      const target = place.kind === kind && place.target !== undefined ? place.target : this.targetsOf(machine).find((t) => t.kind === kind)?.target;
+      if (target === undefined) return refusal('harness_unavailable', `${raw} runs on ${kind}, which ${machine} does not drive; session ${key} runs there and stays there`, { model: raw, machine, kind });
+      const provider = this.modules.placementProvider();
+      if (!provider?.query) return refusal('unavailable', `no module asks ${machine} about model names here`, { machine });
+      try {
+        const v = await provider.query(machine, 'place.check', { namedModel: name, kind, target, sessionKey: key, instance: placedInstance(machine, target) });
+        const profile = (v.model as { profile?: unknown } | undefined)?.profile;
+        // Another target is another binding anyway (the lane switches); on the same one, a name of other settings reopens it.
+        const differs = v.process === 'differs' && target === place.target;
+        if (differs) this.remoteReopen.set(key, name);
+        else this.remoteReopen.delete(key);
+        return { ok: true, named: { ...r.named, ...(typeof profile === 'string' ? { profile } : {}) }, reopen: differs };
+      } catch (e) {
+        const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
+        if (err.code === 'machine_away') return refusal('machine_away', `${machine} is offline; a model name is checked there (set it when it is back)`, { machine });
+        if (err.code === 'harness_unknown') return refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
+        if (err.code === 'unsupported') return refusal('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { model: raw, machine, reason: 'executor_too_old' });
+        if (err.code !== undefined && MODEL_REFUSALS.has(err.code)) return refusal(err.code, `${machine}: ${err.message}`, { ...err.detail, model: raw, machine });
+        return refusal(err.code ?? 'place_check_failed', `${machine}: ${err.message}`, { machine });
+      }
+    }
+    let run: KernelSessionRun | undefined;
+    try {
+      run = this.sessionRun(key);
+    } catch {
+      run = undefined;
+    }
+    let agentHarness: string | undefined;
+    try {
+      agentHarness = (this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined)).harness;
+    } catch {
+      agentHarness = undefined;
+    }
+    const inst = this.localInstanceOf(kind, place?.instance, run?.harness, agentHarness);
+    if (!inst) return refusal('harness_unavailable', `${raw} runs on ${kind}, and no ${kind} instance runs on this machine`, { model: raw, machine: LOCAL_MACHINE, kind });
+    const x = await this.localResolve(name, inst.name);
+    if (!x.ok) return refusal(x.error.code, x.error.message, { ...x.error.detail, model: raw, machine: LOCAL_MACHINE });
+    const cur = this.localModels.get(key);
+    const reopen = run?.harness === inst.name && !sameModelProcess(cur?.instance === inst.name ? cur.settings : undefined, x.value.settings);
+    this.localModels.set(key, x.value);
+    return { ok: true, named: { ...r.named, ...(x.value.profile !== undefined ? { profile: x.value.profile } : {}) }, reopen };
+  }
+
+  /**
+   * The machine a session runs on through a configured instance of this daemon's config (a `remote`
+   * one, or an adapter that places its sessions) rather than a `session.create` place there: a catalog
+   * name is not taken for it (feature `models`); undefined for a session here or placed by a create.
+   */
+  private configuredElsewhere(key: string): string | undefined {
+    const place = this.placeRecord(key);
+    if (place && !inProcess(place)) return undefined;
+    const machine = this.placement(key)?.machine;
+    return machine !== undefined && machine !== LOCAL_MACHINE ? machine : undefined;
   }
 
   /**
@@ -6520,7 +6758,9 @@ ${a.summary}` }],
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
     if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
     const local = machine === LOCAL_MACHINE;
-    const model = args.model !== undefined ? resolveName(args.model, machine, this.configNames(machine)) : undefined;
+    // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
+    const model = args.model !== undefined ? await this.resolveModel(args.model, machine) : undefined;
+    const catalogName = model?.ok ? model.catalog : undefined;
     const modelKind = model?.ok ? model.kind : undefined;
     // The harness there, decided now, refused after the directory (the order a person reads them in).
     // This machine's are its config's instances (what `harness()` builds), never the local executor's targets.
@@ -6574,6 +6814,9 @@ ${a.summary}` }],
     let cwdShown: string | undefined;
     /** On this machine in a tab: the directory a lane would open in, which the local child checks and opens the tab in. */
     let paneCwd: string | undefined;
+    /** Feature `models`: the catalog name refused where it would run (said after the harness), and the profile it resolved to there. */
+    let modelRefused: CreateRefusal | undefined;
+    let modelProfile: string | undefined;
     const provider = this.modules.placementProvider();
     if (local) {
       if (args.cwd !== undefined) {
@@ -6610,8 +6853,16 @@ ${a.summary}` }],
       const askPane = wantPane !== undefined && wantPane !== false && mayPane && (m.features ?? []).includes('pane') && 'target' in harness;
       if ((m.features ?? []).includes('query') && provider?.query) {
         try {
-          const v = await provider.query(machine, 'place.check', { ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}), ...(askPane ? { pane: true } : {}) });
+          // Feature `models`: a catalog name is resolved there, in the environment that instance's harness gets (PL-2: its display fields and env keys come back, never settings).
+          const v = await provider.query(machine, 'place.check', {
+            ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}),
+            ...('target' in harness ? { target: harness.target, kind: harness.kind } : {}),
+            ...(askPane ? { pane: true } : {}),
+            ...(catalogName !== undefined ? { namedModel: catalogName } : {}),
+          });
           if (typeof v.cwd === 'string') cwdShown = v.cwd;
+          const resolved = v.model as { profile?: unknown } | undefined;
+          if (typeof resolved?.profile === 'string') modelProfile = resolved.profile;
         } catch (e) {
           const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
           if (err.code === 'cwd_refused') return refusal('cwd_refused', `${machine}: ${err.message}`, { ...err.detail, path: remoteCwd ?? err.detail?.path, machine });
@@ -6623,6 +6874,7 @@ ${a.summary}` }],
             paneRefused = { code: err.code, message: `${machine}: ${err.message}`, detail: { ...detail, machine } };
           }
           else if (err.code === 'harness_unknown') harness = refusal('harness_unavailable', `${machine}: ${err.message}`, { ...err.detail, machine });
+          else if (err.code !== undefined && MODEL_REFUSALS.has(err.code)) modelRefused = refusal(err.code, `${machine}: ${err.message}`, { ...err.detail, model: args.model, machine });
           else if (err.code === 'machine_away') return refusal('machine_away', `${machine} went offline; start the session when it is back`, { machine });
           else if (err.code === 'unsupported') checked = false;
           else return refusal(err.code ?? 'place_check_failed', `${machine}: ${err.message}`, { machine });
@@ -6633,6 +6885,13 @@ ${a.summary}` }],
     if (!('target' in harness)) return harness;
     if (model && !model.ok) return model;
     if (model?.ok && !model.ready) return refusal('model_unavailable', `${args.model} is not ready on ${machine}: ${model.why ?? 'unknown'}`, { model: args.model, machine, why: model.why ?? 'unknown' });
+    if (modelRefused) return modelRefused;
+    // Feature `models`: on this machine, this daemon's own resolver resolves it now for the instance it runs on (nothing kept: the first turn resolves it again).
+    if (local && catalogName !== undefined) {
+      const r = await this.localResolve(catalogName, harness.target);
+      if (!r.ok) return refusal(r.error.code, r.error.message, { ...r.error.detail, model: args.model, machine });
+      if (r.value.profile !== undefined) modelProfile = r.value.profile;
+    }
     // Feature `session.pane` (docs/design/session-placement §5.3): last, once everything else passed.
     // `"required"` refuses what cannot host a pane; `true` and a default run headless and say why (`paneSkipped`).
     let hosting: PlacePlan['hosting'];
@@ -6663,7 +6922,7 @@ ${a.summary}` }],
           : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
     const run: RunOverride = {};
     if (model?.ok) {
-      run.named = model.named;
+      run.named = modelProfile !== undefined && model.named.source === 'catalog' ? { ...model.named, profile: modelProfile } : model.named;
       if (model.preset !== undefined) run.preset = model.preset;
       if (model.model !== undefined) run.model = model.model;
     }
@@ -6716,6 +6975,96 @@ ${a.summary}` }],
         });
       }
     });
+  }
+
+  /**
+   * A machine's model resolver as asked now (feature `models`, docs/HOSTS.md §4.24): this machine's
+   * own (`models` section; undefined when none is configured), or that machine's executor's
+   * `models.list` (undefined for a machine provided by no module that asks, or whose executor has no
+   * resolver configured, `state: "none"`: as without one; `too_old` when its executor does not list
+   * `models`). An away machine answers its last answer (`stale`), kept in
+   * memory only; never asked before: undefined.
+   */
+  private async catalogOf(machine: string): Promise<CatalogView | undefined> {
+    if (machine === LOCAL_MACHINE) {
+      if (!this.modelSource.configured) return undefined;
+      const l = await this.modelSource.listNow();
+      return l.ok ? { state: 'ok', entries: l.value, at: Date.now() } : { state: 'failed', error: l.error, at: Date.now() };
+    }
+    const provider = this.modules.placementProvider();
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m || !provider?.query) return undefined;
+    if (!(m.features ?? []).includes('models')) return { state: 'too_old' };
+    const last = this.catalogSeen.get(machine);
+    if (m.state === 'away') return last ? { ...last, stale: true } : undefined;
+    let view: Exclude<CatalogView, { state: 'too_old' }> & { at: number };
+    try {
+      const v = (await provider.query(machine, 'models.list', {})) as { source?: { state?: string; message?: string; stderr?: string }; models?: unknown };
+      const state = v.source?.state;
+      // No resolver configured there: as a machine without one (only `config` is listed or asked).
+      if (state === 'none') {
+        this.catalogSeen.delete(machine);
+        return undefined;
+      }
+      if (state === 'failed') view = { state: 'failed', error: { code: 'model_source_failed', message: v.source?.message ?? 'the model resolver failed', detail: { source: 'catalog', ...(v.source?.stderr !== undefined ? { stderr: v.source.stderr } : {}) } }, at: Date.now() };
+      else {
+        const checked = checkCatalogShape(v.models);
+        view = checked ? { state: 'ok', entries: checked, at: Date.now() } : { state: 'failed', error: { code: 'model_source_invalid', message: `${machine} answered models.list with a list of another shape`, detail: { source: 'catalog' } }, at: Date.now() };
+      }
+    } catch (e) {
+      const err = e as { code?: string; message: string };
+      if (err.code === 'machine_away' && last) return { ...last, stale: true };
+      if (err.code === 'unsupported') return { state: 'too_old' };
+      return { state: 'failed', error: { code: 'model_source_failed', message: `${machine} did not list its model names: ${err.message}`, detail: { source: 'catalog', reason: err.code ?? 'query' } }, at: Date.now() };
+    }
+    this.catalogSeen.set(machine, view);
+    return view;
+  }
+
+  /**
+   * A model name on a machine (`resolveName`): agents-io's own config first; the machine's resolver
+   * is asked only for a name no config source has (bare) or a `catalog:` one, so a config name never
+   * waits on a command (and works as before with or without a resolver).
+   */
+  private async resolveModel(raw: string, machine: string, names: readonly ConfigName[] = this.configNames(machine)): Promise<ResolvedName> {
+    const r = resolveName(raw, machine, names);
+    if (r.ok || !mayBeCatalog(raw)) return r;
+    return resolveName(raw, machine, names, await this.catalogOf(machine));
+  }
+
+  /**
+   * The instance of this daemon a catalog name of `kind` runs on (feature `models`): `prefer` (the
+   * session's, the agent's, a named `harness`) when it is of that kind, else the first configured
+   * instance of that kind that runs here (config order).
+   */
+  private localInstanceOf(kind: string, ...prefer: (string | undefined)[]): HarnessInstance | undefined {
+    const c = this.o.config;
+    for (const p of prefer) {
+      const inst = p !== undefined ? c.harnesses[p] : undefined;
+      if (inst && inst.kind === kind && !this.runsElsewhere(inst.name)) return inst;
+    }
+    return Object.values(c.harnesses).find((i) => i.kind === kind && !i.unavailable && !this.runsElsewhere(i.name));
+  }
+
+  /**
+   * A catalog name resolved by this machine's resolver for instance `instance` (feature `models`;
+   * PL-2, PL-8): in the instance's environment, through its adapter's `modelLaunch` and argument
+   * allowlist (the adapter is probed first: a bridge says them in its hello). The settings stay in
+   * this process.
+   */
+  private async localResolve(name: string, instance: string): Promise<ModelSourceResult<ModelResolution>> {
+    const inst = this.o.config.harnesses[instance];
+    if (!inst) return { ok: false, error: { code: 'model_unavailable', message: `no instance ${instance} on this machine`, detail: { model: name } } };
+    let declares: { modelLaunch?: 'open' | 'own-process'; modelArgs?: HarnessAdapter['modelArgs'] };
+    try {
+      const a = this.harness(instance);
+      await a.probe();
+      const inner = innerAdapter(a);
+      declares = { ...(inner.modelLaunch ? { modelLaunch: inner.modelLaunch } : {}), ...(inner.modelArgs ? { modelArgs: inner.modelArgs } : {}) };
+    } catch (e) {
+      return { ok: false, error: { code: 'model_unavailable', message: `${instance} cannot start on this machine: ${e instanceof Error ? e.message : String(e)}`, detail: { model: name } } };
+    }
+    return this.modelSource.resolve(name, inst, declares);
   }
 
   /**
@@ -6786,21 +7135,39 @@ ${a.summary}` }],
     };
   }
 
-  /** `models` (the client frame, `KernelContext.models.list`): one machine's names (`local`, or the session's machine). */
-  modelsAnswer(q: ModelsQuery): Outcome {
+  /**
+   * `models` (the client frame, `KernelContext.models.list`): one machine's names (`local`, or the
+   * session's machine): agents-io's own config's (instances, presets), then its model resolver's
+   * (`source: "catalog"`, feature `models`: this daemon's `models` section for `local`, that
+   * machine's executor's `models.list` for another; a name a config name has too is listed as
+   * `catalog:<name>`). `sources` says how each answered (a failed resolver: `failed` with its
+   * message, the config names still listed); without a resolver there, only `config`, as before.
+   */
+  async modelsAnswer(q: ModelsQuery): Promise<Outcome> {
     let machine = q.machine;
     let sessionKind: string | undefined;
+    /** A session on a configured instance elsewhere takes no catalog name (`catalogCheck`): none is listed for it. */
+    let noCatalog = false;
     if (q.sessionKey !== undefined) {
       const p = this.isOurSession(q.sessionKey) ? this.placement(q.sessionKey) : undefined;
       if (!p) return fail('not_found', `no session ${q.sessionKey}`);
       machine ??= p.machine;
       sessionKind = p.harness?.kind;
+      noCatalog = this.configuredElsewhere(q.sessionKey) !== undefined;
     }
     machine ??= LOCAL_MACHINE;
     const m = this.machines().find((x) => x.name === machine);
     if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine} here`, detail: { machine } };
-    const models = modelEntries(this.configNames(machine), { ...(q.kind !== undefined ? { kind: q.kind } : {}), ...(sessionKind !== undefined ? { sessionKind } : {}) });
-    return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources: [{ source: 'config', state: 'ok' }], models } satisfies ModelsAnswer };
+    const names = this.configNames(machine);
+    const kinds = { ...(q.kind !== undefined ? { kind: q.kind } : {}), ...(sessionKind !== undefined ? { sessionKind } : {}) };
+    const models = modelEntries(names, kinds);
+    const sources: ModelsAnswer['sources'] = [{ source: 'config', state: 'ok' }];
+    const cat = noCatalog ? undefined : await this.catalogOf(machine);
+    if (cat && cat.state !== 'too_old' && cat.state !== 'none') {
+      if (cat.state === 'ok') models.push(...catalogEntries(cat.entries, kinds, configBare(names)));
+      sources.push({ source: 'catalog', state: cat.state, ...(cat.state === 'failed' ? { message: cat.error.message } : {}) });
+    }
+    return { ok: true, value: { machine, at: Date.now(), stale: m.state === 'away', sources, models } satisfies ModelsAnswer };
   }
 
   /**
@@ -7466,6 +7833,42 @@ class LaunchEnvHarness extends WrappedHarness implements HarnessAdapter {
 }
 
 /**
+ * A catalog name's process settings for a harness that takes them per open (`modelLaunch: 'open'`,
+ * feature `models`; PL-2): each open gets the resolved `env` (over the instance's and the session's
+ * launch env: it is the innermost wrapper, so no outer layer overrides a resolved variable, PL-8),
+ * the variables to remove after every layer (`unsetEnv`) and the allowlisted arguments
+ * (`launchArgs`). Never logged.
+ */
+class ModelLaunchHarness extends WrappedHarness implements HarnessAdapter {
+  readonly id: string;
+  constructor(
+    readonly inner: HarnessAdapter,
+    private readonly settings: ModelProcessSettings,
+  ) {
+    super();
+    this.id = inner.id;
+  }
+
+  probe(): Promise<{ version: string; caps: HarnessCaps }> {
+    return this.inner.probe();
+  }
+
+  nativeClient(nativeId: string): NativeClient | undefined {
+    return this.inner.nativeClient?.(nativeId);
+  }
+
+  open(args: HarnessOpenArgs): Promise<HarnessSession> {
+    const s = this.settings;
+    return this.inner.open({
+      ...args,
+      ...(Object.keys(s.env).length ? { env: { ...args.env, ...s.env } } : {}),
+      ...(s.unset.length ? { unsetEnv: [...(args.unsetEnv ?? []), ...s.unset] } : {}),
+      ...(s.launchArgs.length ? { launchArgs: [...(args.launchArgs ?? []), ...s.launchArgs] } : {}),
+    });
+  }
+}
+
+/**
  * The kind's adapter under the gateway's wrappers (an instance's, a launched session's env) and a
  * module descriptor's declarations (`declaredInner`): the object a factory or `create` returned.
  */
@@ -7543,9 +7946,19 @@ class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
   }
 }
 
+/** The refusals of a model name where it would run (feature `models`): said as they come, with their detail. */
+const MODEL_REFUSALS = new Set(['model_unknown', 'model_unavailable', 'model_source_failed', 'model_source_invalid']);
+
+/** A `models.list` answer's entries, when they have the shape of a catalog list (names, kinds): an executor checked them already. */
+function checkCatalogShape(raw: unknown): CatalogEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.every((e) => e && typeof e === 'object' && typeof (e as { name?: unknown }).name === 'string' && typeof (e as { harness?: unknown }).harness === 'string') ? (raw as CatalogEntry[]) : undefined;
+}
+
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
   return a instanceof InstanceHarness ||
     a instanceof LaunchEnvHarness ||
+    a instanceof ModelLaunchHarness ||
     a instanceof ExtraInstructionsHarness ||
     a instanceof DisallowedToolsHarness ||
     a instanceof IsolatedPostureHarness

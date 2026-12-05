@@ -537,9 +537,11 @@ export interface ModulePlacement {
    * `@<machine>/<target>`, so a session's native id is found again after a restart. `cwdOf` is the
    * directory a session was created in (as written; absent: the machine's default). `paneOf`
    * (feature `session.pane`): the session runs in a new herdr tab there (its label), so its first
-   * open carries `pane`; undefined: headless.
+   * open carries `pane`; undefined: headless. `namedOf` (feature `models`): the catalog name the
+   * session's next turn runs, so its `open` and each `startTurn` carry it as `namedModel` (a name,
+   * never settings, PL-2); undefined: none.
    */
-  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined }): HarnessAdapter;
+  adapterFor?(machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined }): HarnessAdapter;
   /**
    * Ask a machine (feature `session.create.place`; the executor query `q`, docs/HOSTS.md §4.14):
    * `place.check` `{ cwd?, target?, kind? }` answers `{ cwd, target?, kind? }` (home shortened) or
@@ -547,8 +549,16 @@ export interface ModulePlacement {
    * true` (only to a machine that lists `pane`) also `pane: { state, server }` or
    * `herdr_unavailable` / `pane_unsupported`. Only for a machine whose executor lists the feature
    * `query`; a machine away rejects `machine_away`.
+   *
+   * Feature `models` (docs/HOSTS.md §4.24, only to a machine whose executor lists `models`):
+   * `models.list` `{}` answers `{ source: { state, message?, stderr? }, models: [...] }`;
+   * `place.check` with `namedModel` also resolves that name there (`model`, the display fields and
+   * env keys only, PL-2; or `model_unknown`, `model_unavailable`, `model_source_failed`,
+   * `model_source_invalid`), and with `sessionKey` and `instance` (host-side names, never sent) the
+   * module puts that session's binding id there as `bid`, so the answer's `process` says whether
+   * the name needs a new harness process for it.
    */
-  query?(machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -733,10 +743,13 @@ export type KernelRunConfigChange =
 
 /** A model name as chosen for a session (`KernelRunOverrides.named`). */
 export interface KernelNamedModel {
+  /** As the source names it (a catalog name bare, as its resolver lists it and `namedModel` carries it). */
   name: string;
   source: 'catalog' | 'preset' | 'instance' | 'id';
-  /** The named settings it came from (a preset's name). */
+  /** The named settings it came from (a preset's name; a catalog name's profile as its resolver said). */
   profile?: string;
+  /** `catalog`: the harness kind the machine's resolver listed it for (feature `models`); the session runs on an instance of that kind. */
+  kind?: string;
 }
 
 /**

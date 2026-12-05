@@ -42,6 +42,8 @@ export interface LocalChildConfig {
    * values resolve (never written to its config).
    */
   childEnv?: Record<string, string>;
+  /** The daemon's `models` section (feature `models`): the child resolves this machine's model names with the same commands (a session in a tab here). */
+  models?: { list: string[]; resolve: string[]; timeoutMs?: number };
 }
 
 export interface LocalChildOptions {
@@ -74,6 +76,7 @@ export function writeLocalChild(c: LocalChildConfig, hostId: string, url: string
     defaultCwd: '~',
     ...(c.pane && Object.keys(c.pane).length ? { pane: c.pane } : {}),
     ...(c.observe === false ? { observe: { enabled: false } } : {}),
+    ...(c.models ? { models: c.models } : {}),
   };
   mkdirSync(c.dir, { recursive: true, mode: 0o700 });
   writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });

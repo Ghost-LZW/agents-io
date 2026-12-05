@@ -200,8 +200,9 @@ shows and configures through its plugin. agents-io gains no scheduling and no me
 A tenant's `aio.config.json` has the normal schema. For a tenant not in `tenants.local`, resolving
 it refuses, with the key named:
 
-- `modules` entries (code files), `logPath`, `socketPath`, `blobs.dir`, `host.tokenFile`, `console`
-  (the supervisor sets what a tenant kernel needs: live channels on, the shared mount), any `cwd`,
+- `modules` entries (code files), `logPath`, `socketPath`, `blobs.dir`, `host.tokenFile`, `models`
+  (a model resolver is a host command; added with docs/design/session-placement §2.6 step 2's host
+  half), `console` (the supervisor sets what a tenant kernel needs: live channels on, the shared mount), any `cwd`,
   `instructionsFile` or other path the kernel resolves against the host's filesystem; `dataDir`
   other than `"."`;
 - any channel type, harness kind or feature module whose module does not declare

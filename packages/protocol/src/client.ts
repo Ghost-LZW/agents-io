@@ -248,9 +248,11 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('session.create'), id: Type.String(), opId: OpId, ...SessionCreateFields }),
   /**
-   * The model names a machine knows (feature `models`, docs/HOSTS.md §4.20): from agents-io's own
-   * config (presets, harness instances; `id:<model id>` is free and not listed). `machine` absent:
-   * `local`, or the session's machine with `sessionKey`. Value: `ModelsAnswer`.
+   * The model names a machine knows (feature `models`, docs/HOSTS.md §4.20, §4.24): from agents-io's
+   * own config (presets, harness instances; `id:<model id>` is free and not listed), then from that
+   * machine's model resolver when it has one (`source: "catalog"`: this daemon's `models` section for
+   * `local`, the executor's for another machine). `machine` absent: `local`, or the session's
+   * machine with `sessionKey`. Value: `ModelsAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('models'), id: Type.String(), ...ModelsQueryFields }),
   /**
@@ -586,10 +588,11 @@ export type SessionCreateAnswer = Static<typeof SessionCreateAnswer>;
 
 /**
  * One model name a machine knows (`models`): `name` as `session.create` takes it, `source`
- * (`preset` | `instance`; later `catalog`), `harness` the kind it runs on, the model id and effort
- * it gives when the config says, `ready` (false with `why`: for example the instance cannot be
- * built, or the machine has no instance of that kind), `otherHarness` (with `sessionKey`: another
- * kind than the session's).
+ * (`preset` | `instance` | `catalog`: the machine's model resolver lists it, docs/HOSTS.md §4.24; a
+ * catalog name a config name has too is `catalog:<name>`), `harness` the kind it runs on, the model
+ * id and effort it gives when the config (or the catalog) says, `ready` (false with `why`: for
+ * example the instance cannot be built, the machine has no instance of that kind, or the catalog
+ * says "not signed in"), `otherHarness` (with `sessionKey`: another kind than the session's).
  */
 export const ModelEntry = Type.Object(
   {
@@ -610,7 +613,9 @@ export type ModelEntry = Static<typeof ModelEntry>;
 
 /**
  * `models`'s answer: the machine asked, when the list was made (`at`), `stale` (an away machine's,
- * from what it said last), the sources asked and how they answered, and the names.
+ * from what it said last), the sources asked and how they answered (`config` always; `catalog` when
+ * the machine has a resolver: `ok`, or `failed` with `message`; a machine whose executor answers
+ * `none` has none), and the names.
  */
 export const ModelsAnswer = Type.Object({
   machine: Type.String(),

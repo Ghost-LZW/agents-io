@@ -4,10 +4,11 @@ import { Value } from '@sinclair/typebox/value';
 /*
  * The model source seam's resolver (docs/design/session-placement §2.3, feature `models`;
  * INVARIANTS PL-2, PL-8): a command the owner configures, run on the machine that runs the harness,
- * that lists model names and turns one name into that harness's settings. The executor runs it for
- * its sessions; its answers go through the checks here, so a wrong shape, a variable or an argument
- * a resolver may not set is refused the same way wherever a resolver runs. Running it is the
- * executor's (`packages/executor/src/models.ts`); this file only checks.
+ * that lists model names and turns one name into that harness's settings. An executor runs it for
+ * its sessions, the daemon (its own `models` section) for the sessions it runs in its own process;
+ * its answers go through the checks here, so a wrong shape, a variable or an argument a resolver
+ * may not set is refused the same way wherever a resolver runs. Running it is `model-runner.ts`
+ * (node-only; one implementation for both); this file only checks.
  *
  * What leaves the machine is never the settings: names, the display fields (model id, effort,
  * profile) and env **keys** only (PL-2). The resolved `env`, `unset` and arguments go into the

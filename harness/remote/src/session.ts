@@ -1,4 +1,5 @@
 import {
+  EXEC_FEATURES,
   EXEC_LIMITS,
   EXEC_RUN_FIELDS,
   execCid,
@@ -86,7 +87,7 @@ export interface RemoteHarnessOptions {
    * machine and target, each session's directory the one it was created in (`cwdOf`, as written;
    * absent: the instance's `remoteCwd`, else the machine's default).
    */
-  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined };
+  placed?: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined };
   kernel?: HarnessKernel;
   log: HostLog;
   /** Tests: shorter deadlines. */
@@ -251,6 +252,11 @@ export class RemoteHarness implements HarnessAdapter {
     // Feature `session.pane` (docs/design/session-placement §5.2): a session created to run in a new herdr tab there.
     // The tab opens at this open; the terminal UI starts with the first turn, whose input is its initial prompt.
     const pane = this.o.placed?.paneOf?.(args.sessionKey);
+    // Feature `models` (§2.3): the catalog name the session runs, resolved on that machine (a name, never settings, PL-2).
+    const namedOf = this.o.placed?.namedOf ? () => this.o.placed!.namedOf!(args.sessionKey) : undefined;
+    const named = namedOf?.();
+    if (named !== undefined && !(host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.models))
+      throw new RemoteError('model_unavailable', `${name}'s executor is too old to resolve model names (${named}); update it`);
     const row = host.pin(args.sessionKey, this.id, m);
     let resume: string | undefined;
     if (args.resume !== undefined) {
@@ -258,7 +264,7 @@ export class RemoteHarness implements HarnessAdapter {
       if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
       resume = args.resume.slice(slash + 1);
     }
-    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined);
+    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined, namedOf);
     this.sessions.add(session);
     session.onEnd = () => this.sessions.delete(session);
     // After a host restart: the turn the log shows running there is adopted before anything the machine replays.
@@ -276,6 +282,7 @@ export class RemoteHarness implements HarnessAdapter {
       ...(args.disallowedTools?.length ? { disallowedTools: [...args.disallowedTools] } : {}),
       ...(args.isolatedPosture ? { isolatedPosture: true } : {}),
       ...(pane ? { pane: { start: 'turn', ...(pane.label ? { label: pane.label.slice(0, 40) } : {}) } } : {}),
+      ...(named !== undefined ? { namedModel: named } : {}),
     });
     if (!host.isLive(m.machine_id)) {
       host.pump();
@@ -326,6 +333,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly log: HostLog,
     /** It adopts a terminal agent (observe-only §2.3). */
     private readonly observe = false,
+    /** Feature `models`: the catalog name the session's next turn runs (each `startTurn` carries it as `namedModel`). */
+    readonly namedOf?: () => string | undefined,
   ) {
     this.route = host.attach(bid, this);
     this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
@@ -341,7 +350,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
   prepareTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): void {
     // An ended session throws here, inside the transaction: no row, no `turn.started`, the inputs are rejected.
     this.alive();
-    this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run) } : {}) }, turnId);
+    const named = this.namedOf?.();
+    this.host.enqueue(this.bid, 'startTurn', execCid.startTurn(turnId), { gen: this.gen, turnId, inputs, ...(run ? { run: runOf(run) } : {}), ...(named !== undefined ? { namedModel: named } : {}) }, turnId);
   }
 
   /** Wakes the sender; never waits on the network. A refusal ends the turn `failed` through the stream (§5.3.1). */

@@ -64,7 +64,7 @@ export interface LocalHost {
   /** Feature `session.create.place`: the `session.create` frame (once per principal and `opId`); without it the frame is `unsupported`. */
   createSession?(args: SessionCreateArgs & { opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `models`: the `models` frame's answer; without it the frame is `unsupported`. */
-  modelsAnswer?(q: ModelsQuery): Outcome;
+  modelsAnswer?(q: ModelsQuery): Outcome | Promise<Outcome>;
   /** Feature `session.config`: the `session.config` frame's answer; without it the frame (and `session.config.set`) is `unsupported`. */
   sessionConfigAnswer?(sessionKey: string): Outcome;
   /** Feature `sessions.past`: the `sessions.past` frame's answer, as the connection's origin; without it the frame is `unsupported`. */
@@ -416,7 +416,7 @@ export class FrameConn implements Peer {
       if (!this.host.modelsAnswer) return this.result(f.id, { ok: false, code: 'unsupported', message: 'models is not supported by this server' });
       const { v: _v, type: _t, id: _i, ...q } = f;
       try {
-        return this.result(f.id, this.host.modelsAnswer(q));
+        return this.result(f.id, await this.host.modelsAnswer(q));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

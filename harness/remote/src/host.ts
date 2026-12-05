@@ -4,6 +4,7 @@ import {
   EXEC_LIMITS,
   EXEC_QUERY_DEADLINE_MS,
   EXEC_VERSION,
+  execCid,
   parseExecSrc,
   type ExecEv,
   type ExecHello,
@@ -128,6 +129,9 @@ export class RemoteError extends Error {
 const hosts = new WeakMap<KernelDatabase, ExecutorHost>();
 /** The feature module that serves executors (`executors`); a `remote` instance needs it on. */
 export const EXECUTORS_MODULE_ID = 'executors';
+
+/** The `cid` tail of a turn's start sent again after a reopen for its model name (`reopenFor`): its own `reopen_needed` is not retried. */
+const REOPEN_TURN_TAIL = ':r';
 /** After a host (re)start, how long a machine may take to dial again before a sender is told it is offline (its backoff tops at 60 s ±20%). */
 export const AWAY_GRACE_START_MS = 90_000;
 /** After a machine's link went, how long before a sender is told it is offline (its first redials come within seconds). */
@@ -740,6 +744,41 @@ export class ExecutorHost {
     if (row.op === 'startTurn' && row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'ambiguous', error: { code, retryable: false, message } } });
   }
 
+  /**
+   * Feature `models` (docs/design/session-placement §2.3): a `startTurn` the executor answered
+   * `reopen_needed` (its model name needs another harness process than the binding runs: the
+   * catalog changed after the name was set). Once per turn: the binding is closed and opened again
+   * on the same native session (`resume`) with the turn's name and run, then the turn starts again;
+   * nothing had started there (no native id known: a new context, said in the notice). A second
+   * `reopen_needed` (the retried start's) ends the turn. In memory: a host restart in between leaves
+   * the turn to the lane's restart handling.
+   */
+  private reopenFor(r: Route, row: OutboxRow): boolean {
+    if (!row.turn_id || row.cid.endsWith(REOPEN_TURN_TAIL)) return false;
+    const open = this.db.prepare("SELECT body_json FROM module_executors_outbox WHERE bid = ? AND op = 'open' ORDER BY n DESC LIMIT 1").get(row.bid) as { body_json: string } | undefined;
+    if (!open || !r.session) return false;
+    const turn = JSON.parse(row.body_json) as Record<string, unknown>;
+    const gen = typeof turn.gen === 'number' ? turn.gen : undefined;
+    if (gen === undefined) return false;
+    const { esid: _esid, resume: _resume, namedModel: _named, ...was } = JSON.parse(open.body_json) as Record<string, unknown>;
+    const named = typeof turn.namedModel === 'string' ? turn.namedModel : undefined;
+    const tag = `:r:${row.turn_id}`;
+    const openCid = `${execCid.open(row.bid, this.hostEpoch, gen)}${tag}`;
+    this.reopening.set(openCid, { turnId: row.turn_id, body: turn });
+    this.enqueue(row.bid, 'close', `${execCid.close(row.bid, this.hostEpoch, gen)}${tag}`, { gen, reason: 'reopening for the turn\'s model' });
+    // The turn's run (its plan's), not the last open's: an effort set since is not overridden by the older one there.
+    const run = turn.run !== undefined && turn.run !== null && typeof turn.run === 'object' ? { run: turn.run } : {};
+    this.enqueue(row.bid, 'open', openCid, { ...was, gen, ...run, ...(r.nativeId !== undefined ? { resume: r.nativeId } : {}), ...(named !== undefined ? { namedModel: named } : {}) });
+    // Without a native id to resume (the harness never said one), the reopened harness starts a new context: said so.
+    const where = r.nativeId !== undefined ? 'on the same session' : 'in a new context (no native session id to resume)';
+    this.own(r, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'runtime_restart', message: `reopening the harness ${where}: ${named ?? "this turn's model"} needs another harness process there` } });
+    this.pump();
+    return true;
+  }
+
+  /** Per reopen `open` cid (`reopenFor`): the turn it reopens for and that turn's `startTurn` body. */
+  private readonly reopening = new Map<string, { turnId: string; body: Record<string, unknown> }>();
+
   /** An event the proxy itself writes into a binding's stream (it goes through the turn fence too). */
   own(r: Route, e: HarnessEvent): void {
     r.queue.push({ own: e });
@@ -792,8 +831,14 @@ export class ExecutorHost {
       if (!res.ok) {
         this.setState(row.bid, row.n, 'failed', { error: res.error });
         // An open sent while nobody waited (the machine was away then): the session has no harness there; it ends, and the next turn opens again.
-        if (row.op === 'open') r.session?.lost(`the executor refused to open the session: ${res.error?.message ?? res.error?.code ?? 'refused'}`);
-        if (row.op === 'startTurn' && row.turn_id) {
+        const reopen = row.op === 'open' ? this.reopening.get(row.cid) : undefined;
+        if (reopen) {
+          // Feature `models`: the reopen for a turn's model name failed (the name no longer resolves there): the turn ends with why (PL-3).
+          this.reopening.delete(row.cid);
+          const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
+          this.own(r, { ts: Date.now(), turnId: reopen.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: reopen.turnId, status: 'failed', error: { code: err.code, retryable: false, message: err.message } } });
+        } else if (row.op === 'open') r.session?.lost(`the executor refused to open the session: ${res.error?.message ?? res.error?.code ?? 'refused'}`);
+        if (row.op === 'startTurn' && row.turn_id && !(res.error?.code === 'reopen_needed' && this.reopenFor(r, row))) {
           const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
           this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: err.code, retryable: err.retryable, message: err.message } } });
         }
@@ -802,6 +847,13 @@ export class ExecutorHost {
       } else {
         this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
         if (row.op === 'open' && value) this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+        const reopen = row.op === 'open' ? this.reopening.get(row.cid) : undefined;
+        if (reopen) {
+          // Reopened on the same native session: the turn's start again, once (a second `reopen_needed` ends it).
+          this.reopening.delete(row.cid);
+          this.enqueue(row.bid, 'startTurn', `${execCid.startTurn(reopen.turnId)}${REOPEN_TURN_TAIL}`, reopen.body, reopen.turnId);
+          this.pump();
+        }
       }
     }
     this.dirtyRacks.add(row.bid);
