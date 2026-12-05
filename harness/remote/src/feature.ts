@@ -268,7 +268,16 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
     instances['claude-code'] = pane(sec, str(sec.claudePath));
     for (const k of Object.keys(ctx.env)) if (/^(ANTHROPIC_|CLAUDE_)/.test(k) || /^(HTTPS?_PROXY|NO_PROXY)$/.test(k)) toChild(k);
   }
-  return { dir, instances, ...(s.pane ? { pane: { ...s.pane } } : {}), ...(s.observe === false ? { observe: false } : {}), ...(Object.keys(childEnv).length ? { childEnv } : {}) };
+  // Feature `models`: the daemon's own resolver (its `models` section) resolves this machine's names in a tab too, in the child.
+  const models = ctx.valueAt('models') as LocalChildConfig['models'] | undefined;
+  return {
+    dir,
+    instances,
+    ...(s.pane ? { pane: { ...s.pane } } : {}),
+    ...(s.observe === false ? { observe: false } : {}),
+    ...(Object.keys(childEnv).length ? { childEnv } : {}),
+    ...(models && typeof models === 'object' && Array.isArray(models.list) && Array.isArray(models.resolve) ? { models: { list: [...models.list], resolve: [...models.resolve], ...(typeof models.timeoutMs === 'number' ? { timeoutMs: models.timeoutMs } : {}) } } : {}),
+  };
 }
 
 /** The module's instance; `listener` options for tests; `local`: how to start `aio-exec` here (`executors.local`). */
@@ -368,8 +377,9 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     // feature `session.create.place`: a session's adapter on one of them, and the questions a create asks first.
     placement: {
       machines: () => (host ? placementMachines(host) : []),
-      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined }) => placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf),
-      query: (machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal) => {
+      adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
+        placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf, o.namedOf),
+      query: (machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal) => {
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
         return queryMachine(host, machine, op, args, signal);
       },
@@ -397,13 +407,20 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
  * after a restart (the native id is found again by it), each session's directory its own; a
  * session created with a pane (`paneOf`, feature `session.pane`) opens with `pane`.
  */
-export function placedAdapter(kernel: KernelContext, machine: string, target: string, cwdOf: (sessionKey: string) => string | undefined, paneOf?: (sessionKey: string) => { label?: string } | undefined): RemoteHarness {
+export function placedAdapter(
+  kernel: KernelContext,
+  machine: string,
+  target: string,
+  cwdOf: (sessionKey: string) => string | undefined,
+  paneOf?: (sessionKey: string) => { label?: string } | undefined,
+  namedOf?: (sessionKey: string) => string | undefined,
+): RemoteHarness {
   return new RemoteHarness({
     name: placedAdapterId(machine, target),
     launch: { machine, target },
     kernel: { db: kernel.db, events: (k, from) => kernel.events(k, from) },
     log: (l, m, d) => kernel.log(l, m, d),
-    placed: { cwdOf, ...(paneOf ? { paneOf } : {}) },
+    placed: { cwdOf, ...(paneOf ? { paneOf } : {}), ...(namedOf ? { namedOf } : {}) },
   });
 }
 
@@ -415,7 +432,7 @@ export const placedAdapterId = (machine: string, target: string): string => `@${
  * `{ code, message, detail? }` (`machine_unknown`, `machine_away`, `unsupported` when its executor
  * does not list the op's feature, or the executor's own refusal).
  */
-export async function queryMachine(host: ExecutorHost, machine: string, op: 'place.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+export async function queryMachine(host: ExecutorHost, machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const no = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
   const m = host.machine(machine);
   if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine, ...(m ? { state: m.state } : {}) });
@@ -424,7 +441,15 @@ export async function queryMachine(host: ExecutorHost, machine: string, op: 'pla
   if (!features.includes(feature)) throw no('unsupported', `${machine}'s executor is older: it does not answer ${op} (feature ${feature})`);
   // `pane: true` only to an executor that opens panes (feature `pane`); an older one is said as such, never asked.
   if (args.pane === true && !features.includes(EXEC_FEATURES.pane)) throw no('pane_unsupported', `${machine}'s aio-exec cannot open panes; update it`, { reason: 'executor_too_old', machine });
-  const r = await host.query(m.machine_id, op, args, undefined, signal);
+  // Feature `models`: a model name only to an executor that resolves them.
+  if (args.namedModel !== undefined && !features.includes(EXEC_FEATURES.models)) throw no('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { reason: 'executor_too_old', machine });
+  // A session's binding there (host-side names, never sent): its `bid`, so the answer says whether the name needs a new process for it.
+  const { sessionKey, instance, ...sent } = args;
+  if (typeof sessionKey === 'string' && typeof instance === 'string') {
+    const row = host.bindingOf(sessionKey, instance);
+    if (row && row.machine_id === m.machine_id) sent.bid = row.bid;
+  }
+  const r = await host.query(m.machine_id, op, sent, undefined, signal);
   if (!r.ok) throw no(r.error?.code ?? 'refused', r.error?.message ?? 'refused', r.error?.detail);
   return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;
 }

@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { KernelNamedModel, ModelEntry } from '@agents-io/protocol';
+import type { CatalogEntry, KernelNamedModel, ModelEntry } from '@agents-io/protocol';
 
 /*
  * Feature `session.create.place` and `models` (docs/design/session-placement §2.2, §2.3; HOSTS
- * §4.20; INVARIANTS PL-3, PL-5): the parts of a create that need nothing of the gateway. Model names
- * come from agents-io's own config only in this increment (presets, harness instances, `id:`); a
- * name is looked up per machine (a machine's own instances are `instance:<target>`), never across
+ * §4.20, §4.24; INVARIANTS PL-3, PL-5): the parts of a create that need nothing of the gateway.
+ * Model names come from agents-io's own config (presets, harness instances, `id:`) and, where the
+ * machine has one, its model resolver's catalog (`catalog`: what its list command prints); a name
+ * is looked up per machine (a machine's own instances are `instance:<target>`), never across
  * machines (PL-3: agents-io never picks where a name is ready).
  */
 
@@ -149,30 +150,73 @@ export type ResolvedName =
       instance?: string;
       /** `id:`: the model id. */
       model?: string;
+      /** `catalog`: the name as the machine's resolver lists it (bare, what `namedModel` carries). */
+      catalog?: string;
       ready: boolean;
       why?: string;
     }
   | CreateRefusal;
 
 /**
- * A model name on a machine (config source only): `id:<x>` passes `x` through; `preset:<p>` and
- * `instance:<i>` name one of `names`; a bare name is a preset, else an instance. Unknown:
- * `model_unknown` (`detail.sources`: the sources asked). A known name not ready there resolves
- * with `ready: false`; the caller refuses it `model_unavailable` after its other checks.
+ * A machine's model resolver as asked for one listing or lookup (feature `models`): its names
+ * (`ok`), its failure (`failed`: `model_source_failed` / `model_source_invalid`, with the error),
+ * `none` (no resolver configured there), or `too_old` (that machine's executor does not answer
+ * `models.list`). `at`: when it answered; `stale`: an away machine's last answer.
  */
-export function resolveName(raw: string, machine: string, names: readonly ConfigName[]): ResolvedName {
-  const sources = ['config'];
-  const unknown = (what: string) => refusal('model_unknown', `no model ${what} on ${machine} (aio models --on ${machine} lists them)`, { model: raw, machine, sources });
+export type CatalogView =
+  | { state: 'ok'; entries: CatalogEntry[]; at?: number; stale?: boolean }
+  | { state: 'failed'; error: { code: string; message: string; detail?: Record<string, unknown> }; at?: number; stale?: boolean }
+  | { state: 'none'; at?: number; stale?: boolean }
+  | { state: 'too_old' };
+
+/** The bare names agents-io's config gives on a machine (a preset's, an instance's): a catalog name equal to one is reached as `catalog:<name>`. */
+export function configBare(names: readonly ConfigName[]): Set<string> {
+  return new Set(names.map((n) => n.bare));
+}
+
+/** A catalog name as listed and taken: bare, or `catalog:<name>` when a config name has the same bare name (config first, §9). */
+export const catalogListed = (name: string, bare: ReadonlySet<string>): string => (bare.has(name) ? `catalog:${name}` : name);
+
+/**
+ * A model name on a machine: `id:<x>` passes `x` through; `preset:<p>` and `instance:<i>` name one
+ * of `names`; `catalog:<c>` names one of the machine's catalog (`catalog`); a bare name is a preset,
+ * else an instance, else a catalog name (agents-io's own config first, so every config name keeps
+ * meaning what it did, with or without a resolver: docs/design/session-placement §9). Unknown:
+ * `model_unknown` (`detail.sources`: the sources asked); a resolver that failed for a name no config
+ * source has: its `model_source_failed` / `model_source_invalid`. A known name not ready there
+ * resolves with `ready: false`; the caller refuses it `model_unavailable` after its other checks.
+ */
+export function resolveName(raw: string, machine: string, names: readonly ConfigName[], catalog?: CatalogView): ResolvedName {
+  // A machine without a resolver (none there, or an executor too old to have one) is asked its config names only, as before.
+  const asked = catalog && catalog.state !== 'too_old' && catalog.state !== 'none' ? ['config', 'catalog'] : ['config'];
+  const unknown = (what: string, sources = asked) => refusal('model_unknown', `no model ${what} on ${machine} (aio models --on ${machine} lists them)`, { model: raw, machine, sources });
   if (raw.startsWith('id:')) {
     const id = raw.slice(3);
     if (!id) return unknown(raw);
     return { ok: true, named: { name: id, source: 'id' }, model: id, ready: true };
   }
+  const fromCatalog = (name: string): ResolvedName => {
+    if (!catalog || catalog.state === 'none') return unknown(raw);
+    // A bare name is unknown there, as before (a misspelt config name is not blamed on the executor); a `catalog:` name is one it cannot resolve.
+    if (catalog.state === 'too_old') return !raw.startsWith('catalog:') ? unknown(raw) : refusal('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { model: raw, machine, reason: 'executor_too_old' });
+    if (catalog.state === 'failed') return refusal(catalog.error.code, `${machine}: ${catalog.error.message}`, { ...catalog.error.detail, model: raw, machine });
+    const e = catalog.entries.find((x) => x.name === name);
+    if (!e) return unknown(raw);
+    return {
+      ok: true,
+      named: { name: e.name, source: 'catalog', kind: e.harness, ...(e.profile !== undefined ? { profile: e.profile } : {}) },
+      kind: e.harness,
+      catalog: e.name,
+      ready: e.ready !== false,
+      ...(e.ready === false ? { why: e.why ?? 'its catalog says so' } : {}),
+    };
+  };
+  if (raw.startsWith('catalog:')) return fromCatalog(raw.slice(8));
   let hit: ConfigName | undefined;
   if (raw.startsWith('preset:')) hit = names.find((n) => n.source === 'preset' && n.bare === raw.slice(7));
   else if (raw.startsWith('instance:')) hit = names.find((n) => n.source === 'instance' && n.bare === raw.slice(9));
   else hit = names.find((n) => n.source === 'preset' && n.bare === raw) ?? names.find((n) => n.source === 'instance' && n.bare === raw);
-  if (!hit) return unknown(raw);
+  if (!hit) return /^(preset|instance):/.test(raw) ? unknown(raw, ['config']) : fromCatalog(raw);
   return {
     ok: true,
     named: hit.source === 'preset' ? { name: hit.bare, source: 'preset', profile: hit.bare } : { name: hit.name, source: 'instance' },
@@ -181,6 +225,27 @@ export function resolveName(raw: string, machine: string, names: readonly Config
     ready: hit.ready,
     ...(hit.why !== undefined ? { why: hit.why } : {}),
   };
+}
+
+/** Whether a name may be a catalog name (the gateway asks the machine's resolver only for those): bare, or `catalog:`. */
+export const mayBeCatalog = (raw: string): boolean => !/^(preset|instance|id):/.test(raw);
+
+/** `models`' catalog entries (`source: "catalog"`), as listed and taken (`catalogListed`); `otherHarness` against `sessionKind`. */
+export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: string; sessionKind?: string }, bare: ReadonlySet<string>): ModelEntry[] {
+  return entries
+    .filter((e) => q.kind === undefined || e.harness === q.kind)
+    .map((e) => ({
+      name: catalogListed(e.name, bare),
+      source: 'catalog',
+      harness: e.harness,
+      ...(e.model !== undefined ? { model: e.model } : {}),
+      ...(e.effort !== undefined ? { effort: e.effort } : {}),
+      ...(e.profile !== undefined ? { profile: e.profile } : {}),
+      ...(e.description !== undefined ? { description: e.description } : {}),
+      ready: e.ready !== false,
+      ...(e.ready === false ? { why: e.why ?? 'not ready' } : {}),
+      ...(q.sessionKind !== undefined && e.harness !== q.sessionKind ? { otherHarness: true } : {}),
+    }));
 }
 
 /** `models`' entries from the config names: instances first (a machine's own config is a choice), then presets; `otherHarness` against `kind`. */

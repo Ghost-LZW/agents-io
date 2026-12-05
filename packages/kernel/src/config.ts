@@ -22,6 +22,8 @@ import {
   type OutboundScopeRoute,
   type Principal,
   type RunSpec,
+  ModelSourceSection,
+  badModelSource,
 } from '@agents-io/protocol';
 import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
@@ -416,6 +418,17 @@ const KernelFile = Type.Object(
     cwd: Type.Optional(Type.String()),
     /** Named harness instances; `RunSpec.harness` is the name. Each entry is checked against its `use` (a registered kind, or `module`). */
     harnesses: harnessesSchema(NO_REGISTRIES.harnessRegistry),
+    /**
+     * This machine's model resolver (docs/design/session-placement §2.3, feature `models`; INVARIANTS
+     * PL-2, PL-8): a command the owner configures that lists model names (`list`, argv, no shell) and
+     * turns one into the settings of a harness this daemon runs in its own process (`resolve`, one
+     * element `{name}`), as an executor's `models` section does for its machine. `timeoutMs` (100 to
+     * 9000, default 5000) is one resolution's budget. Its names are listed with `source: "catalog"`
+     * and taken by `session.create`, `session.config.set` and `/model` for sessions on this machine.
+     * Not in a tenant's config (unless in `tenants.local`): a tenant's kernel runs no host command.
+     * Absent: agents-io's own config is the whole model source, as before.
+     */
+    models: Type.Optional(ModelSourceSection),
     /** Instance the default policy plans (default: the only one, else the first). */
     defaultHarness: Type.Optional(Type.String()),
     /** Older single-harness form; each section becomes an instance named after its kind. */
@@ -904,6 +917,15 @@ export interface Config {
   tenant?: TenantContext;
   /** `tenants` (the host's own config only): where tenant directories are and which are trusted like the operator. */
   tenants?: TenantsSettings;
+  /** `models`: this machine's model resolver's commands (feature `models`), when configured. */
+  models?: ModelSourceSection;
+}
+
+/** `models` as written, checked (`{name}` one element of `resolve`, none in `list`). */
+function modelsSection(m: ModelSourceSection): ModelSourceSection {
+  const bad = badModelSource(m);
+  if (bad) throw new ConfigError(`models.${bad}`);
+  return { list: [...m.list], resolve: [...m.resolve], ...(m.timeoutMs !== undefined ? { timeoutMs: m.timeoutMs } : {}) };
 }
 
 /** The tenant a config is the home of (docs/design/tenants §2): its name and whether it is in `tenants.local`. */
@@ -1204,6 +1226,7 @@ export function tenantRefusals(raw: unknown, tenant: TenantContext, regs: Partia
   for (const k of ['logPath', 'socketPath', 'cwd']) if (raw[k] !== undefined) refuse(k, hostPath);
   if (isRecord(raw.blobs) && raw.blobs.dir !== undefined) refuse('blobs.dir', hostPath);
   if (isRecord(raw.host) && raw.host.tokenFile !== undefined) refuse('host.tokenFile', hostPath);
+  if (raw.models !== undefined) refuse('models', "a tenant's daemon runs no host command; its machines' executors resolve model names (aio exec models set there)");
   if (raw.console !== undefined) refuse('console', 'the host sets a tenant\'s console');
   if (Array.isArray(raw.channels)) {
     raw.channels.forEach((e, i) => {
@@ -1383,6 +1406,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     console: resolveConsole(c.console, registry, channelRegistry),
     host: c.host?.tokenFile !== undefined ? { tokenFile: path(c.host.tokenFile) } : {},
     backends,
+    ...(c.models ? { models: modelsSection(c.models) } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
     ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
   };

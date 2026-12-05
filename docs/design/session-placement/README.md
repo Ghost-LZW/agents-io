@@ -4,10 +4,12 @@
 > see the as-built notes under §1.5. Increment 2 (§6 item 2, create with agents-io's own config)
 > is built: see the as-built notes under §2.6. Steps 1a and 1b of §5 (a pane, read only, from the
 > CLI; placement, the default, chat and `local`) are built: see the as-built notes under §5.6.
-> Increment 5 (§7 item 5, run config) is built except the remote reopen: see the as-built notes
-> under §3.5. Step 1 of §4.5 (listing earlier sessions, hosted and this machine's own) is built:
-> see the as-built notes under §4.5. The executor half of §2.6 step 2 (the resolver on an executor
-> machine) is built: see the as-built notes under §2.6. The rest is not implemented. Written against
+> Increment 5 (§7 item 5, run config) is built, the remote reopen for catalog names with the host
+> half of §2.6 step 2: see the as-built notes under §3.5. Step 1 of §4.5 (listing earlier sessions,
+> hosted and this machine's own) is built: see the as-built notes under §4.5. §2.6 step 2 (the
+> resolver) is built, both halves (an executor's, then the host's: the daemon's own `models`
+> section, catalog names in listing, create, run config and turns), except
+> `ModuleManifest.models`: see the as-built notes under §2.6. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -932,10 +934,8 @@ for any caller that is not the owner: a host connection, or a display's plugin c
 
 **As built (step 2, the executor half: the resolver on an executor machine, 2026-12-05).** As
 above for an executor (docs/HOSTS.md §4.24; INVARIANTS PL-2, PL-8, PL-3), with these differences.
-The host half is not built: the daemon sends no `namedModel`, asks no `models.list`, its `models`
-frame and `KernelContext.models.list` still list `source: "config"` names only, and there is no
-`models` section on the daemon, no `ModuleManifest.models`, no resolution for `local` sessions and
-no remote reopen on `reopen_needed`. Until then a display's plugin sees no catalog names.
+The host half came next (its as-built notes follow these); `ModuleManifest.models` is still not
+built.
 
 - **The contract an owner implements.** `aio exec models set --list "<cmd>" --resolve "<cmd> {name}"
   [--timeout <ms>]` (shell-style word splitting, no shell run); `{name}` one whole argv element.
@@ -994,6 +994,71 @@ no remote reopen on `reopen_needed`. Until then a display's plugin sees no catal
   that resolved the name.
 - **Where the code is.** The checks are in `packages/protocol/src/model-source.ts` (pure); running
   the command is the executor's (`packages/executor/src/models.ts`), not the protocol package's.
+  (Moved with the host half, below: running is `packages/protocol/src/model-runner.ts`, node-only
+  like `keyfile.ts`, so the daemon's own section runs the same code.)
+
+**As built (step 2, the host half, 2026-12-05).** As above for the host (docs/HOSTS.md §4.24 "宿主这一半";
+INVARIANTS PL-2, PL-3, PL-4, PL-8), with these differences:
+
+- **One implementation.** `runModelCommand` and the resolver (`CommandModelSource`: the list cache,
+  the entry check, `resolve` with `checkModelEnv`, `applyModelArgs`, the secret checks, the
+  `bypassModels` refusal, the process-group deadline) moved to `packages/protocol/src/model-runner.ts`;
+  the executor's `ModelSource` is it bound to its config. The daemon's `models` section (the kernel
+  config's, same shape, checked by `badModelSource`) runs it for sessions in its own process, in the
+  instance's environment, with the instance adapter's `modelLaunch` / `modelArgs` read after a
+  probe. `ModuleManifest.models` (a display's plugin as the provider) is **not built**: a display
+  reaches agents-io through a command the owner configures (on an executor, or in the daemon's
+  config), as §2.3 allows; `aio config` does not set the section (the owner edits the file).
+- **Tenants.** `models` is one of the keys `tenantRefusals` refuses for a tenant not in
+  `tenants.local` (TN-3).
+- **Lookup order (§9 open question).** agents-io's own names first: a bare name is a preset, else an
+  instance, else a catalog name; `preset:` / `instance:` / `id:` never ask a resolver; `catalog:<name>`
+  asks only the catalog. So every config name means what it did, with or without a resolver, and a
+  config name never waits on a command. A catalog name a config name shares is listed (and taken) as
+  `catalog:<name>` (§2.3's "resolver first" inverted; the collision rule is the same). The frame stays
+  strict, the chat lenient (a bare `model_unknown` name is an id), but never lenient over a failed
+  resolver.
+- **Listing.** Config names first (instances, presets), then the catalog's, with `sources` gaining
+  `{ source: "catalog", state: "ok" | "failed", message? }` only where there is a resolver
+  (this daemon's section for `local`; an executor that lists `models` and does not answer
+  `state: "none"`); without one the answer is as before. With `sessionKey`, a session that takes no
+  catalog name (below) is listed none. Another machine's last answer is kept in memory and is what an away machine lists
+  (`stale`); a machine never asked lists none.
+- **An older executor, or none configured.** A bare name is `model_unknown` as before (`sources:
+  ["config"]`, the message does not blame the executor for a misspelt config name); `catalog:<name>`
+  on an older executor is `model_unavailable` (`detail.reason: "executor_too_old"`). Neither is sent.
+- **Sessions on a configured instance elsewhere.** A session that runs on another machine through an
+  instance of the daemon's config (a `remote` one, an adapter with `placeOf`) has no `session.create`
+  place and its binding carries no name, so a catalog name set on it is refused `model_unavailable`
+  (`detail.reason: "configured_instance"`), never resolved or run on this machine instead (PL-3);
+  a session created there with `session.create` takes them.
+- **Kept with the session.** `named: { name, source: "catalog", kind, profile? }` (`KernelNamedModel.kind`
+  added: the kind the list gave, so the instance or target is chosen without asking again). The
+  catalog name runs on the session's instance (another machine: target) when it is of that kind, else
+  the agent's, else the first of that kind (config order). A remote session's run carries no model id
+  or effort of the host's (`model: ""`), only the session's own effort override when set.
+- **Turns.** `namedModel` is the latest plan's name (`ModulePlacement.adapterFor`'s `namedOf`, read at
+  `open` and at each `prepareTurn`, never stored by the remote module). On `local` the plan resolves
+  once per (name, instance) per lane and again at a set (a closed lane drops it: the next lane
+  resolves again, so a rotated short-lived key is taken; a reopen inside one lane reuses it); the
+  lane gets an adapter object per process settings (`ModelLaunchHarness` for `'open'`, innermost so
+  the resolved env wins over the session's launch env as on an executor; the session's own
+  `ownProcess` for `'own-process'`), so a change reopens through the lane's existing switch.
+- **Reopen.** Set time: `place.check` with the name, `sessionKey` and `instance` (the executors module
+  turns them into the binding's `bid`; never sent); `process: "differs"` answers `next_turn_reopen`
+  and the next turn opens on another object of `@<machine>/<target>` (the lane closes and resumes);
+  a later `same` cancels it.
+  Turn time: `reopen_needed` is handled in the executors module (`ExecutorHost.reopenFor`), not the
+  lane: a `close` and an `open` with `resume`, the turn's name and the turn's run (not the last
+  open's) under cids of their own (no native id known: a new context, said so), then the
+  same turn's `startTurn` again (cid `t:<turnId>:r`), once; a second `reopen_needed`, or a reopen the
+  executor refuses (the name gone), ends the turn with that code. In memory only: a host restart in
+  between leaves the turn to the restart's handling (ambiguous).
+- **Panes.** `executors.local`'s child config carries the daemon's `models` section, so a pane on
+  this machine resolves the same names; on another machine `place.check` carries `pane` and
+  `namedModel` together.
+- **Not built.** `ModuleManifest.models`; `SessionLaunch.model` with catalog names (`session.prepare`,
+  callouts; as for config names, §2.6 step 1 as built); a durable catalog cache.
 
 ## 3. Reading and changing a session's model and effort (`session.config`)
 
@@ -1159,11 +1224,12 @@ handling for remote, which need §2.6 step 2 for catalog names.
 **As built (increment 5, run config, 2026-12-05).** As above (docs/HOSTS.md §4.22; INVARIANTS
 PL-4), local reopen included, with these differences:
 
-- **Not built: the remote reopen.** `place.check` has no `process` answer and turns no
-  `reopen_needed`: both need the model-source resolver (§2.6 step 2) to know a name's process
-  settings on that machine. A session on another machine takes its caps from the executor's
-  inventory: `switchModelMidSession` true is `turn`, false is `none` (refused), never `reopen`.
-  Config names (presets, `instance:`, `id:`) on a remote session switch per turn as before.
+- **The remote reopen came with §2.6 step 2's host half** (as built there): a catalog name set on a
+  remote session is checked with the binding's `bid` and `process: "differs"` answers
+  `next_turn_reopen` (the next turn resumes on a new binding object); a turn-time `reopen_needed`
+  is reopened once by the executors module. A session on another machine still takes its caps from
+  the executor's inventory: `switchModelMidSession` true is `turn`, false is `none` (refused), never
+  `reopen`. Config names (presets, `instance:`, `id:`) on a remote session switch per turn as before.
 - `efforts` and the effort flag are `HarnessCaps.efforts` / `.switchEffortMidSession` (beside
   `HarnessCaps.models`), not a static `HarnessAdapter.efforts`: caps already reach the host through
   every probe path (in process, bridges, an executor's inventory) without new wrappers.
