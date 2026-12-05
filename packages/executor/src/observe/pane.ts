@@ -1,5 +1,5 @@
 import type { HerdrStatus } from './herdr.js';
-import type { PaneHerdr, PaneServer } from '../pane/herdr.js';
+import { holdsPid, type PaneHerdr, type PaneServer } from '../pane/herdr.js';
 
 /*
  * The pane an input is typed into (docs/design/observe-only §2.2 `observe/pane.ts`, increment 4):
@@ -43,6 +43,13 @@ export const PASTE_END = '\x1b[201~';
 export interface PaneHolder {
   alive: () => boolean;
   terminal?: () => string | undefined;
+  /**
+   * The process's pid, asked of the pane itself (`pane process-info`, session-placement §5.6 step
+   * 1c): a terminal id herdr reuses after a restart, or a pane followed without one, is not taken
+   * at face value. `lost`: the pane did not show it (the owner looks for its pane again).
+   */
+  pid?: () => number | undefined;
+  lost?: () => void;
 }
 
 /**
@@ -83,10 +90,18 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     holds: async () => {
       if (!holder.alive()) return false;
       const terminal = holder.terminal?.();
-      if (terminal === undefined) return true;
+      const pid = holder.pid?.();
+      if (terminal === undefined && pid === undefined) return true;
       const s = await srv();
+      if (s === undefined) return false;
       // `pane list`: the terminal is still under this pane id (not moved, the id not someone else's now).
-      return s !== undefined && (await herdr.paneOfTerminal(s, terminal)) === pane();
+      if (terminal !== undefined && (await herdr.paneOfTerminal(s, terminal)) !== pane()) return false;
+      if (pid === undefined) return true;
+      // `pane process-info`: the pane shows the process (its shell or its foreground).
+      const info = await herdr.processInfo(s, pane());
+      if (info && holdsPid(info, pid)) return true;
+      if (info) holder.lost?.();
+      return false;
     },
   };
 }

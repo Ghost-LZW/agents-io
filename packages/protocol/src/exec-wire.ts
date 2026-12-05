@@ -50,6 +50,15 @@ import { Decision } from './requests.js';
  * pressed; a fresh card shows what is there now) and `decision_unavailable` (the menu does not offer
  * that decision). A host sends `respond` only to an executor whose `hello` lists `respond`; an
  * executor declares cards only to a host whose `welcome.features` lists `respond` (`EXEC_HOST_FEATURES`).
+ *
+ * Exit and restarts of a pane-hosted agent (session-placement §5.6 step 1c), additive: an `open` with
+ * `pane` of a binding whose terminal UI an earlier executor process launched answers `rebound` once
+ * that same process (pid and start time) is found alive again (no tab, no launch); one whose terminal
+ * UI exited answers with `paneStart.state: "pending"` and starts it again with `--resume <its native
+ * id>` in one new tab at the next `startTurn` (an `open` with `pane` may then name that id in
+ * `resume`; at most one such tab per open, PL-9). Before any such tab the native id's holder is checked: a live process another hand
+ * started in a herdr pane is followed instead (with a notice), one elsewhere refuses with the error
+ * code `native_in_use`, and a check that could not run with `held_unknown` (PL-7).
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -557,6 +566,19 @@ export const EXEC_ERRORS = {
   pane_unsupported: { retryable: false },
   /** Pane: the tab, the launch or the start failed (`detail.step`: `tab` | `launch` | `exited`; `detail.pane` when a tab exists). Never retried: a tab may be open. */
   pane_start_failed: { retryable: false },
+  /**
+   * Pane, step 1c (PL-7): the native id the terminal UI would start again on is held by a live
+   * process this executor cannot follow (outside a herdr pane, or one agents-io drives through
+   * another binding; `detail.where`, `detail.pid`). Nothing was started; it is refused again while
+   * that process lives.
+   */
+  native_in_use: { retryable: false },
+  /**
+   * Pane, step 1c (PL-7): whether a live process holds that native id, or whether the terminal UI it
+   * launched still runs, could not be checked here (`ps` did not answer, or an older journal has no
+   * start time to compare). Nothing was started; the message says to try again.
+   */
+  held_unknown: { retryable: false },
   /** Models: no source on this machine knows `namedModel` (`detail.sources`: the sources asked). */
   model_unknown: { retryable: false },
   /**
@@ -623,6 +645,9 @@ const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>
  * tab's label (≤ 40 characters), `start` when the terminal UI starts: `now` at the open, `turn` at
  * the binding's first `startTurn`, with that turn's input as its initial prompt (the tab opens at
  * the open either way). The command line, the environment and the session id are the executor's.
+ * Step 1c: an `open` of a binding whose terminal UI already ran (a reopen) opens no tab: it follows
+ * that process again (`mode: "rebound"`), or, once it exited, starts it again with `--resume` in a
+ * new tab at the next `startTurn` (`paneStart.state: "pending"`).
  */
 export const ExecPaneOpen = Type.Object({
   server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),

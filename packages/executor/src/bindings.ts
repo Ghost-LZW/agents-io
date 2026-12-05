@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
   EXEC_ERRORS,
@@ -34,14 +36,15 @@ import {
 } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
-import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor } from './journal.js';
+import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, type InputOption } from './observe/session.js';
-import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './pane/session.js';
+import { claudeSlug, defaultClaudeConfigDirs, harnessOf, procStartOf, procStat } from './observe/discover.js';
+import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneOpenOption } from './pane/session.js';
 
 /*
  * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
@@ -63,17 +66,26 @@ import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './
  * inventory): a new herdr tab, the terminal UI launched there, the binding bound from the
  * launcher's report. Its steps are journaled under the open's `cid` (`tab`, `tab.done`, `launch`);
  * an open whose `tab` is journaled is never asked for a second tab; one that names the esid of a
- * pane binding this process follows is rebound like any live binding (a host restart). Read only in step 1a: a
- * `startTurn` after the first is `input_unavailable`, and a pane binding is never rebuilt (its
- * terminal UI is herdr's child, not this process's; following it again after a restart is §5.6
- * step 1c).
+ * pane binding this process follows is rebound like any live binding (a host restart).
+ *
+ * Exit and restarts (§5.6 step 1c): a pane binding's terminal UI is herdr's child, not this
+ * process's. At start, and on a host's `resume`, every pane binding that has not ended is followed
+ * again (`PaneOpenOption.follow`) when its launched process is alive with the journaled start time,
+ * from its last transcript cursor, its journaled deliveries looked for again (never typed again);
+ * one whose process is gone has what it wrote read, then ends as an exit does. An `open` with `pane`
+ * (or a `startTurn`) of a pane binding this process does not follow does the same, or, once its
+ * terminal UI exited, runs the held check on its native id and then follows a live process another
+ * hand started on it in a herdr pane (with a notice), refuses (`native_in_use`, `held_unknown`), or
+ * opens the binding to start it again with `--resume` in one new tab at its next `startTurn` (the
+ * held check runs again right before that tab).
  *
  * Typed input into a pane (docs/design/observe-only §5.3, §5.4 increment 4; session-placement §5.6
  * step 2): an observe or pane binding's session gets a journal port (`paneInput`, executor-internal):
  * its steps `intent`, `pasted`, `entered` are journaled (fsync) before their bytes, and a receipt's
  * result (`native.input` on the event it came with) right after that event. At start the open turns
  * of an observe binding with such a delivery are left to its reopen (the receipt in the transcript
- * says how they ended, never typed again); a pane binding's are settled as any (it is not reopened).
+ * says how they ended, never typed again), and so are a pane binding's that is followed again
+ * (step 1c; its first message is journaled as such a delivery).
  *
  * Cards and stop in a pane (observe-only §6, §5.7 increment 5; session-placement §5.6 step 3; feature
  * `respond`): the same port journals each key (`key`, fsync) under its command's `cid` before it is
@@ -164,6 +176,8 @@ export class HostRuntime {
   private readonly turnWaiters = new Map<string, Array<() => void>>();
   /** Events of a binding whose open has not been answered yet: emitted once its `bind` record is written. */
   private readonly opening = new Map<string, HarnessEvent[]>();
+  /** A session that ended by itself before its open was answered (a followed pane whose process was gone, step 1c): closed once its binding is live. */
+  private readonly endedWhileOpening = new Map<string, string>();
   private inventoryCache: ExecInventoryEntry[] | undefined;
 
   // The attached link and what it has been sent.
@@ -196,6 +210,14 @@ export class HostRuntime {
   private readonly paneInstances = new Map<string, Instance>();
   /** Pane starts this process made, by binding: whether its terminal UI was `exec`ed (the closing notice says `exited` or `did not start`). */
   private readonly paneHere = new Map<string, boolean>();
+  /** Pane bindings opened to start again (step 1c): the held check runs again right before their new tab. */
+  private readonly paneAgainOf = new Set<string>();
+  /** Pane bindings following a terminal UI another hand started (step 1c): its pane, for the closing notice. */
+  private readonly paneShown = new Map<string, string>();
+  /** Pane bindings whose start again asked herdr for a tab since their last open (PL-9: at most one per open; step 1c). */
+  private readonly paneTabbed = new Set<string>();
+  /** A followed pane binding's pane as its last `session.bound` declared it (a move, a renumber): what a `rebound` answer says. */
+  private readonly panePlaced = new Map<string, { server?: string; id: string }>();
   /** Feature `models` (session-placement §2.3): this machine's resolver. */
   readonly models: ModelSource;
   /** Per binding: the resolution its open used (in memory only, PL-2; re-run at an open, a rebuild and a `place.check` with its `bid`). */
@@ -352,10 +374,251 @@ export class HostRuntime {
     return this.cfg.instances.get(name) ?? this.paneInstances.get(name) ?? this.modelInstances.get(name);
   }
 
-  /** `herdr w1:p3` of a pane binding, from its journaled start. */
+  /** `herdr w1:p3` of a pane binding: the pane it follows now when that is not its journaled tab's (a hand-started one, step 1c), else its journaled start. */
   private paneWhere(bid: string): string {
+    const shown = this.paneShown.get(bid);
+    if (shown !== undefined) return shown;
     const p = this.journal.panes.get(bid);
     return p?.pane ? `herdr ${p.server && p.server !== 'default' ? `${p.server} ` : ''}${p.pane}` : 'its herdr tab';
+  }
+
+  /** A pane start's journal hooks for a binding: each step under the command's cid (the open's, or a start again's `startTurn`). */
+  private paneHooks(bid: string, openCid: string): PaneOpenOption['hooks'] {
+    return {
+      tab: (cid = openCid) => this.journal.append({ k: 'tab', bid, cid }, true),
+      tabDone: (t, cid = openCid) => this.journal.append({ k: 'tab.done', bid, cid, ...t }, true),
+      launch: (l, cid = openCid) => this.journal.append({ k: 'launch', bid, cid, ...l }, true),
+      started: () => this.paneHere.set(bid, true),
+    };
+  }
+
+  /** Where a pane instance's Claude Code keeps its registry files and transcripts. */
+  private paneDirs(inst: Instance): string[] {
+    const env = { ...this.paneDeps!.env, ...Object.fromEntries(Object.entries(inst.env).filter(([, v]) => v !== undefined)) } as Record<string, string | undefined>;
+    const own = (inst.launch as { configDir?: string } | undefined)?.configDir ?? env.CLAUDE_CONFIG_DIR;
+    return [...new Set([...(own ? [own] : []), ...(this.paneDeps!.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(env))])];
+  }
+
+  /** The registry file Claude Code keeps for `pid` in `dirs`, if any. */
+  private static registryOf(dirs: readonly string[], pid: number): Record<string, unknown> | undefined {
+    for (const dir of dirs) {
+      try {
+        return JSON.parse(readFileSync(join(dir, 'sessions', `${pid}.json`), 'utf8')) as Record<string, unknown>;
+      } catch {}
+    }
+    return undefined;
+  }
+
+  /** Whether `nativeId` has a transcript in `dirs` (Claude Code wrote some of it: it can be resumed). */
+  private static hasTranscript(dirs: readonly string[], nativeId: string, cwd: string): boolean {
+    const name = `${nativeId}.jsonl`;
+    for (const dir of dirs) {
+      if (existsSync(join(dir, 'projects', claudeSlug(cwd), name))) return true;
+      let names: string[] = [];
+      try {
+        names = readdirSync(join(dir, 'projects'));
+      } catch {}
+      if (names.some((n) => existsSync(join(dir, 'projects', n, name)))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * What a pane binding's journaled launch runs now (step 1c): `alive` the same terminal UI (its pid
+   * alive with the journaled start time, or, journaled before start times were, with the start time
+   * of the registry file Claude Code keeps for that pid; and running the harness, not the shell or a
+   * launcher that failed before its `exec`); `gone` otherwise; `unknown` when that cannot be told
+   * (`ps` did not answer, or a launch journaled before start times with no registry start to compare:
+   * never taken for an exit, the held check decides); `never` when no launch is journaled.
+   */
+  private paneProcess(p: PaneRecord, inst: Instance): { state: 'alive'; pid: number; startSec: number } | { state: 'gone' } | { state: 'unknown' } | { state: 'never' } {
+    if (p.step !== 'launch' || p.pid === undefined || p.uuid === undefined) return { state: 'never' };
+    const d = this.paneDeps!;
+    if (!(d.alive ?? pidAlive)(p.pid)) return { state: 'gone' };
+    const stat = (d.proc ?? procStat)(p.pid);
+    if (!stat) return { state: 'unknown' };
+    const reg = HostRuntime.registryOf(this.paneDirs(inst), p.pid);
+    // The registry file's `procStart` is `ps lstart` text in UTC (or a number): read as `Discovery` reads it.
+    const regStart = procStartOf(reg?.procStart);
+    const regLive = regStart !== undefined && Math.abs(regStart - stat.startSec) <= 1;
+    if (p.start !== undefined) {
+      if (Math.abs(stat.startSec - p.start) > 1) return { state: 'gone' };
+    } else if (regStart === undefined) return { state: 'unknown' };
+    else if (!regLive) return { state: 'gone' };
+    const exe = (inst.launch as { claudePath?: string } | undefined)?.claudePath;
+    // A registry file counts only when it is this process's (its start matches), never a stale one of an earlier pid.
+    const harness = regLive || harnessOf(stat.command) === 'claude-code' || (exe !== undefined && stat.command.startsWith(exe));
+    return harness ? { state: 'alive', pid: p.pid, startSec: stat.startSec } : { state: 'gone' };
+  }
+
+  /**
+   * How a pane binding this process does not follow opens (step 1c): `follow` the same terminal UI
+   * (alive), or one another hand started in a herdr pane on its native id (`hand`); `again` it
+   * exited (the next `startTurn` starts it with `--resume` in one new tab). `atStart`: the executor's
+   * own reopen, which follows a gone process too (what it wrote is read, then it ends as an exit
+   * does), starts nothing, and leaves one it cannot tell about (`held_unknown`) to a later reopen.
+   * `maxAgeMs`: how old a holder scan the held check may take (an open's: a few seconds, so a burst of
+   * reopens shares one; right before a tab: none). Refusals: never launched or never wrote a
+   * transcript (`pane_start_failed`), a holder this executor cannot follow (`native_in_use`), a check
+   * that could not run (`held_unknown`).
+   */
+  private async paneHow(bid: string, b: BindingState | undefined, inst: Instance, cwd: string, o: { atStart?: boolean; maxAgeMs?: number } = {}): Promise<{ ok: true; follow?: PaneFollow; again?: { nativeId: string } } | { ok: false; error: ExecError }> {
+    const p = this.journal.panes.get(bid)!;
+    const where = this.paneWhere(bid);
+    const native = b?.nativeId ?? p.uuid;
+    const detail = { step: 'tab', ...(p.pane ? { pane: p.pane } : {}) };
+    const proc = this.paneProcess(p, inst);
+    const never = `the agent of this session did not start in ${where}${p.step !== 'launch' ? ' (a tab may have opened there: close it if it is empty)' : ''}; this session cannot start again: create a new one`;
+    const unknown = (what: string) => execError('held_unknown', `whether ${what} could not be checked; nothing was started: try again`, native !== undefined ? { nativeId: native } : {});
+    if (native === undefined || (proc.state === 'never' && o.atStart)) return { ok: false, error: execError('pane_start_failed', never, detail) };
+    const cursor = b?.obs && isObsCursor(b.obs) ? { cursor: b.obs } : {};
+    const same = (pid: number, startSec?: number): PaneFollow => ({ nativeId: native, pid, ...(startSec !== undefined ? { startSec } : {}), server: p.server ?? 'default', pane: p.pane!, ...(p.terminal ? { terminal: p.terminal } : {}), ...cursor });
+    if (proc.state === 'alive') return { ok: true, follow: same(proc.pid, proc.startSec) };
+    // Not known whether its process still runs (never an exit): left to the host's reopen, where the held check decides.
+    if (o.atStart && proc.state === 'unknown') return { ok: false, error: unknown(`the agent in ${where} still runs`) };
+    // The executor's own reopen of one gone meanwhile (or whose pid now runs something else): what it wrote is read, then it ends.
+    if (o.atStart) return { ok: true, follow: { ...same(p.pid!, p.start), gone: true } };
+    // Gone (or a start again interrupted before its launch): it can start again only on a conversation Claude Code wrote.
+    const resumable = HostRuntime.hasTranscript(this.paneDirs(inst), native, cwd);
+    if (!resumable && proc.state !== 'unknown') return { ok: false, error: execError('pane_start_failed', never, detail) };
+    // The held check (PL-7, PL-9): never a second process on a native id a live process holds.
+    const held = await this.paneDeps!.held?.(native, o.maxAgeMs !== undefined ? { maxAgeMs: o.maxAgeMs } : {});
+    if (held === undefined) return { ok: false, error: unknown(`a process on this machine holds conversation ${native}`) };
+    // The launched process itself (its start time could not be confirmed above): followed, never a second one; by pid and, when journaled, start.
+    const ours = p.step === 'launch' && p.pane ? held.find((h) => h.pid === p.pid && (p.start === undefined || Math.abs(h.startSec - p.start) <= 1)) : undefined;
+    if (ours) return { ok: true, follow: same(ours.pid, ours.startSec) };
+    if (proc.state === 'unknown' && !resumable) return { ok: false, error: unknown(`the agent in ${where} still runs`) };
+    if (held.length === 1 && held[0]!.herdr && !held[0]!.agentsIo) {
+      const h = held[0]!;
+      return { ok: true, follow: { nativeId: native, pid: h.pid, startSec: h.startSec, server: h.herdr!.server, pane: h.herdr!.pane, ...(h.herdr!.terminal ? { terminal: h.herdr!.terminal } : {}), hand: true, ...cursor } };
+    }
+    if (held.length) {
+      const h = held[0]!;
+      return { ok: false, error: execError('native_in_use', `conversation ${native} is open in ${h.herdr ? `herdr ${h.herdr.pane}` : h.where} on this machine (pid ${h.pid})${h.agentsIo ? ', run by agents-io for another session' : ''}; nothing was started: close it there, or follow it with aio observe`, { nativeId: native, pid: h.pid, where: h.herdr ? `herdr ${h.herdr.pane}` : h.where }) };
+    }
+    return { ok: true, again: { nativeId: native } };
+  }
+
+  /**
+   * Open a pane binding this process does not follow (step 1c; `paneHow` says how), on the
+   * instance's pane harness: journaled as the binding (`bind`, its esid kept when it follows the same
+   * process), its deliveries looked for again when it follows one. `defer` (a host's `open`): one to
+   * start again is journaled (`paneAgain`) and answered with no session, so it holds no harness slot
+   * until its `startTurn`. `noTab` (PL-9: a start again asks for at most one tab per open): one to
+   * start again is refused instead.
+   */
+  private async reopenPane(
+    bid: string,
+    gen: number,
+    he: number,
+    body: OpenBody,
+    b: BindingState | undefined,
+    o: { inst?: Instance; args?: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>; resolution?: Resolution; atStart?: boolean; defer?: boolean; noTab?: boolean } = {},
+  ): Promise<{ ok: true; how: 'follow' | 'again'; pane?: { server: string; pane: string } } | { ok: false; error: ExecError }> {
+    let inst = o.inst;
+    let args = o.args;
+    let resolution = o.resolution;
+    if (!inst || !args) {
+      const { resume: _r, ...rest } = body;
+      const plan = planOpen(rest, this.cfg);
+      if (!plan.ok) return plan;
+      inst = plan.value.instance;
+      args = plan.value.args;
+      if (body.namedModel !== undefined) {
+        const r = await this.resolveFor(body.namedModel, inst);
+        if (!r.ok) return { ok: false, error: modelError(r.error) };
+        resolution = r.value;
+        const w = await this.withModel(bid, inst, args, body.run, r.value, true);
+        if (!w.ok) return w;
+        ({ instance: inst, args } = w);
+      }
+    }
+    const how = await this.paneHow(bid, b, inst, args.cwd, { ...(o.atStart ? { atStart: true } : {}), ...(o.noTab ? {} : { maxAgeMs: o.defer || o.atStart ? 3000 : 0 }) });
+    if (!how.ok) return how;
+    const p = this.journal.panes.get(bid)!;
+    if (how.again && o.noTab) {
+      const where = this.paneWhere(bid);
+      return { ok: false, error: execError('pane_start_failed', `this session asked herdr for a new tab once since it was opened (${where}: close it if it is empty), and asks at most once per open; nothing was started: run claude --resume ${how.again.nativeId} in that tab (it is followed), or open the session again`, { step: 'tab', ...(p.pane ? { pane: p.pane } : {}) }) };
+    }
+    const nativeId = how.follow?.nativeId ?? how.again!.nativeId;
+    if (how.again && o.defer) {
+      // No session until its `startTurn` (no harness slot held by one that is not running).
+      await this.closeLive(bid, 'opened to start again');
+      if (resolution) this.resolved.set(bid, resolution);
+      this.paneShown.delete(bid);
+      this.panePlaced.delete(bid);
+      this.journal.append({ k: 'bind', bid, esid: randomId('e'), gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, nativeId, paneAgain: true });
+      const nb = this.journal.bindings.get(bid)!;
+      if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
+      if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
+      return { ok: true, how: 'again' };
+    }
+    if (!this.live.has(bid) && this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    const pending = how.follow && b ? this.openInputs(b) : [];
+    const hooks = this.paneHooks(bid, p.cid);
+    const opt: PaneOpenOption = {
+      pane: body.pane ?? { start: 'turn' },
+      instance: inst,
+      // A start again's tab counts against its open (PL-9).
+      hooks: how.again ? { ...hooks, tab: (cid) => (this.paneTabbed.add(bid), hooks.tab(cid)) } : hooks,
+      input: this.inputPort(bid, pending),
+      ...(how.follow ? { follow: how.follow } : {}),
+      ...(how.again ? { again: how.again } : {}),
+    };
+    const opened = await this.openSession(bid, gen, this.paneInstance(inst), { ...args, options: { ...args.options, [PANE_OPTION]: opt } });
+    if (!opened.ok) return opened;
+    if (resolution) this.resolved.set(bid, resolution);
+    // The closing notice says `exited` (it ran) when it ends; a start again says so once it is `exec`ed.
+    this.paneHere.set(bid, how.follow !== undefined);
+    if (how.again) this.paneAgainOf.add(bid);
+    else this.paneAgainOf.delete(bid);
+    if (how.follow?.hand) this.paneShown.set(bid, `herdr ${how.follow.server !== 'default' ? `${how.follow.server} ` : ''}${how.follow.pane}`);
+    else this.paneShown.delete(bid);
+    this.panePlaced.delete(bid);
+    // Its esid kept when it follows the same process, or starts again on the binding an open answered with no session.
+    const esid = (how.follow !== undefined || p.again === true) && b ? b.esid : randomId('e');
+    this.journal.append({ k: 'bind', bid, esid, gen, he: Math.max(b?.he ?? 0, he), harness: inst.name, open: body, nativeId });
+    const nb = this.journal.bindings.get(bid)!;
+    if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
+    if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
+    this.opened(nb);
+    if (how.follow?.hand) this.log('info', `pane binding ${bid}: following conversation ${nativeId} in herdr ${how.follow.pane}, started there by another hand`);
+    return { ok: true, how: how.follow ? 'follow' : 'again', ...(how.follow ? { pane: { server: how.follow.server, pane: how.follow.pane } } : {}) };
+  }
+
+  /**
+   * At start and on a host's `resume` (step 1c): every pane binding that has not ended and that this
+   * process does not follow is followed again from its cursor; one whose terminal UI exited
+   * meanwhile has what it wrote read, then ends as an exit does (its deliveries end by their
+   * receipts). Nothing is launched or typed here. One opened to start again (`paneAgain`) waits for
+   * its `startTurn`; one that cannot be told about now (`ps` silent) or finds no harness slot is left
+   * as it is, for the host's reopen or the next `resume`.
+   */
+  private async reopenPanes(): Promise<void> {
+    if (!this.paneDeps) return;
+    for (const first of [...this.journal.bindings.values()]) {
+      const p0 = this.journal.panes.get(first.bid);
+      if (!first.open.pane || first.ended || this.live.has(first.bid) || p0?.step !== 'launch' || p0.again) continue;
+      // On the binding's command chain: never beside a host command that opens it too.
+      const r = await this.onChain(first.bid, async () => {
+        const b = this.journal.bindings.get(first.bid);
+        if (!b || b.ended || this.live.has(b.bid) || this.opening.has(b.bid) || this.journal.panes.get(b.bid)?.again) return undefined;
+        const pending = this.openInputs(b);
+        return { b, pending, r: await this.reopenPane(b.bid, b.gen, b.he, b.open, b, { atStart: true }) };
+      });
+      if (!r || r.r.ok) continue;
+      const { b, pending } = r;
+      if (r.r.error.code === 'held_unknown' || r.r.error.code === 'limit_reached') {
+        this.log('warn', `pane session ${b.bid} is not followed again yet: ${r.r.error.message}`);
+        continue;
+      }
+      this.log('warn', `pane session ${b.bid} could not be followed again: ${r.r.error.message}`);
+      for (const x of pending)
+        this.emit(b, { ts: Date.now(), turnId: x.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: x.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: `the executor restarted while this message went to ${this.paneWhere(b.bid)}, which it cannot follow again; it is not typed again` } } });
+      const reason = `the agent in ${this.paneWhere(b.bid)} is not followed any more`;
+      this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: reason } }, { reason });
+    }
+    this.flushNow();
   }
 
   // ---- typed input (docs/design/observe-only §5.3, §5.4) ------------------
@@ -417,6 +680,8 @@ export class HostRuntime {
    * be reopened (its terminal agent exited and its transcript is gone) ends with `closed`.
    */
   async reopenObserved(): Promise<void> {
+    // Pane bindings (step 1c) first: their own reopen.
+    await this.reopenPanes().catch((e: unknown) => this.log('error', `following pane sessions again: ${e instanceof Error ? e.message : String(e)}`));
     for (const b of [...this.journal.bindings.values()]) {
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid) || b.nativeId === undefined) continue;
       const inst = this.cfg.instances.get(b.harness)!;
@@ -446,7 +711,9 @@ export class HostRuntime {
   settleOrphans(): void {
     for (const b of this.journal.bindings.values()) {
       // An observe binding that is reopened: its typed inputs' turns end by their receipts (observe-only §5.4).
-      const reopened = this.isObserve(b.harness) && !b.ended && b.nativeId !== undefined ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
+      // So is a pane binding followed again (step 1c), whose first message is such a delivery too.
+      const pane = this.paneDeps !== undefined && b.open.pane !== undefined && this.journal.panes.get(b.bid)?.step === 'launch';
+      const reopened = (this.isObserve(b.harness) || pane) && !b.ended && (b.nativeId !== undefined || pane) ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
       for (const t of b.turns.values()) {
         if (t.state !== 'intent' && t.state !== 'accepted' && t.state !== 'running') continue;
         if (t.inst === this.instanceId) continue;
@@ -546,6 +813,19 @@ export class HostRuntime {
       const b = this.journal.bindings.get(bid);
       if (b && n > b.rackN) this.journal.append({ k: 'rack', bid, n });
     }
+  }
+
+  /** Run `fn` on a binding's command chain (after its earlier commands, before its later ones). */
+  private onChain<T>(bid: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.chains.get(bid) ?? Promise.resolve()).then(fn);
+    this.chains.set(
+      bid,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 
   /** A host command: answered through the link once its result is journaled and fsynced. */
@@ -749,9 +1029,15 @@ export class HostRuntime {
     // one with a resolved model on a process of its own, on that (`<instance>#<bid>#<n>`), for the same name only.
     const own = b ? this.ownServed.get(b.bid) : undefined;
     const liveOn = c.pane ? `pane:${plan.value.instance.name}` : own !== undefined && this.resolved.get(b!.bid)?.name === c.namedModel ? own : plan.value.instance.name;
-    if (b && live && c.esid === b.esid && live.instance === liveOn && this.resolved.get(b.bid)?.name === c.namedModel) {
+    // A pane binding followed here is rebound whatever esid or model name the host has (its terminal UI keeps its settings; step 1c).
+    const paneLive = c.pane !== undefined && live !== undefined && live.instance === liveOn && !this.paneAgainOf.has(b!.bid);
+    if (b && live && (paneLive || (c.esid === b.esid && live.instance === liveOn && this.resolved.get(b.bid)?.name === c.namedModel))) {
       this.journal.append({ k: 'gen', bid: b.bid, gen: c.gen, he: c.he });
-      return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}) } });
+      const p = paneLive ? this.journal.panes.get(b.bid) : undefined;
+      // A pane binding says so (step 1c: it is followed, its terminal UI up): its pane as its last `session.bound` declared it, else as journaled.
+      const at = paneLive ? (this.panePlaced.get(b.bid) ?? (p?.pane ? { ...(p.server ? { server: p.server } : {}), id: p.pane } : undefined)) : undefined;
+      const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), paneStart: { state: 'started' as const } } : {};
+      return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
     }
     if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
     if (!live && this.live.size >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
@@ -804,17 +1090,35 @@ export class HostRuntime {
     const d = this.paneDeps;
     if (!d) return fail(execError('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }));
     if (inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
-    if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming a session in a new tab comes with a later step; nothing was opened', { reason: 'resume' }));
     const prior = this.journal.panes.get(c.bid);
     if (prior) {
       const where = this.paneWhere(c.bid);
       const detail = { step: 'tab', ...(prior.pane ? { pane: prior.pane } : {}) };
       if (prior.cid === c.cid) return fail(execError('pane_start_failed', `this open asked herdr for a tab before and its answer is not known; a tab may have opened on this machine (${where}): close it if it is empty`, detail));
-      // Never a second tab for one binding (step 1a): which case it is, said as it is.
-      if (this.live.has(c.bid)) return fail(execError('pane_start_failed', `the agent of this session runs in ${where}, followed here under another binding id; nothing was opened`, detail));
-      if (this.paneHere.has(c.bid)) return fail(execError('pane_start_failed', `the agent of this session in ${where} ${this.paneHere.get(c.bid) ? 'exited' : 'did not start'}; starting it again in a new tab comes with a later step: create a new session`, detail));
-      return fail(execError('pane_start_failed', `the agent of this session was started in ${where} by an earlier executor process; following it again comes with a later step: nothing was opened`, detail));
+      if (this.live.has(c.bid) && !this.paneAgainOf.has(c.bid)) return fail(execError('pane_start_failed', `the agent of this session runs in ${where}, followed here under another harness; nothing was opened`, detail));
+      // Step 1c: its terminal UI ran before; never a tab here: followed again, or started again at the next startTurn.
+      const native = b?.nativeId ?? prior.uuid;
+      if (c.resume !== undefined && c.resume !== native && c.resume !== prior.uuid) return fail(execError('pane_unsupported', `this session's terminal UI runs conversation ${native ?? '(none yet)'}, not ${c.resume}; nothing was opened`, { reason: 'resume' }));
+      // A new open: its start again may ask for one tab (PL-9).
+      this.paneTabbed.delete(c.bid);
+      const r = await this.reopenPane(c.bid, c.gen, c.he, openBodyOf(c), b, { inst, args, ...(resolution ? { resolution } : {}), defer: true });
+      if (!r.ok) return fail(r.error);
+      const nb = this.journal.bindings.get(c.bid)!;
+      return this.result(nb, c, {
+        ok: true,
+        value: {
+          esid: nb.esid,
+          mode: r.how === 'follow' ? 'rebound' : b ? 'rebuilt' : 'opened',
+          ...(nb.nativeId !== undefined ? { nativeId: nb.nativeId } : {}),
+          hosting: 'pane',
+          ...(r.pane ? { pane: { mux: 'herdr', server: r.pane.server, id: r.pane.pane } } : {}),
+          cwd: shortenHome(args.cwd),
+          paneStart: { state: r.how === 'again' ? 'pending' : 'started' },
+        },
+      });
     }
+    // A conversation to resume in a first tab (not this binding's own) is not taken yet.
+    if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming another conversation in a new tab is not built; nothing was opened', { reason: 'resume' }));
     const paneInst = this.paneInstance(inst);
     this.paneHere.set(c.bid, false);
     let launched = false;
@@ -822,13 +1126,11 @@ export class HostRuntime {
       pane: c.pane!,
       instance: inst,
       hooks: {
-        tab: () => this.journal.append({ k: 'tab', bid: c.bid, cid: c.cid }, true),
-        tabDone: (t) => this.journal.append({ k: 'tab.done', bid: c.bid, cid: c.cid, ...t }, true),
-        launch: (l) => {
+        ...this.paneHooks(c.bid, c.cid),
+        launch: (l, cid = c.cid) => {
           launched = true;
-          this.journal.append({ k: 'launch', bid: c.bid, cid: c.cid, ...l }, true);
+          this.journal.append({ k: 'launch', bid: c.bid, cid, ...l }, true);
         },
-        started: () => this.paneHere.set(c.bid, true),
       },
       input: this.inputPort(c.bid),
     };
@@ -877,6 +1179,7 @@ export class HostRuntime {
       return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}) };
     } catch (err) {
       this.opening.delete(bid);
+      this.endedWhileOpening.delete(bid);
       if (err instanceof Timeout) {
         // Whatever it opens late is closed, so nothing runs that the host does not know of.
         void this.dispatch(instance.name, { type: 'close', sessionKey: bid, reason: 'open timed out' }).catch(() => undefined);
@@ -905,12 +1208,13 @@ export class HostRuntime {
         return this.result(b, c, { ok: false, error: execError('busy', `turn ${running.turnId} is still running on this binding`) });
     }
 
-    // A pane binding whose terminal UI is not followed by this process (it exited, or an earlier process started it): read only in step 1a, never a second tab.
-    if (b.open.pane && !this.live.has(b.bid)) {
-      const where = this.paneWhere(b.bid);
-      const here = this.paneHere.get(b.bid);
-      const message = here === false ? `the agent in ${where} did not start; this session cannot start again: create a new one` : here ? `the agent in ${where} exited; starting it again in a new tab comes with a later step` : `read only: the agent in ${where} is not running here; starting it again in a new tab comes with a later step`;
-      return this.result(b, c, { ok: false, error: execError('input_unavailable', message) });
+    // A pane binding whose terminal UI this process does not follow (it exited, or an earlier process started it), or that
+    // is opened to start again: followed again, or started again in one new tab by this turn after the held check (step 1c).
+    if (b.open.pane && (!this.live.has(b.bid) || this.paneAgainOf.has(b.bid))) {
+      if (!this.paneDeps || !this.journal.panes.has(b.bid)) return this.result(b, c, { ok: false, error: execError('input_unavailable', `read only: the agent in ${this.paneWhere(b.bid)} is not running here, and this executor opens no herdr tabs now`) });
+      const r = await this.reopenPane(b.bid, b.gen, Math.max(b.he, c.he), b.open, b, { noTab: this.paneTabbed.has(b.bid) });
+      // One that never ran cannot start again (step 1a's answer to an input); one whose open had its tab says so as it is.
+      if (!r.ok) return this.result(b, c, { ok: false, error: r.error.code === 'pane_start_failed' && !this.paneTabbed.has(b.bid) ? execError('input_unavailable', r.error.message) : r.error });
     }
     // A binding whose harness is not open in this process (the executor restarted, or it timed out) is rebuilt with `resume` first.
     if (!this.live.has(b.bid)) {
@@ -974,8 +1278,13 @@ export class HostRuntime {
         });
         return this.result(b, c, { ok: true, value: { state: 'unknown' } });
       }
-      return this.result(b, c, { ok: false, error: adapterError(err, 'start_failed') });
+      const failed = this.result(b, c, { ok: false, error: adapterError(err, 'start_failed') });
+      // A start again that did not launch holds no harness slot: closed (its next try opens it again, PL-9 permitting).
+      if (this.paneAgainOf.has(b.bid)) await this.closeLive(b.bid, 'start again failed');
+      return failed;
     }
+    // A start again launched (or tried): the binding follows that tab now.
+    this.paneAgainOf.delete(b.bid);
     // (6) Journaled, then answered.
     return this.result(b, c, { ok: true, value: { state: 'accepted' } });
   }
@@ -1023,6 +1332,10 @@ export class HostRuntime {
     const held = this.opening.get(b.bid) ?? [];
     this.opening.delete(b.bid);
     for (const ev of held) this.onEvent(this.live.get(b.bid)?.instance ?? b.harness, b.bid, ev);
+    // It ended while it opened: closed now, after what it said.
+    const ended = this.endedWhileOpening.get(b.bid);
+    this.endedWhileOpening.delete(b.bid);
+    if (ended !== undefined) this.onClosed(ended, b.bid);
   }
 
   /**
@@ -1032,6 +1345,7 @@ export class HostRuntime {
    */
   private async closeLive(bid: string, reason: string): Promise<void> {
     this.checkedModels.delete(bid);
+    this.paneAgainOf.delete(bid);
     const live = this.live.get(bid);
     if (!live) return;
     this.live.delete(bid);
@@ -1106,6 +1420,11 @@ export class HostRuntime {
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
     if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
+    // A pane binding's pane as declared now (step 1c: what a `rebound` answer says).
+    if (ev.body.t === 'session.bound' && this.paneInstances.has(instance)) {
+      const at = (ev.body as { observe?: { pane?: { server?: string; id?: string } } }).observe?.pane;
+      if (at?.id) this.panePlaced.set(bid, { ...(at.server ? { server: at.server } : {}), id: at.id });
+    }
     // An observe session's transcript cursor goes into the record, never on the wire (§4.6); a typed
     // input's result (`native.input`, §5.4) is journaled right after its event.
     const native = ev.native as { obs?: unknown; input?: unknown } | undefined;
@@ -1124,6 +1443,7 @@ export class HostRuntime {
    * says the session is gone (`closed`), and the next command rebuilds it.
    */
   private onClosed(instance: string, bid: string): void {
+    if (this.opening.has(bid) && this.live.get(bid)?.instance !== instance) return void this.endedWhileOpening.set(bid, instance);
     const b = this.journal.bindings.get(bid);
     if (!b || this.live.get(bid)?.instance !== instance) return;
     this.live.delete(bid);

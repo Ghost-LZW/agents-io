@@ -8,11 +8,12 @@ import { findOnPath, type Instance } from '../config.js';
  * (`run`, instructions, disallowed tools, the isolated posture), never sent by the host. Claude Code
  * only (step 1a):
  *
- *   claude --session-id <uuid> [--model <id>] [--effort <level>] --permission-mode <m>
+ *   claude (--session-id | --resume) <uuid> [--model <id>] [--effort <level>] --permission-mode <m>
  *          [--settings …] [--setting-sources …] [--plugin-dir …] [--add-dir …]
  *          [--disallowedTools …] [--append-system-prompt <instructions>] [-- <first message>]
  *
- * The uuid is the executor's, minted before the process starts. No hooks, no bridge, no host MCP.
+ * The uuid is the executor's, minted before the process starts; a start again after an exit (step
+ * 1c) resumes the session's native id with `--resume`. No hooks, no bridge, no host MCP.
  * The environment is what the headless adapter would get here: the executor's own, the instance's
  * `env` over it (a `null` one removed), its `configDir` as `CLAUDE_CONFIG_DIR`, with the
  * parent-session markers unset (as `aio tui` does). Its `settings`, `settingSources`, `plugins` and
@@ -48,6 +49,8 @@ export interface PaneCommand {
 
 export interface PaneCommandArgs {
   uuid: string;
+  /** Step 1c: start the conversation `uuid` again (`--resume <uuid>`) instead of a new one (`--session-id`). */
+  resume?: boolean;
   run: RunSpec;
   /**
    * A resolved model's process settings (feature `models`, docs/design/session-placement §2.3):
@@ -101,7 +104,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
       ];
   const argv = [
     file,
-    '--session-id',
+    a.resume ? '--resume' : '--session-id',
     a.uuid,
     ...(model ? ['--model', model] : []),
     ...(isEffort(a.run.effort) ? ['--effort', a.run.effort] : []),

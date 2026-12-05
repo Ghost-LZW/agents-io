@@ -15,7 +15,9 @@ import type { ObservePace } from './observe/session.js';
 import { journalDir, tokenPath } from './paths.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
-import type { PacePane } from './pane/session.js';
+import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
+import { defaultClaudeConfigDirs, Discovery } from './observe/discover.js';
+import { whereLine } from './observe/session.js';
 
 /*
  * `aio-exec run`: one link and one journal per host in the config (phase 2 serves one host; the
@@ -29,7 +31,9 @@ import type { PacePane } from './pane/session.js';
  *
  * Panes (docs/design/session-placement §5, feature `pane`): one local socket for the launchers of
  * every host's pane bindings (0600, in the state directory), one herdr client for tabs; the uuids
- * the journals' `launch` records name are never listed as terminal agents.
+ * the journals' `launch` records name are never listed as terminal agents. Before a pane starts
+ * again after an exit (step 1c) the native id's holders are asked of the observer's scan, or of a
+ * discovery of its own where observing is off.
  *
  * Typed input into herdr panes (observe-only increment 4, `observe.input`): the same herdr client,
  * also where panes are off, for adopted terminal agents in herdr panes.
@@ -47,7 +51,7 @@ export interface RunOptions {
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
-  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace> };
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held'] };
 }
 
 /** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
@@ -111,7 +115,47 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     else {
       try {
         await launcher.start();
-        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}), ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}), ...(o.pane?.cardsPace ? { cardsPace: o.pane.cardsPace } : {}) };
+        // The held check before a pane starts again (step 1c, PL-7): the observer's scan, or one of its own where observing is off.
+        let own: Discovery | undefined;
+        // A scan younger than the caller's `maxAgeMs` is shared (an open's check: a burst of reopens at start runs one).
+        let last: { at: number; d: Discovery } | undefined;
+        const scan = async (maxAgeMs: number): Promise<Discovery | undefined> => {
+          if (last && Date.now() - last.at < maxAgeMs) return last.d;
+          const d = await scanNow();
+          last = d ? { at: Date.now(), d } : undefined;
+          return d;
+        };
+        const scanNow = async (): Promise<Discovery | undefined> => {
+          if (observer) {
+            await observer.scan();
+            return observer.failed ? undefined : observer.discovery;
+          }
+          // Its instances' own config dirs too: where their registry files name the ids.
+          const dirs = [...new Set([...(config.pane?.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...config.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
+          own ??= new Discovery({ claudeConfigDirs: dirs, herdr: config.pane?.herdr === 'off' ? 'off' : 'auto', ...(config.pane?.herdrPath ? { herdrPath: config.pane.herdrPath } : {}), excluded: driven, launched });
+          try {
+            await own.scan();
+            return own;
+          } catch {
+            return undefined;
+          }
+        };
+        const held = async (nativeId: string, h: { maxAgeMs?: number } = {}): Promise<PaneHolder[] | undefined> => {
+          const d = await scan(h.maxAgeMs ?? 0);
+          return d?.heldBy('claude-code', nativeId).map((h) => ({ pid: h.pid, startSec: h.startSec, agentsIo: h.agentsIo, where: whereLine(h.where), ...(h.herdr ? { herdr: { server: h.herdr.server, pane: h.herdr.pane, ...(h.herdr.terminal ? { terminal: h.herdr.terminal } : {}) } } : {}) }));
+        };
+        pane = {
+          herdr,
+          launcher,
+          self: o.self ?? selfCommand(),
+          env: process.env,
+          held: o.pane?.held ?? held,
+          ...(o.pane?.proc ? { proc: o.pane.proc } : {}),
+          ...(o.pane?.pace ? { pace: o.pane.pace } : {}),
+          ...(o.pane?.alive ? { alive: o.pane.alive } : {}),
+          ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}),
+          ...(o.pane?.cardsPace ? { cardsPace: o.pane.cardsPace } : {}),
+        };
       } catch (e) {
         o.log('warn', `panes are off: the launcher's socket ${sock.path} does not listen (${e instanceof Error ? e.message : String(e)})`);
       }
@@ -141,9 +185,10 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   if (observer) {
     await observer.scan();
     observer.start();
-    // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor.
-    for (const r of runtimes.values()) await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   }
+  // Read-only sessions get no command that would rebuild them: they are reopened now, from their last cursor; and
+  // pane sessions whose terminal UI outlived the previous process are followed again (session-placement §5.6 step 1c).
+  for (const r of runtimes.values()) await r.reopenObserved().catch((e: unknown) => o.log('error', `reopening observed sessions: ${e instanceof Error ? e.message : String(e)}`));
   for (const d of dialers.values()) d.start();
   let stopping: Promise<void> | undefined;
   return {

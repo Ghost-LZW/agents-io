@@ -11,6 +11,8 @@ import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/lau
 import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
+import type { PaneHerdrExec as FakeHerdrExec } from '../src/pane/herdr.js';
+import type { PaneDeps } from '../src/pane/session.js';
 
 /*
  * Agents in herdr tabs, step 1a (docs/design/session-placement §5.2, §5.3, §5.5; PL-9): the
@@ -182,7 +184,22 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless' } = {}) {
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held'] };
+
+/** The pane options a test's `aio-exec run` gets (the same again after a restart). */
+const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
+  exec,
+  pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
+  inputPace: { delayMs: [10, 10, 10] as [number, number, number], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100, resumeMs: 1500 },
+  cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
+  // Nobody else holds a conversation unless the test says so (never this machine's own processes).
+  held: o.held ?? (async () => []),
+  ...(o.proc ? { proc: o.proc } : {}),
+  ...(o.alive ? { alive: o.alive } : {}),
+  ...(o.execve !== undefined ? { execve: o.execve } : {}),
+});
+
+async function start(o: StartOptions = {}) {
   const host = new FakeHost();
   cleanup.push(() => host.close());
   const url = await host.ready();
@@ -209,27 +226,36 @@ async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart,
     log: quietLog(logs),
     timers,
     self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
-    pane: {
-      exec: f.exec,
-      pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
-      inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100 },
-      cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
-      ...(o.alive ? { alive: o.alive } : {}),
-      ...(o.execve !== undefined ? { execve: o.execve } : {}),
-    },
+    pane: paneRun(f.exec, o),
   });
   cleanup.push(() => exec.stop());
   await host.hello();
   host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
-  return { host, exec, logs, herdr: f.state, herdrExec: f.exec, claude, claudeDir, app, ...s };
+  return { host, exec, logs, herdr: f.state, herdrExec: f.exec, claude, claudeDir, app, o, ...s };
+}
+
+/**
+ * Stop the test's executor and start it again on the same state, config and herdr (an executor
+ * restart, or a daemon's local child restarting with it); the host's `resume` acks what it had.
+ */
+async function restartExec(t: Awaited<ReturnType<typeof start>>, o: StartOptions = t.o): Promise<RunningExecutor> {
+  const acked = Math.max(0, ...t.host.evs(B).map((e) => e.x));
+  await t.exec.stop();
+  const links = t.host.links.length;
+  const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, o) });
+  cleanup.push(() => again.stop());
+  await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
+  t.host.send({ t: 'resume', acks: { [B]: acked }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
+  return again;
 }
 
 /** What Claude Code does with an initial prompt: its registry file, then the turn in its transcript. */
 function defaultStub(s: StubStart, st: FakeHerdrState): void {
-  const id = flag(s.argv, '--session-id')!;
+  const id = flag(s.argv, '--session-id') ?? flag(s.argv, '--resume')!;
   const prompt = s.argv[s.argv.indexOf('--') + 1];
   writeRegistry(s.env.CLAUDE_CONFIG_DIR!, st.shellPid, id, s.cwd);
-  if (s.argv.includes('--')) writeTurn(s.env.CLAUDE_CONFIG_DIR!, s.cwd, id, prompt!, `echo: ${prompt}`, { model: flag(s.argv, '--model') ?? 'claude-test' });
+  // A resumed conversation goes on in the same transcript: its next turn.
+  if (s.argv.includes('--')) writeTurn(s.env.CLAUDE_CONFIG_DIR!, s.cwd, id, prompt!, `echo: ${prompt}`, { model: flag(s.argv, '--model') ?? 'claude-test', n: st.starts.length });
 }
 
 const B = bid('p');
@@ -297,7 +323,11 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(second.at(-1)).toMatchObject({ t: 'turn.completed', turnId: 'turn_2', status: 'completed' });
     // Each step on disk before its bytes; the receipt's result after it.
     const steps = [...rt.journal.bindings.get(B)!.inputs.values()];
-    expect(steps).toEqual([expect.objectContaining({ turnId: 'turn_2', fp: 'more', inputIds: ['in_3'], step: 'entered', res: { state: 'accepted', nativeTurn: expect.stringMatching(/^o:p-/) } })]);
+    // The first message too (step 1c): journaled as a delivery before the launch line, its receipt the first turn.
+    expect(steps).toEqual([
+      expect.objectContaining({ turnId: 'turn_1', fp: 'hi', inputIds: ['in_2'], offset: 0, nativeId: uuid, step: 'entered', res: { state: 'accepted', nativeTurn: expect.stringMatching(/^o:p-/) } }),
+      expect.objectContaining({ turnId: 'turn_2', fp: 'more', inputIds: ['in_3'], step: 'entered', res: { state: 'accepted', nativeTurn: expect.stringMatching(/^o:p-/) } }),
+    ]);
     expect(t.herdr.lines).toHaveLength(1);
     expect(t.herdr.tabs).toHaveLength(1);
   });
@@ -399,26 +429,41 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(t.herdr.lines).toHaveLength(1);
   });
 
-  it('after an executor restart the launched pane is not opened again: no second tab create, no second launch line', async () => {
-    const t = await start();
+  it('after an executor restart it follows the same terminal UI again (step 1c): no second tab create, no second launch line; what the pane did meanwhile is sent once, nothing twice; typed input goes on #PL-9', async () => {
+    // The pane's pid runs Claude Code (ps), with the start time the launch journals.
+    const t = await start({ proc: () => ({ startSec: 100, command: '/usr/local/bin/claude --session-id x' }) });
     await t.host.cmd(paneOpen(1, 1));
     await t.host.cmd(turn(2, 'turn_1', 'hi'));
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
-    const uuid = flag(t.herdr.starts[0]!.argv, '--session-id')!;
-    await t.exec.stop();
-    const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog([]), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: { exec: t.herdrExec, pace: { pollMs: 20, shellMs: 400, reportMs: 3000 } } });
-    cleanup.push(() => again.stop());
-    await t.host.waitFor(() => t.host.links.length === 2 && t.host.link.frames.find((f) => f.t === 'hello'));
-    t.host.send({ t: 'resume', acks: {}, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
-    expect(again.runtimes.get(HOST_ID)!.journal.panes.get(B)).toMatchObject({ step: 'launch', uuid, pid: process.pid });
-    expect(await t.host.cmd({ ...turn(3, 'turn_2', 'more') })).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: expect.stringContaining('not running here') } });
-    expect(await t.host.cmd(paneOpen(4, 2))).toMatchObject({ ok: false, error: { code: 'pane_start_failed', detail: { step: 'tab' }, message: expect.stringContaining('earlier executor process') } });
+    const st = t.herdr.starts[0]!;
+    const uuid = flag(st.argv, '--session-id')!;
+    // The launch is journaled with the shell's pid and its start time.
+    const rec = t.exec.runtimes.get(HOST_ID)!.journal.panes.get(B)!;
+    expect(rec).toMatchObject({ step: 'launch', uuid, pid: process.pid, start: expect.any(Number) });
+    const old = t.host.links.length;
+    const again = await restartExec(t);
+    // While it was down, the person typed a turn in the pane.
+    writeTurn(st.env.CLAUDE_CONFIG_DIR!, st.cwd, uuid, 'typed by hand', 'echo: typed by hand', { n: 2 });
+    const fresh = () => t.host.links.slice(old).flatMap((l) => l.frames).filter((f) => f.t === 'ev' && f.bid === B).map((f: ExecEv) => f.e.body);
+    await t.host.waitFor(() => fresh().find((b) => b.t === 'turn.completed'));
+    // Only what came after the cursor: the hand-typed turn, once; nothing of turn_1 again.
+    const after = fresh();
+    expect(after.filter((b) => b.t === 'turn.started')).toEqual([expect.objectContaining({ t: 'turn.started', turnId: 'o:p-' + uuid.slice(0, 8) + '-2' })]);
+    expect(after.filter((b) => 'turnId' in b && b.turnId === 'turn_1')).toEqual([]);
+    expect(after.filter((b) => b.t === 'text.snapshot' && b.final)).toEqual([expect.objectContaining({ text: 'echo: typed by hand' })]);
+    expect(after.filter((b) => b.t === 'turn.completed')).toHaveLength(1);
+    expect(after.find((b) => b.t === 'session.bound')).toMatchObject({ nativeId: uuid, observe: { origin: 'pane', input: 'pane', pane: { id: 'w1:p2' } } });
+    // The host's reopen of the binding: rebound, no tab.
+    expect(await t.host.cmd(paneOpen(3, 2, { resume: uuid }))).toMatchObject({ ok: true, value: { mode: 'rebound', nativeId: uuid, paneStart: { state: 'started' } } });
+    // Typed input goes on into the same pane.
+    t.herdr.onEnter = (_pane, text) => writeTurn(st.env.CLAUDE_CONFIG_DIR!, st.cwd, uuid, text, `echo: ${text}`, { n: 3 });
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'more'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => fresh().find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w1:p2', text: '\x1b[200~more\x1b[201~' }]);
     expect(t.herdr.tabs).toHaveLength(1);
     expect(t.herdr.lines).toHaveLength(1);
-    // Nothing is typed into a pane this process does not follow.
-    expect(t.herdr.sent).toEqual([]);
-    expect(t.herdr.keys).toEqual([]);
-  });
+    expect(again.runtimes.get(HOST_ID)!.journal.panes.get(B)).toMatchObject({ step: 'launch', uuid });
+  }, 20_000);
 
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
@@ -674,4 +719,263 @@ describe('cards and stop in a pane-hosted session, step 3 (session-placement §5
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_1'));
     expect(t.herdr.keys).toHaveLength(2);
   }, 15_000);
+});
+
+describe('exit and restarts of a pane-hosted session, step 1c (session-placement §5.6) #PL-9', () => {
+  /** A pane session up on its first turn; `exit()` ends its process (herdr's tab ends with it); `next()` stands for the new process the next start runs on the same pid. */
+  async function up(o: StartOptions = {}) {
+    const p = { gone: false, start: 100 };
+    const asked: string[] = [];
+    const t = await start({
+      alive: (pid) => (pid === process.pid ? !p.gone : (o.alive?.(pid) ?? false)),
+      proc: o.proc ?? (() => ({ startSec: p.start, command: '/usr/local/bin/claude --session-id x' })),
+      held: async (id) => (asked.push(id), o.held ? await o.held(id) : []),
+      ...(o.herdr ? { herdr: o.herdr } : {}),
+    });
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+    const st = t.herdr.starts[0]!;
+    const uuid = flag(st.argv, '--session-id')!;
+    const exit = async () => {
+      p.gone = true;
+      const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+      // The next start runs on the same pid in this in-process herdr: a new process to the executor by its start time.
+      p.start = 200;
+      p.gone = false;
+      return closed;
+    };
+    return { ...t, p, asked, st, uuid, exit };
+  }
+
+  it('the agent exited: one notice; the reopen opens no tab (pending); the next message starts it again with --resume <its id> in exactly one new tab, after the held check; its turn is the host turn; a copy of that message opens nothing', async () => {
+    const t = await up();
+    const closed = await t.exit();
+    expect(closed.e.body).toMatchObject({ t: 'notice', message: 'the agent in herdr w1:p2 exited' });
+    // The lane's reopen after the exit: nothing opened yet.
+    expect(await t.host.cmd({ ...paneOpen(3, 2, { resume: t.uuid }), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebuilt', nativeId: t.uuid, hosting: 'pane', paneStart: { state: 'pending' } } });
+    expect(t.herdr.tabs).toHaveLength(1);
+    // Pending holds no harness slot (a daemon's reopen of every exited pane session never fills the limit).
+    expect((t.exec.runtimes.get(HOST_ID) as unknown as { live: Map<string, unknown> }).live.has(B)).toBe(false);
+    const asked = t.asked.length;
+    const again = { ...turn(4, 'turn_2', 'again'), gen: 2 };
+    expect(await t.host.cmd(again)).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    // The held check ran again right before the one new tab.
+    expect(t.asked.slice(asked)).toEqual([t.uuid]);
+    expect(t.herdr.tabs).toHaveLength(2);
+    expect(t.herdr.tabs[1]).toMatchObject({ pane: 'w1:p3', label: 'Fix the README' });
+    expect(t.herdr.lines.map((l) => l.pane)).toEqual(['w1:p2', 'w1:p3']);
+    const st2 = t.herdr.starts[1]!;
+    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'again']);
+    const done = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(done).toMatchObject({ status: 'completed' });
+    const second = t.host.evs(B).map((e) => e.e).filter((e) => e.turnId === 'turn_2').map((e) => e.body);
+    expect(second[0]).toMatchObject({ t: 'turn.started', turnId: 'turn_2', initiator: 'host' });
+    expect(second).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'echo: again', final: true }));
+    // Only the new turn: nothing of the earlier conversation is sent again.
+    expect(bodies(t.host).filter((b) => b.t === 'turn.started')).toHaveLength(2);
+    const bound = bodies(t.host).filter((b) => b.t === 'session.bound').at(-1);
+    expect(bound).toMatchObject({ nativeId: t.uuid, observe: { origin: 'pane', pane: { id: 'w1:p3' } } });
+    // Journaled under the message's command, with the new process's start.
+    expect(t.exec.runtimes.get(HOST_ID)!.journal.panes.get(B)).toMatchObject({ cid: execCid.startTurn('turn_2'), step: 'launch', resume: true, uuid: t.uuid, pane: 'w1:p3', start: 200 });
+    // A copy of the message: its stored answer; no second tab.
+    expect(await t.host.cmd(again)).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    expect(t.herdr.lines).toHaveLength(2);
+  }, 20_000);
+
+  it('a start again whose tab create times out is refused; no later message of that open asks for another tab (PL-9: at most one per open); a new open may ask once more', async () => {
+    const t = await up();
+    await t.exit();
+    t.herdr.tabTimeout = true;
+    const first = { ...turn(3, 'turn_2', 'again') };
+    expect(await t.host.cmd(first)).toMatchObject({ ok: false, error: { code: 'pane_start_failed', detail: { step: 'tab' } } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    expect(await t.host.cmd(first)).toMatchObject({ ok: false, error: { code: 'pane_start_failed' } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    t.herdr.tabTimeout = false;
+    expect(await t.host.cmd(turn(4, 'turn_3', 'again'))).toMatchObject({ ok: false, error: { code: 'pane_start_failed', message: expect.stringContaining('at most once per open') } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    // The failed start again holds no harness slot.
+    expect((t.exec.runtimes.get(HOST_ID) as unknown as { live: Map<string, unknown> }).live.has(B)).toBe(false);
+    // The host opens the session again: one more tab, at its next message.
+    expect(await t.host.cmd({ ...paneOpen(5, 2), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    expect(await t.host.cmd({ ...turn(6, 'turn_4', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs).toHaveLength(3);
+    expect(t.herdr.lines).toHaveLength(2);
+  }, 20_000);
+
+  it('a live process another hand started on its id in a herdr pane (herdr restoring it, a person resuming it): followed instead of a new tab, with its notice, declared without origin; typed input goes there #PL-7', async () => {
+    const hand = process.pid + 7;
+    const t = await up({
+      alive: (pid) => pid === hand,
+      held: async () => [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }],
+    });
+    await t.exit();
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd);
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    // A person's claude in the foreground of that pane's shell.
+    t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', nativeId: t.uuid, pane: { id: 'w2:p7' }, paneStart: { state: 'started' } } });
+    const note = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'notice' && String((b as { message: string }).message).includes("without agents-io's settings")));
+    expect(note).toMatchObject({ message: expect.stringContaining('herdr w2:p7') });
+    const bound = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p7'));
+    expect(bound).toMatchObject({ nativeId: t.uuid, observe: { where: 'herdr w2:p7' } });
+    expect((bound as { observe: Record<string, unknown> }).observe).not.toHaveProperty('origin');
+    t.herdr.onEnter = (_pane, text) => writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: 2 });
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'here'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w2:p7', text: '\x1b[200~here\x1b[201~' }]);
+    expect(t.herdr.tabs).toHaveLength(1);
+    expect(t.herdr.lines).toHaveLength(1);
+  }, 20_000);
+
+  it('a live process holding its id outside herdr refuses native_in_use, a check that cannot run held_unknown; nothing opened, nothing launched #PL-7', async () => {
+    let held: Awaited<ReturnType<NonNullable<PaneDeps['held']>>> = [{ pid: 4242, startSec: 300, agentsIo: false, where: 'iTerm2' }];
+    const t = await up({ held: async () => held });
+    await t.exit();
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: false, error: { code: 'native_in_use', retryable: false, detail: { nativeId: t.uuid, pid: 4242, where: 'iTerm2' } } });
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'x'), gen: 1 })).toMatchObject({ ok: false, error: { code: 'native_in_use' } });
+    held = undefined;
+    expect(await t.host.cmd({ ...turn(5, 'turn_3', 'x'), gen: 1 })).toMatchObject({ ok: false, error: { code: 'held_unknown' } });
+    expect(t.herdr.tabs).toHaveLength(1);
+    expect(t.herdr.lines).toHaveLength(1);
+  }, 20_000);
+
+  it('herdr restarted and renumbered its panes while the process lives: the pane is found again by the process (pane list, process-info), declared again, and typed input goes there; nothing is opened', async () => {
+    const t = await up();
+    const terminal = Object.keys(t.herdr.terminals)[0]!;
+    delete t.herdr.terminals[terminal];
+    t.herdr.terminals['term-new'] = 'w1:p9';
+    const moved = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w1:p9'));
+    expect(moved).toMatchObject({ observe: { origin: 'pane', where: 'herdr w1:p9' } });
+    t.herdr.onEnter = (_pane, text) => writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: 2 });
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w1:p9', text: '\x1b[200~more\x1b[201~' }]);
+    expect(t.herdr.tabs).toHaveLength(1);
+  }, 20_000);
+
+  it('the executor restarts while a typed message waits for its receipt: never typed again; the receipt the restarted executor reads makes the turn the host turn', async () => {
+    const t = await up();
+    t.herdr.onEnter = () => undefined;
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => t.herdr.keys.length === 1);
+    await restartExec(t);
+    // Claude Code took it while the executor was down.
+    writeTurn(t.claudeDir, t.st.cwd, t.uuid, 'more', 'echo: more', { n: 2 });
+    const done = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(done).toMatchObject({ status: 'completed' });
+    expect(bodies(t.host)).toContainEqual(expect.objectContaining({ t: 'turn.started', turnId: 'turn_2', initiator: 'host' }));
+    expect(t.herdr.sent).toHaveLength(1);
+    expect(t.herdr.keys).toHaveLength(1);
+    expect(t.herdr.tabs).toHaveLength(1);
+  }, 20_000);
+
+  it('the process exited while the executor was down: at its start what it wrote is read once, then the session ends as an exit does; the next message starts it again in one new tab', async () => {
+    const t = await up();
+    const acked = Math.max(...t.host.evs(B).map((e) => e.x));
+    await t.exec.stop();
+    writeTurn(t.claudeDir, t.st.cwd, t.uuid, 'last words', 'echo: last words', { n: 2 });
+    t.p.gone = true;
+    const links = t.host.links.length;
+    const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    cleanup.push(() => again.stop());
+    await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
+    t.host.send({ t: 'resume', acks: { [B]: acked }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
+    const fresh = () => t.host.links.slice(links).flatMap((l) => l.frames).filter((f) => f.t === 'ev' && f.bid === B);
+    const closed = await t.host.waitFor(() => fresh().find((e) => e.closed));
+    expect(closed.e.body).toMatchObject({ t: 'notice', message: 'the agent in herdr w1:p2 exited' });
+    expect(fresh().map((e) => e.e.body).filter((b) => b.t === 'text.snapshot' && b.final)).toEqual([expect.objectContaining({ text: 'echo: last words' })]);
+    t.p.start = 200;
+    t.p.gone = false;
+    expect(await t.host.cmd({ ...turn(3, 'turn_2', 'back') })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs).toHaveLength(2);
+    expect(t.herdr.starts[1]!.argv).toContain('--resume');
+  }, 20_000);
+  it('herdr restarted and gave the tab\'s terminal id to another pane: that pane does not show the process (process-info), so the session finds its own by the process; typed input goes there, never into the other #PL-9', async () => {
+    const t = await up();
+    const terminal = Object.keys(t.herdr.terminals)[0]!;
+    t.herdr.paneProc = { 'w1:p4': { shell: process.pid + 99 } };
+    t.herdr.terminals = { [terminal]: 'w1:p4', 'term-new': 'w1:p9' };
+    const moved = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w1:p9'));
+    expect(moved).toMatchObject({ observe: { where: 'herdr w1:p9' } });
+    expect(bodies(t.host).some((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w1:p4')).toBe(false);
+    t.herdr.onEnter = (_pane, text) => writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: 2 });
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w1:p9', text: '\x1b[200~more\x1b[201~' }]);
+    // A host reopen now says where it is (its last session.bound), not the journaled pane.
+    expect(await t.host.cmd({ ...paneOpen(4, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w1:p9' } } });
+  }, 20_000);
+
+  it('a launch journaled before start times (sessions of an earlier executor): the registry file\'s procStart (ps lstart text, UTC) decides, in any time zone; ps silent at start is never an exit: nothing ends, and the host\'s reopen follows it #PL-7', async () => {
+    const tz = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    cleanup.push(() => {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    });
+    const ps = { on: false };
+    const START = 1_700_000_000;
+    const t = await up({ proc: () => (ps.on ? { startSec: START, command: '/usr/local/bin/claude --session-id x' } : undefined) });
+    expect(t.exec.runtimes.get(HOST_ID)!.journal.panes.get(B)).not.toHaveProperty('start');
+    // Claude Code's registry file for that pid, with its start as ps lstart text in UTC.
+    writeFileSync(join(t.claudeDir, 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: t.uuid, cwd: t.st.cwd, kind: 'interactive', entrypoint: 'cli', status: 'idle', procStart: 'Tue Nov 14 22:13:20 2023' }));
+    const links = t.host.links.length;
+    await restartExec(t);
+    await new Promise((r) => setTimeout(r, 300));
+    const fresh = () => t.host.links.slice(links).flatMap((l) => l.frames).filter((f) => f.t === 'ev' && f.bid === B);
+    expect(fresh().filter((e) => e.closed)).toEqual([]);
+    expect(t.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)!.ended).toBeFalsy();
+    ps.on = true;
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', nativeId: t.uuid, paneStart: { state: 'started' } } });
+    t.herdr.onEnter = (_pane, text) => writeTurn(t.claudeDir, t.st.cwd, t.uuid, text, `echo: ${text}`, { n: 2 });
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'still there'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w1:p2', text: '\x1b[200~still there\x1b[201~' }]);
+    expect(t.herdr.tabs).toHaveLength(1);
+    expect(t.herdr.lines).toHaveLength(1);
+    expect(fresh().filter((e) => e.closed)).toEqual([]);
+  }, 20_000);
+
+  it('a card open across an executor restart: not sent again, still answered with its menu keys; Stop after the rebind presses Escape for the host turn; nothing pressed twice #OV-5', async () => {
+    let transcript = '';
+    const t = await start({
+      proc: () => ({ startSec: 100, command: '/usr/local/bin/claude --session-id x' }),
+      stub: (st, h) => {
+        const id = flag(st.argv, '--session-id')!;
+        writeRegistry(st.env.CLAUDE_CONFIG_DIR!, h.shellPid, id, st.cwd);
+        const dir = join(st.env.CLAUDE_CONFIG_DIR!, 'projects', st.cwd.replace(/[^A-Za-z0-9-]/g, '-'));
+        mkdirSync(dir, { recursive: true });
+        transcript = join(dir, `${id}.jsonl`);
+        appendFileSync(transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: 'tidy up' }, uuid: 'u-1', promptId: `p-${id.slice(0, 8)}-1`, timestamp: new Date().toISOString(), sessionId: id, cwd: st.cwd, isSidechain: false, entrypoint: 'cli' }) + '\n');
+      },
+    });
+    const sc: { menu?: MenuName; cursor: number; working: boolean } = { cursor: 1, working: false };
+    t.herdr.screen = (p) => (p !== 'w1:p2' ? undefined : sc.menu ? menuScreen(sc.menu, sc.cursor) : sc.working ? workingScreen() : undefined);
+    t.herdr.onKey = (_p, k) => {
+      if (sc.menu && k === 'enter') (sc.menu = undefined), (sc.working = true), t.herdr.blocked.delete('w1:p2');
+      else if (k === 'escape') (sc.menu = undefined), (sc.working = false), t.herdr.blocked.delete('w1:p2');
+    };
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    expect(await t.host.cmd(turn(2, 'turn_1', 'tidy up'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { answers?: string } }).observe?.answers === 'screen'));
+    sc.menu = 'bash';
+    t.herdr.blocked.add('w1:p2');
+    const card = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened' && (e.e.body as { requestId: string }).requestId.startsWith('m:')));
+    const requestId = (card.e.body as { requestId: string }).requestId;
+    const links = t.host.links.length;
+    await restartExec(t);
+    const fresh = () => t.host.links.slice(links).flatMap((l) => l.frames).filter((f) => f.t === 'ev' && f.bid === B);
+    await t.host.waitFor(() => fresh().find((e) => e.e.body.t === 'session.bound' && (e.e.body as { observe?: { answers?: string } }).observe?.answers === 'screen'));
+    expect(await t.host.cmd({ cid: execCid.respond(requestId), n: 3, op: 'respond', bid: B, gen: 1, he: 1, requestId, decision: { kind: 'allow_once' } })).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    expect(await t.host.cmd({ cid: execCid.interrupt('turn_1'), n: 4, op: 'interrupt', bid: B, gen: 1, he: 1, turnId: 'turn_1' })).toMatchObject({ ok: true, value: { state: 'interrupting' } });
+    expect(t.herdr.keys.slice(1)).toEqual([{ pane: 'w1:p2', keys: ['escape'] }]);
+    // The card was not opened again by the restarted executor.
+    expect(fresh().filter((e) => e.e.body.t === 'request.opened' && (e.e.body as { requestId: string }).requestId === requestId)).toEqual([]);
+    expect(t.herdr.tabs).toHaveLength(1);
+    expect(t.herdr.lines).toHaveLength(1);
+  }, 20_000);
 });

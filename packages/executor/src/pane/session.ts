@@ -1,30 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type {
-  Decision,
-  ExecPaneOpen,
-  HarnessAdapter,
-  HarnessCaps,
-  HarnessEvent,
-  HarnessOpenArgs,
-  HarnessSession,
-  InputRecord,
-  ObserveDeclaration,
-  RunSpec,
-  SteerResult,
+import {
+  execCid,
+  type Decision,
+  type ExecPaneOpen,
+  type HarnessAdapter,
+  type HarnessCaps,
+  type HarnessEvent,
+  type HarnessOpenArgs,
+  type HarnessSession,
+  type InputRecord,
+  type ObserveDeclaration,
+  type RunSpec,
+  type SteerResult,
 } from '@agents-io/protocol';
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
-import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf } from '../observe/discover.js';
+import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf, procStat } from '../observe/discover.js';
 import { PaneCards, type CardsPace } from '../observe/cards.js';
-import { PaneInput, type InputPace } from '../observe/input.js';
+import { fingerprint, PaneInput, type InputPace, type InputState } from '../observe/input.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
-import { OBSERVE_CAPS, type InputOption } from '../observe/session.js';
-import { CLAUDE_SKIP_PREFIXES, claudeKey, JsonlTail } from '../observe/tail.js';
+import { OBSERVE_CAPS, primeClaude, type InputOption, type ObsCursor } from '../observe/session.js';
+import { CLAUDE_SKIP_PREFIXES, claudeKey, JsonlTail, type TailLine } from '../observe/tail.js';
 import { claudePaneCommand, PANE_PROMPT_MAX, promptOf, type PaneCommand } from './command.js';
-import { shellReady, type PaneHerdr, type PaneServer } from './herdr.js';
+import { holdsPid, shellReady, type PaneHerdr, type PaneServer } from './herdr.js';
 import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
 
 /*
@@ -37,7 +38,8 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  *   3. shell: poll `pane process-info` until the shell is at its prompt (`pane_start_failed tab`);
  *   4. launch (at the open with `start: "now"`, else at the first `startTurn`, whose input is the
  *      initial prompt): mint the uuid and a launch id, journal `launch` (fsync: from here the uuid
- *      is excluded from the observe scan), one `pane run` line, the launcher's report;
+ *      is excluded from the observe scan; with the shell's pid and its start time, step 1c), one
+ *      `pane run` line, the launcher's report;
  *   5. bind: only a report from that pane by that pane's shell pid (it `exec`ed into the launcher);
  *   6. ready: the Claude registry file of that pid names the uuid. herdr `blocked`, or the
  *      process alive at the start timeout without it, is a startup screen: the session declares
@@ -45,19 +47,38 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  *      before it was ready is `pane_start_failed exited`.
  *
  * Then the transcript of that uuid is read with the observe parser (observe-only §4.3); the first
- * turn its initial prompt opens is the host's turn (its receipt, with `input.consumed`). Turns typed
- * in the pane are `foreign` `o:` turns. Once it is up, a later host input is typed into the pane
- * (step 2; observe-only §5.3 `input.ts`: the exact-box rule, each step journaled before its bytes, the
- * receipt from the transcript); the session declares `input: "pane"` then. herdr's `blocked` opens
- * the choiceless request. When the process exits the
- * transcript is drained, an open turn ends `ambiguous process_exited`, and the session ends (the
- * binding's closing notice says so). A pane moved to another workspace gets a new pane id and keeps
- * its terminal: herdr's `pane list` is asked for the tab's terminal id (every `moveMs`), and a new id
- * is declared again (`session.bound` with the new `pane`, step 1b).
+ * turn its initial prompt opens is the host's turn (its receipt, with `input.consumed`; journaled as
+ * a delivery so a restarted executor maps it again). Turns typed in the pane are `foreign` `o:`
+ * turns. Once it is up, a later host input is typed into the pane (step 2; observe-only §5.3
+ * `input.ts`: the exact-box rule, each step journaled before its bytes, the receipt from the
+ * transcript); the session declares `input: "pane"` then. herdr's `blocked` opens the choiceless
+ * request. When the process exits the transcript is drained, an open turn ends `ambiguous
+ * process_exited`, and the session ends (the binding's closing notice says so). A pane moved to
+ * another workspace gets a new pane id and keeps its terminal: herdr's `pane list` is asked for the
+ * tab's terminal id (every `moveMs`), and a new id is declared again (`session.bound` with the new
+ * `pane`, step 1b); a terminal herdr no longer lists (a herdr restart that kept the process) is
+ * looked for by the process's pid (step 1c).
  * Cards and stop (step 3; observe-only §6, §5.7, `cards.ts`): once it is up, the declaration says
  * `answers: "screen"` and `interrupt: "keys"`; while herdr says `blocked`, a Claude Code menu read
  * stably on its screen replaces the choiceless request with a card, whose answer is pressed as the
  * menu's own keys (OV-5), and a stop of the open turn presses Escape once.
+ *
+ * Exit and restarts (step 1c). Every event carries its transcript cursor (`native.obs`, as an
+ * observed session's, observe-only §4.6: the restart point, the events since it, the process's
+ * owner key, the choiceless request and the card open then), which the executor journals. Two more
+ * ways to open:
+ *
+ *   - follow (`PaneOpenOption.follow`): the same terminal UI again, found alive by the executor
+ *     (its pid and start time; after an executor restart, or a host's reopen), or a live process
+ *     another hand started in a herdr pane on the session's native id (`hand`: declared without
+ *     `origin`, with a notice that it runs without agents-io's settings). No tab, no launch: the
+ *     transcript is read again from the cursor with nothing sent twice, the journaled deliveries
+ *     are looked for (never typed again), a card the cursor names is kept while the same menu
+ *     shows. A process gone meanwhile: what it wrote is read, then it ends as an exit does.
+ *   - again (`PaneOpenOption.again`): the terminal UI exited; the next `startTurn` runs steps 1-6
+ *     in one new tab (journaled under that command's `cid`) with `--resume <native id>` and the
+ *     turn's input as its prompt, reading the transcript from where it ends now.
+ *
  * Nothing is typed into the pane but the launch line, a host input's paste and Enter, and a card's or
  * a stop's keys (#PL-9, OV-4, OV-5), and the pane is never closed.
  */
@@ -69,15 +90,33 @@ export const PANE_VERSION = 'pane-1';
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
 
-/** What the binding journals as the start goes (HX-5 for tabs: at most one tab per open). */
+/** What the binding journals as the start goes (HX-5 for tabs: never asked twice by one command; PL-9: at most one per open). `cid`: a start again's `startTurn` (default the open's). */
 export interface PaneHooks {
   /** Before `tab create` (fsynced). */
-  tab(): void;
-  tabDone(t: { server: string; tab: string; pane: string; terminal?: string }): void;
+  tab(cid?: string): void;
+  tabDone(t: { server: string; tab: string; pane: string; terminal?: string }, cid?: string): void;
   /** Before the launch line (fsynced): the uuid is excluded from the observe scan from here on. */
-  launch(l: { uuid: string; server: string; pane: string; terminal?: string; pid: number; launchId: string }): void;
+  launch(l: { uuid: string; server: string; pane: string; terminal?: string; pid: number; start?: number; resume?: true; launchId: string }, cid?: string): void;
   /** The launcher `exec`ed the terminal UI (not journaled: the closing notice says `exited` rather than `did not start`). */
   started?(): void;
+}
+
+/** A terminal UI to follow again (step 1c): no tab, no launch. */
+export interface PaneFollow {
+  /** The native id it holds (the session's). */
+  nativeId: string;
+  pid: number;
+  /** Its start time, epoch seconds (the owner key `pid:<pid>:<start>`). */
+  startSec?: number;
+  server: string;
+  pane: string;
+  terminal?: string;
+  /** Started by another hand (herdr restoring it, a person's `claude --resume`): declared without `origin`, with a notice. */
+  hand?: boolean;
+  /** The binding's last transcript cursor: read again from it, nothing sent twice. */
+  cursor?: ObsCursor;
+  /** Gone (or the pid runs something else now): what it wrote is read, then it ends as an exit does. */
+  gone?: boolean;
 }
 
 export interface PaneOpenOption {
@@ -85,10 +124,14 @@ export interface PaneOpenOption {
   /** The driven instance the terminal UI is of. */
   instance: Instance;
   hooks: PaneHooks;
-  /** How typed input's steps are journaled (step 2). */
+  /** How typed input's steps are journaled (step 2), and the deliveries a follow looks for again. */
   input?: InputOption;
   /** Set by a `start: "now"` open: how its start settled (`started`, or `waiting` at a startup screen). */
   started?: 'started' | 'waiting';
+  /** Step 1c: follow this process again instead of opening a tab. */
+  follow?: PaneFollow;
+  /** Step 1c: it exited; the next `startTurn` starts it again with `--resume <nativeId>` in one new tab. */
+  again?: { nativeId: string };
 }
 
 export interface PacePane {
@@ -119,17 +162,37 @@ export interface PaneDeps {
   pace?: Partial<PacePane>;
   /** Tests: whether a pid is there (default signal 0). */
   alive?: (pid: number) => boolean;
+  /** A pid's start time and command line (default `ps`, `procStat`): journaled at the launch, compared at a follow (step 1c). */
+  proc?: (pid: number) => { startSec: number; command: string } | undefined;
+  /**
+   * Who holds a native id now (step 1c's held check before a start again): live processes by their
+   * registry file or argv, with their herdr pane; undefined when it could not be checked.
+   * `maxAgeMs`: a scan at most this old will do (default 0: a new one, as right before a tab).
+   */
+  held?: (nativeId: string, o?: { maxAgeMs?: number }) => Promise<PaneHolder[] | undefined>;
   /** Tests: typed input's pace. */
   inputPace?: Partial<InputPace>;
   /** Tests: the cards' pace. */
   cardsPace?: Partial<CardsPace>;
 }
 
+/** A live process holding a native id (`PaneDeps.held`). */
+export interface PaneHolder {
+  pid: number;
+  startSec: number;
+  /** Under an agents-io process (a driven binding). */
+  agentsIo: boolean;
+  /** Its herdr pane, when herdr answered for it. */
+  herdr?: { server: string; pane: string; terminal?: string };
+  /** Where it runs, said in a refusal (`tmux`, `iTerm2`, …). */
+  where: string;
+}
+
 /** Pane sessions' caps: what one session takes is declared per session (`session.bound.observe`: `input`, `answers`, `interrupt`). */
 export const PANE_CAPS: HarnessCaps = { ...OBSERVE_CAPS };
 
 /** Signal 0: is the pid there. */
-function alive(pid: number): boolean {
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -161,36 +224,23 @@ export class PaneHarness implements HarnessAdapter {
     if (!opt) throw coded('pane_unsupported', 'a pane open needs its pane', { reason: 'kind' });
     const d = this.deps;
     const pace = paceOf(d.pace);
-    // 1. Check.
-    if (d.settings.herdr === 'off') throw coded('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' });
-    const want = opt.pane.server ?? d.settings.server;
-    const check = await d.herdr.check(want);
-    if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
-    const server = check.server;
-    // 2. Tab: one per open, never asked again.
-    const label = (opt.pane.label || opt.instance.name).slice(0, 40);
-    opt.hooks.tab();
-    const made = await d.herdr.tabCreate(server, { cwd: args.cwd, label });
-    if (!made.ok) throw coded('pane_start_failed', `${made.message}; a tab may have opened on this machine: close it if it is empty`, { step: 'tab' });
-    const tab = made.tab;
-    opt.hooks.tabDone({ server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}) });
-    const where = paneWhere(server, tab.pane);
-    // 3. Shell: at its prompt, nothing else in the foreground, before anything is typed.
-    const until = Date.now() + pace.shellMs;
-    let shellPid: number | undefined;
-    for (;;) {
-      const p = await d.herdr.processInfo(server, tab.pane);
-      if (shellReady(p)) {
-        shellPid = p.shellPid;
-        break;
-      }
-      if (Date.now() >= until) break;
-      await sleep(pace.pollMs);
+    if (opt.follow) {
+      // Step 1c: the same terminal UI (or one another hand started on its id), followed again: no tab, no launch.
+      const f = opt.follow;
+      const server: PaneServer = { name: f.server, isDefault: f.server === (d.settings.server ?? 'default') || f.server === 'default' };
+      const s = this.track(new PaneSession({ deps: d, pace, args, opt, server, tab: { tab: '', pane: f.pane, ...(f.terminal ? { terminal: f.terminal } : {}) }, shellPid: f.pid }));
+      s.follow(f);
+      return s;
     }
-    if (shellPid === undefined) throw coded('pane_start_failed', `the new tab's shell never reached its prompt; the tab ${where} stays open: close it when you have read it`, { step: 'tab', pane: tab.pane });
-    const s = new PaneSession({ deps: d, pace, args, opt, server, tab, shellPid });
-    this.sessions.add(s);
-    s.ended.then(() => this.sessions.delete(s));
+    if (opt.again) {
+      // Step 1c: it exited; the tab opens with the next `startTurn` (steps 1-3 then), never at the open.
+      const want = opt.pane.server ?? d.settings.server;
+      const server: PaneServer = { name: want ?? 'default', isDefault: want === undefined || want === 'default' };
+      return this.track(new PaneSession({ deps: d, pace, args, opt, server, again: opt.again.nativeId }));
+    }
+    const { server, tab, shellPid } = await openTab(d, pace, args.cwd, opt);
+    const where = paneWhere(server, tab.pane);
+    const s = this.track(new PaneSession({ deps: d, pace, args, opt, server, tab, shellPid }));
     if (opt.pane.start === 'now') {
       try {
         await s.launch(undefined, undefined, []);
@@ -207,9 +257,42 @@ export class PaneHarness implements HarnessAdapter {
     return s;
   }
 
+  private track(s: PaneSession): PaneSession {
+    this.sessions.add(s);
+    s.ended.then(() => this.sessions.delete(s));
+    return s;
+  }
+
   async dispose(): Promise<void> {
     await Promise.all([...this.sessions].map((s) => s.close('shutdown')));
   }
+}
+
+/** Steps 1-3: herdr answers, one new tab (journaled under `cid`, never asked again), its shell at its prompt. */
+async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOption, cid?: string): Promise<{ server: PaneServer; tab: { tab: string; pane: string; terminal?: string }; shellPid: number }> {
+  // 1. Check.
+  if (d.settings.herdr === 'off') throw coded('herdr_unavailable', 'herdr is off on this machine (observe.herdr: "off")', { reason: 'off' });
+  const want = opt.pane.server ?? d.settings.server;
+  const check = await d.herdr.check(want);
+  if (!check.ok) throw coded('herdr_unavailable', `${check.message} on this machine`, { reason: check.reason, ...(want !== undefined ? { server: want } : {}) });
+  const server = check.server;
+  // 2. Tab: one per command, never asked again (the binding allows a start again one per open, PL-9).
+  const label = (opt.pane.label || opt.instance.name).slice(0, 40);
+  opt.hooks.tab(cid);
+  const made = await d.herdr.tabCreate(server, { cwd, label });
+  if (!made.ok) throw coded('pane_start_failed', `${made.message}; a tab may have opened on this machine: close it if it is empty`, { step: 'tab' });
+  const tab = made.tab;
+  opt.hooks.tabDone({ server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}) }, cid);
+  const where = paneWhere(server, tab.pane);
+  // 3. Shell: at its prompt, nothing else in the foreground, before anything is typed.
+  const until = Date.now() + pace.shellMs;
+  for (;;) {
+    const p = await d.herdr.processInfo(server, tab.pane);
+    if (shellReady(p)) return { server, tab, shellPid: p.shellPid };
+    if (Date.now() >= until) break;
+    await sleep(pace.pollMs);
+  }
+  throw coded('pane_start_failed', `the new tab's shell never reached its prompt; the tab ${where} stays open: close it when you have read it`, { step: 'tab', pane: tab.pane });
 }
 
 function paceOf(p: Partial<PacePane> | undefined): PacePane {
@@ -227,8 +310,11 @@ interface SessionOptions {
   args: HarnessOpenArgs;
   opt: PaneOpenOption;
   server: PaneServer;
-  tab: { tab: string; pane: string; terminal?: string };
-  shellPid: number;
+  /** The tab: absent for a start again before its `startTurn` opened one. */
+  tab?: { tab: string; pane: string; terminal?: string };
+  shellPid?: number;
+  /** Step 1c: the native id a start again resumes. */
+  again?: string;
 }
 
 type Phase = 'pending' | 'launching' | 'starting' | 'ready' | 'ended';
@@ -258,8 +344,12 @@ export class PaneSession implements HarnessSession {
   private blockedCount = 0;
   private declared = '';
   private reportedModel: string | undefined;
-  /** The tab's pane id now: a move to another workspace gives it a new one (found again by its terminal id). */
+  /** The tab (absent before a start again opened one), its shell pid, its pane id now (a move gives a new one), its terminal. */
+  private tab: { tab: string; pane: string; terminal?: string } | undefined;
+  private shellPid: number | undefined;
   private paneId: string;
+  private terminal: string | undefined;
+  private server: PaneServer;
   private where: string;
   private readonly configDirs: string[];
   private readonly realCwd: string;
@@ -274,14 +364,36 @@ export class PaneSession implements HarnessSession {
   private herdrBlocked = false;
   /** When herdr first said blocked in this period (the choiceless request waits `graceMs` for a card). */
   private blockedSince: number | undefined;
+  /** Step 1c: the native id a start again resumes (`--resume`), until its `startTurn` launches it. */
+  private again: string | undefined;
+  /** Step 1c: followed again (no launch), and how. */
+  private followed: PaneFollow | undefined;
+  /** The process's owner key (`pid:<pid>:<start>`), in the cursor. */
+  private owner: string | undefined;
+  /** The cursor of the next event (observe-only §4.6): the restart point and how many events came since it. */
+  private fileKey: string | undefined;
+  private turnStart = 0;
+  private n = 0;
+  /** A follow drops every event at or below its cursor. */
+  private skipTo: { turnStart: number; n: number } | undefined;
+  /** Step 1c: the pane is asked whether it shows the process at the next move check (a follow's first; typed input found it without). */
+  private recheck = false;
+  /** Where the transcript is read from once found: its start for a first launch, its end at a start again. */
+  private readFrom: number | 'end' = 0;
 
   constructor(private readonly o: SessionOptions) {
     this.ended = new Promise((r) => (this.endedResolve = r));
     this.settledP = new Promise((r) => (this.settle = r));
     void this.ended.then(() => this.settle('failed'));
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
-    this.paneId = o.tab.pane;
-    this.where = paneWhere(o.server, o.tab.pane);
+    this.tab = o.tab;
+    this.shellPid = o.shellPid;
+    this.server = o.server;
+    this.paneId = o.tab?.pane ?? '';
+    this.terminal = o.tab?.terminal;
+    this.where = o.tab ? paneWhere(o.server, o.tab.pane) : 'a new herdr tab';
+    this.again = o.again;
+    if (o.again !== undefined) this.uuid = o.again;
     let real = o.args.cwd;
     try {
       real = realpathSync(o.args.cwd);
@@ -291,13 +403,11 @@ export class PaneSession implements HarnessSession {
     const port = o.opt.input;
     // Only once it is up (ready), and only where step 2's journal is there to record each step first.
     // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
-    const paneNow = (): InputPane | undefined => (this.phase === 'ready' && port ? herdrPane(o.deps.herdr, o.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => o.tab.terminal }) : undefined);
+    const paneNow = (): InputPane | undefined => (this.phase === 'ready' && port && this.tab ? herdrPane(o.deps.herdr, this.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => this.terminal, pid: () => this.pid, lost: () => void (this.recheck = true) }) : undefined);
     this.input = new PaneInput({
       pane: paneNow,
       step: (st) => port!.step(st),
-      emit: (events) => {
-        for (const e of events) this.track(e);
-      },
+      emit: (events) => this.signal(events),
       nativeId: () => this.uuid,
       ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
       ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
@@ -305,7 +415,7 @@ export class PaneSession implements HarnessSession {
     this.cards = new PaneCards({
       pane: () => (this.takesCards() ? paneNow() : undefined),
       key: port?.key ? (cid, key) => port.key!(cid, key) : undefined,
-      emit: (events) => this.out(events),
+      emit: (events) => this.signal(events),
       base: () => `m:${this.uuid ?? 'pane'}`,
       turn: () => (this.parser?.turnOpen ? this.parser.turnId : undefined),
       mark: () => this.parser?.toolResults,
@@ -316,9 +426,9 @@ export class PaneSession implements HarnessSession {
     });
   }
 
-  /** The pane, in `ObservePane`'s shape. */
-  pane(): { mux: 'herdr'; server: string; id: string } {
-    return { mux: 'herdr', server: this.o.server.name, id: this.paneId };
+  /** The pane, in `ObservePane`'s shape (none before a start again opened its tab). */
+  pane(): { mux: 'herdr'; server: string; id: string } | undefined {
+    return this.tab ? { mux: 'herdr', server: this.server.name, id: this.paneId } : undefined;
   }
 
   /** `started` once the terminal UI is up, `waiting` at a startup screen, `pending` before its launch (or while it starts). */
@@ -335,14 +445,30 @@ export class PaneSession implements HarnessSession {
     return this.uuid;
   }
 
+  /** Step 1c: a start again whose `startTurn` has not launched it yet. */
+  get startsAgain(): boolean {
+    return this.again !== undefined && this.phase === 'pending';
+  }
+
   async startTurn(turnId: string, inputs: InputRecord[], _run?: RunSpec): Promise<void> {
     if (this.phase === 'pending') {
+      const where = this.tab ? this.where : 'a herdr tab';
       // The first message is the terminal UI's initial prompt: text only, and some text (nothing is dropped unsaid).
       const other = inputs.flatMap((i) => i.content).find((c) => c.type !== 'text');
-      if (other) throw coded('input_unavailable', `the first message of an agent in a herdr tab is text only (this one has ${other.type === 'image' ? 'an image' : other.type === 'audio' ? 'an audio file' : other.type === 'event' ? 'an event' : `a ${other.type}`}); nothing was started in ${this.where}: send it as text, the next message starts it`);
+      if (other) throw coded('input_unavailable', `the first message of an agent in a herdr tab is text only (this one has ${other.type === 'image' ? 'an image' : other.type === 'audio' ? 'an audio file' : other.type === 'event' ? 'an event' : `a ${other.type}`}); nothing was started in ${where}: send it as text, the next message starts it`);
       const prompt = promptOf(inputs);
-      if (prompt === undefined) throw coded('input_unavailable', `the first message of an agent in a herdr tab needs text; nothing was started in ${this.where}: the next message starts it`);
-      if (Buffer.byteLength(prompt) > PANE_PROMPT_MAX) throw coded('pane_start_failed', `the first message is longer than ${PANE_PROMPT_MAX / 1024} KiB; nothing was started in ${this.where}: send a shorter one, the next message starts it`, { step: 'launch', pane: this.o.tab.pane });
+      if (prompt === undefined) throw coded('input_unavailable', `the first message of an agent in a herdr tab needs text; nothing was started in ${where}: the next message starts it`);
+      if (Buffer.byteLength(prompt) > PANE_PROMPT_MAX) throw coded('pane_start_failed', `the first message is longer than ${PANE_PROMPT_MAX / 1024} KiB; nothing was started in ${where}: send a shorter one, the next message starts it`, { step: 'launch', ...(this.tab ? { pane: this.tab.pane } : {}) });
+      if (!this.tab) {
+        // Step 1c: started again in one new tab, under this command's cid (a copy of it never asks for a second).
+        const opened = await openTab(this.o.deps, this.o.pace, this.o.args.cwd, this.o.opt, execCid.startTurn(turnId));
+        this.tab = opened.tab;
+        this.server = opened.server;
+        this.shellPid = opened.shellPid;
+        this.paneId = opened.tab.pane;
+        this.terminal = opened.tab.terminal;
+        this.where = paneWhere(opened.server, opened.tab.pane);
+      }
       await this.launch(turnId, prompt, inputs.map((i) => i.inputId));
       return;
     }
@@ -354,6 +480,7 @@ export class PaneSession implements HarnessSession {
     }
     if (this.phase !== 'ready' || !this.o.opt.input) throw coded('input_unavailable', `read only: type in ${this.where}`);
     // Step 2: typed into the pane (observe-only §5.3); the receipt is looked for after what the transcript holds now.
+    this.openTail();
     this.drain();
     await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
     this.wake?.();
@@ -368,8 +495,7 @@ export class PaneSession implements HarnessSession {
     const native = this.parser?.turnOpen ? this.parser.turnId : undefined;
     if (native === undefined || (this.input.hostOf(native) ?? native) !== turnId) return;
     // Nothing to stop on its screen: said, so a Stop that pressed nothing is not taken for one that did.
-    if (!(await this.cards.interrupt(`i:${turnId}`)))
-      this.out([{ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `Stop was not pressed: ${this.where} shows neither a running turn nor its card's menu; stop it in its terminal` } } as HarnessEvent]);
+    if (!(await this.cards.interrupt(`i:${turnId}`))) this.signal([notice(`Stop was not pressed: ${this.where} shows neither a running turn nor its card's menu; stop it in its terminal`)]);
   }
 
   /** Cards and stop here: once up, keys journaled, and a host that takes them (`InputOption.cards`: its `welcome` lists `respond`). */
@@ -400,36 +526,59 @@ export class PaneSession implements HarnessSession {
    * `pane_start_failed` (`launch`) otherwise. `turnId`: the host's turn whose input is `prompt` (its inputs `inputIds`).
    */
   async launch(turnId: string | undefined, prompt: string | undefined, inputIds: string[]): Promise<void> {
-    const { deps: d, opt, server, tab, args } = this.o;
+    const { deps: d, opt, args } = this.o;
+    const tab = this.tab!;
+    const server = this.server;
+    const shellPid = this.shellPid!;
     this.phase = 'launching';
-    const uuid = randomUUID();
+    // A start again resumes the session's native id (step 1c); a first launch mints one.
+    const resume = this.again;
+    const uuid = resume ?? randomUUID();
     const launchId = randomId('l');
     let command: PaneCommand;
     try {
-      command = claudePaneCommand(opt.instance, { uuid, run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}) }, d.env);
+      command = claudePaneCommand(opt.instance, { uuid, ...(resume !== undefined ? { resume: true } : {}), run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}) }, d.env);
     } catch (e) {
       this.phase = 'pending';
       const err = e as Error;
       throw Object.assign(err, { message: `${err.message}; nothing was started in ${this.where}: the next message tries again`, detail: { step: 'launch', pane: tab.pane } });
     }
     if (this.closing) throw coded('pane_start_failed', `the executor stopped following this session before its launch; nothing was started in ${this.where}`, { step: 'launch', pane: tab.pane });
+    for (const dir of [command.env.CLAUDE_CONFIG_DIR, ...(d.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(command.env))]) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
+    // A start again reads the transcript from where it ends now: its first new turn is this message's.
+    const from = resume !== undefined ? this.transcriptSize() : 0;
+    // The shell's start time (step 1c): with its pid, how a restarted executor knows the same process again.
+    const startSec = (d.proc ?? defaultProc)(shellPid)?.startSec;
     // The pid the launcher and then the terminal UI keep (the shell's): with the uuid, how the observe scan knows it (§5.2 step 4).
-    opt.hooks.launch({ uuid, server: server.name, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), pid: this.o.shellPid, launchId });
+    opt.hooks.launch({ uuid, server: server.name, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), pid: shellPid, ...(startSec !== undefined ? { start: startSec } : {}), ...(resume !== undefined ? { resume: true as const } : {}), launchId }, turnId !== undefined && resume !== undefined ? execCid.startTurn(turnId) : undefined);
     this.uuid = uuid;
+    this.again = undefined;
     this.command = command;
     this.launchId = launchId;
+    this.readFrom = from;
+    if (startSec !== undefined) this.owner = `pid:${shellPid}:${startSec}`;
     const fail = (why: string): never => {
       // The session ends here: the binding closes (`did not start`), its harness slot is free, and a later input is not taken as if it ran.
       this.finish();
-      throw coded('pane_start_failed', `${why}; the tab ${this.where} stays open: close it when you have read it. This session cannot start again: create a new one`, { step: 'launch', pane: tab.pane });
+      throw coded('pane_start_failed', `${why}; the tab ${this.where} stays open: close it when you have read it. ${resume !== undefined ? 'The next message tries again in a new tab' : 'This session cannot start again: create a new one'}`, { step: 'launch', pane: tab.pane });
     };
+    // The first message as a delivery (journaled before the launch line): a restarted executor that follows this process maps its turn again (step 1c).
+    if (turnId !== undefined && prompt !== undefined && opt.input) {
+      try {
+        opt.input.step({ step: 'intent', turnId, fp: fingerprint(prompt), offset: from, inputIds, nativeId: uuid });
+        opt.input.step({ step: 'entered', turnId, n: 1 });
+      } catch (e) {
+        d.launcher.cancel(launchId, 'the executor is stopping');
+        fail(e instanceof Error ? e.message : String(e));
+      }
+    }
     const outcome = new Promise<LaunchOutcome>((done) =>
       d.launcher.expect(launchId, {
         ttlMs: this.o.pace.reportMs,
         accept: (r) => {
           // Bound by explicit id (step 5): the root pane of this tab, the shell herdr reported for it.
           if (r.pane !== tab.pane) return { ok: false, reason: `the launcher runs in pane ${r.pane ?? '(none)'}, not ${tab.pane}` };
-          if (r.pid !== this.o.shellPid) return { ok: false, reason: `the launcher is pid ${r.pid}, not the shell ${this.o.shellPid} of ${tab.pane}` };
+          if (r.pid !== shellPid) return { ok: false, reason: `the launcher is pid ${r.pid}, not the shell ${shellPid} of ${tab.pane}` };
           return { ok: true, plan: { argv: command.argv, env: command.env, unset: command.unset, cwd: this.realCwd } };
         },
         done,
@@ -451,8 +600,36 @@ export class PaneSession implements HarnessSession {
       this.input.expectFirst(turnId, inputIds);
     }
     this.phase = 'starting';
-    d.log?.('info', `pane ${this.where}: ${opt.instance.name} started on session ${uuid} (pid ${report.pid})`);
-    for (const dir of [command.env.CLAUDE_CONFIG_DIR, ...(d.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(command.env))]) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
+    d.log?.('info', `pane ${this.where}: ${opt.instance.name} started on session ${uuid}${resume !== undefined ? ' again (--resume)' : ''} (pid ${report.pid})`);
+    void this.run().catch((e: unknown) => {
+      d.log?.('error', `pane ${this.where}: ${e instanceof Error ? e.stack : String(e)}`);
+      this.finish();
+    });
+  }
+
+  /**
+   * Step 1c: follow a terminal UI again (no tab, no launch): its process, its pane, the transcript
+   * from the cursor (nothing sent twice), the deliveries the journal holds (looked for, never typed
+   * again), the card and the choiceless request the cursor names.
+   */
+  follow(f: PaneFollow): void {
+    const { deps: d, opt, args } = this.o;
+    this.followed = f;
+    this.recheck = true;
+    this.uuid = f.nativeId;
+    this.pid = f.pid;
+    if (f.startSec !== undefined) this.owner = `pid:${f.pid}:${f.startSec}`;
+    this.phase = 'starting';
+    let env: Record<string, string> = {};
+    try {
+      env = claudePaneCommand(opt.instance, { uuid: f.nativeId, run: args.run, ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}) }, d.env).env;
+    } catch {}
+    for (const dir of [env.CLAUDE_CONFIG_DIR ?? opt.instance.env.CLAUDE_CONFIG_DIR, ...(d.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(env))]) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
+    const c = f.cursor && f.cursor.nativeId === f.nativeId ? f.cursor : undefined;
+    if (c?.blocked) this.blocked = { ...c.blocked };
+    if (c?.card) this.cards.restore(c.card);
+    this.readFrom = 'end';
+    d.log?.('info', `pane ${this.where}: following ${f.hand ? 'a terminal UI started by another hand' : 'its terminal UI'} on session ${f.nativeId} again (pid ${f.pid})`);
     void this.run().catch((e: unknown) => {
       d.log?.('error', `pane ${this.where}: ${e instanceof Error ? e.stack : String(e)}`);
       this.finish();
@@ -491,21 +668,74 @@ export class PaneSession implements HarnessSession {
     }
   }
 
+  /** An event with the cursor it came from (observe-only §4.6, step 1c); one at or below a follow's cursor is dropped. */
+  private out(e: HarnessEvent, cursor: { turnStart: number; n: number } = { turnStart: this.turnStart, n: this.n }): void {
+    if (this.skipTo) {
+      if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
+      this.skipTo = undefined;
+    }
+    if (this.fileKey === undefined || this.uuid === undefined) return this.track(e);
+    const prior = e.native as Record<string, unknown> | undefined;
+    const obs: ObsCursor = {
+      nativeId: this.uuid,
+      fileKey: this.fileKey,
+      turnStart: cursor.turnStart,
+      n: cursor.n,
+      ...(this.owner ? { owner: this.owner } : {}),
+      ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
+      ...(this.cards.card ? { card: this.cards.card } : {}),
+    };
+    this.track({ ...e, native: { ...(prior && typeof prior === 'object' ? prior : {}), obs } });
+  }
+
+  /** Events no line gave: between turns the restart point moves past what was read; within one it stays at the turn's start. */
+  private signal(events: HarnessEvent[]): void {
+    if (!events.length) return;
+    if (!this.parser?.turnOpen) {
+      this.turnStart = this.tail?.offset ?? this.turnStart;
+      this.n = 0;
+    }
+    for (const e of events) this.out(this.input.rewrite(e));
+  }
+
+  /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
+  private line(l: TailLine): void {
+    const parser = this.parser!;
+    if (!parser.turnOpen) {
+      this.turnStart = l.offset;
+      this.n = 0;
+    }
+    // The receipts (observe-only §5.3 step 6): the first message's turn, a typed input's turn.
+    for (const e of this.input.lineEvents(l.value, l.offset, parser.line(l.value))) {
+      if (e.body.t === 'turn.started') {
+        this.turnStart = l.offset;
+        this.n = 0;
+      }
+      this.n += 1;
+      this.out(e, { turnStart: this.turnStart, n: this.n });
+    }
+    this.reportModel();
+  }
+
   // ---- declaration ----
 
   private declaration(): ObserveDeclaration {
     const input = this.phase === 'ready' && this.o.opt.input !== undefined;
     const keys = input && this.takesCards();
     const extra = this.command?.note ? ` (${this.command.note})` : '';
+    const hand = this.followed?.hand === true;
+    const why = hand ? ` (running without agents-io's settings: model, environment)` : extra;
+    const pane = this.pane();
     return {
       input: input ? 'pane' : 'none',
       answers: keys ? 'screen' : 'none',
       interrupt: keys ? 'keys' : 'none',
       fidelity: 'transcript',
       where: this.where,
-      pane: this.pane(),
-      origin: 'pane',
-      ...(this.waiting && this.phase !== 'ready' ? { starting: true, note: `answer the screen in ${this.where} first` } : { note: input ? `messages are typed into ${this.where}${extra}` : `type in ${this.where}${extra}` }),
+      ...(pane ? { pane } : {}),
+      // Started by agents-io in its tab; one another hand started says no origin (step 1c).
+      ...(hand ? {} : { origin: 'pane' as const }),
+      ...(this.waiting && this.phase !== 'ready' ? { starting: true, note: `answer the screen in ${this.where} first` } : { note: input ? `messages are typed into ${this.where}${why}` : `type in ${this.where}${why}` }),
     };
   }
 
@@ -515,7 +745,7 @@ export class PaneSession implements HarnessSession {
     const text = JSON.stringify(observe);
     if (text === this.declared) return;
     this.declared = text;
-    this.push({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: this.uuid!, observe } });
+    this.signal([{ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: this.uuid!, observe } }]);
   }
 
   // ---- the loop ----
@@ -529,6 +759,7 @@ export class PaneSession implements HarnessSession {
   }
 
   private isAlive(): boolean {
+    if (this.followed?.gone) return false;
     return this.pid !== undefined && (this.o.deps.alive ?? alive)(this.pid);
   }
 
@@ -570,13 +801,75 @@ export class PaneSession implements HarnessSession {
     return undefined;
   }
 
+  /** The transcript's size now (0 when there is none yet). */
+  private transcriptSize(): number {
+    const p = this.transcript();
+    try {
+      return p ? statSync(p).size : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Open the transcript's tail once it exists: from its start (a first launch), from where it ended
+   * at a start again, or (a follow) from the cursor's restart point with the parser primed and every
+   * event up to the cursor dropped; a follow without a usable cursor reads on from its end.
+   */
+  private openTail(): boolean {
+    if (this.tail) return true;
+    const path = this.transcript();
+    if (!path) return false;
+    const fileKey = fileKeyOf(this.uuid!, path);
+    this.fileKey = fileKey;
+    this.parser = new ClaudeTranscriptParser({ fileKey, cwd: this.realCwd });
+    const c = this.followed?.cursor;
+    let from: number;
+    if (this.followed && c && c.nativeId === this.uuid && c.fileKey === fileKey) {
+      from = c.turnStart;
+      this.skipTo = { turnStart: c.turnStart, n: c.n };
+    } else if (this.readFrom === 'end') {
+      from = this.sizeOf(path);
+    } else from = Math.min(this.readFrom, this.sizeOf(path));
+    if (from > 0) primeClaude(this.parser, path, from);
+    // What the primed lines said of the model is not said again.
+    this.reportedModel = this.parser.modelId;
+    this.turnStart = from;
+    this.n = 0;
+    this.tail = new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log: (m) => this.o.deps.log?.('debug', `pane ${this.where}: ${m}`) }, from);
+    if (this.followed) {
+      // Deliveries an earlier process journaled: their receipts are looked for in what is read again (§5.4); a follow's replay is read at once, past it nothing is dropped.
+      const resume = this.o.opt.input?.resume;
+      if (resume?.length) this.input.resume(resume as InputState[]);
+      this.drain();
+      this.skipTo = undefined;
+    }
+    return true;
+  }
+
+  private sizeOf(path: string): number {
+    try {
+      return statSync(path).size;
+    } catch {
+      return 0;
+    }
+  }
+
   private async run(): Promise<void> {
     const { pace, deps } = this.o;
     const startedAt = Date.now();
     let lastHerdr = 0;
     let lastMove = Date.now();
+    const f = this.followed;
+    if (f) {
+      // A follow: up already when its registry names the id, or it wrote the transcript before (a /clear or a startup screen does not hold it back).
+      if (this.registry()?.ours || this.transcript() !== undefined) this.phase = 'ready';
+      if (f.hand) this.signal([notice(`following ${this.where}, where Claude Code runs on this session's conversation without agents-io's settings (model, environment); after it exits, the next message starts it again in a new tab`)]);
+      // Its pane now: by terminal, else by its process (a herdr restart that kept it).
+      await this.followMove();
+    }
     // Step 6: ready when the registry names the uuid; a startup screen waits while the process lives.
-    while (!this.closing && !this.done) {
+    while (!this.closing && !this.done && this.phase !== 'ready') {
       if (!this.isAlive()) {
         this.exitedBeforeReady();
         return this.finish();
@@ -585,7 +878,7 @@ export class PaneSession implements HarnessSession {
       let blocked = false;
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
-        blocked = (await deps.herdr.agentStatus(this.o.server, this.paneId)) === 'blocked';
+        blocked = (await deps.herdr.agentStatus(this.server, this.paneId)) === 'blocked';
       }
       if (!this.waiting && (blocked || Date.now() - startedAt >= deps.settings.startTimeoutMs)) {
         this.waiting = true;
@@ -597,31 +890,27 @@ export class PaneSession implements HarnessSession {
     }
     if (this.closing || this.done) return;
     this.phase = 'ready';
-    this.resolveBlocked();
+    // A choiceless request a follow's cursor names stays open while herdr says blocked (resolved below when it does not).
+    if (!f) this.resolveBlocked();
+    this.openTail();
     this.bound();
     this.settle('started');
-    // The transcript: read from its start (the whole conversation is this session's).
+    // The transcript: a first launch reads it from its start (the whole conversation is this session's).
     while (!this.closing && !this.done) {
-      if (!this.tail) {
-        const path = this.transcript();
-        if (path) {
-          this.tail = new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log: (m) => deps.log?.('debug', `pane ${this.where}: ${m}`) }, 0);
-          this.parser = new ClaudeTranscriptParser({ fileKey: fileKeyOf(this.uuid!, path), cwd: this.realCwd });
-        }
-      }
+      this.openTail();
       this.drain();
       const live = this.isAlive();
       if (!live) {
         this.drain();
         this.resolveBlocked();
         this.cards.drop();
-        this.out(this.parser?.end('process_exited') ?? []);
+        this.signal(this.parser?.end('process_exited') ?? []);
         this.endHostTurn();
         this.input.exited(this.where);
         break;
       }
       if (this.registry()?.status === 'idle') {
-        this.out(this.parser?.idle() ?? []);
+        this.signal(this.parser?.idle() ?? []);
         this.input.idle();
       }
       // The host's features may change with its link (cards: `welcome`): declared again when they do.
@@ -635,7 +924,7 @@ export class PaneSession implements HarnessSession {
       }
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
-        const status = await deps.herdr.agentStatus(this.o.server, this.paneId);
+        const status = await deps.herdr.agentStatus(this.server, this.paneId);
         this.herdrBlocked = status === 'blocked';
         if (status === 'blocked') {
           this.blockedSince ??= Date.now();
@@ -655,17 +944,49 @@ export class PaneSession implements HarnessSession {
   /**
    * A move (step 1b; observe-only §3.4's "pane moved" row): the tab's terminal under another pane id
    * is the same pane, declared again with its new id (`session.bound`, so placement and every
-   * client follow it). A terminal herdr does not list (gone, or herdr answered nothing) changes
-   * nothing: the process decides when the session ends.
+   * client follow it). Step 1c: a terminal under another pane id, or every terminal while a check is
+   * due (a follow's first, or typed input found the pane without the process), counts only when that
+   * pane's `process-info` shows the process (a herdr restart reuses terminal ids); a terminal herdr
+   * answers without, or under a pane without the process, is looked for by the process's pid and
+   * taken with its new terminal. herdr not answering, or the process in no pane it lists, changes
+   * nothing: the process decides when the session ends (and typed input checks the pane holds it, PL-9).
    */
   private async followMove(): Promise<void> {
-    const terminal = this.o.tab.terminal;
-    if (terminal === undefined) return;
-    const now = await this.o.deps.herdr.paneOfTerminal(this.o.server, terminal);
-    if (now === undefined || now === this.paneId) return;
-    this.o.deps.log?.('info', `pane ${this.where}: moved to ${now} (terminal ${terminal})`);
+    if (!this.tab) return;
+    const herdr = this.o.deps.herdr;
+    const recheck = this.recheck;
+    let now: string | undefined;
+    let terminal = this.terminal;
+    if (terminal !== undefined) {
+      const t = await herdr.terminalPane(this.server, terminal);
+      if (!t.answered) return;
+      now = t.pane;
+      if (now !== undefined && this.pid !== undefined && (now !== this.paneId || recheck)) {
+        const info = await herdr.processInfo(this.server, now);
+        if (!info) return;
+        // That terminal id names another process's pane now: not ours.
+        if (!holdsPid(info, this.pid)) now = undefined;
+      }
+    } else {
+      // No terminal id to go by: the pane is asked only while a check is due.
+      if (!recheck || this.pid === undefined) return;
+      const info = await herdr.processInfo(this.server, this.paneId);
+      if (!info) return;
+      if (holdsPid(info, this.pid)) return void (this.recheck = false);
+    }
+    this.recheck = false;
+    if (now === undefined && this.pid !== undefined && this.isAlive()) {
+      const byPid = await herdr.paneOfPid(this.server, this.pid);
+      if (byPid) {
+        now = byPid.pane;
+        terminal = byPid.terminal;
+      }
+    }
+    if (now === undefined || (now === this.paneId && terminal === this.terminal)) return;
+    this.o.deps.log?.('info', `pane ${this.where}: now ${now}${terminal !== undefined ? ` (terminal ${terminal})` : ''}`);
     this.paneId = now;
-    this.where = paneWhere(this.o.server, now);
+    this.terminal = terminal;
+    this.where = paneWhere(this.server, now);
     this.bound();
   }
 
@@ -677,13 +998,11 @@ export class PaneSession implements HarnessSession {
         // Rewritten under it: read again from the start with a fresh parser (ids are deterministic; what was sent is not sent twice by the host's fence).
         this.parser = new ClaudeTranscriptParser({ fileKey: fileKeyOf(this.uuid!, this.tail.path), cwd: this.realCwd });
         this.tail.reset(0);
+        this.turnStart = 0;
+        this.n = 0;
         continue;
       }
-      for (const l of r.lines) {
-        // The receipts (observe-only §5.3 step 6): the first message's turn, a typed input's turn.
-        for (const e of this.input.lineEvents(l.value, l.offset, this.parser.line(l.value))) this.track(e);
-        this.reportModel();
-      }
+      for (const l of r.lines) this.line(l);
       if (!r.lines.length) return;
     }
   }
@@ -693,12 +1012,7 @@ export class PaneSession implements HarnessSession {
     const model = this.parser?.modelId;
     if (model === undefined || model === this.reportedModel) return;
     this.reportedModel = model;
-    this.push({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.ready', nativeId: this.uuid!, model } });
-  }
-
-  /** Events no line gave (the idle signal, the exit), with the host turn's id where a native turn is a host turn. */
-  private out(events: HarnessEvent[]): void {
-    for (const e of events) this.track(this.input.rewrite(e));
+    this.out({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.ready', nativeId: this.uuid!, model } });
   }
 
   /** Push one event, noting the first message's turn: mapped (its `turn.started`), ended (its `turn.completed`). */
@@ -716,7 +1030,7 @@ export class PaneSession implements HarnessSession {
     const h = this.hostTurn;
     if (!h || h.done || h.mapped !== undefined) return;
     h.done = true;
-    this.push({ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'ambiguous', error: { code: 'process_exited', retryable: false, message: `the agent in ${this.where} exited before it took the message` } } });
+    this.signal([{ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'ambiguous', error: { code: 'process_exited', retryable: false, message: `the agent in ${this.where} exited before it took the message` } } }]);
   }
 
   /** Gone before it was ready: `pane_start_failed exited`, on the host's turn when there is one. */
@@ -726,7 +1040,7 @@ export class PaneSession implements HarnessSession {
     const h = this.hostTurn;
     if (h && !h.done) {
       h.done = true;
-      this.push({ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'failed', error: { code: 'pane_start_failed', retryable: false, message } } });
+      this.signal([{ ts: Date.now(), turnId: h.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: h.turnId, status: 'failed', error: { code: 'pane_start_failed', retryable: false, message } } }]);
     }
   }
 
@@ -734,22 +1048,29 @@ export class PaneSession implements HarnessSession {
     if (this.blocked) return;
     const turnId = this.hostTurn && !this.hostTurn.done ? this.hostTurn.turnId : (this.input.hostOf(this.parser?.turnId) ?? this.parser?.turnId);
     this.blockedCount += 1;
-    const requestId = `b:${this.uuid}:${this.blockedCount}`;
+    const requestId = `b:${this.uuid}:${this.launchId ?? this.owner ?? 'f'}:${this.blockedCount}`;
     this.blocked = { requestId, ...(turnId ? { turnId } : {}) };
-    this.push({
-      ts: Date.now(),
-      ...(turnId ? { turnId } : {}),
-      level: 'primary',
-      audience: 'status',
-      durability: 'durable',
-      body: { t: 'request.opened', requestId, kind: 'question', title, risk: {}, questions: [{ id: 'blocked', text }], allowedDecisions: [], allowAlways: false, defaultDeny: false },
-    } as HarnessEvent);
+    this.signal([
+      {
+        ts: Date.now(),
+        ...(turnId ? { turnId } : {}),
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'request.opened', requestId, kind: 'question', title, risk: {}, questions: [{ id: 'blocked', text }], allowedDecisions: [], allowAlways: false, defaultDeny: false },
+      } as HarnessEvent,
+    ]);
   }
 
   private resolveBlocked(): void {
     const b = this.blocked;
     if (!b) return;
     this.blocked = undefined;
-    this.push({ ts: Date.now(), ...(b.turnId ? { turnId: b.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness' } } } as HarnessEvent);
+    this.signal([{ ts: Date.now(), ...(b.turnId ? { turnId: b.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness' } } } as HarnessEvent]);
   }
 }
+
+const notice = (message: string): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message } });
+
+/** `ps` of one pid. */
+const defaultProc = procStat;

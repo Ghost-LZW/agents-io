@@ -34,6 +34,8 @@ export interface FakeHerdrState {
   busy: number;
   /** The shell pid it reports (default this process: the in-process launcher reports `process.pid`). */
   shellPid: number;
+  /** A pane's own `process-info` (another shell, a process a person started in the foreground); others report `shellPid`. */
+  paneProc?: Record<string, { shell: number; fg?: number }>;
   /** Panes herdr reports `blocked` (a startup screen, a menu). */
   blocked: Set<string>;
   tabs: { server: string; cwd: string; label: string; pane: string }[];
@@ -120,6 +122,8 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         return ok({ id: '1', result: { tab: { tab_id: `w1:t${n}` }, root_pane: { pane_id: pane, terminal_id: `term-${n}` } } });
       }
       case 'pane process-info': {
+        const own = state.paneProc?.[args[args.indexOf('--pane') + 1]!];
+        if (own) return ok({ id: '1', result: { process_info: { shell_pid: own.shell, foreground_process_group_id: own.fg ?? own.shell, foreground_processes: own.fg ? [{ pid: own.fg }] : [] } } });
         const busy = state.busy > 0;
         if (busy) state.busy -= 1;
         return ok({ id: '1', result: { process_info: { shell_pid: state.shellPid, foreground_process_group_id: busy ? 999_999 : state.shellPid, foreground_processes: busy ? [{ pid: 999_999 }] : [] } } });

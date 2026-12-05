@@ -1495,6 +1495,8 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
+      // Feature `session.pane` (session-placement §5.6 step 1c): pane sessions follow their terminal UIs again (after the modules: their executors').
+      gw.reopenPaneSessions();
       // Schedules fire once what they send through runs: the channels, and the modules that send a
       // client's schedule as that client (SC-1: a firing that found none would be over, failed).
       gw.schedules.start();
@@ -4778,6 +4780,29 @@ ${a.summary}` }],
         this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
       }
       if (restore) await this.restoreQueued(key);
+    }
+  }
+
+  /**
+   * Feature `session.pane` (docs/design/session-placement §5.6 step 1c): a pane-hosted session's
+   * terminal UI outlives the daemon, and its machine's executor follows it again (the local one
+   * restarts with the daemon); each such session's lane is opened at start, so what happens in its
+   * tab reaches the session (and every client's view of it) without waiting for a new input. One
+   * whose terminal UI exited opens with no tab: its next input starts it again (`--resume`, a new tab).
+   * Only sessions created in a tab on a machine's executor that ran there (a native id), not archived.
+   */
+  private reopenPaneSessions(): void {
+    for (const key of this.hub.log.sessions()) {
+      if (key.startsWith('run:')) continue;
+      const place = this.placeRecord(key);
+      if (!place?.pane || !parsePlacedInstance(place.instance) || this.index.archivedAt(key) !== undefined) continue;
+      if (this.nativeIdOf(key, place.instance) === undefined) continue;
+      void this.lane(key)
+        .open()
+        .then(
+          () => this.log('info', `${key}: reopened to follow its agent in a herdr tab`),
+          (e: unknown) => this.log('warn', `${key}: could not reopen its pane session: ${(e as Error).message}`),
+        );
     }
   }
 

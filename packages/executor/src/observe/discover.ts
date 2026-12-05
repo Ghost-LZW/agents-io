@@ -52,6 +52,23 @@ export function runPs(uid: number): string {
   });
 }
 
+/**
+ * One process's start time (epoch seconds, UTC as `ps` gives it under `TZ=UTC`) and command line
+ * (session-placement §5.6 step 1c: a pane's process is followed again only when its pid and start
+ * match the journal's); undefined when it is not there or `ps` did not answer.
+ */
+export function procStat(pid: number): { startSec: number; command: string } | undefined {
+  let out: string;
+  try {
+    out = execFileSync('ps', ['-ww', '-o', 'lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC', PATH: process.env.PATH ?? '/usr/bin:/bin' }, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return undefined;
+  }
+  const m = /^\s*(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s(.*)$/m.exec(out);
+  const startSec = m ? parseUtcStart(m[1]!) : undefined;
+  return m && startSec !== undefined ? { startSec, command: m[2]!.trim() } : undefined;
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const LSTART = /^\s*(\w{3})\s+(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})\s*$/;
 
@@ -217,7 +234,8 @@ export interface ClaudeRegistry {
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 
-function procStartOf(v: unknown): number | undefined {
+/** A registry file's `procStart` in epoch seconds: `ps lstart` text (UTC), or a number in seconds or milliseconds. */
+export function procStartOf(v: unknown): number | undefined {
   if (typeof v === 'string') return parseUtcStart(v);
   if (typeof v === 'number' && Number.isFinite(v)) return v > 1e12 ? Math.floor(v / 1000) : v;
   return undefined;
@@ -301,6 +319,23 @@ export interface DiscoverOptions {
   input?: 'pane' | 'none';
 }
 
+/**
+ * A live process that holds a native id (session-placement §5.6 step 1c, the held check before a
+ * pane's start again): by its live registry file or its argv (`--resume X`, `--session-id X`),
+ * listed or not, with a terminal or without one (a headless `claude -p --resume X`); in a herdr pane
+ * when herdr answered for it (`herdr`). Not seen: a process whose registry file is stale (or
+ * missing) and whose argv names no id (PL-7 says so).
+ */
+export interface HeldBy {
+  owner: string;
+  pid: number;
+  startSec: number;
+  /** It runs under an agents-io process (a driven binding of some host session). */
+  agentsIo: boolean;
+  where: Where;
+  herdr?: HerdrMatch;
+}
+
 export const refOf = (owner: string): string => `d_${base32(createHash('sha256').update(owner).digest()).slice(0, 10)}`;
 
 /** 8 base32 characters of a hash of the native id and the transcript's file name (§4.7). */
@@ -336,6 +371,13 @@ export class Discovery {
   private last: { at: number; list: ObservedLocal[] } | undefined;
   /** Terminal agents the last scan left out because their cwd is outside `cwdRoots`. */
   outside = 0;
+  /** The last scan's holders of each `kind:nativeId` (step 1c's held check), listed or not. */
+  private holders = new Map<string, HeldBy[]>();
+
+  /** Who holds `kind:nativeId` as of the last scan (none: an empty list). */
+  heldBy(kind: string, nativeId: string): HeldBy[] {
+    return this.holders.get(`${kind}:${nativeId}`) ?? [];
+  }
 
   constructor(private readonly o: DiscoverOptions = {}) {
     this.home = o.home ?? homedir();
@@ -447,6 +489,25 @@ export class Discovery {
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
       meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
+    const holders = new Map<string, HeldBy[]>();
+    for (const p of procs) {
+      const m = meta.get(p.owner)!;
+      const held: HeldBy = { owner: p.owner, pid: m.row.pid, startSec: p.startSec, agentsIo: p.agentsIo === true, where: m.where, ...(m.herdr ? { herdr: m.herdr } : {}) };
+      for (const id of new Set([p.explicitId, p.argvId].filter((i): i is string => i !== undefined))) holders.set(`${p.kind}:${id}`, [...(holders.get(`${p.kind}:${id}`) ?? []), held]);
+    }
+    // Processes without a terminal (a headless `claude -p --resume X`: a script, the SDK, a driven binding) hold
+    // their ids too, by their argv or a live registry file (PL-7): never listed, but a start again counts them.
+    for (const row of rows) {
+      if (row.tty !== null || harnessOf(row.command) === undefined) continue;
+      const anc = ancestry(row, byPid);
+      if (anc.parentSame) continue;
+      const kind = harnessOf(row.command)!;
+      const found = this.registry(row.pid, row.startSec);
+      const ids = new Set([argvSessionId(row.command), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
+      const held: HeldBy = { owner: `pid:${row.pid}:${row.startSec}`, pid: row.pid, startSec: row.startSec, agentsIo: anc.agentsIo, where: anc.where };
+      for (const id of ids) holders.set(`${kind}:${id}`, [...(holders.get(`${kind}:${id}`) ?? []), held]);
+    }
+    this.holders = holders;
     const bindings = this.binder.round(procs, this.files(meta), this.o.excluded?.() ?? [], this.o.launched?.() ?? []);
     const list: ObservedLocal[] = [];
     for (const p of procs) {
