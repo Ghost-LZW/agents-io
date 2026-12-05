@@ -42,6 +42,9 @@ func (x *app) worker(ctx context.Context) {
 			return
 		}
 		x.schedule(ctx)
+		if x.failMarksDue.Swap(false) {
+			x.markFailedLeft(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return

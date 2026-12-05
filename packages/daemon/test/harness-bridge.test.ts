@@ -131,7 +131,9 @@ describe('a bridge harness: its declarations', () => {
     const w = await start(tmp(), { ok: bridge(join(dir, 'ok2.jsonl')), later: bridge(later, { TOKEN: 'env:AIO_TEST_UNSET_BRIDGE_TOKEN' }) });
     expect(w.gw.harness('ok').displayName).toBeUndefined();
     expect(calls(later)).toEqual([]);
-  });
+    // Six bridge programs (Node children loading TypeScript) and as many daemon starts in a row: about two seconds
+    // here, more than vitest's default 5 s on a busy shared CI runner.
+  }, 30_000);
 
   it('what its program says it can do, probed at start, is what a session of it can do before its own lane probed: a steer it cannot do is queued, an interrupt answered unsupported #CL-1', async () => {
     const dir = tmp();
