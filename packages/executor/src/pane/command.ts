@@ -1,4 +1,4 @@
-import { defaultProfile, isEffort, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import { defaultProfile, isEffort, layerResolvedSettings, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import type { RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
@@ -60,6 +60,8 @@ export interface PaneCommandArgs {
    */
   modelEnv?: Readonly<Record<string, string>>;
   modelUnset?: readonly string[];
+  /** A resolved model's command-line settings (its `--settings` file, PL-8), layered with the instance's by `layerResolvedSettings`. */
+  modelLaunchArgs?: readonly string[];
   instructions?: string;
   disallowedTools?: readonly string[];
   isolatedPosture?: boolean;
@@ -69,6 +71,13 @@ export interface PaneCommandArgs {
 const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
 
 /** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
+/** The terminal UI's `--settings`: the instance's, with a resolved model's file layered over it (`layerResolvedSettings`); a refusal throws `model_unavailable`. */
+function settingsArg(own: string | Record<string, unknown> | undefined, modelLaunchArgs: readonly string[] | undefined): string[] {
+  const l = layerResolvedSettings(own as never, modelLaunchArgs);
+  if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch' });
+  return l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)];
+}
+
 export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
   const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string; settings?: string | Record<string, unknown>; settingSources?: string[]; plugins?: string[]; additionalDirectories?: string[] };
   const env: Record<string, string> = {};
@@ -97,7 +106,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   const layered = isolated
     ? []
     : [
-        ...(launch.settings !== undefined ? ['--settings', typeof launch.settings === 'string' ? launch.settings : JSON.stringify(launch.settings)] : []),
+        ...settingsArg(launch.settings, a.modelLaunchArgs),
         ...(launch.settingSources ? ['--setting-sources', launch.settingSources.join(',')] : []),
         ...(launch.plugins ?? []).flatMap((p) => ['--plugin-dir', p]),
         ...dirs.flatMap((d) => ['--add-dir', d]),

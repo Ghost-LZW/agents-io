@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 
@@ -115,9 +117,20 @@ export function checkCatalog(raw: unknown, source = 'catalog'): ModelSourceResul
   return { ok: true, value: raw as CatalogEntry[] };
 }
 
-/** A resolve command's output, checked; the field it got wrong is named (never its value). */
+/**
+ * A resolve command's output, checked; the field it got wrong is named (never its value). A resolver
+ * may answer a model that does not run here as `{"error": {"code": "unknown" | "unavailable", "why"}}`
+ * (exit 0): `model_unknown` / `model_unavailable` with `detail.why`.
+ */
 export function checkResolved(raw: unknown, source = 'catalog'): ModelSourceResult<ResolvedModel> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return invalid('(top)', 'settings that are not an object', source);
+  const refusal = (raw as { error?: unknown }).error;
+  if (refusal !== undefined && (raw as { harness?: unknown }).harness === undefined) {
+    const r = refusal as { code?: unknown; why?: unknown };
+    if (typeof r !== 'object' || r === null || (r.code !== 'unknown' && r.code !== 'unavailable')) return invalid('error.code', 'a refusal without a known code', source);
+    const why = typeof r.why === 'string' ? redactLine(r.why).slice(0, 300) : undefined;
+    return { ok: false, error: { code: r.code === 'unknown' ? 'model_unknown' : 'model_unavailable', message: `the model resolver says the model ${r.code === 'unknown' ? 'is not known here' : 'cannot run here now'}${why ? `: ${why}` : ''}`, detail: { source, ...(why ? { why } : {}) } } };
+  }
   if (!Value.Check(ResolvedModel, raw)) return invalid(firstField(ResolvedModel, raw), 'a wrong field', source);
   return { ok: true, value: raw as ResolvedModel };
 }
@@ -145,7 +158,11 @@ export function resolvedView(name: string, r: ResolvedModel, extra: { model?: st
  * and the rule matches that dotted key: segment by segment, `*` matching any one segment, and
  * every key under it when `key` ends with `.`. `to`: `model` becomes `RunSpec.model`, `effort`
  * `RunSpec.effort` (the run's own effort wins), `launch` stays an argument of the harness's command
- * line (`HarnessOpenArgs.launchArgs`; its value may not be an inline table or array). Anything not
+ * line (`HarnessOpenArgs.launchArgs`; its value may not be an inline table or array); `settings` a
+ * settings file the harness reads (Claude Code's `--settings`, as a catalog writes it so that its
+ * routing wins over the person's own settings): an existing absolute path to a JSON object that holds
+ * nothing but `env`, every key one a resolver may set (`modelEnvKeyAllowed`), never inline JSON,
+ * permissions, hooks or a key helper; it stays a command-line argument. Anything not
  * listed is refused `model_source_invalid`, naming it: a resolver chooses a model, never
  * permissions, tools, MCP, hooks or a system prompt.
  */
@@ -153,7 +170,7 @@ export const ModelArgRule = Type.Object(
   {
     flag: Type.String({ pattern: '^-{1,2}[A-Za-z][A-Za-z0-9-]*$' }),
     key: Type.Optional(Type.String({ minLength: 1 })),
-    to: Type.Union([Type.Literal('model'), Type.Literal('effort'), Type.Literal('launch')]),
+    to: Type.Union([Type.Literal('model'), Type.Literal('effort'), Type.Literal('launch'), Type.Literal('settings')]),
   },
   { additionalProperties: false },
 );
@@ -273,6 +290,12 @@ export function applyModelArgs(rules: readonly ModelArgRule[], args: readonly st
       if (!rule) return no(`${flag} ${key}`, 'which this harness does not take from a resolver');
     } else rule = mine[0]!;
     const what = key !== undefined ? `${flag} ${key}` : flag;
+    if (rule.to === 'settings') {
+      const bad = settingsFileRefused(v);
+      if (bad) return no(what, bad);
+      out.launchArgs.push(flag, v);
+      continue;
+    }
     if (secretLooking(v, key)) return no(what, 'with a value that looks like a secret (put it in env)');
     if (rule.to === 'launch' && /^[{[]/.test(v.trim())) return no(what, 'with an inline table or array (set each key on its own)');
     if (rule.to === 'model') out.model = unquote(v.trim());
@@ -280,6 +303,33 @@ export function applyModelArgs(rules: readonly ModelArgRule[], args: readonly st
     else out.launchArgs.push(flag, value);
   }
   return { ok: true, value: out };
+}
+
+/**
+ * Why a settings file a resolver names is refused (`ModelArgRule.to: "settings"`), or undefined: it
+ * must be an existing absolute path to a JSON object of at most 64 KiB holding only `env`, whose keys
+ * a resolver may set and whose values are strings. Its values are never read out or shown.
+ */
+function settingsFileRefused(path: string): string | undefined {
+  if (!isAbsolute(path) || /^[{[]/.test(path.trim())) return 'with a value that is not a settings file\'s absolute path';
+  let raw: unknown;
+  try {
+    if (statSync(path).size > 64 * 1024) return 'with a settings file over 64 KiB';
+    raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  } catch {
+    return 'with a settings file that cannot be read as JSON';
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return 'with a settings file that is not an object';
+  const keys = Object.keys(raw);
+  if (keys.some((k) => k !== 'env')) return 'with a settings file that sets more than env (permissions, hooks, a key helper are never a resolver\'s)';
+  const env = (raw as { env?: unknown }).env;
+  if (env === undefined) return undefined;
+  if (typeof env !== 'object' || env === null || Array.isArray(env)) return 'with a settings file whose env is not an object';
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string') return 'with a settings file whose env has a value that is not a string';
+    if (!modelEnvKeyAllowed(k)) return `with a settings file that sets ${shownName(k)}, which a resolver may not change`;
+  }
+  return undefined;
 }
 
 /**

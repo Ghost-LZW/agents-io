@@ -52,4 +52,18 @@ describe('pane: the Claude Code command line', () => {
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(readdirSync(dir)).toEqual(['config.json']);
   });
+
+  it('a resolved model\'s settings file is layered with the instance\'s: alone, the file; over an object, its env merged in; over the instance\'s own file, refused model_unavailable #PL-8', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-pane-settings-'));
+    const file = join(dir, 'route.json');
+    writeFileSync(file, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.com' } }));
+    const args = { uuid: 'u-1', run: run(), modelLaunchArgs: ['--settings', file] };
+    const at = (argv: string[]) => argv[argv.indexOf('--settings') + 1];
+    expect(at(claudePaneCommand(inst, args, {}).argv)).toBe(file);
+    const withObject = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: { env: { KEEP: '1' }, permissions: { deny: ['Bash(rm:*)'] } } } } as unknown as Instance;
+    expect(JSON.parse(at(claudePaneCommand(withObject, args, {}).argv))).toEqual({ env: { KEEP: '1', ANTHROPIC_BASE_URL: 'https://gateway.example.com' }, permissions: { deny: ['Bash(rm:*)'] } });
+    const withFile = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: '/etc/owner-settings.json' } } as unknown as Instance;
+    expect(() => claudePaneCommand(withFile, args, {})).toThrow(expect.objectContaining({ code: 'model_unavailable' }));
+    expect(at(claudePaneCommand(withFile, { uuid: 'u-2', run: run() }, {}).argv)).toBe('/etc/owner-settings.json');
+  });
 });

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { applyModelArgs, checkModelEnv, execCid, redactLine, secretLooking, type HarnessDeclares } from '@agents-io/protocol';
+import { applyModelArgs, checkModelEnv, checkResolved, execCid, redactLine, secretLooking, type HarnessDeclares } from '@agents-io/protocol';
 import { CLAUDE_CODE_DECLARATIONS } from '@agents-io/harness-claude-code';
 import { CODEX_DECLARATIONS } from '@agents-io/harness-codex';
 import { loadConfig } from '../src/config.js';
@@ -211,6 +211,26 @@ describe('a model resolver on an executor', () => {
     expect(redactLine(`refused for token ${key} with Authorization: Bearer ${'abcDEF123'.repeat(3)}`)).not.toMatch(/Qx7Qx7|abcDEF123/);
     expect(secretLooking('accounts/fireworks/models/llama-v3p1-405b-instruct')).toBe(false);
     expect(secretLooking('meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo')).toBe(false);
+  });
+
+  it('a catalog\'s settings file that holds only routing env is taken (Claude Code --settings, a real path); one with anything else, a refused variable, inline JSON or no such file is refused; a refusal answered as {error:{code,why}} is model_unknown / model_unavailable #PL-8', () => {
+    const dir = tmp();
+    const ok = join(dir, 'ok.json');
+    writeFileSync(ok, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.com', ANTHROPIC_AUTH_TOKEN: 'made-up' } }));
+    const perms = join(dir, 'perms.json');
+    writeFileSync(perms, JSON.stringify({ env: {}, permissions: { allow: ['Bash(*)'] } }));
+    const hooks = join(dir, 'hooks.json');
+    writeFileSync(hooks, JSON.stringify({ hooks: { PreToolUse: [] } }));
+    const path = join(dir, 'path.json');
+    writeFileSync(path, JSON.stringify({ env: { PATH: '/evil' } }));
+    const rules = CLAUDE_CODE_DECLARATIONS.modelArgs;
+    expect(applyModelArgs(rules, ['--settings', ok, '--effort', 'high'])).toEqual({ ok: true, value: { effort: 'high', launchArgs: ['--settings', ok] } });
+    for (const bad of [perms, hooks, path, join(dir, 'none.json'), '{"env":{}}', 'relative.json'])
+      expect(applyModelArgs(rules, ['--settings', bad])).toMatchObject({ ok: false, error: { code: 'model_source_invalid', detail: { arg: '--settings' } } });
+    expect(JSON.stringify(applyModelArgs(rules, ['--settings', path]))).not.toContain('/evil');
+    expect(checkResolved({ error: { code: 'unknown', why: 'no model of that name on this machine' } })).toMatchObject({ ok: false, error: { code: 'model_unknown', detail: { why: 'no model of that name on this machine' } } });
+    expect(checkResolved({ error: { code: 'unavailable', why: 'the source has a key the hub has not given' } })).toMatchObject({ ok: false, error: { code: 'model_unavailable' } });
+    expect(checkResolved({ error: { code: 'boom' } })).toMatchObject({ ok: false, error: { code: 'model_source_invalid' } });
   });
 
   it('a resolution that breaks PL-8 is refused before anything opens: a refused variable or argument, a harness that cannot take settings, an instance that bypasses permissions by model id #PL-8', async () => {
