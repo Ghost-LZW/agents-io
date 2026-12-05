@@ -67,7 +67,8 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(card).toMatchObject({
       kind: 'tool_approval',
       title: 'Claude Code asks in herdr w1:p1: Do you want to proceed?',
-      inputPreview: "Bash command\nls -la src\nList the source files\nOnly in its terminal:\n2. Yes, and don't ask again for ls commands in /work (Claude Code keeps this rule in its settings beyond this session)",
+      inputPreview: 'Bash command\nls -la src\nList the source files',
+      heldOptions: [{ label: "Yes, and don't ask again for ls commands in /work", why: 'kept_beyond_session' }],
       allowedDecisions: ['allow_once', 'deny'],
       allowAlways: false,
       defaultDeny: false,
@@ -82,7 +83,8 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     const qc = cardBody('m:k:4', q, 'w');
     expect(qc).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'], allowAlways: false });
     expect(qc.questions![0]!.options!.map((o) => o.label)).toEqual(['Red', 'Blue']);
-    expect(qc.inputPreview).toContain("3. Type something. (it opens Claude Code's own text field)");
+    expect(qc.heldOptions).toEqual([{ label: 'Type something.', why: 'free_text' }]);
+    expect(qc.inputPreview ?? '').not.toContain('Type something.');
     expect(optionOf(q, { kind: 'answer', answers: { menu: 'blue' } })).toBe(2);
     expect(optionOf(q, { kind: 'answer', answers: { menu: '2' } })).toBe(2);
     expect(() => optionOf(q, { kind: 'answer', answers: { menu: '3' } })).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));

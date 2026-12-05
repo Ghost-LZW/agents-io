@@ -166,7 +166,8 @@ describe('an adopted terminal agent in a herdr pane: menus as cards and Stop (ob
     const card = await m.host.waitFor(() => cards(m.host.evs(B))[0]);
     // Its "don't ask again" (a rule Claude Code keeps beyond the session) is named, never offered.
     expect(card).toMatchObject({ kind: 'tool_approval', allowedDecisions: ['allow_once', 'deny'], allowAlways: false, inputPreview: expect.stringContaining('ls -la src') });
-    expect(card.inputPreview).toContain('Only in its terminal');
+    expect(card.inputPreview).not.toContain('Only in its terminal');
+    expect((card as { heldOptions?: unknown }).heldOptions).toEqual([{ label: expect.stringContaining("don't ask again"), why: 'kept_beyond_session' }]);
     const ev = m.host.evs(B).find((e) => e.e.body.t === 'request.opened' && (e.e.body as Opened).requestId === card.requestId)!;
     expect(ev.e.turnId).toBe(turnId);
     // A choiceless request herdr's blocked opened first is resolved before the card.

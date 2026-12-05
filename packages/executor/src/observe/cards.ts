@@ -83,6 +83,9 @@ const ORDER: MenuRole[] = ['allow_once', 'allow_session', 'deny'];
 const RESTORE_WAIT_MS = 10_000;
 
 /** Why an option is left to the terminal, as the card says it. */
+/** `request.opened.heldOptions[].why`: the code a display words for an option only the terminal takes. */
+const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permission_mode'> = { persists: 'kept_beyond_session', free_text: 'free_text', mode: 'permission_mode' };
+
 const HELD_NOTE: Record<MenuHeld, string> = {
   persists: 'Claude Code keeps this rule in its settings beyond this session',
   free_text: "it opens Claude Code's own text field",
@@ -94,8 +97,9 @@ export function cardBody(requestId: string, menu: ClaudeMenu, where: string): Ex
   const permission = menu.kind === 'permission';
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
-  const held = menu.options.filter((o) => o.held).map((o) => `${o.n}. ${o.label} (${HELD_NOTE[o.held!]})`);
-  const about = [menu.header, menu.preview, held.length ? `Only in its terminal:\n${held.join('\n')}` : undefined]
+  // Options only the terminal takes go as data (`heldOptions`, a display words `why`), not as text in the preview.
+  const held = menu.options.filter((o) => o.held).map((o) => ({ label: o.label.slice(0, 200), why: HELD_WHY[o.held!] }));
+  const about = [menu.header, menu.preview]
     .filter((x): x is string => !!x)
     .join('\n')
     .slice(0, 4000);
@@ -109,6 +113,7 @@ export function cardBody(requestId: string, menu: ClaudeMenu, where: string): Ex
     title: `Claude Code asks in ${where}: ${menu.title}`.slice(0, 500),
     risk: permission && menu.target === 'file' ? { writes: true } : {},
     ...(about ? { inputPreview: about } : {}),
+    ...(held.length ? { heldOptions: held } : {}),
     questions: [
       {
         id: 'menu',
