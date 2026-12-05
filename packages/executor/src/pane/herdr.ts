@@ -233,7 +233,8 @@ export class PaneHerdr {
    * its API envelope `{type: "pane_read", read: {text}}`: both are read.
    */
   async read(server: PaneServer, pane: string, lines = 40): Promise<string | undefined> {
-    const r = await this.run(server, ['pane', 'read', pane, '--source', 'visible', '--lines', String(lines)], this.readMs);
+    // With colours: Claude Code draws its suggested prompt dim in the empty box (`readClaudeScreen` tells it from typing).
+    const r = await this.run(server, ['pane', 'read', pane, '--source', 'visible', '--lines', String(lines), '--ansi'], this.readMs);
     if (!r.ok) return undefined;
     const v = resultOf(r.stdout);
     const read = (v?.read && typeof v.read === 'object' ? v.read : v) as Json | undefined;

@@ -96,4 +96,15 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(() => optionOf(m, { kind: 'allow_session' })).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));
     expect(optionOf(readClaudeMenu(menuScreen('edit'))!, { kind: 'allow_session' })).toBe(2);
   });
+
+  it('with colours (pane read --ansi, as Claude Code 2.1 draws it): its dim suggested prompt in the empty box is no typing; plain text there is #OV-4', () => {
+    const rule = '\x1b[2m' + '─'.repeat(60) + '\x1b[0m';
+    const footer = '  ⏸ manual mode on · ? for shortcuts';
+    const suggested = ['', rule, '❯\u00a0\x1b[0m\x1b[2mcat when.txt\x1b[0m', rule, footer].join('\n');
+    expect(readClaudeScreen(suggested)).toEqual({ kind: 'idle', box: '', suggestion: 'cat when.txt' });
+    const typed = ['', rule, '❯\u00a0\x1b[0mwhat can you do', rule, footer].join('\n');
+    expect(readClaudeScreen(typed)).toEqual({ kind: 'idle', box: 'what can you do' });
+    const empty = ['', rule, '❯\u00a0\x1b[0m', rule, footer].join('\n');
+    expect(readClaudeScreen(empty)).toEqual({ kind: 'idle', box: '' });
+  });
 });

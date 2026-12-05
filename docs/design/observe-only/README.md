@@ -1298,7 +1298,10 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
    display was typed into a tab agents-io had opened, its receipt matched and the answer came back. herdr reports
    `agent_status: "unknown"` for a moment around a turn's end: that is no hint, so the screen alone decides then
    (before, it was refused `agent_blocked` and typed on the retry at the next idle, which a display saw as a failed
-   turn first).
+   turn first). After a turn Claude Code 2.1 draws a suggested next prompt dim in the empty box
+   (`❯ ESC[2mcat when.txt ESC[0m`), which plain text cannot tell from a person's typing: input read it as "someone is
+   typing" and held every next message. The pane is read with `--ansi` now, and text drawn dim in the box is a
+   suggestion (an empty box); plain text there is still typing.
 
 5. **Menus as cards and interrupt.** `observe/screen.ts`, the `respond` command on the wire and in
    `HostRuntime`/`RemoteSession`, stepwise keys, card reload by fingerprint, Esc interrupt, the
