@@ -972,7 +972,12 @@ export class HostService implements HostFrames {
  * (docs/HOSTS.md §4.23): the client frame `sessions.past` lists earlier sessions, hosted and this machine's harnesses' own. `session.archive`
  * (PL-11; docs/HOSTS.md §4.25): the client frame `session.archive` puts a session away or back, `sessions` takes `archived` and leaves
  * archived ones out by default, `SessionInfo.archivedAt`, and `session.archived` in the log. `session.close` (PL-9; docs/HOSTS.md
- * §4.26): the client frame `session.close`, `session.archive.close`, `KernelContext.sessions.close`, and `session.closing` in the log. These are the
+ * §4.26): the client frame `session.close`, `session.archive.close`, `KernelContext.sessions.close`, and `session.closing` in the log. `sessions.where`
+ * (SI-1; docs/HOSTS.md §4.29): every `sessions` entry carries `placement` with its machine and hosting, and every
+ * `sessions.past` entry carries `machine` and `hosting`, so a display groups by computer and badges rows without a second
+ * request; `SessionInfo.createdAt` / `.lastAt`, `Placement.harness.version` and `.tab`, and `PastSession.version` /
+ * `.model` / `.effort`. `session.running` (SI-7; docs/HOSTS.md §4.29): `Placement.running` and `PastSession.running` say
+ * whether a harness process holds the session now, left out where that cannot be told. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -1022,6 +1027,8 @@ export const FEATURES = [
   'sessions.past',
   'session.archive',
   'session.close',
+  'sessions.where',
+  'session.running',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

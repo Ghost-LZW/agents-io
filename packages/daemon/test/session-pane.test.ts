@@ -257,7 +257,7 @@ describe('session.pane: who types into a pane-hosted session from a client', () 
 });
 
 describe('session.pane step 1b: placement, the default, the grant, local, chat', () => {
-  it('placement says hosting and the pane; aio sessions shows "· pane herdr w1:p3", /status "in herdr w1:p3 (started by agents-io)"; a headless one says headless #PL-9', async () => {
+  it('placement says hosting and the pane; aio sessions shows "· pane herdr w1:p3", /status "in herdr w1:p3 (started by agents-io)"; a headless one says headless; running follows the tab\'s agent #PL-9 #SI-7', async () => {
     const box = boxA();
     const w = await daemon({ raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
     const c = await w.client();
@@ -265,6 +265,8 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     await until(() => w.gw.hub.log.read(a.sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
     const p = w.gw.sessions().find((s) => s.sessionKey === a.sessionKey)!.placement!;
     expect(p).toMatchObject({ machine: 'box-a', hosting: 'pane', pane: PANE, observed: false });
+    // Feature `session.running` (SI-7): the lane that drives the tab holds its harness.
+    expect(p.running).toBe(true);
     expect(placementColumn(p)).toBe('box-a:~/src/app claude-code claude-fast-1 · pane herdr w1:p3');
     expect(whereLine(p)).toMatch(/^Where: box-a ~\/src\/app · claude-code \(claude\).* · in herdr w1:p3 \(started by agents-io\)$/);
     const listed = await cli(['sessions', '--socket', w.config.socketPath]);
@@ -278,6 +280,8 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     // Its terminal UI exited (the binding ended by itself): the pane it had is no longer said; herdr may give its id to another tab.
     box.fake.sessions.find((s) => s.args.sessionKey === a.sessionKey)!.queue.close();
     await until(() => w.gw.placement(a.sessionKey)!.pane === undefined);
+    // SI-7: its agent exited, so no process holds it; the pane column already says so, so no second "(not running)".
+    expect(w.gw.placement(a.sessionKey)!.running).toBe(false);
     expect(placementColumn(w.gw.placement(a.sessionKey)!)).toBe('box-a:~/src/app claude-code claude-fast-1 · pane (not running)');
     const plain = await c.createSession({ machine: 'box-a' });
     expect(w.gw.placement(plain.sessionKey)).toMatchObject({ hosting: 'headless' });

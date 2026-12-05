@@ -90,8 +90,10 @@ export interface LaneOptions {
    * The caps the lane probed and goes by from now on (`HarnessAdapter.probe`, before each open on a
    * new adapter), with that adapter's id: what a client is told the session can do (feature
    * `session.caps`, CL-1). `assumed`: a stand-in the harness did not declare (not to be told).
+   * `version`: what the harness said it is in the same probe (feature `sessions.where`, SI-1), for
+   * `placement.harness.version`; the host keeps it per instance.
    */
-  onCaps?: (caps: HarnessCaps, harnessId: string, assumed: boolean) => void;
+  onCaps?: (caps: HarnessCaps, harnessId: string, assumed: boolean, version?: string) => void;
   /**
    * Host MCP endpoint mounted into the harness. A function is called on every open
    * (each harness binding), so the host can mint one token per run.
@@ -1642,7 +1644,7 @@ export class Lane {
     const p = await adapter.probe();
     this.caps = p.caps;
     this.capsAssumed = p.assumed === true;
-    this.o.onCaps?.(this.caps, adapter.id, this.capsAssumed);
+    this.o.onCaps?.(this.caps, adapter.id, this.capsAssumed, p.version);
   }
 
   private async ensureSession(run: RunSpec, opts?: { eager?: boolean }): Promise<HarnessSession> {
