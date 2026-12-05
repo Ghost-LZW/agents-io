@@ -297,8 +297,11 @@ export class PaneInput {
 
   /** Why the pane would not take a paste now (§5.3 step 2), or undefined. */
   private async blockedWhy(pane: InputPane): Promise<string | undefined> {
+    // herdr's state is a hint the screen confirms; `unknown` (herdr says so for a moment around a turn's end) is no
+    // hint at all: the screen alone decides then (seen on herdr 0.9.3 with Claude Code 2.1).
     const st = await pane.status();
-    if (st !== undefined && st !== 'idle' && st !== 'done') return st === 'working' ? 'it is working' : st === 'blocked' ? 'it is asking a question in its terminal' : 'herdr does not know its state';
+    if (st === 'working') return 'it is working';
+    if (st === 'blocked') return 'it is asking a question in its terminal';
     const raw = await pane.read(SCREEN_LINES);
     if (raw === undefined) return 'herdr did not show its screen';
     const sc = readClaudeScreen(raw);

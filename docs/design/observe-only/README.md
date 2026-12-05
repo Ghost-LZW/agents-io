@@ -1291,6 +1291,13 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
      settles every open turn `executor_restarted` and types nothing; its sessions declare
      `input: "none"` again, so the host refuses typed input with `read_only:` as before.
 
+   **Checked on a real machine (2026-12-05, herdr 0.9.3, Claude Code 2.1.322).** The screen reader reads the real
+   screens right (an idle box empty, and one holding a person's unsent words as "someone is typing"); a message from a
+   display was typed into a tab agents-io had opened, its receipt matched and the answer came back. herdr reports
+   `agent_status: "unknown"` for a moment around a turn's end: that is no hint, so the screen alone decides then
+   (before, it was refused `agent_blocked` and typed on the retry at the next idle, which a display saw as a failed
+   turn first).
+
 5. **Menus as cards and interrupt.** `observe/screen.ts`, the `respond` command on the wire and in
    `HostRuntime`/`RemoteSession`, stepwise keys, card reload by fingerprint, Esc interrupt, the
    lark-bot Interrupt button; then §10 items 1-3 reuse the screen code (moved to its own package
