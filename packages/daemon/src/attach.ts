@@ -153,7 +153,7 @@ export async function runAttach(o: AttachOptions): Promise<void> {
     if (line !== said) out(`${line}\n`);
     said = line;
   };
-  const info = async () => (await client.sessions().catch(() => undefined))?.find((s) => s.sessionKey === sessionKey);
+  const info = async () => (await client.sessions({ archived: 'include' }).catch(() => undefined))?.find((s) => s.sessionKey === sessionKey);
   // A read-only session's note (why, and where to type instead) is on its `SessionInfo`.
   if (sub.caps) sayCaps(sub.caps, sub.caps.readOnly ? (await info())?.observed?.note : undefined);
   // One `sessions` read at a time; changes that come meanwhile are read once after it.
@@ -261,8 +261,9 @@ export async function runAttach(o: AttachOptions): Promise<void> {
         break;
       case 'sessions':
         try {
-          for (const s of await client.sessions()) {
-            out(`   ${s.sessionKey === sessionKey ? '*' : ' '} ${s.sessionKey}  ${s.state}  seq ${s.head}${s.turnId ? `  turn ${s.turnId}` : ''}${s.queued ? `  ${s.queued} queued` : ''}${s.pendingRequests.length ? `  requests: ${s.pendingRequests.join(', ')}` : ''}${s.caps ? `  ${capsColumn(s.caps)}` : ''}\n`);
+          // Every session, archived ones too (feature `session.archive`): the one attached to is listed (`*`) even when put away.
+          for (const s of await client.sessions({ archived: 'include' })) {
+            out(`   ${s.sessionKey === sessionKey ? '*' : ' '} ${s.sessionKey}  ${s.state}  seq ${s.head}${s.turnId ? `  turn ${s.turnId}` : ''}${s.queued ? `  ${s.queued} queued` : ''}${s.pendingRequests.length ? `  requests: ${s.pendingRequests.join(', ')}` : ''}${s.caps ? `  ${capsColumn(s.caps)}` : ''}${s.archivedAt !== undefined ? '  archived' : ''}\n`);
           }
         } catch (e) {
           out(`   (sessions failed: ${(e as Error).message})\n`);

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionArchiveAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "archived"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "archived": {
+      "type": "boolean"
+    },
+    "archivedAt": {
+      "type": "number"
+    }
+  }
+}

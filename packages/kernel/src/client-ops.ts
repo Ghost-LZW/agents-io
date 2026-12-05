@@ -4,7 +4,7 @@ import type { Outcome } from './gateway.js';
 
 /*
  * Client op receipts (feature `client.opId`, INVARIANTS PR-3). A client frame whose retry would act
- * twice (an input or interrupt command, `topic.switch`, `watch.add`, `session.create`, `session.config.set`) may carry `opId`: the client's
+ * twice (an input or interrupt command, `topic.switch`, `watch.add`, `session.create`, `session.config.set`, `session.archive`) may carry `opId`: the client's
  * id for that one command, unique per principal (a UUID). The first time, the command acts and what
  * it answered is kept in `client_ops` (`DaemonRecords`) in the same transaction as the event that
  * decided it (`Hub.batch`): an input's admission or rejection, an interrupt's `input.cancelled`, a
@@ -26,7 +26,7 @@ import type { Outcome } from './gateway.js';
  */
 
 /** What the receipt names: the command type for a `command` frame, else the frame type. */
-export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add' | 'session.create' | 'session.config.set';
+export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add' | 'session.create' | 'session.config.set' | 'session.archive';
 
 /** A client frame whose `opId` the daemon honours; on any other frame or command it is an unknown field. */
 export type OpFrame = (

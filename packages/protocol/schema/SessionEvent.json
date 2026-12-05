@@ -1760,6 +1760,29 @@
         {
           "type": "object",
           "required": [
+            "t",
+            "archived",
+            "by"
+          ],
+          "properties": {
+            "t": {
+              "const": "session.archived",
+              "type": "string"
+            },
+            "archived": {
+              "type": "boolean"
+            },
+            "by": {
+              "type": "string"
+            },
+            "inputId": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
             "t"
           ],
           "properties": {

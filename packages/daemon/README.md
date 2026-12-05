@@ -1048,6 +1048,21 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   yet (said on stderr). Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
   (or one too old). In a chat, the owner's `/past` in a one-to-one chat lists them ten a page.
   `KernelBackend` gains `sessionsPast` (`KernelContext.sessions.past`).
+- `aio archive <key>…` and `aio unarchive <key>…` (feature `session.archive`, docs/HOSTS.md §4.25):
+  put sessions away, out of `aio sessions` and every display's list at once, or back. Nothing is
+  deleted (the log, the index row and the harness's own files stay), and putting one back sends it
+  nothing; any input it takes puts it back by itself (a scheduled or watch one too; not a chat
+  message kept only as context, nor a failed turn's retry). Archiving is not activity: a session
+  keeps its place in `aio sessions --past`. `aio sessions` leaves archived sessions out,
+  `--archived` lists only them (marked `archived`), `--all` every one; `aio sessions --past` lists
+  them marked, `--past --archived` only them. Each change is one `session.archived` event in the
+  session's log, so the index rebuilds it. Who may: the owner, a host connection, or the one
+  principal that holds the session (the `session.config` holder rule; a deployment's
+  `Policy.control` is not asked). A client that looks one session up by key in `sessions` asks
+  `archived: "include"`. Exit codes: 65 refused
+  (`not_found`, `unsupported` for a `run:` key), 77 not allowed, 69 no daemon (or one too old). In a
+  chat, `/archive` puts the current topic's session away and says how it comes back.
+  `KernelBackend` gains `archiveSession` (`KernelContext.sessions.archive`).
 - `aio model [<name> | default] [--new-context] [--session <key>]` and `aio effort [<level> |
   default] [--session <key>]` (feature `session.config`, docs/HOSTS.md §4.22): without a value, what
   the session's next turn runs and whether a change applies per turn, by reopening the harness on

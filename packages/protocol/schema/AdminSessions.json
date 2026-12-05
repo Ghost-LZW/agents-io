@@ -482,6 +482,9 @@
               }
             }
           },
+          "archivedAt": {
+            "type": "number"
+          },
           "agent": {
             "type": "string"
           },

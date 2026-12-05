@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -884,6 +884,16 @@ export interface KernelContext {
      * `not_allowed`.
      */
     past(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.archive` (feature `session.archive`), with the same answer and codes as the frame, as
+     * `origin`: `archived: true` puts the session away (out of the `sessions` frame's default listing;
+     * `list()` gives it with `archivedAt`, a plugin filters), `false` puts it back without sending it
+     * anything. Never a deletion. An owner's or a host's call any session; any other principal (a
+     * display's plugin as its own `external:<name>`) only a session it holds (`ControlArgs.holder`'s
+     * rule: every turn there was its own, and it created it or had a turn there), else `forbidden`;
+     * `not_found`, `unsupported` (`run:` keys). The same state again writes nothing.
+     */
+    archive(sessionKey: string, archived: boolean, origin: Origin): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {

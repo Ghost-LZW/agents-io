@@ -24,7 +24,10 @@ import { OWNER_LABEL } from '@agents-io/session';
  * reply says when it applies (PL-4). `/preset`, `/plan`, `/bypass` and `/model instance:` set through
  * `runConfig.set` as the owner, which checks the same and writes the same `config.changed`. `/past`
  * (feature `sessions.past`) lists earlier sessions, hosted and this machine's harnesses' own, for an
- * owner in a one-to-one chat only (their titles are other conversations' content).
+ * owner in a one-to-one chat only (their titles are other conversations' content). `/archive`
+ * (feature `session.archive`) puts the chat's current topic session away through
+ * `KernelContext.sessions.archive` as the sender (the owner, or one who holds the session); the
+ * topic stays, and the next message there brings the session back.
  */
 
 /** The `ownerCommands` section of the config file: only `enabled` (the daemon's). */
@@ -44,6 +47,7 @@ const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
   { name: 'past', help: '/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)', helpBefore: 'tui' },
+  { name: 'archive', help: '/archive — put this topic’s session away (out of the session lists, nothing deleted); your next message here brings it back', helpBefore: 'tui' },
 ];
 
 export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
@@ -175,6 +179,13 @@ async function pastList(k: KernelContext, c: ModuleCommandCall) {
 function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHandler> {
   const handlers: Record<string, ModuleCommandHandler> = {
     past: (c) => pastList(k, c),
+    archive: async (c) => {
+      if (c.args) return no('Usage: /archive (it puts this topic’s session away; your next message here brings it back)');
+      const key = c.sessionKey;
+      const r = await k.sessions.archive(key, true, c.origin);
+      if (!r.ok) return no(r.code === 'not_found' ? 'Nothing to archive here yet: this topic has no session.' : `Not archived: ${r.message}`);
+      return ok(`Archived ${key}: it is out of the session lists now; nothing is deleted and the topic stays. Your next message here brings it back (or aio unarchive ${key}).`);
+    },
     agent: async (c) => {
       const agents = k.agents.names();
       if (!c.args) return ok(`This chat talks to ${c.agent ?? '(default)'}. Agents: ${agents.join(', ')}`);

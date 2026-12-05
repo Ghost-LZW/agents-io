@@ -253,6 +253,21 @@ export const Body = Type.Union([
     by: Type.String(),
   }),
   /**
+   * The session was put away or back (feature `session.archive`, INVARIANTS PL-11): by
+   * `session.archive`, `KernelContext.sessions.archive`, `aio archive` / `aio unarchive` or the chat's
+   * `/archive` (`archived: true` / `false`), or back by itself when an input it admitted (`inputId`)
+   * found it archived (`archived: false`). Once per change, written by the daemon (never by a
+   * harness: the lane drops one an adapter sends); asking for what it is already writes none. The
+   * session index keeps `archived_at` (this event's `ts`) from it and from `input.admitted` (any
+   * disposition but `observe_only` puts it back), so it rebuilds from the log. `by`: a principal id,
+   * `host:<name>`, `module:<id>`, or the admitted input's principal (else `input`). No content.
+   */
+  T('session.archived', {
+    archived: Type.Boolean(),
+    by: Type.String(),
+    inputId: Type.Optional(Type.String()),
+  }),
+  /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).

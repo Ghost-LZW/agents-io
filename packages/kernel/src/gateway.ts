@@ -71,6 +71,8 @@ import {
   type PastCursor,
   type PastSession,
   type SessionsPastAnswer,
+  type SessionArchiveAnswer,
+  type ArchivedFilter,
   type SessionsPastQuery,
   type RunConfigApplies,
   type SessionConfig,
@@ -196,7 +198,7 @@ import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, type IndexPosition, type IndexRow } from './session-index.js';
+import { SessionIndex, archiveChange, type IndexPosition, type IndexRow } from './session-index.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
   catalogEntries,
@@ -716,6 +718,8 @@ export class Gateway {
   private readonly index: SessionIndex;
   /** Lanes opened for a session not placed yet: `session.placed` is written once one records an event (PL-6). */
   private readonly unplaced = new Map<string, AgentConfig>();
+  /** Feature `session.archive`: per session, the seq of the admitted input whose put-back `session.archived` is still to be written (`unarchivedByInput`). */
+  private readonly unarchiveAfter = new Map<string, number>();
   /** Per-session adapters of launched sessions (decision 7), closed with their lane. */
   private readonly launched = new Map<string, LaunchAdapters>();
   private readonly compositors: Compositor[] = [];
@@ -816,16 +820,27 @@ export class Gateway {
       warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
     });
     this.hub.onAppend((e) => {
+      // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
+      const b = e.body;
+      const back = archiveChange(e) === false && b.t === 'input.admitted' && this.index.archivedAt(e.sessionKey) !== undefined;
       try {
         this.index.fold(e);
       } catch (err) {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
       // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping does not.
-      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' ? this.unplaced.get(e.sessionKey) : undefined;
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
+      }
+      if (back && b.t === 'input.admitted') {
+        this.unarchiveAfter.set(e.sessionKey, e.seq);
+        const by = b.principalId ?? b.input?.origin?.principal?.id ?? 'input';
+        // A microtask, not `hub.afterCommit`: outside a batch that runs at once, inside this append. `Hub.batch` is
+        // synchronous, so by the microtask any batch has ended; one that rolled back left the row archived, which
+        // `unarchivedByInput` reads again before it writes.
+        queueMicrotask(() => this.unarchivedByInput(e.sessionKey, e.seq, b.inputId, by));
       }
     });
     // Agents: the configured ones, or `default` on the default instance with sessions keyed by bare route keys as before.
@@ -1239,6 +1254,10 @@ export class Gateway {
       features: () => gw().clientFeatures(),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
+      archiveSession: async (key, archived, origin) => {
+        const { seq: _seq, ...r } = gw().archiveSession(key, archived, origin);
+        return r as Awaited<ReturnType<KernelBackend['archiveSession']>>;
+      },
       models: async (q) => {
         const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -1867,7 +1886,8 @@ export class Gateway {
         let route: ReplyRoute | undefined;
         let lastEventAt: number | undefined;
         for (const e of this.hub.log.read(info.sessionKey, 0)) {
-          lastEventAt = e.ts;
+          // Putting it away or back is not activity (feature `session.archive`): the time stays the last other event's.
+          if (e.body.t !== 'session.archived') lastEventAt = e.ts;
           if (e.body.t === 'turn.started' && e.body.replyRoute) route = e.body.replyRoute;
         }
         const agent = this.laneInfo.get(info.sessionKey)?.agent.name ?? this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent);
@@ -5794,6 +5814,76 @@ ${a.summary}` }],
     return adopted.size === 0 && holder !== undefined && !owners.includes(holder) ? holder : undefined;
   }
 
+  /** An owner's call (the owner label, or a principal `ownerPrincipals` lists) or a host's: every session's (`sessionsPast`, `archiveSession`). */
+  private ownerOrHost(origin: Origin, owners: string[]): boolean {
+    const principal = origin.principal?.id;
+    return isHostOrigin(origin) || (origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal));
+  }
+
+  /**
+   * Feature `session.archive` (PL-11): put a session away (`archived: true`) or back (`false`), as
+   * `origin`. Who may: an owner's or a host's call any session; any other principal only a session
+   * it holds (`sessionHolder`, the rule `ControlArgs.holder` gives run config: every turn there its
+   * own, and it created it or had a turn there), else `forbidden`, decided here: a deployment's
+   * `Policy.control` is not asked (it decides run config only); `not_found` for a session this
+   * daemon does not know, `unsupported` for a task run's. A change writes `session.archived` (its
+   * `ts` is `archivedAt`; the index folds it), with `within` in the same transaction (an op's
+   * receipt); the same state again writes nothing and answers what it is. Never a deletion.
+   */
+  archiveSession(key: string, archived: boolean, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number } {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run is listed by aio runs and ends by itself`, { sessionKey: key });
+    // A key with only topic bookkeeping (a topic whose session never opened) is no session yet.
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    const owners = this.ownerPrincipals();
+    const principal = origin.principal?.id;
+    const full = this.ownerOrHost(origin, owners);
+    if (!full && (principal === undefined || this.sessionHolder(key, owners) !== principal))
+      return refusal('forbidden', `${archived ? 'archiving' : 'unarchiving'} ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key });
+    const answer = (): Outcome => {
+      const at = this.index.archivedAt(key);
+      return { ok: true, value: { sessionKey: key, archived: at !== undefined, ...(at !== undefined ? { archivedAt: at } : {}) } satisfies SessionArchiveAnswer };
+    };
+    // Already so: nothing is written (a second archive is one event, not two).
+    if ((this.index.archivedAt(key) !== undefined) === archived) return answer();
+    // An earlier input's own put-back not yet written is moot now: this change is the latest.
+    this.unarchiveAfter.delete(key);
+    return this.hub.batch(() => {
+      const e = this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived, by: principal ?? 'local' } });
+      const out = answer();
+      opts.within?.(out, e.seq);
+      return { ...out, seq: e.seq };
+    });
+  }
+
+  /** The `session.archive` frame (LocalHost): once per principal and `opId` when it has one (PR-3); `archiveSession`. */
+  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const archived = args.archived ?? true;
+    if (args.opId === undefined) return this.archiveSession(args.sessionKey, archived, origin);
+    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
+      this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq) }),
+    );
+  }
+
+  /**
+   * An input a session admitted found it archived (feature `session.archive`): it is back already
+   * (the index folds `input.admitted` so), and `session.archived { archived: false }` says so in its
+   * log, after that append (never inside it) and only while nothing else changed it since.
+   */
+  private unarchivedByInput(key: string, seq: number, inputId: string, by: string): void {
+    if (this.unarchiveAfter.get(key) !== seq) return;
+    this.unarchiveAfter.delete(key);
+    // Rolled back with its batch (the row is archived again), or the daemon is stopping: nothing to say.
+    if (this.stopped || this.index.archivedAt(key) !== undefined) return;
+    try {
+      this.hub.append(key, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.archived', archived: false, by, inputId } });
+    } catch (err) {
+      this.log('warn', `session.archive: ${key}: could not record that input ${inputId} put it back: ${(err as Error).message} (the index has it from the input)`);
+    }
+  }
+
   /**
    * A session placed where it was created stays there (PL-3, feature `session.create.place`): a
    * preset or an `instance:` name of an instance on another machine is refused `machine_mismatch`;
@@ -6351,10 +6441,15 @@ ${a.summary}` }],
     return this.lanes.has(key) || this.hub.log.head(key) > 0 || this.records.agentOf(key) !== undefined || this.records.launchOf(key) !== undefined;
   }
 
-  sessions(): SessionInfo[] {
+  /**
+   * Every session this daemon has (`archived`, feature `session.archive`: `include` by default here;
+   * the `sessions` frame's default is `exclude`, LocalServer).
+   */
+  sessions(archived: ArchivedFilter = 'include'): SessionInfo[] {
     // Prepared sessions (session.prepare) are listed before their first input.
     const keys = new Set([...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()]);
-    return [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey));
+    const all = [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey));
+    return archived === 'include' ? all : all.filter((s) => (s.archivedAt !== undefined) === (archived === 'only'));
   }
 
   /** `sessions()` lists the session (the keys it reads). */
@@ -6386,6 +6481,7 @@ ${a.summary}` }],
       ...this.observedInfo(observed),
       ...(caps ? { caps } : {}),
       ...(placement ? { placement } : {}),
+      ...(row?.archivedAt !== undefined ? { archivedAt: row.archivedAt } : {}),
     };
   }
 
@@ -7189,7 +7285,7 @@ ${a.summary}` }],
     if (q.cwd !== undefined && !expandHome(q.cwd).startsWith('/')) return refusal('invalid_frame', `cwd ${q.cwd} is not absolute (or ~/…)`, { cwd: q.cwd });
     const owners = this.ownerPrincipals();
     const principal = origin.principal?.id;
-    const full = isHostOrigin(origin) || (origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal));
+    const full = this.ownerOrHost(origin, owners);
     if (!full && principal === undefined) return refusal('forbidden', 'earlier sessions are listed for a known caller only');
     const machines = this.machines();
     if (q.machine !== undefined && !machines.some((m) => m.name === q.machine))
@@ -7211,7 +7307,10 @@ ${a.summary}` }],
     const nativeMachine = agentMachine ?? q.machine;
     if (nativeMachine !== undefined) notYet(nativeMachine);
     else for (const m of machines) notYet(m.name);
-    const nativeHere = (nativeMachine === undefined || nativeMachine === LOCAL_MACHINE) && (q.machine === undefined || q.machine === LOCAL_MACHINE);
+    // Only archived sessions (feature `session.archive`): only hosted ones are, so no native part is asked.
+    const onlyArchived = q.archived === 'only';
+    if (onlyArchived) partial.length = 0;
+    const nativeHere = !onlyArchived && (nativeMachine === undefined || nativeMachine === LOCAL_MACHINE) && (q.machine === undefined || q.machine === LOCAL_MACHINE);
     if (nativeHere && !full) partial.push({ machine: LOCAL_MACHINE, reason: 'not_allowed', message: 'the harnesses\' own sessions are listed for an owner or a host only' });
 
     const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners })];
@@ -7301,6 +7400,9 @@ ${a.summary}` }],
           if (q.kind !== undefined && e.kind !== q.kind && row.kind !== q.kind) continue;
           if (q.agent !== undefined && e.hosted?.agent !== q.agent) continue;
           if (q.cwd !== undefined && ![e.cwd, row.cwd].some((d) => d !== undefined && inPastDir(wanted(e.machine, d), wanted(e.machine, q.cwd!), q.under === true))) continue;
+          // Feature `session.archive`: put away or not, as asked (absent: both, an archived one marked).
+          if (q.archived === 'exclude' && row.archivedAt !== undefined) continue;
+          if (q.archived === 'only' && row.archivedAt === undefined) continue;
           if (holder && this.sessionHolder(key, holder.owners) !== holder.principal) continue;
           items.push({ pos: { lastAt: row.lastAt, id: hostedPastId(key) }, entry: e });
         }
@@ -7340,6 +7442,7 @@ ${a.summary}` }],
       ...title,
       ...(row.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
       lastAt: row.lastAt!,
+      ...(row.archivedAt !== undefined ? { archived: true as const } : {}),
     };
   }
 

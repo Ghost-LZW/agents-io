@@ -22,6 +22,12 @@ import type { ObserveDeclaration, ObservePane, SessionEvent } from '@agents-io/p
  *   may bind a session to a new native id mid-way; the listing lists each of them once, as hosted). A database from before these columns gets them
  *   added at open and filled by one scan of each log (a trimmed log: from what is left); `listed_seq`
  *   says how far they are folded, so a row an older daemon moved on (after a rollback) is caught up too.
+ * - Whether the session is put away (feature `session.archive`, PL-11): `archived_at`, the time of
+ *   the `session.archived { archived: true }` in force, cleared by one with `false` and by any
+ *   `input.admitted` but `observe_only` (an input it took puts it back). `archived_seq` says how far
+ *   that is folded: a table from before the column has no such event in any log (only a daemon
+ *   with the column writes it), so the column starts empty and folded up to each row's seq; a row
+ *   an older daemon moved on (an input it admitted after a rollback) is caught up from there.
  */
 
 /** One row of the index. */
@@ -51,6 +57,8 @@ export interface IndexRow {
   firstLine?: string;
   createdAt?: number;
   lastAt?: number;
+  /** Feature `session.archive`: when it was put away (the `session.archived` event's `ts`); absent when it is not. */
+  archivedAt?: number;
   /** The last durable seq folded in. */
   seq: number;
   /** `session.placed` was written (or the row was built from a log that had run): none is written again. */
@@ -79,6 +87,9 @@ const DDL = `CREATE TABLE IF NOT EXISTS session_index (
 /** Columns added for listing earlier sessions (feature `sessions.past`): added to an older table at open, then filled from the logs. */
 const LISTING_COLUMNS = ['agent TEXT', 'machine TEXT', 'kind TEXT', 'title TEXT', 'first_line TEXT', 'created_at INTEGER', 'last_at INTEGER', 'bound_json TEXT', 'listed_seq INTEGER'] as const;
 
+/** Columns added for archiving (feature `session.archive`): added to an older table at open, already folded (no log has the event yet). */
+const ARCHIVE_COLUMNS = ['archived_at INTEGER', 'archived_seq INTEGER'] as const;
+
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
   lastAt: number;
@@ -93,7 +104,7 @@ type Raw = Record<string, string | number | null>;
 const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line']] as const;
 
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives', StatementSync>;
+  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -106,14 +117,20 @@ export class SessionIndex {
     const have = new Set((this.db.prepare('PRAGMA table_info(session_index)').all() as { name: string }[]).map((c) => c.name));
     const missing = LISTING_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
     for (const c of missing) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    // A table from before archiving: no log has a `session.archived` yet (only a daemon with these columns writes one), so every row is folded up to its seq.
+    const archiveMissing = ARCHIVE_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
+    for (const c of archiveMissing) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    if (existed && archiveMissing.length) this.db.exec('UPDATE session_index SET archived_seq = seq');
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
-      // Every durable event: the row exists and its seq moves on.
-      touch: this.db.prepare('INSERT INTO session_index (session_key, seq) VALUES (?, ?) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq)'),
+      // Every durable event: the row exists and its seq moves on (so does how far archiving is folded: `foldOne` folds it too).
+      touch: this.db.prepare(
+        'INSERT INTO session_index (session_key, seq, archived_seq) VALUES (?1, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq)',
+      ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -124,6 +141,8 @@ export class SessionIndex {
         'SELECT session_key FROM session_index WHERE last_at IS NOT NULL AND (?1 IS NULL OR last_at < ?1 OR (last_at = ?1 AND session_key > ?2)) ORDER BY last_at DESC, session_key ASC LIMIT ?3',
       ),
       natives: this.db.prepare('SELECT session_key, machine, natives_json, observe_native, bound_json FROM session_index WHERE natives_json IS NOT NULL OR observe_native IS NOT NULL OR bound_json IS NOT NULL'),
+      archived: this.db.prepare('UPDATE session_index SET archived_seq = MAX(COALESCE(archived_seq, 0), ?1) WHERE session_key = ?2'),
+      archivedAt: this.db.prepare('SELECT archived_at FROM session_index WHERE session_key = ?'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -142,7 +161,7 @@ export class SessionIndex {
    * or dirty row (built), and a row behind its head (caught up from its seq). One read of each log at most.
    */
   private build(fresh: boolean): void {
-    const have = new Map((this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null }[]).map((r) => [r.session_key, r]));
+    const have = new Map((this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null }[]).map((r) => [r.session_key, r]));
     const heads = this.src.heads();
     for (const [key, head] of heads) {
       const row = have.get(key);
@@ -155,6 +174,9 @@ export class SessionIndex {
             // The listing columns of a row from before them (or one an older daemon moved on): from where they stopped, up to where the row is.
             const listed = row.listed_seq ?? 0;
             if (listed < row.seq) for (const e of this.src.read(key, listed)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldListing(e);
+            // Whether it is archived, the same way (`archived_seq`): what an older daemon moved the row past.
+            const archivedTo = row.archived_seq ?? 0;
+            if (archivedTo < row.seq) for (const e of this.src.read(key, archivedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldArchive(e, true);
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
           }
         } else this.buildRow(key);
@@ -197,6 +219,8 @@ export class SessionIndex {
     const bound = [...new Set([...(parse<string[]>(old.bound_json) ?? []), ...(parse<string[]>(now.bound_json) ?? [])])];
     if (bound.length) sets.bound_json = JSON.stringify(bound);
     if (old.placed === 1) sets.placed = 1;
+    // Archived: the old row's when the log it still has says nothing of it (its `session.archived` trimmed away, no input since).
+    if (typeof old.archived_at === 'number' && now.archived_at === null && !this.src.read(key, 0).some((e) => e.durability !== 'ephemeral' && archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
     // When it began: the earlier of the two (a trimmed log's first event is later than the session's).
     if (typeof old.created_at === 'number' && (typeof now.created_at !== 'number' || old.created_at < now.created_at)) sets.created_at = old.created_at;
     if (typeof old.last_at === 'number' && (typeof now.last_at !== 'number' || old.last_at > now.last_at)) sets.last_at = old.last_at;
@@ -237,6 +261,7 @@ export class SessionIndex {
     const key = e.sessionKey;
     this.q.touch.run(key, e.seq);
     this.foldListing(e);
+    this.foldArchive(e, false);
     const b = e.body;
     switch (b.t) {
       case 'session.placed':
@@ -287,7 +312,9 @@ export class SessionIndex {
    */
   private foldListing(e: SessionEvent): void {
     const key = e.sessionKey;
-    this.q.times.run(typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null, key, e.seq);
+    // Putting a session away or back is not activity: its times stay (it keeps its place in the listing; a rebuild gives the same, the rule is the event's type).
+    const ts = e.body.t !== 'session.archived' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
+    this.q.times.run(ts, key, e.seq);
     const b = e.body;
     if (b.t === 'session.placed') {
       const sets: Record<string, string> = { machine: b.machine };
@@ -309,6 +336,23 @@ export class SessionIndex {
   }
 
   /**
+   * Whether the session is archived (feature `session.archive`, PL-11), from one event:
+   * `session.archived` sets or clears `archived_at`; an input it admitted (not `observe_only`) clears
+   * it. Every event moves `archived_seq` on (`touch` does when `fold` runs; `catchUp`: here).
+   * Folding the same event again changes nothing.
+   */
+  private foldArchive(e: SessionEvent, catchUp: boolean): void {
+    const change = archiveChange(e);
+    const sets: Record<string, number | null> = {};
+    if (change === true) {
+      // Archived since the first `session.archived` of a run of them (the daemon writes none for no change).
+      if (this.raw(e.sessionKey)?.archived_at == null) sets.archived_at = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : Date.now();
+    } else if (change === false) sets.archived_at = null;
+    if (catchUp) this.q.archived.run(e.seq, e.sessionKey);
+    this.update(e.sessionKey, sets);
+  }
+
+  /**
    * Sessions newest first (feature `sessions.past`): by when they last changed, then by key, after
    * `before`, at most `limit`. Sessions with no event (prepared, never opened) are not listed.
    */
@@ -326,6 +370,12 @@ export class SessionIndex {
       ...(r.machine ? { machine: r.machine } : {}),
       nativeIds: [...new Set([...(parse<string[]>(r.bound_json) ?? []), ...Object.values(parse<Record<string, string>>(r.natives_json) ?? {}), ...(r.observe_native ? [r.observe_native] : [])])],
     }));
+  }
+
+  /** Feature `session.archive`: when the session was put away, undefined when it is not (one column, not the whole row). */
+  archivedAt(key: string): number | undefined {
+    const v = (this.q.archivedAt.get(key) as { archived_at: number | null } | undefined)?.archived_at;
+    return typeof v === 'number' ? v : undefined;
   }
 
   get(key: string): IndexRow | undefined {
@@ -349,6 +399,7 @@ export class SessionIndex {
     put('firstLine', s('first_line'));
     put('createdAt', typeof r.created_at === 'number' ? r.created_at : undefined);
     put('lastAt', typeof r.last_at === 'number' ? r.last_at : undefined);
+    put('archivedAt', typeof r.archived_at === 'number' ? r.archived_at : undefined);
     return out;
   }
 
@@ -364,6 +415,20 @@ export class SessionIndex {
     if (!st) this.setters.set(sql, (st = this.db.prepare(sql)));
     st.run(...cols.map((c) => sets[c]!), key);
   }
+}
+
+/**
+ * What an event says of whether its session is archived (feature `session.archive`): `true` put
+ * away, `false` put back (`session.archived { archived: false }`, or an input it admitted that is
+ * not `observe_only` and carries the input: a person's, a scheduled or watch one, a harness's
+ * delegation; not a failed turn's retry, which admits again an input it had taken already and
+ * carries none), undefined nothing.
+ */
+export function archiveChange(e: SessionEvent): boolean | undefined {
+  const b = e.body;
+  if (b.t === 'session.archived') return b.archived;
+  if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input !== undefined) return false;
+  return undefined;
 }
 
 /** The first non-empty line of a text, collapsed and cut to 80 characters. */

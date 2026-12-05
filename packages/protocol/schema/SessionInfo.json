@@ -473,6 +473,9 @@
           "type": "boolean"
         }
       }
+    },
+    "archivedAt": {
+      "type": "number"
     }
   }
 }

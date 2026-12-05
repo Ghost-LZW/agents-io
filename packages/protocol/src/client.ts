@@ -202,6 +202,14 @@ export type SessionConfigSet = Static<typeof SessionConfigSet>;
  * kind in its directory on its machine), `kind` (a harness kind), `limit` (1-100, default 30) and
  * `before` (the `next` of the page before).
  */
+/**
+ * Which sessions a listing gives by whether they are archived (feature `session.archive`,
+ * docs/HOSTS.md §4.25): `exclude` (not the archived ones), `only` (only them), `include` (all, each
+ * archived one marked). The `sessions` frame's default is `exclude`; `sessions.past`'s `include`.
+ */
+export const ArchivedFilter = Type.Union([Type.Literal('exclude'), Type.Literal('only'), Type.Literal('include')]);
+export type ArchivedFilter = Static<typeof ArchivedFilter>;
+
 const SessionsPastFields = {
   machine: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   cwd: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
@@ -210,6 +218,12 @@ const SessionsPastFields = {
   kind: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   before: Type.Optional(Type.String({ minLength: 1, maxLength: 2048 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+  /**
+   * Feature `session.archive`: the hosted sessions put away (`ArchivedFilter`); absent: `include`,
+   * each archived one marked `archived: true` (history is history). `only` lists no native session
+   * (only a hosted one is archived).
+   */
+  archived: Type.Optional(ArchivedFilter),
 };
 export const SessionsPastQuery = Type.Object(SessionsPastFields);
 export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
@@ -218,8 +232,12 @@ export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
 export const ClientFrame = Type.Union([
   /** `opId`: honoured on `input` and `interrupt` commands (`OpId`). */
   Type.Object({ v: V, type: Type.Literal('command'), id: Type.String(), command: ClientCommand, opId: Type.Optional(OpId) }),
-  /** Value: `SessionInfo[]`. */
-  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String() }),
+  /**
+   * Value: `SessionInfo[]`. `archived` (feature `session.archive`, `ArchivedFilter`): absent or
+   * `exclude` leaves out the sessions put away (`session.archive`), `only` lists only them,
+   * `include` all; an archived one has `archivedAt`. A daemon without the feature ignores it and lists all.
+   */
+  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String(), archived: Type.Optional(ArchivedFilter) }),
   /**
    * What this daemon speaks (docs/HOSTS.md §4.18). Value: `ClientFeatures`, the kernel's features
    * and the running modules' as `host.hello` lists them; a client checks a feature here before using
@@ -285,6 +303,18 @@ export const ClientFrame = Type.Union([
    * `invalid_frame` (`detail.before`: a cursor this daemon did not give; `detail.cwd`: not absolute).
    */
   Type.Object({ v: V, type: Type.Literal('sessions.past'), id: Type.String(), ...SessionsPastFields }),
+  /**
+   * Put a session away, or back (feature `session.archive`, docs/HOSTS.md §4.25; INVARIANTS PL-11):
+   * `archived` (default `true`) takes it out of the `sessions` listing (and `KernelContext.sessions.list`
+   * marks it) everywhere at once; `false` puts it back without sending it anything. Never a deletion:
+   * its log, its index row and its harness's own files stay. An input the session admits puts it back
+   * by itself. Each change writes `session.archived` in its log; asking for what it is already
+   * writes nothing. Value: `SessionArchiveAnswer`. Owner and host connections, any session; another
+   * principal only a session it holds (`ControlArgs.holder`'s rule); a backend key `forbidden`.
+   * Errors: `not_found` (no such session), `forbidden`, `unsupported` (a task run's `run:` key).
+   * `opId` (optional, `OpId`): the same `opId` again answers the kept answer.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.archive'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), archived: Type.Optional(Type.Boolean()), opId: Type.Optional(OpId) }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -648,6 +678,8 @@ export const PastSession = Type.Object(
     createdAt: Type.Optional(Type.Number()),
     lastAt: Type.Number(),
     bytes: Type.Optional(Type.Number()),
+    /** Feature `session.archive`: a hosted session put away (`session.archive`); absent otherwise. */
+    archived: Type.Optional(Type.Literal(true)),
   },
   { additionalProperties: true },
 );
@@ -665,6 +697,13 @@ export const SessionsPastAnswer = Type.Object({
   partial: Type.Optional(Type.Array(Type.Object({ machine: Type.String(), reason: Type.String(), message: Type.Optional(Type.String()) }, { additionalProperties: true }))),
 });
 export type SessionsPastAnswer = Static<typeof SessionsPastAnswer>;
+
+/**
+ * `session.archive`'s answer (feature `session.archive`): the session, whether it is archived now,
+ * and since when (epoch ms of its `session.archived`; absent when it is not).
+ */
+export const SessionArchiveAnswer = Type.Object({ sessionKey: Type.String(), archived: Type.Boolean(), archivedAt: Type.Optional(Type.Number()) }, { additionalProperties: true });
+export type SessionArchiveAnswer = Static<typeof SessionArchiveAnswer>;
 
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
 export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
@@ -733,6 +772,8 @@ export const SessionInfo = Type.Object({
   caps: Type.Optional(SessionCaps),
   /** Feature `session.placement`: where it runs, on which harness and model (`Placement`); absent from a daemon without the feature. */
   placement: Type.Optional(Placement),
+  /** Feature `session.archive`: when it was put away (epoch ms of its `session.archived`); absent when it is not archived. */
+  archivedAt: Type.Optional(Type.Number()),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
@@ -769,7 +810,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -782,5 +823,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
