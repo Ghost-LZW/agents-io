@@ -634,6 +634,12 @@ export const EXEC_ERRORS = {
    * closes when it ends), or herdr did not close the pane (`detail.step: "tab"`; the agent ended).
    */
   close_failed: { retryable: false },
+  /**
+   * Launch material (docs/design/launch-material, PL-12): the owner's command or file failed and its
+   * section says `onFail: "refuse"` (`detail.reason`, `detail.stderr`: its one redacted stderr line).
+   * Nothing was started.
+   */
+  launch_material_failed: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -907,9 +913,13 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * only a person's answer, never an automatic or timed-out one, observe-only §6) and sends their
  * answers as `respond`; an executor declares `answers: "screen"` / `interrupt: "keys"` only to a host
  * that lists it (an older host's lane would treat a card as an ordinary request, decide it by policy
- * and press nothing). An older executor ignores the list.
+ * and press nothing). An older executor ignores the list. `launch.material` (docs/design/launch-material):
+ * the host takes the event `launch.material` and the notice code `launch_material`; an executor
+ * journals them as they are and, at each send, gives a host that does not list it (its link would
+ * close on a body it does not know) a `notice` coded `other` in their place (the event at
+ * `debug`/`internal`), so a host rolled back while they wait unacknowledged is safe too.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

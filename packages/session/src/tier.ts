@@ -35,6 +35,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'session.archived',
   // Feature `pane.close`: a pane-hosted session's agent is about to end and its tab to close (the hook point; no content).
   'session.closing',
+  // Launch material (PL-12): what a launch got (a rev, names; no content), so a card client re-reads the placement.
+  'launch.material',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

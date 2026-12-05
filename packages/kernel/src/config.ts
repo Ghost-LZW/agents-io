@@ -24,6 +24,8 @@ import {
   type RunSpec,
   ModelSourceSection,
   badModelSource,
+  LaunchMaterialSection,
+  launchMaterialSection,
 } from '@agents-io/protocol';
 import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
@@ -429,6 +431,16 @@ const KernelFile = Type.Object(
      * Absent: agents-io's own config is the whole model source, as before.
      */
     models: Type.Optional(ModelSourceSection),
+    /**
+     * This machine's launch material (docs/design/launch-material; INVARIANTS PL-12) for the Claude
+     * Code and Codex sessions this daemon runs in its own process, as an executor's `launchMaterial`
+     * section is for its machine (`executors.local` gets a copy, for this machine's panes): a command
+     * (`command`, argv, its first element an absolute path; no shell) or a file (`file`, absolute or
+     * `~/…`: plain text, or a `.json` answer) asked at each launch for instructions that go after the
+     * session's own. `timeoutMs` 100 to 5000 (default 2000); `onFail` `skip` (default) or `refuse`.
+     * Not in a tenant's config (unless in `tenants.local`). Absent: every open as before.
+     */
+    launchMaterial: Type.Optional(LaunchMaterialSection),
     /** Instance the default policy plans (default: the only one, else the first). */
     defaultHarness: Type.Optional(Type.String()),
     /** Older single-harness form; each section becomes an instance named after its kind. */
@@ -919,6 +931,17 @@ export interface Config {
   tenants?: TenantsSettings;
   /** `models`: this machine's model resolver's commands (feature `models`), when configured. */
   models?: ModelSourceSection;
+  /** `launchMaterial` (PL-12), checked, `~/` expanded, when configured. */
+  launchMaterial?: LaunchMaterialSection;
+}
+
+/** `launchMaterial` as written, checked (exactly one of `command` and `file`, absolute paths), `~/` expanded. */
+function launchSection(s: LaunchMaterialSection): LaunchMaterialSection {
+  try {
+    return launchMaterialSection(s);
+  } catch (e) {
+    throw new ConfigError(`launchMaterial ${(e as Error).message}`);
+  }
 }
 
 /** `models` as written, checked (`{name}` one element of `resolve`, none in `list`). */
@@ -1227,6 +1250,7 @@ export function tenantRefusals(raw: unknown, tenant: TenantContext, regs: Partia
   if (isRecord(raw.blobs) && raw.blobs.dir !== undefined) refuse('blobs.dir', hostPath);
   if (isRecord(raw.host) && raw.host.tokenFile !== undefined) refuse('host.tokenFile', hostPath);
   if (raw.models !== undefined) refuse('models', "a tenant's daemon runs no host command; its machines' executors resolve model names (aio exec models set there)");
+  if (raw.launchMaterial !== undefined) refuse('launchMaterial', "a tenant's daemon runs no host command and reads no host file; its machines' executors have their own");
   if (raw.console !== undefined) refuse('console', 'the host sets a tenant\'s console');
   if (Array.isArray(raw.channels)) {
     raw.channels.forEach((e, i) => {
@@ -1407,6 +1431,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     host: c.host?.tokenFile !== undefined ? { tokenFile: path(c.host.tokenFile) } : {},
     backends,
     ...(c.models ? { models: modelsSection(c.models) } : {}),
+    ...(c.launchMaterial ? { launchMaterial: launchSection(c.launchMaterial) } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
     ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
   };

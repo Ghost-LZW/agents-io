@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { badModelSource, ExecHostId, ModelSourceSection, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
+import { badLaunchMaterial, badModelSource, ExecHostId, LaunchMaterialSection, launchMaterialSection, ModelSourceSection, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
 import { expandHome } from './paths.js';
 
 /*
@@ -121,6 +121,14 @@ export const ExecutorConfigSchema = Type.Object(
      * here; agents-io's own config names work as before.
      */
     models: Type.Optional(ModelSourceSection),
+    /**
+     * Launch material of this machine (docs/design/launch-material, PL-12): a command (`command`,
+     * argv, its first element an absolute path) or a file (`file`: plain text, or a `.json` answer)
+     * the owner configures, asked at each launch of a Claude Code or Codex session here for
+     * instructions that go after the session's own. `timeoutMs` 100 to 5000 (default 2000); `onFail`
+     * `skip` (default) or `refuse`. Absent: every launch is as before, byte for byte.
+     */
+    launchMaterial: Type.Optional(LaunchMaterialSection),
     // `journal` (byte bounds), `blobCacheMax` and `mcpRelay` (§4.7) come with what they control (§12.3 (4), (5)); until then the closed schema refuses them.
   },
   { additionalProperties: false },
@@ -204,6 +212,8 @@ export interface ExecutorConfig {
   pane?: PaneSettings;
   /** The model resolver's commands (`models`), when configured. */
   models?: ModelSourceSection;
+  /** Launch material (`launchMaterial`), checked, `~/` expanded, when configured. */
+  launchMaterial?: LaunchMaterialSection;
 }
 
 /** The `pane` section resolved (docs/design/session-placement §5.3). */
@@ -254,6 +264,8 @@ export function readConfigFile(path: string): ExecutorConfigFile {
   for (const id of Object.keys(raw.hosts)) if (!Value.Check(ExecHostId, id)) throw new ConfigError(`${path}: hosts.${id} is not a host id`);
   const badModels = raw.models ? badModelSource(raw.models) : undefined;
   if (badModels) throw new ConfigError(`${path}: models.${badModels}`);
+  const badLaunch = raw.launchMaterial ? badLaunchMaterial(raw.launchMaterial) : undefined;
+  if (badLaunch) throw new ConfigError(`${path}: launchMaterial ${badLaunch}`);
   return raw;
 }
 
@@ -287,6 +299,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     ...(observe ? { observe } : {}),
     pane,
     ...(file.models ? { models: file.models } : {}),
+    ...(file.launchMaterial ? { launchMaterial: launchMaterialSection(file.launchMaterial, homedir()) } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
 }

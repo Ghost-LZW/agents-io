@@ -197,6 +197,38 @@ const LONG_TOKEN = /[A-Za-z0-9+_=-]{40,}/g;
 /** A run of standard base64 (with `/` or `+`) mixing cases and digits. */
 const BASE64_TOKEN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 
+/** Free text: a known key prefix and its run (`sk-`/`pk_`/`rk-` count only with a digit in the run: `pk_unique_names` is prose). */
+const FREE_KEY = /(?:^|[^A-Za-z0-9])((sk|pk|rk)[-_]|(ghp|gho|ghs|ghu|github_pat)_|glpat-|xox[abprs]-|AKIA(?=[A-Z0-9]{16})|AIza(?=[A-Za-z0-9_-]{30}))([A-Za-z0-9_-]{12,})/gi;
+/** Free text: `Bearer`/`Basic` and the word after it (a credential only when that word is token-shaped). */
+const FREE_AUTH = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{12,})/gi;
+const FREE_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/;
+/** Free text: a URL, and a key-named parameter of its query. */
+const FREE_URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi;
+const FREE_URL_KEY = /[?&](?:key|api[_-]?key|token|access_token|sig|signature|password)=([^&#\s]*)/gi;
+
+/** A word shaped like a credential, not like prose: letters and digits mixed, base64 padding, or random-looking case changes. */
+function tokenShaped(w: string): boolean {
+  if (w.length < 12) return false;
+  if (/[0-9]/.test(w) && /[A-Za-z]/.test(w)) return true;
+  if (/[A-Za-z0-9]=+$/.test(w)) return true;
+  return (w.match(/[a-z][A-Z]/g)?.length ?? 0) >= 2;
+}
+
+/**
+ * Whether free text (launch material's instructions and rev) holds a credential in a known form: a
+ * known key prefix with its run, a token-shaped word after `Bearer` or `Basic`, a JWT, a
+ * token-shaped value of a key-named parameter in a URL's query. Stricter than `secretLooking` in
+ * what it takes as a credential, so ordinary prose passes ("keep the basic configuration", "use
+ * Bearer authentication", `https://example.com/search?key=value`, a commit hash).
+ */
+export function secretValueLooking(text: string): boolean {
+  for (const m of text.matchAll(FREE_KEY)) if (!m[2] || /[0-9]/.test(m[4]!)) return true;
+  for (const m of text.matchAll(FREE_AUTH)) if (tokenShaped(m[1]!)) return true;
+  if (FREE_JWT.test(text)) return true;
+  for (const u of text.matchAll(FREE_URL)) for (const q of u[0].matchAll(FREE_URL_KEY)) if (tokenShaped(q[1]!)) return true;
+  return false;
+}
+
 function tokenLooking(value: string): boolean {
   for (const m of value.match(LONG_TOKEN) ?? []) if (/[0-9]/.test(m) && /[A-Za-z]/.test(m)) return true;
   for (const m of value.match(BASE64_TOKEN) ?? []) if (/[+/]/.test(m) && /[0-9]/.test(m) && /[a-z]/.test(m) && /[A-Z]/.test(m)) return true;

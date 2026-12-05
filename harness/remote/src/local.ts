@@ -44,6 +44,8 @@ export interface LocalChildConfig {
   childEnv?: Record<string, string>;
   /** The daemon's `models` section (feature `models`): the child resolves this machine's model names with the same commands (a session in a tab here). */
   models?: { list: string[]; resolve: string[]; timeoutMs?: number };
+  /** The daemon's `launchMaterial` section (PL-12), its file's path expanded: the child asks it for this machine's panes too. Absent: the child's config has none. */
+  launchMaterial?: { command?: string[]; file?: string; timeoutMs?: number; onFail?: 'skip' | 'refuse' };
 }
 
 export interface LocalChildOptions {
@@ -77,6 +79,7 @@ export function writeLocalChild(c: LocalChildConfig, hostId: string, url: string
     ...(c.pane && Object.keys(c.pane).length ? { pane: c.pane } : {}),
     ...(c.observe === false ? { observe: { enabled: false } } : {}),
     ...(c.models ? { models: c.models } : {}),
+    ...(c.launchMaterial ? { launchMaterial: c.launchMaterial } : {}),
   };
   mkdirSync(c.dir, { recursive: true, mode: 0o700 });
   writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });

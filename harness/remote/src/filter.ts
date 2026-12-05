@@ -1,4 +1,4 @@
-import { execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import { checkLaunchRecord, execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -84,6 +84,8 @@ const HARNESS_BODIES = new Set([
   'notice',
   // The hook point before a pane-hosted agent is ended and its tab closed (session-placement §5.7).
   'session.closing',
+  // What the owner's launch material gave a launch there (docs/design/launch-material, PL-12): every field checked again below.
+  'launch.material',
 ]);
 
 /** Notice codes only the host writes about executors (and, observe-only §2.5, about an observed session's end); an executor's are rewritten to `other` (§6.7). */
@@ -133,6 +135,14 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     case 'session.ready':
       if (typeof b.nativeId === 'string') b.nativeId = `${ctx.machineId}/${b.nativeId}`;
       break;
+    case 'launch.material': {
+      // Rebuilt from the fields this version knows, each checked (a rev's charset, at most 16 names of 64 characters, a known reason, one redacted line); unknown state: dropped.
+      const r = checkLaunchRecord(b);
+      if (!r) return { effects };
+      // Of the session, never of a turn.
+      const { turnId: _turn, ...of } = e;
+      return { event: { ...of, body: r } as HarnessEvent, effects };
+    }
     case 'session.closing': {
       // The hook point before a close (session-placement §5.7): the machine as this host names it, beside the executor's instance and native id (names only).
       const t = b.transcript !== null && typeof b.transcript === 'object' && !Array.isArray(b.transcript) ? (b.transcript as Record<string, unknown>) : {};

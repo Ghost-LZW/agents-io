@@ -189,7 +189,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(wire.ExecRespondValue, { state: 'applied' })).toBe(true);
     expect(wire.EXEC_FEATURES.respond).toBe('respond');
     // The host's side: an executor declares cards only to a host whose welcome lists it.
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond' });
+    expect(wire.EXEC_HOST_FEATURES).toMatchObject({ respond: 'respond' });
     expect(EXEC_ERRORS.stale_request.retryable).toBe(false);
     expect(EXEC_ERRORS.decision_unavailable.retryable).toBe(false);
   });
@@ -209,6 +209,17 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     const ev = { t: 'ev', bid, esid, gen: 8, x: 3, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: 'u1' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p3' } } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);
     expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, why: 'whim' } } })).toBe(false);
+  });
+
+  it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', launchMaterial: 'launch.material' });
+    expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
+    const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
+    expect(errors(ExecExecutorFrame, ev)).toEqual([]);
+    expect(errors(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { t: 'launch.material', state: 'skipped', source: 'command', reason: 'timeout', message: 'the launch material command did not answer within 2000 ms' } } })).toEqual([]);
+    expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, state: 'maybe' } } })).toBe(false);
+    expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, ignored: Array.from({ length: 17 }, (_, i) => `n${i}`) } } })).toBe(false);
+    expect(errors(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { t: 'notice', code: 'launch_material', message: 'launch material skipped (file); the agent started without it' } } })).toEqual([]);
   });
 
   it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {

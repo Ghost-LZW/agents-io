@@ -28,6 +28,10 @@ import type { ObserveDeclaration, ObservePane, SessionEvent } from '@agents-io/p
  *   that is folded: a table from before the column has no such event in any log (only a daemon
  *   with the column writes it), so the column starts empty and folded up to each row's seq; a row
  *   an older daemon moved on (an input it admitted after a rollback) is caught up from there.
+ * - What the latest launch got from the owner's launch material (docs/design/launch-material,
+ *   PL-12): `launch_json`, folded from `launch.material` (the latest wins). A table from before the
+ *   column gets it added at open, empty: only a daemon with the column writes the event (an executor
+ *   sends it only to a host that lists the feature), so no older log has one.
  */
 
 /** One row of the index. */
@@ -59,6 +63,8 @@ export interface IndexRow {
   lastAt?: number;
   /** Feature `session.archive`: when it was put away (the `session.archived` event's `ts`); absent when it is not. */
   archivedAt?: number;
+  /** Launch material (PL-12): what the latest `launch.material` said (never the text); `at` its time. */
+  launch?: { state: 'applied' | 'skipped'; rev?: string; ignored?: string[]; reason?: string; at: number };
   /** The last durable seq folded in. */
   seq: number;
   /** `session.placed` was written (or the row was built from a log that had run): none is written again. */
@@ -90,6 +96,9 @@ const LISTING_COLUMNS = ['agent TEXT', 'machine TEXT', 'kind TEXT', 'title TEXT'
 /** Columns added for archiving (feature `session.archive`): added to an older table at open, already folded (no log has the event yet). */
 const ARCHIVE_COLUMNS = ['archived_at INTEGER', 'archived_seq INTEGER'] as const;
 
+/** The column added for launch material (PL-12): added to an older table at open, empty (no older log has the event). */
+const LAUNCH_COLUMNS = ['launch_json TEXT'] as const;
+
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
   lastAt: number;
@@ -101,7 +110,7 @@ const FIRST_LINE_MAX = 80;
 type Raw = Record<string, string | number | null>;
 
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
-const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line']] as const;
+const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json']] as const;
 
 export class SessionIndex {
   private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt', StatementSync>;
@@ -121,6 +130,7 @@ export class SessionIndex {
     const archiveMissing = ARCHIVE_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
     for (const c of archiveMissing) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     if (existed && archiveMissing.length) this.db.exec('UPDATE session_index SET archived_seq = seq');
+    for (const c of LAUNCH_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
@@ -292,6 +302,18 @@ export class SessionIndex {
       case 'permission.mode':
         if (b.model) this.update(key, { model_id: b.model, model_harness: e.harness });
         break;
+      // What the latest launch got from the owner's launch material (PL-12): names and a rev, never the text.
+      case 'launch.material':
+        this.update(key, {
+          launch_json: JSON.stringify({
+            state: b.state,
+            ...(b.rev !== undefined ? { rev: b.rev } : {}),
+            ...(b.ignored?.length ? { ignored: b.ignored } : {}),
+            ...(b.reason !== undefined ? { reason: b.reason } : {}),
+            at: typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0,
+          }),
+        });
+        break;
       case 'turn.started': {
         // A turn on another instance, or planning another model than the turn before (`/model`, a
         // preset): that is what runs now until a report says more. The same plan again keeps the
@@ -400,6 +422,7 @@ export class SessionIndex {
     put('createdAt', typeof r.created_at === 'number' ? r.created_at : undefined);
     put('lastAt', typeof r.last_at === 'number' ? r.last_at : undefined);
     put('archivedAt', typeof r.archived_at === 'number' ? r.archived_at : undefined);
+    put('launch', parse<NonNullable<IndexRow['launch']>>(r.launch_json));
     return out;
   }
 

@@ -31,6 +31,29 @@ const started = (turnId: string, initiator?: 'host' | 'harness') => ({ t: 'turn.
 const completed = (turnId: string, status: 'completed' | 'failed' = 'completed') => ({ t: 'turn.completed' as const, turnId, status });
 
 describe('proxy filter (host-executor §6.7)', () => {
+  it("passes an executor's launch.material rebuilt field by field: never of a turn, an unknown state dropped, a bad rev, extra fields, too many or secret names and a long message cut or dropped #PL-12", () => {
+    const log = new FakeLog();
+    const c = ctx(log);
+    const ok = filterExecutorEvent(ev(3, { body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 10, ignored: ['plugins'] } }), JID, c);
+    expect(ok.event).toMatchObject({ src: execSrc(JID, BID, 3), body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 10, ignored: ['plugins'] } });
+    const key = ['sk', 'ant', 'api03', 'Qx7'.repeat(10)].join('-');
+    const forged = filterExecutorEvent(
+      ev(4, { turnId: 't9', body: { t: 'launch.material', state: 'skipped', source: 'command', rev: 'two words', bytes: 1e9, ignored: Array.from({ length: 40 }, (_, i) => `n${i}`), reason: 'made-up', message: `x ${key} ${'y'.repeat(500)}`, instructions: 'TEXT' } as never }),
+      JID,
+      c,
+    );
+    const b = forged.event!.body as Record<string, unknown>;
+    expect(forged.event).not.toHaveProperty('turnId');
+    expect(b).not.toHaveProperty('rev');
+    expect(b).not.toHaveProperty('bytes');
+    expect(b).not.toHaveProperty('instructions');
+    expect(b.reason).toBe('invalid');
+    expect((b.ignored as string[]).length).toBe(16);
+    expect((b.message as string).length).toBeLessThanOrEqual(300);
+    expect(JSON.stringify(b)).not.toContain(key);
+    expect(filterExecutorEvent(ev(5, { body: { t: 'launch.material', state: 'pending', source: 'file' } as never }), JID, c).event).toBeUndefined();
+  });
+
   it('sets src from the frame, strips native and resolvers, forces request.resolved provenance, labels usage #HX-4', () => {
     const log = new FakeLog();
     log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });

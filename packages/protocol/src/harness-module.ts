@@ -3,6 +3,7 @@ import type { AdminContribution } from './admin-module.js';
 import type { SessionEvent } from './events.js';
 import type { HarnessAdapter, HarnessFactoryInit } from './harness.js';
 import type { KernelDatabase } from './module.js';
+import type { LaunchMaterialSupport } from './launch-material.js';
 
 /*
  * A harness kind as a module (core-slimming G3): its config shape, defaults and construction,
@@ -198,5 +199,11 @@ export interface HarnessModule<L = unknown> {
    */
   readonly needsKernel?: boolean;
   /** The adapter of one instance (or of a task run on it, its env joined to the instance's). Starts nothing: its first `probe` or `open` does. */
+  /**
+   * Launch material (docs/design/launch-material, PL-12): how this kind takes the owner's material
+   * at a launch (its native instruction text, whether its session environment takes
+   * `LAUNCH_MATERIAL_REV`). Absent: a session of this kind is never given any, and nothing is asked.
+   */
+  readonly launchMaterial?: LaunchMaterialSupport;
   create(init: HarnessModuleInit<L>): HarnessAdapter;
 }

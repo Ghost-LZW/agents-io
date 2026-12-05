@@ -110,6 +110,11 @@ import {
   type RunEnded,
   parseWaitActionId,
   CommandModelSource,
+  LaunchMaterialSource,
+  type LaunchMaterialSupport,
+  launchMaterialEvents,
+  prepareLaunch,
+  sessionWithEvents,
   hasProcessSettings,
   sameModelProcess,
   processSessionFilesDir,
@@ -633,6 +638,12 @@ export class Gateway {
    * daemon runs in its own process. The executor's implementation (`CommandModelSource`).
    */
   readonly modelSource: CommandModelSource;
+  /**
+   * Launch material (docs/design/launch-material, PL-12): the config's `launchMaterial` section, for
+   * the Claude Code and Codex sessions this daemon runs in its own process; absent without it (their
+   * opens as before, byte for byte).
+   */
+  private readonly launchMaterial: Omit<InProcessLaunch, 'support'> | undefined;
   /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
   private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
   /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
@@ -766,6 +777,9 @@ export class Gateway {
     modules: ModuleHost,
   ) {
     const c = o.config;
+    // Launch material (PL-12): before any instance is built (each takes it at its build).
+    const lm = c.launchMaterial;
+    this.launchMaterial = lm ? { source: new LaunchMaterialSource(() => lm), noticed: new Map(), log: (level, msg) => this.log(level, msg) } : undefined;
     // The default harness is built below and captures its media resolvers now.
     this.blobs = new FsBlobStore(c.blobs);
     this.harnessBlobs = readOnlyBlobs(this.blobs);
@@ -2043,14 +2057,18 @@ export class Gateway {
       return own;
     }
     if (inst.kind === EMBEDDED_HARNESS && !this.harnessRegistry.get(inst.kind)) throw new ConfigError(`harness instance ${inst.name} stands for the embedder's adapter (no harness kind is registered): pass it to Gateway.start (GatewayOptions.harness or buildHarness)`);
-    if (inst.kind !== 'module')
-      return buildHarness(inst, this.harnessBlobs, {
+    if (inst.kind !== 'module') {
+      const built = buildHarness(inst, this.harnessBlobs, {
         registry: this.harnessRegistry,
         log: this.instanceLog(inst.name),
         harness: (name) => this.otherInstance(name),
         kernel: this.harnessKernel(),
         ...(this.sessionFiles !== undefined ? { sessionFiles: this.sessionFiles } : {}),
       });
+      // Launch material (PL-12): only with the section, only for a kind whose module says how it takes it; an embedder's own adapter (`buildHarness` option) never.
+      const support = this.harnessRegistry.get(inst.kind)?.launchMaterial;
+      return this.launchMaterial && support ? built.withLaunch({ ...this.launchMaterial, support }) : built;
+    }
     const a = this.moduleAdapters.get(inst.name);
     if (!a) throw new Error(inst.unavailable ? `harness instance ${inst.name} is unavailable: ${inst.unavailable}` : `harness instance ${inst.name}: its module was not loaded`);
     return new InstanceHarness(inst, a);
@@ -6765,6 +6783,8 @@ ${a.summary}` }],
       ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
       ...(nativeId !== undefined ? { nativeId } : {}),
       observed,
+      // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
+      ...(row?.launch ? { launchMaterial: { ...row.launch, ...(row.launch.ignored ? { ignored: [...row.launch.ignored] } : {}) } } : {}),
     };
   }
 
@@ -8069,7 +8089,7 @@ const OWNER_DM_FLAG = 'owner-dm-route';
  */
 export function withAgent(a: HarnessAdapter, agent: AgentConfig, cwd: string | undefined): HarnessAdapter {
   if (!(a instanceof InstanceHarness)) return a;
-  return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, a.env, agent.instructions ?? a.instructions, a.profilesInOpen);
+  return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, a.env, agent.instructions ?? a.instructions, a.profilesInOpen, a.launch);
 }
 
 /** What the outbox takes when a delivery starts (`OutboxOptions.atSend`), kept in its in-flight mark (JSON data). */
@@ -8096,7 +8116,7 @@ interface LaunchAdapters {
  * get the env through their open args; their cwd is the lane's.
  */
 export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Record<string, string> | undefined): HarnessAdapter {
-  if (a instanceof InstanceHarness) return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, env, a.instructions, a.profilesInOpen);
+  if (a instanceof InstanceHarness) return new InstanceHarness({ ...a.instance, ...(cwd !== undefined ? { cwd } : {}) }, a.inner, env, a.instructions, a.profilesInOpen, a.launch);
   return env ? new LaunchEnvHarness(a, env) : a;
 }
 
@@ -8107,7 +8127,7 @@ export function withLaunch(a: HarnessAdapter, cwd: string | undefined, env: Reco
 function withExtraInstructions(a: HarnessAdapter, extra: string): HarnessAdapter {
   if (a instanceof InstanceHarness) {
     const combined = a.instructions ? `${a.instructions}\n\n${extra}` : extra;
-    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen);
+    return new InstanceHarness(a.instance, a.inner, a.env, combined, a.profilesInOpen, a.launch);
   }
   return new ExtraInstructionsHarness(a, extra);
 }
@@ -8379,10 +8399,17 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
     /** The agent's instructions (`HarnessOpenArgs.instructions`), unless an open gives its own. */
     readonly instructions?: string,
     profilesInOpen?: boolean,
+    /** Launch material (PL-12), applied innermost: after every instruction layer, on the arguments the kind's adapter gets. */
+    readonly launch?: InProcessLaunch,
   ) {
     super();
     this.id = instance.name;
     this.profilesInOpen = profilesInOpen ?? instance.kind === 'module';
+  }
+
+  /** The same instance with launch material (the gateway's, when its config has the section). */
+  withLaunch(launch: InProcessLaunch): InstanceHarness {
+    return new InstanceHarness(this.instance, this.inner, this.env, this.instructions, this.profilesInOpen, launch);
   }
 
   // Read through when asked: an adapter that learns them from its harness (`HarnessModule.probeAtStart`, a bridge) has them only after its first probe.
@@ -8401,7 +8428,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
   /** The same instance on the kind's adapter's own process (`HarnessAdapter.ownProcess`), present only when it has one. */
   get ownProcess(): ((o: { env: Record<string, string>; cwd?: string }) => InstanceHarness) | undefined {
     const inner = this.inner;
-    return typeof inner.ownProcess === 'function' ? (o) => new InstanceHarness(this.instance, inner.ownProcess!(o), undefined, this.instructions, this.profilesInOpen) : undefined;
+    return typeof inner.ownProcess === 'function' ? (o) => new InstanceHarness(this.instance, inner.ownProcess!(o), undefined, this.instructions, this.profilesInOpen, this.launch) : undefined;
   }
 
   /** The kind's takeover by its terminal UI (`HarnessAdapter.takeover`), present only when its adapter has one. */
@@ -8427,14 +8454,55 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
     const instructions = args.instructions ?? this.instructions;
     // Transitional: a module harness also gets them as `options.developerInstructions`, as before `instructions` existed.
     const legacy = i.kind === 'module' && instructions !== undefined ? { developerInstructions: instructions } : {};
-    return this.inner.open({
+    const opened: HarnessOpenArgs = {
       ...args,
       ...(i.cwd ? { cwd: i.cwd } : {}),
       options: { ...options, ...legacy, ...args.options },
       ...(env ? { env } : {}),
       ...(instructions !== undefined ? { instructions } : {}),
-    });
+    };
+    return this.launch ? this.openWithLaunch(opened, this.launch) : this.inner.open(opened);
   }
+
+  /**
+   * An open with this machine's launch material (PL-12): asked, applied after every instruction layer
+   * (`prepareLaunch`: not for the isolated posture or an ephemeral turn), the outcome written first in
+   * the session's stream (through the lane, like the harness's own events), with one notice per
+   * reason when skipped; `onFail: "refuse"` throws `launch_material_failed` and opens nothing.
+   */
+  private async openWithLaunch(args: HarnessOpenArgs, launch: InProcessLaunch): Promise<HarnessSession> {
+    const r = await prepareLaunch(launch.source, args, { kind: this.instance.kind, support: launch.support, hosting: 'headless', ephemeral: args.options?.ephemeral === true });
+    if (!r.ok) {
+      launch.log('warn', `${args.sessionKey}: launch material refused the open of ${this.instance.name}: ${r.error.detail.reason}`);
+      throw Object.assign(new Error(r.error.message), { code: r.error.code, detail: r.error.detail });
+    }
+    const s = await this.inner.open(r.args);
+    const o = r.outcome;
+    if (!o) return s;
+    let notice = false;
+    if (o.state === 'applied') launch.noticed.delete(args.sessionKey);
+    else if (launch.noticed.get(args.sessionKey) !== o.reason) {
+      launch.noticed.set(args.sessionKey, o.reason ?? 'invalid');
+      // Kept across a session's rebuilds (that is what makes it once per reason), so never cleared at its end: bounded instead.
+      if (launch.noticed.size > LAUNCH_NOTICED_MAX) launch.noticed.delete(launch.noticed.keys().next().value!);
+      launch.log('warn', `${args.sessionKey}: launch material skipped (${o.reason})`);
+      notice = true;
+    }
+    return sessionWithEvents(s, launchMaterialEvents(o, notice));
+  }
+}
+
+/** At most this many sessions remembered for launch material's one notice per reason (the oldest forgotten first: at worst one more notice). */
+const LAUNCH_NOTICED_MAX = 1024;
+
+/** The daemon's launch material for its in-process sessions (PL-12), shared by an instance's adapters. */
+export interface InProcessLaunch {
+  source: LaunchMaterialSource;
+  /** How the instance's kind takes it (its module's `launchMaterial`). */
+  support: LaunchMaterialSupport;
+  /** Per session: the reason of its last notice (one per reason until it applies again; at most `LAUNCH_NOTICED_MAX`, oldest dropped). */
+  noticed: Map<string, string>;
+  log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string) => void;
 }
 
 /**

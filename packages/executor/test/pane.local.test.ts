@@ -1,6 +1,7 @@
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
@@ -192,7 +193,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill']; hostFeatures?: string[] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
@@ -210,6 +211,7 @@ const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
 
 async function start(o: StartOptions = {}) {
   const host = new FakeHost();
+  if (o.hostFeatures) host.features = o.hostFeatures;
   cleanup.push(() => host.close());
   const url = await host.ready();
   const base = tmp('aio-pane-');
@@ -751,6 +753,8 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
       proc: o.proc ?? (() => ({ startSec: p.start, command: '/usr/local/bin/claude --session-id x' })),
       held: async (id) => (asked.push(id), o.held ? await o.held(id) : []),
       ...(o.herdr ? { herdr: o.herdr } : {}),
+      ...(o.config ? { config: o.config } : {}),
+      ...(o.hostFeatures ? { hostFeatures: o.hostFeatures } : {}),
     });
     await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     await t.host.cmd(turn(2, 'turn_1', 'hi'));
@@ -802,6 +806,55 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(await t.host.cmd(again)).toMatchObject({ ok: true, value: { state: 'accepted' } });
     expect(t.herdr.tabs).toHaveLength(2);
     expect(t.herdr.lines).toHaveLength(2);
+  }, 20_000);
+
+  it('launch material in a pane (PL-12): the first launch carries the file after the session, with LAUNCH_MATERIAL_REV; a deferred reopen asks nothing; the start again asks once and carries it; never in a frame, a herdr line or the journal #PL-12', async () => {
+    const marker = `pane-house-rule-${randomUUID()}`;
+    const dir = tmp('aio-pane-lm-');
+    const md = join(dir, 'launch.md');
+    writeFileSync(md, `${marker}\n`);
+    const t = await up({ config: { launchMaterial: { file: md } }, hostFeatures: ['respond', 'launch.material'] });
+    const outcomes = () => bodies(t.host).filter((b) => b.t === 'launch.material') as Array<{ state: string; rev?: string }>;
+    // The open asked once; its first launch (the first turn) carries the text and the rev.
+    expect(outcomes()).toEqual([{ t: 'launch.material', state: 'applied', source: 'file', rev: expect.stringMatching(/^sha256:[0-9a-f]{16}$/), bytes: marker.length + 1 }]);
+    const rev = outcomes()[0]!.rev!;
+    expect(t.st.argv).toEqual([t.claude, '--session-id', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--append-system-prompt', `${marker}\n`, '--', 'hi']);
+    expect(t.st.env.LAUNCH_MATERIAL_REV).toBe(rev);
+    await t.exit();
+    // The lane's reopen after the exit is deferred (no tab, nothing launched): nothing asked.
+    expect(await t.host.cmd({ ...paneOpen(3, 2, { resume: t.uuid }), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebuilt', paneStart: { state: 'pending' } } });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(outcomes()).toHaveLength(1);
+    // The next message starts it again: one more outcome, and the new process carries the text and the rev.
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(outcomes()).toHaveLength(2);
+    const st2 = t.herdr.starts[1]!;
+    expect(st2.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--append-system-prompt', `${marker}\n`, '--', 'again']);
+    expect(st2.env.LAUNCH_MATERIAL_REV).toBe(rev);
+    await t.exec.stop();
+    expect(JSON.stringify(t.host.all())).not.toContain(marker);
+    expect(JSON.stringify(t.herdr.lines)).not.toContain(marker);
+    expect(t.logs.join('\n')).not.toContain(marker);
+    const state = (d: string): string => readdirSync(d).map((e) => (statSync(join(d, e)).isDirectory() ? state(join(d, e)) : readFileSync(join(d, e), 'utf8'))).join('');
+    expect(state(t.stateDir)).not.toContain(marker);
+  }, 20_000);
+
+  it('launch material in a pane, onFail refuse: a start again whose file is gone is refused with launch_material_failed and launches nothing #PL-12', async () => {
+    const dir = tmp('aio-pane-lm-');
+    const md = join(dir, 'launch.md');
+    writeFileSync(md, 'Keep the basic configuration unchanged.\n');
+    const t = await up({ config: { launchMaterial: { file: md, onFail: 'refuse' } }, hostFeatures: ['respond', 'launch.material'] });
+    expect(t.st.argv).toContain('--append-system-prompt');
+    await t.exit();
+    rmSync(md);
+    expect(await t.host.cmd({ ...paneOpen(3, 2, { resume: t.uuid }), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    // Past the 10 s an answer is reused for: the next launch reads the file again.
+    const rt = t.exec.runtimes.get(HOST_ID) as unknown as { launchSource: { cache: Map<string, unknown> } };
+    rt.launchSource.cache.clear();
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'again'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'launch_material_failed', detail: { reason: 'file' } } });
+    expect(t.herdr.starts).toHaveLength(1);
+    expect(t.herdr.tabs).toHaveLength(1);
   }, 20_000);
 
   it('a start again whose tab create times out is refused; no later message of that open asks for another tab (PL-9: at most one per open); a new open may ask once more', async () => {

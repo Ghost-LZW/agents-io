@@ -1886,6 +1886,67 @@
                 {
                   "type": "object",
                   "required": [
+                    "t",
+                    "state",
+                    "source"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "launch.material",
+                      "type": "string"
+                    },
+                    "state": {
+                      "anyOf": [
+                        {
+                          "const": "applied",
+                          "type": "string"
+                        },
+                        {
+                          "const": "skipped",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "source": {
+                      "anyOf": [
+                        {
+                          "const": "command",
+                          "type": "string"
+                        },
+                        {
+                          "const": "file",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "rev": {
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "bytes": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ignored": {
+                      "maxItems": 16,
+                      "type": "array",
+                      "items": {
+                        "maxLength": 64,
+                        "type": "string"
+                      }
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "maxLength": 300,
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
                     "t"
                   ],
                   "properties": {
@@ -2729,6 +2790,10 @@
                         },
                         {
                           "const": "model_warn",
+                          "type": "string"
+                        },
+                        {
+                          "const": "launch_material",
                           "type": "string"
                         },
                         {

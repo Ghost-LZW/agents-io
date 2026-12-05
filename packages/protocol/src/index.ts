@@ -28,3 +28,4 @@ export * from './admin-module.js';
 export * from './module.js';
 export * from './validate.js';
 export * from './preface.js';
+export * from './launch-material.js';

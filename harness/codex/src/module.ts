@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
-import type { HarnessChildSecrets, HarnessModule, HarnessResolveContext } from '@agents-io/protocol';
+import type { HarnessChildSecrets, HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
 import { CODEX_DECLARATIONS, CodexHarness, type CodexTransportOption } from './harness.js';
 import type { CodexProfile } from './map.js';
 
@@ -70,11 +70,22 @@ function transportOf(t: Static<typeof Transport> | undefined, defaultStateDir: s
   return { ...t, ...(t.path ? { path: path(t.path) } : {}), ...(stateDir ? { stateDir } : {}) };
 }
 
+/**
+ * Launch material (docs/design/launch-material, PL-12): developer instructions after the session's
+ * (or, without them, after the instance's `developerInstructions`). No rev in the environment: one
+ * app-server serves every session, and its `open` refuses a per-session one.
+ */
+export const CODEX_LAUNCH_MATERIAL: LaunchMaterialSupport = {
+  revEnv: false,
+  native: (options) => (typeof options.developerInstructions === 'string' ? { text: options.developerInstructions } : {}),
+};
+
 export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   kind: 'codex',
   schema: Instance,
   defaults: { model: '', modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL', configDirEnv: ['CODEX_HOME'] },
   declares: CODEX_DECLARATIONS,
+  launchMaterial: CODEX_LAUNCH_MATERIAL,
   legacy: {
     schema: LegacySection,
     envPrefixes: ['OPENAI_', 'CODEX_'],
