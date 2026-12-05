@@ -3,6 +3,7 @@ import { InputRecord } from './inbound.js';
 import { HarnessCaps, RunSpec } from './run.js';
 import { HarnessEvent, ObservePane } from './events.js';
 import { HarnessDeclares } from './wire.js';
+import { MODEL_NAME_PATTERN } from './model-source.js';
 
 /*
  * The executor link (docs/design/host-executor §3, §5): a session host and an executor, the
@@ -533,6 +534,24 @@ export const EXEC_ERRORS = {
   pane_unsupported: { retryable: false },
   /** Pane: the tab, the launch or the start failed (`detail.step`: `tab` | `launch` | `exited`; `detail.pane` when a tab exists). Never retried: a tab may be open. */
   pane_start_failed: { retryable: false },
+  /** Models: no source on this machine knows `namedModel` (`detail.sources`: the sources asked). */
+  model_unknown: { retryable: false },
+  /**
+   * Models: the name is known and not ready here (`detail.why`, from the source), or of another
+   * kind than the instance (`detail.harness`, `.kind`), or it cannot run here (`detail.reason`:
+   * `model_launch` this harness cannot take a resolved model's settings, `bypass_models` the
+   * instance bypasses permissions by model id, `pane` a pane binding cannot change its settings).
+   */
+  model_unavailable: { retryable: false },
+  /** Models: the resolver timed out, exited non-zero or printed something unparsable (`detail.source`, `detail.reason`, `detail.stderr`: its one stderr line). */
+  model_source_failed: { retryable: false },
+  /** Models: the resolver's answer has a wrong field, a variable or an argument a resolver may not set (`detail.field`, `detail.arg`; PL-8). */
+  model_source_invalid: { retryable: false },
+  /**
+   * Models: a `startTurn` whose `namedModel` needs other process settings than the binding was
+   * opened with; the host closes the binding and opens it again with `resume`, then runs the turn.
+   */
+  reopen_needed: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -602,6 +621,13 @@ export const ExecOpenCmd = cmd('open', {
    * herdr tab on this machine instead of headless. Only to an executor whose `hello` lists `pane`.
    */
   pane: Type.Optional(ExecPaneOpen),
+  /**
+   * Feature `models` (docs/design/session-placement §2.3): a model name this machine's resolver
+   * turns into the harness's settings here (env, unset, allowlisted arguments, model, effort). A
+   * name, never settings: the executor resolves it at this open and at a rebuild (the journal keeps
+   * the name only, PL-2). Only to an executor whose `hello` lists `models`.
+   */
+  namedModel: Type.Optional(Type.String({ pattern: MODEL_NAME_PATTERN })),
 });
 export type ExecOpenCmd = Static<typeof ExecOpenCmd>;
 
@@ -610,6 +636,11 @@ export const ExecStartTurnCmd = cmd('startTurn', {
   turnId: Type.String({ minLength: 1 }),
   inputs: Type.Array(InputRecord),
   run: Type.Optional(RunSpec),
+  /**
+   * Feature `models`: the turn's model name. Its cached resolution gives the turn's model and
+   * effort; one whose process settings differ from the binding's is refused `reopen_needed`.
+   */
+  namedModel: Type.Optional(Type.String({ pattern: MODEL_NAME_PATTERN })),
 });
 export type ExecStartTurnCmd = Static<typeof ExecStartTurnCmd>;
 
@@ -691,13 +722,18 @@ export type ExecRes = Static<typeof ExecRes>;
 /**
  * Executor features (`hello.exec.features`) a host checks before it sends what needs them. `query`:
  * the executor answers `q` with `qr` (op `place.check`). `pane`: it takes `open.pane` and
- * `place.check` with `pane: true` (docs/design/session-placement §5.3). A host never sends what a
- * feature carries to an executor that does not list it; an older host never sends it at all.
+ * `place.check` with `pane: true` (docs/design/session-placement §5.3). `models`: it answers
+ * `models.list` and `place.check` with `namedModel` / `bid`, and takes `namedModel` on `open` and
+ * `startTurn` (§2.3; listed whether or not a resolver is configured there). A host never sends
+ * what a feature carries to an executor that does not list it; an older host never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models' } as const;
 
-/** The query ops and the executor feature each needs. */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query } as const;
+/**
+ * The query ops and the executor feature each needs. `models` (docs/design/session-placement
+ * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`).
+ */
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /** A query's deadline on the host (it is unbound and read only: nothing waits on it but the asker). */
@@ -710,7 +746,10 @@ export const EXEC_QUERY_DEADLINE_MS = 10_000;
  * driven instance of `kind`) be refused, with the same checks as `open`; with `pane: true` (feature
  * `pane`) also whether a new herdr tab could open on `server` (absent: the configured one). Only
  * to an executor whose `hello` listed the op's feature (`EXEC_QUERY_OPS`), and `pane` only to one
- * that lists `pane`.
+ * that lists `pane`. Feature `models`: `place.check` with `namedModel` also resolves that name
+ * here as an `open` would (the target is then of the name's harness kind unless named), and with
+ * `bid` says whether that binding needs a new process for it; `models.list` `{}` lists this
+ * machine's resolver's names.
  */
 export const ExecQuery = Type.Object({
   t: Type.Literal('q'),
@@ -732,6 +771,14 @@ export type ExecQueryError = Static<typeof ExecQueryError>;
  * `unsupported` (an op it does not know). With `pane: true` the value adds `pane: { state: "ready",
  * server }`, or it refuses `herdr_unavailable` (`detail.reason`: `not_installed` | `not_running` |
  * `off` | `server_unknown`) or `pane_unsupported` (`detail.reason: "kind"`, `detail.kind`).
+ * With `namedModel` (feature `models`) the value adds `model: { name, harness, model?, effort?,
+ * profile?, ready: true, envKeys }` (env **names**, never values, PL-2) and, with `bid`, `process:
+ * "same" | "differs"`; or it refuses `model_unknown` (`detail.sources`), `model_unavailable`
+ * (`detail.why`), `model_source_failed` (`detail.source`, `.reason`, `.stderr`) or
+ * `model_source_invalid` (`detail.field`, `.arg`). `models.list`'s value: `{ source: { state:
+ * "ok" | "failed" | "none", message?, stderr? }, models: [{ name, harness, ready, why?,
+ * description?, profile?, model?, effort? }] }` (`none`: no resolver configured here; `stderr`: the
+ * failed resolver's last line, redacted).
  */
 export const ExecQueryResult = Type.Object({
   t: Type.Literal('qr'),
@@ -747,9 +794,9 @@ export type ExecQueryResult = Static<typeof ExecQueryResult>;
 /** The fields of a command envelope. */
 export const EXEC_CMD_FIELDS = ['t', 'cid', 'n', 'op', 'bid', 'gen', 'esid', 'he'] as const;
 /** The only host fields an `open` may carry besides the envelope. */
-export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane'] as const;
+export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane', 'namedModel'] as const;
 /** The only host fields a `startTurn` may carry besides the envelope. */
-export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run'] as const;
+export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] as const;
 /** The `open.pane` fields a host may send. */
 export const EXEC_PANE_FIELDS = ['server', 'label', 'start'] as const;
 /** The `RunSpec` fields a host may send. */

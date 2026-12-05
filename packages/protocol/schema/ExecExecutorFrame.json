@@ -227,6 +227,55 @@
                         }
                       }
                     ]
+                  },
+                  "modelLaunch": {
+                    "anyOf": [
+                      {
+                        "const": "open",
+                        "type": "string"
+                      },
+                      {
+                        "const": "own-process",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "modelArgs": {
+                    "type": "array",
+                    "items": {
+                      "additionalProperties": false,
+                      "type": "object",
+                      "required": [
+                        "flag",
+                        "to"
+                      ],
+                      "properties": {
+                        "flag": {
+                          "pattern": "^-{1,2}[A-Za-z][A-Za-z0-9-]*$",
+                          "type": "string"
+                        },
+                        "key": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "to": {
+                          "anyOf": [
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "effort",
+                              "type": "string"
+                            },
+                            {
+                              "const": "launch",
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      }
+                    }
                   }
                 }
               },
@@ -3065,6 +3114,10 @@
                         },
                         {
                           "const": "executor_away",
+                          "type": "string"
+                        },
+                        {
+                          "const": "model_warn",
                           "type": "string"
                         },
                         {

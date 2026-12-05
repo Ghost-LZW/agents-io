@@ -3,6 +3,7 @@ import type { RunSpec, HarnessCaps } from './run.js';
 import type { Decision } from './requests.js';
 import type { HarnessEvent } from './events.js';
 import type { LiveFramesFormat, LiveMedia } from './channel.js';
+import type { ModelArgRule, ModelLaunch } from './model-source.js';
 
 export interface HarnessOpenArgs {
   sessionKey: string;
@@ -43,6 +44,19 @@ export interface HarnessOpenArgs {
    * settings allow-lists, and force explicit confirmation for shell commands.
    */
   isolatedPosture?: boolean;
+  /**
+   * A resolved model's variables to remove from this session's child environment, after every
+   * other layer (docs/design/session-placement §2.3, `modelLaunch: 'open'`); only variables a
+   * resolver may change (`modelEnvKeyAllowed`, PL-8). Never logged.
+   */
+  unsetEnv?: string[];
+  /**
+   * A resolved model's command-line arguments for this session's harness process, already through
+   * the adapter's allowlist (`modelArgs`, INVARIANTS PL-8): only `launch` entries, never a
+   * permission, tool, MCP, settings or prompt flag (an adapter whose allowlist has no `launch`
+   * entry, as Claude Code's, never gets any). Never logged.
+   */
+  launchArgs?: string[];
 }
 
 /**
@@ -70,6 +84,18 @@ export interface BlobAccess {
  * a task run's in `HarnessOpenArgs.env` whatever it declares.
  */
 export type SessionEnvSupport = 'open' | 'own-process' | { readonly refused: string };
+
+/**
+ * `HarnessAdapter.ownProcess`'s argument: the session's env (the top layer of that process's
+ * environment) and directory; a resolved model's variables to remove and its allowlisted
+ * command-line arguments (feature `models`, `modelLaunch: 'own-process'`).
+ */
+export interface OwnProcessArgs {
+  env: Record<string, string>;
+  cwd?: string;
+  unsetEnv?: string[];
+  launchArgs?: string[];
+}
 
 /** Start a realtime voice session on the harness session's native thread (decision 11). */
 export interface LiveStartArgs {
@@ -314,7 +340,22 @@ export interface HarnessAdapter {
    * session's lane closes or the run ends. `cwd` is where that session or run works (its opens
    * say so too).
    */
-  ownProcess?(o: { env: Record<string, string>; cwd?: string }): HarnessAdapter;
+  ownProcess?(o: OwnProcessArgs): HarnessAdapter;
+  /**
+   * Static (feature `models`, docs/design/session-placement §2.3): how a resolved model's process
+   * settings (env, unset, arguments) reach this harness. `'open'`: per session, through
+   * `HarnessOpenArgs.env` / `.unsetEnv` / `.launchArgs` (one child per session: Claude Code).
+   * `'own-process'`: on a process of the session's own (`ownProcess` with `unsetEnv` and
+   * `launchArgs`: Codex over stdio). Absent: it takes names of agents-io's own config only, and a
+   * resolved name is refused `model_unavailable`.
+   */
+  readonly modelLaunch?: ModelLaunch;
+  /**
+   * Static: the closed allowlist of a resolver's arguments this harness takes (INVARIANTS PL-8),
+   * each mapped to `RunSpec.model`, `RunSpec.effort` or its own command line; any other argument
+   * refuses the resolution (`model_source_invalid`). Absent: none (a resolver's `args` must be empty).
+   */
+  readonly modelArgs?: readonly ModelArgRule[];
   /**
    * Static: `'durable'` means a turn is dispatched by recording it, not by a call that waits for
    * the harness (a harness on another machine, docs/design/host-executor §6.2). For such an adapter

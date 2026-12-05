@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { EXEC_QUERY_OPS, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult } from '@agents-io/protocol';
+import { EXEC_QUERY_OPS, type CatalogEntry, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult, type ModelSourceError, type ModelSourceResult } from '@agents-io/protocol';
 import { readPaneDefault, type ExecutorConfig, type Instance, type PaneSettings } from './config.js';
 import { resolveCwd } from './open-args.js';
 import type { PaneHerdr } from './pane/herdr.js';
@@ -17,17 +17,54 @@ import type { PaneHerdr } from './pane/herdr.js';
 
 const no = (code: string, message: string, detail?: Record<string, unknown>): ExecQueryError => ({ code, message, retryable: false, ...(detail ? { detail } : {}) });
 
-/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`). */
-export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr): Promise<ExecQueryResult> {
-  if (!(q.op in EXEC_QUERY_OPS)) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
-  const r = placeCheck(q.args, cfg);
-  if (r.ok && q.args.pane === true) {
-    const p = await paneCheck(q.args, r.value.kind, cfg, herdr);
+/**
+ * Feature `models` (session-placement §2.3): what the queries ask of this machine's resolver. The
+ * runtime answers them (it keeps each binding's resolution, for `bid`).
+ */
+export interface QueryModels {
+  /** `models.list`'s value. */
+  list(): Promise<Record<string, unknown>>;
+  /** The catalog entry of a name (its harness kind decides the target when none is named). */
+  entry(name: string): Promise<ModelSourceResult<CatalogEntry>>;
+  /** `name` resolved for `inst` as an open would: its display view, and with `bid` whether that binding needs a new process for it. */
+  check(name: string, inst: Instance, bid?: string): Promise<ModelSourceResult<{ model: Record<string, unknown>; process?: 'same' | 'differs' }>>;
+}
+
+const qerr = (e: ModelSourceError): ExecQueryError => ({ code: e.code, message: e.message, retryable: false, detail: e.detail });
+
+/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`). */
+export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels): Promise<ExecQueryResult> {
+  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models)) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
+  if (q.op === 'models.list') return { t: 'qr', qid: q.qid, ok: true, value: await models!.list() };
+  const name = typeof q.args.namedModel === 'string' && q.args.namedModel !== '' ? q.args.namedModel : undefined;
+  if (name !== undefined && !models) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', 'this executor does not resolve model names') };
+  let args = q.args;
+  // A catalog name without a target or a kind: its kind (the list's `harness`) chooses the target, after the directory.
+  if (name !== undefined && typeof args.target !== 'string' && typeof args.kind !== 'string') {
+    const cwdOnly = placeCheck({ ...(typeof args.cwd === 'string' ? { cwd: args.cwd } : {}) }, cfg);
+    if (!cwdOnly.ok) return { t: 'qr', qid: q.qid, ok: false, error: cwdOnly.error };
+    const e = await models!.entry(name);
+    if (!e.ok) return { t: 'qr', qid: q.qid, ok: false, error: qerr(e.error) };
+    args = { ...args, kind: e.value.harness };
+  }
+  const r = placeCheck(args, cfg);
+  if (!r.ok) return { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  let value: Record<string, unknown> = r.value;
+  if (name !== undefined) {
+    const inst = r.value.target !== undefined ? cfg.instances.get(r.value.target) : undefined;
+    if (!inst) return { t: 'qr', qid: q.qid, ok: false, error: no('harness_unknown', 'no driven instance here for that name', { kinds: [] }) };
+    const bid = typeof args.bid === 'string' ? args.bid : undefined;
+    const m = await models!.check(name, inst, bid);
+    if (!m.ok) return { t: 'qr', qid: q.qid, ok: false, error: qerr(m.error) };
+    value = { ...value, ...m.value };
+  }
+  if (args.pane === true) {
+    const p = await paneCheck(args, r.value.kind, cfg, herdr);
     // The directory passed: said with the refusal (`detail.cwd`, home shortened), for a create that runs headless instead.
     if (!p.ok) return { t: 'qr', qid: q.qid, ok: false, error: { ...p.error, detail: { ...p.error.detail, cwd: r.value.cwd } } };
-    return { t: 'qr', qid: q.qid, ok: true, value: { ...r.value, pane: p.value } };
+    value = { ...value, pane: p.value };
   }
-  return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  return { t: 'qr', qid: q.qid, ok: true, value };
 }
 
 /**

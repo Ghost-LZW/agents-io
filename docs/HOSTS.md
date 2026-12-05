@@ -290,6 +290,7 @@
 - **2026-12-05（§4.22 之后：占着会话的主体也能改它的模型与 effort）**：都是追加的，协议帧不变。嵌入方：`ControlArgs` 多可选的 `holder`（一个主体 id，只在不是主人的调用者 `set_model` / `set_effort` 时给），缺省的 `Policy.control` 对这两个 op 也许它；`session.create` 建的会话的放置记录多 `creator`（之前建的没有，只能凭自己的轮次）。不是主人的调用者原来改任何会话都是 `forbidden`（缺省策略没有轮次可比），现在占着的会话里按 `sessionParams.models` 的授权改。
 - **2026-12-05（herdr 新标签页第 1b 步：放置、缺省、授权、本机与聊天，§4.21；INVARIANTS PL-9）对严格校验的宿主可见的协议变化**：都是追加的。`Placement` 多可选的 `hosting`（`headless` | `pane` | `terminal`；JSON Schema `Placement.json`，`SessionInfo.json`、`AdminSessions.json`、`SessionCreateAnswer.json` 随之变）；`PlacementMachine` 多可选的 `pane`（`PlacementPane { mux, state?, servers?, default, kinds }`；`PlacementMachine.json`、`MachinesAnswer.json` 随之变）；`session.create` 多可选的 `declares`（字符串数组；带 `session.pane` 的客户端点名机器又没带 `pane` 时取那台机器的 `pane.default`，`ClientFrame.json` 随之变）；带了 `declares: ["session.pane"]` 与 `machine` 的新建，答复里就有 `hosting`（取了缺省的也算）。agent 的 `sessionParams` 多可选的 `panes`（布尔，缺省 false）。执行端链路：`hello` 多可选的 `pane`（`ExecPaneInfo { state, servers?, default, kinds }`，只在列了 feature `pane` 时；`ExecExecutorFrame.json` 随之变）；清单项的 `mode` 多一个值 `pane`（只接带 `pane` 的 `open` 的实例）；`open` 一个只在窗格里跑的实例却没带 `pane` 拒 `pane_unsupported`（`detail.reason: "pane_only"`）；执行端配置多 `pane.default`，实例多 `mode: "pane"`，实例的 `env` 值可以是 `null`（删掉那个变量）。`Placement.hosting` 的 `terminal` 也包括现在被 `aio tui` 拿着的会话；窗格托管的会话的 `placement.pane` 只在它的绑定活着时出现。宿主配置 `executors` 多可选的 `local`。聊天 `/new` 多 `--pane`、`--pane-required`、`--headless`；`/help` 的 `/new` 一行随之变。
 - **2026-12-05（往期会话的列表，§4.23；INVARIANTS PL-10）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `sessions.past`（答 `SessionsPastAnswer`，JSON Schema `SessionsPastAnswer.json`；`ClientFrame.json` 随之变）；`features` 多 `sessions.past`。进程内的接缝：`HarnessAdapter` 多可选的 `pastSessions`（`PastQuery`、`NativePast`、`PastCursor`；Claude Code 与 Codex 的适配器有），`KernelContext.sessions` 多 `past(q, origin)`，嵌入方的 `KernelBackend` 多 `sessionsPast`。会话索引的表多几列（启动时加上并从日志补上，旧版本的守护进程不读它们）。命令行 `aio sessions` 多 `--past`（与 `--on`、`--cwd`、`--under`、`--agent`、`--kind`、`--limit`、`--before`、`--json`）；聊天多 `/past`（`/help` 多一行）。
+- **2026-12-05（执行端的模型解析器，§4.24；INVARIANTS PL-2、PL-8）对严格校验的宿主可见的协议变化**：都是追加的。执行端链路：feature `models`，查询 op `models.list`，`place.check` 多 `namedModel` 与 `bid`（答复多 `model`、`process`），`open` / `startTurn` 多顶层的 `namedModel`，错误码多 `model_unknown`、`model_unavailable`、`model_source_failed`、`model_source_invalid`、`reopen_needed`（`ExecHostFrame.json`、`ExecExecutorFrame.json` 随之变）。harness：`HarnessOpenArgs` 多 `unsetEnv`、`launchArgs`，`HarnessAdapter` 多 `modelLaunch`、`modelArgs`（声明键，`HarnessDeclares.json`、`ProbeResult.json` 随之变；把声明键列在错误信息里的 `bad declares.<键> (not a declaration: …)` 多两个名字），`ownProcess` 的参数多 `unsetEnv`、`launchArgs`（`OwnProcessArgs`），桥接的 `open` 帧多 `unsetEnv`、`launchArgs`（`HarnessHostFrame.json` 随之变）。会话事件：notice 码多 `model_warn`（`SessionEvent.json`、`HarnessEvent.json`、`HarnessAdapterFrame.json`、`ServerFrame.json` 随之变）。执行端配置多 `models` 段，命令行多 `aio exec models`。守护进程这边还没有任何变化（§4.23「还没有」）。
 
 ### 4.6 模型生成的话题标题（模块 `topic-title`）
 
@@ -912,6 +913,64 @@ await agent.runAgent({ runId: 'r1' }, { onEvent: ({ event }) => console.log(even
 - **索引多几列**（PL-6）：`agent`、`machine`、`kind`、`title`、`first_line`、`created_at`、`last_at`、`bound_json`（绑定过的每个原生 id，只增不删）、`listed_seq`，外加按 `(last_at, session_key)` 的索引，由每个持久事件折叠；旧的表启动时加列，并从每个日志现有的部分补上（修剪过的日志从剩下的部分）；回滚之后旧版本往前折叠过的行，下次打开从 `listed_seq` 补上。原生会话没被打开时，什么都不写进日志或索引。
 - **命令行**：`aio sessions --past [--on <机器>] [--cwd <目录> [--under]] [--agent <a>] [--kind <k>] [--limit n] [--before <游标>] [--json]`：一行一个（编号、什么时候、agent、kind、`机器:目录`、标题、`idle (hosted <key>)` 或 `not hosted`），有更多时最后一行是 `(more: aio sessions --past … --before c_…)`，`partial` 写在 stderr；`--json` 原样打出答复。相对的 `--cwd` 是这台机器的。退出码：0、65 被拒的值（`machine_unknown`、`no_agent`，stderr 第一个词是错误码）、69 没有守护进程或它太旧、2 帧的格式不收的值。按编号打开（`aio open`）是第 3 步。
 - **聊天**（CHANNELS.md）：`/past [--on <机器>] [--cwd <目录> [--under]] [--agent <a>] [--kind <k>]`，只给一对一聊天里的主人（列出的是别的对话的标题），一页十条，最后一行 `Earlier: /past … --before c_…` 翻页；别处一行说它在哪能用。只列，打开（Resume、View 按钮）是第 3 步。
+
+### 4.24 执行端的模型解析器：主人配置的命令把模型名变成那台机器上 harness 的设置（执行端 feature `models`；INVARIANTS PL-2、PL-8）
+
+`docs/design/session-placement/` §2.6 第 2 步的执行端一半（§2.3「The model source seam」）。原先模型名只来自 agents-io 自己的配置（`preset:`、`instance:`、`id:`，§4.20）；一个显示端的模型目录（一个名字在不同机器上是登录、是某个端点、带不同的钥匙）没有地方接进来。现在执行端可以配一个**主人配置的命令**：它列出名字，并把一个名字变成**这台机器上** harness 的设置；设置（可能含钥匙）只进 harness 的进程环境，不过链路、不进日志、journal、argv 或任何列表。不配它时一切照旧：agents-io 自己的配置是完整的模型来源。
+
+**主人怎样配**（只在那台执行端机器上，写它的配置，0600；运行中的执行端下次启动时读）：
+
+```text
+$ aio exec models set --list "<程序> <参数…> --json" --resolve "<程序> <参数…> {name} --json" [--timeout <毫秒>]
+$ aio exec models            # 显示
+$ aio exec models clear      # 去掉
+```
+
+```jsonc
+// 执行端配置（config.json）里的样子
+"models": {
+  "list":    ["<程序>", "<参数…>", "--json"],
+  "resolve": ["<程序>", "<参数…>", "{name}", "--json"],
+  "timeoutMs": 5000            // 可选，100–9000，缺省 5000：一次解析（没缓存的 list 加 resolve）的总预算
+}
+```
+
+**命令要做到的**（不经 shell；按 shell 的规则把 `--list` / `--resolve` 的字符串切成 argv，引号与反斜杠照 shell；`{name}` 必须是 `resolve` 的一个完整元素，换成名字后仍是一个元素）：
+
+- 不读 stdin（是 `/dev/null`）。环境是 harness 将拿到的环境：执行端自己的环境，加上实例的 `env`（`null` 的删掉），所以登录检查看见的是 harness 会看见的地址与钥匙变量。只有 `models.list` 查询（不对某个实例）用执行端自己的环境。
+- `list` 在 stdout 打印一个 JSON 数组：`[{ "name", "harness", "ready"?, "why"?, "description"?, "profile"?, "model"?, "effort"? }]`。`name` 符合 `^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$`，`harness` 是 kind（`claude-code`、`codex`、…），`ready: false` 带 `why` 时那个名字在这台机器上不可用。
+- `resolve <name>` 打印一个 JSON 对象：`{ "harness", "env"?: {KEY: value}, "unset"?: [KEY], "args"?: [..], "warn"?: [line], "model"?, "effort"?, "profile"? }`。
+- 退出码 0 才算答了；非 0、超时、启动不了、stdout 超过 64 KiB、不是 JSON 都是 `model_source_failed`（`detail.reason`：`exit` | `timeout` | `spawn` | `too_large` | `unparsable`），带它 stderr 的**最后一行**（`detail.stderr`，看起来像钥匙的词换成 `[redacted]`）；成功时 stderr 不记。形状不对是 `model_source_invalid`，`detail.field` 指出字段（从不给值）。超时到了就答，并杀掉命令的整个进程组（它起的子进程拿着 stdout 也不会拖住打开或查询）。
+- 列表在内存里留 10 秒（每个实例的环境各一份）；名字不在列表里是 `model_unknown`，不跑 `resolve`；`ready: false` 是 `model_unavailable`（`detail.why`）；列表里的 kind 与实例不同也是 `model_unavailable`。
+
+**解析器能设什么**（PL-8）：
+
+- `env` 与 `unset`：模型的端点、钥匙、区域、模型变量（`ANTHROPIC_*`、`OPENAI_*`、`AWS_*`、`CLAUDE_CODE_USE_BEDROCK` 等）。**不能**设也不能删：`PATH`、`HOME`、`USER`、`SHELL`、`TMPDIR`、`NODE_OPTIONS`、`NODE_PATH`、shell 与解释器的启动变量、`LD_*`、`DYLD_*`、`XDG_*`、`GIT_*`、`SSH_*`、`CLAUDE_CONFIG_DIR`、`CODEX_*`、`CLAUDE_CODE_*`（选提供方的几个除外）、`AIO_*`、`AGENTS_IO_*`；命中就是 `model_source_invalid`（`detail.field: "env.<KEY>"` 或 `"unset.<KEY>"`）。`unset` 可以删实例 `env` 设的变量（例如一个名字要直接登录、不走实例的端点）。
+- `args` 只过每个 adapter 的封闭白名单（`HarnessAdapter.modelArgs`）：Claude Code 只有 `--model`（成为 `RunSpec.model`）与 `--effort`（`RunSpec.effort`）；**不收** `--settings`（设置文件或内联 JSON 能写权限、hooks、钥匙助手），端点与钥匙走 `env`。Codex 收 `-m` / `--model` / `-c model=`（模型）、`-c model_reasoning_effort=`（effort）、`-c model_provider=`、`-c model_providers.<id>.{name,base_url,env_key,env_key_instructions,wire_api,requires_openai_auth,request_max_retries,stream_max_retries,stream_idle_timeout_ms}`、`-c model_providers.<id>.query_params.<k>`、`-c model_providers.<id>.env_http_headers.<header>` 与另外几个 `model_*` 键（留在 app-server 的命令行上）；不收 `http_headers`（头的值就是钥匙，用 `env_http_headers` 指向变量）、内联表与数组、审批、沙箱、MCP、指令、profile。别的一律 `model_source_invalid`（`detail.arg` 只给参数名；看起来像钥匙的名字也不给）。每个值都查是否像钥匙（已知前缀、`Bearer`、JWT、URL 里的 `key=`、长串），像就拒：钥匙放 `env`。
+- 实例的某个 profile 设了 `bypassModels`（按模型 id 跳过权限）时，改进程设置的解析一律 `model_unavailable`（`detail.reason: "bypass_models"`）：环境可以把那个 id 送到别的端点。
+- 不声明 `modelLaunch` 的 adapter 不收解析出的设置（`model_unavailable`，`detail.reason: "model_launch"`）。Claude Code 是 `'open'`（每个会话自己的 CLI 子进程，`env` 在最上层，`unset` 最后删）；Codex 经 stdio 是 `'own-process'`（每个绑定一个自己的 app-server，随绑定关闭），经共享的 unix 套接字不声明；桥接程序在 hello 里声明（`HarnessDeclares.modelLaunch` / `.modelArgs`）。
+
+**链路上**（只加不改；执行端在 `hello.exec.features` 里列 `models`，不论配没配解析器）：
+
+```jsonc
+{ "t": "q", "qid": "q_1", "op": "models.list", "args": {} }
+// → { "t": "qr", "qid": "q_1", "ok": true, "value": { "source": { "state": "ok" },      // "failed"（带 message、stderr）| "none"（没配）
+//      "models": [ { "name": "fast", "harness": "claude-code", "ready": true, "profile": "gw/fast", "description": "…" } ] } }
+{ "t": "q", "qid": "q_2", "op": "place.check", "args": { "cwd": "~/src/app", "namedModel": "fast", "bid": "b_…" } }   // bid 可选
+// → value 多 "model": { "name", "harness", "model"?, "effort"?, "profile"?, "ready": true, "envKeys": ["ANTHROPIC_BASE_URL", …] }
+//   带 bid 时多 "process": "same" | "differs"（换到这个名字要不要新进程；执行端自己比，宿主看不到设置或它的哈希）
+{ "t": "cmd", "op": "open", …, "namedModel": "fast" }        // 名字，不是设置；journal 只记名字，重建时再解析
+{ "t": "cmd", "op": "startTurn", …, "namedModel": "fast" }   // 用绑定缓存的解析，不跑命令
+```
+
+- `namedModel` 是命令的顶层字段（`EXEC_OPEN_FIELDS`、`EXEC_START_TURN_FIELDS`），不是 `RunSpec` 的；只发给列了 `models` 的执行端。`place.check` 带 `namedModel` 而不带 `kind` / `target` 时，用列表里那个名字的 kind 选实例。
+- 打开与重建时解析；解析结果按绑定只留在内存。`startTurn` 的名字与绑定的一样，或是最近一次带这个 `bid` 的 `place.check` 解析过的，就不跑命令；进程设置（`env`、`unset`、留在命令行上的参数）相同就只换这一轮的模型与 effort（没带 `run` 时用绑定打开时的运行）；不同就答 `reopen_needed`（不重试，什么都没开始），宿主关掉绑定、用 `resume` 重开；窗格里的绑定重开不了，答 `model_unavailable`（`detail.reason: "pane"`）。
+- effort：宿主发来的 `run.effort` 优先，然后是解析的 `effort`（或 `--effort` / `-c model_reasoning_effort`），然后是实例的。
+- 解析的 `warn` 在打开时成为一条 `notice`（`code: "model_warn"`，新 notice 码；`SessionEvent.json`、`HarnessEvent.json` 随之变）。
+- 新错误码（都不重试）：`model_unknown`（`detail.sources`）、`model_unavailable`（`detail.why` / `.reason`）、`model_source_failed`、`model_source_invalid`、`reopen_needed`。
+- 窗格（§4.21）：解析出的 `env` 与 `unset` 只经执行端本机的启动器套接字到终端界面，不经 herdr、那一行或启动器的参数（PL-9）。
+
+**还没有**（§2.6 第 2 步的宿主一半）：守护进程还不发 `namedModel`、不问 `models.list`；客户端帧 `models` 与 `KernelContext.models.list` 的 `sources` 仍只有 `config`，列表里还没有 `source: "catalog"` 的名字；守护进程自己的 `models` 配置段与插件的 `ModuleManifest.models` 也没有。所以现在显示端的插件还看不到目录里的名字；执行端这一半先合，宿主那一半接上以后，`models` 的条目是 `{ name, source: "catalog", harness, profile?, ready, why? }`。
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 

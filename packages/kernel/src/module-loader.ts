@@ -3,8 +3,10 @@ import { createRequire } from 'node:module';
 import { dirname, join, parse } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Type, type TSchema } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import {
   HARNESS_DECLARATION_KEYS,
+  ModelArgRule,
   errors,
   type BlobAccess,
   type ChannelAdapter,
@@ -21,8 +23,10 @@ import {
   type HarnessSession,
   type HarnessTakeover,
   type HarnessTakeoverArgs,
+  type ModelLaunch,
   type ModuleManifest,
   type NativeClient,
+  type OwnProcessArgs,
   type SessionEnvSupport,
 } from '@agents-io/protocol';
 import type { ModuleLaunch } from './config.js';
@@ -335,6 +339,14 @@ class DeclaredHarness implements HarnessAdapter {
     return this.inner.attach ?? this.declares.attach;
   }
 
+  get modelLaunch(): ModelLaunch | undefined {
+    return this.inner.modelLaunch ?? this.declares.modelLaunch;
+  }
+
+  get modelArgs(): readonly ModelArgRule[] | undefined {
+    return this.inner.modelArgs ?? this.declares.modelArgs;
+  }
+
   // The optional methods: bound to the adapter when it has them (anything else as it is, for the shape check).
   get detach(): (() => Promise<void>) | undefined {
     return this.method('detach');
@@ -353,7 +365,7 @@ class DeclaredHarness implements HarnessAdapter {
   }
 
   /** Its own process's adapter declares what this one's kind declares too. */
-  get ownProcess(): ((o: { env: Record<string, string>; cwd?: string }) => HarnessAdapter) | undefined {
+  get ownProcess(): ((o: OwnProcessArgs) => HarnessAdapter) | undefined {
     const f = this.inner.ownProcess;
     if (typeof f !== 'function') return f;
     return (o) => new DeclaredHarness(f.call(this.inner, o), this.declares);
@@ -435,5 +447,8 @@ function badStatic(a: Partial<Record<string, unknown>>, adapter = false): string
   if (adapter && env === 'own-process' && typeof a.ownProcess !== 'function') return "sessionEnv ('own-process' needs ownProcess)";
   if (a.attach !== undefined && a.attach !== 'join' && a.attach !== 'takeover') return "attach ('join' or 'takeover' when present)";
   if (adapter && a.attach === 'takeover' && typeof a.takeover !== 'function') return "attach ('takeover' needs takeover)";
+  if (a.modelLaunch !== undefined && a.modelLaunch !== 'open' && a.modelLaunch !== 'own-process') return "modelLaunch ('open' or 'own-process' when present)";
+  if (adapter && a.modelLaunch === 'own-process' && typeof a.ownProcess !== 'function') return "modelLaunch ('own-process' needs ownProcess)";
+  if (a.modelArgs !== undefined && !(Array.isArray(a.modelArgs) && a.modelArgs.every((r) => Value.Check(ModelArgRule, r)))) return 'modelArgs (an array of { flag, key?, to: model | effort | launch } when present)';
   return undefined;
 }

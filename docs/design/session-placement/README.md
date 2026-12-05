@@ -6,7 +6,8 @@
 > CLI; placement, the default, chat and `local`) are built: see the as-built notes under §5.6.
 > Increment 5 (§7 item 5, run config) is built except the remote reopen: see the as-built notes
 > under §3.5. Step 1 of §4.5 (listing earlier sessions, hosted and this machine's own) is built:
-> see the as-built notes under §4.5. The rest is not implemented. Written against
+> see the as-built notes under §4.5. The executor half of §2.6 step 2 (the resolver on an executor
+> machine) is built: see the as-built notes under §2.6. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -928,6 +929,71 @@ for any caller that is not the owner: a host connection, or a display's plugin c
   row (the unconfigured default) may only name a key that leads back to it: one a module's or
   another agent's prefix would claim is `invalid_frame` (`detail.agent`). The first input's id is
   derived from the key, as for a minted one.
+
+**As built (step 2, the executor half: the resolver on an executor machine, 2026-12-05).** As
+above for an executor (docs/HOSTS.md §4.24; INVARIANTS PL-2, PL-8, PL-3), with these differences.
+The host half is not built: the daemon sends no `namedModel`, asks no `models.list`, its `models`
+frame and `KernelContext.models.list` still list `source: "config"` names only, and there is no
+`models` section on the daemon, no `ModuleManifest.models`, no resolution for `local` sessions and
+no remote reopen on `reopen_needed`. Until then a display's plugin sees no catalog names.
+
+- **The contract an owner implements.** `aio exec models set --list "<cmd>" --resolve "<cmd> {name}"
+  [--timeout <ms>]` (shell-style word splitting, no shell run); `{name}` one whole argv element.
+  stdin is `/dev/null`. `list` prints `[{ name, harness, ready?, why?, description?, profile?,
+  model?, effort? }]`; `resolve` prints `{ harness, env?, unset?, args?, warn?, model?, effort?,
+  profile? }`. Exit 0 is an answer; anything else, a timeout, a spawn error, over 64 KiB or non-JSON
+  is `model_source_failed` (`detail.reason`: `exit` | `timeout` | `spawn` | `too_large` |
+  `unparsable`, `detail.stderr`: the last stderr line, secret-looking words redacted); stderr is not
+  logged on success. `timeoutMs` (100 to 9000, default 5000) is the budget of one resolution, the
+  list (when not cached) and the resolve together, so a `place.check` answers within the host's
+  10 s query deadline; at the deadline the command's whole process group is killed and the answer is
+  given at once.
+- **Environment.** The resolver runs in the instance's environment (process env, the instance's
+  `env` over it); only `models.list` without an instance runs in the executor's own. The list is
+  cached 10 s per environment; `models.list` asks again when its answer is over 1 s old, one run at
+  a time.
+- **Allowlist.** Claude Code takes `--model` and `--effort` only: **no `--settings`** (a file or
+  inline JSON can set permissions, hooks and a key helper; the endpoint and key come through `env`).
+  Codex takes `-m` / `--model` / `-c model=`, `-c model_reasoning_effort=`, and for its own
+  app-server `-c model_provider=`, `-c model_providers.<id>.{name, base_url, env_key,
+  env_key_instructions, wire_api, requires_openai_auth, request_max_retries, stream_max_retries,
+  stream_idle_timeout_ms}`, `.query_params.<k>`, `.env_http_headers.<header>` and a few other
+  `model_*` keys, not "any other key" (§2.3's table), no `http_headers`, no inline table or array.
+  A rule's `key` matches dotted segments with `*` for one segment.
+- **Variables (new).** `env` and `unset` may not touch what picks the program, loads code or points
+  at its config: `PATH`, `HOME`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `XDG_*`, `GIT_*`, `SSH_*`,
+  `CLAUDE_CONFIG_DIR`, `CODEX_*`, `CLAUDE_CODE_*` but the provider ones, `AIO_*`, `AGENTS_IO_*` and a
+  few more (`model_source_invalid`, `detail.field: "env.<KEY>"`). `unset` may remove a variable the
+  instance's `env` set.
+- **Secrets in values.** Every value is checked, a key whose value names a variable (`env_key`,
+  `env_http_headers.<h>`) included; known prefixes, `Bearer` / `Basic` credentials, JWTs, `key=` in a
+  URL and long tokens are refused. A refusal names the argument, never its value, and never a name
+  that looks like a secret.
+- **`bypassModels`.** An instance with a profile that bypasses permissions by model id refuses a
+  resolution that changes the process (`model_unavailable`, `detail.reason: "bypass_models"`): its
+  env could send a bypass id to another endpoint.
+- **Names.** A name must be in the list (in the instance's environment), ready, of the instance's
+  kind, before `resolve` runs (`model_unknown`, `model_unavailable` with `why`). `place.check` with
+  `namedModel` and no `kind` / `target` takes the kind from the list.
+- **`modelLaunch`.** Claude Code `'open'`; Codex `'own-process'` over stdio only (declared by the
+  adapter, not in `CODEX_DECLARATIONS`, as `sessionEnv`); a bridge declares it in its hello. An
+  adapter that declares `'own-process'` without `ownProcess` is refused at load (`badStatic`) and at
+  open (`model_unavailable`, `detail.reason: "model_launch"`).
+- **Turns.** A `startTurn` takes the binding's resolution, or the last `place.check` with its `bid`
+  (one per binding, dropped at close and exit), without a command. A new name with the same process
+  settings sets the turn's model and effort (the binding's open `run` when the turn sends none); other
+  settings are `reopen_needed`; on a pane binding `model_unavailable` (`detail.reason: "pane"`). The
+  host's `run.effort` wins over the resolver's (the host should send one only for a session's own
+  override: §2.3 says only that override wins; the executor cannot tell them apart). The journal keeps
+  the open's name only: after a same-process switch a rebuild resolves the open's name until the next
+  turn names the new one.
+- **Listing.** The executor lists `models` in `hello.exec.features` whether or not a resolver is
+  configured; without one `models.list` answers `source.state: "none"`. A failed list answers
+  `state: "failed"` with `message` and `stderr`.
+- **Notice.** `warn` lines become one `notice` with the new code `model_warn` at the open or rebuild
+  that resolved the name.
+- **Where the code is.** The checks are in `packages/protocol/src/model-source.ts` (pure); running
+  the command is the executor's (`packages/executor/src/models.ts`), not the protocol package's.
 
 ## 3. Reading and changing a session's model and effort (`session.config`)
 

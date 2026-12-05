@@ -21,7 +21,9 @@ import {
   type HarnessOpenArgs,
   type HarnessSession,
   type InputRecord,
+  type ModelArgRule,
   type NativeClient,
+  type OwnProcessArgs,
   type RunSpec,
   type SessionEnvSupport,
   type SteerResult,
@@ -161,7 +163,7 @@ class HarnessBridge implements BridgedHarness {
 
   // Present only when the program's hello says so (`methods`, `declares.sessionEnv`).
   declare detach?: () => Promise<void>;
-  declare ownProcess?: (o: { env: Record<string, string>; cwd?: string }) => HarnessAdapter;
+  declare ownProcess?: (o: OwnProcessArgs) => HarnessAdapter;
 
   constructor(
     private readonly opts: HarnessBridgeOptions,
@@ -206,14 +208,30 @@ class HarnessBridge implements BridgedHarness {
   get sessionEnv(): SessionEnvSupport | undefined {
     return this.declared.sessionEnv;
   }
+  get modelLaunch(): 'open' | 'own-process' | undefined {
+    return this.declared.modelLaunch;
+  }
+  get modelArgs(): readonly ModelArgRule[] | undefined {
+    return this.declared.modelArgs;
+  }
 
   /** The optional methods as a hello declares them. */
   private attachMethods(h: Hello): void {
     if (h.methods.includes('detach')) this.detach = () => this.detachNow();
     else delete this.detach;
     // One process serves every session: a launched session's env gets a copy of the program of its own.
-    if (h.declares.sessionEnv === 'own-process')
-      this.ownProcess = (o) => new HarnessBridge({ ...this.opts, env: { ...this.opts.env, ...o.env }, ...(o.cwd !== undefined ? { cwd: o.cwd } : {}) }, this.hello ?? this.pinned);
+    if (h.declares.sessionEnv === 'own-process' || h.declares.modelLaunch === 'own-process')
+      // A resolved model's unset list over every layer, its allowlisted arguments after the program's (feature `models`).
+      this.ownProcess = (o) =>
+        new HarnessBridge(
+          {
+            ...this.opts,
+            env: { ...this.opts.env, ...o.env, ...Object.fromEntries((o.unsetEnv ?? []).map((k) => [k, undefined])) },
+            ...(o.launchArgs?.length ? { args: [...(this.opts.args ?? []), ...o.launchArgs] } : {}),
+            ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
+          },
+          this.hello ?? this.pinned,
+        );
     else delete this.ownProcess;
   }
 
@@ -558,6 +576,8 @@ function openBody(a: HarnessOpenArgs): Record<string, unknown> {
     ...(a.options ? { options: a.options } : {}),
     ...(a.env ? { env: a.env } : {}),
     ...(a.instructions !== undefined ? { instructions: a.instructions } : {}),
+    ...(a.unsetEnv?.length ? { unsetEnv: a.unsetEnv } : {}),
+    ...(a.launchArgs?.length ? { launchArgs: a.launchArgs } : {}),
   };
 }
 

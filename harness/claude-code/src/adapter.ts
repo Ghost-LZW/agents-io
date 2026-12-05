@@ -155,6 +155,18 @@ export const CLAUDE_CODE_DECLARATIONS = Object.freeze({
   sessionEnv: 'open',
   /** Its own TUI takes a session over (`takeover`): one Claude session has one writer. */
   attach: 'takeover',
+  /** A resolved model's env, unset list and arguments reach the session's own CLI child through its open (feature `models`). */
+  modelLaunch: 'open',
+  /**
+   * What a model resolver's arguments may set (INVARIANTS PL-8): the model and the effort. Nothing
+   * else: no permission mode, tools, MCP config, system prompt, and no `--settings` (a settings file
+   * or inline JSON can set permissions, hooks and a key helper); a model's endpoint and key come
+   * through the resolver's `env`.
+   */
+  modelArgs: Object.freeze([
+    Object.freeze({ flag: '--model', to: 'model' } as const),
+    Object.freeze({ flag: '--effort', to: 'effort' } as const),
+  ]),
 }) satisfies HarnessDeclarations;
 
 /**
@@ -167,6 +179,8 @@ export class ClaudeCodeHarness implements HarnessAdapter {
   readonly compact = CLAUDE_CODE_DECLARATIONS.compact;
   readonly sessionEnv = CLAUDE_CODE_DECLARATIONS.sessionEnv;
   readonly attach = CLAUDE_CODE_DECLARATIONS.attach;
+  readonly modelLaunch = CLAUDE_CODE_DECLARATIONS.modelLaunch;
+  readonly modelArgs = CLAUDE_CODE_DECLARATIONS.modelArgs;
   private probed: Promise<{ version: string; caps: HarnessCaps }> | undefined;
 
   constructor(private readonly config: ClaudeCodeHarnessConfig = {}) {}
@@ -270,6 +284,8 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     });
 
     const env = this.childEnv({ ...options.env, ...args.env });
+    // A resolved model's unset list goes last, over every layer (feature `models`; the executor let only model variables through, PL-8).
+    for (const k of args.unsetEnv ?? []) delete env[k];
     if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
 
     const mcpServers: Options['mcpServers'] = isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers };

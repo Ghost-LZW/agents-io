@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { ExecHostId, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
+import { badModelSource, ExecHostId, ModelSourceSection, type HarnessAdapter, type HarnessModule, type HarnessResolveContext } from '@agents-io/protocol';
 import { expandHome } from './paths.js';
 
 /*
@@ -100,6 +100,14 @@ export const ExecutorConfigSchema = Type.Object(
         { additionalProperties: false },
       ),
     ),
+    /**
+     * The model resolver of this machine (docs/design/session-placement §2.3, feature `models`): a
+     * command the owner configures (`aio exec models set`), run here, that lists model names
+     * (`list`) and turns one into this machine's harness settings (`resolve`, with `{name}` as one
+     * element). Its settings go into the harness's process only (PL-2). Absent: no catalog names
+     * here; agents-io's own config names work as before.
+     */
+    models: Type.Optional(ModelSourceSection),
     // `journal` (byte bounds), `blobCacheMax` and `mcpRelay` (§4.7) come with what they control (§12.3 (4), (5)); until then the closed schema refuses them.
   },
   { additionalProperties: false },
@@ -181,6 +189,8 @@ export interface ExecutorConfig {
   observe?: ObserveSettings;
   /** Pane settings resolved (always: whether herdr answers is asked when a pane is wanted). */
   pane?: PaneSettings;
+  /** The model resolver's commands (`models`), when configured. */
+  models?: ModelSourceSection;
 }
 
 /** The `pane` section resolved (docs/design/session-placement §5.3). */
@@ -223,6 +233,8 @@ export function readConfigFile(path: string): ExecutorConfigFile {
     throw new ConfigError(`${path}: ${first ? `${first.path || '/'} ${first.message}` : 'invalid'}`);
   }
   for (const id of Object.keys(raw.hosts)) if (!Value.Check(ExecHostId, id)) throw new ConfigError(`${path}: hosts.${id} is not a host id`);
+  const badModels = raw.models ? badModelSource(raw.models) : undefined;
+  if (badModels) throw new ConfigError(`${path}: models.${badModels}`);
   return raw;
 }
 
@@ -255,6 +267,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     maxConcurrentHarnesses: file.limits?.maxConcurrentHarnesses ?? 4,
     ...(observe ? { observe } : {}),
     pane,
+    ...(file.models ? { models: file.models } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
 }
@@ -288,6 +301,70 @@ export function writePaneDefault(path: string, value: 'pane' | 'headless'): void
     rmSync(tmp, { force: true });
     throw e;
   }
+}
+
+/**
+ * `aio exec models set --list "<cmd>" --resolve "<cmd>"` / `aio exec models clear` (session-placement
+ * §2.3): writes (or removes) the `models` section, every other key kept, through a temporary file
+ * renamed over it (0600); the file must pass the schema afterwards. The running executor reads it
+ * at its next start (`aio exec run`).
+ */
+export function writeModelsSource(path: string, value: ModelSourceSection | undefined): void {
+  const file = readConfigFile(path);
+  const { models: _old, ...rest } = file;
+  const next = value ? { ...rest, models: value } : rest;
+  if (!Value.Check(ExecutorConfigSchema, next)) {
+    const first = [...Value.Errors(ExecutorConfigSchema, next)][0];
+    throw new ConfigError(`${path}: models: ${first ? `${first.path} ${first.message}` : 'does not fit the config'}`);
+  }
+  const bad = value ? badModelSource(value) : undefined;
+  if (bad) throw new ConfigError(`models.${bad}`);
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/**
+ * A command as one string, split into argv the way a shell splits words (single and double quotes,
+ * backslash escapes), without running a shell: `aio exec models set` takes each command so.
+ */
+export function splitCommand(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let has = false;
+  let q: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (q) {
+      if (ch === q) q = undefined;
+      else if (ch === '\\' && q === '"' && i + 1 < line.length) cur += line[++i];
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      has = true;
+    } else if (ch === '\\' && i + 1 < line.length) {
+      cur += line[++i];
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has) out.push(cur);
+      cur = '';
+      has = false;
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (q) throw new ConfigError(`unbalanced ${q} in: ${line}`);
+  if (has) out.push(cur);
+  return out;
 }
 
 /** The `pane` section with its defaults; herdr's switch and binary are `observe`'s. */

@@ -67,7 +67,7 @@ await serveHarness((init) => {
       return { version: p.version, caps: { ...p.caps, ...caps } };
     },
     async open(args) {
-      record({ call: 'open', sessionKey: args.sessionKey, generation: args.generation, cwd: args.cwd, resume: args.resume, run: args.run, env: args.env, instructions: args.instructions, options: args.options, mcp: !!args.mcp });
+      record({ call: 'open', sessionKey: args.sessionKey, generation: args.generation, cwd: args.cwd, resume: args.resume, run: args.run, env: args.env, unsetEnv: args.unsetEnv, launchArgs: args.launchArgs, instructions: args.instructions, options: args.options, mcp: !!args.mcp });
       const s = await fake.open(args);
       const start = s.startTurn.bind(s);
       s.startTurn = async (turnId, inputs, run) => {

@@ -13,6 +13,7 @@ import type {
   NativePast,
   PastCursor,
   PastQuery,
+  OwnProcessArgs,
   SessionEnvSupport,
 } from '@agents-io/protocol';
 import { codexHomeOf, codexPastSessions } from './past.js';
@@ -78,6 +79,12 @@ export interface CodexHarnessOptions {
   args?: string[];
   /** Environment for the app-server, over `process.env` (an `undefined` value removes the variable). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * A resolved model's arguments for the app-server's command line (feature `models`; already
+   * through `CODEX_DECLARATIONS.modelArgs`, PL-8): appended after the config's launch flags, on a
+   * server this adapter starts over stdio (`ownProcess`).
+   */
+  launchArgs?: string[];
   /**
    * `CODEX_HOME` (default `~/.codex`): config.toml, auth, sessions, skills.
    * Wins over `env.CODEX_HOME`. Each distinct home needs its own app-server.
@@ -252,7 +259,7 @@ function makeConnector(opts: CodexHarnessOptions): Connector {
   if (typeof t === 'function') return { open: async () => t(), reconnect: false, reconnectWindowMs: 0, stopWhenIdle: true };
   if (!t || t.kind === 'stdio') {
     return {
-      open: async () => spawnTransport({ bin, args: [...(opts.args ?? ['app-server']), ...flags], env }),
+      open: async () => spawnTransport({ bin, args: [...(opts.args ?? ['app-server']), ...flags, ...(opts.launchArgs ?? [])], env }),
       reconnect: false,
       reconnectWindowMs: 0,
       stopWhenIdle: true,
@@ -494,6 +501,32 @@ export const CODEX_DECLARATIONS = Object.freeze({
   ephemeralOpen: true,
   /** Its TUI joins a thread as another client of the app-server (`nativeClient`, unix transports). */
   attach: 'join',
+  // `modelLaunch` depends on the transport (`'own-process'` over stdio only), so the adapter declares it itself.
+  /**
+   * What a model resolver's arguments may set (INVARIANTS PL-8): the model (`-m`, `--model`, `-c
+   * model=`), the effort (`-c model_reasoning_effort=`), and the app-server's model provider
+   * (`-c model_provider=`, the fields of `-c model_providers.<id>.…` below, the other `model_*` keys
+   * below), nothing else: no approval policy, sandbox, MCP servers, tools, instructions, profile,
+   * and no `http_headers` (a header's value is a key: `env_http_headers` names its variable).
+   */
+  modelArgs: Object.freeze(
+    [
+      { flag: '-m', to: 'model' },
+      { flag: '--model', to: 'model' },
+      { flag: '-c', key: 'model', to: 'model' },
+      { flag: '-c', key: 'model_reasoning_effort', to: 'effort' },
+      { flag: '-c', key: 'model_provider', to: 'launch' },
+      ...['name', 'base_url', 'env_key', 'env_key_instructions', 'wire_api', 'requires_openai_auth', 'request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms'].map((f) => ({ flag: '-c', key: `model_providers.*.${f}`, to: 'launch' })),
+      { flag: '-c', key: 'model_providers.*.query_params.', to: 'launch' },
+      { flag: '-c', key: 'model_providers.*.env_http_headers.', to: 'launch' },
+      { flag: '-c', key: 'model_reasoning_summary', to: 'launch' },
+      { flag: '-c', key: 'model_verbosity', to: 'launch' },
+      { flag: '-c', key: 'model_context_window', to: 'launch' },
+      { flag: '-c', key: 'model_max_output_tokens', to: 'launch' },
+      { flag: '-c', key: 'model_auto_compact_token_limit', to: 'launch' },
+      { flag: '-c', key: 'model_supports_reasoning_summaries', to: 'launch' },
+    ].map((r) => Object.freeze(r as { flag: string; key?: string; to: 'model' | 'effort' | 'launch' })),
+  ),
 }) satisfies HarnessDeclarations;
 
 /**
@@ -516,6 +549,9 @@ export class CodexHarness implements HarnessAdapter {
   readonly ownerProfileSwitch = CODEX_DECLARATIONS.ownerProfileSwitch;
   readonly ephemeralOpen = CODEX_DECLARATIONS.ephemeralOpen;
   readonly attach = CODEX_DECLARATIONS.attach;
+  /** Feature `models`: on a process of the session's own (stdio); a shared Unix socket server cannot take one, as `sessionEnv`. */
+  readonly modelLaunch: 'own-process' | undefined;
+  readonly modelArgs = CODEX_DECLARATIONS.modelArgs;
   /**
    * One app-server serves every session, so a launched session's env needs one of its own
    * (`ownProcess`); a Unix socket's server is shared and outlives the host, so it cannot.
@@ -537,6 +573,7 @@ export class CodexHarness implements HarnessAdapter {
     const unix = typeof opts.transport === 'object' && opts.transport.kind === 'unix';
     this.adopts = unix;
     this.sessionEnv = unix ? { refused: 'a shared Codex app-server (unix transport)' } : 'own-process';
+    this.modelLaunch = unix ? undefined : 'own-process';
   }
 
   /**
@@ -545,11 +582,14 @@ export class CodexHarness implements HarnessAdapter {
    * launched session's) as the home. Ended by `dispose`. Over a Unix socket too: a task run gets a
    * server of its own even where a launched session cannot (`sessionEnv`).
    */
-  ownProcess(o: { env: Record<string, string> }): CodexHarness {
+  ownProcess(o: OwnProcessArgs): CodexHarness {
+    // A resolved model's unset list goes over every layer (an `undefined` value removes the variable).
+    const unset = Object.fromEntries((o.unsetEnv ?? []).map((k) => [k, undefined]));
     return new CodexHarness(
       {
         ...this.opts,
-        env: { ...this.opts.env, ...o.env },
+        env: { ...this.opts.env, ...o.env, ...unset },
+        ...(o.launchArgs?.length ? { launchArgs: [...o.launchArgs] } : {}),
         transport: typeof this.opts.transport === 'function' ? this.opts.transport : { kind: 'stdio' },
         ...(o.env.CODEX_HOME !== undefined ? { codexHome: o.env.CODEX_HOME } : {}),
       },

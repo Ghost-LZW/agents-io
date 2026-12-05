@@ -113,8 +113,8 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane' });
-    expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models' });
+    expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models' });
     const q = { t: 'q', qid: 'q_1', op: 'place.check', args: { cwd: '~/src/app', kind: 'claude-code' } };
     expect(errors(ExecHostFrame, q)).toEqual([]);
     expect(check(ExecExecutorFrame, q)).toBe(false);
@@ -141,6 +141,22 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(execError('pane_start_failed', 'x', { step: 'tab', pane: 'w1:p3' })).toEqual({ code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab', pane: 'w1:p3' } });
     const res = { t: 'res', cid: 'o:x', ok: false, error: execError('herdr_unavailable', 'herdr is not running', { reason: 'not_running' }) };
     expect(errors(ExecExecutorFrame, res)).toEqual([]);
+  });
+
+  it('models additions (docs/design/session-placement §2.3): namedModel on open and startTurn in the closed lists, a name never settings; the five codes, none retried; models.list needs models #PR-1 #PL-2', () => {
+    const named = { ...open, namedModel: 'fast' };
+    expect(errors(ExecHostFrame, named)).toEqual([]);
+    expect(execRefusedField(named)).toBeUndefined();
+    expect(errors(ExecHostFrame, { ...startTurn, namedModel: 'gw/deep-1' })).toEqual([]);
+    // A name only: no shell word, no settings object.
+    expect(check(ExecHostFrame, { ...open, namedModel: 'fast; rm -rf x' })).toBe(false);
+    expect(check(ExecHostFrame, { ...open, namedModel: { env: { KEY: 'x' } } })).toBe(false);
+    expect(wire.EXEC_OPEN_FIELDS).toContain('namedModel');
+    expect(wire.EXEC_START_TURN_FIELDS).toEqual(['turnId', 'inputs', 'run', 'namedModel']);
+    expect(wire.EXEC_RUN_FIELDS).not.toContain('namedModel');
+    for (const code of ['model_unknown', 'model_unavailable', 'model_source_failed', 'model_source_invalid', 'reopen_needed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
+    expect(wire.EXEC_QUERY_OPS['models.list']).toBe(wire.EXEC_FEATURES.models);
+    expect(errors(ExecHostFrame, { t: 'q', qid: 'q_2', op: 'models.list', args: {} })).toEqual([]);
   });
 
   it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 64; the new error codes #PR-1', () => {
