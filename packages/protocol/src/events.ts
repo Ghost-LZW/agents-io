@@ -318,6 +318,14 @@ export const Body = Type.Union([
      * plan up to 32 KiB (Claude Code). Withheld like `title` (docs/HOSTS.md).
      */
     inputPreview: Type.Optional(Type.String()),
+    /**
+     * Options the menu offers that cannot be pressed from a client, shown so the person knows to
+     * choose them in the terminal (a terminal agent's menu, observe-only §6): `why` is a code a
+     * display words: `kept_beyond_session` (a "don't ask again" the harness keeps beyond its session),
+     * `free_text` (it opens the harness's own text field), `permission_mode` (it changes the
+     * permission mode). When present, `inputPreview` does not list them again.
+     */
+    heldOptions: Type.Optional(Type.Array(Type.Object({ label: Type.String(), why: Type.Union([Type.Literal('kept_beyond_session'), Type.Literal('free_text'), Type.Literal('permission_mode')]) }))),
     questions: Type.Optional(Type.Array(RequestQuestion)),
     /** Harness-native "always allow" / amendment suggestions, passed back via Decision. */
     suggestions: Type.Optional(Type.Unknown()),

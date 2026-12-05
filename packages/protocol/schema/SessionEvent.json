@@ -1953,6 +1953,37 @@
             "inputPreview": {
               "type": "string"
             },
+            "heldOptions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "label",
+                  "why"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "why": {
+                    "anyOf": [
+                      {
+                        "const": "kept_beyond_session",
+                        "type": "string"
+                      },
+                      {
+                        "const": "free_text",
+                        "type": "string"
+                      },
+                      {
+                        "const": "permission_mode",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                }
+              }
+            },
             "questions": {
               "type": "array",
               "items": {
