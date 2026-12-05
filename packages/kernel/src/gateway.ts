@@ -2608,7 +2608,8 @@ export class Gateway {
       const key = this.o.harness ? '' : name;
       let a = cache.get(key);
       if (a) return a;
-      if (!this.o.harness && !c.harnesses[name]) throw new Error(`unknown harness instance ${JSON.stringify(name)}`);
+      // A configured instance, or a placed one (`@<machine>/<target>`, feature session.create.place) that `harness()` builds.
+      if (!this.o.harness && !c.harnesses[name] && !parsePlacedInstance(name)) throw new Error(`unknown harness instance ${JSON.stringify(name)}`);
       let base = this.harness(name);
       let perOpen: Record<string, string> | undefined = hasEnv ? env : undefined;
       if (hasEnv) {
