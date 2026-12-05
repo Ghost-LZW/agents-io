@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -129,9 +130,12 @@ type app struct {
 	active      map[string]bool // channel conversations, and target Agent sessions, with a run under way
 	markQuiet   map[string]bool // channels whose marks the router refused: said once
 	failMarking map[string]bool // items whose failed mark is being asked now (markFailedOnce): asked once at a time
-	running     int             // round trips under way (a run may hold more than one key of active)
-	agentMiss   map[string]bool // agent targets whose session was not available when last used
-	changed     *time.Timer
+	// failMarksDue: the router came up; the worker puts the failed marks left (markFailedLeft) at its next round, so
+	// the sweep runs on the worker the app's stop waits for, never on a goroutine of its own.
+	failMarksDue atomic.Bool
+	running      int             // round trips under way (a run may hold more than one key of active)
+	agentMiss    map[string]bool // agent targets whose session was not available when last used
+	changed      *time.Timer
 	// unreadable counts the pushed items this run could not read and filed as placeholders (status says so).
 	unreadable int
 	// sending counts the delivers under way per conversation (channel:account:conversation); sendFlight has the
@@ -263,8 +267,8 @@ func (x *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	x.rt.onUp = func() {
 		x.wake()
 		x.wakeScopes()
-		// A failure the router was not there to hear (at start, or while it was away) gets its mark now.
-		go x.markFailedLeft(ctx)
+		// A failure the router was not there to hear (at start, or while it was away) gets its mark at the worker's next round.
+		x.failMarksDue.Store(true)
 	}
 	log.Printf("start: chat=%v rules(chat=%d guest=%d) journal=%d dests=%d bad=%d agents=%d bad=%d", x.api != nil,
 		len(set.chatRules), len(set.guestRules), len(st.items), len(set.dests), len(set.badDests), len(set.agents), len(set.badAgents))
