@@ -132,6 +132,13 @@ export interface LaneOptions {
    */
   observable?: boolean;
   /**
+   * Feature `session.pane`: who besides the owners may type into this session while it runs in a
+   * terminal pane agents-io started for it (`session.bound.observe.origin: "pane"`): the principal
+   * that created it, while no other principal has had a turn there (`Gateway.paneCreator`). An
+   * adopted terminal agent (someone's own terminal) takes only the owners' input.
+   */
+  paneCreator?: () => string | undefined;
+  /**
    * Called after the completed turn has been written to the session log; `checked`: the turn was
    * checked (U20: `turn.started.checked`, or a checked route added to it).
    */
@@ -1240,7 +1247,11 @@ export class Lane {
     } catch {
       owner = false;
     }
-    return owner ? undefined : 'terminal_owner_only';
+    if (owner) return undefined;
+    // A tab agents-io started for its creator is the creator's to type into, not someone's own terminal.
+    const p = input.origin.principal?.id;
+    if (o.origin === 'pane' && p !== undefined && this.o.paneCreator?.() === p) return undefined;
+    return 'terminal_owner_only';
   }
 
   /**
