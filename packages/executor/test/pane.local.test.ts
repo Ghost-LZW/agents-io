@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
@@ -9,6 +9,7 @@ import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
 import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
 import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
 import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
+import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
 
 /*
@@ -212,6 +213,7 @@ async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart,
       exec: f.exec,
       pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
       inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100 },
+      cardsPace: { readEveryMs: 30, stableMs: 60, quietMs: 300 },
       ...(o.alive ? { alive: o.alive } : {}),
       ...(o.execve !== undefined ? { execve: o.execve } : {}),
     },
@@ -239,7 +241,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -421,7 +423,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
     const hello = t.host.link.frames.find((f) => f.t === 'hello');
-    expect(hello.exec.features).toEqual(['query', 'models']);
+    expect(hello.exec.features).toEqual(['query', 'models', 'respond']);
     expect(await t.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'executor_too_old' } } });
     expect(t.logs.join('\n')).toContain('panes are off');
     expect(t.herdr.tabs).toEqual([]);
@@ -623,5 +625,53 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     expect(bodies(t.host).filter((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9')).toHaveLength(1);
     expect(t.herdr.tabs).toHaveLength(1);
     expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']));
+  }, 15_000);
+});
+
+describe('cards and stop in a pane-hosted session, step 3 (session-placement §5.6; observe-only §6, §5.7) #PL-9 #OV-5', () => {
+  it('declares answers screen and interrupt keys once up; a permission menu of its turn is a card on the host turn, allow_once is pressed; Stop presses Escape for that turn; the turn goes on to its end', async () => {
+    // Claude Code takes the initial prompt and stops on a menu: its user line, no end yet.
+    let transcript = '';
+    const t = await start({
+      stub: (st, h) => {
+        const id = flag(st.argv, '--session-id')!;
+        writeRegistry(st.env.CLAUDE_CONFIG_DIR!, h.shellPid, id, st.cwd);
+        const dir = join(st.env.CLAUDE_CONFIG_DIR!, 'projects', st.cwd.replace(/[^A-Za-z0-9-]/g, '-'));
+        mkdirSync(dir, { recursive: true });
+        transcript = join(dir, `${id}.jsonl`);
+        appendFileSync(transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: 'tidy up' }, uuid: 'u-1', promptId: `p-${id.slice(0, 8)}-1`, timestamp: new Date().toISOString(), sessionId: id, cwd: st.cwd, isSidechain: false, entrypoint: 'cli' }) + '\n');
+      },
+    });
+    const sc: { menu?: MenuName; cursor: number; working: boolean } = { cursor: 1, working: false };
+    t.herdr.screen = (p) => (p !== 'w1:p2' ? undefined : sc.menu ? menuScreen(sc.menu, sc.cursor) : sc.working ? workingScreen() : undefined);
+    t.herdr.onKey = (_p, k) => {
+      if (sc.menu && k === 'down') sc.cursor = Math.min(MENU_OPTIONS[sc.menu].length, sc.cursor + 1);
+      else if (sc.menu && k === 'enter') (sc.menu = undefined), (sc.working = true), t.herdr.blocked.delete('w1:p2');
+      else if (k === 'escape') (sc.menu = undefined), (sc.working = false), t.herdr.blocked.delete('w1:p2');
+    };
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    expect(await t.host.cmd(turn(2, 'turn_1', 'tidy up'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.started' && b.turnId === 'turn_1'));
+    const bound = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { input?: string } }).observe?.input === 'pane'));
+    expect(bound).toMatchObject({ observe: { input: 'pane', answers: 'screen', interrupt: 'keys', origin: 'pane' } });
+
+    sc.menu = 'bash';
+    t.herdr.blocked.add('w1:p2');
+    const card = await t.host.waitFor(() => t.host.evs(B).find((e) => e.e.body.t === 'request.opened' && (e.e.body as { requestId: string }).requestId.startsWith('m:')));
+    expect(card.e.turnId).toBe('turn_1');
+    expect(card.e.body).toMatchObject({ kind: 'tool_approval', allowedDecisions: ['allow_once', 'deny'], allowAlways: false });
+    const requestId = (card.e.body as { requestId: string }).requestId;
+    expect(await t.host.cmd({ cid: execCid.respond(requestId), n: 3, op: 'respond', bid: B, gen: 1, he: 1, requestId, decision: { kind: 'allow_once' } })).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+
+    // Stop: the open turn is the host's turn_1; Escape once, journaled first.
+    expect(await t.host.cmd({ cid: execCid.interrupt('turn_1'), n: 4, op: 'interrupt', bid: B, gen: 1, he: 1, turnId: 'turn_1' })).toMatchObject({ ok: true, value: { state: 'interrupting' } });
+    expect(t.herdr.keys.slice(1)).toEqual([{ pane: 'w1:p2', keys: ['escape'] }]);
+    expect(t.exec.runtimes.get(HOST_ID)!.journal.bindings.get(B)!.keyed).toEqual(new Set([execCid.respond(requestId), execCid.interrupt('turn_1')]));
+    // Its end, as Claude Code writes it.
+    const ts = new Date().toISOString();
+    appendFileSync(transcript, [{ type: 'assistant', message: { id: 'msg_1', role: 'assistant', model: 'claude-test', content: [{ type: 'text', text: 'Tidied.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: 'a-1', timestamp: ts, isSidechain: false }, { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: 's-1', timestamp: ts, isSidechain: false }].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_1'));
+    expect(t.herdr.keys).toHaveLength(2);
   }, 15_000);
 });

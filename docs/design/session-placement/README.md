@@ -2277,6 +2277,39 @@ PL-9; observe-only §11 "As built (4)", the same code (`observe/input.ts`). Diff
 - Rollback: revert; an older executor declares `input: "none"` again and the host refuses typed
   input to pane sessions with `read_only:` as in step 1b.
 
+**As built (step 3, cards and stop, 2026-12-05).** docs/HOSTS.md §4.21 "第 3 步"; INVARIANTS OV-5,
+PL-9; observe-only §11 "As built (5)", the same code (`observe/cards.ts`, `observe/screen.ts`
+`readClaudeMenu`). Differences and choices:
+
+- A pane session that takes typed input also declares `answers: "screen"` and `interrupt: "keys"`
+  (so its caps say approvals, questions and stop), on a host whose `welcome.features` lists
+  `respond` (declared again when that changes with the link; an older host gets no cards and no
+  keys). While herdr says `blocked` (polled every
+  `herdrMs`), a Claude Code menu read the same on two reads opens a card on the turn it belongs to
+  (the host's turn where the native turn is one); the choiceless request waits about 1.6 s into a
+  blocked period for a card, is resolved when one opens, is not opened beside a card, and opens
+  again (a new id) once a card closes with herdr still blocked. A card closes when its turn ends or
+  a tool result is read after it opened (two identical menus are told apart that way). Options
+  left to the terminal (a "don't ask again" Claude Code keeps beyond its session, free text, a
+  permission-mode change) are named in the card's preview and never pressed. A startup screen stays the choiceless request (the session is not ready, so
+  no key is pressed there).
+- Answers arrive as the executor command `respond` (feature `respond`), pressed key by key (OV-5);
+  Stop is `interrupt` of the turn the transcript has open: Escape once after a read that shows it
+  working or the open card's menu (else a notice, nothing pressed). Every refusal closes the card
+  and gives the menu a fresh one. Each key is journaled under its command's cid first; a command with a
+  journaled key never runs again.
+- The lane never answers a screen card automatically (no `auto` or `model` resolver, no deadline;
+  any owner may answer it, as any owner may type there), and a card cancelled or timed out is not
+  pressed.
+- Not in this step: the lark-bot Interrupt button and `/interrupt` (a later change), tmux, Codex.
+  A pane binding is still not followed after an executor restart (step 1c), so its cards end with
+  it; an adopted session's open card rides in its cursor and is kept by its reopen.
+- Rollback: revert, the executor first; an older executor declares `answers: "none"` and
+  `interrupt: "none"` again, lists no `respond`, so the host refuses an answer as before ("not
+  carried yet") and a stop presses nothing; journal `key` records are skipped by an older
+  executor's reducer. A new executor under an older host sees no `respond` in `welcome` and
+  declares neither.
+
 ## 6. Proposed invariants (PL)
 
 Added to docs/INVARIANTS.md with the increments that make them true:

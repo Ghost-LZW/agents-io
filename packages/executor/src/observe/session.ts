@@ -13,9 +13,10 @@ import type {
 } from '@agents-io/protocol';
 import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, type ObservedLocal } from './discover.js';
+import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
-import { herdrPane, type InputPane } from './pane.js';
+import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
 
@@ -51,6 +52,16 @@ import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine 
  * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
  * exact-box rule (`input.ts`): the native turn its receipt finds is the host's turn. Elsewhere read
  * only, as before. Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
+ *
+ * Cards and stop (increment 5, §6 and §5.7; `cards.ts`): where typed input goes into the pane, the
+ * declaration also says `answers: "screen"` and `interrupt: "keys"`. While herdr says `blocked`, a
+ * Claude Code menu read stably on the screen replaces the choiceless request with a card whose
+ * answer (`respond`) is pressed as the menu's own keys (OV-5); `interrupt` of the open turn presses
+ * Escape once, after a read that shows it working or the open card's menu. Only where the host takes
+ * them (`InputOption.cards`: its `welcome` lists `respond`). The open card rides in the cursor, so a
+ * reopen that finds the same menu in the same turn keeps it. While cards can open, the choiceless
+ * request waits `PaneCards.graceMs` into a blocked period first (no request that a card replaces at
+ * once), and opens again (a new id) when a card closes and herdr still says blocked with no card.
  */
 
 /** The transcript cursor an observe session's event carries (`native.obs`). */
@@ -63,6 +74,8 @@ export interface ObsCursor {
   owner?: string;
   /** The choiceless request open then (herdr's `blocked`): a reopen resolves it once herdr says otherwise. */
   blocked?: { requestId: string; turnId?: string };
+  /** The menu card open then (increment 5): a reopen keeps it while the same menu shows, else resolves it. */
+  card?: OpenCard;
 }
 
 /** The executor-internal open option a reopen passes (the host cannot send `options`). */
@@ -77,6 +90,16 @@ export const INPUT_OPTION = 'paneInput';
 export interface InputOption {
   step(s: InputStep): void;
   resume?: InputState[];
+  /** A card's or a stop's key (increment 5), journaled (fsync) under its command's cid before it is pressed. Absent: no key is pressed. */
+  key?(cid: string, key: PaneKey): void;
+  /** A command (`cid`) with a journaled key (a restart): never run again, its card not kept. */
+  keyed?(cid: string): boolean;
+  /**
+   * The host takes cards and stop (its `welcome` lists the host feature `respond`, increment 5):
+   * asked each time, the declaration says `answers: "screen"` / `interrupt: "keys"` only then (an
+   * older host's lane would treat a card as an ordinary request). Absent or false: no card, no key.
+   */
+  cards?(): boolean;
 }
 
 export const isInputOption = (v: unknown): v is InputOption => !!v && typeof v === 'object' && typeof (v as InputOption).step === 'function';
@@ -86,7 +109,9 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   if (!c || typeof c !== 'object' || typeof c.nativeId !== 'string' || typeof c.fileKey !== 'string' || !Number.isSafeInteger(c.turnStart) || !Number.isSafeInteger(c.n)) return false;
   if (c.owner !== undefined && typeof c.owner !== 'string') return false;
   const b = c.blocked;
-  return b === undefined || (!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'));
+  if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
+  const k = c.card;
+  return k === undefined || (!!k && typeof k === 'object' && typeof k.requestId === 'string' && typeof k.fp === 'string' && (k.turnId === undefined || typeof k.turnId === 'string'));
 };
 
 /** The pid of an owner key `pid:<pid>:<start>`. */
@@ -95,12 +120,16 @@ const pidOf = (owner: string | undefined): number | undefined => {
   return m ? Number(m[1]) : undefined;
 };
 
-/** Observe instances can do nothing to the terminal agent yet (increments 1-3). */
+/**
+ * Observe instances: what one session can do to its terminal agent is what its declaration says
+ * (`session.bound.observe`: `input`, `answers`, `interrupt`); these caps are the most any can
+ * (increment 5: a pane's menus answered, Escape as stop), never more than the declaration.
+ */
 export const OBSERVE_CAPS: HarnessCaps = {
   steer: 'none',
-  interrupt: false,
-  approvals: false,
-  questions: false,
+  interrupt: true,
+  approvals: true,
+  questions: true,
   tokenDeltas: false,
   cancelQueued: false,
   injectWithoutTurn: false,
@@ -133,6 +162,7 @@ export interface ObserveHarnessOptions {
   /** Typed input into herdr panes (`observe.input: "pane"`): the executor's herdr client. Absent: read only. */
   herdr?: PaneHerdr;
   inputPace?: Partial<InputPace>;
+  cardsPace?: Partial<CardsPace>;
 }
 
 export class ObserveHarness implements HarnessAdapter {
@@ -187,6 +217,7 @@ export class ObserveHarness implements HarnessAdapter {
       ...(this.o.log ? { log: this.o.log } : {}),
       ...(this.o.herdr ? { herdr: this.o.herdr } : {}),
       ...(this.o.inputPace ? { inputPace: this.o.inputPace } : {}),
+      ...(this.o.cardsPace ? { cardsPace: this.o.cardsPace } : {}),
     };
   }
 }
@@ -204,6 +235,7 @@ interface SessionOptions {
   herdr?: PaneHerdr;
   input?: InputOption;
   inputPace?: Partial<InputPace>;
+  cardsPace?: Partial<CardsPace>;
 }
 
 /** Signal 0: is the pid there (the start is checked by the next scan). */
@@ -225,16 +257,18 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
 
 /**
  * The session's declaration (§2.5, §5.1): the herdr pane for a display's join; `input: "pane"` where
- * typed input goes into that pane (increment 4), else read only.
+ * typed input goes into that pane (increment 4), and then, where the host takes them (`cards`),
+ * `answers: "screen"` and `interrupt: "keys"` too (increment 5: its menus as cards, Escape as stop),
+ * else read only.
  */
-export function declarationOf(target: ObservedLocal | undefined, input = false): ObserveDeclaration {
+export function declarationOf(target: ObservedLocal | undefined, input = false, cards = false): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   return {
     input: input ? 'pane' : 'none',
-    answers: 'none',
-    interrupt: 'none',
+    answers: input && cards ? 'screen' : 'none',
+    interrupt: input && cards ? 'keys' : 'none',
     fidelity: 'transcript',
     where,
     ...(pane ? { pane } : {}),
@@ -279,6 +313,14 @@ export class ObserveSession implements HarnessSession {
   private replaying = false;
   /** Typed input (increment 4), when this executor types into herdr panes. */
   private readonly input: PaneInput | undefined;
+  /** Menus as cards and stop (increment 5), where typed input goes. */
+  private readonly cards: PaneCards | undefined;
+  /** The blocked period's request id a card replaced, and how often it opened again since (`<id>:<n>`). */
+  private blockedDone: { base: string; n: number } | undefined;
+  /** When herdr first said blocked in this period (the choiceless request waits `graceMs` for a card). */
+  private blockedSince: number | undefined;
+  /** The base id of the choiceless request open now. */
+  private blockedBase: string | undefined;
 
   constructor(private readonly o: SessionOptions) {
     this.native = o.nativeId;
@@ -306,6 +348,29 @@ export class ObserveSession implements HarnessSession {
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.inputPace ? { pace: o.inputPace } : {}),
       });
+    if (port)
+      this.cards = new PaneCards({
+        pane: () => (this.takesCards() ? this.inputPane() : undefined),
+        key: port.key ? (cid, key) => port.key!(cid, key) : undefined,
+        emit: (events) => this.signal(events),
+        base: () => `m:${this.fileKey}`,
+        turn: () => (this.parser.turnOpen ? this.parser.turnId : undefined),
+        mark: () => this.parser.toolResults,
+        ...(port.keyed ? { keyed: (cid: string) => port.keyed!(cid) } : {}),
+        beforeOpen: () => {
+          const b = this.blocked;
+          if (b) this.blockedDone = { base: this.blockedBase ?? b.requestId, n: this.blockedDone?.base === (this.blockedBase ?? b.requestId) ? this.blockedDone.n : 0 };
+          this.resolveBlocked();
+        },
+        ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
+        ...(o.cardsPace ? { pace: o.cardsPace } : {}),
+      });
+    if (c && c.nativeId === this.native && c.card) this.cards?.restore(c.card);
+  }
+
+  /** Cards and stop here: keys journaled, and a host that takes them (`InputOption.cards`). */
+  private takesCards(): boolean {
+    return this.o.input?.key !== undefined && this.o.input.cards?.() === true;
   }
 
   /** The herdr pane typed input goes into now: the terminal agent's, while herdr answers for it. */
@@ -352,15 +417,28 @@ export class ObserveSession implements HarnessSession {
     return 'not_steerable';
   }
 
-  /** Nothing is ever sent to the terminal agent (OV-3): its turn ends by its own events. */
-  async interrupt(_turnId: string): Promise<void> {}
+  /**
+   * Stop (§5.7): only the turn its transcript has open (PR-3: never a later one), and only where its
+   * pane takes keys: Escape once, after a read that shows it working or a menu (`cards.ts`). Read
+   * only: nothing is sent (OV-3); its turn ends by its own events either way.
+   */
+  async interrupt(turnId: string): Promise<void> {
+    if (!this.cards || !this.parser.turnOpen || this.parser.turnId === undefined) return;
+    const open = this.input?.hostOf(this.parser.turnId) ?? this.parser.turnId;
+    if (open !== turnId) return;
+    // Nothing to stop on its screen (not working, no card's menu): said, so a Stop that pressed nothing is not taken for one that did.
+    if (!(await this.cards.interrupt(`i:${turnId}`))) this.signal([notice(`Stop was not pressed: ${whereLine(this.target?.entry.where)} shows neither a running turn nor its card's menu; stop it in its terminal`)]);
+  }
 
-  /** A choiceless request has nothing to answer with; no key is sent (OV-3). */
-  async respond(_requestId: string, _decision: Decision): Promise<void> {}
+  /** A card's answer as the menu's keys (§6, OV-5); a choiceless request has nothing to answer with, so nothing is sent. */
+  async respond(requestId: string, decision: Decision): Promise<void> {
+    if (this.cards) await this.cards.respond(requestId, decision);
+  }
 
   async close(_reason: string): Promise<void> {
     this.closing = true;
     this.input?.close();
+    this.cards?.close();
     this.wake?.();
     this.finish();
     await this.ended;
@@ -413,6 +491,7 @@ export class ObserveSession implements HarnessSession {
       n: cursor.n,
       ...(owner ? { owner } : {}),
       ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
+      ...(this.cards?.card ? { card: this.cards.card } : {}),
     };
     this.push({ ...e, native: { ...(prior && typeof prior === 'object' ? prior : {}), obs } });
   }
@@ -468,7 +547,8 @@ export class ObserveSession implements HarnessSession {
   }
 
   private declarationNow(): ObserveDeclaration {
-    return declarationOf(this.target, this.input !== undefined && this.inputPane() !== undefined);
+    const input = this.input !== undefined && this.inputPane() !== undefined;
+    return declarationOf(this.target, input, input && this.cards !== undefined && this.takesCards());
   }
 
   private bound(): HarnessEvent {
@@ -584,6 +664,7 @@ export class ObserveSession implements HarnessSession {
           // The terminal agent exited (§3.4): what it wrote is read first; only a turn still open then ends ambiguous.
           this.drain();
           this.resolveBlocked();
+          this.cards?.drop();
           this.signal(this.parser.end('process_exited'));
           this.input?.exited(whereLine(this.target?.entry.where));
           break;
@@ -592,6 +673,7 @@ export class ObserveSession implements HarnessSession {
           // `/clear` (or a resume) in the same process: another conversation, read from its start; the host writes `continuity`.
           this.drain();
           this.resolveBlocked();
+          this.cards?.drop();
           this.signal(this.parser.end('conversation_cleared'));
           this.native = now.entry.nativeId;
           this.path = now.path;
@@ -618,6 +700,8 @@ export class ObserveSession implements HarnessSession {
         this.herdrState(now);
       }
       if (this.input) await this.input.poll();
+      // Menus as cards (increment 5): read while herdr says it is blocked, or while a card is open.
+      if (this.cards) await this.cards.poll(this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked');
       await this.pause();
     }
     if (!this.closing) this.finish();
@@ -650,8 +734,15 @@ export class ObserveSession implements HarnessSession {
 
   private herdrState(now: ObservedLocal): void {
     const blocked = now.herdr?.detected === true && now.herdr.status === 'blocked';
-    if (!blocked) return this.resolveBlocked();
-    if (this.blocked) return;
+    if (!blocked) {
+      this.blockedDone = undefined;
+      this.blockedSince = undefined;
+      return this.resolveBlocked();
+    }
+    this.blockedSince ??= Date.now();
+    // A card shows what it waits for (increment 5): no choiceless request beside it, nor one a card would replace at once.
+    if (this.blocked || this.cards?.busy) return;
+    if (this.cards && this.takesCards() && Date.now() - this.blockedSince < this.cards.graceMs) return;
     const turnId = this.parser.turnId;
     const turnKey = turnId ?? `idle:${this.tail?.offset ?? 0}`;
     // herdr's state_change_seq names the blocked period across an executor restart (the same id: the
@@ -664,7 +755,10 @@ export class ObserveSession implements HarnessSession {
       this.blockedCount.set(turnKey, k);
       period = String(k);
     }
-    const requestId = `b:${this.fileKey}:${turnKey}:${period}`;
+    const base = `b:${this.fileKey}:${turnKey}:${period}`;
+    // The period a card already replaced: no card now (answered, refused, or a screen no card reads), so it opens again, under a new id.
+    const requestId = this.blockedDone?.base === base ? `${base}:${++this.blockedDone.n}` : base;
+    this.blockedBase = base;
     this.blocked = { requestId, turnId };
     const where = whereLine(now.entry.where);
     this.signal([

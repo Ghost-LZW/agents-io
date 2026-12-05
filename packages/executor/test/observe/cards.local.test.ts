@@ -1,0 +1,251 @@
+import { describe, expect, it } from 'vitest';
+import type { HarnessEvent } from '@agents-io/protocol';
+import { PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
+import type { InputPane, PaneKey } from '../../src/observe/pane.js';
+import { MENU_OPTIONS, idleScreen, menuScreen, workingScreen, type MenuName } from './menus.js';
+
+/*
+ * Menus as cards and stop, on a fake pane (docs/design/observe-only §6, §5.7, increment 5; INVARIANTS
+ * OV-5, PL-9): a card opens once a menu reads the same twice; its answer is the menu's own keys, one
+ * at a time, each journaled before it is pressed and each after a fresh read that matches the card;
+ * a menu that changed is never pressed (the card is replaced); Escape stops a working turn.
+ */
+
+interface Screen {
+  menu?: MenuName;
+  cursor: number;
+  working: boolean;
+  holds: boolean;
+  log: string[];
+  /** What a confirming key did (the menu goes away). */
+  chosen: Array<number | 'escape'>;
+  /** Called after each key (a test changes the screen there). */
+  afterKey?: (k: PaneKey) => void;
+}
+
+const pace = { readEveryMs: 5, stableMs: 10, quietMs: 50 };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function fake(over: Partial<Screen> = {}, extra: Partial<PaneCardsOptions> = {}) {
+  const s: Screen = { cursor: 1, working: false, holds: true, log: [], chosen: [], ...over };
+  const pane: InputPane = {
+    where: () => 'herdr w1:p2',
+    read: async () => {
+      s.log.push('read');
+      return s.menu ? menuScreen(s.menu, s.cursor) : s.working ? workingScreen() : idleScreen();
+    },
+    status: async () => (s.menu ? 'blocked' : 'idle'),
+    paste: async () => false,
+    enter: async () => false,
+    key: async (k) => {
+      s.log.push(`key ${k}`);
+      if (s.menu && k === 'down') s.cursor = Math.min(MENU_OPTIONS[s.menu].length, s.cursor + 1);
+      else if (s.menu && k === 'up') s.cursor = Math.max(1, s.cursor - 1);
+      else if (s.menu && k === 'enter') (s.chosen.push(s.cursor), (s.menu = undefined), (s.cursor = 1));
+      else if (k === 'escape') (s.chosen.push('escape'), (s.menu = undefined), (s.working = false));
+      s.afterKey?.(k);
+      return true;
+    },
+    holds: async () => s.holds,
+  };
+  const emitted: HarnessEvent[] = [];
+  let choiceless = 0;
+  const cards = new PaneCards({
+    pane: () => pane,
+    key: (cid, k) => s.log.push(`journal ${cid} ${k}`),
+    emit: (evs) => emitted.push(...evs),
+    base: () => 'm:fk',
+    turn: () => 'o:t1',
+    beforeOpen: () => (choiceless += 1),
+    pace,
+    ...extra,
+  });
+  /** Poll until `pred` (the session's loop, with herdr saying `blocked` while a menu shows). */
+  const until = async <T>(pred: () => T | undefined | false, ms = 2000): Promise<T> => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = pred();
+      if (v) return v;
+      if (Date.now() > end) throw new Error('timed out');
+      await cards.poll(s.menu !== undefined);
+      await sleep(3);
+    }
+  };
+  const opened = () => emitted.filter((e) => e.body.t === 'request.opened').map((e) => e.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>);
+  const resolved = () => emitted.filter((e) => e.body.t === 'request.resolved').map((e) => (e.body as { requestId: string }).requestId);
+  return { s, cards, emitted, opened, resolved, until, choiceless: () => choiceless };
+}
+
+describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', () => {
+  it('a Bash menu read the same twice opens one card (the choiceless request resolved first); allow_once is a journaled Enter after a matching read', async () => {
+    const f = fake({ menu: 'bash' });
+    const card = await f.until(() => f.opened()[0]);
+    expect(card).toMatchObject({ kind: 'tool_approval', allowedDecisions: ['allow_once', 'deny'], allowAlways: false });
+    expect(card.requestId).toMatch(/^m:fk:[0-9a-f]{8}:[0-9a-f]{6}$/);
+    expect(f.choiceless()).toBe(1);
+    expect(f.emitted[0]!.turnId).toBe('o:t1');
+    // Polled on: still one card.
+    for (let i = 0; i < 5; i += 1) (await f.cards.poll(true), await sleep(6));
+    expect(f.opened()).toHaveLength(1);
+    f.s.log.length = 0;
+    await f.cards.respond(card.requestId, { kind: 'allow_once' });
+    expect(f.s.log).toEqual(['read', `journal r:${card.requestId} enter`, 'key enter']);
+    expect(f.s.chosen).toEqual([1]);
+    // Answered: no request.resolved from here (the host resolved it), and no second card for it.
+    for (let i = 0; i < 5; i += 1) (await f.cards.poll(false), await sleep(6));
+    expect(f.opened()).toHaveLength(1);
+    expect(f.resolved()).toEqual([]);
+  });
+
+  it('allow_session on an edit menu: an arrow, a read that finds the cursor moved, then Enter, each key journaled first; a question answered by label; deny is Escape', async () => {
+    const f = fake({ menu: 'edit' });
+    const edit = await f.until(() => f.opened()[0]);
+    expect(edit).toMatchObject({ kind: 'file_change', risk: { writes: true } });
+    f.s.log.length = 0;
+    await f.cards.respond(edit.requestId, { kind: 'allow_session' });
+    expect(f.s.log).toEqual(['read', `journal r:${edit.requestId} down`, 'key down', 'read', `journal r:${edit.requestId} enter`, 'key enter']);
+    expect(f.s.chosen).toEqual([2]);
+
+    await sleep(60);
+    f.s.menu = 'question';
+    const q = await f.until(() => f.opened()[1]);
+    expect(q).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'] });
+    // Its free-text choice is left to the terminal: refused, nothing pressed, the card replaced (never left open).
+    f.s.log.length = 0;
+    await expect(f.cards.respond(q.requestId, { kind: 'answer', answers: { menu: 'Type something.' } })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(f.s.log).toEqual(['read']);
+    expect(f.resolved()).toContain(q.requestId);
+    const q2 = await f.until(() => f.opened()[2]);
+    await f.cards.respond(q2.requestId, { kind: 'answer', answers: { menu: 'Blue' } });
+    expect(f.s.chosen).toEqual([2, 2]);
+    expect(f.s.log.filter((l) => l.startsWith('key')).slice(-2)).toEqual(['key down', 'key enter']);
+
+    await sleep(60);
+    f.s.menu = 'bash';
+    const b = await f.until(() => f.opened()[3]);
+    f.s.log.length = 0;
+    await f.cards.respond(b.requestId, { kind: 'deny' });
+    expect(f.s.log).toEqual(['read', `journal r:${b.requestId} escape`, 'key escape']);
+    expect(f.s.chosen.at(-1)).toBe('escape');
+  });
+
+  it('a stale card: the menu changed before the answer, or after its first arrow: nothing (more) pressed, stale_request, the card closed with a notice and a fresh one opened', async () => {
+    const f = fake({ menu: 'bash' });
+    const first = await f.until(() => f.opened()[0]);
+    f.s.menu = 'bash-rm';
+    f.s.log.length = 0;
+    await expect(f.cards.respond(first.requestId, { kind: 'allow_once' })).rejects.toMatchObject({ code: 'stale_request', message: expect.stringContaining('the menu changed; nothing was pressed') });
+    expect(f.s.log).toEqual(['read']);
+    expect(f.resolved()).toEqual([first.requestId]);
+    expect(f.emitted.some((e) => e.body.t === 'notice' && /the answer was not pressed/.test((e.body as { message: string }).message))).toBe(true);
+    const fresh = await f.until(() => f.opened()[1]);
+    expect(fresh.requestId).not.toBe(first.requestId);
+    expect(fresh.inputPreview).toContain('rm -rf build');
+    // The old card's answer again: nothing pressed.
+    await expect(f.cards.respond(first.requestId, { kind: 'allow_once' })).rejects.toMatchObject({ code: 'stale_request' });
+
+    // Changed right after the first arrow: the Enter is never pressed on it.
+    f.s.menu = 'edit';
+    const ed = await f.until(() => f.opened().find((c) => c.kind === 'file_change'));
+    expect(f.resolved()).toContain(fresh.requestId);
+    f.s.afterKey = (k) => {
+      if (k === 'down') f.s.menu = 'bash';
+    };
+    f.s.log.length = 0;
+    await expect(f.cards.respond(ed.requestId, { kind: 'allow_session' })).rejects.toMatchObject({ code: 'stale_request', message: expect.stringContaining('nothing more was pressed') });
+    expect(f.s.log).toEqual(['read', `journal r:${ed.requestId} down`, 'key down', 'read']);
+    expect(f.s.chosen).toEqual([]);
+  });
+
+  it('nothing is pressed where the pane no longer holds the agent, for a decision the menu does not offer, or without a journal', async () => {
+    const f = fake({ menu: 'yes-no' });
+    const card = await f.until(() => f.opened()[0]);
+    expect(card.allowedDecisions).toEqual(['allow_once', 'deny']);
+    // Not offered: refused, and the card replaced (the lane resolved it; a menu still there needs a card).
+    await expect(f.cards.respond(card.requestId, { kind: 'allow_session' })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    expect(f.resolved()).toEqual([card.requestId]);
+    const again = await f.until(() => f.opened()[1]);
+    f.s.holds = false;
+    f.s.log.length = 0;
+    // The pane is asked before the read: the read stays the last look before a key.
+    await expect(f.cards.respond(again.requestId, { kind: 'allow_once' })).rejects.toMatchObject({ code: 'stale_request', message: expect.stringContaining('no longer holds the agent') });
+    expect(f.s.log).toEqual([]);
+    // A choiceless request's decision presses nothing: refused.
+    await expect(f.cards.respond('b:fk:o:t1:s3', { kind: 'deny' })).rejects.toMatchObject({ code: 'decision_unavailable' });
+    // Without a journal port no card opens and nothing is pressed.
+    const bare = new PaneCards({ pane: () => undefined, key: undefined, emit: () => undefined, base: () => 'm:x', turn: () => undefined });
+    await bare.poll(true);
+    expect(await bare.interrupt('i:t')).toBe(false);
+  });
+
+  it('stop: Escape once, journaled first, after a read that shows it working or its card\'s menu; nothing on an idle screen or a menu without a card', async () => {
+    const f = fake({ working: true });
+    expect(await f.cards.interrupt('i:o:t1')).toBe(true);
+    expect(f.s.log).toEqual(['read', 'journal i:o:t1 escape', 'key escape']);
+    f.s.log.length = 0;
+    expect(await f.cards.interrupt('i:o:t2')).toBe(false);
+    expect(f.s.log).toEqual(['read']);
+    // A menu no card shows (a person's own picker, or not yet a card): nothing.
+    f.s.menu = 'question';
+    f.s.log.length = 0;
+    expect(await f.cards.interrupt('i:o:t2')).toBe(false);
+    expect(f.s.log).toEqual(['read']);
+    await f.until(() => f.opened()[0]);
+    f.s.log.length = 0;
+    expect(await f.cards.interrupt('i:o:t2')).toBe(true);
+    expect(f.s.log).toEqual(['read', 'journal i:o:t2 escape', 'key escape']);
+    f.s.holds = false;
+    f.s.working = true;
+    f.s.log.length = 0;
+    expect(await f.cards.interrupt('i:o:t3')).toBe(false);
+    expect(f.s.log).toEqual([]);
+  });
+
+  it('the same text is not the same menu across a tool result or a turn: the card closes and the menu gets a fresh one; an answer then is refused before any key', async () => {
+    let mark = 0;
+    let turn = 'o:t1';
+    const f = fake({ menu: 'bash' }, { mark: () => mark, turn: () => turn });
+    const a = await f.until(() => f.opened()[0]);
+    // A was answered in the terminal and an identical B shows before the next read: a tool result came between.
+    mark = 1;
+    f.s.log.length = 0;
+    await expect(f.cards.respond(a.requestId, { kind: 'allow_once' })).rejects.toMatchObject({ code: 'stale_request', message: expect.stringContaining('a tool finished') });
+    expect(f.s.log).toEqual(['read']);
+    const b = await f.until(() => f.opened()[1]);
+    expect(b.requestId).not.toBe(a.requestId);
+    // Polled across a tool result: the card closes and a fresh one opens.
+    mark = 2;
+    const c = await f.until(() => f.opened()[2]);
+    expect(f.resolved()).toEqual([a.requestId, b.requestId]);
+    // Its turn ended: refused before any key.
+    turn = 'o:t2';
+    f.s.log.length = 0;
+    await expect(f.cards.respond(c.requestId, { kind: 'allow_once' })).rejects.toMatchObject({ code: 'stale_request', message: expect.stringContaining('its turn ended') });
+    expect(f.s.log).toEqual(['read']);
+    expect(f.s.chosen).toEqual([]);
+  });
+
+  it('after a restart: the card the cursor names is kept while the same menu shows (no second card), resolved when another shows', async () => {
+    const f = fake({ menu: 'bash' });
+    const first = await f.until(() => f.opened()[0]);
+    const g = fake({ menu: 'bash' });
+    g.cards.restore({ requestId: first.requestId, fp: f.cards.card!.fp, turnId: 'o:t1' });
+    for (let i = 0; i < 8; i += 1) (await g.cards.poll(true), await sleep(6));
+    expect(g.opened()).toEqual([]);
+    expect(g.cards.card?.requestId).toBe(first.requestId);
+    await g.cards.respond(first.requestId, { kind: 'allow_once' });
+    expect(g.s.chosen).toEqual([1]);
+
+    const h = fake({ menu: 'bash-rm' });
+    h.cards.restore({ requestId: first.requestId, fp: f.cards.card!.fp });
+    await h.until(() => h.opened()[0]);
+    expect(h.resolved()).toEqual([first.requestId]);
+
+    // A key of its answer was journaled before the restart: the card is not kept (the host was told `unknown`); the menu gets a fresh one.
+    const k = fake({ menu: 'bash' }, { keyed: (cid) => cid === `r:${first.requestId}` });
+    k.cards.restore({ requestId: first.requestId, fp: f.cards.card!.fp, turnId: 'o:t1' });
+    const fresh = await k.until(() => k.opened()[0]);
+    expect(k.resolved()).toEqual([first.requestId]);
+    expect(fresh.requestId).not.toBe(first.requestId);
+  });
+});

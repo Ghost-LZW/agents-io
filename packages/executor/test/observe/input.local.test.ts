@@ -57,6 +57,7 @@ function fake(over: Partial<Pane> = {}) {
       s.onEnter();
       return true;
     },
+    key: async (k) => (s.log.push(`key ${k}`), true),
     holds: async () => s.holds,
   };
   const emitted: HarnessEvent[] = [];
@@ -197,7 +198,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     const unknown = fake({ status: 'unknown' });
     await unknown.input.start('turn_1', [msg('in_1', 'hi')], 0);
     expect(unknown.s.log[1]).toBe('paste hi');
-    const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined });
+    const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, key: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined });
     await expect(bare.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/does not show the input prompt/) });
   });
 
@@ -350,7 +351,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     let closeNow = () => undefined as void;
     const g = fake();
     const slow = new PaneInput({
-      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (closeNow(), screen({})), status: async () => 'idle', paste: async (t) => (g.s.log.push(`paste ${t}`), true), enter: async () => true, holds: async () => true }),
+      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (closeNow(), screen({})), status: async () => 'idle', paste: async (t) => (g.s.log.push(`paste ${t}`), true), enter: async () => true, key: async () => true, holds: async () => true }),
       step: (st) => g.s.log.push(`step ${st.step}`),
       emit: () => undefined,
       pace,
@@ -361,7 +362,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     // Past the start budget: agent_blocked (retryable), nothing typed.
     const h = fake();
     const late = new PaneInput({
-      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (await new Promise((r) => setTimeout(r, 30)), screen({})), status: async () => 'idle', paste: async (t) => (h.s.log.push(`paste ${t}`), true), enter: async () => true, holds: async () => true }),
+      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (await new Promise((r) => setTimeout(r, 30)), screen({})), status: async () => 'idle', paste: async (t) => (h.s.log.push(`paste ${t}`), true), enter: async () => true, key: async () => true, holds: async () => true }),
       step: (st) => h.s.log.push(`step ${st.step}`),
       emit: () => undefined,
       pace: { ...pace, startBudgetMs: 10 },

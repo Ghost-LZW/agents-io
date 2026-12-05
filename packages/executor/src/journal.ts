@@ -18,7 +18,9 @@ import type { OpenBody } from './open-args.js';
  * authoritative values come with `resume`), `sync`, `epoch`, `forget`, and a pane start's `tab`,
  * `tab.done` and `launch` (docs/design/session-placement §5.3), and pane input's steps `input`
  * (docs/design/observe-only §5.3, §5.4: `intent`, `pasted`, `entered` fsynced before their bytes;
- * `res` journaled right after the event it came with).
+ * `res` journaled right after the event it came with), and a pane key's `key` (observe-only §6, §5.7
+ * increment 5: a card's arrow or Enter, a deny's or a stop's Escape, fsynced before the key, under
+ * the command's `cid`: a command with a journaled key is never run again).
  *
  * An observe session's `ev` carries `obs`, the transcript cursor its event came from
  * (docs/design/observe-only §4.6), in the same record, so the cursor and its event are journaled
@@ -58,7 +60,9 @@ export type JournalRecord =
   /** `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`). */
   | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; launchId: string }
   /** A step of typed input into a pane (observe-only §5.3): keyed by the host turn. */
-  | ({ k: 'input'; bid: string } & (InputStep | InputRes));
+  | ({ k: 'input'; bid: string } & (InputStep | InputRes))
+  /** A key into a pane (observe-only §6, §5.7), fsynced before it, under the command it answers (`r:<requestId>`, `i:<turnId>`). */
+  | { k: 'key'; bid: string; cid: string; key: string };
 
 /** What the journal knows of a binding's pane start (the last open that asked for one). */
 export interface PaneRecord {
@@ -85,6 +89,8 @@ export interface ObsRecordCursor {
   owner?: string;
   /** The choiceless request open then. */
   blocked?: { requestId: string; turnId?: string };
+  /** The menu card open then (observe-only §6): a reopen that finds the same menu keeps it, else resolves it. */
+  card?: { requestId: string; fp: string; turnId?: string };
 }
 export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
 
@@ -126,6 +132,8 @@ export interface BindingState {
   results: Map<string, ResRecord>;
   /** Pane input deliveries by host turn (observe-only §5.4): what a reopen needs. */
   inputs: Map<string, InputState>;
+  /** Commands (`cid`) that pressed a key in a pane (observe-only §6, §5.7): never run again. */
+  keyed: Set<string>;
   turns: Map<string, TurnRecord>;
 }
 
@@ -286,6 +294,7 @@ export class Journal {
             results: new Map(),
             turns: new Map(),
             inputs: new Map(),
+            keyed: new Set(),
           });
         return;
       }
@@ -359,6 +368,9 @@ export class Journal {
       }
       case 'end':
         b.ended = true;
+        return;
+      case 'key':
+        b.keyed.add(rec.cid);
         return;
       case 'input': {
         if (rec.step === 'intent') {
