@@ -86,6 +86,7 @@
 > 2026-12-05：会话放置第 6 增量第 2 步（`docs/design/session-placement/` §4.5 第 2 步：另一台机器自己的往期会话、`live`、OV-8 的修订）：OV-8 按主人 2026-12-05 的决定修订：agents-io 从没托管过的原生会话的标题与会话记录的页，只在宿主为主人、宿主连接（或主人身份覆盖的显示端插件请求，调用者本来就要按 `sessions.past` 自己的规则能看原生会话）发出的 `past.list`（以后还有 `past.read`）查询的 `qr` 答复里过链路，从不写进宿主的日志、索引或执行端的 journal；推送的观察清单照旧没有标题。PL-10 扩到另一台机器（执行端 feature `past`、查询 op `past.list`：同一段 adapter 代码、同样的字节上限与游标，绑定正拿着的不列；旧的执行端 `not_yet`，离开的 `away`，不是主人的调用者在每台机器上 `not_allowed` 且一个执行端都不问）与 `native.live`（那台机器观察清单里拿着它的终端进程：`ref` 与窗格）。协议只加不改：`EXEC_FEATURES.past`、`EXEC_QUERY_OPS['past.list']`、`EXEC_PAST_LIMITS`、`PastSession.native.live`、`ModulePlacement.query` 的 op `past.list`。
 > 2026-12-05：启动材料第一刀（`docs/design/launch-material/`）：主人在跑 harness 的机器上配置一条命令或一个文件（`launchMaterial`，执行端与守护进程各一段），每次启动 Claude Code 或 Codex 会话时问它要 `{ v, rev, instructions }`，正文接在会话自己的指令之后，rev 与 ignored 记进会话日志、索引与 placement。新增 PL-12（只取 `instructions`，越界的整份拒绝、超限的整份丢掉，命令在最小环境与 `/` 里跑，正文不出那个 harness，没配置时什么都不变）。协议只加不改：事件 `launch.material`、通知码 `launch_material`、执行端错误码 `launch_material_failed`、宿主 feature `launch.material`、`Placement.launchMaterial`、`HarnessModule.launchMaterial`。
 > 2026-12-05：会话引用第 1 增量（`docs/design/session-references/` §11 第 1 项：本机的简报）：新增 §14c 会话引用（RF）的 RF-1（简报的正文是一个来源已结束的轮、所用上限与它提到的句柄的纯函数：只有按说话人分类的提示与最后的回答，按 §3.2 缩写、在 §3.3 的上限内、整轮、按轮的顺序；头行与不同来源之间的一致不承诺）与 RF-9（句柄不含内容，每个（持有者、目标）一个，只在读到东西时发，数量与时间有界，每次用都重新检查；读的记录随第 2 增量的 RF-5 加入）；RF-2 到 RF-8、RF-10 随后面的增量加入。协议只加不改：客户端帧 `session.read`（还不在 `client.features` 里）、`SessionReadAnswer`、`RefTarget`、`RefReason`、`HarnessAdapter.readTurns` 与 `Transcript*` 类型、`redactWords`，宿主数据库的 `refs` 表，`aio session read`。
+> 2026-12-05：会话信息第 1 增量（`docs/design/session-info/` §1，增量 1a 与 1b）：新增 §14d 会话信息（SI）的 SI-1（每个 `sessions` 条目都带 `placement`，机器是名字、`hosting` 在原来那个闭合集合里；会话的记录指着别的机器时从不说 `local`；`sessions.past` 的条目同样带机器与 `hosting`，`unknown` 只在它那里；列清单不读整个日志、不读原生文件、不问执行端）与 SI-7（`placement.running` 只在有 harness 进程拿着这个会话时为真，说不准时整个字段不给，从不是字符串；只从宿主已有的东西得出，从不存）。协议只加不改：`Placement` 多可选的 `running`、`tab` 与 `harness.version`，`SessionInfo` 多 `createdAt`、`lastAt`，`PastSession` 多 `hosting`、`running`、`version`、`model`、`effort`；feature 多 `sessions.where` 与 `session.running`。
 > 用途：改动 agents-io 的人或 agent 用它判断"这个改动有没有打破某个承诺"。新增承诺先写进这里，再写测试；测试改名时同步改这里。
 
 ## 0. 怎么读
@@ -1837,6 +1838,31 @@
 - **实现**：`packages/kernel/src/refs.ts`（`RefHandles`：`mint`、`get`、`touch`、`dropHolder`；`newHandle`、`targetName`）；`packages/kernel/src/gateway.ts` `sessionRead`（先读、再发）。
 - **测试**：标签 `#RF-9`；`packages/kernel/test/refs.test.ts`（每个（持有者、目标）一个、行里只有名字；数量上限丢最久没用的、过期后再读发新的、持有者的跟着去）；`packages/daemon/test/session-read.test.ts`（同一个读者同一个目标同一个句柄，按句柄读一样，绑定过的原生 id 与会话键同一个句柄；被拒的读一个句柄都不发）。
 - **状态**：部分覆盖（第 1 增量）。持有者只有人（`person:<主体>`）；会话做持有者（引用放进输入、agent 的工具）与它被移除时去掉句柄随第 3、4 增量；每次用都写读的记录（RF-5）随第 2 增量。
+
+---
+
+## 14d. 会话信息（SI）
+
+方案见 `docs/design/session-info/`。本节只写已经实现的部分（第 1 增量：每个条目的机器与 `hosting`、`running`、时间与探测到的版本）；人设的标题、会话是怎么起来的、流里的卡片在以后的增量里加进同一组编号（SI-2 到 SI-6）。
+
+### SI-1 每个列出来的会话都说得出它在哪台机器、什么东西在跑它
+
+- **承诺**：`sessions`（以及 `subscribe` 的答复、`KernelContext.placement.of`）的每个条目都带 `placement`，里面 `machine` 是机器的名字、`hosting` 在原来那个闭合集合里（`headless` | `pane` | `terminal`）；只有没有任何实例指着它时 `harness` 整段不给（它本来就是可选的），其余字段照样给。机器按顺序取第一个答得出的：会话自己的 adapter（`HarnessAdapter.placeOf`）、`place:` 记录、放置实例名 `@<机器>/<目标>` 里的机器、索引里 `session.placed` 折出来的机器，都没有才是 `local`。所以执行端模块没在跑、机器被取消登记时，在别的机器上跑过的会话也不会被说成这台机器的；只有 agents-io 自己的 lane 跑的会话说 `local` 是事实（PL-1），模块提供的 agent 的会话两条记录都没留下时说 `local` 是 PL-1 那一个已知的限制（写在它旁边）。靠后备取到的机器：`self` 为假、`state` 整个不给（那台机器的状态这会儿读不到）。`sessions.past` 的托管条目用同一个函数，所以同一个会话在往期清单里与在 `sessions` 里的机器永远一致；它也带 `hosting`（`unknown` 只在 `PastSession.hosting` 上，原生条目用：拿着它的终端进程在时是 `terminal`，否则 `unknown`，从不说 `headless`——没有东西读过它是怎么起来的）。`SessionInfo.createdAt`、`.lastAt` 与它的往期条目是同样的值（都来自索引）。`Placement.harness.version` 是最后一次探测这个实例时 harness 自己说的版本（每个实例一个，不是每个会话），没有东西探测过就不给：列清单从不探测、不读整个日志、不读原生会话的文件、不问任何执行端。
+- **实现**：`packages/kernel/src/gateway.ts` `placementOf`（机器的后备、`fallback`、`instance` 可以没有）、`placement`、`sessionInfo`（`createdAt`、`lastAt`）、`pastHosted`、`pastLive`、`placeOnFirstOpen`（没有实例就不写 `session.placed`，与以前没有 placement 时一样）、`keepCaps` 与 `probeHarnesses`（`instanceVersion`）；`packages/session/src/lane.ts` `probeCaps`（`onCaps` 带上版本）；`packages/protocol/src/client.ts`（`Placement.running`、`.tab`、`harness.version`；`SessionInfo.createdAt`、`.lastAt`；`PastSession.hosting`、`.running`、`.version`、`.model`、`.effort`）；`packages/kernel/src/host.ts` `FEATURES`；`packages/kernel/src/placement.ts` `placementColumn`。
+- **测试**：标签 `#SI-1`；`packages/daemon/test/sessions-where.test.ts`（两个 feature 都列出来；每个条目都有机器与 `hosting`、时间与探测到的版本，往期条目说同样的机器、`hosting`、时间与版本；在别的机器上跑过的会话在提供那台机器的模块不在时仍然是那台机器的、`self` 为假、不说 `state`、也不说 `running`，往期条目一致；agent 从配置里删掉以后照样带机器与 `hosting`；列清单不读日志也不问那台机器；原生条目从不说 `headless`；`aio sessions --json` 与帧的答复一样）；`packages/daemon/test/sessions-past.test.ts`（托管条目带 `hosting`、`running`、`model`、`version`；原生条目 `hosting: "unknown"`，读得到观察清单的机器上 `running: false`，一张观察清单都没有时整个字段不给）。
+- **状态**：部分覆盖（第 1 增量）。`placement.tab` 已在协议里，要等执行端把标签页 id 发上来（`ExecOpenValue.tab`，以后的增量）才有值；`PastSession.version`/`.model`/`.effort` 现在是列清单本来就有的东西（托管条目：探测到的版本、harness 最后报的模型 id、为会话设的 effort），会话「是用什么起来的」（每个字段带依据、不知道就是 `"unknown"`）是 `session.info` 的事（以后的增量），原生条目的这三项也在那里。
+- **注意**：
+  1. `hosting` 保持闭合集合：往里加 `unknown` 不是只加不改。`headless` 是「既不在窗格里、也不在人的终端里」的事实，不是缺省值——这样的会话跑起来就是 agents-io 自己的 adapter 在跑它，没有终端。
+  2. 模块提供的 agent 的会话：它的 adapter 的 `placeOf` 本可以把它放到任何地方，所以两条记录都没有时说 `local` 不是事实。这是 PL-1 的限制，不是 SI-1 的承诺。
+  3. `harness` 整段不给只在没有任何实例指着这个会话时（`sessionRun` 规划不了它、日志也没绑过任何实例、也不是模块提供的 agent 的）。配置里有可用 agent 的守护进程里到不了这个状态：缺省 agent 总能给出一个实例名，所以日志里绑过的会话（包括 agent 从配置里删掉以后的）照样有 `harness`。代码里留着这条路只是为了让 `placement` 不再答 `undefined`，没有测试守着。
+  4. 聊天 `/status` 的 `Where:` 这一行只在窗格会话上说「不在跑」（它本来就说 `in a herdr tab (not running)`）；headless 与收进来的终端不在那一行上说，要看 `aio sessions` 的那一列或 `--json`。
+
+### SI-7 有 harness 进程拿着这个会话时才说它在跑，说不准时不说
+
+- **承诺**：`placement.running`（以及 `PastSession.running`）为真只在有一个 harness 进程这会儿拿着这个会话：headless 与 agents-io 自己开的标签页，是驱动它的 lane 还开着 harness（`Lane.harnessOpen()`；被 idle 超时关掉的 lane 是假）；收进来的终端 agent，是它那台机器最新的 `observed` 清单里还有它（执行端只列活着的；清单里的 `state` 是 agent 在干什么，不是进程还在不在：空着的终端照样在跑）；`aio tui` 这会儿拿着的会话在跑。说不准时整个字段不给、从不是字符串、从不猜：那台机器 away（宿主这边的绑定状态是旧的）、机器只是靠后备取到的名字（SI-1：那台机器的东西这会儿读不到）、收进来的 agent 所在的机器一张 `observed` 清单都不发。它是现算的，从不存；列清单只用宿主已有的东西算，从不为它问任何机器。
+- **实现**：`packages/kernel/src/gateway.ts` `runningOf`（`placementOf` 里与 `state`、`caps.available` 并排算）；`packages/kernel/src/placement.ts` `placementColumn`（`(not running)`）。
+- **测试**：标签 `#SI-7`；`packages/daemon/test/sessions-where.test.ts`（lane 拿着 harness 时为真、lane 关掉以后为假（`aio sessions` 的那一列也说），机器 away 时整个字段不给；收进来的终端 agent：清单里有就在跑（`idle` 也算）、从清单里消失以后为假、机器不发清单时不给；算它不问那台机器）；`packages/daemon/test/session-pane.test.ts`（窗格里的 agent 自己退出以后为假）。
+- **状态**：部分覆盖（第 1 增量）。远端绑定的状态来自宿主这边的 lane；执行端自己说进程还在不在（以后的增量）时按这条收紧。
 
 ---
 
