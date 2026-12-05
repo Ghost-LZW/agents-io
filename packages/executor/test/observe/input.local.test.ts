@@ -175,14 +175,14 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     expect(f.emitted).toEqual([]);
   });
 
-  it('refused before anything is typed: someone typing, a dialog, working, an unknown screen; herdr working, blocked or unknown; done is ready', async () => {
+  it('refused before anything is typed: someone typing, a dialog, working, an unknown screen; herdr working or blocked; done, and unknown with an idle empty screen, are ready', async () => {
     const cases: [Partial<Pane>, RegExp][] = [
       [{ box: 'half a sentence' }, /someone is typing in the terminal/],
       [{ dialog: true }, /asking a question/],
       [{ working: true }, /it is working/],
       [{ status: 'working' }, /it is working/],
       [{ status: 'blocked' }, /asking a question/],
-      [{ status: 'unknown' }, /herdr does not know its state/],
+      [{ status: 'unknown', box: 'half a sentence' }, /someone is typing in the terminal/],
     ];
     for (const [over, why] of cases) {
       const f = fake(over);
@@ -193,6 +193,10 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     const done = fake({ status: 'done' });
     await done.input.start('turn_1', [msg('in_1', 'hi')], 0);
     expect(done.s.log[1]).toBe('paste hi');
+    // herdr says unknown for a moment around a turn's end (herdr 0.9.3): the idle screen with an empty box decides.
+    const unknown = fake({ status: 'unknown' });
+    await unknown.input.start('turn_1', [msg('in_1', 'hi')], 0);
+    expect(unknown.s.log[1]).toBe('paste hi');
     const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined });
     await expect(bare.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/does not show the input prompt/) });
   });
