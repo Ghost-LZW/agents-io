@@ -2411,6 +2411,7 @@ export class Gateway {
       ...(isolatedPosture ? { requireEagerOpen: true } : {}),
       // A pane-hosted session declares itself read only (`session.bound.observe`), read from the log again after a restart.
       ...(provided || this.placeRecord(sessionKey)?.pane ? { observable: true } : {}),
+      ...(this.placeRecord(sessionKey)?.pane ? { paneCreator: () => this.paneCreator(sessionKey) } : {}),
       ...this.checkHooks(sessionKey),
     });
     this.lanes.set(sessionKey, lane);
@@ -5793,6 +5794,29 @@ ${a.summary}` }],
    * the log was trimmed (earlier turns are unknown). Read back from the head, stopping at the
    * first turn that rules it out (the owner's chat: its latest owner turn).
    */
+  /**
+   * Feature `session.pane`: the principal that created a pane-hosted session (`PlaceRecord.creator`)
+   * may type into it from a client while no other principal has had a turn there: a turn started
+   * for another principal (`turn.started.owner`) rules it out; a turn typed in the terminal itself
+   * (no owner: the person at that machine) does not. Never an owner (they may anyway), never for a
+   * trimmed log (earlier turns are unknown).
+   */
+  private paneCreator(key: string): string | undefined {
+    const creator = this.placeRecord(key)?.creator;
+    const owners = this.ownerPrincipals();
+    if (creator === undefined || owners.includes(creator)) return undefined;
+    const log = this.hub.log;
+    if (log.floor(key) > 0) return undefined;
+    for (let to = log.head(key); to > 0; to -= HOLDER_SCAN) {
+      const from = Math.max(0, to - HOLDER_SCAN);
+      for (const e of log.read(key, from, to - from)) {
+        if (e.seq > to) continue;
+        if (e.body.t === 'turn.started' && e.body.owner !== undefined && e.body.owner !== creator) return undefined;
+      }
+    }
+    return creator;
+  }
+
   private sessionHolder(key: string, owners: readonly string[]): string | undefined {
     const log = this.hub.log;
     if (log.floor(key) > 0) return undefined;

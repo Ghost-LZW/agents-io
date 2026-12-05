@@ -25,7 +25,7 @@ const raw = () => ({
   topicTitles: { enabled: false },
 });
 
-type Mode = 'started' | 'waiting' | 'fail';
+type Mode = 'started' | 'waiting' | 'fail' | 'input';
 const PANE = { mux: 'herdr', server: 'default', id: 'w1:p3' };
 
 /**
@@ -42,7 +42,7 @@ function boxA(o: { features?: string[]; herdr?: 'ready' | 'not_running' | 'off';
   const fake = new FakeHarness(async (t) => {
     const pane = opened.at(-1)?.pane;
     if (pane) {
-      const observe: ObserveDeclaration = { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE, origin: 'pane', ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }) };
+      const observe: ObserveDeclaration = { input: mode === 'input' ? 'pane' : 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p3', pane: PANE, origin: 'pane', ...(mode === 'waiting' ? { starting: true, note: 'answer the screen in herdr w1:p3 first' } : { note: 'type in herdr w1:p3; input from here comes next' }) };
       t.emit({ t: 'session.bound', nativeId: 'uuid-on-box-a', observe });
     }
     const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
@@ -227,6 +227,34 @@ describe('session.create with pane', () => {
 const OWNER: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
 const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' };
 const READY: PlacementPane = { mux: 'herdr', state: 'ready', servers: ['default'], default: 'headless', kinds: ['claude-code'] };
+
+describe('session.pane: who types into a pane-hosted session from a client', () => {
+  it('the principal that created it (a display\'s plugin) types into it; another principal is terminal_owner_only; a turn typed in the terminal does not take that away, another principal\'s turn does; the owner always may #PL-9', async () => {
+    const box = boxA({ mode: 'input' });
+    const raw2 = { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['box-a'], panes: true } } } };
+    const w = await daemon({ raw: raw2, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box.module]) });
+    const peer = (id: string): Origin => ({ kind: 'peer', principal: { id, labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' });
+    const send = (key: string, id: string, who: string) => box.kernel().lanes.input(key, { inputId: id, origin: peer(who), content: [{ type: 'text', text: id }], replyRoute: { channel: 'local', account: 'local', conversationId: key } });
+    const turns = (key: string) => w.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.completed').length;
+    const c = await box.kernel().sessions.create({ opId: 'c-1', sessionKey: 'display:p', machine: 'box-a', pane: true }, peer('external:display'));
+    expect(c).toMatchObject({ ok: true, value: { hosting: 'pane' } });
+    await box.kernel().lanes.open('display:p', 'coder');
+    expect(await send('display:p', 'first', 'external:display')).toMatchObject({ ok: true });
+    await until(() => turns('display:p') >= 1);
+    // Now it is bound with input "pane": its creator types into it, nobody else.
+    expect(await send('display:p', 'second', 'external:display')).toMatchObject({ ok: true });
+    await until(() => turns('display:p') >= 2);
+    expect(await send('display:p', 'intruder', 'external:other')).toMatchObject({ ok: false, reason: 'terminal_owner_only' });
+    // A turn typed in the terminal (no owner) does not take it away.
+    w.gw.hub.append('display:p', { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', visibility: 'participants', body: { t: 'turn.started', turnId: 'o:native-1', inputIds: [], initiator: 'foreign' } } as never);
+    expect(await send('display:p', 'third', 'external:display')).toMatchObject({ ok: true });
+    await until(() => turns('display:p') >= 3);
+    // The owner may; after the owner's turn the creator no longer holds it.
+    await (await w.client()).input('display:p', 'the owner');
+    await until(() => turns('display:p') >= 4);
+    expect(await send('display:p', 'fourth', 'external:display')).toMatchObject({ ok: false, reason: 'terminal_owner_only' });
+  });
+});
 
 describe('session.pane step 1b: placement, the default, the grant, local, chat', () => {
   it('placement says hosting and the pane; aio sessions shows "· pane herdr w1:p3", /status "in herdr w1:p3 (started by agents-io)"; a headless one says headless #PL-9', async () => {
