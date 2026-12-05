@@ -1,7 +1,10 @@
 import { Type } from '@sinclair/typebox';
 import type { HarnessModule } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
+import type { PaneHerdr } from '../pane/herdr.js';
 import type { LaunchedPane } from './bind.js';
+import type { HerdrExec } from './herdr.js';
+import type { InputPace } from './input.js';
 import { Observer } from './observer.js';
 import { ObserveHarness, type ObservePace } from './session.js';
 
@@ -23,7 +26,11 @@ const observeModule: HarnessModule<undefined> = {
   },
 };
 
-export function observeInstance(kind: ObserveSettings['kinds'][number], observer: Observer, o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean } = {}): Instance {
+export function observeInstance(
+  kind: ObserveSettings['kinds'][number],
+  observer: Observer,
+  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace> } = {},
+): Instance {
   const name = OBSERVE_INSTANCE[kind];
   let adapter: ObserveHarness | undefined;
   return {
@@ -42,17 +49,36 @@ export function observeInstance(kind: ObserveSettings['kinds'][number], observer
         log: (level, msg) => log(level, `${name}: ${msg}`),
         ...(o.pace ? { pace: o.pace } : {}),
         ...(o.alive ? { alive: o.alive } : {}),
+        ...(o.herdr ? { herdr: o.herdr } : {}),
+        ...(o.inputPace ? { inputPace: o.inputPace } : {}),
       })),
   };
 }
 
-/** The executor's observer for its config's `observe` settings, and its instances added to the config. Undefined when observing is off. */
+/**
+ * The executor's observer for its config's `observe` settings, and its instances added to the
+ * config. Undefined when observing is off. `herdr`: the client typed input goes through (increment
+ * 4); used only with `observe.input: "pane"` and herdr not `off`.
+ */
 export function addObserveInstances(
   cfg: ExecutorConfig,
-  o: { ps?: () => string; excluded?: () => Iterable<string>; launched?: () => Iterable<LaunchedPane>; scanMs?: number; pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void } = {},
+  o: {
+    ps?: () => string;
+    excluded?: () => Iterable<string>;
+    launched?: () => Iterable<LaunchedPane>;
+    scanMs?: number;
+    pace?: Partial<ObservePace>;
+    alive?: (pid: number) => boolean;
+    log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+    herdr?: PaneHerdr;
+    inputPace?: Partial<InputPace>;
+    /** Tests: how discovery runs herdr. */
+    herdrExec?: HerdrExec;
+  } = {},
 ): Observer | undefined {
   const s = cfg.observe;
   if (!s) return undefined;
+  const herdr = o.herdr && s.herdr !== 'off' && s.input === 'pane' ? o.herdr : undefined;
   const observer = new Observer({
     ...(s.claudeConfigDirs ? { claudeConfigDirs: s.claudeConfigDirs } : {}),
     cwdRoots: cfg.cwdRoots,
@@ -63,7 +89,10 @@ export function addObserveInstances(
     ...(o.launched ? { launched: o.launched } : {}),
     ...(o.scanMs !== undefined ? { scanMs: o.scanMs } : {}),
     ...(o.log ? { log: o.log } : {}),
+    ...(herdr ? { input: 'pane' as const } : {}),
+    ...(o.herdrExec ? { herdrExec: o.herdrExec } : {}),
   });
-  for (const kind of s.kinds) cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}) }));
+  for (const kind of s.kinds)
+    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}) }));
   return observer;
 }

@@ -35,6 +35,11 @@ import { MODEL_NAME_PATTERN } from './model-source.js';
  * `pane`, `open.pane` (the harness's own terminal UI in a new herdr tab on that machine),
  * `ExecOpenValue.hosting` / `.pane` / `.cwd` / `.paneStart`, `place.check` with `pane`, the error
  * codes `herdr_unavailable`, `pane_unsupported`, `pane_start_failed` (with `detail`).
+ *
+ * Pane input (observe-only §5.3 increment 4, session-placement §5.6 step 2; herdr and Claude Code),
+ * additive: a session whose `session.bound.observe` says `input: "pane"` takes `startTurn` (typed into
+ * its pane under the exact-box rule); the error codes `agent_blocked` (retryable) and `input_too_long`,
+ * the unknown-outcome code `delivery_unconfirmed`.
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -528,6 +533,14 @@ export const EXEC_ERRORS = {
   observe_gone: { retryable: false },
   /** Observe: no way to type into that terminal agent now (read only). */
   input_unavailable: { retryable: false },
+  /**
+   * Observe, pane input (observe-only §5.3, increment 4): the pane is not ready for a paste (a dialog,
+   * someone typing in its input box, the agent working, an unknown screen, herdr's state not `idle` or
+   * `done`). Nothing was typed; the host keeps the input and tries again at the session's next idle.
+   */
+  agent_blocked: { retryable: true },
+  /** Observe, pane input: the rendered input is over 16 KiB; nothing was typed. */
+  input_too_long: { retryable: false },
   /** Pane: herdr does not answer on this machine (`detail.reason`: `not_installed` | `not_running` | `off` | `server_unknown`). */
   herdr_unavailable: { retryable: false },
   /** Pane: this instance's kind cannot run in a pane here (`detail.reason: "kind"`, `detail.kind`). */
@@ -559,8 +572,12 @@ export function execError(code: ExecErrorCode, message: string, detail?: Record<
   return { code, message, retryable: EXEC_ERRORS[code].retryable, ...(detail ? { detail } : {}) };
 }
 
-/** The `error.code` of a turn whose outcome is unknown (§8.1), as far as this increment detects them. */
-export const EXEC_UNKNOWN_OUTCOME_CODES = ['executor_restarted', 'adapter_timeout', 'executor_reset', 'process_exited'] as const;
+/**
+ * The `error.code` of a turn whose outcome is unknown (§8.1), as far as this increment detects them;
+ * `delivery_unconfirmed`: an input typed into a terminal agent's pane whose transcript never showed
+ * it (observe-only §5.4: never typed again).
+ */
+export const EXEC_UNKNOWN_OUTCOME_CODES = ['executor_restarted', 'adapter_timeout', 'executor_reset', 'process_exited', 'delivery_unconfirmed'] as const;
 
 /** Fields every command carries (§5.1). `gen` is the lane generation; `esid` is sent when the host knows the compute binding. */
 const cmd = <K extends string, P extends TProperties>(op: K, body: P) =>

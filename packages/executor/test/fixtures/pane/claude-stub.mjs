@@ -1,9 +1,10 @@
 // A stand-in for Claude Code's terminal UI in the pane e2e: it records what it was started with
 // (argv, the variables the test looks at, its pid and directory), writes its registry file naming
 // its --session-id, then the initial prompt's turn in its transcript, as Claude Code would, and
-// stays until the test lets it go.
-import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// stays until the test lets it go. What is typed into its pane and entered (the fake herdr's
+// `pane-<n>.typed`) becomes a turn of its transcript too: the user line, `echo: <text>`, its end.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const argv = process.argv.slice(2);
 if (argv[0] === '--version') {
@@ -20,20 +21,32 @@ appendFileSync(record, JSON.stringify({ argv, env, pid: process.pid, cwd: proces
 mkdirSync(join(dir, 'sessions'), { recursive: true });
 const reg = join(dir, 'sessions', `${process.pid}.json`);
 writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'busy' }));
-if (prompt) {
-  const folder = join(dir, 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'));
+const folder = join(dir, 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'));
+let k = 0;
+/** One turn in the transcript, as Claude Code writes it for a prompt. */
+const turn = (text) => {
+  k += 1;
   mkdirSync(folder, { recursive: true });
   const ts = new Date().toISOString();
   const lines = [
-    { type: 'user', message: { role: 'user', content: prompt }, uuid: 'u-1', promptId: `p-${id.slice(0, 8)}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
-    { type: 'assistant', message: { id: 'msg_1', role: 'assistant', model: flag('--model') ?? 'none', content: [{ type: 'text', text: `echo: ${prompt}` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: 'a-1', timestamp: ts, sessionId: id, isSidechain: false },
-    { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: 's-1', timestamp: ts, sessionId: id, isSidechain: false },
+    { type: 'user', message: { role: 'user', content: text }, uuid: `u-${k}`, promptId: `p-${id.slice(0, 8)}-${k}`, timestamp: ts, sessionId: id, cwd: process.cwd(), isSidechain: false, entrypoint: 'cli' },
+    { type: 'assistant', message: { id: `msg_${k}`, role: 'assistant', model: flag('--model') ?? 'none', content: [{ type: 'text', text: `echo: ${text}` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }, uuid: `a-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
+    { type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `s-${k}`, timestamp: ts, sessionId: id, isSidechain: false },
   ];
-  writeFileSync(join(folder, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-}
+  appendFileSync(join(folder, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+};
+if (prompt) turn(prompt);
+// What the fake herdr's Enter handed this pane: each a turn.
+const typed = process.env.HERDR_PANE_ID ? join(dirname(record), `pane-${process.env.HERDR_PANE_ID.split('p')[1]}.typed`) : undefined;
+let taken = 0;
 writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
 const quit = `${record}.quit`;
 const t = setInterval(() => {
+  if (typed && existsSync(typed)) {
+    const all = readFileSync(typed, 'utf8').split('\n').filter(Boolean);
+    for (const line of all.slice(taken)) turn(JSON.parse(line));
+    taken = all.length;
+  }
   if (!existsSync(quit)) return;
   clearInterval(t);
   rmSync(reg, { force: true });

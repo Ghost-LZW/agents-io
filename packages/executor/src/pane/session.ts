@@ -17,8 +17,10 @@ import type {
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf } from '../observe/discover.js';
+import { PaneInput, type InputPace } from '../observe/input.js';
+import { herdrPane } from '../observe/pane.js';
 import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
-import { OBSERVE_CAPS } from '../observe/session.js';
+import { OBSERVE_CAPS, type InputOption } from '../observe/session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, JsonlTail } from '../observe/tail.js';
 import { claudePaneCommand, PANE_PROMPT_MAX, promptOf, type PaneCommand } from './command.js';
 import { shellReady, type PaneHerdr, type PaneServer } from './herdr.js';
@@ -42,13 +44,17 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  *      before it was ready is `pane_start_failed exited`.
  *
  * Then the transcript of that uuid is read with the observe parser (observe-only §4.3); the first
- * turn its initial prompt opens is the host's turn (its receipt). Turns typed in the pane are
- * `foreign` `o:` turns. herdr's `blocked` opens the choiceless request. When the process exits the
+ * turn its initial prompt opens is the host's turn (its receipt, with `input.consumed`). Turns typed
+ * in the pane are `foreign` `o:` turns. Once it is up, a later host input is typed into the pane
+ * (step 2; observe-only §5.3 `input.ts`: the exact-box rule, each step journaled before its bytes, the
+ * receipt from the transcript); the session declares `input: "pane"` then. herdr's `blocked` opens
+ * the choiceless request. When the process exits the
  * transcript is drained, an open turn ends `ambiguous process_exited`, and the session ends (the
  * binding's closing notice says so). A pane moved to another workspace gets a new pane id and keeps
  * its terminal: herdr's `pane list` is asked for the tab's terminal id (every `moveMs`), and a new id
  * is declared again (`session.bound` with the new `pane`, step 1b).
- * Nothing is ever typed into the pane after the launch line, and the pane is never closed.
+ * Nothing is typed into the pane but the launch line and a host input's paste and Enter (#PL-9,
+ * OV-4), and the pane is never closed.
  */
 
 /** The executor-internal open option of a pane open (the host cannot send `options`). */
@@ -74,6 +80,8 @@ export interface PaneOpenOption {
   /** The driven instance the terminal UI is of. */
   instance: Instance;
   hooks: PaneHooks;
+  /** How typed input's steps are journaled (step 2). */
+  input?: InputOption;
   /** Set by a `start: "now"` open: how its start settled (`started`, or `waiting` at a startup screen). */
   started?: 'started' | 'waiting';
 }
@@ -106,9 +114,11 @@ export interface PaneDeps {
   pace?: Partial<PacePane>;
   /** Tests: whether a pid is there (default signal 0). */
   alive?: (pid: number) => boolean;
+  /** Tests: typed input's pace. */
+  inputPace?: Partial<InputPace>;
 }
 
-/** Pane sessions take nothing from clients yet (steps 2 and 3). */
+/** Pane sessions' caps: typed input is declared per session (`session.bound.observe.input`); cards and stop come with step 3. */
 export const PANE_CAPS: HarnessCaps = { ...OBSERVE_CAPS };
 
 /** Signal 0: is the pid there. */
@@ -176,7 +186,7 @@ export class PaneHarness implements HarnessAdapter {
     s.ended.then(() => this.sessions.delete(s));
     if (opt.pane.start === 'now') {
       try {
-        await s.launch(undefined, undefined);
+        await s.launch(undefined, undefined, []);
       } catch (e) {
         // The open fails: nothing follows this session (its tab stays, as the error says).
         await s.close('the launch failed');
@@ -249,6 +259,8 @@ export class PaneSession implements HarnessSession {
   /** Resolves when the start settles: up, at a startup screen, or gone before it was ready. */
   private readonly settledP: Promise<'started' | 'waiting' | 'failed'>;
   private settle!: (s: 'started' | 'waiting' | 'failed') => void;
+  /** Typed input (step 2) and the receipts that make a native turn the host's (the first message's too). */
+  private readonly input: PaneInput;
 
   constructor(private readonly o: SessionOptions) {
     this.ended = new Promise((r) => (this.endedResolve = r));
@@ -263,6 +275,19 @@ export class PaneSession implements HarnessSession {
     } catch {}
     this.realCwd = real;
     this.configDirs = [];
+    const port = o.opt.input;
+    this.input = new PaneInput({
+      // Only once it is up (ready), and only where step 2's journal is there to record each step first.
+      // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
+      pane: () => (this.phase === 'ready' && port ? herdrPane(o.deps.herdr, o.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => o.tab.terminal }) : undefined),
+      step: (st) => port!.step(st),
+      emit: (events) => {
+        for (const e of events) this.track(e);
+      },
+      nativeId: () => this.uuid,
+      ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
+      ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
+    });
   }
 
   /** The pane, in `ObservePane`'s shape. */
@@ -292,11 +317,20 @@ export class PaneSession implements HarnessSession {
       const prompt = promptOf(inputs);
       if (prompt === undefined) throw coded('input_unavailable', `the first message of an agent in a herdr tab needs text; nothing was started in ${this.where}: the next message starts it`);
       if (Buffer.byteLength(prompt) > PANE_PROMPT_MAX) throw coded('pane_start_failed', `the first message is longer than ${PANE_PROMPT_MAX / 1024} KiB; nothing was started in ${this.where}: send a shorter one, the next message starts it`, { step: 'launch', pane: this.o.tab.pane });
-      await this.launch(turnId, prompt);
+      await this.launch(turnId, prompt, inputs.map((i) => i.inputId));
       return;
     }
     if (this.phase === 'launching' || (this.phase === 'starting' && this.waiting)) throw coded('input_unavailable', `answer the screen in ${this.where} first`);
-    throw coded('input_unavailable', `read only: type in ${this.where}; input from here comes next`);
+    if (this.phase === 'starting') {
+      // Said again with `session.state idle` once it is up and its box is empty.
+      this.input.armReady();
+      throw coded('agent_blocked', `${this.where}: it is still starting`);
+    }
+    if (this.phase !== 'ready' || !this.o.opt.input) throw coded('input_unavailable', `read only: type in ${this.where}`);
+    // Step 2: typed into the pane (observe-only §5.3); the receipt is looked for after what the transcript holds now.
+    this.drain();
+    await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
+    this.wake?.();
   }
 
   async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
@@ -311,6 +345,7 @@ export class PaneSession implements HarnessSession {
   /** The host stopped following it: the terminal UI and its tab stay as they are (they are the person's now). */
   async close(_reason: string): Promise<void> {
     this.closing = true;
+    this.input.close();
     // A launch still waiting for its launcher is called off: a launcher that reports later is refused, nothing starts in a tab nobody follows.
     if (this.launchId !== undefined && this.phase === 'launching') this.o.deps.launcher.cancel(this.launchId, 'the executor stopped following this session');
     this.wake?.();
@@ -321,9 +356,9 @@ export class PaneSession implements HarnessSession {
   /**
    * Steps 4 and 5: the launch line, then the launcher's report from that pane's shell pid. Resolves
    * once the harness was `exec`ed (the ready check goes on in the background); throws
-   * `pane_start_failed` (`launch`) otherwise. `turnId`: the host's turn whose input is `prompt`.
+   * `pane_start_failed` (`launch`) otherwise. `turnId`: the host's turn whose input is `prompt` (its inputs `inputIds`).
    */
-  async launch(turnId: string | undefined, prompt: string | undefined): Promise<void> {
+  async launch(turnId: string | undefined, prompt: string | undefined, inputIds: string[]): Promise<void> {
     const { deps: d, opt, server, tab, args } = this.o;
     this.phase = 'launching';
     const uuid = randomUUID();
@@ -370,7 +405,10 @@ export class PaneSession implements HarnessSession {
     this.pid = report.pid;
     opt.hooks.started?.();
     // The host's turn is the one whose text is the initial prompt (none: the first turn typed in the pane is the person's).
-    if (turnId !== undefined && prompt !== undefined) this.hostTurn = { turnId };
+    if (turnId !== undefined && prompt !== undefined) {
+      this.hostTurn = { turnId };
+      this.input.expectFirst(turnId, inputIds);
+    }
     this.phase = 'starting';
     d.log?.('info', `pane ${this.where}: ${opt.instance.name} started on session ${uuid} (pid ${report.pid})`);
     for (const dir of [command.env.CLAUDE_CONFIG_DIR, ...(d.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(command.env))]) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
@@ -415,15 +453,17 @@ export class PaneSession implements HarnessSession {
   // ---- declaration ----
 
   private declaration(): ObserveDeclaration {
+    const input = this.phase === 'ready' && this.o.opt.input !== undefined;
+    const extra = this.command?.note ? ` (${this.command.note})` : '';
     return {
-      input: 'none',
+      input: input ? 'pane' : 'none',
       answers: 'none',
       interrupt: 'none',
       fidelity: 'transcript',
       where: this.where,
       pane: this.pane(),
       origin: 'pane',
-      ...(this.waiting && this.phase !== 'ready' ? { starting: true, note: `answer the screen in ${this.where} first` } : { note: `type in ${this.where}; input from here comes next${this.command?.note ? ` (${this.command.note})` : ''}` }),
+      ...(this.waiting && this.phase !== 'ready' ? { starting: true, note: `answer the screen in ${this.where} first` } : { note: input ? `messages are typed into ${this.where}${extra}` : `type in ${this.where}${extra}` }),
     };
   }
 
@@ -534,9 +574,14 @@ export class PaneSession implements HarnessSession {
         this.resolveBlocked();
         this.out(this.parser?.end('process_exited') ?? []);
         this.endHostTurn();
+        this.input.exited(this.where);
         break;
       }
-      if (this.registry()?.status === 'idle') this.out(this.parser?.idle() ?? []);
+      if (this.registry()?.status === 'idle') {
+        this.out(this.parser?.idle() ?? []);
+        this.input.idle();
+      }
+      await this.input.poll();
       if (Date.now() - lastMove >= pace.moveMs) {
         lastMove = Date.now();
         await this.followMove();
@@ -548,7 +593,7 @@ export class PaneSession implements HarnessSession {
           if (!this.blocked) this.openBlocked('Claude Code is waiting for an answer in its terminal', `Waiting for an answer in its terminal (${this.where}).`);
         } else if (status !== undefined) this.resolveBlocked();
       }
-      await this.pause(this.parser?.turnOpen ? pace.runningMs : pace.idleMs);
+      await this.pause(this.parser?.turnOpen || this.input.busy ? pace.runningMs : pace.idleMs);
     }
     this.finish();
   }
@@ -581,7 +626,8 @@ export class PaneSession implements HarnessSession {
         continue;
       }
       for (const l of r.lines) {
-        this.out(this.parser.line(l.value));
+        // The receipts (observe-only §5.3 step 6): the first message's turn, a typed input's turn.
+        for (const e of this.input.lineEvents(l.value, l.offset, this.parser.line(l.value))) this.track(e);
         this.reportModel();
       }
       if (!r.lines.length) return;
@@ -596,25 +642,19 @@ export class PaneSession implements HarnessSession {
     this.push({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.ready', nativeId: this.uuid!, model } });
   }
 
-  /** Events with the host turn's id where the initial prompt's turn is (its receipt), and the turn's end noted. */
+  /** Events no line gave (the idle signal, the exit), with the host turn's id where a native turn is a host turn. */
   private out(events: HarnessEvent[]): void {
-    for (const e of events) {
-      const h = this.hostTurn;
-      let ev = e;
-      if (h && !h.done) {
-        const b = e.body as { t: string; turnId?: string; initiator?: string };
-        // The initial prompt opens the transcript's first turn, however the terminal UI marks it.
-        if (b.t === 'turn.started' && h.mapped === undefined) h.mapped = b.turnId;
-        if (h.mapped !== undefined && e.turnId === h.mapped) {
-          const body = { ...e.body } as Record<string, unknown>;
-          if (body.turnId === h.mapped) body.turnId = h.turnId;
-          if (body.t === 'turn.started') body.initiator = 'host';
-          ev = { ...e, turnId: h.turnId, body: body as HarnessEvent['body'] };
-          if (body.t === 'turn.completed') h.done = true;
-        }
-      }
-      this.push(ev);
+    for (const e of events) this.track(this.input.rewrite(e));
+  }
+
+  /** Push one event, noting the first message's turn: mapped (its `turn.started`), ended (its `turn.completed`). */
+  private track(e: HarnessEvent): void {
+    const h = this.hostTurn;
+    if (h && !h.done && e.turnId === h.turnId) {
+      if (e.body.t === 'turn.started') h.mapped = h.turnId;
+      if (e.body.t === 'turn.completed') h.done = true;
     }
+    this.push(e);
   }
 
   /** The host's turn never reached the transcript: it ends here, so the host is not left waiting. */
@@ -638,7 +678,7 @@ export class PaneSession implements HarnessSession {
 
   private openBlocked(title: string, text: string): void {
     if (this.blocked) return;
-    const turnId = this.hostTurn && !this.hostTurn.done ? this.hostTurn.turnId : this.parser?.turnId;
+    const turnId = this.hostTurn && !this.hostTurn.done ? this.hostTurn.turnId : (this.input.hostOf(this.parser?.turnId) ?? this.parser?.turnId);
     this.blockedCount += 1;
     const requestId = `b:${this.uuid}:${this.blockedCount}`;
     this.blocked = { requestId, ...(turnId ? { turnId } : {}) };

@@ -1,0 +1,446 @@
+import { describe, expect, it } from 'vitest';
+import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
+import type { HerdrStatus } from '../../src/observe/herdr.js';
+import { delayFor, fingerprint, PaneInput, renderInput, sanitize, slashOf, type InputPace, type InputState, type InputStep } from '../../src/observe/input.js';
+import { herdrPane, type InputPane } from '../../src/observe/pane.js';
+import { ClaudeTranscriptParser } from '../../src/observe/parse-claude.js';
+import { boxHolds, readClaudeScreen } from '../../src/observe/screen.js';
+import { allowed, PaneHerdr, type PaneHerdrResult } from '../../src/pane/herdr.js';
+
+/*
+ * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4;
+ * INVARIANTS OV-4): the screen guard, the journaled steps before their bytes, the bracketed paste,
+ * the exact-box check before Enter, the receipt from the transcript (typed prompt, slash command),
+ * the one extra Enter, `delivery_unconfirmed`, the readiness signal after a refusal, and a restart
+ * that never types again. Against a fake pane whose screen the test scripts (Claude Code 2.1 shaped).
+ */
+
+const RULE = '─'.repeat(60);
+const HEAD = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', '', '> an earlier question', '⏺ an earlier answer', ''];
+
+/** A Claude Code screen: the idle box with what it holds, a permission dialog, or the working spinner. */
+function screen(o: { box?: string; dialog?: boolean; working?: boolean }): string {
+  if (o.dialog)
+    return [...HEAD, `╭${'─'.repeat(50)}╮`, '│ Bash command                                     │', '│   rm -rf build                                   │', '│ Do you want to proceed?                          │', '│ ❯ 1. Yes                                         │', '│   2. No, and tell Claude what to do differently  │', `╰${'─'.repeat(50)}╯`].join('\n');
+  const box = (o.box ?? '').split('\n');
+  return [...HEAD, ...(o.working ? ['✻ Thinking… (3s · esc to interrupt)', ''] : []), RULE, `> ${box[0]}`, ...box.slice(1).map((l) => `  ${l}`), RULE, '  ? for shortcuts'].join('\n');
+}
+
+const pace: Partial<InputPace> = { delayMs: [5, 5, 5], receiptMs: 120, secondMs: 120, readyEveryMs: 10, readyRepeatMs: 40, readyForMs: 5000, slashIdleMs: 20, resumeMs: 120 };
+
+interface Pane {
+  box: string;
+  dialog: boolean;
+  working: boolean;
+  status: HerdrStatus | undefined;
+  /** The pane still holds the bound agent. */
+  holds: boolean;
+  /** Steps and bytes in the order they happened. */
+  log: string[];
+  onPaste: (text: string) => void;
+  onEnter: () => void;
+}
+
+function fake(over: Partial<Pane> = {}) {
+  const s: Pane = { box: '', dialog: false, working: false, status: 'idle', holds: true, log: [], onPaste: (t) => (s.box += t), onEnter: () => undefined, ...over };
+  const pane: InputPane = {
+    where: () => 'herdr w1:p2',
+    read: async () => screen(s),
+    status: async () => s.status,
+    paste: async (t) => {
+      s.log.push(`paste ${t}`);
+      s.onPaste(t);
+      return true;
+    },
+    enter: async () => {
+      s.log.push('enter');
+      s.onEnter();
+      return true;
+    },
+    holds: async () => s.holds,
+  };
+  const emitted: HarnessEvent[] = [];
+  const steps: InputStep[] = [];
+  const input = new PaneInput({
+    pane: () => pane,
+    step: (st) => {
+      steps.push(st);
+      s.log.push(`step ${st.step}`);
+    },
+    emit: (evs) => emitted.push(...evs),
+    pace,
+  });
+  return { s, input, emitted, steps };
+}
+
+const msg = (id: string, text: string): InputRecord => ({ inputId: id, source: 'local', origin: { principal: 'local:owner', labels: ['owner'] }, content: [{ type: 'text', text }], replyRoute: null, ts: 1 }) as unknown as InputRecord;
+const userLine = (text: string, n: number) => ({ type: 'user', isSidechain: false, promptId: `p-${n}`, promptSource: 'typed', origin: { kind: 'human' }, message: { role: 'user', content: text }, uuid: `u-${n}`, timestamp: '2026-12-05T10:00:00.000Z', sessionId: 's', cwd: '/w' });
+const answerLine = (text: string, n: number) => ({ type: 'assistant', isSidechain: false, message: { id: `msg_${n}`, role: 'assistant', model: 'claude-test', content: [{ type: 'text', text }], stop_reason: 'end_turn' }, uuid: `a-${n}`, timestamp: '2026-12-05T10:00:01.000Z' });
+const endLine = (n: number) => ({ type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: `d-${n}`, timestamp: '2026-12-05T10:00:02.000Z', isSidechain: false });
+const commandLine = (name: string, n: number) => ({ type: 'user', isSidechain: false, message: { role: 'user', content: `<command-name>${name}</command-name>\n<command-message>${name.slice(1)}</command-message>\n<command-args></command-args>` }, uuid: `c-${n}`, timestamp: '2026-12-05T10:00:00.000Z' });
+const stdoutLine = (text: string, n: number) => ({ type: 'user', isSidechain: false, message: { role: 'user', content: `<local-command-stdout>${text}</local-command-stdout>` }, uuid: `o-${n}`, timestamp: '2026-12-05T10:00:00.100Z' });
+
+/** The transcript as the session reads it: each line's parsed events through the receipt. */
+function transcript(input: PaneInput) {
+  const parser = new ClaudeTranscriptParser({ fileKey: 'abcdefgh' });
+  let offset = 1000;
+  const out: HarnessEvent[] = [];
+  return {
+    out,
+    line(v: unknown) {
+      offset += 100;
+      out.push(...input.lineEvents(v, offset, parser.line(v)));
+    },
+  };
+}
+
+const until = async (p: () => boolean, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (!p()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const bodies = (evs: HarnessEvent[]) => evs.map((e) => e.body);
+const resOf = (e: HarnessEvent) => (e.native as { input?: unknown } | undefined)?.input;
+
+describe('the screen: the idle box and what it holds, a dialog, working, unknown', () => {
+  it('reads the bottom box (not an earlier prompt in the history), a dialog, the spinner; anything else is unknown', () => {
+    expect(readClaudeScreen(screen({}))).toEqual({ kind: 'idle', box: '' });
+    expect(readClaudeScreen(screen({ box: 'half a sentence' }))).toEqual({ kind: 'idle', box: 'half a sentence' });
+    expect(readClaudeScreen(screen({ box: 'line one\nline two' }))).toEqual({ kind: 'idle', box: 'line one\nline two' });
+    expect(readClaudeScreen(screen({ dialog: true }))).toEqual({ kind: 'dialog' });
+    expect(readClaudeScreen(screen({ working: true }))).toEqual({ kind: 'working' });
+    expect(readClaudeScreen('$ ls\nREADME.md\n$ ')).toEqual({ kind: 'unknown' });
+    expect(readClaudeScreen('')).toEqual({ kind: 'unknown' });
+    // The older rounded box, and the dim suggestion of an empty one.
+    expect(readClaudeScreen([...HEAD, '╭──────────────────╮', '│ > Try "fix lint" │', '╰──────────────────╯', '  ? for shortcuts'].join('\n'))).toEqual({ kind: 'idle', box: '', suggestion: 'Try "fix lint"' });
+    // The command list Claude Code draws under a box holding `/…` is a footer, not a strange screen.
+    const list = Array.from({ length: 10 }, (_, i) => `  /cmd${i}    what it does`);
+    expect(readClaudeScreen([...HEAD, RULE, '> /compact', RULE, ...list].join('\n'))).toEqual({ kind: 'idle', box: '/compact' });
+    // A menu between rules whose cursor line looks like the prompt is a dialog.
+    expect(readClaudeScreen([...HEAD, RULE, '❯ 1. Yes', '  2. No', RULE].join('\n'))).toEqual({ kind: 'dialog' });
+    expect(readClaudeScreen([...HEAD, '╭──────────────────╮', '│ > draft          │', '╰──────────────────╯'].join('\n'))).toEqual({ kind: 'idle', box: 'draft' });
+  });
+
+  it('the box holds exactly our text: whitespace and wrapping aside, or the collapsed paste of that many lines; never more', () => {
+    expect(boxHolds('fix the\nREADME', 'fix the README')).toBe(true);
+    expect(boxHolds('fix the README please', 'fix the README')).toBe(false);
+    expect(boxHolds('', 'x')).toBe(false);
+    expect(boxHolds('[Pasted text #1 +3 lines]', 'a\nb\nc\nd')).toBe(true);
+    expect(boxHolds('[Pasted text #2 +9 lines]', 'a\nb\nc\nd')).toBe(false);
+    // Without a count only a long single line; a single line never matches a counted one.
+    expect(boxHolds('[Pasted text #1]', 'x'.repeat(300))).toBe(true);
+    expect(boxHolds('[Pasted text #1]', `${'x'.repeat(300)}\ny`)).toBe(false);
+    expect(boxHolds('[Pasted text #1 +1 lines]', 'x')).toBe(false);
+  });
+});
+
+describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
+  it('renders text as typed (control characters and paste end marks removed), refuses other content and more than 16 KiB; fingerprints, slash names, delays by size', () => {
+    expect(sanitize('a\x1b[201~b\x07c\r\nd\te')).toBe('abc\nd\te');
+    expect(renderInput([msg('i1', ' /compact ')], 'herdr w1:p2')).toBe('/compact');
+    expect(() => renderInput([{ ...msg('i1', 'x'), content: [{ type: 'image', ref: 'blob:b', mime: 'image/png' }] } as unknown as InputRecord], 'herdr w1:p2')).toThrow(expect.objectContaining({ code: 'input_unavailable' }));
+    expect(() => renderInput([msg('i1', 'x'.repeat(16 * 1024 + 1))], 'herdr w1:p2')).toThrow(expect.objectContaining({ code: 'input_too_long' }));
+    // Claude Code's bash mode (`!`, a shell command without its permission prompt) and memory mode (`#`) are never typed.
+    expect(() => renderInput([msg('i1', ' !rm -rf build')], 'herdr w1:p2')).toThrow(expect.objectContaining({ code: 'input_unavailable', message: expect.stringMatching(/shell command/) }));
+    expect(() => renderInput([msg('i1', '# remember this')], 'herdr w1:p2')).toThrow(expect.objectContaining({ code: 'input_unavailable', message: expect.stringMatching(/memory/) }));
+    expect(renderInput([msg('i1', 'why does ! fail')], 'herdr w1:p2')).toBe('why does ! fail');
+    expect(fingerprint(`  a   b\n${'c'.repeat(100)}`)).toHaveLength(64);
+    expect(slashOf('/model opus')).toBe('/model');
+    expect(slashOf('a /b')).toBeUndefined();
+    expect([delayFor('x'), delayFor('x'.repeat(2000)), delayFor('x'.repeat(5000))]).toEqual([300, 550, 800]);
+  });
+
+  it('an empty box: intent journaled, then the paste, pasted, then (after the delay, the box holding exactly it) entered, then Enter; the receipt maps the native turn to the host turn and names its inputs', async () => {
+    const f = fake({ onEnter: () => (f.s.box = '') });
+    await f.input.start('turn_1', [msg('in_1', 'fix the README')], 1000);
+    expect(f.steps[0]).toEqual({ step: 'intent', turnId: 'turn_1', fp: 'fix the README', offset: 1000, inputIds: ['in_1'] });
+    await until(() => f.s.log.includes('enter'));
+    expect(f.s.log).toEqual(['step intent', 'paste fix the README', 'step pasted', 'step entered', 'enter']);
+    const t = transcript(f.input);
+    t.line(userLine('fix the README', 9));
+    t.line(answerLine('done', 9));
+    t.line(endLine(9));
+    const evs = t.out;
+    expect(bodies(evs)[0]).toEqual({ t: 'turn.started', turnId: 'turn_1', inputIds: [], replyRoute: null, initiator: 'host', nativeTurnId: 'p-9' });
+    expect(bodies(evs)).toContainEqual({ t: 'input.consumed', inputIds: ['in_1'], turnId: 'turn_1' });
+    expect(evs.every((e) => e.turnId === 'turn_1')).toBe(true);
+    expect(bodies(evs)).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'done', final: true }));
+    expect(bodies(evs).at(-1)).toMatchObject({ t: 'turn.completed', turnId: 'turn_1', status: 'completed' });
+    // The receipt's result rides on its line's last event (journaled right after it).
+    expect(evs.map(resOf).filter(Boolean)).toEqual([{ step: 'res', turnId: 'turn_1', state: 'accepted', nativeTurn: 'o:p-9' }]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(f.s.log.filter((l) => l === 'enter')).toHaveLength(1);
+    expect(f.emitted).toEqual([]);
+  });
+
+  it('refused before anything is typed: someone typing, a dialog, working, an unknown screen; herdr working, blocked or unknown; done is ready', async () => {
+    const cases: [Partial<Pane>, RegExp][] = [
+      [{ box: 'half a sentence' }, /someone is typing in the terminal/],
+      [{ dialog: true }, /asking a question/],
+      [{ working: true }, /it is working/],
+      [{ status: 'working' }, /it is working/],
+      [{ status: 'blocked' }, /asking a question/],
+      [{ status: 'unknown' }, /herdr does not know its state/],
+    ];
+    for (const [over, why] of cases) {
+      const f = fake(over);
+      await expect(f.input.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(why) });
+      expect(f.steps).toEqual([]);
+      expect(f.s.log).toEqual([]);
+    }
+    const done = fake({ status: 'done' });
+    await done.input.start('turn_1', [msg('in_1', 'hi')], 0);
+    expect(done.s.log[1]).toBe('paste hi');
+    const bare = new PaneInput({ pane: () => ({ where: () => 'herdr w1:p2', read: async () => '$ ', status: async () => undefined, paste: async () => true, enter: async () => true, holds: async () => true }), step: () => undefined, emit: () => undefined });
+    await expect(bare.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/does not show the input prompt/) });
+  });
+
+  it('a refusal arms the readiness watch: once the box is empty again the session says session.state idle (again while it stays so), not before', async () => {
+    const f = fake({ box: 'someone typing' });
+    await expect(f.input.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+    for (let i = 0; i < 5; i += 1) {
+      await new Promise((r) => setTimeout(r, 12));
+      await f.input.poll();
+    }
+    expect(f.emitted).toEqual([]);
+    f.s.box = '';
+    await until(() => (f.input.poll(), f.emitted.length > 0));
+    expect(bodies(f.emitted)).toEqual([{ t: 'session.state', state: 'idle' }]);
+    // The next input takes it from there: no idle signal after it.
+    await f.input.start('turn_2', [msg('in_2', 'hi')], 0);
+    const n = f.emitted.length;
+    await new Promise((r) => setTimeout(r, 60));
+    await f.input.poll();
+    expect(f.emitted.length).toBe(n);
+  });
+
+  it('no Enter when the box differs after the paste (someone typed meanwhile): the turn ends failed agent_blocked, not retried, our text in its box; the next input says so', async () => {
+    const f = fake({ onPaste: (t) => (f.s.box += `${t} and more`) });
+    await f.input.start('turn_1', [msg('in_1', 'fix it')], 0);
+    await until(() => f.emitted.length > 0);
+    expect(f.s.log).toEqual(['step intent', 'paste fix it', 'step pasted']);
+    expect(bodies(f.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_1', status: 'failed', error: { code: 'agent_blocked', retryable: false, message: expect.stringMatching(/not sent: its input box holds more than our message.*press Enter there or clear it/) } }]);
+    expect(resOf(f.emitted[0]!)).toEqual({ step: 'res', turnId: 'turn_1', state: 'blocked' });
+    f.s.box = 'fix it';
+    await expect(f.input.start('turn_2', [msg('in_2', 'other')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/our earlier message is still in its input box/) });
+    // A dialog that showed after the paste: no Enter either.
+    const g = fake({ onPaste: () => (g.s.dialog = true) });
+    await g.input.start('turn_1', [msg('in_1', 'go')], 0);
+    await until(() => g.emitted.length > 0);
+    expect(g.s.log).not.toContain('enter');
+  });
+
+  it('a long paste shown collapsed is ours: Enter', async () => {
+    const text = ['one', 'two', 'three', 'four'].join('\n');
+    const f = fake({ onPaste: () => (f.s.box = '[Pasted text #1 +3 lines]') });
+    await f.input.start('turn_1', [msg('in_1', text)], 0);
+    await until(() => f.s.log.includes('enter'));
+    expect(f.s.log).toEqual(['step intent', `paste ${text}`, 'step pasted', 'step entered', 'enter']);
+  });
+
+  it('no receipt: one more Enter only while exactly our text is in the box, then ambiguous delivery_unconfirmed; never typed again', async () => {
+    const f = fake();
+    await f.input.start('turn_1', [msg('in_1', 'hello')], 0);
+    await until(() => f.emitted.length > 0);
+    expect(f.s.log).toEqual(['step intent', 'paste hello', 'step pasted', 'step entered', 'enter', 'step entered', 'enter']);
+    expect(f.steps.filter((s) => s.step === 'entered')).toEqual([{ step: 'entered', turnId: 'turn_1', n: 1 }, { step: 'entered', turnId: 'turn_1', n: 2 }]);
+    expect(bodies(f.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_1', status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: 'typed into herdr w1:p2; its transcript never showed it' } }]);
+    expect(resOf(f.emitted[0]!)).toMatchObject({ state: 'unconfirmed' });
+    // The box emptied after the first Enter (taken, but no transcript line): no second Enter.
+    const g = fake({ onEnter: () => (g.s.box = '') });
+    await g.input.start('turn_1', [msg('in_1', 'hello')], 0);
+    await until(() => g.emitted.length > 0);
+    expect(g.s.log.filter((l) => l === 'enter')).toHaveLength(1);
+    expect(bodies(g.emitted)[0]).toMatchObject({ status: 'ambiguous', error: { code: 'delivery_unconfirmed' } });
+  });
+
+  it('a slash command: its <command-name> line is the receipt (consumed), its output ends the host turn; one that opens a turn has that turn', async () => {
+    const f = fake({ onEnter: () => (f.s.box = '') });
+    await f.input.start('turn_1', [msg('in_1', '/model opus')], 0);
+    expect(f.steps[0]).toMatchObject({ step: 'intent', slash: '/model' });
+    await until(() => f.s.log.includes('enter'));
+    const t = transcript(f.input);
+    t.line(userLine('/model opus is not a prompt', 1)); // a typed prompt that is not it: not the receipt
+    t.line(endLine(1));
+    const before = t.out.length;
+    t.line(commandLine('/model', 2));
+    t.line(stdoutLine('Set model to opus', 2));
+    const evs = t.out.slice(before);
+    expect(bodies(evs)).toEqual([
+      { t: 'input.consumed', inputIds: ['in_1'], turnId: 'turn_1' },
+      { t: 'text.snapshot', text: 'Set model to opus', final: true },
+      { t: 'turn.completed', turnId: 'turn_1', status: 'completed' },
+    ]);
+    expect(evs.every((e) => e.turnId === 'turn_1')).toBe(true);
+    // A prompt command: the turn it opens is the host's.
+    const g = fake({ onEnter: () => (g.s.box = '') });
+    await g.input.start('turn_2', [msg('in_2', '/review the diff')], 0);
+    await until(() => g.s.log.includes('enter'));
+    const u = transcript(g.input);
+    u.line(commandLine('/review', 3));
+    u.line(answerLine('looks fine', 3));
+    u.line(endLine(3));
+    expect(u.out.every((e) => e.turnId === 'turn_2')).toBe(true);
+    expect(bodies(u.out)).toContainEqual(expect.objectContaining({ t: 'turn.started', turnId: 'turn_2', initiator: 'host' }));
+    expect(bodies(u.out).filter((b) => b.t === 'input.consumed')).toHaveLength(1);
+    expect(bodies(u.out).at(-1)).toMatchObject({ t: 'turn.completed', turnId: 'turn_2', status: 'completed' });
+    // A command that prints nothing and opens no turn ends once the agent is idle.
+    const h = fake({ onEnter: () => (h.s.box = '') });
+    await h.input.start('turn_3', [msg('in_3', '/clear')], 0);
+    await until(() => h.s.log.includes('enter'));
+    transcript(h.input).line(commandLine('/clear', 4));
+    await new Promise((r) => setTimeout(r, 30));
+    h.input.idle();
+    expect(bodies(h.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_3', status: 'completed' }]);
+  });
+
+  it('after a restart: never pasted or entered again; the receipt found in the transcript keeps the host turn; not found, ambiguous delivery_unconfirmed (pasted, no Enter: still in its box) #HX-5', async () => {
+    const state = (step: InputState['step']): InputState => ({ turnId: 'turn_1', fp: 'fix the README', offset: 1000, inputIds: ['in_1'], step });
+    const f = fake();
+    f.input.resume([state('entered')]);
+    const t = transcript(f.input);
+    t.line(userLine('fix the README', 9));
+    expect(bodies(t.out)[0]).toMatchObject({ t: 'turn.started', turnId: 'turn_1', initiator: 'host' });
+    expect(t.out.map(resOf).filter(Boolean)).toEqual([{ step: 'res', turnId: 'turn_1', state: 'accepted', nativeTurn: 'o:p-9' }]);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(f.s.log).toEqual([]);
+    expect(f.emitted).toEqual([]);
+
+    const g = fake({ box: 'fix the README' });
+    g.input.resume([state('pasted')]);
+    await until(() => g.emitted.length > 0);
+    expect(g.s.log).toEqual([]);
+    expect(bodies(g.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_1', status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: expect.stringMatching(/still in its input box: press Enter there or clear it/) } }]);
+    await expect(g.input.start('turn_2', [msg('in_2', 'next')], 0)).rejects.toMatchObject({ message: expect.stringMatching(/our earlier message is still in its input box/) });
+
+    // A receipt found before the restart: its native turn is still the host's.
+    const h = fake();
+    h.input.resume([{ ...state('entered'), res: { state: 'accepted', nativeTurn: 'o:p-9' } }]);
+    const u = transcript(h.input);
+    u.line(userLine('fix the README', 9));
+    u.line(endLine(9));
+    expect(u.out.every((e) => e.turnId === 'turn_1')).toBe(true);
+    expect(bodies(u.out).filter((b) => b.t === 'input.consumed')).toHaveLength(1);
+  });
+
+  it('the pane no longer holds the bound agent: nothing typed; after the paste, no Enter #PL-9', async () => {
+    const f = fake({ holds: false });
+    await expect(f.input.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/no longer holds the agent/) });
+    expect(f.s.log).toEqual([]);
+    // It changed between the paste and the Enter.
+    const g = fake({ onPaste: (t) => ((g.s.box += t), (g.s.holds = false)) });
+    await g.input.start('turn_1', [msg('in_1', 'hi')], 0);
+    await until(() => g.emitted.length > 0);
+    expect(g.s.log).toEqual(['step intent', 'paste hi', 'step pasted']);
+    expect(bodies(g.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_1', status: 'failed', error: { code: 'agent_blocked', retryable: false, message: expect.stringMatching(/not sent: the pane no longer holds the agent/) } }]);
+  });
+
+  it('closed, or herdr too slow, before the paste: nothing typed (the host may have given the turn up)', async () => {
+    const f = fake();
+    f.input.close();
+    await expect(f.input.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'input_unavailable' });
+    expect(f.s.log).toEqual([]);
+    // Closed while herdr answered the screen read: no intent, no paste.
+    let closeNow = () => undefined as void;
+    const g = fake();
+    const slow = new PaneInput({
+      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (closeNow(), screen({})), status: async () => 'idle', paste: async (t) => (g.s.log.push(`paste ${t}`), true), enter: async () => true, holds: async () => true }),
+      step: (st) => g.s.log.push(`step ${st.step}`),
+      emit: () => undefined,
+      pace,
+    });
+    closeNow = () => slow.close();
+    await expect(slow.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'input_unavailable', message: expect.stringMatching(/nothing was typed/) });
+    expect(g.s.log).toEqual([]);
+    // Past the start budget: agent_blocked (retryable), nothing typed.
+    const h = fake();
+    const late = new PaneInput({
+      pane: () => ({ where: () => 'herdr w1:p2', read: async () => (await new Promise((r) => setTimeout(r, 30)), screen({})), status: async () => 'idle', paste: async (t) => (h.s.log.push(`paste ${t}`), true), enter: async () => true, holds: async () => true }),
+      step: (st) => h.s.log.push(`step ${st.step}`),
+      emit: () => undefined,
+      pace: { ...pace, startBudgetMs: 10 },
+    });
+    await expect(late.start('turn_1', [msg('in_1', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked', message: expect.stringMatching(/too slowly/) });
+    expect(h.s.log).toEqual([]);
+  });
+
+  it('herdr did not confirm the paste: never an Enter, even when the box shows our text; the next input names it', async () => {
+    const f = fake();
+    const pane = f.input['o'].pane()!;
+    pane.paste = async (t) => (f.s.log.push(`paste ${t}`), (f.s.box += t), false);
+    await f.input.start('turn_1', [msg('in_1', 'hello')], 0);
+    await until(() => f.emitted.length > 0);
+    expect(f.s.log).toEqual(['step intent', 'paste hello', 'step pasted']);
+    expect(bodies(f.emitted)[0]).toMatchObject({ status: 'failed', error: { code: 'agent_blocked', message: expect.stringMatching(/did not confirm the paste/) } });
+    await expect(f.input.start('turn_2', [msg('in_2', 'next')], 0)).rejects.toMatchObject({ message: expect.stringMatching(/our earlier message is still in its input box/) });
+  });
+
+  it('the journal refuses `pasted` (stopping) after the bytes went out: the refusal says our text may be in the box, not that nothing was typed', async () => {
+    const f = fake();
+    const input = new PaneInput({
+      pane: () => f.input['o'].pane(),
+      step: (st) => {
+        if (st.step === 'pasted') throw new Error('the executor is stopping');
+      },
+      emit: () => undefined,
+      pace,
+    });
+    await expect(input.start('turn_1', [msg('in_1', 'hello')], 0)).rejects.toMatchObject({ code: 'input_unavailable', message: expect.stringMatching(/may be in the input box.*press Enter there or clear it/) });
+    expect(f.s.log).toEqual(['paste hello']);
+  });
+
+  it('after a restart: a delivery of another conversation ends now; one journaled only as intent may be in the box', async () => {
+    const f = fake();
+    const input = new PaneInput({ pane: () => f.input['o'].pane(), step: () => undefined, emit: (e) => f.emitted.push(...e), nativeId: () => 'conv-b', pace });
+    input.resume([{ turnId: 'turn_1', fp: 'x', offset: 0, inputIds: ['in_1'], nativeId: 'conv-a', step: 'entered' }]);
+    expect(bodies(f.emitted)).toEqual([{ t: 'turn.completed', turnId: 'turn_1', status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: expect.stringMatching(/holds another conversation now/) } }]);
+    expect(resOf(f.emitted[0]!)).toEqual({ step: 'res', turnId: 'turn_1', state: 'unconfirmed' });
+    const g = fake({ box: 'fix it' });
+    g.input.resume([{ turnId: 'turn_2', fp: 'fix it', offset: 0, inputIds: ['in_2'], step: 'intent' }]);
+    await until(() => g.emitted.length > 0);
+    expect(bodies(g.emitted)[0]).toMatchObject({ error: { code: 'delivery_unconfirmed', message: expect.stringMatching(/may be in its input box/) } });
+    await expect(g.input.start('turn_3', [msg('in_3', 'next')], 0)).rejects.toMatchObject({ message: expect.stringMatching(/our earlier message is still in its input box/) });
+    expect(g.s.log).toEqual([]);
+  });
+
+  it('our own input shaped like the dim suggestion is still entered', async () => {
+    const f = fake({ onEnter: () => (f.s.box = '') });
+    await f.input.start('turn_1', [msg('in_1', 'Try "fix lint"')], 0);
+    await until(() => f.s.log.includes('enter'));
+    expect(f.s.log).toEqual(['step intent', 'paste Try "fix lint"', 'step pasted', 'step entered', 'enter']);
+  });
+
+  it('herdr: the paste is send-text with the bracketed-paste marks around it, Enter is send-keys enter; no other key is ever sent #OV-10 #PL-9', async () => {
+    const calls: string[][] = [];
+    const exec = async (_p: string, argv: readonly string[]): Promise<PaneHerdrResult> => {
+      calls.push([...argv]);
+      if (argv[0] === 'session') return { ok: true, stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) };
+      if (argv[1] === 'read') return { ok: true, stdout: screen({ box: 'x' }) };
+      return { ok: true, stdout: '{}' };
+    };
+    const p = herdrPane(new PaneHerdr({ exec }), 'default', () => 'w1:p2', { alive: () => true });
+    expect(await p.read(40)).toContain('> x');
+    await p.paste('fix it');
+    await p.enter();
+    expect(calls.slice(1)).toEqual([
+      ['pane', 'read', 'w1:p2', '--source', 'visible', '--lines', '40'],
+      ['pane', 'send-text', 'w1:p2', '\x1b[200~fix it\x1b[201~'],
+      ['pane', 'send-keys', 'w1:p2', 'enter'],
+    ]);
+    expect(p.where()).toBe('herdr w1:p2');
+    expect(() => allowed(['pane', 'send-keys', 'w1:p2', 'esc'])).toThrow(/never sent/);
+    expect(() => allowed(['pane', 'send-keys', 'w1:p2'])).toThrow(/never sent/);
+    expect(() => allowed(['pane', 'send-text', 'w1:p2', '--machine'])).not.toThrow();
+    expect(() => allowed(['pane', 'send-text', '--remote', 'x'])).toThrow(/never used/);
+    // `holds`: the agent's process, and its terminal still under this pane id (`pane list`).
+    const listed = new PaneHerdr({ exec: async (_p, argv) => ({ ok: true, stdout: argv[0] === 'session' ? JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) : JSON.stringify({ panes: [{ pane_id: 'w1:p2', terminal_id: 't-1' }, { pane_id: 'w1:p3', terminal_id: 't-2' }] }) }) });
+    expect(await herdrPane(listed, 'default', () => 'w1:p2', { alive: () => true, terminal: () => 't-1' }).holds()).toBe(true);
+    expect(await herdrPane(listed, 'default', () => 'w1:p2', { alive: () => true, terminal: () => 't-2' }).holds()).toBe(false);
+    expect(await herdrPane(listed, 'default', () => 'w1:p2', { alive: () => false, terminal: () => 't-1' }).holds()).toBe(false);
+    // The API envelope form of a read is taken too.
+    const env = new PaneHerdr({ exec: async () => ({ ok: true, stdout: JSON.stringify({ id: '1', result: { type: 'pane_read', read: { text: 'a\nb\nc' } } }) }) });
+    expect(await env.read({ name: 'default', isDefault: true }, 'w1:p2', 2)).toBe('b\nc');
+  });
+});

@@ -1217,6 +1217,80 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
    box check, Enter, receipt incl. slash commands, step records), Codex `turn/start` on the shared
    app-server; `session.bound.observe` upgrades; `agent_blocked` retry on idle; `/to`;
    `delivery_unconfirmed`.
+   **As built (4, herdr and Claude Code only, 2026-12-05)**, where it differs from the text above
+   (docs/HOSTS.md §4.21 "第 2 步", §4.14; INVARIANTS OV-4, OV-3, OV-10, PL-9):
+   - Scope: herdr panes and Claude Code, for adopted terminal agents and for pane-hosted sessions
+     (session-placement §5.6 step 2, the same code). Not built: tmux, Codex `turn/start`, the herdr
+     socket client and its wake-up (polling as before), `/to`, interrupt and cards (increment 5).
+   - Files: `observe/input.ts` (`PaneInput`: the procedure, the receipt mapping, the readiness
+     watch, the restart rules), `observe/screen.ts` (only the input box, a dialog, the working cue;
+     increment 5 extends it), `observe/pane.ts` (`herdrPane`, over `pane/herdr.ts`'s `PaneHerdr`, the
+     executor's one herdr client with its own timeouts, outside the scan's budget; it is made where
+     panes are off too). herdr calls: `pane read <pane> --source visible --lines 40` (plain text, or
+     the API envelope `{type:"pane_read", read:{text}}`), `pane send-text <pane> <ESC[200~text ESC[201~>`,
+     `pane send-keys <pane> enter` (the only key `allowed` lets through) **(check the CLI's read output
+     and the key name on the installed herdr)**.
+   - Config: `observe.input: "pane" | "none"` (default `pane`). The declaration says `input: "pane"`
+     with the note "messages are typed into herdr default w1:p1 as you" when herdr answered for the
+     process's pane; the observed list's `input` says `pane` then too.
+   - Steps in the journal: one record kind `input` (`intent` with the fingerprint, the transcript
+     offset, the input ids, the native id and the slash command's name; `pasted`; `entered` with its
+     count), keyed by the host turn (the runtime's own `intent` record of the `startTurn` is
+     unchanged). The receipt's result (`res`: `accepted` with the native turn, `blocked`,
+     `unconfirmed`, `failed`, `done`) rides on the event of the line it came with (`native.input`,
+     like `native.obs`) and is journaled right after that event, so a reopen that reads the line again
+     makes the same events and the cursor skips them (OV-6).
+   - `startTurn` answers once pasted (steps 1-4); steps 5-7 go on in the session. A refusal at step
+     2 is the `startTurn` error `agent_blocked` (retryable); a box that differs after the paste ends
+     the turn `failed` with `error.code: "agent_blocked"`, `retryable: false` (our text is in the
+     box: retrying could send it twice). herdr's state is asked fresh (`agent list`); a pane herdr
+     detected no agent in is judged by its screen alone.
+   - The retry on idle: after a refusal the session reads the screen every second (at most 10
+     minutes) and says `session.state idle` once a paste would be taken, at most three times 3 s
+     apart until the next input (so an idle that crosses the refusal on the link is not lost). The lane holds the queue
+     after an `agent_blocked` failure until a harness `session.state idle` (not written), tries
+     once more on an observed session (`requeueLimit`), for `blockedRetryMs` (10 min) on a pane-hosted
+     one, then `input.rejected{reason: "agent_blocked: <message>"}` on the input's route; the hold
+     also ends at that deadline.
+   - Receipts: a typed prompt maps its native turn (`turn.started` gets the host id, `initiator:
+     "host"`, `nativeTurnId`), followed by `input.consumed`; a slash command's `<command-name>` line
+     is consumed at once, and the turn it opens is the host's, or its `<local-command-stdout>` (as the
+     answer), its compaction, or 1.5 s of idle ends the host turn; a prompt taken into a turn already
+     running (`queued_command`) ends the host turn `completed` with the notice. The late-arrival
+     notice of §5.4 is not built (a late line is a foreign `o:` turn).
+   - Restart (§5.4): `settleOrphans` leaves the open turns with a journaled delivery (no result, or
+     `accepted`) of an observe binding that is reopened to the reopen; the reopened session looks for
+     their receipts (8 s after the replay), never pastes or presses Enter; a reopen that fails ends
+     them `ambiguous delivery_unconfirmed`. A pane-hosted binding is not reopened (session-placement
+     step 1c): its open turn ends `executor_restarted` as before, and nothing is typed.
+   - Inputs: text and quotes only (an image or file is `input_unavailable`); context records the
+     lane hands the turn are typed with it. Text starting with `!` (Claude Code's bash mode: the
+     rest runs as a shell command without its permission prompt) or `#` (its memory mode) is
+     `input_unavailable`, nothing typed.
+   - After review (same day): the pane must still hold the bound agent right before the paste and
+     before each Enter (`InputPane.holds`: the process is alive, and the terminal id herdr gave the
+     pane is still under that pane id via `pane list`; without a terminal id only the process),
+     since the pane id the session knows is up to one scan old. Steps 1-2's reads take at most
+     `startBudgetMs` (6 s, under the host's 10 s `startTurn` deadline; past it `agent_blocked`) and a
+     session closed meanwhile (the deadline, a stop, a detach) types nothing, so no paste lands after
+     the host was told the turn ended. Enter is never pressed on a paste herdr did not confirm. A
+     reopened observe session ends its journaled deliveries even where it can no longer type
+     (`observe.input: "none"`, herdr off: the receipt is still looked for in the transcript), and a
+     delivery of another conversation (a `/clear` followed before the crash) ends at once
+     `delivery_unconfirmed`, so no binding stays `busy`. A delivery journaled only as `intent` may
+     have been pasted (a crash before the `pasted` record): its messages say "may be in its input
+     box", never "nothing was typed". The footer below the box may be up to 14 lines (the `/` and `@`
+     lists Claude Code draws there); with such a list open, Enter selects rather than submits, so
+     the turn ends `delivery_unconfirmed` (never typed again) **(check on the installed version)**.
+     The readiness watch reads off the session's loop, one read at a time, every second for 10 s,
+     then every 5 s. Kept as designed: the lane holds the whole queue while one input waits (the pane
+     takes one input at a time, and order is kept); whitespace never decides the exact-box check (the
+     box wraps); a person who typed exactly `Try "…"` (indistinguishable from the dim suggestion in
+     plain text) can get our paste after it, never sent.
+   - Rollback: revert the change. An older executor skips the `input` records it does not know,
+     settles every open turn `executor_restarted` and types nothing; its sessions declare
+     `input: "none"` again, so the host refuses typed input with `read_only:` as before.
+
 5. **Menus as cards and interrupt.** `observe/screen.ts`, the `respond` command on the wire and in
    `HostRuntime`/`RemoteSession`, stepwise keys, card reload by fingerprint, Esc interrupt, the
    lark-bot Interrupt button; then §10 items 1-3 reuse the screen code (moved to its own package

@@ -8,6 +8,8 @@ import { Dialer, type DialerOptions } from './link.js';
 import { acquireLock } from './lock.js';
 import { addObserveInstances } from './observe/instances.js';
 import type { Observer } from './observe/observer.js';
+import type { HerdrExec } from './observe/herdr.js';
+import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
 import { journalDir, tokenPath } from './paths.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
@@ -27,6 +29,9 @@ import type { PacePane } from './pane/session.js';
  * Panes (docs/design/session-placement §5, feature `pane`): one local socket for the launchers of
  * every host's pane bindings (0600, in the state directory), one herdr client for tabs; the uuids
  * the journals' `launch` records name are never listed as terminal agents.
+ *
+ * Typed input into herdr panes (observe-only increment 4, `observe.input`): the same herdr client,
+ * also where panes are off, for adopted terminal agents in herdr panes.
  */
 
 export interface RunOptions {
@@ -36,12 +41,12 @@ export interface RunOptions {
   /** Tests: shorter timers and deadlines. */
   timers?: DialerOptions['timers'];
   adapterDeadlineMs?: { open: number; other: number };
-  /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`). */
-  observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace> };
+  /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`), typed input's pace. */
+  observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
-  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean };
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace> };
 }
 
 /** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
@@ -84,15 +89,27 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     const launched = function* () {
       for (const r of runtimes.values()) for (const p of r.journal.panes.values()) if (p.uuid !== undefined) yield { id: `claude-code:${p.uuid}`, ...(p.pid !== undefined ? { pid: p.pid } : {}) };
     };
-    observer = addObserveInstances(config, { excluded: driven, launched, log: o.log, ...(o.observe?.ps ? { ps: o.observe.ps } : {}), ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}), ...(o.observe?.pace ? { pace: o.observe.pace } : {}) });
+    // One herdr client for tabs and for typed input (its own timeouts, outside the observe scan's budget).
+    const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });
+    observer = addObserveInstances(config, {
+      excluded: driven,
+      launched,
+      log: o.log,
+      herdr,
+      ...(o.observe?.ps ? { ps: o.observe.ps } : {}),
+      ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}),
+      ...(o.observe?.pace ? { pace: o.observe.pace } : {}),
+      ...(o.observe?.inputPace ? { inputPace: o.observe.inputPace } : {}),
+      ...(o.observe?.herdrExec ? { herdrExec: o.observe.herdrExec } : {}),
+      ...(o.observe?.alive ? { alive: o.observe.alive } : {}),
+    });
     // Feature `pane` only where the launcher can replace itself (`process.execve`) and its socket listens; else headless only, said once.
     let pane: HostRuntimeOptions['pane'];
     if (!(o.pane?.execve ?? typeof process.execve === 'function')) o.log('warn', `panes are off: this Node (${process.version}) has no process.execve, which the launcher needs (Node 24, or 22.15+ / 23.11+)`);
     else {
       try {
         await launcher.start();
-        const herdr = new PaneHerdr({ ...(config.pane?.herdrPath ? { path: config.pane.herdrPath } : {}), ...(o.pane?.exec ? { exec: o.pane.exec } : {}) });
-        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}) };
+        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}), ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}) };
       } catch (e) {
         o.log('warn', `panes are off: the launcher's socket ${sock.path} does not listen (${e instanceof Error ? e.message : String(e)})`);
       }

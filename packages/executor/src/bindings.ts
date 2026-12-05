@@ -37,7 +37,8 @@ import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody }
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import type { Observer } from './observe/observer.js';
-import { isObsCursor, OBSERVE_CURSOR_OPTION } from './observe/session.js';
+import type { InputRes, InputState } from './observe/input.js';
+import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, type InputOption } from './observe/session.js';
 import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './pane/session.js';
 
 /*
@@ -64,6 +65,13 @@ import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './
  * `startTurn` after the first is `input_unavailable`, and a pane binding is never rebuilt (its
  * terminal UI is herdr's child, not this process's; following it again after a restart is §5.6
  * step 1c).
+ *
+ * Typed input into a pane (docs/design/observe-only §5.3, §5.4 increment 4; session-placement §5.6
+ * step 2): an observe or pane binding's session gets a journal port (`paneInput`, executor-internal):
+ * its steps `intent`, `pasted`, `entered` are journaled (fsync) before their bytes, and a receipt's
+ * result (`native.input` on the event it came with) right after that event. At start the open turns
+ * of an observe binding with such a delivery are left to its reopen (the receipt in the transcript
+ * says how they ended, never typed again); a pane binding's are settled as any (it is not reopened).
  */
 
 export const EXEC_IMPL_VERSION = '0.1.0';
@@ -333,6 +341,28 @@ export class HostRuntime {
     return p?.pane ? `herdr ${p.server && p.server !== 'default' ? `${p.server} ` : ''}${p.pane}` : 'its herdr tab';
   }
 
+  // ---- typed input (docs/design/observe-only §5.3, §5.4) ------------------
+
+  /** The journal port of a binding's typed input: each step on disk (fsync) before its bytes. */
+  private inputPort(bid: string, resume?: InputState[]): InputOption {
+    return {
+      step: (st) => {
+        // Stopping: no new intent and no Enter; a paste already sent is still recorded (a restart then says it may be in the box).
+        if (this.stopped && st.step !== 'pasted') throw Object.assign(new Error(`the executor is stopping${st.step === 'intent' ? '; nothing was typed' : ''}`), { code: 'input_unavailable' });
+        this.journal.append({ k: 'input', bid, ...st }, true);
+      },
+      ...(resume?.length ? { resume } : {}),
+    };
+  }
+
+  /** Deliveries of a binding whose host turn is open: what a reopen looks for (a result `accepted` keeps its mapping). */
+  private openInputs(b: BindingState): InputState[] {
+    return [...b.inputs.values()].filter((x) => {
+      const t = b.turns.get(x.turnId);
+      return t !== undefined && isOpen(t) && (x.res === undefined || x.res.state === 'accepted');
+    });
+  }
+
   // ---- observe (docs/design/observe-only §2.5, §4.6) ----------------------
 
   private isObserve(harness: string): boolean {
@@ -367,12 +397,17 @@ export class HostRuntime {
       if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid) || b.nativeId === undefined) continue;
       const inst = this.cfg.instances.get(b.harness)!;
       const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
-      const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, ...(cursor ? { options: { [OBSERVE_CURSOR_OPTION]: cursor } } : {}) });
+      const pending = this.openInputs(b);
+      const options = { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(b.bid, pending) };
+      const opened = await this.openSession(b.bid, b.gen, inst, { cwd: '/', run: runFor(b.open.run, inst), resume: b.nativeId, options });
       if (opened.ok) {
         this.opened(b);
         continue;
       }
       this.log('warn', `observed session ${b.bid} could not be reopened: ${opened.error.message}`);
+      // Its typed inputs' turns (left open by `settleOrphans` for this reopen) end here: never typed again.
+      for (const x of pending)
+        this.emit(b, { ts: Date.now(), turnId: x.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: x.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: 'the executor restarted while this message was typed into the terminal, and the terminal agent is gone; it is not typed again' } } });
       this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
     }
     this.flushNow();
@@ -386,9 +421,12 @@ export class HostRuntime {
    */
   settleOrphans(): void {
     for (const b of this.journal.bindings.values()) {
+      // An observe binding that is reopened: its typed inputs' turns end by their receipts (observe-only §5.4).
+      const reopened = this.isObserve(b.harness) && !b.ended && b.nativeId !== undefined ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
       for (const t of b.turns.values()) {
         if (t.state !== 'intent' && t.state !== 'accepted' && t.state !== 'running') continue;
         if (t.inst === this.instanceId) continue;
+        if (reopened.has(t.turnId)) continue;
         this.emit(b, {
           ts: Date.now(),
           turnId: t.turnId,
@@ -672,7 +710,8 @@ export class HostRuntime {
     if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
       // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
       const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
-      if (cursor) args = { ...args, options: { [OBSERVE_CURSOR_OPTION]: cursor } };
+      // Typed input (§5.3) journals its steps on this binding.
+      args = { ...args, options: { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(c.bid) } };
     }
     const opened = await this.openSession(c.bid, c.gen, inst, args);
     if (!opened.ok) {
@@ -729,6 +768,7 @@ export class HostRuntime {
         },
         started: () => this.paneHere.set(c.bid, true),
       },
+      input: this.inputPort(c.bid),
     };
     const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs);
     if (!opened.ok) return fail(opened.error);
@@ -886,6 +926,8 @@ export class HostRuntime {
     if (this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
     let inst = plan.value.instance;
     let args = plan.value.args;
+    // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
+    if (inst.mode === 'observe') args = { ...args, options: { ...args.options, [INPUT_OPTION]: this.inputPort(b.bid) } };
     // The journal keeps the name: it is resolved again here (never replaced by another model, PL-3).
     let resolution: Resolution | undefined;
     if (body.namedModel !== undefined) {
@@ -1002,11 +1044,14 @@ export class HostRuntime {
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
     if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
-    // An observe session's transcript cursor goes into the record, never on the wire (§4.6).
-    const obs = (ev.native as { obs?: unknown } | undefined)?.obs;
-    if (obs !== undefined) {
+    // An observe session's transcript cursor goes into the record, never on the wire (§4.6); a typed
+    // input's result (`native.input`, §5.4) is journaled right after its event.
+    const native = ev.native as { obs?: unknown; input?: unknown } | undefined;
+    if (native && (native.obs !== undefined || native.input !== undefined)) {
       const { native: _native, ...rest } = ev;
-      this.emit(b, rest as HarnessEvent, undefined, isObsCursor(obs) ? obs : undefined);
+      this.emit(b, rest as HarnessEvent, undefined, isObsCursor(native.obs) ? native.obs : undefined);
+      const res = native.input as InputRes | undefined;
+      if (res?.step === 'res' && typeof res.turnId === 'string') this.journal.append({ k: 'input', bid, ...res });
     } else this.emit(b, ev);
     if (ev.body.t === 'turn.completed') this.wake(bid);
   }

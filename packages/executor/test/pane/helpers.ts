@@ -10,7 +10,10 @@ import { paneLaunch } from '../../src/pane/launch.js';
  * list` and `pane list` from its state; a `pane run` line starts the launcher in this process (its "shell" is this
  * process, so the launcher's pid is the pane's shell pid), with a test `execve` that stands for the
  * harness: it records what it was given and writes the Claude registry file and transcript a real
- * Claude Code would.
+ * Claude Code would. For typed input (step 2) also `pane read` (a Claude Code screen: its input box
+ * holds what `pane send-text` typed, bracketed-paste marks removed; a dialog when the test says),
+ * `pane send-text` and `pane send-keys` (Enter hands the box's text to `onEnter`, which writes the
+ * transcript turn as Claude Code would, and empties the box).
  */
 
 export interface StubStart {
@@ -46,6 +49,26 @@ export interface FakeHerdrState {
   launchAs?: string;
   starts: StubStart[];
   launcherOut: string[];
+  /** Each pane's input box (what was typed into it), and the panes showing a dialog. */
+  boxes: Record<string, string>;
+  dialogs: Set<string>;
+  /** `pane send-text` and `pane send-keys` as asked, raw. */
+  sent: { pane: string; text: string }[];
+  keys: { pane: string; keys: string[] }[];
+  /** The agent takes an Enter: what its box held (the test writes the transcript). */
+  onEnter: (pane: string, text: string) => void;
+  /** Right after a paste (someone typing then). */
+  afterPaste?: (pane: string) => void;
+}
+
+const RULE = '─'.repeat(60);
+
+/** A Claude Code 2.1 screen as `pane read --source visible` gives it: the idle box with its text, or a permission dialog. */
+export function claudeScreen(box: string, dialog = false): string {
+  const head = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', '', '> an earlier question', '⏺ an earlier answer', ''];
+  if (dialog) return [...head, `╭${'─'.repeat(40)}╮`, '│ Do you want to proceed?                │', '│ ❯ 1. Yes                               │', '│   2. No                                │', `╰${'─'.repeat(40)}╯`].join('\n');
+  const lines = box.split('\n');
+  return [...head, RULE, `> ${lines[0]}`, ...lines.slice(1).map((l) => `  ${l}`), RULE, '  ? for shortcuts'].join('\n');
 }
 
 const ok = (v: unknown): PaneHerdrResult => ({ ok: true, stdout: JSON.stringify(v) });
@@ -67,6 +90,11 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     stub: () => undefined,
     starts: [],
     launcherOut: [],
+    boxes: {},
+    dialogs: new Set(),
+    sent: [],
+    keys: [],
+    onEnter: () => undefined,
     ...over,
   };
   let n = 2;
@@ -103,6 +131,28 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         return ok({ id: '1', result: { agents: [...state.blocked].map((p) => ({ pane_id: p, agent: 'claude', agent_status: 'blocked' })) } });
       case 'pane list':
         return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal })) } });
+      case 'pane read': {
+        const pane = args[2]!;
+        return { ok: true, stdout: claudeScreen(state.boxes[pane] ?? '', state.dialogs.has(pane)) };
+      }
+      case 'pane send-text': {
+        const pane = args[2]!;
+        const text = args[3]!;
+        state.sent.push({ pane, text });
+        state.boxes[pane] = (state.boxes[pane] ?? '') + text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '');
+        state.afterPaste?.(pane);
+        return ok({ id: '1', result: {} });
+      }
+      case 'pane send-keys': {
+        const pane = args[2]!;
+        state.keys.push({ pane, keys: args.slice(3) });
+        if (args.slice(3).includes('enter') && !state.dialogs.has(pane)) {
+          const text = state.boxes[pane] ?? '';
+          state.boxes[pane] = '';
+          if (text) state.onEnter(pane, text);
+        }
+        return ok({ id: '1', result: {} });
+      }
       default:
         return { ok: false, missing: false, timedOut: false };
     }

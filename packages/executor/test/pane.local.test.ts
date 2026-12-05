@@ -56,7 +56,9 @@ describe('herdr, as the executor runs it for a pane #PL-9', () => {
       ['agent', 'start', 'claude'],
       ['agent', 'prompt', 'w1:p1', 'x'],
       ['pane', 'report-agent-session', 'w1:p1'],
-      ['pane', 'send-keys', 'w1:p1', 'enter'],
+      // Keys: Enter only (a typed input's), no raw keystroke passthrough (OV-10).
+      ['pane', 'send-keys', 'w1:p1', 'esc'],
+      ['pane', 'send-keys', 'w1:p1', 'enter', 'ctrl+c'],
       ['tab', 'create', '--env', 'A=1'],
       ['tab', 'create', '--focus'],
       ['--machine', 'm', 'session', 'list'],
@@ -206,7 +208,13 @@ async function start(o: { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart,
     log: quietLog(logs),
     timers,
     self: ['/usr/bin/node', '/opt/aio-exec/main.js'],
-    pane: { exec: f.exec, pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 }, ...(o.alive ? { alive: o.alive } : {}), ...(o.execve !== undefined ? { execve: o.execve } : {}) },
+    pane: {
+      exec: f.exec,
+      pace: { pollMs: 20, shellMs: 400, reportMs: 3000, herdrMs: 20, runningMs: 20, idleMs: 40, moveMs: 40 },
+      inputPace: { delayMs: [10, 10, 10], receiptMs: 600, secondMs: 300, readyEveryMs: 20, readyRepeatMs: 100 },
+      ...(o.alive ? { alive: o.alive } : {}),
+      ...(o.execve !== undefined ? { execve: o.execve } : {}),
+    },
   });
   cleanup.push(() => exec.stop());
   await host.hello();
@@ -228,7 +236,7 @@ const turn = (n: number, turnId: string, text: string) => ({ cid: execCid.startT
 const bodies = (host: FakeHost) => host.evs(B).map((e: ExecEv) => e.e.body);
 
 describe('open with pane, through aio-exec run #PL-9', () => {
-  it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn; a second input is read only', async () => {
+  it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
     expect(hello.exec?.features).toEqual(['query', 'pane', 'models']);
@@ -257,11 +265,13 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(st.env).not.toHaveProperty('ANTHROPIC_MODEL');
     expect(st.env.HTTPS_PROXY).toBe(process.env.HTTPS_PROXY);
 
-    // Ready on the uuid: session.bound declares the pane, started by agents-io, read only; the first turn is the host's.
+    // Ready on the uuid: session.bound declares the pane, started by agents-io, taking typed input; the first turn is the host's.
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
     const evs = bodies(t.host);
     const bound = evs.find((b) => b.t === 'session.bound') as { nativeId: string; observe: Record<string, unknown> };
-    expect(bound).toMatchObject({ nativeId: uuid, observe: { input: 'none', origin: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, note: 'type in herdr w1:p2; input from here comes next' } });
+    expect(bound).toMatchObject({ nativeId: uuid, observe: { input: 'pane', origin: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, note: 'messages are typed into herdr w1:p2' } });
+    // The first message is consumed (so the host never sends it again).
+    expect(evs.filter((b) => b.t === 'input.consumed')).toEqual([{ t: 'input.consumed', inputIds: ['in_2'], turnId: 'turn_1' }]);
     expect(bound.observe).not.toHaveProperty('starting');
     expect(evs.filter((b) => 'turnId' in b && (b as { turnId?: string }).turnId !== undefined).every((b) => (b as { turnId: string }).turnId === 'turn_1')).toBe(true);
     expect(evs).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'echo: hi', final: true }));
@@ -272,10 +282,68 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     const rt = t.exec.runtimes.get(HOST_ID)!;
     expect(rt.journal.panes.get(B)).toMatchObject({ step: 'launch', server: 'default', pane: 'w1:p2', uuid });
 
-    // Read only from here: a second input is refused with the reason.
-    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: 'read only: type in herdr w1:p2; input from here comes next' } });
+    // Typed input from here (step 2): the paste with its bracketed-paste marks, then Enter, after the journaled steps; the receipt is the host's turn.
+    t.herdr.onEnter = (_pane, text) => writeTurn(st.env.CLAUDE_CONFIG_DIR!, st.cwd, uuid, text, `echo: ${text}`, { n: 2 });
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+    expect(t.herdr.sent).toEqual([{ pane: 'w1:p2', text: '\x1b[200~more\x1b[201~' }]);
+    expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    const second = t.host.evs(B).map((e) => e.e).filter((e) => e.turnId === 'turn_2').map((e) => e.body);
+    expect(second[0]).toMatchObject({ t: 'turn.started', turnId: 'turn_2', initiator: 'host' });
+    expect(second).toContainEqual({ t: 'input.consumed', inputIds: ['in_3'], turnId: 'turn_2' });
+    expect(second).toContainEqual(expect.objectContaining({ t: 'text.snapshot', text: 'echo: more', final: true }));
+    expect(second.at(-1)).toMatchObject({ t: 'turn.completed', turnId: 'turn_2', status: 'completed' });
+    // Each step on disk before its bytes; the receipt's result after it.
+    const steps = [...rt.journal.bindings.get(B)!.inputs.values()];
+    expect(steps).toEqual([expect.objectContaining({ turnId: 'turn_2', fp: 'more', inputIds: ['in_3'], step: 'entered', res: { state: 'accepted', nativeTurn: expect.stringMatching(/^o:p-/) } })]);
     expect(t.herdr.lines).toHaveLength(1);
     expect(t.herdr.tabs).toHaveLength(1);
+  });
+
+  it('typed input waits for the pane: someone typing refuses it (nothing typed) until the box is empty again (session.state idle); text that differs after the paste gets no Enter; a transcript that never shows it ends delivery_unconfirmed #OV-4', async () => {
+    const t = await start();
+    await t.host.cmd(paneOpen(1, 1));
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+    const st = t.herdr.starts[0]!;
+    const uuid = flag(st.argv, '--session-id')!;
+    // Someone is typing in the tab: refused, retryable, nothing typed.
+    t.herdr.boxes['w1:p2'] = 'half a sent';
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: false, error: { code: 'agent_blocked', retryable: true, message: 'herdr w1:p2: someone is typing in the terminal' } });
+    expect(t.herdr.sent).toEqual([]);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(bodies(t.host).filter((b) => b.t === 'session.state')).toEqual([]);
+    // They sent it: the box is empty again, the host hears the session is idle.
+    t.herdr.boxes['w1:p2'] = '';
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.state'));
+    expect(bodies(t.host).find((b) => b.t === 'session.state')).toEqual({ t: 'session.state', state: 'idle' });
+    // Someone types right after our paste: no Enter, the turn ends agent_blocked (not retried), our text stays in the box.
+    t.herdr.afterPaste = (pane) => (t.herdr.boxes[pane] += ' and theirs');
+    expect(await t.host.cmd(turn(4, 'turn_3', 'again'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_3'));
+    expect(bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_3')).toMatchObject({ status: 'failed', error: { code: 'agent_blocked', retryable: false, message: expect.stringContaining('press Enter there or clear it') } });
+    expect(t.herdr.keys).toEqual([]);
+    // The box emptied by hand; Enter taken but the transcript never shows it: one Enter, then delivery_unconfirmed.
+    t.herdr.afterPaste = undefined;
+    t.herdr.boxes['w1:p2'] = '';
+    t.herdr.onEnter = () => undefined;
+    expect(await t.host.cmd(turn(5, 'turn_4', 'lost'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_4'), 5000);
+    expect(bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_4')).toMatchObject({ status: 'ambiguous', error: { code: 'delivery_unconfirmed' } });
+    expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    // A slash command typed from here: its record in the transcript is the receipt.
+    t.herdr.onEnter = (_pane, text) => {
+      const dir = join(st.env.CLAUDE_CONFIG_DIR!, 'projects', st.cwd.replace(/[^A-Za-z0-9-]/g, '-'));
+      writeFileSync(join(dir, `${uuid}.jsonl`), `${JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: `<command-name>${text.split(' ')[0]}</command-name>` }, uuid: 'c-1', timestamp: new Date().toISOString() })}\n${JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: '<local-command-stdout>Set model to opus</local-command-stdout>' }, uuid: 'c-2', timestamp: new Date().toISOString() })}\n`, { flag: 'a' });
+    };
+    expect(await t.host.cmd(turn(6, 'turn_5', '/model opus'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_5'));
+    const slash = t.host.evs(B).map((e) => e.e).filter((e) => e.turnId === 'turn_5').map((e) => e.body);
+    expect(slash).toEqual([{ t: 'input.consumed', inputIds: ['in_6'], turnId: 'turn_5' }, { t: 'text.snapshot', text: 'Set model to opus', final: true }, { t: 'turn.completed', turnId: 'turn_5', status: 'completed' }]);
+    // A dialog in the tab refuses it too.
+    t.herdr.dialogs.add('w1:p2');
+    expect(await t.host.cmd(turn(7, 'turn_6', 'x'))).toMatchObject({ ok: false, error: { code: 'agent_blocked', message: expect.stringContaining('asking a question') } });
+    expect(t.herdr.lines).toHaveLength(1);
   });
 
   it('the launched process is never offered as a hand-started agent: by its pid with its argv id (--session-id) or registry id, at a startup screen and after /clear; a resume typed by hand elsewhere is the person', () => {
@@ -309,7 +377,10 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(await t.host.cmd(paneOpen(3, 2, { esid }))).toMatchObject({ ok: true, value: { esid, mode: 'rebound' } });
     expect(t.herdr.tabs).toHaveLength(1);
     expect(t.herdr.lines).toHaveLength(1);
-    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'more'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: 'read only: type in herdr w1:p2; input from here comes next' } });
+    // Still followed: input from the rebound binding is typed into the same pane.
+    expect(await t.host.cmd({ ...turn(4, 'turn_2', 'more'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => t.herdr.sent.length === 1 && t.herdr.sent[0]);
+    expect(t.herdr.sent[0]).toEqual({ pane: 'w1:p2', text: '\x1b[200~more\x1b[201~' });
   });
 
   it('a first message with no text starts nothing and says so; the next text message launches it, and its turn is the host turn', async () => {
@@ -342,6 +413,9 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(await t.host.cmd(paneOpen(4, 2))).toMatchObject({ ok: false, error: { code: 'pane_start_failed', detail: { step: 'tab' }, message: expect.stringContaining('earlier executor process') } });
     expect(t.herdr.tabs).toHaveLength(1);
     expect(t.herdr.lines).toHaveLength(1);
+    // Nothing is typed into a pane this process does not follow.
+    expect(t.herdr.sent).toEqual([]);
+    expect(t.herdr.keys).toEqual([]);
   });
 
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
@@ -539,12 +613,15 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     const terminal = Object.keys(t.herdr.terminals)[0]!;
     t.herdr.terminals[terminal] = 'w2:p9';
     const moved = await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9'));
-    expect(moved).toMatchObject({ observe: { origin: 'pane', where: 'herdr w2:p9', pane: { mux: 'herdr', server: 'default', id: 'w2:p9' }, note: 'type in herdr w2:p9; input from here comes next' } });
-    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: false, error: { message: 'read only: type in herdr w2:p9; input from here comes next' } });
+    expect(moved).toMatchObject({ observe: { origin: 'pane', where: 'herdr w2:p9', pane: { mux: 'herdr', server: 'default', id: 'w2:p9' }, note: 'messages are typed into herdr w2:p9' } });
+    // Typed input goes to the pane where it is now.
+    expect(await t.host.cmd(turn(3, 'turn_2', 'more'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await t.host.waitFor(() => t.herdr.sent[0]);
+    expect(t.herdr.sent).toEqual([{ pane: 'w2:p9', text: '\x1b[200~more\x1b[201~' }]);
     // Once: the same id again declares nothing new.
     await new Promise((r) => setTimeout(r, 200));
     expect(bodies(t.host).filter((b) => b.t === 'session.bound' && (b as { observe?: { pane?: { id: string } } }).observe?.pane?.id === 'w2:p9')).toHaveLength(1);
     expect(t.herdr.tabs).toHaveLength(1);
-    expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list']));
+    expect(new Set(t.herdr.verbs)).toEqual(new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']));
   }, 15_000);
 });

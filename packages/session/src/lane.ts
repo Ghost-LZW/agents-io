@@ -107,6 +107,12 @@ export interface LaneOptions {
   requestTimeoutMs?: number;
   /** How many times an admitted-but-unconsumed input is re-queued before it is rejected (default 1). */
   requeueLimit?: number;
+  /**
+   * How long a pane-hosted session keeps an input its terminal refused `agent_blocked` (someone
+   * typing there, a dialog), trying again at each idle signal (default 10 min); an observed one tries
+   * once. Also the longest the queue waits for that signal.
+   */
+  blockedRetryMs?: number;
   /** Synthetic ephemeral headline right after `turn.started` (default `Thinking…`; null disables). */
   thinkingHeadline?: string | null;
   newId?: (prefix: string) => string;
@@ -403,6 +409,13 @@ export class Lane {
   private awaitingAvail: { av: HarnessAvailability; off: () => void } | undefined;
   /** The away period (`HarnessAvailability.since`) the `executor_away` notice was recorded for. */
   private awayNoticed: number | undefined;
+  /**
+   * The terminal refused the last turn `agent_blocked` (observe-only §5.3): the queue waits for the
+   * session's next idle signal (the harness's `session.state idle`), at most `blockedRetryMs`.
+   */
+  private blockedHold: { timer: ReturnType<typeof setTimeout>; reason: string } | undefined;
+  /** When each input was first refused `agent_blocked`. */
+  private readonly blockedSince = new Map<string, number>();
   /** Wakes the pump when the oldest input queued while away expires. */
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** `restoreQueued` ran (once per lane). */
@@ -977,6 +990,7 @@ export class Lane {
       p.abort?.abort();
     }
     this.stopWaitingAway();
+    this.releaseHold();
     this.rejectQueue();
     this.rejectHandoffs([...this.handoffs.keys()], `${LANE_CLOSED}: ${reason}`);
     this.endLive(reason);
@@ -1690,7 +1704,8 @@ export class Lane {
       this.checkedPending = undefined;
       await this.o.settleGate?.(turnId).catch(() => undefined);
     }
-    while (!this.turn && this.queue.length && !this.closed) {
+    // Held for the terminal's next idle signal (`agent_blocked`): the queue does not move until then.
+    while (!this.turn && this.queue.length && !this.closed && !this.blockedHold) {
       const batch = this.takeBatch();
       const inputs = batch.map((q) => q.input);
       const t: ActiveTurn = {
@@ -2055,6 +2070,11 @@ export class Lane {
           this.state = b.state;
           this.emitHarness(e, gen);
         }
+        // The terminal that refused an input is ready again: the held queue moves (not written: the lane's state says idle).
+        if (b.state === 'idle' && this.blockedHold && !this.turn) {
+          this.releaseHold();
+          return this.pump();
+        }
         return;
       case 'session.placed':
       case 'config.changed':
@@ -2171,6 +2191,32 @@ export class Lane {
     await this.pump();
   }
 
+  /** Hold the queue for the terminal's next idle signal; past `blockedRetryMs` the inputs it refused are rejected. */
+  private holdForIdle(reason: string): void {
+    this.releaseHold();
+    const timer = setTimeout(() => void this.serial(() => this.blockedTimeout()).catch(() => undefined), this.o.blockedRetryMs ?? BLOCKED_RETRY_MS);
+    timer.unref?.();
+    this.blockedHold = { timer, reason };
+  }
+
+  private releaseHold(): void {
+    if (!this.blockedHold) return;
+    clearTimeout(this.blockedHold.timer);
+    this.blockedHold = undefined;
+  }
+
+  /** No idle signal came in time: the inputs the terminal refused are rejected with its reason; the rest of the queue moves. */
+  private async blockedTimeout(): Promise<void> {
+    const hold = this.blockedHold;
+    if (!hold || this.closed) return;
+    this.releaseHold();
+    const out = this.queue.filter((q) => this.blockedSince.has(q.input.inputId));
+    this.queue = this.queue.filter((q) => !out.includes(q));
+    for (const q of out) this.blockedSince.delete(q.input.inputId);
+    for (const g of byRoute(out.map((q) => q.input))) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AGENT_BLOCKED}: ${hold.reason}`, ...(g.route ? { replyRoute: g.route } : {}) } });
+    if (!this.turn) await this.pump();
+  }
+
   /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
   private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
     for (const [id, p] of [...this.requests]) {
@@ -2194,11 +2240,31 @@ export class Lane {
     const limit = this.o.requeueLimit ?? 1;
     const requeue: Queued[] = [];
     const rejected: string[] = [];
+    // The terminal refused it (observe-only §5.3): kept for its next idle signal; an observed session
+    // tries once more, a pane-hosted one for `blockedRetryMs`; then rejected with the terminal's reason.
+    const blocked = status === 'failed' && b.error?.code === AGENT_BLOCKED;
+    const blockedOut: InputRecord[] = [];
+    const now = Date.now();
+    const pane = blocked && this.observeDeclaration()?.origin === 'pane';
+    for (const id of t.consumed) this.blockedSince.delete(id);
     for (const i of unconsumed) {
       const attempts = t.attempts.get(i.inputId) ?? 0;
-      if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: Date.now() });
+      if (blocked) {
+        const first = this.blockedSince.get(i.inputId) ?? now;
+        const again = b.error?.retryable === true && (pane ? now - first < (this.o.blockedRetryMs ?? BLOCKED_RETRY_MS) : attempts < limit);
+        if (again) {
+          this.blockedSince.set(i.inputId, first);
+          requeue.push({ input: i, attempts: attempts + 1, at: now });
+        } else {
+          this.blockedSince.delete(i.inputId);
+          blockedOut.push(i);
+        }
+      } else if (retry && attempts < limit) requeue.push({ input: i, attempts: attempts + 1, at: Date.now() });
       else rejected.push(i.inputId);
     }
+    // The sender hears why, on its route.
+    for (const g of byRoute(blockedOut)) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AGENT_BLOCKED}: ${b.error?.message ?? 'the terminal was not ready'}`, ...(g.route ? { replyRoute: g.route } : {}) } });
+    if (blocked && requeue.length) this.holdForIdle(b.error?.message ?? 'the terminal was not ready');
     // Adopted from an earlier host: no records to requeue, and an earlier process may already have
     // recorded some consumed, so the log (not this process's `consumed`) says which are still open.
     if (t.adopted?.size) {
@@ -2430,6 +2496,11 @@ function visibilityOf(e: HarnessEvent): Visibility {
  */
 /** `turn.completed` error code of a turn the harness's idle deadline ended (HC-8): its unconsumed inputs are re-queued. */
 export const STALL_REQUEUE_CODE = 'idle_timeout';
+
+/** A terminal agent's pane refused typed input (observe-only §5.3): the input waits for its next idle signal. */
+export const AGENT_BLOCKED = 'agent_blocked';
+/** How long a pane-hosted session keeps trying a refused input (session-placement §5.2). */
+export const BLOCKED_RETRY_MS = 10 * 60_000;
 /** `input.rejected` reason prefix: the lane closed (stop, restart, detach) with the input still queued. */
 export const LANE_CLOSED = 'lane_closed';
 /** `input.rejected` reason: an earlier host process left the input unsettled (a crash, or its turn was never adopted). */
