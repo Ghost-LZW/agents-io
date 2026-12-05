@@ -891,7 +891,8 @@ export interface KernelContext {
      * anything. Never a deletion. An owner's or a host's call any session; any other principal (a
      * display's plugin as its own `external:<name>`) only a session it holds (`ControlArgs.holder`'s
      * rule: every turn there was its own, and it created it or had a turn there), else `forbidden`;
-     * `not_found`, `unsupported` (`run:` keys). The same state again writes nothing.
+     * `not_found`, `unsupported` (`run:` keys). Decided by the kernel: a deployment's `Policy.control`
+     * is not asked. The same state again writes nothing.
      */
     archive(sessionKey: string, archived: boolean, origin: Origin): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };

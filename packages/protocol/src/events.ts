@@ -259,7 +259,8 @@ export const Body = Type.Union([
    * found it archived (`archived: false`). Once per change, written by the daemon (never by a
    * harness: the lane drops one an adapter sends); asking for what it is already writes none. The
    * session index keeps `archived_at` (this event's `ts`) from it and from `input.admitted` (any
-   * disposition but `observe_only` puts it back), so it rebuilds from the log. `by`: a principal id,
+   * disposition but `observe_only`, carrying its `input`, puts it back: not a failed turn's retry), so
+   * it rebuilds from the log. It moves no time of the session (`lastAt`): archiving is not activity. `by`: a principal id,
    * `host:<name>`, `module:<id>`, or the admitted input's principal (else `input`). No content.
    */
   T('session.archived', {
