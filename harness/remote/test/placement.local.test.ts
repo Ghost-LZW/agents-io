@@ -152,6 +152,22 @@ describe('panes on the executors side (session-placement §5.3, step 1b) #PL-9',
       },
     );
     expect(resolved.local).toEqual({ dir: join(dir, 'local-exec'), instances: { cc: { use: 'claude-code', mode: 'pane', executable: '/cfg/bin/claude', configDir: '/c', env: { K: 'env:KEY' }, run: { model: 'm1' } } }, pane: { default: 'pane' } });
+    // Launch material (PL-12): the daemon's section is the child's too, its file's path as the config resolves it; without one, nothing (above).
+    const withLaunch = executorsModule.config!.resolve(
+      { local: {} },
+      {
+        where: 'executors',
+        env: {},
+        substitute: (v: unknown) => v,
+        path: (p: string) => (p.startsWith('/') ? p : join('/home/someone', p.replace(/^~\//, ''))),
+        valueAt: (d: string) => (d === 'dataDir' ? dir : d === 'harnesses' ? { cc: { use: 'claude-code' } } : d === 'launchMaterial' ? { file: '~/launch.md', onFail: 'refuse', extra: 1 } : undefined),
+        harnesses: ['cc'],
+        fail: (m: string) => {
+          throw new Error(m);
+        },
+      },
+    );
+    expect(withLaunch.local!.launchMaterial).toEqual({ file: '/home/someone/launch.md', onFail: 'refuse' });
 
     const db = new DatabaseSync(':memory:');
     const log = new FakeLog();

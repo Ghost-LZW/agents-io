@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { RunSpec } from '@agents-io/protocol';
+import { LaunchMaterialSource, prepareLaunch, type RunSpec } from '@agents-io/protocol';
 import { loadConfig, writePaneDefault, type Instance } from '../src/config.js';
-import { CREDENTIAL_HELPERS } from '@agents-io/harness-claude-code';
+import { CLAUDE_CODE_LAUNCH_MATERIAL, CREDENTIAL_HELPERS } from '@agents-io/harness-claude-code';
 import { claudePaneCommand } from '../src/pane/command.js';
 
 /*
@@ -17,6 +17,27 @@ const inst = { name: 'claude', kind: 'claude-code', env: {}, profiles: {}, optio
 const run = (o: Partial<RunSpec> = {}) => ({ profile: 'restricted', ...o }) as RunSpec;
 
 describe('pane: the Claude Code command line', () => {
+  it("launch material in a pane: --append-system-prompt holds the session's text then the material, LAUNCH_MATERIAL_REV is in its environment; without the section the command line and environment are byte for byte as before #PL-12", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-pane-launch-'));
+    const marker = `pane-rule-${randomUUID()}`;
+    writeFileSync(join(dir, 'launch.md'), marker);
+    const args = { cwd: dir, run: run({ model: 'opus-x' }), instructions: 'OWN', options: { sdk: { systemPrompt: 'ignored by a pane' } } };
+    const before = claudePaneCommand(inst, { uuid: 'u-lm', run: args.run, instructions: args.instructions }, { PATH: '/usr/bin' });
+    // No section: the very same arguments, so the very same command.
+    const none = await prepareLaunch(undefined, args, { kind: 'claude-code', support: CLAUDE_CODE_LAUNCH_MATERIAL, hosting: 'pane' });
+    expect(none.ok && none.args).toBe(args);
+    const src = new LaunchMaterialSource(() => ({ file: join(dir, 'launch.md') }));
+    const r = await prepareLaunch(src, args, { kind: 'claude-code', support: CLAUDE_CODE_LAUNCH_MATERIAL, hosting: 'pane' });
+    if (!r.ok) throw new Error('refused');
+    expect(r.outcome).toMatchObject({ state: 'applied', source: 'file', rev: expect.stringMatching(/^sha256:/) });
+    const c = claudePaneCommand(inst, { uuid: 'u-lm', run: r.args.run, instructions: r.args.instructions!, ...(r.args.env ? { modelEnv: r.args.env } : {}) }, { PATH: '/usr/bin' });
+    const at = c.argv.indexOf('--append-system-prompt');
+    expect(c.argv[at + 1]).toBe(`OWN\n\n${marker}`);
+    expect(c.argv.filter((a) => a !== `OWN\n\n${marker}`)).toEqual(before.argv.filter((a) => a !== 'OWN'));
+    expect(c.env).toEqual({ ...before.env, LAUNCH_MATERIAL_REV: r.outcome!.rev });
+    expect(c.unset).toEqual(before.unset);
+  });
+
   it('an effort Claude Code takes goes as --effort, with nothing noted; one it does not take is left out and named in the note #PL-9', () => {
     const c = claudePaneCommand(inst, { uuid: 'u-1', run: run({ model: 'opus-x', effort: 'high' }), prompt: 'hi' }, {});
     expect(c.argv.slice(0, 7)).toEqual(['/opt/stub/claude', '--session-id', 'u-1', '--model', 'opus-x', '--effort', 'high']);

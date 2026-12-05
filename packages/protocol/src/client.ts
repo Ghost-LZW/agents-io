@@ -531,6 +531,22 @@ export const Placement = Type.Object(
     nativeId: Type.Optional(Type.String()),
     /** A terminal agent a person started by hand (`SessionInfo.observed`). */
     observed: Type.Boolean(),
+    /**
+     * Launch material (docs/design/launch-material, PL-12): what the session's latest launch got from
+     * the owner's command or file on the machine that runs it (its `launch.material` event). `rev`
+     * is the material's opaque revision, `ignored` the names of fields its answer offered that this
+     * version does not take, `reason` why it was skipped; `at` the event's time. Never the text.
+     * Absent: no launch of the session asked any (none configured there, or before this version).
+     */
+    launchMaterial: Type.Optional(
+      Type.Object({
+        state: Type.Union([Type.Literal('applied'), Type.Literal('skipped')]),
+        rev: Type.Optional(Type.String()),
+        ignored: Type.Optional(Type.Array(Type.String())),
+        reason: Type.Optional(Type.String()),
+        at: Type.Number(),
+      }),
+    ),
   },
   { additionalProperties: true },
 );

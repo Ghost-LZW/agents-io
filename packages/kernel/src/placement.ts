@@ -62,5 +62,7 @@ export function whereLine(p: Placement): string {
   // Feature `session.pane`: its own terminal UI in a herdr tab agents-io opened.
   else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)} (started by agents-io)` : 'in a herdr tab (not running)');
   if (p.state === 'away') parts.push('away');
+  // Launch material (PL-12): its rev, or why the latest launch went without it.
+  if (p.launchMaterial) parts.push(p.launchMaterial.state === 'applied' ? `launch ${p.launchMaterial.rev ?? '(no rev)'}` : `launch skipped (${p.launchMaterial.reason ?? 'unknown'})`);
   return parts.join(' · ');
 }

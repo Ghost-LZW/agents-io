@@ -287,6 +287,25 @@ export const Body = Type.Union([
     pane: Type.Optional(ObservePane),
   }),
   /**
+   * Launch material (docs/design/launch-material; INVARIANTS PL-12): what the owner's command or file
+   * gave a launch of this session's harness, once per launch that asked it (an open, a rebuild, a
+   * pane started again; never a rebound or a follow). `applied`: its `rev`, the byte count of the
+   * instructions appended, the names of the answer's fields this version does not take (`ignored`);
+   * `skipped`: why (`reason`, one redacted line in `message`), the session started without it (a
+   * `notice` with code `launch_material` says so too). Never the text. Written by the process that
+   * launched (an executor, whose proxy checks every field again; the daemon for its own sessions).
+   * Durable, card tier, no content.
+   */
+  T('launch.material', {
+    state: Type.Union([Type.Literal('applied'), Type.Literal('skipped')]),
+    source: Type.Union([Type.Literal('command'), Type.Literal('file')]),
+    rev: Type.Optional(Type.String({ maxLength: 128 })),
+    bytes: Type.Optional(Type.Integer({ minimum: 0 })),
+    ignored: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 16 })),
+    reason: Type.Optional(Type.String()),
+    message: Type.Optional(Type.String({ maxLength: 300 })),
+  }),
+  /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).
@@ -385,6 +404,8 @@ export const Body = Type.Union([
       Type.Literal('executor_away'),
       /** A model resolver's `warn` lines, once at the open that resolved the session's model name (docs/design/session-placement §2.3). */
       Type.Literal('model_warn'),
+      /** Launch material was skipped at a launch (docs/design/launch-material): why, never its text; the agent started without it. */
+      Type.Literal('launch_material'),
       Type.Literal('other'),
     ]),
     message: Type.String(),

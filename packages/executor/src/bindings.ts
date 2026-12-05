@@ -31,7 +31,12 @@ import {
   type HarnessDeclares,
   type HarnessEvent,
   type HarnessOpenArgs,
+  launchMaterialBody,
+  launchMaterialNotice,
+  LaunchMaterialSource,
+  type LaunchMaterialOutcome,
   type ModelSourceError,
+  prepareLaunch,
   type ModelSourceResult,
   type ProbeResult,
   type RunSpec,
@@ -178,6 +183,8 @@ export interface HostRuntimeOptions {
   pane?: Omit<PaneDeps, 'settings'>;
   /** Feature `models`: this machine's resolver (default: the config's `models` section). */
   models?: ModelSource;
+  /** Launch material (docs/design/launch-material, PL-12): this machine's (default: the config's `launchMaterial` section, when it has one). */
+  launchMaterial?: LaunchMaterialSource;
 }
 
 export class HostRuntime {
@@ -246,6 +253,10 @@ export class HostRuntime {
   private readonly closeTimers = new Map<string, NodeJS.Timeout>();
   /** Feature `models` (session-placement §2.3): this machine's resolver. */
   readonly models: ModelSource;
+  /** Launch material (PL-12): absent without the config's section (every launch as before). */
+  private readonly launchSource: LaunchMaterialSource | undefined;
+  /** Per binding: the reason of the last launch material notice (one per reason until it applies again). */
+  private readonly launchNoticed = new Map<string, string>();
   /** Per binding: the resolution its open used (in memory only, PL-2; re-run at an open, a rebuild and a `place.check` with its `bid`). */
   private readonly resolved = new Map<string, Resolution>();
   /**
@@ -270,6 +281,50 @@ export class HostRuntime {
     // Its pane sessions' settings overlays are named by this host too: every host's runtime shares the session files directory, and a binding id is the host's.
     this.paneDeps = o.pane && o.config.pane ? { ...o.pane, settings: o.config.pane, sessionFilesHost: o.hostId } : undefined;
     this.models = o.models ?? new ModelSource(o.config, o.log);
+    const lm = o.config.launchMaterial;
+    this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
+  }
+
+  // ---- launch material (docs/design/launch-material, PL-12) ----------------
+
+  /**
+   * The open's arguments with this machine's launch material, for a launch about to happen here (a
+   * headless open or rebuild, a pane's first launch or a start again that is not deferred; never a
+   * rebound, a follow or an observed agent). Without the section: the arguments as they are.
+   */
+  private async withLaunchMaterial(
+    inst: Instance,
+    args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
+    hosting: 'headless' | 'pane',
+  ): Promise<{ ok: true; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>; outcome?: LaunchMaterialOutcome } | { ok: false; error: ExecError }> {
+    if (!this.launchSource || inst.mode === 'observe') return { ok: true, args };
+    const r = await prepareLaunch(this.launchSource, args, { kind: inst.kind, support: inst.module.launchMaterial, hosting });
+    if (!r.ok) {
+      this.log('warn', `launch material refused an open of ${inst.name}: ${r.error.detail.reason}`);
+      return { ok: false, error: execError('launch_material_failed', r.error.message, { ...r.error.detail }) };
+    }
+    return r;
+  }
+
+  /**
+   * A launch's outcome on its binding, once it is journaled: the event `launch.material`, and when
+   * skipped one notice per reason (`launch_material`). Names, a rev and a redacted line only: never
+   * the text. Journaled as they are; what a host that does not list the feature gets is decided when
+   * each is sent (`evFrame`), so one journaled before a host was rolled back never closes its link.
+   * The log line says the reason only (the notice's line may quote the command's stderr).
+   */
+  private launchOutcome(b: BindingState, o: LaunchMaterialOutcome | undefined): void {
+    if (!o) return;
+    this.emit(b, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: launchMaterialBody(o) });
+    if (o.state === 'applied') {
+      this.launchNoticed.delete(b.bid);
+      return;
+    }
+    const why = o.reason ?? 'invalid';
+    if (this.launchNoticed.get(b.bid) === why) return;
+    this.launchNoticed.set(b.bid, why);
+    this.log('warn', `binding ${b.bid}: launch material skipped (${why}); the agent started without it`);
+    this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'launch_material', message: launchMaterialNotice(o) } });
   }
 
   // ---- model names (docs/design/session-placement §2.3, feature `models`) -------------
@@ -610,6 +665,14 @@ export class HostRuntime {
       return { ok: true, how: 'again' };
     }
     if (!this.live.has(bid) && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    // A start again launches: with this machine's launch material (a follow launches nothing, and gets none).
+    let launch: LaunchMaterialOutcome | undefined;
+    if (how.again) {
+      const lm = await this.withLaunchMaterial(inst, args, 'pane');
+      if (!lm.ok) return lm;
+      args = lm.args;
+      launch = lm.outcome;
+    }
     const pending = how.follow && b ? this.openInputs(b) : [];
     const hooks = this.paneHooks(bid, p.cid);
     const opt: PaneOpenOption = {
@@ -638,6 +701,7 @@ export class HostRuntime {
     if (!this.durableX.has(bid)) this.durableX.set(bid, nb.lastX);
     if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
     this.opened(nb);
+    this.launchOutcome(nb, launch);
     if (how.follow?.hand) this.log('info', `pane binding ${bid}: following conversation ${nativeId} in herdr ${how.follow.pane}, started there by another hand`);
     return { ok: true, how: how.follow ? 'follow' : 'again', ...(how.follow ? { pane: { server: how.follow.server, pane: how.follow.pane } } : {}) };
   }
@@ -1392,6 +1456,7 @@ export class HostRuntime {
         await this.closeLive(b.bid, c.reason);
         this.resolved.delete(b.bid);
         this.checkedModels.delete(b.bid);
+        this.launchNoticed.delete(b.bid);
         // A terminal agent the host stopped following is not reopened at the next start.
         if (this.isObserve(b.harness)) this.journal.append({ k: 'end', bid: b.bid });
         return this.result(b, c, { ok: true });
@@ -1472,6 +1537,12 @@ export class HostRuntime {
       // Typed input (§5.3) journals its steps on this binding.
       args = { ...args, options: { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(c.bid) } };
     }
+    const lm = await this.withLaunchMaterial(inst, args, 'headless');
+    if (!lm.ok) {
+      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+      return fail(lm.error);
+    }
+    args = lm.args;
     const opened = await this.openSession(c.bid, c.gen, inst, args);
     if (!opened.ok) {
       if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
@@ -1488,6 +1559,7 @@ export class HostRuntime {
     if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
     this.opened(nb);
     if (resolution) this.warnModel(nb, resolution);
+    this.launchOutcome(nb, lm.outcome);
     return this.result(nb, c, { ok: true, value: { esid, mode: b ? 'rebuilt' : 'opened', ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) } });
   }
 
@@ -1497,7 +1569,8 @@ export class HostRuntime {
    * after a crash, or a binding whose terminal UI an earlier process started) never asks herdr for
    * another tab. Answers `hosting: "pane"`, the pane, the directory (home shortened) and `paneStart`.
    */
-  private async openPane(c: ExecOpenCmd, b: BindingState | undefined, inst: Instance, args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>, fail: (e: ExecError) => ExecRes, resolution?: Resolution): Promise<ExecRes> {
+  private async openPane(c: ExecOpenCmd, b: BindingState | undefined, inst: Instance, planned: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>, fail: (e: ExecError) => ExecRes, resolution?: Resolution): Promise<ExecRes> {
+    let args = planned;
     const d = this.paneDeps;
     if (!d) return fail(execError('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }));
     if (inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
@@ -1530,6 +1603,10 @@ export class HostRuntime {
     }
     // A conversation to resume in a first tab (not this binding's own) is not taken yet.
     if (c.resume !== undefined) return fail(execError('pane_unsupported', 'resuming another conversation in a new tab is not built; nothing was opened', { reason: 'resume' }));
+    // Its first launch (now, or at the first startTurn): with this machine's launch material.
+    const lm = await this.withLaunchMaterial(inst, args, 'pane');
+    if (!lm.ok) return fail(lm.error);
+    args = lm.args;
     const paneInst = this.paneInstance(inst);
     this.paneHere.set(c.bid, false);
     let launched = false;
@@ -1555,6 +1632,7 @@ export class HostRuntime {
     if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
     if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
     this.opened(nb);
+    this.launchOutcome(nb, lm.outcome);
     const p = this.journal.panes.get(c.bid);
     const state = !launched ? 'pending' : (opt.started ?? 'started');
     return this.result(nb, c, {
@@ -1736,6 +1814,12 @@ export class HostRuntime {
       if (!w.ok) return w;
       ({ instance: inst, args } = w);
     }
+    const lm = await this.withLaunchMaterial(inst, args, 'headless');
+    if (!lm.ok) {
+      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+      return lm;
+    }
+    args = lm.args;
     const opened = await this.openSession(b.bid, b.gen, inst, args);
     if (!opened.ok) {
       if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
@@ -1751,6 +1835,7 @@ export class HostRuntime {
     if (nativeId !== undefined) this.emit(b, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId } });
     this.opened(b);
     if (resolution) this.warnModel(b, resolution);
+    this.launchOutcome(b, lm.outcome);
     return { ok: true };
   }
 
@@ -1954,7 +2039,7 @@ export class HostRuntime {
         if (e.x > durable) break;
         const bytes = eventBytes(e);
         if (inflightEvents >= this.window.events || (inflightBytes + bytes > this.window.bytes && inflightEvents > 0)) break;
-        link.send(evFrame(e));
+        link.send(evFrame(e, this.hostFeatures));
         sent = e.x;
         inflightEvents += 1;
         inflightBytes += bytes;
@@ -2023,6 +2108,23 @@ function modelError(e: ModelSourceError): ExecError {
   return execError(e.code, e.message, e.detail);
 }
 
-function evFrame(e: EvRecord): ExecEv {
-  return { t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: e.e, ...(e.closed ? { closed: e.closed } : {}) };
+/** A journaled event as this link's host takes it (`hostFeatures`: what its `welcome` listed). */
+export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv {
+  return { t: 'ev', bid: e.bid, esid: e.esid, gen: e.gen, x: e.x, e: forHost(e.e, hostFeatures), ...(e.closed ? { closed: e.closed } : {}) };
+}
+
+/**
+ * An event in a form the host knows, decided at each send (never at the emit: the journal keeps the
+ * event, and a host may be rolled back while it waits unacknowledged). A host that does not list
+ * `launch.material` would close its link on that body and get it again at every reconnect: it gets a
+ * `notice` with code `other` instead (the outcome, `debug`/`internal`; the skip notice as it is,
+ * coded `other`). Its place in the binding's sequence is kept.
+ */
+function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEvent {
+  if (hostFeatures.has(EXEC_HOST_FEATURES.launchMaterial)) return e;
+  const body = e.body as { t: string; code?: string; state?: string; rev?: string; reason?: string };
+  if (body.t === 'launch.material')
+    return { ...e, level: 'debug', audience: 'internal', body: { t: 'notice', code: 'other', message: `launch material ${body.state === 'applied' ? `applied${body.rev ? ` (rev ${body.rev})` : ''}` : `skipped (${body.reason ?? 'invalid'})`}` } };
+  if (body.t === 'notice' && body.code === 'launch_material') return { ...e, body: { ...(e.body as { t: 'notice'; message: string }), code: 'other' } };
+  return e;
 }

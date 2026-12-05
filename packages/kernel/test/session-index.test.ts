@@ -36,6 +36,7 @@ function randomEvent(r: () => number, ts: number): { harness: string; e: Harness
     { t: 'topic.changed', conversation: 'c', to: 'tp_1', reason: 'new' },
     { t: 'notice', code: 'other', message: 'y' },
     { t: 'session.archived', archived: r() < 0.6, by: 'x' },
+    { t: 'launch.material', state: pick(['applied', 'skipped'] as const), source: 'file', ...(r() < 0.5 ? { rev: pick(['r1', 'r2']), ignored: ['plugins'] } : { reason: 'file' }) },
     { t: 'input.admitted', inputId: `i${ts}`, disposition: pick(['new_turn', 'queued', 'observe_only']), ...(r() < 0.7 ? { input: { inputId: `i${ts}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } } : {}) },
   ] as HarnessEvent['body'][]);
   return { harness, e: ev(ts, body) };
@@ -71,6 +72,22 @@ describe('session index', () => {
         expect(b.seq).toBe(log.head(key));
       }
     }
+  });
+
+  it('keeps what the latest launch got from the launch material (a rev, names, why it was skipped; never the text): the latest wins, a build gives the same, a table from before the column gets it added, empty #PL-6 #PL-12', () => {
+    const log = new MemorySessionLog();
+    const db = new DatabaseSync(':memory:');
+    const live = new SessionIndex(db, sources(log));
+    live.fold(log.append('s', { ...ev(1000, { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] }), harness: 'cc' }));
+    expect(live.get('s')!.launch).toEqual({ state: 'applied', rev: 'sha256:0123456789abcdef', ignored: ['plugins'], at: 1000 });
+    live.fold(log.append('s', { ...ev(2000, { t: 'launch.material', state: 'skipped', source: 'file', reason: 'file', message: 'the launch material file cannot be read (ENOENT)' }), harness: 'cc' }));
+    expect(live.get('s')!.launch).toEqual({ state: 'skipped', reason: 'file', at: 2000 });
+    expect(new SessionIndex(new DatabaseSync(':memory:'), sources(log)).get('s')!.launch).toEqual({ state: 'skipped', reason: 'file', at: 2000 });
+    db.exec('ALTER TABLE session_index DROP COLUMN launch_json');
+    const reopened = new SessionIndex(db, sources(log));
+    expect(reopened.get('s')!.launch).toBeUndefined();
+    reopened.fold(log.append('s', { ...ev(3000, { t: 'launch.material', state: 'applied', source: 'command', rev: 'r3' }), harness: 'cc' }));
+    expect(reopened.get('s')!.launch).toEqual({ state: 'applied', rev: 'r3', at: 3000 });
   });
 
   it('a session from before the index gets the directory the launch and pin tables say where its log says nothing; what is set for it is not copied #PL-6', () => {

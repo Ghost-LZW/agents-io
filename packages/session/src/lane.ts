@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  checkLaunchRecord,
   routeKey,
   type BodyOf,
   type Command,
@@ -2098,6 +2099,12 @@ export class Lane {
           return this.pump();
         }
         return;
+      case 'launch.material': {
+        // What the owner's launch material gave this launch (PL-12): written by the process that launched; checked again here, whoever sent it (unknown state or source: dropped).
+        const r = checkLaunchRecord(b);
+        if (r) this.emitHarness({ ...e, body: r }, gen);
+        return;
+      }
       case 'session.placed':
       case 'config.changed':
       case 'session.archived':

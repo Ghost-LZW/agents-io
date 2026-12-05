@@ -125,6 +125,42 @@
         },
         "observed": {
           "type": "boolean"
+        },
+        "launchMaterial": {
+          "type": "object",
+          "required": [
+            "state",
+            "at"
+          ],
+          "properties": {
+            "state": {
+              "anyOf": [
+                {
+                  "const": "applied",
+                  "type": "string"
+                },
+                {
+                  "const": "skipped",
+                  "type": "string"
+                }
+              ]
+            },
+            "rev": {
+              "type": "string"
+            },
+            "ignored": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "reason": {
+              "type": "string"
+            },
+            "at": {
+              "type": "number"
+            }
+          }
         }
       }
     },

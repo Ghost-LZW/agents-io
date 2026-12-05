@@ -1,5 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
-import type { HarnessModule, HarnessResolveContext } from '@agents-io/protocol';
+import type { HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
 import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
 import { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
 
@@ -47,11 +47,32 @@ export interface ClaudeLaunch {
 
 const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.includes('/');
 
+/**
+ * Launch material (docs/design/launch-material, PL-12): appended to the preset prompt like a
+ * session's instructions; its rev in the session's environment. Without instructions of the session,
+ * the base is the `append` of an instance's `options.sdk.systemPrompt` that is exactly the preset; a
+ * prompt that replaces it (a string, another preset, any other key) gets nothing.
+ */
+export const CLAUDE_CODE_LAUNCH_MATERIAL: LaunchMaterialSupport = {
+  revEnv: true,
+  native(options) {
+    const sdk = options.sdk as { systemPrompt?: unknown } | undefined;
+    const sp = sdk && typeof sdk === 'object' ? sdk.systemPrompt : undefined;
+    if (sp === undefined) return {};
+    if (sp === null || typeof sp !== 'object' || Array.isArray(sp)) return 'replaced';
+    const p = sp as Record<string, unknown>;
+    const preset = p.type === 'preset' && p.preset === 'claude_code' && Object.keys(p).every((k) => k === 'type' || k === 'preset' || k === 'append') && (p.append === undefined || typeof p.append === 'string');
+    if (!preset) return 'replaced';
+    return typeof p.append === 'string' ? { text: p.append } : {};
+  },
+};
+
 export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   kind: 'claude-code',
   schema: Instance,
   defaults: { model: 'haiku', modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL', configDirEnv: ['CLAUDE_CONFIG_DIR'] },
   declares: CLAUDE_CODE_DECLARATIONS,
+  launchMaterial: CLAUDE_CODE_LAUNCH_MATERIAL,
   // The adapter reads them from the open options (`ClaudeCodeOptions.profiles`), as it always has.
   profilesInOpen: true,
   // The terminal UI's bridge (`takeover`): its MCP config starts `aio tui-bridge` as the TUI's child.

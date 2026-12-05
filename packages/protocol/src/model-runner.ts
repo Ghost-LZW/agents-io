@@ -65,20 +65,32 @@ const LIST_TTL_MS = 10_000;
 /** A `models.list` query asks again only when the last answer is older than this (and never twice at once). */
 const LIST_FRESH_MS = 1_000;
 
+/** Why an owner's command gave no answer (`runOwnerCommand`). */
+export type OwnerCommandFailure = 'spawn' | 'timeout' | 'exit' | 'too_large';
+
+/** What `runOwnerCommand` answers: its stdout (kept only by the caller), or why not, with its last stderr line redacted. */
+export type OwnerCommandResult = { ok: true; stdout: Buffer; stderr?: string } | { ok: false; reason: OwnerCommandFailure; message: string; stderr?: string };
+
 /**
- * Run one resolver command (no shell) in `env` and parse its stdout as JSON. `{name}` is replaced
- * by `name` as one element. A timeout, a non-zero exit, a spawn error, output over 64 KiB or
- * unparsable output is `model_source_failed` with `detail.source`, `detail.reason` and its last
- * stderr line, redacted (`detail.stderr`; the stdout is never kept). The command runs in a process
- * group of its own: at the deadline the whole group is killed and the answer is given at once, so a
- * child it started that keeps its output open does not hold the open or the query.
+ * Run one command the owner configured (no shell): the model resolver's (`runModelCommand`) and the
+ * launch material's (`launch-material.ts`). An element that is exactly `{key}` of `vars` is replaced
+ * by its value as one element. It runs in `env` (only the variables given), in `cwd` when given (else
+ * this process's), in a process group of its own: at the deadline the whole group is killed and the
+ * answer is given at once, so a child it started that keeps its output open does not hold the caller.
+ * `stdin`, when given, is written then closed (a command that exits without reading it is no error);
+ * without it the command gets none. A timeout, a non-zero exit, a spawn error or stdout over
+ * `outputBytes` is a failure (`reason`, a message without a subject, and the last stderr line,
+ * every secret-looking word redacted); the stdout is never kept on a failure.
  */
-export function runModelCommand(
+export function runOwnerCommand(
   argv: readonly string[],
-  o: { name?: string; env: Readonly<Record<string, string | null | undefined>>; timeoutMs: number; source?: string },
-): Promise<ModelSourceResult<unknown>> {
-  const source = o.source ?? 'catalog';
-  const args = argv.map((a) => (a === MODEL_NAME_PLACEHOLDER ? (o.name ?? '') : a));
+  o: { vars?: Readonly<Record<string, string>>; env: Readonly<Record<string, string | null | undefined>>; timeoutMs: number; outputBytes: number; stdin?: string; cwd?: string },
+): Promise<OwnerCommandResult> {
+  const vars = o.vars ?? {};
+  const args = argv.map((a) => {
+    const m = /^\{([A-Za-z]+)\}$/.exec(a);
+    return m && Object.prototype.hasOwnProperty.call(vars, m[1]!) ? vars[m[1]!]! : a;
+  });
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(o.env)) if (typeof v === 'string') env[k] = v;
   return new Promise((done) => {
@@ -99,7 +111,7 @@ export function runModelCommand(
       child?.stdout?.destroy();
       child?.stderr?.destroy();
     };
-    const finish = (r: ModelSourceResult<unknown>) => {
+    const finish = (r: OwnerCommandResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -109,12 +121,19 @@ export function runModelCommand(
       const lines = errTail.split('\n').map((l) => l.trim()).filter(Boolean);
       return redactLine(lines[lines.length - 1] ?? '').slice(0, MODEL_SOURCE_LIMITS.stderrLine);
     };
-    const failed = (why: string, message: string) => {
+    const failed = (reason: OwnerCommandFailure, message: string) => {
       const line = lastLine();
-      finish({ ok: false, error: { code: 'model_source_failed', message: `the model resolver ${message}${line ? `: ${line}` : ''}`, detail: { source, reason: why, ...(line ? { stderr: line } : {}) } } });
+      finish({ ok: false, reason, message, ...(line ? { stderr: line } : {}) });
     };
     try {
-      child = spawn(args[0]!, args.slice(1), { env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32' });
+      child = spawn(args[0]!, args.slice(1), {
+        env,
+        ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
+        stdio: [o.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        shell: false,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
     } catch (e) {
       return failed('spawn', `could not start (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
     }
@@ -122,11 +141,16 @@ export function runModelCommand(
       failed('timeout', `did not answer within ${o.timeoutMs} ms`);
       killGroup();
     }, o.timeoutMs);
+    if (o.stdin !== undefined && child.stdin) {
+      // A command that exits without reading its stdin closes the pipe: EPIPE here is no failure (its exit says how it went).
+      child.stdin.on('error', () => undefined);
+      child.stdin.end(o.stdin);
+    }
     child.stdout!.on('data', (d: Buffer) => {
       if (settled) return;
       outBytes += d.length;
-      if (outBytes > MODEL_SOURCE_LIMITS.outputBytes) {
-        failed('too_large', `printed more than ${MODEL_SOURCE_LIMITS.outputBytes} bytes`);
+      if (outBytes > o.outputBytes) {
+        failed('too_large', `printed more than ${o.outputBytes} bytes`);
         killGroup();
         return;
       }
@@ -141,16 +165,40 @@ export function runModelCommand(
     child.on('error', (e: NodeJS.ErrnoException) => failed('spawn', `could not start (${e.code ?? e.message})`));
     child.on('close', (code, signal) => {
       if (code !== 0) return failed('exit', signal ? `was killed (${signal})` : `exited ${code}`);
-      const text = Buffer.concat(out).toString('utf8');
-      let value: unknown;
-      try {
-        value = JSON.parse(text);
-      } catch {
-        return failed('unparsable', 'printed something that is not JSON');
-      }
-      finish({ ok: true, value });
+      const line = lastLine();
+      finish({ ok: true, stdout: Buffer.concat(out), ...(line ? { stderr: line } : {}) });
     });
   });
+}
+
+/**
+ * Run one resolver command (no shell) in `env` and parse its stdout as JSON. `{name}` is replaced
+ * by `name` as one element. A timeout, a non-zero exit, a spawn error, output over 64 KiB or
+ * unparsable output is `model_source_failed` with `detail.source`, `detail.reason` and its last
+ * stderr line, redacted (`detail.stderr`; the stdout is never kept). The command runs in a process
+ * group of its own (`runOwnerCommand`): at the deadline the whole group is killed and the answer is
+ * given at once, so a child it started that keeps its output open does not hold the open or the query.
+ */
+export async function runModelCommand(
+  argv: readonly string[],
+  o: { name?: string; env: Readonly<Record<string, string | null | undefined>>; timeoutMs: number; source?: string },
+): Promise<ModelSourceResult<unknown>> {
+  const source = o.source ?? 'catalog';
+  const failed = (why: string, message: string, line?: string): ModelSourceResult<unknown> => ({
+    ok: false,
+    error: { code: 'model_source_failed', message: `the model resolver ${message}${line ? `: ${line}` : ''}`, detail: { source, reason: why, ...(line ? { stderr: line } : {}) } },
+  });
+  // Only `{name}` is a placeholder of a resolver's command.
+  const argvNamed = argv.map((a) => (a === MODEL_NAME_PLACEHOLDER ? (o.name ?? '') : a));
+  const r = await runOwnerCommand(argvNamed, { env: o.env, timeoutMs: o.timeoutMs, outputBytes: MODEL_SOURCE_LIMITS.outputBytes });
+  if (!r.ok) return failed(r.reason, r.message, r.stderr);
+  let value: unknown;
+  try {
+    value = JSON.parse(r.stdout.toString('utf8'));
+  } catch {
+    return failed('unparsable', 'printed something that is not JSON', r.stderr);
+  }
+  return { ok: true, value };
 }
 
 /**

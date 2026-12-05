@@ -287,6 +287,8 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
   }
   // Feature `models`: the daemon's own resolver (its `models` section) resolves this machine's names in a tab too, in the child.
   const models = ctx.valueAt('models') as LocalChildConfig['models'] | undefined;
+  // Launch material (PL-12): the daemon's section, for this machine's panes in the child (only when it has one; the file's `~/` expanded here).
+  const launch = ctx.valueAt('launchMaterial') as LocalChildConfig['launchMaterial'] | undefined;
   return {
     dir,
     instances,
@@ -294,6 +296,16 @@ function localChildConfig(s: { pane?: LocalPaneSection; observe?: boolean }, ctx
     ...(s.observe === false ? { observe: false } : {}),
     ...(Object.keys(childEnv).length ? { childEnv } : {}),
     ...(models && typeof models === 'object' && Array.isArray(models.list) && Array.isArray(models.resolve) ? { models: { list: [...models.list], resolve: [...models.resolve], ...(typeof models.timeoutMs === 'number' ? { timeoutMs: models.timeoutMs } : {}) } } : {}),
+    ...(launch && typeof launch === 'object'
+      ? {
+          launchMaterial: {
+            ...(Array.isArray(launch.command) ? { command: [...launch.command] } : {}),
+            ...(typeof launch.file === 'string' ? { file: ctx.path(launch.file) } : {}),
+            ...(typeof launch.timeoutMs === 'number' ? { timeoutMs: launch.timeoutMs } : {}),
+            ...(launch.onFail === 'skip' || launch.onFail === 'refuse' ? { onFail: launch.onFail } : {}),
+          },
+        }
+      : {}),
   };
 }
 
