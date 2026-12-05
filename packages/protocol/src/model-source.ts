@@ -352,6 +352,13 @@ const ENV_ALLOWED_PROVIDER = new Set([
   'CLAUDE_CODE_SKIP_FOUNDRY_AUTH', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS',
 ]);
 
+/**
+ * Variables a resolver may only unset, never set (PL-8): a harness's own sign-in, which a catalog
+ * removes so that it is never sent to the catalog's endpoint. Taking one away can only narrow what the
+ * harness reaches.
+ */
+const ENV_UNSET_ONLY = new Set(['CLAUDE_CODE_OAUTH_TOKEN', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']);
+
 /** Whether a resolver may set or unset variable `key` (PL-8). */
 export function modelEnvKeyAllowed(key: string): boolean {
   const k = key.toUpperCase();
@@ -364,7 +371,7 @@ export function modelEnvKeyAllowed(key: string): boolean {
 export function checkModelEnv(r: Pick<ResolvedModel, 'env' | 'unset'>, source = 'catalog'): ModelSourceResult<true> {
   for (const [field, keys] of [['env', Object.keys(r.env ?? {})], ['unset', r.unset ?? []]] as const)
     for (const k of keys)
-      if (!modelEnvKeyAllowed(k))
+      if (!modelEnvKeyAllowed(k) && !(field === 'unset' && ENV_UNSET_ONLY.has(k.toUpperCase())))
         return { ok: false, error: { code: 'model_source_invalid', message: `the model resolver asked to ${field === 'env' ? 'set' : 'unset'} ${k}, which a resolver may not change; a resolver may only choose a model`, detail: { source, field: `${field}.${k}` } } };
   return { ok: true, value: true };
 }

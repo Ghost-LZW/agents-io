@@ -233,6 +233,12 @@ describe('a model resolver on an executor', () => {
     expect(checkResolved({ error: { code: 'boom' } })).toMatchObject({ ok: false, error: { code: 'model_source_invalid' } });
   });
 
+  it('a resolver may unset a harness\'s own sign-in (so a catalog never sends it to its endpoint) but never set one #PL-8', () => {
+    expect(checkModelEnv({ unset: ['CLAUDE_CODE_OAUTH_TOKEN', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'ANTHROPIC_API_KEY'] })).toEqual({ ok: true, value: true });
+    expect(checkModelEnv({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'made-up' } })).toMatchObject({ ok: false, error: { code: 'model_source_invalid', detail: { field: 'env.CLAUDE_CODE_OAUTH_TOKEN' } } });
+    expect(checkModelEnv({ unset: ['CLAUDE_CONFIG_DIR'] })).toMatchObject({ ok: false });
+  });
+
   it('a resolution that breaks PL-8 is refused before anything opens: a refused variable or argument, a harness that cannot take settings, an instance that bypasses permissions by model id #PL-8', async () => {
     const stub = stubResolver({
       list: [{ name: 'path', harness: 'bridge' }, { name: 'perm', harness: 'bridge' }, { name: 'ok', harness: 'bridge' }],
