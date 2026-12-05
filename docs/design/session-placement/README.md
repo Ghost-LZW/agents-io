@@ -2652,6 +2652,7 @@ answer `close.done` gives (`abandoned`: `unknown`).
   filter); names only (no path, PL-1), enough for `sessions.past` and a later `past.read`. It
   cannot delay or veto the close; a plugin reads it from the log or `Hub.onAppend`. Nothing is built
   on it.
+- Its first consumer (design): the brief store of `docs/design/session-references/` §7.
 - **What a display sees**: `session.closing`; `session.archived` when archived; the binding's
   closing notice; `placement.pane` gone (PL-1); the session in `sessions.past`.
 
