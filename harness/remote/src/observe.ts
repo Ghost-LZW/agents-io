@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import type { KernelContext, ModuleCliArgs } from '@agents-io/protocol';
+import type { ChatAvailability, KernelContext, ModuleCliArgs, SessionAdoptAnswer, SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
 import { observeSessionKey, type ExecutorHost, type ObservedView } from './host.js';
 import { RemoteHarness } from './session.js';
@@ -57,28 +57,166 @@ const fail = (code: string, message: string): never => {
   throw new EnrollError(code, message);
 };
 
+/** Map a binder/discovery unbound note to a stable machine-readable `ChatAvailability.reason` (observe-only §15.5). */
+export function classifyUnboundReason(note: string | undefined): string {
+  if (!note) return 'unbound';
+  const low = note.toLowerCase();
+  if (low.includes('starting') || low.includes('no transcript yet')) return 'starting';
+  if (low.includes('started together') || low.includes("can't tell them apart") || low.includes('ambiguous')) return 'ambiguous';
+  if (low.includes('another terminal')) return 'duplicate_session';
+  if (low.includes('no registry file') || low.includes('no transcript') || low.includes('no explicit session id')) return 'no_transcript';
+  if (low.includes('unsupported')) return 'unsupported_harness';
+  return 'unbound';
+}
+
+/** Chat availability for one `ObservedView` entry (observe-only §15.5). */
+export function chatAvailabilityOf(e: ObservedView): ChatAvailability {
+  if (e.session !== undefined) return { status: 'adopted' };
+  if (!e.machineLive) return { status: 'not_readable', reason: 'machine_away', message: 'machine is away' };
+  if (e.bound && e.nativeId !== undefined) return { status: 'adoptable' };
+  const reason = classifyUnboundReason(e.note);
+  return { status: 'not_readable', reason, ...(e.note ? { message: e.note } : { message: 'not bound to a transcript' }) };
+}
+
+/** Coalesced in-flight adoptions per kernel+sessionKey so concurrent opens share one `lanes.open`. */
+const inFlightAdoptions = new WeakMap<KernelContext, Map<string, Promise<SessionAdoptAnswer>>>();
+
+function paneMatches(e: ObservedView, pane: NonNullable<SessionAdoptArgs['pane']>): boolean {
+  const w = e.where;
+  if (!w.pane || w.pane !== pane.id) return false;
+  if (pane.mux && w.mux !== pane.mux) return false;
+  if (pane.server !== undefined) {
+    const actual = w.server ?? (w.mux === 'herdr' ? 'default' : undefined);
+    if (actual !== pane.server) return false;
+  }
+  return true;
+}
+
+/** Wait briefly after a fresh adoption for `session.bound` and the initial history burst to reach the log. */
+async function waitBoundAndHistory(kernel: KernelContext, sessionKey: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let bound = false;
+  let lastHead = kernel.head(sessionKey);
+  let quietSince = 0;
+  while (Date.now() < deadline && !kernel.stopping()) {
+    const head = kernel.head(sessionKey);
+    if (!bound && head > 0) {
+      bound = kernel.events(sessionKey, 0).some((ev) => ev.body.t === 'session.bound');
+      if (bound) {
+        lastHead = head;
+        quietSince = Date.now();
+      }
+    } else if (bound) {
+      if (head !== lastHead) {
+        lastHead = head;
+        quietSince = Date.now();
+      } else if (Date.now() - quietSince >= 60) {
+        return;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/**
+ * Adopt a hand-opened terminal agent on demand (feature `session.adopt`, observe-only §15.2).
+ * Targets by `ref`, `(machine, pane)`, or `(machine?, nativeId)`. Idempotent and coalesced.
+ */
+export async function adoptObservedSession(
+  kernel: KernelContext,
+  host: ExecutorHost,
+  args: SessionAdoptArgs & { by?: string; waitForBound?: boolean },
+): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }> {
+  const hasRef = typeof args.ref === 'string' && args.ref.length > 0;
+  const hasPane = args.pane !== undefined && typeof args.pane.id === 'string' && args.pane.id.length > 0;
+  const hasNative = typeof args.nativeId === 'string' && args.nativeId.length > 0;
+  if (!hasRef && !hasPane && !hasNative) {
+    return { ok: false, code: 'invalid', message: 'session.adopt needs ref, pane, or nativeId' };
+  }
+  const list = host.observedLists(args.machine);
+  const hits = list.filter((e) => {
+    if (hasRef && e.ref !== args.ref && e.nativeId !== args.ref) return false;
+    if (hasPane && !paneMatches(e, args.pane!)) return false;
+    if (hasNative && e.nativeId !== args.nativeId) return false;
+    return true;
+  });
+  if (hits.length > 1) {
+    return {
+      ok: false,
+      code: 'ambiguous',
+      message: `target matches ${hits.length} terminal agents (${hits.map((h) => `${h.machine}/${h.ref}`).join(', ')}): specify machine or ref`,
+      detail: { matches: hits.map((h) => ({ machine: h.machine, ref: h.ref })) },
+    };
+  }
+  const e = hits[0];
+  if (!e) {
+    return { ok: false, code: 'not_found', message: 'no matching terminal agent is listed now' };
+  }
+  if (!e.machineLive) {
+    return { ok: false, code: 'away', message: `machine ${e.machine} is away; its list is from ${new Date(e.at).toISOString()}`, detail: { machine: e.machine, reason: 'machine_away' } };
+  }
+  if (!e.bound || e.nativeId === undefined) {
+    const avail = chatAvailabilityOf(e);
+    return {
+      ok: false,
+      code: 'unbound',
+      message: `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`,
+      detail: { machine: e.machine, ref: e.ref, reason: avail.reason ?? 'unbound' },
+    };
+  }
+  const sessionKey = e.session ?? observeSessionKey(e.machineId, e.nativeId);
+  const alreadyLive = e.session !== undefined && kernel.lanes?.has?.(sessionKey) === true;
+  if (alreadyLive) {
+    const placement = kernel.placement?.of?.(sessionKey);
+    return { ok: true, value: { sessionKey, machine: e.machine, nativeId: e.nativeId, alreadyAdopted: true, ...(placement ? { placement } : {}) } };
+  }
+
+  let map = inFlightAdoptions.get(kernel);
+  if (!map) inFlightAdoptions.set(kernel, (map = new Map()));
+  const existing = map.get(sessionKey);
+  if (existing) {
+    try {
+      return { ok: true, value: await existing };
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? 'refused';
+      return { ok: false, code, message: (err as Error).message };
+    }
+  }
+
+  const work = (async (): Promise<SessionAdoptAnswer> => {
+    const alreadyAdopted = e.session !== undefined;
+    host.adoptObserved({ sessionKey, machineId: e.machineId, harness: e.harness, nativeId: e.nativeId!, by: args.by ?? 'owner (adopt)' });
+    try {
+      await kernel.lanes.open(sessionKey, OBSERVE_AGENT, { eager: true, resume: `${e.machineId}/${e.nativeId}` });
+    } catch (err) {
+      if (!alreadyAdopted) host.observeEnded(sessionKey, 'ended');
+      throw err;
+    }
+    if (args.waitForBound !== false) await waitBoundAndHistory(kernel, sessionKey);
+    const placement = kernel.placement?.of?.(sessionKey);
+    return { sessionKey, machine: e.machine, nativeId: e.nativeId!, alreadyAdopted, ...(placement ? { placement } : {}) };
+  })();
+
+  map.set(sessionKey, work);
+  try {
+    return { ok: true, value: await work };
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? 'refused';
+    return { ok: false, code, message: `${e.machine}: ${(err as Error).message}` };
+  } finally {
+    if (map.get(sessionKey) === work) map.delete(sessionKey);
+  }
+}
+
 /** One `aio observe …` command in the daemon (`module.connect`). */
 export async function observeCommand(kernel: KernelContext, host: ExecutorHost, c: ObserveCommand): Promise<unknown> {
   switch (c.op) {
     case 'observed':
       return host.observedLists(c.machine);
     case 'adopt': {
-      const list = host.observedLists(c.machine);
-      const hits = list.filter((e) => e.ref === c.ref || (e.nativeId !== undefined && e.nativeId === c.ref));
-      if (hits.length > 1) fail('ambiguous', `${c.ref} is listed on ${hits.length} machines: give --machine`);
-      const e = hits[0] ?? fail('gone', `no terminal agent ${c.ref} in the observed lists now (list changed? run aio observe again)`);
-      if (!e.bound || e.nativeId === undefined) fail('unbound', `${e.ref} on ${e.machine} is not bound to a conversation: ${e.note ?? 'unknown'}`);
-      if (!e.machineLive) fail('away', `machine ${e.machine} is away; its list is from ${new Date(e.at).toISOString()}`);
-      // Already followed (also under an earlier id of the same terminal, before a `/clear`): that session, never a second one.
-      const sessionKey = e.session ?? observeSessionKey(e.machineId, e.nativeId!);
-      host.adoptObserved({ sessionKey, machineId: e.machineId, harness: e.harness, nativeId: e.nativeId!, by: 'owner (cli)' });
-      try {
-        await kernel.lanes.open(sessionKey, OBSERVE_AGENT, { eager: true, resume: `${e.machineId}/${e.nativeId}` });
-      } catch (err) {
-        host.observeEnded(sessionKey, 'ended');
-        fail((err as { code?: string }).code ?? 'refused', `${e.machine}: ${(err as Error).message}`);
-      }
-      return { sessionKey, machine: e.machine, nativeId: e.nativeId };
+      const r = await adoptObservedSession(kernel, host, { ref: c.ref, ...(c.machine ? { machine: c.machine } : {}), by: 'owner (cli)', waitForBound: false });
+      if (!r.ok) return fail(r.code === 'not_found' ? 'gone' : r.code, r.code === 'not_found' ? `no terminal agent ${c.ref} in the observed lists now (list changed? run aio observe again)` : r.message);
+      return { sessionKey: r.value.sessionKey, machine: r.value.machine, nativeId: r.value.nativeId };
     }
     case 'forget': {
       const row = host.observeRow(c.session) ?? fail('unknown', `${c.session} is not an observed session (aio observe lists them)`);

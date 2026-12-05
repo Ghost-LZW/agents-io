@@ -64,10 +64,12 @@ export const ExecutorConfigSchema = Type.Object(
         {
           /** Default true: observe instances appear in the inventory and the observed list is sent. */
           enabled: Type.Optional(Type.Boolean()),
-          /** Default: every observable kind that is installed (on PATH) or has a config dir here. Only `claude-code` so far. */
-          harnesses: Type.Optional(Type.Array(Type.Literal('claude-code'))),
+          /** Default: every observable kind that is installed (on PATH) or has a config dir here. */
+          harnesses: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex')]))),
           /** Default: `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, those that exist. */
           claudeConfigDirs: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+          /** Default: `$CODEX_HOME`, `~/.codex`, `~/.config/codex`, those that exist. */
+          codexHomes: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           /** `auto` (default: ask the machine's herdr when a terminal agent runs in it) or `off`. */
           herdr: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('off')])),
           /** Default `herdr` on PATH. */
@@ -237,9 +239,11 @@ export interface PaneSettings {
 
 /** The `observe` section resolved (observe-only §2.2). */
 export interface ObserveSettings {
-  kinds: 'claude-code'[];
+  kinds: ('claude-code' | 'codex')[];
   /** Absent: the defaults (`defaultClaudeConfigDirs`). */
   claudeConfigDirs?: string[];
+  /** Absent: the defaults (`defaultCodexHomes`). */
+  codexHomes?: string[];
   herdr: 'auto' | 'off';
   herdrPath?: string;
   /** `observe.input` (default `pane`). */
@@ -424,11 +428,21 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
   const o = file.observe ?? {};
   if (o.enabled === false) return undefined;
   const dirs = o.claudeConfigDirs?.map(path);
-  const installed = (kind: 'claude-code') =>
-    kind === 'claude-code' && (findOnPath('claude', env.PATH) !== undefined || (dirs ?? [env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude'), join(homedir(), '.config', 'claude')]).some((d) => !!d && existsSync(d)));
-  const kinds = o.harnesses ?? (['claude-code'] as const).filter(installed);
+  const codexDirs = o.codexHomes?.map(path);
+  const installed = (kind: 'claude-code' | 'codex') =>
+    kind === 'claude-code'
+      ? findOnPath('claude', env.PATH) !== undefined || (dirs ?? [env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude'), join(homedir(), '.config', 'claude')]).some((d) => !!d && existsSync(d))
+      : findOnPath('codex', env.PATH) !== undefined || (codexDirs ?? [env.CODEX_HOME, join(homedir(), '.codex'), join(homedir(), '.config', 'codex')]).some((d) => !!d && existsSync(d));
+  const kinds = o.harnesses ?? (['claude-code', 'codex'] as const).filter(installed);
   if (!kinds.length) return undefined;
-  return { kinds: [...kinds], ...(dirs ? { claudeConfigDirs: dirs } : {}), herdr: o.herdr ?? 'auto', ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}), input: o.input ?? 'pane' };
+  return {
+    kinds: [...kinds],
+    ...(dirs ? { claudeConfigDirs: dirs } : {}),
+    ...(codexDirs ? { codexHomes: codexDirs } : {}),
+    herdr: o.herdr ?? 'auto',
+    ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
+    input: o.input ?? 'pane',
+  };
 }
 
 async function resolveInstance(

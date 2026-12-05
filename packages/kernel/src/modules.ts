@@ -45,6 +45,8 @@ import type {
   ModuleTopicHandover,
   ModuleTurnStatus,
   Origin,
+  OwnerByRule,
+  RequestBy,
   ModelsAnswer,
   ModelsQuery,
   ModulePlacement,
@@ -57,6 +59,8 @@ import type {
   SessionsPastAnswer,
   SessionArchiveAnswer,
   SessionCloseAnswer,
+  SessionAdoptArgs,
+  SessionAdoptAnswer,
   SessionsPastQuery,
   Policy,
   RenderedMessage,
@@ -477,6 +481,12 @@ export interface ResolvedModule {
   enabled: boolean;
   /** What its `config.resolve` returned (a module that is on, with a config section). */
   config?: unknown;
+  /**
+   * `ownerBy` rules extracted from the owner's raw module config before `config.resolve()` ran
+   * (ID-10 amendment): only requests whose `origin.by` matches one of these rules (and did not
+   * arrive through a link) may be injected by this module as the owner.
+   */
+  ownerBy?: readonly OwnerByRule[];
 }
 
 /** The daemon's log function (`LogFn`). */
@@ -516,6 +526,7 @@ interface Running {
   r: RegisteredModule;
   enabled: boolean;
   config: unknown;
+  ownerBy?: readonly OwnerByRule[];
   instance?: ModuleInstance;
   /** The kernel context its setup got (its admin routes' handlers get it too). */
   kernel?: KernelContext;
@@ -551,7 +562,7 @@ function badInstance(m: ModuleManifest<any>, i: ModuleInstance): string | undefi
   if (i.localFrames !== undefined && (!isObject(i.localFrames) || Object.keys(i.localFrames).length)) return 'localFrames are not served yet';
   for (const k of ['offeredTools', 'features', 'status', 'connect', 'start', 'stop'] as const) if (i[k] !== undefined && !isFn(i[k])) return `${k} must be a function`;
   if (i.placement !== undefined && (!isObject(i.placement) || !isFn(i.placement.machines))) return 'placement must be { machines: a function }';
-  for (const k of ['adapterFor', 'query'] as const) if (i.placement?.[k] !== undefined && !isFn(i.placement[k])) return `placement.${k} must be a function`;
+  for (const k of ['adapterFor', 'query', 'adopt'] as const) if (i.placement?.[k] !== undefined && !isFn(i.placement[k])) return `placement.${k} must be a function`;
   return undefined;
 }
 
@@ -603,7 +614,7 @@ export class ModuleHost {
           return { r, enabled: now.enabled, config: now.config, started: false };
         }
       }
-      return { r, enabled: res.enabled, config: res.config, started: false };
+      return { r, enabled: res.enabled, config: res.config, ...(res.ownerBy ? { ownerBy: res.ownerBy } : {}), started: false };
     });
   }
 
@@ -612,14 +623,14 @@ export class ModuleHost {
    * context). What one returns is checked against its manifest; a `setup` that throws or returns
    * something wrong fails the start (a config error naming the module).
    */
-  async setup(kernel: (id: string) => KernelContext): Promise<void> {
+  async setup(kernel: (id: string, ownerBy?: readonly OwnerByRule[]) => KernelContext): Promise<void> {
     if (this.setUp) throw new Error('modules are set up once');
     this.setUp = true;
     for (const m of this.all) {
       if (!m.enabled) continue;
       const id = m.r.manifest.id;
       let instance: ModuleInstance;
-      const ctx = kernel(id);
+      const ctx = kernel(id, m.ownerBy);
       m.kernel = ctx;
       try {
         instance = await m.r.manifest.setup(ctx, m.config);
@@ -1062,6 +1073,8 @@ export interface KernelBackend {
   archiveSession(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
+  adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1133,8 +1146,8 @@ export interface KernelBackend {
   command(cmd: ClientCommand, origin: Origin): Promise<KernelOutcome>;
   /** The lane's answer to the input (the lane opened when it is not). */
   laneInput(sessionKey: string, input: InputRecord, mode: 'queue' | 'steer' | 'interrupt'): Promise<KernelInputResult>;
-  /** Take a peer's queued inputs out of the queue (`KernelContext.lanes.withdraw`): those of `inputIds` whose origin is a peer's with this principal; the ids taken. */
-  laneWithdraw(sessionKey: string, inputIds: string[], principal: string): Promise<string[]>;
+  /** Take a caller's queued inputs out of the queue (`KernelContext.lanes.withdraw`): those of `inputIds` whose origin matches `kind` and `principal`; the ids taken. */
+  laneWithdraw(sessionKey: string, inputIds: string[], principal: string, kind?: 'peer' | 'human'): Promise<string[]>;
   /** What a module (`module`: its id, which names the ephemeral turn's session, profile and input) may run beside the lane (`KernelContext.lanes.harness`). */
   laneHarness(sessionKey: string, module: string): KernelLaneHarness | undefined;
   /** What a session's next turn runs, and what is set for it (`KernelContext.runConfig`). */
@@ -1178,7 +1191,7 @@ function frozenPolicy(p: Policy): Policy {
 }
 
 /** One module's `KernelContext` over the gateway's backend: its log prefix, its records namespace, its own extra identities. */
-export function kernelContext(id: string, k: KernelBackend): KernelContext {
+export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly OwnerByRule[]): KernelContext {
   const live = (): KernelBackend => {
     if (!k.ready()) throw new Error(`module ${id}: the kernel is not ready during setup (only id and log are)`);
     return k;
@@ -1247,6 +1260,13 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);
         return live().closeSession(text(sessionKey, 'sessions.close: sessionKey'), { ...(isObject(opts) && opts.force === true ? { force: true } : {}) }, origin);
       },
+      adopt: async (args, origin) => {
+        if (!isObject(args)) throw new Error(`module ${id}: sessions.adopt takes ({ ref?, machine?, pane?, nativeId? }, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.adopt takes the caller's origin`);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+        if (refused) throw new Error(`module ${id}: sessions.adopt refused origin (${refused})`);
+        return live().adoptSession(args as SessionAdoptArgs, origin);
+      },
     },
     models: {
       list: (q) => live().models(isObject(q) ? q : {}),
@@ -1288,14 +1308,14 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       add: async (sessionKey, draft, turnId) => live().addSchedule(sessionKey, draft, typeof turnId === 'string' ? turnId : undefined),
       remove: async (sessionKey, sid) => live().removeSchedule(sessionKey, sid),
       list: (sessionKey) => live().listSchedules(sessionKey),
-      // As lanes.input: a module sets schedules for someone else only as a peer, never as a person, a host, the kernel or an owner.
+      // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
       addAs: async (origin, draft) => {
-        const refused = peerRefusal(origin, live().owner().principals);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
         if (refused) throw new Error(`module ${id}: schedules.addAs takes a peer's origin (${refused})`);
         return live().addScheduleAs(origin, draft, id);
       },
       removeAs: async (origin, sid) => {
-        const refused = peerRefusal(origin, live().owner().principals);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
         if (refused) throw new Error(`module ${id}: schedules.removeAs takes a peer's origin (${refused})`);
         return live().removeScheduleAs(origin, sid);
       },
@@ -1341,34 +1361,34 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         await fn(text(sessionKey, 'lanes.setInstructions: sessionKey'), instructions === null ? null : String(instructions));
       },
       command: async (cmd, origin) => {
-        // As lanes.input: a module acts in a session only as a peer, never as a person, a host, the kernel or an owner.
-        const refused = peerRefusal(origin, live().owner().principals);
+        // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
         if (refused) throw new Error(`module ${id}: lanes.command takes a peer's origin (${refused})`);
         return live().command(cmd, origin);
       },
       input: async (sessionKey, input, mode) => {
-        // A module stamps only peers (agents outside this daemon): a person's or the kernel's origin is the kernel's to give.
-        if (input?.origin?.kind !== 'peer') throw new Error(`module ${id}: lanes.input takes a peer's input (origin.kind "peer", not ${JSON.stringify(input?.origin?.kind)})`);
-        const refused = peerRefusal(input.origin, live().owner().principals);
+        // ID-10: a module stamps peers, or the owner only for a request whose `origin.by` matches its configured `ownerBy`.
+        const refused = moduleOriginRefusal(input?.origin, live().owner().principals, ownerBy);
         if (refused) throw new Error(`module ${id}: lanes.input takes a peer's input (${refused})`);
         // Only the kernel marks a harness's native command (CT-2), and the loop guard's label is the lane's.
         const { nativeCommand: _n, loopGuard: _l, ...channelContext } = input.channelContext ?? {};
+        const asOwner = input.origin.kind === 'human';
         let source: InputSource;
         if (input.source !== undefined) {
           const parsed = parseInputSource(input.source);
-          source = parsed.kind === 'owner_device' || parsed.kind === 'owner_voice' ? { ...parsed, kind: 'unknown' } : parsed;
+          source = !asOwner && (parsed.kind === 'owner_device' || parsed.kind === 'owner_voice') ? { ...parsed, kind: 'unknown' } : parsed;
         } else {
-          source = { kind: 'a2a' };
+          source = asOwner ? { kind: 'owner_device' } : { kind: 'a2a' };
         }
         return live().laneInput(sessionKey, { ...input, source, channelContext }, mode ?? 'queue');
       },
       withdraw: async (sessionKey, inputIds, origin) => {
-        // As lanes.input: a module takes back only what it queued as a peer, and only that peer's own (CT-1).
-        const refused = peerRefusal(origin, live().owner().principals) ?? (typeof origin.principal?.id === 'string' ? undefined : 'a peer with a principal');
+        // As lanes.input: a module takes back only its own queued inputs (CT-1), as a peer or owner matching `ownerBy` (ID-10).
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy) ?? (typeof origin.principal?.id === 'string' ? undefined : 'a peer with a principal');
         if (refused) throw new Error(`module ${id}: lanes.withdraw takes a peer's origin (${refused})`);
         const principal = origin.principal!.id;
         if (!Array.isArray(inputIds) || !inputIds.every((x) => typeof x === 'string')) throw new Error(`module ${id}: lanes.withdraw: inputIds must be strings`);
-        return live().laneWithdraw(text(sessionKey, 'lanes.withdraw: sessionKey'), [...inputIds], principal);
+        return live().laneWithdraw(text(sessionKey, 'lanes.withdraw: sessionKey'), [...inputIds], principal, origin.kind === 'human' ? 'human' : 'peer');
       },
       harness: (sessionKey) => {
         const lane = live().laneHarness(sessionKey, id);
@@ -1437,6 +1457,34 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
       isToken: (token) => live().isHostToken(token),
     },
   };
+}
+
+/**
+ * Why a module may not act in a session as `origin` (ID-10):
+ * - A `peer` origin may never carry the `owner` label or name one of `policy.owners`.
+ * - A `human` origin (injecting as the owner) is allowed ONLY when the owner's raw module config
+ *   declared `ownerBy` rules, `origin.by` matches one of those rules, `origin.by` did not arrive
+ *   through a link (`via` or `user` starting with `link:`), and `origin.principal` is an owner.
+ * - Any other origin kind is refused.
+ */
+function moduleOriginRefusal(origin: Origin | undefined, owners: readonly string[], ownerBy: readonly OwnerByRule[] | undefined): string | undefined {
+  if (origin?.kind === 'human') {
+    if (!ownerBy || ownerBy.length === 0) return 'origin.kind "peer", not "human"';
+    const by = origin.by as RequestBy | undefined;
+    if (!by || typeof by !== 'object' || Array.isArray(by)) return 'an owner origin requires origin.by matching ownerBy';
+    if (typeof by.via === 'string' && by.via.startsWith('link:')) return 'a request through a link never has owner standing';
+    if (typeof by.user === 'string' && by.user.startsWith('link:')) return 'a request through a link never has owner standing';
+    const matched = ownerBy.some(
+      (m) => (m.tenant !== undefined || m.user !== undefined) && (m.tenant === undefined || by.tenant === m.tenant) && (m.user === undefined || by.user === m.user),
+    );
+    if (!matched) return 'origin.by does not match ownerBy';
+    const p = origin.principal;
+    if (!p || typeof p.id !== 'string' || !p.id) return 'an owner origin requires an owner principal';
+    if (!Array.isArray(p.labels) || !p.labels.includes(OWNER_LABEL)) return `an owner origin must carry the ${OWNER_LABEL} label`;
+    if (owners.length > 0 && !owners.includes(p.id)) return `${p.id} is not one of policy.owners`;
+    return undefined;
+  }
+  return peerRefusal(origin, owners);
 }
 
 /**

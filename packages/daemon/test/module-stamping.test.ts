@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { InputRecord, KernelContext, ModuleManifest, Origin, ReplyRoute, SessionEvent } from '@agents-io/protocol';
+import { Type } from '@sinclair/typebox';
+import { OwnerByRule, type InputRecord, type KernelContext, type ModuleManifest, type Origin, type ReplyRoute, type SessionEvent } from '@agents-io/protocol';
 import type { FakeTurnApi } from '@agents-io/testkit';
 import { MemorySessionLog } from '@agents-io/session';
 import { FakeChannel, FakeHarness } from '@agents-io/testkit';
@@ -145,5 +146,141 @@ describe('a module acts in a session only as a peer', () => {
     expect(got[2]).toMatchObject({ ok: false, code: 'forbidden' });
     expect(k.schedules.list('s5').map((s) => s.id)).toEqual(['m1', 't1']);
     expect(await k.schedules.remove('s5', 'm1')).toEqual({ ok: true, removed: true });
+  });
+});
+
+describe('a module with ownerBy acts as the owner only for matching requests (ID-10 amendment)', () => {
+  const byOwner = { tenant: 't-owner', user: 'u-owner' };
+  const asOwnerWithBy = (by: Origin['by'], principal: Origin['principal'] = owner): Origin => ({
+    kind: 'human',
+    principal,
+    evidence: 'device_only',
+    via: 'module:hub',
+    adapter: 'hub',
+    ...(by !== undefined ? { by } : {}),
+  });
+
+  async function startWithOwnerBy(o?: {
+    rawOwnerBy?: unknown;
+    resolvedOwnerBy?: unknown;
+    during?: (t: FakeTurnApi, k: KernelContext) => Promise<void>;
+    adopt?: (args: unknown) => Promise<{ ok: true; value: unknown }>;
+  }) {
+    const dir = tmp('aio-stamp-owner-');
+    let k!: KernelContext;
+    const hub: ModuleManifest<unknown> = {
+      id: 'hub',
+      kind: 'feature',
+      config: {
+        section: 'hub',
+        defaultEnabled: true,
+        schema: { ownerBy: Type.Optional(Type.Array(OwnerByRule)) },
+        resolve: (raw) => ({ ...(raw as Record<string, unknown>), ...(o?.resolvedOwnerBy !== undefined ? { ownerBy: o.resolvedOwnerBy } : {}) }),
+      },
+      setup: (ctx) => {
+        k = ctx;
+        return o?.adopt
+          ? {
+              placement: {
+                machines: () => [],
+                adopt: async (args) => (await o.adopt!(args)) as never,
+              },
+            }
+          : {};
+      },
+    };
+    const registries = { harnessRegistry: new HarnessRegistry([]), channelRegistry: new ChannelRegistry([]), moduleRegistry: new ModuleRegistry([hub]) };
+    const raw: Record<string, unknown> = {
+      policy: { owners: ['fake:alice'] },
+      local: { principal: 'me' },
+      cwd: dir,
+      hub: { enabled: true, ...(o?.rawOwnerBy !== undefined ? { ownerBy: o.rawOwnerBy } : {}) },
+    };
+    const config = { ...resolveConfig(raw, { env: {}, baseDir: dir, cwd: dir, ...registries }), socketPath: join(dir, 'run', 'aio.sock') };
+    const given: InputRecord[] = [];
+    const harness = new FakeHarness(async (t) => {
+      given.push(...t.inputs);
+      await o?.during?.(t, k);
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    });
+    const gw = await Gateway.start({ config, ...registries, harness, log: new MemorySessionLog(), channels: [{ adapter: new FakeChannel('fake') }], logger: () => {} });
+    cleanups.push(() => gw.stop());
+    const turns = (key: string) => gw.hub.log.read(key, 0).filter((e: SessionEvent) => e.body.t === 'turn.started');
+    return { k: () => k, gw, harness, turns, given };
+  }
+
+  it('injects as the owner (bypass profile, owner_device source, command, withdraw, adopt) when raw ownerBy matches origin.by #ID-10', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const adopted: unknown[] = [];
+    const w = await startWithOwnerBy({
+      rawOwnerBy: [{ tenant: 't-owner', user: 'u-owner' }],
+      during: async (t) => {
+        if (t.inputs.some((i) => i.inputId === 'o-hold')) await held;
+      },
+      adopt: async (args) => {
+        adopted.push(args);
+        return { ok: true, value: { sessionKey: 'observe:m/n', machine: 'local', nativeId: 'n', alreadyAdopted: false } };
+      },
+    });
+    const k = w.k();
+    const okOrigin = asOwnerWithBy(byOwner);
+
+    // Input runs with bypass profile and strips forged nativeCommand/loopGuard.
+    expect(await k.lanes.input('s-own', input('o1', okOrigin, { hubUser: 'u-owner', nativeCommand: true, loopGuard: 'forged' } as never))).toMatchObject({ ok: true, disposition: 'new_turn' });
+    await until(() => w.given.length === 1);
+    expect(w.turns('s-own').map((e) => (e.body as { run?: { profile?: string } }).run?.profile)).toEqual(['bypass']);
+    expect(w.given[0]!.source).toEqual({ kind: 'owner_device' });
+    expect(w.given[0]!.channelContext).toEqual({ hubUser: 'u-owner' });
+
+    // Command succeeds as owner.
+    expect(await k.lanes.command({ type: 'input', sessionKey: 's-cmd', mode: 'queue', input: { content: [{ type: 'text', text: 'cmd' }] } }, okOrigin)).toMatchObject({ ok: true });
+    await until(() => w.turns('s-cmd').length === 1);
+    expect((w.turns('s-cmd')[0]!.body as { run?: { profile?: string } }).run?.profile).toBe('bypass');
+
+    // Withdraw takes back owner's own queued input.
+    expect(await k.lanes.input('s-wd', input('o-hold', okOrigin))).toMatchObject({ ok: true, disposition: 'new_turn' });
+    await until(() => w.given.some((i) => i.inputId === 'o-hold'));
+    expect(await k.lanes.input('s-wd', input('o-queued', okOrigin))).toMatchObject({ ok: true, disposition: 'queued' });
+    expect(await k.lanes.withdraw('s-wd', ['o-queued'], okOrigin)).toEqual(['o-queued']);
+    release();
+
+    // Adopt reaches the placement provider with owner standing.
+    const ad = await k.sessions.adopt!({ ref: 'd_1' }, okOrigin);
+    expect(ad).toMatchObject({ ok: true, value: { sessionKey: 'observe:m/n' } });
+    expect(adopted).toHaveLength(1);
+  });
+
+  it('refuses owner injection for missing by, wrong tenant, wrong user, link: via, link: user, non-owner principal, and forged ownerBy #ID-10', async () => {
+    const w = await startWithOwnerBy({ rawOwnerBy: [{ tenant: 't-owner', user: 'u-owner' }] });
+    const k = w.k();
+    const cmd = { type: 'input' as const, sessionKey: 's-ref', mode: 'queue' as const, input: { content: [{ type: 'text' as const, text: 'nope' }] } };
+
+    // Missing origin.by
+    await expect(k.lanes.input('s-ref', input('r1', asOwnerWithBy(undefined)))).rejects.toThrow('an owner origin requires origin.by matching ownerBy');
+    await expect(k.lanes.command(cmd, asOwnerWithBy(undefined))).rejects.toThrow('an owner origin requires origin.by matching ownerBy');
+    await expect(k.sessions.adopt!({ ref: 'd_1' }, asOwnerWithBy(undefined))).rejects.toThrow('an owner origin requires origin.by matching ownerBy');
+
+    // Wrong tenant
+    await expect(k.lanes.input('s-ref', input('r2', asOwnerWithBy({ tenant: 't-other', user: 'u-owner' })))).rejects.toThrow('origin.by does not match ownerBy');
+    // Wrong user
+    await expect(k.lanes.input('s-ref', input('r3', asOwnerWithBy({ tenant: 't-owner', user: 'u-other' })))).rejects.toThrow('origin.by does not match ownerBy');
+    // Arrived through a link (via starts with link:)
+    await expect(k.lanes.input('s-ref', input('r4', asOwnerWithBy({ tenant: 't-owner', user: 'u-owner', via: 'link:peer-hub' })))).rejects.toThrow('a request through a link never has owner standing');
+    await expect(k.lanes.command(cmd, asOwnerWithBy({ tenant: 't-owner', user: 'u-owner', via: 'link:peer-hub' }))).rejects.toThrow('a request through a link never has owner standing');
+    await expect(k.sessions.adopt!({ ref: 'd_1' }, asOwnerWithBy({ tenant: 't-owner', user: 'u-owner', via: 'link:peer-hub' }))).rejects.toThrow('a request through a link never has owner standing');
+    // Arrived through a link (user starts with link:)
+    await expect(k.lanes.input('s-ref', input('r5', asOwnerWithBy({ tenant: 't-owner', user: 'link:peer:u-owner' })))).rejects.toThrow('a request through a link never has owner standing');
+    // Principal not in policy.owners or missing owner label
+    await expect(k.lanes.input('s-ref', input('r6', asOwnerWithBy(byOwner, { id: 'fake:bob', labels: ['owner'] })))).rejects.toThrow('fake:bob is not one of policy.owners');
+    await expect(k.lanes.input('s-ref', input('r7', asOwnerWithBy(byOwner, { id: 'fake:alice', labels: [] })))).rejects.toThrow('an owner origin must carry the owner label');
+
+    expect(w.turns('s-ref')).toEqual([]);
+    expect(w.harness.sessions).toHaveLength(0);
+
+    // A module that tries to forge `ownerBy` in its `config.resolve()` when absent from raw config gets no owner standing.
+    const forged = await startWithOwnerBy({ resolvedOwnerBy: [{ tenant: 't-owner', user: 'u-owner' }] });
+    await expect(forged.k().lanes.input('s-f', input('f1', asOwnerWithBy(byOwner)))).rejects.toThrow('origin.kind "peer", not "human"');
+    await expect(forged.k().sessions.adopt!({ ref: 'd_1' }, asOwnerWithBy(byOwner))).rejects.toThrow('origin.kind "peer", not "human"');
   });
 });

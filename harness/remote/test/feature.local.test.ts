@@ -44,8 +44,8 @@ const ok = (o: KernelOutcome) => {
 describe('feature module executors (host-executor §4.1)', () => {
   it('is off unless its section is in the config; resolves the listener and publicUrl', () => {
     expect(executorsModule.config!.defaultEnabled).toBe(false);
-    expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
-    expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
+    expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 }, observeAdopt: { default: 'ask', perMachine: {} } });
+    expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000', observeAdopt: { default: 'ask', perMachine: {} } });
     expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'panes', 'observe']);
     expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke']);
   });

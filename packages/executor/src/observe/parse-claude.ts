@@ -1,5 +1,6 @@
+import { extname } from 'node:path';
 import { inputSummary, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
-import type { Body, HarnessEvent, ItemSummary } from '@agents-io/protocol';
+import type { Body, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -36,21 +37,33 @@ const PASTED = /<\/?pasted_content\b[^>]*>/g;
 const INTERRUPTED = /^\[Request interrupted by user/;
 const CONTINUED = 'This session is being continued';
 const TITLE_MAX = 200;
+const FULL_PROMPT_MAX = 24_000;
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff']);
 
 /** What a `user` line is. */
 type UserKind =
   | { k: 'results'; blocks: Line[]; interrupted: boolean }
   | { k: 'interrupted' }
   | { k: 'compact' }
-  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string }
+  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; fullText?: string; media?: ItemMedia[] }
   | { k: 'none' };
 
-function textOf(content: unknown): { text?: string; images: number } {
-  if (typeof content === 'string') return { text: content, images: 0 };
-  if (!Array.isArray(content)) return { images: 0 };
+function imageRefOf(b: Line, source: ItemMedia['source']): ItemMedia | undefined {
+  if (b?.type !== 'image') return undefined;
+  const s = b.source as Line | undefined;
+  const mime = typeof s?.media_type === 'string' && s.media_type ? s.media_type : typeof b.mime_type === 'string' && b.mime_type ? b.mime_type : undefined;
+  const path = typeof s?.path === 'string' && s.path ? s.path : typeof b.path === 'string' && b.path ? b.path : undefined;
+  // Base64 length → approximate decoded byte size; never carry raw image bytes.
+  const bytes = typeof s?.data === 'string' && s.data.length > 0 ? Math.floor((s.data.length * 3) / 4) : undefined;
+  return { kind: 'image', source, ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(bytes !== undefined ? { bytes } : {}) };
+}
+
+function textOf(content: unknown, source: ItemMedia['source'] = 'user'): { text?: string; images: number; media: ItemMedia[] } {
+  if (typeof content === 'string') return { text: content, images: 0, media: [] };
+  if (!Array.isArray(content)) return { images: 0, media: [] };
   const texts = content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text as string);
-  const images = content.filter((b) => b?.type === 'image').length;
-  return { ...(texts.length ? { text: texts.join('\n') } : {}), images };
+  const media = content.map((b) => imageRefOf(b, source)).filter((m): m is ItemMedia => m !== undefined);
+  return { ...(texts.length ? { text: texts.join('\n') } : {}), images: media.length, media };
 }
 
 const unwrap = (s: string) => s.replace(PASTED, '').trim();
@@ -61,9 +74,15 @@ function promptTitle(text: string | undefined, images: number): string {
   return [t, img].filter(Boolean).join(' ') || '(empty)';
 }
 
+function fullPromptOf(text: string | undefined, title: string): string | undefined {
+  const plain = unwrap(text ?? '');
+  if (!plain || plain === title) return undefined;
+  return plain.length > FULL_PROMPT_MAX ? plain.slice(0, FULL_PROMPT_MAX) : plain;
+}
+
 function classifyUser(v: Line): UserKind {
   const content = v.message?.content;
-  const { text, images } = textOf(content);
+  const { text, images, media } = textOf(content, 'user');
   if (Array.isArray(content) && content.some((b) => b?.type === 'tool_result')) {
     return { k: 'results', blocks: content.filter((b) => b?.type === 'tool_result'), interrupted: !!text && INTERRUPTED.test(text) };
   }
@@ -76,11 +95,17 @@ function classifyUser(v: Line): UserKind {
   if (origin === 'peer') return { k: 'open', initiator: 'harness', title: 'a message from another agent' };
   if (v.isMeta === true) return { k: 'none' };
   if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished' };
-  if (source === 'system' || source === 'sdk') return { k: 'open', initiator: 'harness', title: source === 'sdk' ? promptTitle(text, images) : 'a system prompt' };
+  if (source === 'system' || source === 'sdk') {
+    const title = source === 'sdk' ? promptTitle(text, images) : 'a system prompt';
+    const fullText = source === 'sdk' ? fullPromptOf(text, title) : undefined;
+    return { k: 'open', initiator: 'harness', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
+  }
   const plain = unwrap(text ?? '');
   // Noise the terminal writes as user lines: slash-command records and their output, caveats, instruction files.
   if (!images && (plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
-  return { k: 'open', initiator: 'foreign', title: promptTitle(text, images) };
+  const title = promptTitle(text, images);
+  const fullText = fullPromptOf(text, title);
+  return { k: 'open', initiator: 'foreign', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
 }
 
 /** What a line says that typed input may have become (observe-only §5.3 step 6, the receipt). */
@@ -327,7 +352,22 @@ export class ClaudeTranscriptParser {
       case 'open': {
         const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
         this.open(v, u.initiator, base);
-        if (typeof v.uuid === 'string') this.emit({ t: 'item.completed', item: { itemId: `user:${v.uuid}:0`, type: 'user_message', title: u.title, status: 'completed' } }, `user:${v.uuid}:0`);
+        if (typeof v.uuid === 'string') {
+          this.emit(
+            {
+              t: 'item.completed',
+              item: {
+                itemId: `user:${v.uuid}:0`,
+                type: 'user_message',
+                title: u.title,
+                status: 'completed',
+                ...(u.fullText !== undefined ? { inputSummary: u.fullText } : {}),
+                ...(u.media?.length ? { media: u.media } : {}),
+              },
+            },
+            `user:${v.uuid}:0`,
+          );
+        }
         return;
       }
       default:
@@ -344,9 +384,24 @@ export class ClaudeTranscriptParser {
     // Taken by the running turn, or (none running) a turn of its own.
     if (!this.turn) this.open(v, 'foreign', undefined);
     else this.flush();
-    const { text, images } = textOf(a.prompt);
+    const { text, images, media } = textOf(a.prompt, 'user');
     const itemId = `user:${v.uuid}:0`;
-    this.emit({ t: 'item.completed', item: { itemId, type: 'user_message', title: promptTitle(text, images), status: 'completed' } }, itemId);
+    const title = promptTitle(text, images);
+    const fullText = fullPromptOf(text, title);
+    this.emit(
+      {
+        t: 'item.completed',
+        item: {
+          itemId,
+          type: 'user_message',
+          title,
+          status: 'completed',
+          ...(fullText !== undefined ? { inputSummary: fullText } : {}),
+          ...(media.length ? { media } : {}),
+        },
+      },
+      itemId,
+    );
   }
 
   private onAssistant(v: Line): void {
@@ -441,12 +496,28 @@ export class ClaudeTranscriptParser {
     const known = this.tools.get(id);
     this.tools.delete(id);
     const isError = b.is_error === true;
-    const text = resultPreviewText(known?.name ?? '', known?.input, b.content, v.toolUseResult, isError, this.o.cwd);
+    const resultMedia = textOf(b.content, 'tool').media;
+    // A `Read` of an image file references that image by path (never bytes).
+    if (!isError && known?.name === 'Read' && known.input && typeof (known.input as Line).file_path === 'string') {
+      const fp = String((known.input as Line).file_path);
+      if (IMAGE_EXTS.has(extname(fp).toLowerCase()) && !resultMedia.some((m) => m.path === fp)) resultMedia.push({ kind: 'image', path: fp, source: 'read' });
+    }
+    let text = resultPreviewText(known?.name ?? '', known?.input, b.content, v.toolUseResult, isError, this.o.cwd);
+    if (!text && known?.item.type === 'subagent' && v.toolUseResult && typeof v.toolUseResult === 'object') {
+      const r = v.toolUseResult as Line;
+      const body = textOf(r.content, 'tool').text;
+      if (body) text = body;
+      else {
+        const parts = [typeof r.agentId === 'string' ? `agent ${r.agentId}` : '', typeof r.status === 'string' ? r.status : ''].filter(Boolean);
+        if (parts.length) text = parts.join(' · ');
+      }
+    }
     const p = preview(text, this.o.previewChars ?? 400);
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status: isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
+      ...(resultMedia.length ? { media: resultMedia } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
   }

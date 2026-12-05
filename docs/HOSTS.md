@@ -1168,6 +1168,23 @@ $ aio exec models clear      # 去掉
 - **列清单的代价不变**：不读整个日志、不读原生会话的文件、不问任何执行端。
 - **命令行**：`aio sessions` 的 where 那一列后面多 `(not running)`（窗格会话本来就说 `· pane (not running)`，不重复）；`--json` 原样给出帧的答复。
 
+### 4.30 按需收编终端 agent、自动收编策略与聊天视图可用性（feature `session.adopt`；docs/design/observe-only §15；INVARIANTS OV-8、ID-10）
+
+让复用器（及本机/远端）里手开的终端 agent（Claude Code、`observe-claude`；Codex、`observe-codex`）在被请求时打开完整的聊天视图，内容仍只在被请求时才过链路（OV-8）。
+
+```jsonc
+// 请求：按 ref、(machine, pane) 或 (machine?, nativeId) 定位一个在跑的终端 agent
+{ "type": "session.adopt", "id": "r1", "machine": "local", "pane": { "mux": "herdr", "server": "default", "id": "w1:p1" } }
+// 答复
+{ "type": "ok", "id": "r1", "value": { "sessionKey": "observe:m_.../5b1e...", "machine": "local", "nativeId": "5b1e...", "alreadyAdopted": false, "placement": { "...": "..." } } }
+```
+
+- **幂等与合并**：已被收编且 lane 活跃的条目直接答 `alreadyAdopted: true`；并发收编同一个终端共享一次打开。首次收编时从原生记录导入第一页历史（最多 20 轮、窗口上限 2 MiB，至少 1 轮），再无缝接实时。
+- **自动收编策略（`executors.observe.adopt`）**：默认 `"ask"`（独立仓库保持按需）；可设为 `"mux"`（自动收编复用器里的每个已绑定 agent）、`"all"`，或按机器映射 `{ "local": "mux", "box-a": "all" }`。被 `aio observe forget` 忘掉的原生会话不会自动再收编。
+- **列表字段**：每条 `PlacementObserved` 带 `hosting: "terminal"` 与 `chat: { status: "adopted" | "adoptable" | "not_readable", reason?, message? }`；每条 `Placement` 与 `PastSession` 同样带 `chat`（往期未运行原生会话为 `not_readable` / `not_running`）。
+- **原生事件投影**：`ItemSummary.media` 按引用列出图片（`{ kind: "image", mime?, path?, source, bytes? }`，从不传原始字节）；较长或多行终端用户输入在 `user_message` 的 `inputSummary` 保留全文。
+- **主人权限（ID-10 修订）**：经配置了原始 `ownerBy` 的北向模块、且 `origin.by` 命中该规则且不经 `link:` 到达的主人请求，经 `KernelContext.sessions.adopt` / `lanes.input` / `lanes.command` / `lanes.withdraw` 拥有完整主人权限（含手开终端输入、回答屏幕卡片与打断），终端读屏与防陈旧保护（OV-4、OV-5）照旧执行。
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

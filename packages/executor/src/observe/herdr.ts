@@ -38,6 +38,7 @@ export interface HerdrPane {
   revision?: number;
   /** The agent herdr detected in the pane (`claude`, `codex`), if any. */
   agent?: string;
+  cwd?: string;
   status?: HerdrStatus;
   session?: HerdrAgentSession;
   /** herdr's progress counters (a seq that moves is progress). */
@@ -109,6 +110,7 @@ function paneOf(server: string, v: unknown): HerdrPane | undefined {
     ...(str(o.terminal_id) ? { terminal: str(o.terminal_id) } : {}),
     ...(num(o.revision) !== undefined ? { revision: num(o.revision) } : {}),
     ...(str(o.agent) ? { agent: str(o.agent) } : {}),
+    ...((str(o.foreground_cwd) ?? str(o.cwd)) ? { cwd: str(o.foreground_cwd) ?? str(o.cwd) } : {}),
     ...(status ? { status } : {}),
     ...(session ? { session } : {}),
     ...(num(o.state_change_seq) !== undefined ? { stateSeq: num(o.state_change_seq) } : {}),

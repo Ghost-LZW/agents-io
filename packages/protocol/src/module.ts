@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -574,6 +574,12 @@ export interface ModulePlacement {
    * (`detail.reason`: `executor_too_old` | `headless`), or the executor's refusal.
    */
   paneClose?(machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }): Promise<Record<string, unknown>>;
+  /**
+   * Feature `session.adopt` (docs/design/observe-only §15.2): adopt a hand-opened terminal agent on
+   * demand, by `ref`, `(machine, pane)` or `(machine?, nativeId)`, idempotently. Waits briefly for
+   * `session.bound` and the initial history burst so the caller can subscribe and read at once.
+   */
+  adopt?(args: SessionAdoptArgs & { by?: string }): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
 }
 
 /**
@@ -918,6 +924,12 @@ export interface KernelContext {
      * `archive` (default true when archiving) does the same after archiving, and never fails it.
      */
     close(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.adopt` (feature `session.adopt`, docs/design/observe-only §15.2): adopt an observed
+     * terminal agent on demand by `ref`, `(machine, pane)` or `(machine?, nativeId)`, as `origin`.
+     * Idempotent; returns the host `sessionKey` and `placement` once `session.bound` has arrived.
+     */
+    adopt?(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {

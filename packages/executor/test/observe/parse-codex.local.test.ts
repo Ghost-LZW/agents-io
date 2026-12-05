@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
+import { CodexTranscriptParser, codexOpensTurn } from '../../src/observe/parse-codex.js';
+
+function parseLines(lines: unknown[], after?: (p: CodexTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
+  const p = new CodexTranscriptParser({ fileKey: 'cx123456', cwd: '/home/dev/src/app', now: () => 0 });
+  const out = lines.flatMap((v) => p.line(v));
+  return after ? [...out, ...after(p)] : out;
+}
+
+describe('Codex passive rollout parser (observe-only §15)', () => {
+  it('projects a full turn: task_started, user message (full text + image ref), reasoning, commentary/final text, command, file change, mcp, image_view, subagent, tokens, task_complete', () => {
+    const longPrompt = 'Please fix the flaky test in src/parser.ts.\nHere is the stack trace line 2.\nAnd line 3.';
+    const lines = [
+      { timestamp: '2026-12-05T10:00:00.000Z', type: 'session_meta', payload: { id: '00000001-0000-4000-8000-000000000001', cwd: '/home/dev/src/app', originator: 'codex_cli_rs' } },
+      { timestamp: '2026-12-05T10:00:00.500Z', type: 'turn_context', payload: { turn_id: 't1', model: 'gpt-5.3-codex', cwd: '/home/dev/src/app' } },
+      { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      {
+        timestamp: '2026-12-05T10:00:01.100Z',
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't1',
+          item: {
+            type: 'UserMessage',
+            id: 'u1',
+            content: [
+              { type: 'text', text: longPrompt },
+              { type: 'local_image', path: '/home/dev/src/app/shot.png' },
+            ],
+          },
+        },
+      },
+      {
+        timestamp: '2026-12-05T10:00:01.500Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'Reasoning', id: 'r1', summary_text: ['Inspecting src/parser.ts'] } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:02.000Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'AgentMessage', id: 'm1', phase: 'commentary', content: [{ type: 'Text', text: 'Let me run the tests first.' }] } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:02.500Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'CommandExecution', id: 'c1', command: 'npm test', status: 'completed', exit_code: 0, aggregated_output: '42 passed' } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:03.000Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'FileChange', id: 'f1', status: 'completed', changes: [{ path: '/home/dev/src/app/src/parser.ts', kind: 'update' }] } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:03.200Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'McpToolCall', id: 'mcp1', server: 'docs', tool: 'search', status: 'completed', result: 'found 3 matches' } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:03.400Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'ImageView', id: 'iv1', path: '/home/dev/src/app/shot.png' } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:03.600Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'CollabAgentToolCall', id: 'sub1', tool: 'spawn_agent', status: 'completed', prompt: 'Check edge cases', result: 'All edge cases look good' } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:04.000Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'AgentMessage', id: 'm2', phase: 'final_answer', content: [{ type: 'Text', text: 'Fixed the off-by-one bug and verified all 42 tests pass.' }] } },
+      },
+      {
+        timestamp: '2026-12-05T10:00:04.100Z',
+        type: 'event_msg',
+        payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 1200, cached_input_tokens: 400, output_tokens: 180 } } },
+      },
+      { timestamp: '2026-12-05T10:00:04.200Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1' } },
+    ];
+
+    expect(codexOpensTurn(lines[2])).toBe(true);
+    expect(codexOpensTurn(lines[0])).toBe(false);
+
+    const events = parseLines(lines);
+    expect(events.every((e) => e.turnId === 'o:t1')).toBe(true);
+    expect(events[0]!.body).toMatchObject({ t: 'turn.started', turnId: 'o:t1', initiator: 'foreign' });
+
+    const items = events.filter((e) => e.body.t === 'item.completed').map((e) => (e.body as { item: ItemSummary }).item);
+    const user = items.find((i) => i.type === 'user_message')!;
+    expect(user.title).toBe('Please fix the flaky test in src/parser.ts. Here is the stack trace line 2. And line 3. [1 image]');
+    expect(user.inputSummary).toBe(longPrompt);
+    expect(user.media).toEqual([{ kind: 'image', path: '/home/dev/src/app/shot.png', source: 'user' }]);
+
+    expect(items.find((i) => i.type === 'reasoning')!.title).toBe('Inspecting src/parser.ts');
+    expect(items.find((i) => i.type === 'command')).toMatchObject({ title: 'Bash: npm test', status: 'completed', result: { preview: '42 passed' } });
+    expect(items.find((i) => i.type === 'file_change')).toMatchObject({ title: 'Edit: /home/dev/src/app/src/parser.ts', status: 'completed' });
+    expect(items.find((i) => i.type === 'mcp_tool')).toMatchObject({ title: 'docs.search', status: 'completed', result: { preview: 'found 3 matches' } });
+    expect(items.find((i) => i.itemId === 'iv1')).toMatchObject({ type: 'tool', title: 'Read: /home/dev/src/app/shot.png', media: [{ kind: 'image', path: '/home/dev/src/app/shot.png', source: 'read' }] });
+    expect(items.find((i) => i.type === 'subagent')).toMatchObject({ title: 'spawn_agent: Check edge cases', result: { preview: 'All edge cases look good' } });
+
+    const texts = events.filter((e) => e.body.t === 'text.snapshot').map((e) => e.body as { text: string; final: boolean });
+    expect(texts.at(-1)).toMatchObject({ final: true, text: 'Fixed the off-by-one bug and verified all 42 tests pass.' });
+
+    const usageEv = events.find((e) => e.body.t === 'usage')!.body as { t: string; usage: Record<string, number> };
+    expect(usageEv.usage).toEqual({ input_tokens: 1200, cached_input_tokens: 400, output_tokens: 180 });
+    const done = events.at(-1)!.body as { t: string; status: string };
+    expect(done).toMatchObject({ t: 'turn.completed', status: 'completed' });
+  });
+
+  it('handles turn_aborted, compaction, and process exit on an open turn cleanly', () => {
+    const events = parseLines([
+      { timestamp: '2026-12-05T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't2' } },
+      { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 't2', reason: 'interrupted' } },
+      { timestamp: '2026-12-05T10:00:02.000Z', type: 'compacted', payload: { message: 'compacted' } },
+      { timestamp: '2026-12-05T10:00:03.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't3' } },
+    ], (p) => p.end('process_exited'));
+
+    expect(events.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([
+      expect.objectContaining({ turnId: 'o:t2', status: 'interrupted' }),
+      expect.objectContaining({ turnId: 'o:t3', status: 'ambiguous', error: expect.objectContaining({ code: 'process_exited' }) }),
+    ]);
+    expect(events.some((e) => e.body.t === 'notice' && e.body.code === 'compacting')).toBe(true);
+  });
+});

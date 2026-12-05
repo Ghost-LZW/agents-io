@@ -1490,3 +1490,163 @@ forget is a listed host seam, and a later resume does not undo it (§2.5, §3.4)
 executor wraps it for harnesses that turn bracketed paste on (§5.3); generic pane id `w1:p1` in
 examples; decision 7 counts `pane` and `SessionInfo.observed`. Left as **(check)**: whether
 `terminal_id` survives `pane move` (§3.2 step 4, with its fallback).
+
+---
+
+## 15. Every agent in the multiplexer has a chat view (2026-12-05)
+
+> Status: design + implementation (2026-12-05). Amends §2.3, §2.5, §4.2, §4.4, §5.5, §11 and §13 so
+> that every agent a person started by hand in a terminal multiplexer can open a complete chat view
+> on demand (or automatically per machine when configured), with explicit chat availability on
+> every list entry and placement, and an opt-in owner console grant for terminal input.
+
+### 15.1 Comparison with Persona
+
+How Persona gives every multiplexer agent a chat view, compared with agents-io's observe design:
+
+| Dimension | Persona (`server/internal/node`, `transcript/`) | agents-io (`observe/`) |
+|---|---|---|
+| **What it reads** | **Claude Code**: `~/.claude/projects/<slug>/<id>.jsonl`, `sessions/<pid>.json`, `<id>/subagents/agent-*.jsonl` + `.meta.json`. **Codex**: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (continuation segments matched by `session_meta.payload.id`), `session_index.jsonl`, shared `app-server-control.sock`. **agy**: `.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` with rendered-field hashes. **Multiplexers**: `herdr`, `herdr-core` (`hc`), Orca. | **Claude Code**: `<config>/projects/<slug>/<id>.jsonl`, `sessions/<pid>.json`. **Codex**: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl` (subagents excluded by `session_meta`). **Multiplexers**: machine's `herdr` directly (`observe/herdr.ts`, OV-9), never via a display's node. Never reads credentials, key files, or process env (OV-1). |
+| **When it reads** | Continuous discovery (herdr `events.subscribe` + periodic snapshots; `sessions/<pid>.json` & rollout dir scans every 5 s / 60 s) produces metadata rows. Full transcript history is loaded **on demand** when a client opens a session page (`session.history`) and attaches a watch (`session.watch`). | Continuous metadata-only discovery on the executor (4 s scan, no titles, OV-8). Transcript bytes cross the executor link **only when adopted** — either on demand (`session.adopt` when a person opens the chat view) or on machines where the owner enabled `executors.observe.adopt`. |
+| **How it stays live** | Shared `watchPump` ticks every 250 ms over active `watches[id]` (`stat` + incremental `f.Refresh()`), pushing delta `proto.Item`s; a pending waiter polls with backoff for not-yet-written transcripts. Claude hooks over a local Unix socket (`nodeclient.SocketPath()`) and herdr `events.subscribe` push status/dialogs; Codex joins the shared app-server via `thread/resume`. | `fs.watch` + incremental `JsonlTail` polling (250 ms while a turn runs, 1 s idle) emits `SessionEvent`s into the executor's journal (`ObsCursor` per event, OV-6), streamed over the executor link into the host's `SessionLog` and fanned out to all subscribers. No hooks installed in hand-opened sessions (OV-3); herdr `agent_status` + screen reads detect `blocked` menus and running state. |
+| **Tools & folding** | Normalized into `KindToolUse` + `KindToolResult` (light copies on pages: output ≤4 KiB, full text on demand). `FoldWork` / `FoldWorkLatest` collapses runs of ≥3 work items (or ≥4 KiB) between prompt and final answer into a single `KindFold` summary; Codex `commentary` stays visible while running and folds once `final_answer` arrives. | Deterministic `item.started` / `item.completed` (`command`, `file_change`, `mcp_tool`, `web_search`, `subagent`, `tool`, `compaction`, `reasoning`) with bounded `result.preview`; `plan.updated` for task lists. Displays fold consecutive tool/work items identically to hosted sessions. |
+| **Subagents** | Claude `<id>/subagents/agent-*.jsonl` + `.meta.json` exposed as watchable sub-sessions `<parent>@<agentId>` (capped at 16 concurrent watches); Codex subagent rollouts linked by `session_id` / `parent_thread_id`, plus `SubAgentActivity` / `CollabAgentToolCall` as folded tool items; agy subagents linked by parent UUID. | Main-transcript `Agent`/`Task` (Claude) and `SubAgentActivity`/`CollabAgentToolCall` (Codex) emitted as `type: "subagent"` items with summary & result preview. Opening Claude's separate `subagents/agent-*.jsonl` files remains gated on an explicit OV-1 amendment. |
+| **Images** | Carried without raw bytes on pages and pushes: light placeholder (`mime`, `size`, `width`, `height`) or file path. `ViewedImages` collects images read by tools (`Read` on image extensions, MCP screenshots, `view_image`) by reference; bytes fetched on demand. | Never sends raw image bytes in events. Emits `ItemSummary.media[]` references (`{ kind: "image", mime?, path?, source: "user" \| "read" \| "tool", bytes? }`) on user prompts and tool results (inline base64 images reduced to `{ mime, bytes }`, `Read`/`ImageView` on image files reduced to `{ path }`). |
+| **Input to terminal** | Codex on shared app-server: `turn/start` / `turn/steer` (no typing). Terminal panes: `sendsafe` reads screen first, refuses on dialog (`dialog_open`) or unsent draft (`input_draft`), uses bracketed paste + Enter (`agent prompt` / `terminal.send`) with `client_msg_id` dedupe and `promptWatch` transcript receipt. External Claude terminals require `OwnerInput` (stamped by the hub). | `PaneInput` (`observe/input.ts`, OV-4): reads screen (`--ansi`, distinguishes dim suggestion from user draft), refuses on dialog or typed draft, checks `holds()` right before paste and Enter, verifies exact box contents before Enter, journals every step (`intent`, `pasted`, `entered`) before bytes (HX-5), confirms transcript receipt. Owner-only; modules inject as owner only when raw `ownerBy` matches `origin.by` (ID-10 amendment, §15.6). |
+
+### 15.2 Adopt on demand (`session.adopt`)
+
+Opening a hand-opened agent's chat view in a display or CLI must not require a prior `aio observe adopt`
+step, while keeping OV-8 ("content crosses the link only because someone asked", reach not push):
+
+1. **Host method & client frame** (feature `session.adopt`):
+   - Client frame: `{ type: "session.adopt", id, ref?, machine?, pane?: { mux?, server?, id }, nativeId? }`.
+   - `KernelContext.sessions.adopt(args, origin)` and `ModulePlacement.adopt(args)` expose the same
+     call to north plugins without naming any display.
+   - Lookup accepts any of:
+     - `{ ref, machine? }` (an `observed[]` entry's ref),
+     - `{ machine, pane: { mux?, server?, id } }` (a multiplexer pane directly — `server` defaults to
+       `"default"` for `herdr`), or
+     - `{ machine?, nativeId }` (a native conversation id).
+   - **Idempotent and coalesced**: adopting an already-adopted live session returns its existing
+     `sessionKey` with `alreadyAdopted: true`. Concurrent callers adopting the same terminal agent
+     share one in-flight `lanes.open` call.
+   - **Ready for first read**: on a fresh adoption, the host waits briefly (up to 2 s, resolving as
+     soon as `session.bound` arrives and the initial history burst settles) before answering
+     `{ sessionKey, machine, nativeId, alreadyAdopted, placement }`, so an immediate `subscribe` sees
+     both the full `placement` and the first page of history.
+   - **Refusals**: `invalid` (no target), `not_found` / `gone` (not listed now), `ambiguous` (matches
+     more than one machine or entry), `unbound` (process has no bound transcript yet, with `message`
+     and `detail.reason`), `away` (machine is offline), `forbidden` (caller may not read observed
+     sessions), `unsupported` (no executor module running).
+2. **History first page, then live** (amending §4.2):
+   - On first adoption (no reopen cursor), `ObserveSession.open()` imports the **first page of
+     history**: up to the last **20 turns** within a **2 MiB** byte window from the end of the
+     transcript (always at least the last 1 turn, even if larger than 2 MiB), plus the latest plan
+     before that window, and primes cross-turn state (model, permission mode) from up to 1 MiB prior.
+   - After draining that initial page, `ObserveSession` stays live via `fs.watch` + incremental
+     `JsonlTail` polling. Reopening from a journaled `ObsCursor` continues from the exact cursor with
+     no duplicates (OV-6).
+
+### 15.3 Adopt automatically (per-machine host setting, off by default)
+
+Host config under `executors.observe.adopt` (default `"ask"` — off in the repository):
+
+```jsonc
+"executors": {
+  "observe": {
+    // "ask" (default: on-demand only) | "mux" (every bound agent in a multiplexer) | "all" (every bound agent)
+    // Or per-machine map: { "local": "mux", "workstation": "all" }
+    "adopt": "ask"
+  }
+}
+```
+
+- Evaluated on the host whenever an executor connects (`hello.observed`) or pushes an `observed`
+  frame. The executor itself still sends metadata only (OV-8).
+- `"mux"` adopts every bound entry with `where.mux !== "none"`; `"all"` adopts every bound entry.
+- **Forgotten sessions stay forgotten**: if the owner ran `aio observe forget <session>`, the row's
+  `forgotten_at` prevents automatic re-adoption of that native id until explicitly adopted again.
+- Failures during background auto-adopt are logged once and do not disrupt discovery or other entries.
+
+### 15.4 Native transcript projection and per-harness capability matrix
+
+Every adopted native transcript projects into the same `SessionEvent` stream a hosted session uses:
+
+- **User prompts**: inside `agents-io`, foreign prompts remain `item.completed` with
+  `type: "user_message"` (preserving HX-4: an executor never fabricates `input.admitted`), carrying
+  the concise one-line `title` (≤200 chars) and, when the unwrapped prompt is longer or multi-line,
+  the full prompt text in `inputSummary` (capped at 24 KiB). North display plugins project foreign
+  (`o:` turn) `user_message` items to `input.admitted` so clients draw user bubbles identically to
+  hosted turns without duplicating host-dispatched pane inputs.
+- **Assistant text & reasoning**: `text.snapshot` (`final: false` for interim / commentary,
+  `final: true` for final reply) and `item.completed` with `type: "reasoning"`.
+- **Tool calls & results (folded by clients)**: `item.started` + `item.completed` (`command`,
+  `file_change`, `mcp_tool`, `web_search`, `tool`, `compaction`) with bounded `result.preview`, plus
+  `plan.updated`.
+- **Subagents**: `item.started` / `item.completed` with `type: "subagent"` (`Agent`/`Task` in Claude
+  Code; `SubAgentActivity` / `CollabAgentToolCall` in Codex).
+- **Images by reference**: optional `ItemSummary.media` (`{ kind: "image", mime?, path?, source,
+  bytes? }`) — never raw base64 bytes.
+- **Running state**: `turn.started` / `turn.completed`, `session.state`, `placement.running`, and
+  herdr `blocked` → `request.opened` (screen menu card or choiceless request).
+
+| Capability | Claude Code (`observe-claude`) | Codex (`observe-codex`) | agy (not built yet) |
+|---|---|---|---|
+| Discovery & binding | Yes: `ps` + `sessions/<pid>.json` + herdr `agent_session` + unique candidate (OV-2) | Yes: `ps` + herdr `agent_session` + `resume <id>` argv + unique rollout candidate under `<CODEX_HOME>/sessions/YYYY/MM/DD` (subagents & `agents_io` excluded) | Not built (`not_readable`, `unsupported_harness`); needs `herdr:antigravity_cli` `agent_session` (no pid registry file) |
+| User & assistant text | Yes (full prompt text + `text.snapshot` interim/final + reasoning) | Yes (`UserMessage`, `AgentMessage` commentary/final + `Reasoning`) | Not built (`.system_generated/logs/transcript.jsonl` + `transcript_full.jsonl` with in-place step status mutations) |
+| Tool calls & results | Yes (`Bash`, `Edit`/`Write`, `Read`, `Grep`, `Glob`, `WebSearch`/`WebFetch`, `mcp__*`, `TodoWrite` plan) | Yes (`CommandExecution`, `FileChange`, `McpToolCall`, `Extension` `web.search`, `ContextCompaction`) | Not built |
+| Subagents | Yes: `Agent`/`Task` calls as `type: "subagent"` items in main transcript. Separate `subagents/agent-*.jsonl` files not opened (pending OV-1 amendment). | Yes: `SubAgentActivity` & `CollabAgentToolCall` as `type: "subagent"` items. Separate child rollouts skipped as top-level sessions. | Not built |
+| Images by reference | Yes: user base64/file images (`{ mime, bytes }`) and `Read`/tool-result images (`{ path }` / `{ mime, bytes }`) | Yes: `UserMessage` `local_image`/`input_image` and `ImageView` (`{ path }` / `{ mime }`) | Not built |
+| Running state | Yes: open turn + herdr `agent_status` + registry status | Yes: open `task_started` turn + herdr `agent_status` | Via herdr `agent_status` only (no session binding) |
+| Terminal input / cards / stop | Yes in herdr panes (`PaneInput` OV-4, `PaneCards` OV-5, Esc stop); read-only elsewhere | Read-only in this increment (`input: "none"`; shared app-server `turn/start` is a later increment) | None |
+
+### 15.5 Listing and placement: `hosting: "terminal"` and `chat` availability
+
+Every observed list entry (`PlacementObserved` in `machines[].observed[]`), every session
+`Placement` (`sessions.list`, `session.subscribe`, `session.create`, `session.adopt`), and every
+`PastSession` (`sessions.past`) carries:
+
+- **`hosting`**: `"terminal"` on every `PlacementObserved` (hand-opened terminal agent), and
+  `"headless" | "pane" | "terminal"` on `Placement` (`"unknown"` allowed on non-live `PastSession`).
+- **`chat`**: `{ status: "adopted" | "adoptable" | "not_readable", reason?, message? }`:
+  - `adopted`: a host session exists and projects the conversation (`sessionKey` present).
+  - `adoptable`: bound to a readable transcript on a ready machine; calling `session.adopt` will
+    open its chat view.
+  - `not_readable`: cannot project a chat right now, with a stable `reason` and human-readable
+    `message`:
+    - `machine_away` — the machine's executor is disconnected,
+    - `starting` — explicit session id known, transcript file not written yet,
+    - `ambiguous` — multiple processes in the same directory cannot be told apart (OV-2),
+    - `duplicate_session` — another terminal already holds the same conversation id,
+    - `no_transcript` — no registry file or matching transcript found,
+    - `unsupported_harness` — harness has no transcript reader on this executor,
+    - `not_running` — earlier native session on disk (resume to open, not live-adoptable),
+    - `unbound` — other binding failure (`message` holds the binder's note).
+
+### 15.6 Owner standing through `ownerBy` (ID-10 amendment; no separate console grant)
+
+Hand-opened terminal input stays **owner-only** (`terminal_owner_only` for any non-owner). Rather
+than adding a second per-channel/per-machine "console" switch, we amend kernel invariant **ID-10**:
+
+- **Amended ID-10**: a feature module / plugin may inject as the owner (`origin.kind: "human"`,
+  `origin.principal` carrying `owner` and matching `policy.owners` when configured) **only** when:
+  1. the owner's raw module config declared `ownerBy` rules (extracted by the kernel before the
+     module's `config.resolve()` runs, so a module can never forge `ownerBy`),
+  2. the origin carries `origin.by` matching one of those `ownerBy` rules, and
+  3. `origin.by` did **not** arrive through a cross-deployment link (`by.via` or `by.user` starting
+     with `"link:"`).
+- Any request with no `origin.by`, another tenant's or user's `origin.by`, a `link:` origin, or from
+  a module without raw `ownerBy` is refused by the kernel (`lanes.input`, `lanes.command`,
+  `lanes.withdraw`, `schedules.addAs`, `schedules.removeAs`, `sessions.adopt`).
+- **What owner standing gives**: an authenticated owner request matching `ownerBy` has the owner's
+  full standing on the owner's machines — list, read, adopt, type into, answer screen cards, and
+  stop any agent in the multiplexer (hand-opened ones included), with no extra grant or per-terminal
+  consent.
+- **Safeguards unchanged**: every typed message still goes through `PaneInput` (OV-4: fresh `--ansi`
+  screen read, idle prompt + empty input box, no dialog, exact-box verification before Enter,
+  `holds()` process/terminal check, step journaled before bytes), every card answer still goes
+  through `PaneCards` (OV-5: fresh screen read matching fingerprint before every key), and the
+  daemon logs record who asked (`channelContext` / audit log).
+- **Peers and agent-to-agent requests**: unchanged — non-owner / peer callers keep the peer-only
+  listening design and cannot type into hand-opened terminals.

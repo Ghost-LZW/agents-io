@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { base32 } from '../ids.js';
-import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane } from './bind.js';
+import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
 
 /*
@@ -115,6 +115,7 @@ export function programOf(command: string): string {
 
 const WRAPPERS = /^(node|nodejs|bun|deno|tsx)(\d+)?$/;
 const CLAUDE_SCRIPT = /(^|\/)(claude|@anthropic-ai\/claude-code\/cli\.m?js)$/;
+const CODEX_SCRIPT = /(^|\/)(codex|@openai\/codex\/bin\/codex\.m?js)$/;
 /** Runtime options whose value is the next argument (`node -r x script`, `node --import tsx script`). */
 const VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--preload', '--config', '--title']);
 /** Runtime options after which there is no script (`node -e '…'`). */
@@ -132,14 +133,16 @@ function scriptOf(argv: string[]): string | undefined {
   return undefined;
 }
 
-/** `claude-code` when the process is Claude Code itself (or the node wrapper running its CLI). */
-export function harnessOf(command: string): 'claude-code' | undefined {
+/** `'claude-code'` or `'codex'` when the process is a terminal harness (never `codex app-server`). */
+export function harnessOf(command: string): ObservedKind | undefined {
   const argv = command.split(/\s+/);
   const prog = programOf(command);
   if (prog === 'claude') return 'claude-code';
+  if (prog === 'codex') return argv.includes('app-server') ? undefined : 'codex';
   if (WRAPPERS.test(prog)) {
     const s = scriptOf(argv);
     if (s && CLAUDE_SCRIPT.test(s)) return 'claude-code';
+    if (s && CODEX_SCRIPT.test(s)) return argv.includes('app-server') ? undefined : 'codex';
   }
   return undefined;
 }
@@ -215,9 +218,17 @@ export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agent
 const SESSION_FLAGS = new Set(['--resume', '-r', '--session-id']);
 const BAD_VALUE = /^-|[/*?[]/;
 
-/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms): a hint only (§3.3 rule 5). */
-export function argvSessionId(command: string): string | undefined {
+/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; or Codex `resume <id>`). */
+export function argvSessionId(command: string, kind: ObservedKind = 'claude-code'): string | undefined {
   const argv = command.split(/\s+/);
+  if (kind === 'codex') {
+    for (let i = 1; i < argv.length - 1; i++) {
+      if (argv[i] !== 'resume') continue;
+      const v = argv[i + 1];
+      return v && !BAD_VALUE.test(v) && SESSION_ID.test(v) ? v : undefined;
+    }
+    return undefined;
+  }
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
     const eq = a.indexOf('=');
@@ -256,10 +267,19 @@ export const claudeSlug = (cwd: string): string => cwd.replace(/[^A-Za-z0-9-]/g,
 
 /** `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`: those that exist, once each. */
 export function defaultClaudeConfigDirs(env: Readonly<Record<string, string | undefined>> = process.env, home = homedir()): string[] {
-  const dirs = [env.CLAUDE_CONFIG_DIR, join(home, '.claude'), join(home, '.config', 'claude')].filter((d): d is string => !!d);
+  return existingDirs([env.CLAUDE_CONFIG_DIR, join(home, '.claude'), join(home, '.config', 'claude')]);
+}
+
+/** `$CODEX_HOME`, `~/.codex`, `~/.config/codex`: those that exist, once each. */
+export function defaultCodexHomes(env: Readonly<Record<string, string | undefined>> = process.env, home = homedir()): string[] {
+  return existingDirs([env.CODEX_HOME, join(home, '.codex'), join(home, '.config', 'codex')]);
+}
+
+function existingDirs(candidates: (string | undefined)[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const d of dirs) {
+  for (const d of candidates) {
+    if (!d) continue;
     try {
       const r = realpathSync(d);
       if (!statSync(r).isDirectory() || seen.has(r)) continue;
@@ -276,8 +296,8 @@ export interface ObservedEntry {
   /** Stable while the process lives: `d_` + base32 of a hash of its owner key. */
   ref: string;
   /** The observe instance that adopts it (`open.harness`). */
-  harness: 'observe-claude';
-  kind: 'claude-code';
+  harness: 'observe-claude' | 'observe-codex';
+  kind: ObservedKind;
   nativeId?: string;
   bound: boolean;
   live: true;
@@ -308,6 +328,7 @@ export interface ObservedLocal {
 
 export interface DiscoverOptions {
   claudeConfigDirs?: readonly string[];
+  codexHomes?: readonly string[];
   /** The `ps` output (tests); default: run it. */
   ps?: () => string;
   uid?: number;
@@ -375,6 +396,7 @@ export class Discovery {
   /** The machine's herdr, unless `observe.herdr` is `off`. */
   readonly herdr: HerdrClient | undefined;
   private readonly dirs: string[];
+  private readonly codexDirs: string[];
   private readonly home: string;
   private readonly roots: string[];
   private readonly registryCache = new Map<string, { mtimeMs: number; size: number; reg: ClaudeRegistry | undefined }>();
@@ -392,6 +414,7 @@ export class Discovery {
   constructor(private readonly o: DiscoverOptions = {}) {
     this.home = o.home ?? homedir();
     this.dirs = [...(o.claudeConfigDirs ?? defaultClaudeConfigDirs(process.env, this.home))];
+    this.codexDirs = [...(o.codexHomes ?? defaultCodexHomes(process.env, this.home))];
     this.roots = (o.cwdRoots ?? ['/']).map((r) => resolve(r));
     this.herdr = o.herdr === 'off' ? undefined : new HerdrClient({ ...(o.herdrPath ? { path: o.herdrPath } : {}), ...(o.herdrExec ? { exec: o.herdrExec } : {}) });
   }
@@ -402,20 +425,26 @@ export class Discovery {
   }
 
   /**
-   * The transcript of a Claude conversation by its id alone (a session whose terminal agent exited
-   * while the executor was down: its rest is drained, §3.4): `<dir>/projects/*\/<id>.jsonl`.
+   * The transcript of a conversation by its id alone (a session whose terminal agent exited
+   * while the executor was down: its rest is drained, §3.4).
    */
-  findTranscript(nativeId: string): string | undefined {
+  findTranscript(nativeId: string, kind?: ObservedKind): string | undefined {
     if (!SESSION_ID.test(nativeId)) return undefined;
-    for (const dir of this.dirs) {
-      let names: string[] = [];
-      try {
-        names = readdirSync(join(dir, 'projects'));
-      } catch {}
-      for (const s of names) {
-        const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
-        if (f) return f;
+    if (!kind || kind === 'claude-code') {
+      for (const dir of this.dirs) {
+        let names: string[] = [];
+        try {
+          names = readdirSync(join(dir, 'projects'));
+        } catch {}
+        for (const s of names) {
+          const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
+          if (f) return f;
+        }
       }
+    }
+    if (!kind || kind === 'codex') {
+      const f = this.findCodexRollout(nativeId);
+      if (f) return f;
     }
     return undefined;
   }
@@ -459,34 +488,47 @@ export class Discovery {
       const kind = harnessOf(row.command)!;
       if (anc.parentSame) continue; // the outermost one only
       const owner = `pid:${row.pid}:${row.startSec}`;
-      const found = this.registry(row.pid, row.startSec);
+      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
       const live = found?.live === true;
       const reg = live ? found!.reg : undefined;
       const p: BindProc = { owner, kind, startSec: row.startSec };
       if (anc.agentsIo) p.agentsIo = true;
-      const hint = argvSessionId(row.command);
+      const hint = argvSessionId(row.command, kind);
       if (hint) p.argvId = hint;
       const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
       // herdr's integration saw the session in that pane: explicit, below a live registry file (§3.3 rules 1, 5).
-      const herdrId = pane?.session ? this.herdrSessionId(pane.session) : undefined;
-      if (reg) {
-        if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
-        else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
-        if (reg.cwd) {
-          p.cwd = reg.cwd;
+      const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
+      if (kind === 'claude-code') {
+        if (reg) {
+          if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
+          else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
+          if (reg.cwd) {
+            p.cwd = reg.cwd;
+            try {
+              p.cwdReal = realpathSync(reg.cwd);
+            } catch {}
+          }
+          if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
+            p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
+          }
+        } else if (herdrId) {
+          p.explicitId = herdrId;
+        } else {
+          p.note = found
+            ? "its registry file is from another process (stale): can't tell which conversation is its"
+            : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
+        }
+      } else {
+        // Codex: explicit id from herdr `agent_session` or argv `resume <id>`; cwd from herdr pane or matched rollout.
+        if (herdrId) p.explicitId = herdrId;
+        else if (hint) p.explicitId = hint;
+        if (pane?.cwd) {
+          p.cwd = pane.cwd;
           try {
-            p.cwdReal = realpathSync(reg.cwd);
+            p.cwdReal = realpathSync(pane.cwd);
           } catch {}
         }
-        if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
-          p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
-        }
-      } else if (herdrId) {
-        p.explicitId = herdrId;
-      } else {
-        p.note = found
-          ? "its registry file is from another process (stale): can't tell which conversation is its"
-          : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
+        if (!p.explicitId && !p.cwd) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its';
       }
       // An unknown cwd (no live registry file) is listed: it can't bind or be followed, and its note says why.
       if (p.cwd && !this.inRoots(p.cwd, p.cwdReal)) {
@@ -512,8 +554,8 @@ export class Discovery {
       const anc = ancestry(row, byPid);
       if (anc.parentSame) continue;
       const kind = harnessOf(row.command)!;
-      const found = this.registry(row.pid, row.startSec);
-      const ids = new Set([argvSessionId(row.command), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
+      const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
+      const ids = new Set([argvSessionId(row.command, kind), found?.live && found.reg.sessionId && SESSION_ID.test(found.reg.sessionId) ? found.reg.sessionId : undefined].filter((i): i is string => i !== undefined));
       const held: HeldBy = { owner: `pid:${row.pid}:${row.startSec}`, pid: row.pid, startSec: row.startSec, agentsIo: anc.agentsIo, where: anc.where };
       for (const id of ids) holders.set(`${kind}:${id}`, [...(holders.get(`${kind}:${id}`) ?? []), held]);
     }
@@ -532,8 +574,8 @@ export class Discovery {
       const note = b.bound ? silent : [b.note, silent].filter(Boolean).join('; ');
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
-        harness: 'observe-claude',
-        kind: 'claude-code',
+        harness: p.kind === 'codex' ? 'observe-codex' : 'observe-claude',
+        kind: p.kind,
         ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
         bound: b.bound,
         live: true,
@@ -541,7 +583,7 @@ export class Discovery {
         ...(p.cwd ? { cwd: this.short(p.cwd) } : {}),
         where: m.where,
         state,
-        input: this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
+        input: p.kind === 'claude-code' && this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
@@ -553,7 +595,7 @@ export class Discovery {
   }
 
   /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */
-  private herdrSessionId(s: { kind: 'id' | 'path'; value: string }): string | undefined {
+  private herdrSessionId(s: { kind: 'id' | 'path'; value: string }, kind: ObservedKind = 'claude-code'): string | undefined {
     if (s.kind === 'id') return SESSION_ID.test(s.value) ? s.value : undefined;
     let real: string;
     try {
@@ -561,9 +603,82 @@ export class Discovery {
     } catch {
       return undefined;
     }
-    if (!real.endsWith('.jsonl') || !this.dirs.some((d) => real.startsWith(join(d, 'projects') + sep))) return undefined;
+    if (!real.endsWith('.jsonl')) return undefined;
+    if (kind === 'codex') {
+      if (!this.codexDirs.some((d) => real.startsWith(join(d, 'sessions') + sep))) return undefined;
+      const meta = codexRolloutMeta(real);
+      return meta?.id && !meta.subagent && SESSION_ID.test(meta.id) ? meta.id : undefined;
+    }
+    if (!this.dirs.some((d) => real.startsWith(join(d, 'projects') + sep))) return undefined;
     const id = basename(real).slice(0, -'.jsonl'.length);
     return SESSION_ID.test(id) ? id : undefined;
+  }
+
+  /** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
+  private findCodexRollout(id: string): string | undefined {
+    let best: { path: string; mtimeMs: number } | undefined;
+    for (const f of this.walkCodexRollouts(false)) {
+      // Fast filter: filename usually contains the thread id; fall back to session_meta check on match.
+      if (!basename(f.path).includes(id)) continue;
+      const meta = codexRolloutMeta(f.path);
+      if (meta?.id === id && !meta.subagent) {
+        if (!best || f.mtimeMs > best.mtimeMs) best = { path: f.path, mtimeMs: f.mtimeMs };
+      }
+    }
+    return best?.path;
+  }
+
+  /** Walk `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl`; when `recentOnly`, keep only files modified within 14 days. */
+  private walkCodexRollouts(recentOnly: boolean): { path: string; mtimeMs: number; birthMs: number }[] {
+    const out: { path: string; mtimeMs: number; birthMs: number }[] = [];
+    const cutoffMs = recentOnly ? (this.o.now ?? Date.now)() - 14 * 24 * 3600 * 1000 : 0;
+    for (const home of this.codexDirs) {
+      const root = join(home, 'sessions');
+      let years: string[] = [];
+      try {
+        years = readdirSync(root);
+      } catch {
+        continue;
+      }
+      for (const y of years) {
+        if (!/^\d{4}$/.test(y)) continue;
+        let months: string[] = [];
+        try {
+          months = readdirSync(join(root, y));
+        } catch {
+          continue;
+        }
+        for (const mo of months) {
+          if (!/^\d{2}$/.test(mo)) continue;
+          let days: string[] = [];
+          try {
+            days = readdirSync(join(root, y, mo));
+          } catch {
+            continue;
+          }
+          for (const d of days) {
+            if (!/^\d{2}$/.test(d)) continue;
+            const folder = join(root, y, mo, d);
+            let names: string[] = [];
+            try {
+              names = readdirSync(folder);
+            } catch {
+              continue;
+            }
+            for (const n of names) {
+              if (!n.startsWith('rollout-') || !n.endsWith('.jsonl')) continue;
+              const p = join(folder, n);
+              try {
+                const st = statSync(p);
+                if (!st.isFile() || (recentOnly && st.mtimeMs < cutoffMs)) continue;
+                out.push({ path: realpathSync(p), mtimeMs: st.mtimeMs, birthMs: st.birthtimeMs || st.mtimeMs });
+              } catch {}
+            }
+          }
+        }
+      }
+    }
+    return out;
   }
 
   private inRoots(cwd: string, real: string | undefined): boolean {
@@ -636,6 +751,7 @@ export class Discovery {
     return {
       find: (p, id) => {
         if (!SESSION_ID.test(id)) return undefined;
+        if (p.kind === 'codex') return this.findCodexRollout(id);
         for (const dir of dirsFor(p)) {
           const projects = join(dir, 'projects');
           const slugs = [...new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c).map(claudeSlug))];
@@ -657,6 +773,31 @@ export class Discovery {
       exists: (path) => existsSync(path),
       candidates: (p) => {
         const out: BindCandidate[] = [];
+        if (p.kind === 'codex') {
+          const cwds = new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c));
+          if (!cwds.size) return out;
+          for (const f of this.walkCodexRollouts(true)) {
+            if (f.mtimeMs / 1000 <= p.startSec || f.birthMs / 1000 < p.startSec - 5) continue;
+            const meta = codexRolloutMeta(f.path);
+            if (!meta || !meta.id || meta.subagent) continue;
+            let metaCwdReal: string | undefined;
+            if (meta.cwd) {
+              try {
+                metaCwdReal = realpathSync(meta.cwd);
+              } catch {}
+            }
+            if (!(meta.cwd && cwds.has(meta.cwd)) && !(metaCwdReal && cwds.has(metaCwdReal))) continue;
+            out.push({
+              path: f.path,
+              nativeId: meta.id,
+              birthSec: f.birthMs / 1000,
+              mtimeSec: f.mtimeMs / 1000,
+              ...(meta.notOurs ? { notOurs: true } : {}),
+              ...(meta.empty ? { empty: true } : {}),
+            });
+          }
+          return out;
+        }
         for (const dir of dirsFor(p)) {
           for (const s of new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c).map(claudeSlug))) {
             const folder = join(dir, 'projects', s);
@@ -730,6 +871,49 @@ function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?:
     if (v.type === 'user' || v.type === 'assistant') empty = false;
   }
   return { ...(empty ? { empty } : {}), ...(sidechain ? { sidechain } : {}), ...(notOurs ? { notOurs } : {}) };
+}
+
+/** First lines of a Codex rollout: `session_meta` id, cwd, subagent flag, originator, and whether any event exists. */
+function codexRolloutMeta(path: string): { id?: string; cwd?: string; subagent?: boolean; notOurs?: boolean; empty?: boolean } | undefined {
+  let text: string;
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(HEADER_BYTES);
+      const n = readSync(fd, buf, 0, HEADER_BYTES, 0);
+      text = buf.subarray(0, n).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  const lines = text.split('\n').filter(Boolean);
+  if (!lines.length) return undefined;
+  let first: Record<string, any>;
+  try {
+    first = JSON.parse(lines[0]!);
+  } catch {
+    return undefined;
+  }
+  if (first.type !== 'session_meta' || !first.payload || typeof first.payload !== 'object') return undefined;
+  const p = first.payload as Record<string, any>;
+  const id = typeof p.id === 'string' ? p.id : undefined;
+  const cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
+  const subagent = p.thread_source === 'subagent' || (typeof p.source === 'object' && p.source !== null && 'subagent' in p.source);
+  const notOurs = p.originator === 'agents_io';
+  // A header-only rollout with no turns/messages yet is empty (not claimed by guessing).
+  let empty = true;
+  for (const raw of lines.slice(1, HEADER_LINES)) {
+    try {
+      const v = JSON.parse(raw) as Record<string, any>;
+      if (v.type === 'event_msg' && (v.payload?.type === 'task_started' || v.payload?.type === 'item_completed')) {
+        empty = false;
+        break;
+      }
+    } catch {}
+  }
+  return { ...(id ? { id } : {}), ...(cwd ? { cwd } : {}), ...(subagent ? { subagent } : {}), ...(notOurs ? { notOurs } : {}), ...(empty ? { empty } : {}) };
 }
 
 export type { Binding };

@@ -209,6 +209,32 @@ export const OriginKind = Type.Union([
   Type.Literal('peer'),
 ]);
 
+/** One `ownerBy` matcher configured by the owner on a north module (ID-10 amendment). */
+export const OwnerByRule = Type.Object(
+  {
+    tenant: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    user: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  },
+  { additionalProperties: false },
+);
+export type OwnerByRule = Static<typeof OwnerByRule>;
+
+/**
+ * Authenticated request identity relayed by an upstream hub (ID-10 amendment): checked by the
+ * kernel against a module's configured `ownerBy` rules; a request with `via` or `user` starting
+ * with `link:` never has owner standing.
+ */
+export const RequestBy = Type.Object(
+  {
+    tenant: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    user: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    workspace: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    via: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  },
+  { additionalProperties: true },
+);
+export type RequestBy = Static<typeof RequestBy>;
+
 /** Stamped by the gateway after `Policy.identify`. Clients cannot set it. */
 export const Origin = Type.Object({
   kind: OriginKind,
@@ -218,6 +244,8 @@ export const Origin = Type.Object({
   evidence: OriginEvidence,
   /** Accepted declared identity (only when policy trusts the sending account). */
   declared: Type.Optional(Type.String()),
+  /** Authenticated upstream request identity checked against a module's configured `ownerBy` (ID-10). */
+  by: Type.Optional(RequestBy),
   /** Message produced by this deployment's own agents, echoed back by the channel. */
   self: Type.Optional(Type.Boolean()),
   /** routeKey of where it came from. */

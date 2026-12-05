@@ -1029,6 +1029,7 @@ export const FEATURES = [
   'session.close',
   'sessions.where',
   'session.running',
+  'session.adopt',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */
