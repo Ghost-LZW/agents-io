@@ -804,11 +804,12 @@ export type ExecRes = Static<typeof ExecRes>;
  * `place.check` with `pane: true` (docs/design/session-placement §5.3). `models`: it answers
  * `models.list` and `place.check` with `namedModel` / `bid`, and takes `namedModel` on `open` and
  * `startTurn` (§2.3; listed whether or not a resolver is configured there). `respond`: it takes the
- * `respond` command (observe-only §6, increment 5: a menu card of a pane answered from a client). A
- * host never sends what a feature carries to an executor that does not list it; an older host never
- * sends it at all.
+ * `respond` command (observe-only §6, increment 5: a menu card of a pane answered from a client).
+ * `past`: it answers `past.list` (docs/design/session-placement §4.5 step 2: this machine's own
+ * earlier harness sessions, for a host's `sessions.past`). A host never sends what a feature
+ * carries to an executor that does not list it; an older host never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -822,10 +823,21 @@ export const EXEC_HOST_FEATURES = { respond: 'respond' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
- * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`).
+ * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
+ * `past.list`.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
+
+/**
+ * Feature `past` (docs/design/session-placement §4.5 step 2; INVARIANTS PL-10, OV-8): what one
+ * `past.list` answers at most (`limit` 1 to `maxLimit`); how long a title it gives (cut with `…`:
+ * a listing line); a `cwd` longer than `cwdChars` left out, a session whose native id is longer
+ * than `idChars` not listed, a `failed` message cut to `messageChars` (the host takes no more); and
+ * `answerBytes`, the most one answer's JSON takes (a page ends early there, its `next` after the
+ * last entry given), so one answer stays far below `EXEC_LIMITS.maxFrame`.
+ */
+export const EXEC_PAST_LIMITS = { maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024 } as const;
 
 /** A query's deadline on the host (it is unbound and read only: nothing waits on it but the asker). */
 export const EXEC_QUERY_DEADLINE_MS = 10_000;
@@ -840,7 +852,10 @@ export const EXEC_QUERY_DEADLINE_MS = 10_000;
  * that lists `pane`. Feature `models`: `place.check` with `namedModel` also resolves that name
  * here as an `open` would (the target is then of the name's harness kind unless named), and with
  * `bid` says whether that binding needs a new process for it; `models.list` `{}` lists this
- * machine's resolver's names.
+ * machine's resolver's names. Feature `past`: `past.list` `{ cwd?, under?, kind?, before?: {
+ * lastAt, id }, limit }` lists this machine's own earlier harness sessions (`cwd` a directory of
+ * this machine, `~` its home; `before.id` `<kind>:<native id>`, or `""` for every session at that
+ * `lastAt`), sent only for a reader allowed them (an owner or a host: OV-8).
  */
 export const ExecQuery = Type.Object({
   t: Type.Literal('q'),
@@ -869,7 +884,16 @@ export type ExecQueryError = Static<typeof ExecQueryError>;
  * `model_source_invalid` (`detail.field`, `.arg`). `models.list`'s value: `{ source: { state:
  * "ok" | "failed" | "none", message?, stderr? }, models: [{ name, harness, ready, why?,
  * description?, profile?, model?, effort? }] }` (`none`: no resolver configured here; `stderr`: the
- * failed resolver's last line, redacted).
+ * failed resolver's last line, redacted). `past.list`'s value (feature `past`): `{ sessions: [{
+ * nativeId, kind, cwd?, title?, titleSource?, createdAt?, lastAt, bytes? }], next?: { lastAt, id
+ * }, failed?: [{ harness, message }] }`: newest first (`lastAt` descending, then `<kind>:<native
+ * id>` ascending), at most `limit`; `next` (absent: no more) is the `before` of the next page;
+ * each listed file's metadata and title line only (its first and last 64 KiB at most, never a
+ * transcript's body), `cwd` and a `failed` message with this machine's home shortened to `~`,
+ * every field and the whole answer within `EXEC_PAST_LIMITS`; a native session one of this host's
+ * bindings holds is left out (the host lists it as hosted). Never journaled; the host writes none
+ * of it to its log or index (OV-8). Refusals: `invalid_args` (`detail.field`), `cwd_refused`
+ * (`detail.reason: "not_absolute"`).
  */
 export const ExecQueryResult = Type.Object({
   t: Type.Literal('qr'),

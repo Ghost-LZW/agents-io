@@ -1,5 +1,5 @@
 import type { KernelContext, KernelRunConfigChange, KernelSessionRun, ModuleCommandCall, ModuleCommandDef, ModuleCommandHandler, ModuleManifest, RunConfigApplies, SessionsPastQuery } from '@agents-io/protocol';
-import { FIXED_SESSION, modelLines, pastPartialLine, pastWhen } from '@agents-io/kernel';
+import { FIXED_SESSION, modelLines, pastPartialLine, pastState, pastWhen } from '@agents-io/kernel';
 import { OWNER_LABEL } from '@agents-io/session';
 
 /*
@@ -161,7 +161,7 @@ async function pastList(k: KernelContext, c: ModuleCommandCall) {
   const now = Date.now();
   const lines = r.value.sessions.map((e, i) => {
     const where = `${e.machine}${e.cwd ? ` ${e.cwd}` : ''}`;
-    const what = e.hosted ? `${e.hosted.agent ? `${e.hosted.agent}, ` : ''}${e.hosted.state}` : 'not hosted';
+    const what = e.hosted ? `${e.hosted.agent ? `${e.hosted.agent}, ` : ''}${e.hosted.state}` : pastState(e);
     return `${i + 1}. ${pastWhen(e.lastAt, now)} · ${e.title ?? '(no title)'} · ${where} · ${e.kind ?? '?'} (${what})`;
   });
   const flags = c.args.replace(/\s*--before\s+\S+/, '').trim();

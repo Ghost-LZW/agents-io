@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { SessionsPastAnswer, errors, type HarnessAdapter, type SessionEvent, type KernelContext, type ModuleManifest, type Origin, type PastSession } from '@agents-io/protocol';
+import { SessionsPastAnswer, errors, type HarnessAdapter, type SessionEvent, type KernelContext, type ModuleManifest, type NativePast, type Origin, type PastSession } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
-import { FEATURES, ModuleRegistry, shortenHome } from '@agents-io/kernel';
+import { FEATURES, ModuleRegistry, PAST_REMOTE_BUDGET, shortenHome } from '@agents-io/kernel';
 import { claudePastSessions, claudeProjectSlug } from '@agents-io/harness-claude-code';
 import { codexPastSessions } from '@agents-io/harness-codex';
 import { builtinModules } from '../src/bundle.js';
@@ -237,7 +237,7 @@ describe('sessions.past', () => {
     expect(await bc.sessionsPast()).toMatchObject({ sessions: [{ hosted: { sessionKey: 's' } }], partial: [{ machine: 'local', reason: 'failed', message: 'cc: EACCES: permission denied' }] });
   });
 
-  it('another machine\'s own sessions are not listed yet: partial not_yet, never guessed; its hosted sessions are; the agent filter asks only the agent\'s machine #PL-10', async () => {
+  it('another machine whose executor does not list its own sessions (no feature past): partial not_yet, never guessed; its hosted sessions are; the agent filter asks only the agent\'s machine #PL-10', async () => {
     const machines: ModuleManifest<undefined> = {
       id: 'box',
       kind: 'feature',
@@ -257,6 +257,157 @@ describe('sessions.past', () => {
     expect(local).toEqual({ sessions: [expect.objectContaining({ nativeId: 'n1' })] });
     // The agent runs here: only this machine's are asked, no partial.
     expect((await c.sessionsPast({ agent: 'coder' })).partial).toBeUndefined();
+  });
+
+  it('another machine\'s own sessions over the executor link (past.list): titles merged in the one cursor, paged, the directory and kind passed as sent; live from its observed list; an executor without the feature not_yet, one away away; a failing one failed; a caller not allowed them gets not_allowed and no executor is asked #PL-10 #OV-8', async () => {
+    const at = Date.now() - 600_000;
+    // box-a's own sessions, as its executor answers past.list (newest first, `<kind>:<id>` ascending).
+    const remote: NativePast[] = [
+      { nativeId: 'r1', kind: 'claude-code', cwd: '~/src/app', title: 'Remote one', titleSource: 'native', lastAt: at + 5_000 },
+      { nativeId: 'r2', kind: 'claude-code', cwd: '~/src/app', title: 'Remote live', titleSource: 'first_message', lastAt: at + 3_000 },
+      { nativeId: 'r3', kind: 'codex', cwd: '~/src/other', title: 'Remote codex', titleSource: 'native', lastAt: at + 1_000 },
+    ];
+    const asked: { machine: string; op: string; args: Record<string, unknown> }[] = [];
+    let fail: Error | undefined;
+    const pos = (n: NativePast) => ({ lastAt: n.lastAt, id: `${n.kind}:${n.nativeId}` });
+    const afterPos = (a: { lastAt: number; id: string }, b: { lastAt: number; id: string }) => a.lastAt < b.lastAt || (a.lastAt === b.lastAt && a.id > b.id);
+    const observed = (ref: string, nativeId: string, pane?: string) => ({ ref, kind: 'claude-code', startedAt: 1, where: { mux: pane ? 'herdr' : 'none' }, ...(pane ? { pane: { mux: 'herdr', server: 'default', id: pane } } : {}), nativeId, state: 'idle', input: 'none', bound: true });
+    const box: ModuleManifest<undefined> = {
+      id: 'box',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [
+            { name: 'box-a', self: false, state: 'ready', kinds: ['claude-code', 'codex'], defaultCwd: '~', features: ['query', 'past'], instances: [], observed: [observed('d_live', 'r2', 'w1:p1')] },
+            { name: 'box-b', self: false, state: 'ready', kinds: ['claude-code'], features: ['query', 'models'], instances: [], observed: [] },
+            { name: 'box-c', self: false, state: 'away', kinds: ['claude-code'], features: ['query', 'past'], instances: [], observed: [] },
+          ],
+          query: async (machine: string, op: string, args: Record<string, unknown>) => {
+            asked.push({ machine, op, args });
+            if (fail) throw fail;
+            const b = args.before as { lastAt: number; id: string } | undefined;
+            const want = remote.filter((n) => (!b || afterPos(pos(n), b)) && (args.kind === undefined || n.kind === args.kind) && (args.cwd === undefined || n.cwd === args.cwd));
+            const page = want.slice(0, args.limit as number);
+            return { sessions: page, ...(want.length > page.length ? { next: pos(page.at(-1)!) } : {}) };
+          },
+        },
+      }),
+    };
+    const cl = claudeDir();
+    const dir = mkdtempSync(join(tmpdir(), 'aio-past-'));
+    const w = await daemon({ dir, raw: raw(), script, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box]), declares: { pastSessions: (q: Parameters<typeof claudePastSessions>[1]) => claudePastSessions(cl.dir, q) } as never });
+    cl.put(join(dir, 'work'), 'n1', 'Here', at + 4_000);
+    cl.put(join(dir, 'work'), 'n2', 'Here too', at + 2_000);
+    const c = await w.client();
+    const all = await c.sessionsPast();
+    expect(errors(SessionsPastAnswer, all)).toEqual([]);
+    expect(all.sessions.map((s) => `${s.machine}:${s.nativeId}`)).toEqual(['box-a:r1', 'local:n1', 'box-a:r2', 'local:n2', 'box-a:r3']);
+    expect(all.sessions[0]).toEqual({ native: {}, machine: 'box-a', cwd: '~/src/app', kind: 'claude-code', nativeId: 'r1', title: 'Remote one', titleSource: 'native', lastAt: at + 5_000 });
+    // live: a terminal process box-a observes holds r2.
+    expect(all.sessions[2]!.native).toEqual({ live: { ref: 'd_live', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } } });
+    expect(all.partial).toEqual([
+      { machine: 'box-b', reason: 'not_yet', message: expect.stringContaining('older') },
+      { machine: 'box-c', reason: 'away', message: expect.stringContaining('away') },
+    ]);
+    expect(asked.every((a) => a.machine === 'box-a' && a.op === 'past.list')).toBe(true);
+    // Paged: page after page equals one big page.
+    const paged: string[] = [];
+    let before: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await c.sessionsPast({ limit: 2, ...(before ? { before } : {}) });
+      paged.push(...page.sessions.map((s) => `${s.machine}:${s.nativeId}`));
+      if (!page.next) break;
+      before = page.next;
+    }
+    expect(paged).toEqual(['box-a:r1', 'local:n1', 'box-a:r2', 'local:n2', 'box-a:r3']);
+    // The directory and kind as sent (box-a's `~`), only box-a asked.
+    asked.length = 0;
+    const there = await c.sessionsPast({ machine: 'box-a', cwd: '~/src/app', kind: 'claude-code' });
+    expect(there.sessions.map((s) => s.nativeId)).toEqual(['r1', 'r2']);
+    expect(there.partial).toBeUndefined();
+    expect(asked.map((a) => a.args)).toEqual([{ cwd: '~/src/app', under: false, kind: 'claude-code', limit: 30 }]);
+    expect((await c.sessionsPast({ machine: 'box-b' })).partial).toEqual([{ machine: 'box-b', reason: 'not_yet', message: expect.any(String) }]);
+    // Its executor went away while asked; another error is said as failed.
+    fail = Object.assign(new Error('the machine is not connected'), { code: 'machine_away' });
+    expect(await c.sessionsPast({ machine: 'box-a' })).toEqual({ sessions: [], partial: [{ machine: 'box-a', reason: 'away', message: expect.any(String) }] });
+    fail = Object.assign(new Error('no answer within 10000 ms'), { code: 'timeout' });
+    expect(await c.sessionsPast({ machine: 'box-a' })).toEqual({ sessions: [], partial: [{ machine: 'box-a', reason: 'failed', message: expect.stringContaining('no answer') }] });
+    fail = undefined;
+    // A display's plugin as its own principal: not_allowed everywhere, and no executor is asked (OV-8).
+    let k!: KernelContext;
+    const probe: ModuleManifest<undefined> = { id: 'probe', kind: 'feature', setup: (ctx) => ((k = ctx), {}) };
+    const w2 = await daemon({ dir: mkdtempSync(join(tmpdir(), 'aio-past-')), raw: raw(), script, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box, probe]) });
+    asked.length = 0;
+    const plugin = await k.sessions.past({}, DISPLAY);
+    expect(plugin).toEqual({
+      ok: true,
+      value: {
+        sessions: [],
+        partial: [
+          { machine: 'local', reason: 'not_allowed', message: expect.any(String) },
+          { machine: 'box-a', reason: 'not_allowed', message: expect.any(String) },
+          { machine: 'box-b', reason: 'not_allowed', message: expect.any(String) },
+          { machine: 'box-c', reason: 'not_allowed', message: expect.any(String) },
+        ],
+      },
+    });
+    expect(asked).toEqual([]);
+    expect(JSON.stringify(plugin)).not.toMatch(/Remote/);
+    // The owner's call through the same seam does ask; nothing of the titles lands in the log or the index.
+    expect(await k.sessions.past({ machine: 'box-a' }, OWNER)).toMatchObject({ ok: true, value: { sessions: [{ title: 'Remote one' }, { title: 'Remote live' }, { title: 'Remote codex' }] } });
+    expect(asked.length).toBeGreaterThan(0);
+    expect(JSON.stringify(w2.gw.hub.log.sessions().flatMap((key: string) => w2.gw.hub.log.read(key, 0)))).not.toMatch(/Remote/);
+    expect(JSON.stringify(w2.gw.sessions())).not.toMatch(/Remote/);
+  });
+
+  it('a hosted session\'s native ids are left out on every machine (one that moved from it too); an agent whose directory there is not known lists none of that machine (failed); an executor that only gives empty pages is asked a bounded number of times (failed) #PL-10', async () => {
+    const at = Date.now() - 600_000;
+    const remote: NativePast[] = [
+      { nativeId: 'r1', kind: 'claude-code', cwd: '~/a', title: 'Ran here, then moved', lastAt: at + 3_000 },
+      { nativeId: 'r2', kind: 'claude-code', cwd: '~/a', title: 'Never hosted', lastAt: at + 2_000 },
+    ];
+    const asked: string[] = [];
+    let empties = 0;
+    const box: ModuleManifest<undefined> = {
+      id: 'box',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: () => [
+            { name: 'box-a', self: false, state: 'ready', kinds: ['claude-code'], features: ['query', 'past'], instances: [], observed: [] },
+            { name: 'box-b', self: false, state: 'ready', kinds: ['claude-code'], features: ['query', 'past'], instances: [], observed: [] },
+          ],
+          query: async (machine: string) => {
+            asked.push(machine);
+            // box-b: never anything, always more.
+            if (machine === 'box-b') return { sessions: [], next: { lastAt: at, id: `claude-code:e${String(++empties).padStart(6, '0')}` } };
+            return { sessions: remote };
+          },
+        },
+      }),
+    };
+    const dir = mkdtempSync(join(tmpdir(), 'aio-past-'));
+    // The agent's harness runs on box-a, its directory there not known (nor box-a's default).
+    const w = await daemon({ dir, raw: raw(), script, moduleRegistry: new ModuleRegistry([...builtinModules.modules, box]), declares: { placeOf: () => ({ machine: 'box-a', kind: 'claude-code' }) } as never });
+    const ev = (key: string, ts: number, body: SessionEvent['body']) => w.gw.hub.append(key, { ts, level: 'detail', audience: 'status', durability: 'durable', body });
+    // A session that ran on box-a (bound to its r1), then moved to box-b.
+    ev('moved', at, { t: 'session.placed', agent: 'coder', machine: 'box-b', kind: 'claude-code', instance: 'cc' });
+    ev('moved', at + 1, { t: 'session.bound', nativeId: 'm_boxa/r1' });
+    const c = await w.client();
+    const all = await c.sessionsPast({ machine: 'box-a' });
+    // r1 is the hosted one's only (listed as hosted: it would open on box-a now, as this harness places it).
+    expect(all.sessions.map((x) => x.hosted?.sessionKey ?? x.nativeId)).toEqual(['r2', 'moved']);
+    expect(JSON.stringify(all)).not.toContain('Ran here');
+    const both = await c.sessionsPast();
+    expect(both.sessions.map((x) => x.hosted?.sessionKey ?? `${x.machine}:${x.nativeId}`)).toEqual(['box-a:r2', 'moved']);
+    expect(both.partial).toEqual([{ machine: 'box-b', reason: 'failed', message: expect.stringContaining('times for one page') }]);
+    expect(asked.filter((m) => m === 'box-b')).toHaveLength(PAST_REMOTE_BUDGET.asks);
+    // The agent's machine, with no directory known: not all of it, said.
+    asked.length = 0;
+    const agent = await c.sessionsPast({ agent: 'coder' });
+    expect(agent.partial).toEqual([{ machine: 'box-a', reason: 'failed', message: expect.stringContaining('directory there is not known') }]);
+    expect(asked).toEqual([]);
+    expect(agent.sessions.every((x) => x.hosted)).toBe(true);
   });
 
   it('aio sessions --past prints one line each and how to page on; --json the answer as is; a refused value exits 65 #PL-10', async () => {

@@ -267,7 +267,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -479,7 +479,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
     const hello = t.host.link.frames.find((f) => f.t === 'hello');
-    expect(hello.exec.features).toEqual(['query', 'models', 'respond']);
+    expect(hello.exec.features).toEqual(['query', 'models', 'respond', 'past']);
     expect(await t.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'executor_too_old' } } });
     expect(t.logs.join('\n')).toContain('panes are off');
     expect(t.herdr.tabs).toEqual([]);

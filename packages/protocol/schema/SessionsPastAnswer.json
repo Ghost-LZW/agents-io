@@ -38,7 +38,39 @@
           "native": {
             "additionalProperties": true,
             "type": "object",
-            "properties": {}
+            "properties": {
+              "live": {
+                "additionalProperties": true,
+                "type": "object",
+                "required": [
+                  "ref"
+                ],
+                "properties": {
+                  "ref": {
+                    "type": "string"
+                  },
+                  "pane": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "required": [
+                      "mux",
+                      "id"
+                    ],
+                    "properties": {
+                      "mux": {
+                        "type": "string"
+                      },
+                      "server": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "machine": {
             "type": "string"

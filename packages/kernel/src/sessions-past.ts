@@ -75,10 +75,19 @@ export interface PastSource {
 export const PAST_EMPTY_FILLS_MAX = 10_000;
 
 /**
+ * Another machine's source (step 2, its executor's `past.list`) in one `sessions.past` call: asked
+ * at most `asks` times, and not again once `ms` has passed since the call began (each ask waits at
+ * most the executor link's query deadline); past either it fails (`partial` `failed`), so a slow or
+ * broken executor cannot hold a page for long.
+ */
+export const PAST_REMOTE_BUDGET = { asks: 16, ms: 15_000 } as const;
+
+/**
  * One page: the sources merged in the listing's order, at most `limit`. `more`: a source may have
  * more (the page's last position is then the next page's cursor). A source is done only when it
  * says so: one that gives nothing (all filtered out) is asked again. A source that fails is left out
- * from there on (`failed`, with its error).
+ * from there on (`failed`, with its error). Sources with nothing buffered are filled side by side
+ * (another machine's answer does not wait for the one before it).
  */
 export async function mergePast(sources: PastSource[], limit: number, failed?: (i: number, e: Error) => void): Promise<{ items: PastItem[]; more: boolean }> {
   const st = sources.map((s) => ({ s, buf: [] as PastItem[], done: false }));
@@ -102,7 +111,7 @@ export async function mergePast(sources: PastSource[], limit: number, failed?: (
     }
   };
   while (out.length < limit) {
-    for (let i = 0; i < st.length; i++) await refill(i);
+    await Promise.all(st.map((_, i) => refill(i)));
     let best = -1;
     for (let i = 0; i < st.length; i++) {
       const h = st[i]!.buf[0];
@@ -148,9 +157,16 @@ export function pastWhen(ts: number, now: number = Date.now()): string {
   return day(d);
 }
 
-/** What an entry is, as a listing says it: `idle (hosted s:coder:k3q…)` (`, archived` when put away, feature `session.archive`), or `not hosted`. */
+/**
+ * What an entry is, as a listing says it: `idle (hosted s:coder:k3q…)` (`, archived` when put away,
+ * feature `session.archive`), or `not hosted`, with `, live in herdr w1:p1` (or `, live d_…`: its
+ * observed ref) while a terminal process holds it.
+ */
 export function pastState(e: PastSession): string {
-  return e.hosted ? `${e.hosted.state} (hosted ${e.hosted.sessionKey}${e.archived ? ', archived' : ''})` : 'not hosted';
+  if (e.hosted) return `${e.hosted.state} (hosted ${e.hosted.sessionKey}${e.archived ? ', archived' : ''})`;
+  const live = e.native?.live;
+  if (!live) return 'not hosted';
+  return `not hosted, live ${live.pane ? `in ${live.pane.mux} ${live.pane.id}` : live.ref}`;
 }
 
 /** A partial machine as a listing says it. */

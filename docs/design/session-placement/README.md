@@ -5,8 +5,9 @@
 > is built: see the as-built notes under §2.6. Steps 1a and 1b of §5 (a pane, read only, from the
 > CLI; placement, the default, chat and `local`) are built: see the as-built notes under §5.6.
 > Increment 5 (§7 item 5, run config) is built, the remote reopen for catalog names with the host
-> half of §2.6 step 2: see the as-built notes under §3.5. Step 1 of §4.5 (listing earlier sessions,
-> hosted and this machine's own) is built: see the as-built notes under §4.5. §2.6 step 2 (the
+> half of §2.6 step 2: see the as-built notes under §3.5. Steps 1 and 2 of §4.5 (listing earlier
+> sessions, hosted and this machine's own; another machine's over the executor link, `live`, the
+> OV-8 amendment as decided) are built: see the as-built notes under §4.5. §2.6 step 2 (the
 > resolver) is built, both halves (an executor's, then the host's: the daemon's own `models`
 > section, catalog names in listing, create, run config and turns), except
 > `ModuleManifest.models`: see the as-built notes under §2.6. The rest is not implemented. Written against
@@ -1441,10 +1442,12 @@ PL-4), local reopen included, with these differences:
 - **Titles**: the harness's own title when it wrote one (`titleSource: "native"`), else the first
   line of the first user message, 80 characters (`"first_message"`); hosted: the topic's or session's
   title (`"topic"` / `"session"`), else the first input's first line. Titles are content: this amends
-  **OV-8** (proposed; owner to confirm, §9): the pushed `observed` list still carries no titles; a
+  **OV-8** (decided by the owner 2026-12-05, §9): the pushed `observed` list still carries no titles; a
   title, or a page of a transcript, crosses the link only in a `qr` answer to a `past.list` or
-  `past.read` the host sent for an owner, host or console reader, and is never written to the log or
-  the index for a session that is not hosted.
+  `past.read` the host sent for an owner, host or console reader (or a display plugin's request the
+  owner's identity covers: the caller must already be allowed native sessions by `sessions.past`'s
+  own rule), and is never written to the host's log, index or journal for a session that is not
+  hosted.
 - `live`: the entry's native id is held by a terminal process the machine observes (its `ref` and
   pane, `ObservePane` shape), so a display can offer Follow instead of Resume.
 - `agent` filter: the agent's hosted sessions, plus native sessions of its harness kind in its cwd on
@@ -1621,7 +1624,7 @@ these differences and the choices the design left open:
   appended to and never replaced: Claude Code may bind a session to a new native id mid-way), with
   `natives_json` and the observed one, bare, or with an executor's `<machine id>/` prefix taken off
   when that session was placed on `local` (`session.placed`'s machine, else its placement), is
-  left out of the native part.
+  left out of the native part (step 2: with the prefix taken off, on every machine).
 - **A hosted entry's filters**: `cwd` and `kind` match the place it is listed with (where it would
   open now) or what `session.placed` said (where it ran): its native session is left out as
   hosted, so it is found by either directory after an agent's directory changes.
@@ -1650,6 +1653,60 @@ these differences and the choices the design left open:
   ten a page, `Earlier: /past … --before c_…` instead of an "Earlier" button (a command's reply is
   text only); no Resume or View buttons (step 3). An owner in a one-to-one (`dm`) conversation
   only; elsewhere, or for anyone else, one line saying where it works.
+
+**As built (step 2, 2026-12-05).** Another machine's own sessions over the executor link, `live`,
+and the OV-8 amendment as decided (docs/HOSTS.md §4.23 "另一台机器", §4.14; INVARIANTS PL-10, OV-8):
+
+- **Executor feature `past`, query op `past.list`** (`EXEC_FEATURES.past`, `EXEC_QUERY_OPS`):
+  `{ cwd?, under?, kind?, before?: { lastAt, id }, limit }` (`limit` 1-100, `EXEC_PAST_LIMITS`)
+  answers `{ sessions: NativePast[], next?: { lastAt, id }, failed?: [{ harness, message }] }`. The
+  executor asks each of its driven and pane-only instances' adapters (`pastSessions`, the same code
+  step 1 runs on the host's machine: metadata and the title line only, the same byte bounds, the
+  same 2000-file scan) and merges them itself, so one cursor pages every instance: its order is the
+  host's (`lastAt` descending, then `<kind>:<native id>` ascending, which sorts as the host's
+  `n:<kind>:<native id>`); each instance is asked from the cursor (its own native id when the
+  cursor is of its kind, else all or none at that time, as `nativeBefore`), and a page holds what
+  every instance said up to the earliest place one with more stopped at, which is then `next`. The
+  native ids its bindings for this host hold are left out (`boundNatives`); `cwd` arrives as the
+  caller wrote it (`~` is that machine's home; relative is `cwd_refused`), leaves with that home
+  shortened, titles cut to 200 characters, a failed harness's message with the home as `~`; every
+  field and the whole answer stay within `EXEC_PAST_LIMITS` (a `cwd` over 4096 characters left out,
+  a native id over 256 not listed, a message cut to 1024, the answer's JSON within 512 KiB: a page
+  ends early there, `next` after its last entry), far below a frame's limit, so a page of long
+  directories cannot close the link; bad arguments are `invalid_args` (`detail.field`). Not journaled, not logged. An instance's adapter
+  is built (not started) to ask it: listing needs no harness process, so an instance whose
+  executable is missing still lists its files.
+- **The host** asks one source per connected machine in scope (`pastRemoteSource`, merged by step
+  1's `mergePast` in the one cursor): the listing's cursor becomes the machine's (`n:` cut off; a
+  hosted cursor's time: `""`, every native session of that time comes after it); each answer is
+  checked field by field, passed to the caller, never stored; an executor that gives a `next` not
+  after where it was asked from is taken as done. The directory is the caller's as written, else
+  (with `agent`) the agent's there, else that machine's default; `kind` the caller's, else the
+  agent's there; with `agent` and neither known, that machine is `partial` `failed` (never all of
+  it). A hosted session's native ids (an executor's `<machine id>/` prefix taken off) are left out
+  on every machine (`hostedNatives`): a native id is a UUID, so it is not filed by machine, and a
+  session that moved, or whose machine is not known any more, still has its old ids left out; a
+  native session is listed once even when the executor's journal no longer has the binding. A
+  remote source is asked at most 16 times in one call and not after 15 s from its start
+  (`PAST_REMOTE_BUDGET`; each ask waits at most the 10 s query deadline), past which it is
+  `failed`; sources with nothing buffered are filled side by side, so machines that do not answer
+  cost one deadline, not one each. Not done: the cursor carries no machine, so the same
+  `<kind>:<native id>` at the same time on two machines (one machine enrolled twice, or a shared
+  home: the same file) is listed twice, or once when a page ends between the two.
+- **`partial`**: `not_yet` when the machine's executor does not list `past` (an older `aio-exec`;
+  the provider without `query` too), `away` when it is not connected (or the link dropped while
+  asked, `machine_away`), `failed` for any other error and for each `failed` harness it reports;
+  every machine once per reason and message. A caller that is not an owner or a host gets
+  `not_allowed` for every machine in scope (also `local`), and no executor is asked (OV-8).
+- **`live`**: `native.live { ref, pane? }` for an entry whose native id and kind a bound entry of
+  its machine's `observed` list holds (the `machines` view, so `local` gets the local observe
+  child's), not for an away machine. `aio sessions --past` and `/past` say `not hosted, live in
+  herdr w1:p1` (or `live d_…` without a pane). Its `ref` is what `aio observe adopt|follow` takes.
+- Not done here: `past.read` and opening (step 3). The executor lists only for the host that asks
+  (its own bindings left out; another host's bindings on that machine are listed, as any session
+  the asking host does not host).
+- Rollback: revert the change; an older host never sends `past.list`, an older executor does not
+  list `past` (the host says `not_yet`), and nothing was stored on either side.
 
 ## 5. Pane-hosted agents (`session.pane`)
 
@@ -2475,11 +2532,12 @@ Added to docs/INVARIANTS.md with the increments that make them true:
   observed one) under OV-4 and OV-5, plus the one launch line into the tab it just opened. A model's
   settings and the harness's environment reach that harness only through the executor's local
   launcher: never through herdr, a shell line or the launcher's arguments (PL-2).
-- **PL-10** (added with §4.5 step 1) A listing of earlier sessions serves titles only to whom may
-  read them (owners and hosts; another principal only the hosted sessions it holds), reads only
-  metadata (each listed native file's first and last 64 KiB at most, never a transcript's body),
-  lists a native session a hosted one is bound to once (as hosted), and says what it left out
-  (`partial`) instead of guessing.
+- **PL-10** (added with §4.5 step 1, another machine's with step 2) A listing of earlier sessions
+  serves titles only to whom may read them (owners and hosts; another principal only the hosted
+  sessions it holds, and no executor is asked for it), reads only metadata (each listed native
+  file's first and last 64 KiB at most, never a transcript's body, on every machine), lists a native
+  session a hosted one is bound to once (as hosted), and says what it left out (`partial`) instead
+  of guessing.
 
 ## 7. Increments, in order of what a display needs first
 
@@ -2560,7 +2618,12 @@ step 3), observe-only §8.4 (pane-only instances, with §5.6 step 1b), this page
   everywhere once a resolver is configured; lenient everywhere with the answer saying "passed as an
   id".
 - **OV-8 amendment** (§4.2): titles and transcript pages of not-hosted native sessions cross the link
-  on an owner's explicit listing or paging. Proposed; owner to confirm.
+  on an owner's explicit listing or paging. **Decided (owner, 2026-12-05)**: they may cross the
+  executor link only in a `qr` answer to a `past.list` (or later `past.read`) query the host sent for
+  an owner, host or console reader (or a display plugin's request the owner's identity covers: the
+  caller must already be allowed native sessions by `sessions.past`'s own rule); never written to
+  the host's log, index or journal; the pushed `observed` list still carries no titles. Written into
+  docs/INVARIANTS.md OV-8 with §4.5 step 2.
 - **Resume without observe** (§4.2): refusing `held_unknown` when a machine has no observe is the
   safe default; the alternative is a forced resume flag for the owner.
 - **A driven session's terminal view on another machine**: `tui.attach` answers only for local
