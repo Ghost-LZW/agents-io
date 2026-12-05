@@ -42,11 +42,38 @@ const WORKING = /esc to interrupt/i;
 const SUGGESTION = /^Try "[^"]*"$/;
 
 const strip = (l: string) => l.replace(/\s+$/, '');
+/** Terminal escape sequences (`pane read --ansi`): CSI (colours, cursor), OSC (titles, links), and single ESC pairs. */
+const ESCAPES = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+const plain = (l: string) => l.replace(ESCAPES, '');
+/**
+ * A line's text that is not drawn dim (SGR 2): Claude Code draws its suggested next prompt dim in the
+ * empty box (seen as `❯ ESC[2mcat when.txt ESC[0m` on Claude Code 2.1), and a person's typing plain.
+ */
+function undimmed(raw: string): string {
+  let dim = false;
+  let out = '';
+  for (const part of raw.split(/(\x1b\[[0-9;]*m)/)) {
+    const sgr = /^\x1b\[([0-9;]*)m$/.exec(part);
+    if (sgr) {
+      for (const p of (sgr[1] || '0').split(';')) {
+        if (p === '' || p === '0' || p === '22') dim = false;
+        else if (p === '2') dim = true;
+      }
+      continue;
+    }
+    if (!dim) out += plain(part);
+  }
+  return out;
+}
 
 /** The screen's verdict. */
 export function readClaudeScreen(text: string): ClaudeScreen {
-  const lines = text.replace(/\r\n?/g, '\n').split('\n').map(strip).slice(-SCREEN_LINES);
-  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const raw = text.replace(/\r\n?/g, '\n').split('\n').slice(-SCREEN_LINES);
+  const lines = raw.map((l) => strip(plain(l)));
+  while (lines.length && lines[lines.length - 1] === '') {
+    lines.pop();
+    raw.pop();
+  }
   if (!lines.length) return { kind: 'unknown' };
   const box = findBox(lines);
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
@@ -60,6 +87,13 @@ export function readClaudeScreen(text: string): ClaudeScreen {
   // A dialog drawn above the box (a question tool's choices) shows its cursor between the last answer and the box.
   const above = lines.slice(Math.max(0, box.start - 12), box.start);
   if (above.some((l) => DIALOG[0]!.test(l))) return { kind: 'dialog' };
+  // With colours (`pane read --ansi`): text drawn dim in the box is Claude Code's suggestion, not typing.
+  const body = raw.slice(box.start + 1, box.end);
+  if (body.some((l) => l.includes('\x1b'))) {
+    const typed = boxText(body.map((l) => strip(undimmed(l))).map((l, i) => (i === 0 && !PROMPT.test(l) ? `❯ ${l}` : l)));
+    if (typed === '' && box.text !== '') return { kind: 'idle', box: '', suggestion: box.text };
+    if (typed !== '') return { kind: 'idle', box: box.text };
+  }
   return SUGGESTION.test(box.text) ? { kind: 'idle', box: '', suggestion: box.text } : { kind: 'idle', box: box.text };
 }
 

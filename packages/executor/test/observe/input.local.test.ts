@@ -430,7 +430,7 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     await p.paste('fix it');
     await p.enter();
     expect(calls.slice(1)).toEqual([
-      ['pane', 'read', 'w1:p2', '--source', 'visible', '--lines', '40'],
+      ['pane', 'read', 'w1:p2', '--source', 'visible', '--lines', '40', '--ansi'],
       ['pane', 'send-text', 'w1:p2', '\x1b[200~fix it\x1b[201~'],
       ['pane', 'send-keys', 'w1:p2', 'enter'],
     ]);
