@@ -465,6 +465,17 @@ describe('open with pane, through aio-exec run #PL-9', () => {
     expect(again.runtimes.get(HOST_ID)!.journal.panes.get(B)).toMatchObject({ step: 'launch', uuid });
   }, 20_000);
 
+  it('a pane session it follows is no harness process of its own: limits.maxConcurrentHarnesses counts only what it runs (seen live: test tabs still running filled the limit at start) #PL-9', async () => {
+    const t = await start({ config: { limits: { maxConcurrentHarnesses: 1 } } });
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+    const headless = (b: string, n: number) => ({ cid: execCid.open(b, 1, 1), n, op: 'open' as const, bid: b, gen: 1, he: 1, harness: 'fake', run });
+    const h1 = await t.host.cmd(headless(bid('q'), 3));
+    expect(h1, JSON.stringify(h1)).toMatchObject({ ok: true });
+    expect(await t.host.cmd(headless(bid('r'), 4))).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
+  }, 20_000);
+
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
     const hello = t.host.link.frames.find((f) => f.t === 'hello');

@@ -553,7 +553,7 @@ export class HostRuntime {
       if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
       return { ok: true, how: 'again' };
     }
-    if (!this.live.has(bid) && this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    if (!this.live.has(bid) && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
     const pending = how.follow && b ? this.openInputs(b) : [];
     const hooks = this.paneHooks(bid, p.cid);
     const opt: PaneOpenOption = {
@@ -1040,7 +1040,7 @@ export class HostRuntime {
       return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
     }
     if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
-    if (!live && this.live.size >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
+    if (!live && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
     let args = plan.value.args;
     let inst = plan.value.instance;
     // Feature `models` (§2.3): the name resolved here, now; refused with the source's code before anything opens.
@@ -1289,12 +1289,25 @@ export class HostRuntime {
     return this.result(b, c, { ok: true, value: { state: 'accepted' } });
   }
 
+  /**
+   * The harness processes this executor runs, for `limits.maxConcurrentHarnesses`: not the sessions it
+   * only follows, an agent in a terminal pane (`pane:<instance>`, its own process in herdr, whoever
+   * started it) or an observed terminal agent (`observe-<kind>`): following one reads its transcript
+   * and screen, it starts nothing (seen on a real machine: test tabs still running filled the limit at
+   * start and refused a new create).
+   */
+  private harnessCount(): number {
+    let n = 0;
+    for (const l of this.live.values()) if (!l.instance.startsWith('pane:') && !l.instance.startsWith('observe-')) n++;
+    return n;
+  }
+
   /** Reopen a binding's harness from what its last `open` asked for, resuming its native session. */
   private async rebuild(b: BindingState, he: number): Promise<{ ok: true } | { ok: false; error: ExecError }> {
     const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
     const plan = planOpen(body, this.cfg);
     if (!plan.ok) return plan;
-    if (this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    if (this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
     let inst = plan.value.instance;
     let args = plan.value.args;
     // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
