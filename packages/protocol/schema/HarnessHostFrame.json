@@ -145,6 +145,18 @@
         },
         "instructions": {
           "type": "string"
+        },
+        "unsetEnv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "launchArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },

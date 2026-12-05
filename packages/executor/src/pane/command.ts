@@ -49,6 +49,14 @@ export interface PaneCommand {
 export interface PaneCommandArgs {
   uuid: string;
   run: RunSpec;
+  /**
+   * A resolved model's process settings (feature `models`, docs/design/session-placement §2.3):
+   * its env over the instance's, its unset list after every layer (only variables a resolver may
+   * change, PL-8; never `CLAUDE_CONFIG_DIR` or `PATH`). They reach the terminal UI through the
+   * launcher's local socket only, never herdr, a shell line or the launcher's argv (PL-2, PL-9).
+   */
+  modelEnv?: Readonly<Record<string, string>>;
+  modelUnset?: readonly string[];
   instructions?: string;
   disallowedTools?: readonly string[];
   isolatedPosture?: boolean;
@@ -67,7 +75,10 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     if (v !== undefined) env[k] = v;
     else delete env[k];
   }
+  // A resolved model's env over the instance's (feature `models`).
+  for (const [k, v] of Object.entries(a.modelEnv ?? {})) env[k] = v;
   if (launch.configDir) env.CLAUDE_CONFIG_DIR = launch.configDir;
+  for (const k of a.modelUnset ?? []) delete env[k];
   const isolated = a.isolatedPosture === true;
   if (isolated) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
   const configured = launch.claudePath ?? 'claude';
@@ -102,7 +113,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     ...(a.prompt ? ['--', a.prompt] : []),
   ];
   const left = a.run.effort && !isEffort(a.run.effort) ? [`effort ${a.run.effort}`] : [];
-  return { argv, env, unset: [...PARENT_SESSION_ENV], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}) };
+  return { argv, env, unset: [...new Set([...PARENT_SESSION_ENV, ...(a.modelUnset ?? [])])], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}) };
 }
 
 /** The first message as the terminal UI's initial prompt: its text blocks, joined; undefined when it has none. */

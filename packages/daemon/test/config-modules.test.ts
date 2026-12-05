@@ -352,7 +352,7 @@ describe('a use: "module" harness descriptor\'s declares and cli', () => {
     const at = /^harnesses\.plug \(module .*harness-descriptor-full\.mjs\): /;
     await expect(start({ plug: full('badModes') })).rejects.toThrow(at);
     await expect(start({ plug: full('badModes') })).rejects.toThrow(/: bad declares\.modes \(an array of 'plan' when present\)$/);
-    await expect(start({ plug: full('unknownDeclaration') })).rejects.toThrow(/: bad declares\.detach \(not a declaration: displayName, compact, modes, ownerProfileSwitch, ephemeralOpen, adopts, attach, sessionEnv\)$/);
+    await expect(start({ plug: full('unknownDeclaration') })).rejects.toThrow(/: bad declares\.detach \(not a declaration: displayName, compact, modes, ownerProfileSwitch, ephemeralOpen, adopts, attach, sessionEnv, modelLaunch, modelArgs\)$/);
     await expect(start({ plug: full('ownProcess') })).rejects.toThrow(/: create did not return a HarnessAdapter \(bad sessionEnv \('own-process' needs ownProcess\)\)$/);
     await expect(start({ plug: full('badCliName') })).rejects.toThrow(/: bad cli "Hello" \(a command name is lowercase letters, digits and -, starting with a letter\)$/);
     await expect(start({ plug: full('cliNotFn') })).rejects.toThrow(/: bad cli "acme-hello" \(a function\)$/);

@@ -21,15 +21,21 @@ import {
   type ExecResume,
   type ExecStartTurnCmd,
   type ExecWelcome,
+  type HarnessDeclares,
   type HarnessEvent,
   type HarnessOpenArgs,
+  type ModelSourceError,
+  type ModelSourceResult,
   type ProbeResult,
+  type RunSpec,
+  sameModelProcess,
 } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
-import { answerQuery, paneInfo, shortenHome } from './query.js';
+import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
+import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import type { Observer } from './observe/observer.js';
 import { isObsCursor, OBSERVE_CURSOR_OPTION } from './observe/session.js';
 import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './pane/session.js';
@@ -118,6 +124,8 @@ export interface HostRuntimeOptions {
   observer?: Observer;
   /** Feature `pane`: what a pane open needs (herdr, the launcher's socket, this program); the settings are the config's. */
   pane?: Omit<PaneDeps, 'settings'>;
+  /** Feature `models`: this machine's resolver (default: the config's `models` section). */
+  models?: ModelSource;
 }
 
 export class HostRuntime {
@@ -163,6 +171,17 @@ export class HostRuntime {
   private readonly paneInstances = new Map<string, Instance>();
   /** Pane starts this process made, by binding: whether its terminal UI was `exec`ed (the closing notice says `exited` or `did not start`). */
   private readonly paneHere = new Map<string, boolean>();
+  /** Feature `models` (session-placement §2.3): this machine's resolver. */
+  readonly models: ModelSource;
+  /** Per binding: the resolution its open used (in memory only, PL-2; re-run at an open, a rebuild and a `place.check` with its `bid`). */
+  private readonly resolved = new Map<string, Resolution>();
+  /**
+   * Per binding: what the last `place.check` with that `bid` resolved, for the `startTurn` that
+   * follows a change (no command at turn time). One per binding, dropped with the binding (PL-2).
+   */
+  private readonly checkedModels = new Map<string, Resolution>();
+  /** A binding's harness on a process of its own for its resolved model (`modelLaunch: 'own-process'`), by its served name. */
+  private readonly modelInstances = new Map<string, Instance>();
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -176,6 +195,117 @@ export class HostRuntime {
     this.observer = o.observer;
     this.unwatch = this.observer?.onChange(() => this.sendObserved());
     this.paneDeps = o.pane && o.config.pane ? { ...o.pane, settings: o.config.pane } : undefined;
+    this.models = o.models ?? new ModelSource(o.config, o.log);
+  }
+
+  // ---- model names (docs/design/session-placement §2.3, feature `models`) -------------
+
+  /** What an instance's adapter declares (its `modelLaunch` and allowlist), from its probe. */
+  private async declaresOf(inst: Instance): Promise<HarnessDeclares> {
+    return (await this.served(inst).probe).declares ?? {};
+  }
+
+  private async resolveFor(name: string, inst: Instance): Promise<ModelSourceResult<Resolution>> {
+    let declares: HarnessDeclares;
+    try {
+      declares = await this.declaresOf(inst);
+    } catch (err) {
+      return { ok: false, error: { code: 'model_unavailable', message: `${inst.name} cannot start on this machine: ${err instanceof Error ? err.message : String(err)}`, detail: { model: name } } };
+    }
+    return this.models.resolve(name, inst, declares);
+  }
+
+  /** What the queries ask of the resolver (`models.list`, `place.check` with `namedModel` / `bid`). */
+  private queryModels(): QueryModels {
+    return {
+      list: async () => {
+        if (!this.models.configured) return { source: { state: 'none' }, models: [] };
+        const l = await this.models.listNow();
+        if (!l.ok) return { source: { state: 'failed', message: l.error.message, ...(l.error.detail.stderr !== undefined ? { stderr: l.error.detail.stderr } : {}) }, models: [] };
+        return {
+          source: { state: 'ok' },
+          models: l.value.map((e) => ({
+            name: e.name,
+            harness: e.harness,
+            ready: e.ready !== false,
+            ...(e.why !== undefined ? { why: e.why } : {}),
+            ...(e.description !== undefined ? { description: e.description } : {}),
+            ...(e.profile !== undefined ? { profile: e.profile } : {}),
+            ...(e.model !== undefined ? { model: e.model } : {}),
+            ...(e.effort !== undefined ? { effort: e.effort } : {}),
+          })),
+        };
+      },
+      entry: (name) => this.models.entry(name),
+      check: async (name, inst, bid) => {
+        const r = await this.resolveFor(name, inst);
+        if (!r.ok) return r;
+        if (bid === undefined) return { ok: true, value: { model: r.value.view } };
+        // Kept for the `startTurn` of that binding that names it next (no command at turn time); only while it is open.
+        if (this.journal.bindings.has(bid)) this.checkedModels.set(bid, r.value);
+        const cur = this.resolved.get(bid);
+        const same = (cur?.instance ?? this.journal.bindings.get(bid)?.harness) === inst.name && sameModelProcess(cur?.settings, r.value.settings);
+        return { ok: true, value: { model: r.value.view, process: same ? 'same' : 'differs' } };
+      },
+    };
+  }
+
+  /** Per binding: the served name of its harness on a process of its own (`modelLaunch: 'own-process'`), while it has one. */
+  private readonly ownServed = new Map<string, string>();
+  private ownSeq = 0;
+
+  /**
+   * The open's arguments with a resolved model (§2.3): `model` from the resolution (over the host's
+   * and the instance's), `effort` the host's run first (the session's choice), then the
+   * resolution's; the process settings through the adapter's `modelLaunch`: per open (`'open'`, and
+   * a pane's launcher), or a process of the binding's own (`'own-process'`, served as
+   * `<instance>#<bid>`, ended with the binding).
+   */
+  private async withModel(
+    bid: string,
+    inst: Instance,
+    args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
+    sent: RunSpec,
+    r: Resolution,
+    pane: boolean,
+  ): Promise<{ ok: true; instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> } | { ok: false; error: ExecError }> {
+    const effort = sent.effort ?? r.effort ?? args.run.effort;
+    const run: RunSpec = { ...args.run, ...(r.model !== undefined ? { model: r.model } : {}), ...(effort !== undefined ? { effort } : {}) };
+    const s = r.settings;
+    const perOpen = {
+      ...args,
+      run,
+      ...(Object.keys(s.env).length ? { env: { ...s.env } } : {}),
+      ...(s.unset.length ? { unsetEnv: [...s.unset] } : {}),
+      ...(s.launchArgs.length ? { launchArgs: [...s.launchArgs] } : {}),
+    };
+    const declares = await this.declaresOf(inst);
+    if (pane || declares.modelLaunch === 'open' || !hasProcessSettings(s)) return { ok: true, instance: inst, args: perOpen };
+    const base = inst.adapter(this.log);
+    // Its settings would reach no process: refused rather than run on the instance's own endpoint.
+    if (declares.modelLaunch !== 'own-process' || typeof base.ownProcess !== 'function')
+      return { ok: false, error: execError('model_unavailable', `${inst.kind} on this machine (${inst.name}) cannot take a resolved model's settings`, { model: r.name, kind: inst.kind, reason: 'model_launch' }) };
+    // A new name per open: the binding's previous process is closed by `openSession` (another instance), never reused.
+    const name = `${inst.name}#${bid}#${++this.ownSeq}`;
+    let adapter: ReturnType<Instance['adapter']> | undefined;
+    const own: Instance = { ...inst, name, adapter: () => (adapter ??= base.ownProcess!({ env: { ...s.env }, cwd: args.cwd, unsetEnv: [...s.unset], launchArgs: [...s.launchArgs] })) };
+    this.modelInstances.set(name, own);
+    this.ownServed.set(bid, name);
+    return { ok: true, instance: own, args: { ...args, run } };
+  }
+
+  /** Stop a binding's own-process harness (its binding closed, or it is replaced). */
+  private async dropModelInstance(name: string): Promise<void> {
+    if (!this.modelInstances.delete(name)) return;
+    const s = this.servers.get(name);
+    this.servers.delete(name);
+    await s?.server.stop().catch(() => undefined);
+  }
+
+  /** A resolution's `warn` lines as one notice of the binding (`model_warn`), at the open that resolved it. */
+  private warnModel(b: BindingState, r: Resolution): void {
+    if (!r.warn.length) return;
+    this.emit(b, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'model_warn', message: `${r.name}: ${r.warn.join('; ')}`.slice(0, 2000) } });
   }
 
   // ---- panes (docs/design/session-placement §5.2) -------------------------
@@ -194,7 +324,7 @@ export class HostRuntime {
 
   /** An instance by the name a live binding runs on: the config's, or a pane harness. */
   private instanceNamed(name: string): Instance | undefined {
-    return this.cfg.instances.get(name) ?? this.paneInstances.get(name);
+    return this.cfg.instances.get(name) ?? this.paneInstances.get(name) ?? this.modelInstances.get(name);
   }
 
   /** `herdr w1:p3` of a pane binding, from its journaled start. */
@@ -368,7 +498,7 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
-    void answerQuery(q, this.cfg, this.paneDeps?.herdr)
+    void answerQuery(q, this.cfg, this.paneDeps?.herdr, this.queryModels())
       .catch((err: unknown) => ({ t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: err instanceof Error ? err.message : String(err), retryable: true } }))
       .then((answer) => {
         try {
@@ -421,7 +551,8 @@ export class HostRuntime {
       syncN: this.journal.syncN,
       // `query`: it answers the host's `q` (`place.check`, docs/design/session-placement §2.3).
       // `pane`: it opens agents in herdr tabs (`open.pane`, `place.check` with `pane`, §5.3).
-      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : [])] },
+      // `models`: it answers `models.list`, resolves `namedModel` (with or without a resolver configured here, §2.3).
+      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models] },
       inventory: await this.inventory(),
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
@@ -498,6 +629,8 @@ export class HostRuntime {
       case 'close': {
         if (!b) return { t: 'res', cid: c.cid, ok: true };
         await this.closeLive(b.bid, c.reason);
+        this.resolved.delete(b.bid);
+        this.checkedModels.delete(b.bid);
         // A terminal agent the host stopped following is not reopened at the next start.
         if (this.isObserve(b.harness)) this.journal.append({ k: 'end', bid: b.bid });
         return this.result(b, c, { ok: true });
@@ -512,29 +645,51 @@ export class HostRuntime {
     if (!plan.ok) return fail(plan.error);
     const live = b && this.live.get(b.bid);
     // The live compute binding, named by its esid: rebind it to the new generation (§5.3).
-    // A pane binding is live on its instance's pane harness (`pane:<instance>`), never on the instance itself.
-    const liveOn = c.pane ? `pane:${plan.value.instance.name}` : plan.value.instance.name;
-    if (b && live && c.esid === b.esid && live.instance === liveOn) {
+    // A pane binding is live on its instance's pane harness (`pane:<instance>`), never on the instance itself;
+    // one with a resolved model on a process of its own, on that (`<instance>#<bid>#<n>`), for the same name only.
+    const own = b ? this.ownServed.get(b.bid) : undefined;
+    const liveOn = c.pane ? `pane:${plan.value.instance.name}` : own !== undefined && this.resolved.get(b!.bid)?.name === c.namedModel ? own : plan.value.instance.name;
+    if (b && live && c.esid === b.esid && live.instance === liveOn && this.resolved.get(b.bid)?.name === c.namedModel) {
       this.journal.append({ k: 'gen', bid: b.bid, gen: c.gen, he: c.he });
       return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}) } });
     }
     if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
     if (!live && this.live.size >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
     let args = plan.value.args;
-    if (c.pane) return this.openPane(c, b, plan.value.instance, args, fail);
+    let inst = plan.value.instance;
+    // Feature `models` (§2.3): the name resolved here, now; refused with the source's code before anything opens.
+    let resolution: Resolution | undefined;
+    if (c.namedModel !== undefined) {
+      if (inst.mode === 'observe') return fail(execError('model_unavailable', `${inst.name} follows a terminal agent, which runs the model it was started with`, { model: c.namedModel }));
+      const r = await this.resolveFor(c.namedModel, inst);
+      if (!r.ok) return fail(modelError(r.error));
+      resolution = r.value;
+      const w = await this.withModel(c.bid, inst, args, c.run, r.value, c.pane !== undefined);
+      if (!w.ok) return fail(w.error);
+      ({ instance: inst, args } = w);
+    }
+    if (c.pane) return this.openPane(c, b, inst, args, fail, resolution);
     if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
       // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
       const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
       if (cursor) args = { ...args, options: { [OBSERVE_CURSOR_OPTION]: cursor } };
     }
-    const opened = await this.openSession(c.bid, c.gen, plan.value.instance, args);
-    if (!opened.ok) return fail(opened.error);
+    const opened = await this.openSession(c.bid, c.gen, inst, args);
+    if (!opened.ok) {
+      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+      return fail(opened.error);
+    }
+    if (inst === plan.value.instance) this.ownServed.delete(c.bid);
+    if (resolution) this.resolved.set(c.bid, resolution);
+    else this.resolved.delete(c.bid);
     const esid = randomId('e');
+    // The journal keeps the open as sent: the model's name, never its settings (PL-2).
     this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
     const nb = this.journal.bindings.get(c.bid)!;
     if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
     if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
     this.opened(nb);
+    if (resolution) this.warnModel(nb, resolution);
     return this.result(nb, c, { ok: true, value: { esid, mode: b ? 'rebuilt' : 'opened', ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) } });
   }
 
@@ -544,7 +699,7 @@ export class HostRuntime {
    * after a crash, or a binding whose terminal UI an earlier process started) never asks herdr for
    * another tab. Answers `hosting: "pane"`, the pane, the directory (home shortened) and `paneStart`.
    */
-  private async openPane(c: ExecOpenCmd, b: BindingState | undefined, inst: Instance, args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>, fail: (e: ExecError) => ExecRes): Promise<ExecRes> {
+  private async openPane(c: ExecOpenCmd, b: BindingState | undefined, inst: Instance, args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>, fail: (e: ExecError) => ExecRes, resolution?: Resolution): Promise<ExecRes> {
     const d = this.paneDeps;
     if (!d) return fail(execError('pane_unsupported', 'this executor does not open panes', { reason: 'executor_too_old' }));
     if (inst.mode === 'observe' || !(d.settings.kinds as string[]).includes(inst.kind)) return fail(execError('pane_unsupported', `${inst.kind} on this machine cannot run in a pane (pane.kinds: ${d.settings.kinds.join(', ') || 'none'})`, { reason: 'kind', kind: inst.kind }));
@@ -577,6 +732,8 @@ export class HostRuntime {
     };
     const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs);
     if (!opened.ok) return fail(opened.error);
+    // A resolved model's settings reach the terminal UI through the launcher only (its local socket, PL-2, PL-9).
+    if (resolution) this.resolved.set(c.bid, resolution);
     const esid = randomId('e');
     this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: inst.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
     const nb = this.journal.bindings.get(c.bid)!;
@@ -636,7 +793,7 @@ export class HostRuntime {
     if (!inst.ok) return this.result(b, c, { ok: false, error: inst.error });
     const refused = refusedField(c, inst.value);
     if (refused) return this.result(b, c, { ok: false, error: refused });
-    const run = c.run ? runFor(c.run, inst.value) : undefined;
+    let run = c.run ? runFor(c.run, inst.value) : undefined;
 
     // (3) One turn at a time: a turn still ending is waited for (bounded), a running one is `busy`.
     const running = [...b.turns.values()].find((t) => t.turnId !== c.turnId && isOpen(t));
@@ -659,6 +816,39 @@ export class HostRuntime {
       if (!rebuilt.ok) return this.result(b, c, { ok: false, error: rebuilt.error });
     }
     const live = this.live.get(b.bid)!;
+
+    // Feature `models` (§2.3): the turn's name. The binding's cached resolution answers it without a command; a
+    // name a `place.check` with this `bid` resolved is taken from there; one whose process settings differ from
+    // what the binding runs is `reopen_needed` (the host closes and reopens it with `resume`), before any intent.
+    // A pane binding cannot be reopened so: its terminal UI keeps the settings it was started with.
+    const cur = this.resolved.get(b.bid);
+    if (c.namedModel !== undefined || cur !== undefined) {
+      let r: Resolution | undefined;
+      if (c.namedModel !== undefined) {
+        const checked = this.checkedModels.get(b.bid);
+        r = cur?.name === c.namedModel ? cur : checked?.name === c.namedModel ? checked : undefined;
+        if (!r) {
+          const x = await this.resolveFor(c.namedModel, inst.value);
+          if (!x.ok) return this.result(b, c, { ok: false, error: modelError(x.error) });
+          r = x.value;
+        }
+        this.checkedModels.delete(b.bid);
+      }
+      if (!sameModelProcess(cur?.settings, r?.settings) || (r !== undefined && cur !== undefined && r.instance !== cur.instance)) {
+        const named = c.namedModel ?? "this turn's model";
+        if (this.paneInstances.has(live.instance))
+          return this.result(b, c, { ok: false, error: execError('model_unavailable', `${named} needs other settings than the terminal UI in ${this.paneWhere(b.bid)} was started with; start a new session for it`, { ...(c.namedModel !== undefined ? { model: c.namedModel } : {}), reason: 'pane' }) });
+        return this.result(b, c, { ok: false, error: execError('reopen_needed', `${named} needs another harness process than this binding runs (${cur?.name ?? 'no model name'}); open it again with resume`, { ...(c.namedModel !== undefined ? { model: c.namedModel } : {}) }) });
+      }
+      // A new name with no run sent: the binding's own run, so the turn really runs the name's model and effort.
+      if (r && r !== cur && !run) run = runFor(b.open.run, inst.value);
+      if (r && run) {
+        const effort = c.run?.effort ?? r.effort ?? run.effort;
+        run = { ...run, ...(r.model !== undefined ? { model: r.model } : {}), ...(effort !== undefined ? { effort } : {}) };
+      }
+      if (r) this.resolved.set(b.bid, r);
+      else this.resolved.delete(b.bid);
+    }
 
     // (4) The intent is on disk before the harness hears of the turn: a crash after this point can never lead to a second run.
     this.journal.append({ k: 'intent', bid: b.bid, cid: c.cid, n: c.n, turnId: c.turnId, inst: this.instanceId }, true);
@@ -694,14 +884,33 @@ export class HostRuntime {
     const plan = planOpen(body, this.cfg);
     if (!plan.ok) return plan;
     if (this.live.size >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
-    const opened = await this.openSession(b.bid, b.gen, plan.value.instance, plan.value.args);
-    if (!opened.ok) return opened;
+    let inst = plan.value.instance;
+    let args = plan.value.args;
+    // The journal keeps the name: it is resolved again here (never replaced by another model, PL-3).
+    let resolution: Resolution | undefined;
+    if (body.namedModel !== undefined) {
+      const r = await this.resolveFor(body.namedModel, inst);
+      if (!r.ok) return { ok: false, error: modelError(r.error) };
+      resolution = r.value;
+      const w = await this.withModel(b.bid, inst, args, body.run, r.value, false);
+      if (!w.ok) return w;
+      ({ instance: inst, args } = w);
+    }
+    const opened = await this.openSession(b.bid, b.gen, inst, args);
+    if (!opened.ok) {
+      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+      return opened;
+    }
+    if (inst === plan.value.instance) this.ownServed.delete(b.bid);
+    if (resolution) this.resolved.set(b.bid, resolution);
+    else this.resolved.delete(b.bid);
     const esid = randomId('e');
     const nativeId = opened.nativeId ?? b.nativeId;
     this.journal.append({ k: 'bind', bid: b.bid, esid, gen: b.gen, he: Math.max(b.he, he), harness: b.harness, open: b.open, ...(nativeId !== undefined ? { nativeId } : {}) });
     // The new compute binding is announced before any event of it (§5.3); every `ev` carries its esid too.
     if (nativeId !== undefined) this.emit(b, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId } });
     this.opened(b);
+    if (resolution) this.warnModel(b, resolution);
     return { ok: true };
   }
 
@@ -718,6 +927,7 @@ export class HostRuntime {
    * turns), so the binding is not `busy` when it is opened again.
    */
   private async closeLive(bid: string, reason: string): Promise<void> {
+    this.checkedModels.delete(bid);
     const live = this.live.get(bid);
     if (!live) return;
     this.live.delete(bid);
@@ -725,6 +935,11 @@ export class HostRuntime {
       await bounded(this.dispatch(live.instance, { type: 'close', sessionKey: bid, reason }), this.deadlines.other);
     } catch (err) {
       this.log('warn', `close ${bid}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Its own process for a resolved model ends with it.
+    if (this.modelInstances.has(live.instance)) {
+      await this.dropModelInstance(live.instance);
+      if (this.ownServed.get(bid) === live.instance) this.ownServed.delete(bid);
     }
     const b = this.journal.bindings.get(bid);
     if (b) for (const t of b.turns.values()) if (isOpen(t)) this.journal.append({ k: 'turn', bid, turnId: t.turnId, state: 'lost' });
@@ -805,6 +1020,11 @@ export class HostRuntime {
     const b = this.journal.bindings.get(bid);
     if (!b || this.live.get(bid)?.instance !== instance) return;
     this.live.delete(bid);
+    this.checkedModels.delete(bid);
+    if (this.modelInstances.has(instance)) {
+      void this.dropModelInstance(instance);
+      if (this.ownServed.get(bid) === instance) this.ownServed.delete(bid);
+    }
     // An observed terminal agent exited: its session drained the transcript and ended its own turn (§3.4).
     const reason = this.isObserve(instance) ? 'the terminal agent exited' : this.paneInstances.has(instance) ? `the agent in ${this.paneWhere(bid)} ${this.paneHere.get(bid) ? 'exited' : 'did not start'}` : undefined;
     for (const t of [...b.turns.values()].filter(isOpen)) {
@@ -930,6 +1150,11 @@ export class HostRuntime {
     this.turnWaiters.delete(bid);
     for (const cb of list) cb();
   }
+}
+
+/** A resolver's refusal as a command's (`model_unknown`, `model_unavailable`, `model_source_failed`, `model_source_invalid`). */
+function modelError(e: ModelSourceError): ExecError {
+  return execError(e.code, e.message, e.detail);
 }
 
 function evFrame(e: EvRecord): ExecEv {

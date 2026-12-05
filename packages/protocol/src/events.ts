@@ -341,6 +341,8 @@ export const Body = Type.Union([
        * written by the session layer once per away period; never an executor's own (the proxy rewrites it).
        */
       Type.Literal('executor_away'),
+      /** A model resolver's `warn` lines, once at the open that resolved the session's model name (docs/design/session-placement §2.3). */
+      Type.Literal('model_warn'),
       Type.Literal('other'),
     ]),
     message: Type.String(),

@@ -5,6 +5,7 @@ import { ChannelCaps, RenderedMessage, SendOp } from './channel.js';
 import { HarnessCaps, RunSpec } from './run.js';
 import { Decision } from './requests.js';
 import { HarnessEvent } from './events.js';
+import { ModelArgRule } from './model-source.js';
 
 /*
  * Out-of-process adapters speak newline-delimited JSON over stdio (or any byte
@@ -122,6 +123,10 @@ export const HarnessDeclares = Type.Object({
   adopts: Type.Optional(Type.Boolean()),
   attach: Type.Optional(Type.Union([Type.Literal('join'), Type.Literal('takeover')])),
   sessionEnv: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('own-process'), Type.Object({ refused: Type.String({ minLength: 1 }) })])),
+  /** Feature `models` (docs/design/session-placement §2.3): how a resolved model's process settings reach it. */
+  modelLaunch: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('own-process')])),
+  /** Its closed allowlist of a resolver's arguments (INVARIANTS PL-8). */
+  modelArgs: Type.Optional(Type.Array(ModelArgRule)),
 });
 export type HarnessDeclares = Static<typeof HarnessDeclares>;
 
@@ -154,6 +159,10 @@ export const HarnessHostFrame = Type.Union([
     env: Type.Optional(Type.Record(Type.String(), Type.String())),
     /** The agent's instructions for this session (`HarnessOpenArgs.instructions`). */
     instructions: Type.Optional(Type.String()),
+    /** A resolved model's variables to remove (`HarnessOpenArgs.unsetEnv`, feature `models`). */
+    unsetEnv: Type.Optional(Type.Array(Type.String())),
+    /** A resolved model's allowlisted arguments (`HarnessOpenArgs.launchArgs`, feature `models`). */
+    launchArgs: Type.Optional(Type.Array(Type.String())),
   }),
   Type.Object({
     ...Req('startTurn'),

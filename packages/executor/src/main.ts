@@ -4,7 +4,7 @@ import { basename, delimiter, join as joinPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { ExecLog } from './bindings.js';
-import { readConfigFile, writePaneDefault } from './config.js';
+import { readConfigFile, splitCommand, writeModelsSource, writePaneDefault } from './config.js';
 import { runExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
@@ -20,6 +20,9 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *                                            parsed events of one (docs/design/observe-only §8.1)
  *   aio-exec pane default [pane|headless]    what a create that names this machine and says no pane
  *                                            gets (docs/design/session-placement §5.3): show, or set
+ *   aio-exec models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear]
+ *                                            this machine's model resolver (docs/design/session-placement
+ *                                            §2.3): show, set or remove the commands
  *   aio-exec pane-launch --socket <path> <id>  internal: the launcher the executor types into a new
  *                                            herdr tab (docs/design/session-placement §5.2 step 4)
  *
@@ -41,7 +44,7 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless]   [--state <dir>] [--config <file>] [--verbose]`;
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear]   [--state <dir>] [--config <file>] [--verbose]`;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
   const USAGE = usage(prog);
@@ -57,6 +60,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       follow: { type: 'string' },
       json: { type: 'boolean' },
       socket: { type: 'string' },
+      list: { type: 'string' },
+      resolve: { type: 'string' },
+      timeout: { type: 'string' },
     },
   });
   const [cmd, ...rest] = positionals;
@@ -100,7 +106,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     }
   }
   if (cmd === 'run') return serve(stateDir, configPath, log, env);
+  if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined || values.timeout !== undefined)) return (process.stderr.write(`${prog}: --list, --resolve and --timeout are options of models set\n${USAGE}\n`), 2);
   if (cmd === 'pane') return paneCommand(prog, configPath, rest);
+  if (cmd === 'models') return modelsCommand(prog, configPath, rest, values);
   if (cmd === 'observe') {
     // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
     const { observeCommand } = await import('./observe/cli.js');
@@ -155,6 +163,48 @@ function paneCommand(prog: string, configPath: string, rest: string[]): number {
   );
   return 0;
 }
+
+/**
+ * `models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear]` (docs/design/session-placement
+ * §2.3): this machine's model resolver, a command the owner configures that lists model names and
+ * turns one into the harness settings here (`{name}` in `--resolve` is the name, one argument; no
+ * shell runs either). Without a subcommand it shows the commands. Written into this machine's
+ * executor config (0600); the running executor takes it at its next start.
+ */
+function modelsCommand(prog: string, configPath: string, rest: string[], v: { list?: string; resolve?: string; timeout?: string }): number {
+  const [sub, ...more] = rest;
+  const use = `usage: ${prog} models [set --list "<cmd>" --resolve "<cmd> {name}" [--timeout <ms>] | clear]\n`;
+  if (more.length || (sub !== undefined && sub !== 'set' && sub !== 'clear')) return (process.stderr.write(use), 2);
+  if (sub !== 'set' && (v.list !== undefined || v.resolve !== undefined || v.timeout !== undefined)) return (process.stderr.write(use), 2);
+  try {
+    if (sub === undefined) {
+      const m = readConfigFile(configPath).models;
+      if (!m) process.stdout.write(`no model resolver here (${prog} models set --list "<cmd>" --resolve "<cmd> {name}")\n`);
+      else process.stdout.write(`list:    ${m.list.map(shellWord).join(' ')}\nresolve: ${m.resolve.map(shellWord).join(' ')}\ntimeout: ${m.timeoutMs ?? 5000} ms\n`);
+      return 0;
+    }
+    if (sub === 'clear') {
+      writeModelsSource(configPath, undefined);
+      process.stdout.write(`the model resolver is removed; restart ${prog} run to apply it\n`);
+      return 0;
+    }
+    if (v.list === undefined || v.resolve === undefined) return (process.stderr.write(use), 2);
+    const timeout = v.timeout !== undefined ? Number(v.timeout) : undefined;
+    if (timeout !== undefined && !Number.isInteger(timeout)) return (process.stderr.write(`${prog}: --timeout is a number of milliseconds\n`), 2);
+    const list = splitCommand(v.list);
+    const resolve = splitCommand(v.resolve);
+    if (!list.length || !resolve.length) return (process.stderr.write(use), 2);
+    writeModelsSource(configPath, { list, resolve, ...(timeout !== undefined ? { timeoutMs: timeout } : {}) });
+  } catch (e) {
+    process.stderr.write(`${prog}: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+  process.stdout.write(`the model resolver is set; restart ${prog} run to apply it (its names then show in aio models --on <this machine>)\n`);
+  return 0;
+}
+
+/** An argv element as a shell would need it written (for showing a command). */
+const shellWord = (w: string) => (/^[A-Za-z0-9_./:={}@%+-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
 
 /**
  * Test-only (the observe e2e, docs/design/observe-only §12): `AIO_EXEC_OBSERVE_PS` names a file of
@@ -222,6 +272,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
   aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
   aio exec pane default [pane|headless]        whether a session created here without --pane or
                                                --headless opens in a new herdr tab (default headless)
+  aio exec models [set --list "<cmd>" --resolve "<cmd> {name}" | clear]
+                                               the model names this machine resolves (a command you configure)
   aio exec --help                              the options`;
 
 /** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */

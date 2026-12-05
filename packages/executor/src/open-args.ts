@@ -8,7 +8,8 @@ import { expandHome } from './paths.js';
  * Open arguments are built from the executor's config, never forwarded (docs/design/host-executor
  * §4.7). The host may send exactly: the instance's executor-local name, a cwd, a native id to
  * resume, `run` (model, effort, mode, profile *name*), instructions, `disallowedTools`,
- * `isolatedPosture`, `pane` (feature `pane`: where and when, never what runs), and per kind an
+ * `isolatedPosture`, `pane` (feature `pane`: where and when, never what runs), `namedModel` (feature
+ * `models`: a name this machine's resolver turns into settings here, never settings), and per kind an
  * `options` allowlist (empty for every kind so far). Anything
  * else is refused `field_refused`, naming it, so a host-side mistake shows instead of half applying.
  * Binary, config dir, env, profiles, MCP and adapter settings come from the instance's entry.
@@ -18,7 +19,7 @@ import { expandHome } from './paths.js';
 export const HOST_OPTIONS_ALLOWED: Readonly<Record<string, readonly string[]>> = {};
 
 /** What a host's `open` asked for that a rebuild needs again: the body without the envelope, as sent. */
-export type OpenBody = Pick<ExecOpenCmd, 'harness' | 'cwd' | 'resume' | 'run' | 'instructions' | 'disallowedTools' | 'isolatedPosture' | 'options' | 'pane'>;
+export type OpenBody = Pick<ExecOpenCmd, 'harness' | 'cwd' | 'resume' | 'run' | 'instructions' | 'disallowedTools' | 'isolatedPosture' | 'options' | 'pane' | 'namedModel'>;
 
 export type Planned<T> = { ok: true; value: T } | { ok: false; error: ExecError; reason?: CwdRefusal };
 const refuse = (error: ExecError, reason?: CwdRefusal): { ok: false; error: ExecError; reason?: CwdRefusal } => ({ ok: false, error, ...(reason ? { reason } : {}) });
@@ -143,7 +144,7 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
 
 /** The open body a binding keeps for a rebuild: the host's fields as sent (the envelope dropped). */
 export function openBodyOf(cmd: ExecOpenCmd): OpenBody {
-  const { harness, cwd, resume, run, instructions, disallowedTools, isolatedPosture, options, pane } = cmd;
+  const { harness, cwd, resume, run, instructions, disallowedTools, isolatedPosture, options, pane, namedModel } = cmd;
   return {
     harness,
     run,
@@ -154,5 +155,7 @@ export function openBodyOf(cmd: ExecOpenCmd): OpenBody {
     ...(isolatedPosture !== undefined ? { isolatedPosture } : {}),
     ...(options !== undefined ? { options } : {}),
     ...(pane !== undefined ? { pane } : {}),
+    // A name, never settings (PL-2): a rebuild resolves it again.
+    ...(namedModel !== undefined ? { namedModel } : {}),
   };
 }

@@ -2651,6 +2651,10 @@
                           "type": "string"
                         },
                         {
+                          "const": "model_warn",
+                          "type": "string"
+                        },
+                        {
                           "const": "other",
                           "type": "string"
                         }

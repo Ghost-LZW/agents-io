@@ -76,7 +76,7 @@ export function conformanceInput(inputId: string, text: string): InputRecord {
 /**
  * The checks every harness adapter must pass, in process or bridged alike (INVARIANTS HC-1):
  * `probe` answers a version and caps of the schema; the static declarations are of the types
- * `HarnessDeclares` says (and `'own-process'` comes with `ownProcess`, `'takeover'` with
+ * `HarnessDeclares` says (and `'own-process'`, as `sessionEnv` or `modelLaunch`, comes with `ownProcess`, `'takeover'` with
  * `takeover`); the optional members are functions; a turn runs to `turn.completed`; the event
  * stream passes `checkEventStream`; `steer` answers a `SteerResult`; `interrupt` ends a running
  * turn as interrupted (with `longTurn`); `close` ends the event stream. Checks that need a missing
@@ -103,6 +103,7 @@ export async function runHarnessConformance(driver: HarnessSuiteDriver): Promise
   const declErrs = errors(HarnessDeclares, declared);
   if (a.sessionEnv === 'own-process' && typeof a.ownProcess !== 'function') declErrs.push("/sessionEnv: 'own-process' needs ownProcess");
   if (a.attach === 'takeover' && typeof a.takeover !== 'function') declErrs.push("/attach: 'takeover' needs takeover");
+  if (a.modelLaunch === 'own-process' && typeof a.ownProcess !== 'function') declErrs.push("/modelLaunch: 'own-process' needs ownProcess");
   declErrs.length ? fail('declares.schema', declErrs.join('; ')) : ok('declares.schema');
   const notFn = ['detach', 'dispose', 'ownProcess', 'nativeClient', 'takeover'].filter((k) => a[k] !== undefined && typeof a[k] !== 'function');
   notFn.length ? fail('methods.functions', `not functions: ${notFn.join(', ')}`) : ok('methods.functions');

@@ -12,12 +12,12 @@ import type { KernelDatabase } from './module.js';
 
 /**
  * The static members of `HarnessAdapter` (`displayName`, `compact`, `modes`, `ownerProfileSwitch`,
- * `ephemeralOpen`, `adopts`, `sessionEnv`, `attach`): what an adapter declares without starting anything.
+ * `ephemeralOpen`, `adopts`, `sessionEnv`, `attach`, `modelLaunch`, `modelArgs`): what an adapter declares without starting anything.
  */
-export type HarnessDeclarations = Pick<HarnessAdapter, 'displayName' | 'compact' | 'modes' | 'ownerProfileSwitch' | 'ephemeralOpen' | 'adopts' | 'sessionEnv' | 'attach'>;
+export type HarnessDeclarations = Pick<HarnessAdapter, 'displayName' | 'compact' | 'modes' | 'ownerProfileSwitch' | 'ephemeralOpen' | 'adopts' | 'sessionEnv' | 'attach' | 'modelLaunch' | 'modelArgs'>;
 
 /** `HarnessDeclarations`' members, in one order (as a bridged harness's program declares them in its hello, `ProbeResult.declares`). */
-export const HARNESS_DECLARATION_KEYS = ['displayName', 'compact', 'modes', 'ownerProfileSwitch', 'ephemeralOpen', 'adopts', 'attach', 'sessionEnv'] as const satisfies readonly (keyof HarnessDeclarations)[];
+export const HARNESS_DECLARATION_KEYS = ['displayName', 'compact', 'modes', 'ownerProfileSwitch', 'ephemeralOpen', 'adopts', 'attach', 'sessionEnv', 'modelLaunch', 'modelArgs'] as const satisfies readonly (keyof HarnessDeclarations)[];
 
 /**
  * A command a harness kind adds to the host's CLI (`HarnessModule.cli`): `argv` is what follows
