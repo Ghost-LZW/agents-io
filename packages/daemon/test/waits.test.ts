@@ -140,6 +140,10 @@ describe('the terminal: aio run, aio wait, aio notify (WN-1 CLI paths, WN-8)', (
     await until(() => w.gw.hub.log.read('s', 0).some((e) => e.body.t === 'turn.completed'));
     const timedOut = await cli(['wait', ...s, 's', '--timeout', '50ms']);
     expect(timedOut.code).toBe(124);
+    // --json always answers with an object, as aio input --wait does on its own timeout.
+    const timedOutJson = await cli(['wait', ...s, 's', '--timeout', '50ms', '--json']);
+    expect(timedOutJson.code).toBe(124);
+    expect(JSON.parse(timedOutJson.out)).toMatchObject({ child: 's', wait: expect.any(String), status: 'timeout' });
     const [kept] = w.gw.waits.dispatcher.list({ child: 's' });
     expect(kept).toMatchObject({ state: 'active', until: 'turn', events: ['needs_you', 'turn'], waiter: { person: 'me', route: 'none' } });
     const waiting = cli(['wait', ...s, 's', '--timeout', '20s']);

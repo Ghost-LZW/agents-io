@@ -79,13 +79,15 @@ local ends (as the local principal)
   aio tui       [--session <key>]                                   (the harness's own terminal UI on the session: Codex over unix, Claude Code)
   aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait [--timeout 2m]] [--notify] [--input-id <id>] [--json] <text…>
                                                                       (--input-id: your id for it, so a retry acts once (it answers duplicate);
+                                                                       with --wait a retry waits for the turn the first call started, so it ends
+                                                                       the same way; --json always says status;
                                                                        --wait: prints the answer; exits 1 if the input is rejected, 124 on --timeout;
                                                                        --notify: you are told when its turn ends, also after this command: aio notify)
   aio wait      <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner] [--json]
                                                                       (blocks until the run ends, or the session's turn does; prints it;
                                                                        exit 0 completed, 1 failed, 124 timeout, 69 no daemon (or one without waits),
                                                                        75 too many waits, 10 needs you (it says how to answer). Ctrl-C or a daemon
-                                                                       restart loses nothing)
+                                                                       restart loses nothing; --json: the notice, or {status: "timeout"})
   aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>   [--json]
   aio notify    [--all] [--follow] [--json]                           (what the runs and sessions you wait on did; marks it read;
                                                                        --json: one notice per line)
@@ -179,7 +181,7 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
   aio tail      --consumer <name> [--from <cursor>] [--once]          (JSON lines, each with its cursor)
   aio ack       --consumer <name> <cursor> [--json]
   aio history   <cursor> [--scope thread|chat] [--limit n]            (earlier messages of the conversation an aio tail item is in, oldest first)
-  aio blob      stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--name <n>]
+  aio blob      stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--blob-name <n>]
                                                                       (the media of aio tail items, files for aio send: get writes the bytes
                                                                        (-o, or stdout when it is not a terminal); put prints {ref, size};
                                                                        stat: exit 1 when there is no such blob)
@@ -277,25 +279,45 @@ const EXAMPLES: Record<string, string[]> = {
 };
 
 /** Another name of a command (`aio help topics` is `aio topic`'s). */
-const HELP_ALIASES: Record<string, string> = { topics: 'topic', console: 'console-link', unarchive: 'archive' };
+const HELP_ALIASES: Record<string, string> = { topics: 'topic', console: 'console-link' };
 
 /**
  * `aio <command> --help` / `aio help <command>`: that command's usage lines (with what they print
  * and their exit codes), an example, the common options and the exit-code table. Undefined for a
  * name the usage does not list.
+ *
+ * An entry is one usage header whose line closes the parenthesis it opened (it says everything
+ * itself), or a run of headers that do not, plus the indented lines that follow them: two commands
+ * written side by side (`archive` and `unarchive`, `model` and `effort`) share one description, so
+ * either name prints the whole entry. A header after description lines starts a new entry.
  */
 export function commandHelp(name: string): string | undefined {
   const want = HELP_ALIASES[name] ?? name;
-  const blocks: string[][] = [];
-  let cur: string[] | undefined;
+  /** Its line says everything: it opened a parenthesis and closed it again. */
+  const saysItAll = (line: string) => line.includes('(') && [...line].reduce((d, c) => d + (c === '(' ? 1 : c === ')' ? -1 : 0), 0) === 0;
+  const entries: { names: Set<string>; lines: string[]; described: boolean }[] = [];
+  let open: (typeof entries)[number] | undefined;
   for (const line of USAGE.split('\n')) {
-    const m = /^ {2}aio (\S+)/.exec(line);
-    if (m) {
-      cur = m[1] === want ? [line] : undefined;
-      if (cur) blocks.push(cur);
-    } else if (cur && /^ {3,}\S/.test(line)) cur.push(line);
-    else cur = undefined;
+    const cmd = /^ {2}aio (\S+)/.exec(line)?.[1];
+    if (cmd !== undefined) {
+      if (saysItAll(line)) {
+        entries.push({ names: new Set([cmd]), lines: [line], described: true });
+        open = undefined;
+      } else {
+        if (open?.described) open = undefined;
+        if (!open) entries.push((open = { names: new Set(), lines: [], described: false }));
+        open.names.add(cmd);
+        open.lines.push(line);
+      }
+    } else if (/^ {3,}\S/.test(line)) {
+      const at = open ?? entries[entries.length - 1];
+      if (at) {
+        at.lines.push(line);
+        at.described = true;
+      }
+    } else open = undefined;
   }
+  const blocks = entries.filter((e) => e.names.has(want)).map((e) => e.lines);
   if (!blocks.length) return undefined;
   const examples = EXAMPLES[name] ?? EXAMPLES[want];
   return [
@@ -417,6 +439,7 @@ export function parseCli(argv: string[]): CliArgs {
         new: { type: 'boolean' },
         output: { type: 'string', short: 'o' },
         mime: { type: 'string' },
+        'blob-name': { type: 'string' },
         scope: { type: 'string' },
         'message-id': { type: 'string' },
         state: { type: 'string' },
@@ -798,7 +821,7 @@ async function tenantCmd(a: CliArgs): Promise<number> {
         // Its platform accounts are free again (TN-6).
         registry.release(n);
       }
-      if (a.values.json) print({ name: n, ...r });
+      if (a.values.json) print(r); // TenantRemoveResult already says the name
       else console.log(r.removed === 'purged' ? `tenant ${n}: deleted` : `tenant ${n}: moved to ${r.to}`);
       return 0;
     }
@@ -857,28 +880,37 @@ async function input(a: CliArgs): Promise<number> {
     const asJson = a.values.json === true;
     if (!asJson) console.log(`${r.inputId} ${r.disposition}`);
     if (notifyWait) console.error(`waiting: you (aio notify, aio wait ${sessionKey})`);
-    if (!sub || r.disposition === 'duplicate') {
+    if (!sub) {
       // A retry of an --input-id sent before: nothing new runs; its turn is in the log (aio events, aio wait).
-      if (sub && !asJson) console.error(`${r.inputId} was sent before: nothing new runs (aio events --session ${sessionKey} shows its turn)`);
       if (asJson) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}) });
-      await sub?.close();
       return 0;
+    }
+    // A retry of an --input-id sent before: nothing new runs, but the first call's turn is in the
+    // log, behind this subscription's start. --wait reads it from the beginning, so a retry after a
+    // lost connection ends with that turn's answer and exit code, as the first call would have.
+    let follow = sub;
+    if (r.disposition === 'duplicate') {
+      if (!asJson) console.error(`${r.inputId} was sent before: nothing new runs; waiting for the turn it started`);
+      await sub.close();
+      follow = await client.subscribe({ sessionKey, tier: 'card', fromSeq: 0 });
     }
     let timedOut = false;
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
         timedOut = true;
-        void sub.close();
+        void follow.close();
       }, timeoutMs);
     }
     const got: TurnOutcome | undefined = asJson ? {} : undefined;
-    const code = await followTurn(sub, r.inputId, got);
+    const code = await followTurn(follow, r.inputId, got);
     if (code === undefined && timedOut) {
       console.error(`input: no answer within ${limit}`);
       if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got, status: 'timeout' });
       return 124;
     }
-    if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got });
+    if (code === undefined) console.error(`input: the session's events ended before its turn did (aio events --session ${sessionKey} shows what there is)`);
+    // `status` is always there with --json: the turn's, or rejected / cancelled / timeout / unknown.
+    if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got, ...(got.status === undefined ? { status: 'unknown' } : {}) });
     return code ?? 1;
   } finally {
     if (timer) clearTimeout(timer);
@@ -1647,6 +1679,8 @@ async function waitCmd(a: CliArgs): Promise<number> {
       const left = deadline !== undefined ? deadline - Date.now() : 30_000;
       if (left <= 0) {
         console.error(`aio wait: nothing from ${child} within ${limit} (the wait stays: aio notify, aio wait ${first})`);
+        // --json always answers with an object, as aio input --wait does on its own timeout.
+        if (a.values.json) print({ child, wait: wait.id, status: 'timeout' });
         return 124;
       }
       try {
@@ -2781,10 +2815,10 @@ async function historyCmd(a: CliArgs): Promise<number> {
   }
 }
 
-/** `aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime] [--name]` (`blob.*`). */
+/** `aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime] [--blob-name]` (`blob.*`). */
 async function blobCmd(a: CliArgs): Promise<number> {
   const [op, arg, ...more] = a.rest;
-  const usage = 'usage: aio blob stat <ref> | aio blob get <ref> [-o <file>] | aio blob put <file | -> [--mime <type>] [--name <n>]';
+  const usage = 'usage: aio blob stat <ref> | aio blob get <ref> [-o <file>] | aio blob put <file | -> [--mime <type>] [--blob-name <n>]';
   if (!op || !arg || more.length || !['stat', 'get', 'put'].includes(op)) throw new ConfigError(usage);
   const out = str(a, 'output');
   if (op === 'get' && out === undefined && process.stdout.isTTY) throw new ConfigError('aio blob get: stdout is a terminal: give -o <file>, or pipe it');
@@ -2819,7 +2853,8 @@ async function blobCmd(a: CliArgs): Promise<number> {
       } else await new Promise<void>((done, fail) => process.stdout.write(b, (e) => (e ? fail(e) : done())));
       return 0;
     }
-    const name = str(a, 'name') ?? (arg === '-' ? undefined : basename(arg));
+    // --blob-name, not --name: --name is every command's connection name (COMMON_HELP).
+    const name = str(a, 'blob-name') ?? (arg === '-' ? undefined : basename(arg));
     print(await client.writeBlob(new Uint8Array(bytes!.buffer, bytes!.byteOffset, bytes!.byteLength), { ...(str(a, 'mime') !== undefined ? { mime: str(a, 'mime')! } : {}), ...(name !== undefined ? { name } : {}) }));
     return 0;
   } finally {

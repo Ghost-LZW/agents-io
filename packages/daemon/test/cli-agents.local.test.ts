@@ -41,6 +41,19 @@ describe('help an agent can act on', () => {
     expect((await cli(['help', 'topics'])).out).toBe(`${commandHelp('topic')}\n`);
     // Several usage blocks of one command are all there (aio run and aio run cancel).
     expect(commandHelp('run')).toMatch(/aio run {7}--agent[\s\S]*aio run {7}cancel <run id>/);
+    // Two commands side by side share one description: either name prints the whole of it.
+    const usageOf = (n: string) => commandHelp(n)!.split('\n\n')[0];
+    expect(commandHelp('archive')).toContain('--keep-open');
+    expect(commandHelp('archive')).toContain('aio unarchive');
+    expect(commandHelp('unarchive')).toContain('--keep-open');
+    expect(usageOf('unarchive')).toBe(usageOf('archive')); // one description, each its own example
+    expect(commandHelp('model')).toContain('model_other_harness');
+    expect(commandHelp('effort')).toContain('model_other_harness');
+    expect(usageOf('effort')).toBe(usageOf('model'));
+    // A neighbour whose own line says everything keeps its description to itself.
+    expect(commandHelp('blob')).toContain('the media of aio tail items');
+    expect(commandHelp('ack')).not.toContain('the media of aio tail items');
+    expect(commandHelp('attach')).not.toContain('--notify: you are told');
     expect(commandHelp('watch')).toContain('watch keys: ');
     expect(commandHelp('nope')).toBeUndefined();
     expect((await cli(['help', 'nope'])).out).toMatch(/^aio: the agents-io daemon and its CLI/);
@@ -229,11 +242,26 @@ describe('thin commands over frames that exist', () => {
     expect(scopes.code, scopes.err).toBe(0);
     expect(JSON.parse(scopes.out)).toHaveProperty('scopes');
 
+    // The blob's name is --blob-name: --name is every command's connection name, so put never takes it.
+    expect(commandHelp('blob')).toContain('--blob-name <n>');
+    expect(commandHelp('blob')).not.toMatch(/put <file \| ->.*\[--name /);
+    const named = await cli(['blob', 'put', ...s, file, '--blob-name', 'note-again.txt']);
+    expect(named.code, named.err).toBe(0);
+    expect(JSON.parse(named.out)).toMatchObject({ ref, size: 10 });
+
     await c.input('s', 'hi');
     await settled(w, 's');
     const warm = await cli(['prewarm', ...s, '--session', 's']);
     expect(warm.code, warm.err).toBe(0);
     expect(JSON.parse(warm.out)).toMatchObject({ sessionKey: 's', opened: expect.any(Boolean) });
+
+    // A session with a turn running cannot be compacted: 75, as its usage line says.
+    void c.input('s', 'hold');
+    await running(w, 's');
+    const busy = await cli(['compact', ...s, '--session', 's']);
+    expect(busy.code, busy.out).toBe(75);
+    expect(await cli(['stop', ...s, '--session', 's'])).toMatchObject({ code: 0 });
+    await until(() => w.gw.sessions().find((x) => x.sessionKey === 's')?.turnId === undefined);
   });
 });
 
@@ -249,9 +277,10 @@ describe('--json and --dry-run where they were missing', () => {
     // --input-id: a retry is the same input, acted on once.
     const first = await cli(['input', ...s, '--session', 's', '--input-id', 'in_retry_1', '--wait', '--json', 'once']);
     expect(JSON.parse(first.out)).toMatchObject({ inputId: 'in_retry_1', status: 'completed', answer: 'echo: once' });
+    // A retry with --wait ends as the first call did: the turn it started, its answer and code.
     const retry = await cli(['input', ...s, '--session', 's', '--input-id', 'in_retry_1', '--wait', '--json', 'once']);
     expect(retry.code, retry.err).toBe(0);
-    expect(JSON.parse(retry.out)).toMatchObject({ inputId: 'in_retry_1', disposition: 'duplicate' });
+    expect(JSON.parse(retry.out)).toMatchObject({ inputId: 'in_retry_1', disposition: 'duplicate', status: 'completed', answer: 'echo: once' });
     expect(w.gw.hub.log.read('s', 0).filter((e) => e.body.t === 'input.admitted' && (e.body as { inputId: string }).inputId === 'in_retry_1')).toHaveLength(1);
 
     const created = await cli(['new', ...s, '--agent', 'chat', '--json', 'hello']);

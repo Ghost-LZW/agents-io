@@ -965,7 +965,7 @@ aio conversation create --operation-id <id> --channel <c> --account <a> --title 
 aio tail --consumer <name> [--from <cursor>] [--once]
 aio ack --consumer <name> <cursor> [--json]
 aio history <cursor> [--scope thread|chat] [--limit n]
-aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--name <n>]
+aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--blob-name <n>]
 aio compact [--session <key>] [--input-id <id>] | aio prewarm [--session <key>]
 aio overview | aio scopes [<scope>]
 aio bindings put [--file table.json|-] | get
