@@ -13,7 +13,7 @@ const names = [
   'ChannelHostFrame', 'ChannelAdapterFrame', 'ChannelHello', 'HarnessHostFrame', 'HarnessAdapterFrame',
   // The harness bridge's answers (the probe answer is the program's hello)
   'ProbeResult', 'HarnessDeclares', 'OpenResult', 'NativeClientSpec', 'BlobStat', 'BlobBytes',
-  'ClientFrame', 'ServerFrame', 'SessionInfo', 'SessionCaps', 'ClientFeatures', 'Placement', 'PlacementMachine', 'MachinesAnswer', 'SessionCreateAnswer', 'ModelsAnswer', 'SessionConfig', 'SessionsPastAnswer', 'SessionArchiveAnswer', 'SessionCloseAnswer', 'Attention', 'AttentionChanged', 'ProgressView', 'Watch', 'BindingTable', 'RouteExplanation', 'TurnProvenance', 'InboundItem', 'HostRequestFrame', 'HostEventFrame', 'WatchDraft',
+  'ClientFrame', 'ServerFrame', 'SessionInfo', 'SessionCaps', 'ClientFeatures', 'Placement', 'PlacementMachine', 'MachinesAnswer', 'SessionCreateAnswer', 'ModelsAnswer', 'SessionConfig', 'SessionsPastAnswer', 'SessionArchiveAnswer', 'SessionCloseAnswer', 'SessionReadAnswer', 'RefTarget', 'RefReason', 'Attention', 'AttentionChanged', 'ProgressView', 'Watch', 'BindingTable', 'RouteExplanation', 'TurnProvenance', 'InboundItem', 'HostRequestFrame', 'HostEventFrame', 'WatchDraft',
   // Topics (decision 6)
   'Topic', 'TopicSwitchResult',
   // Waits (docs/design/waited-on; HOSTS §4.15)

@@ -1,9 +1,18 @@
 # References between sessions, a directory for agents, and briefs that survive
 
 > Status: design (2026-12-05), reviewed once (§13), amended the same day to the governing principle
-> (§0.1: a reference is a pointer; the agent reads on demand). Increment 1 (the brief, local) is in
-> progress on its own branch; nothing else is built. Written against
-> `origin/main` at `6850d4e` (pane close merged); every file or section named below was read then.
+> (§0.1: a reference is a pointer; the agent reads on demand). Written against `origin/main` at `6850d4e`
+> (pane close merged); every file or section named below was read then. **Increment 1 built
+> (2026-12-05)**: `packages/session/src/brief.ts`, turns from the host's log, `readTurns` for Claude
+> Code, the `refs` handle table, the `session.read` frame (owner, local person and host connections
+> only; not in `client.features` until `agents.directory`) and `aio session read`; docs/HOSTS.md
+> §4.28, INVARIANTS RF-1 and RF-9. Settled while building it: the body names the handle (the
+> omitted-turns line and the end line), so RF-1 holds per source, caps and handle; 600 of
+> `briefChars` are kept for the header and end lines, so the header never changes the body;
+> `Bearer`/`Basic` are redacted only before a credential-shaped word (`redactWords`); the
+> `references` config section waits for increment 3 (defaults until then). For increment 2: the
+> executor is a `program` that may not import `@agents-io/session` (`scripts/boundaries.json`), so
+> its `brief.read` needs the pure reduction moved to `@agents-io/protocol` (or that rule amended).
 > The new invariant group is **RF** (references); OV-8, CF-9, PL-10 and DL-5 get amendments (§10).
 > Builds on `docs/design/session-placement/` (§4 `sessions.past`, §5.7 `session.close` and the
 > `session.closing` hook), `docs/design/waited-on/` (wait and notify), `docs/design/agent-mailbox/`
@@ -1015,7 +1024,7 @@ option.
 
 ## 11. Increments
 
-Each is one PR with its docs (HOSTS.md new §4.27, CHANNELS.md if a chat command is added,
+Each is one PR with its docs (HOSTS.md new §4.28, CHANNELS.md if a chat command is added,
 INVARIANTS.md, this page's status line), targeted tests from source, the full suite in hosted CI.
 
 1. **The brief, local.** `packages/session/src/brief.ts` (pure reduction, §3), turns from the host's

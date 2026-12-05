@@ -64,6 +64,8 @@ import {
   type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
+  type SessionReadAnswer,
+  type SessionReadQuery,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
 import type { ClientCommand, ServerFrame, SessionInfo } from './frames.js';
@@ -304,6 +306,17 @@ export class LocalClient {
     const r = (await this.request({ type: 'sessions.past', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionsPastAnswer;
+  }
+
+  /**
+   * Read another session (`session.read`, docs/HOSTS.md §4.28): its brief, a page (`before`,
+   * `limit`) or one turn (`turn`), by handle (`ref`) or `target`. A refusal throws a `CommandError`
+   * with its code (the `RefReason`) and `detail`; an older daemon answers `invalid_frame`.
+   */
+  async sessionRead(q: SessionReadQuery): Promise<SessionReadAnswer> {
+    const r = (await this.request({ type: 'session.read', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionReadAnswer;
   }
 
   /**

@@ -125,7 +125,7 @@ function typedText(v: Record<string, unknown>): string | undefined {
 }
 
 /** The harness's own title on a line: `custom-title` (a rename) wins over `ai-title`, which wins over an older `summary`. */
-function nativeTitle(v: Record<string, unknown>): { rank: number; title: string } | undefined {
+export function nativeTitle(v: Record<string, unknown>): { rank: number; title: string } | undefined {
   const s = (x: unknown) => (typeof x === 'string' && x.trim() ? x.trim() : undefined);
   if (v.type === 'custom-title' && s(v.customTitle)) return { rank: 3, title: s(v.customTitle)! };
   if (v.type === 'ai-title' && s(v.aiTitle)) return { rank: 2, title: s(v.aiTitle)! };

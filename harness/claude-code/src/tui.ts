@@ -10,7 +10,7 @@ import type {
   RunSpec,
   SteerResult,
 } from '@agents-io/protocol';
-import { preface } from './content.js';
+import { escapeOwnLines, preface } from './content.js';
 import { AsyncQueue } from './queue.js';
 import { approvalPreview, inputSummary, itemTitle, itemType, planSteps, preview, resultPreviewText, riskOf } from './tools.js';
 
@@ -282,7 +282,7 @@ export class ClaudeTuiSession implements HarnessSession {
         } else if (c.type === 'transcript') body.push(`${c.speaker ? `${c.speaker}: ` : ''}${c.text}`);
         else if (c.type === 'event') body.push(`[event ${c.name}] ${JSON.stringify(c.data).slice(0, 2000)}`);
       }
-      parts.push(`${preface(i)}\n${body.join('\n')}`);
+      parts.push(`${preface(i)}\n${escapeOwnLines(body.join('\n'))}`);
     }
     return parts.join('\n\n');
   }

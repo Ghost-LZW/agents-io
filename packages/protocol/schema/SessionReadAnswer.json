@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionReadAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "ref",
+    "text",
+    "mode",
+    "turns",
+    "target",
+    "source"
+  ],
+  "properties": {
+    "ref": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    },
+    "mode": {
+      "anyOf": [
+        {
+          "const": "brief",
+          "type": "string"
+        },
+        {
+          "const": "page",
+          "type": "string"
+        },
+        {
+          "const": "turn",
+          "type": "string"
+        }
+      ]
+    },
+    "turns": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "total"
+      ],
+      "properties": {
+        "total": {
+          "type": "number"
+        },
+        "first": {
+          "type": "number"
+        },
+        "last": {
+          "type": "number"
+        },
+        "asOf": {
+          "type": "number"
+        }
+      }
+    },
+    "more": {
+      "type": "boolean"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "session"
+          ],
+          "properties": {
+            "session": {
+              "minLength": 1,
+              "maxLength": 512,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "machine",
+            "kind",
+            "nativeId"
+          ],
+          "properties": {
+            "machine": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "kind": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "nativeId": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "machine",
+            "pane"
+          ],
+          "properties": {
+            "machine": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "pane": {
+              "type": "object",
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "server": {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "id": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "machine",
+            "observed"
+          ],
+          "properties": {
+            "machine": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "observed": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "source": {
+      "anyOf": [
+        {
+          "const": "log",
+          "type": "string"
+        },
+        {
+          "const": "transcript",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "type": "string"
+        }
+      ]
+    },
+    "working": {
+      "const": true,
+      "type": "boolean"
+    }
+  }
+}

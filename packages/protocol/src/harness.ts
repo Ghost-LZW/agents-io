@@ -194,6 +194,45 @@ export interface NativePast {
   bytes?: number;
 }
 
+/**
+ * A piece of a prompt in a harness's own transcript (`HarnessAdapter.readTurns`, docs/design/
+ * session-references §3.1): its text as the transcript holds it (injected context, agents-io's
+ * preamble and the like are dropped by the reduction, not here), or an image, audio or a file (by name).
+ */
+export type TranscriptBlock = { type: 'text'; text: string } | { type: 'image' | 'audio' } | { type: 'file'; name?: string };
+
+/**
+ * One prompt of a transcript's turn: what a person typed in the terminal (`preamble` absent), or one
+ * input agents-io handed the harness, after its preamble line (`preamble`: that line as written, e.g.
+ * `[agents-io input from=… kind=… …]`), which the host reads the speaker class from.
+ */
+export interface TranscriptPrompt {
+  preamble?: string;
+  /** It shares its user line with the prompt before it (several inputs in one message): the host classes it at most as that line's lowest before it. */
+  joined?: true;
+  content: TranscriptBlock[];
+}
+
+/**
+ * One turn of a transcript, oldest first: its prompts (the line that opened it and those that
+ * joined it), the last assistant text of the turn (`answer`), how it ended (`running`: not ended
+ * when the transcript was read), and when it started and ended (epoch ms, when the transcript says).
+ */
+export interface TranscriptTurn {
+  prompts: TranscriptPrompt[];
+  answer?: string;
+  status: 'completed' | 'interrupted' | 'failed' | 'running';
+  at?: number;
+  endedAt?: number;
+}
+
+/** What `HarnessAdapter.readTurns` read: the turns, the directory the transcript says it ran in (absolute), the harness's own title when it wrote one. */
+export interface TranscriptRead {
+  turns: TranscriptTurn[];
+  cwd?: string;
+  title?: string;
+}
+
 export type SteerResult = 'steered' | 'stale' | 'not_steerable' | 'no_active_turn' | 'unsupported';
 
 /** Every `SteerResult` (what a bridged harness's `steer` may answer). */
@@ -232,6 +271,16 @@ export interface HarnessAdapter {
    * adapter has none.
    */
   pastSessions?(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }>;
+  /**
+   * One of the harness's own sessions on this machine, as turns (docs/design/session-references
+   * §3.1, §4.1; INVARIANTS RF-1): from its transcript in its config dir or home, oldest first; each
+   * turn's prompts (the lines that opened or joined it; tool results, reasoning, meta lines, side
+   * chains and subagents are not prompts) and its last assistant text. Undefined: no such session
+   * here. Read on demand for a reader the host allowed, never stored; the host reduces it (the
+   * brief), so nothing of the transcript but the reduction leaves the host. The host calls it for its
+   * in-process instances on its own machine; a bridged or remote adapter has none.
+   */
+  readTurns?(q: { nativeId: string }): Promise<TranscriptRead | undefined>;
   /**
    * How to start the harness's own terminal UI as another client of an open session
    * (decision 15), when the harness has several clients per session (Codex: `--remote` on

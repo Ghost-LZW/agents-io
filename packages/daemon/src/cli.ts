@@ -6,7 +6,8 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionArchiveAnswer, SessionCreateAnswer, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import { READ_PAGE_LIMIT_DEFAULT } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -98,6 +99,12 @@ local ends (as the local principal)
                                                                        harnesses' own on this machine, with titles and times; --under: the
                                                                        directory's subdirectories too; the last line says how to page on;
                                                                        65 a refused value (machine_unknown, no_agent), 69 an older daemon)
+  aio session   read <session key | rf_… | local/<kind>/<native id>> [--before n] [--limit n] [--turn n] [--json]
+                                                                      (another session as a brief: its prompts (owner, agent, someone
+                                                                       else) and final answers, never its tools; --before/--limit: a page
+                                                                       of older turns; --turn: one turn in full; prints its handle rf_…;
+                                                                       65 not_found or a bad value, 69 not readable here yet or an older
+                                                                       daemon, 77 not allowed)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
 
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
@@ -257,6 +264,7 @@ export function parseCli(argv: string[]): CliArgs {
         allow: { type: 'boolean' },
         deny: { type: 'boolean' },
         choose: { type: 'string' },
+        turn: { type: 'string' },
       },
     });
   } catch (e) {
@@ -1090,6 +1098,69 @@ async function closeCmd(a: CliArgs): Promise<number> {
     }
     if (a.values.json) console.log(JSON.stringify(answers, null, 2));
     return code;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * What `aio session read` names: a handle (`rf_…`), a harness session on a machine
+ * (`<machine>/<kind>/<native id>`, its machine name without a colon), or a session key.
+ */
+export function readTarget(arg: string): { ref: string } | { target: RefTarget } {
+  if (/^rf_/.test(arg)) return { ref: arg };
+  const parts = arg.split('/');
+  if (parts.length === 3 && parts.every((p) => p.length > 0) && !parts[0]!.includes(':')) return { target: { machine: parts[0]!, kind: parts[1]!, nativeId: parts[2]! } };
+  if (/^\d+$/.test(arg)) throw new ConfigError(`session read: ${arg}: give a session key, rf_… or <machine>/<kind>/<native id> (numbers from a listing are not here yet)`);
+  return { target: { session: arg } };
+}
+
+/** A whole number option of `aio session read`. */
+function wholeOption(a: CliArgs, k: string, max?: number): number | undefined {
+  const v = str(a, k);
+  if (v === undefined) return undefined;
+  if (!/^[1-9]\d*$/.test(v) || (max !== undefined && Number(v) > max)) throw new ConfigError(`--${k}: a whole number from 1${max !== undefined ? ` to ${max}` : ''}`);
+  return Number(v);
+}
+
+/**
+ * `aio session read <target>` (docs/HOSTS.md §4.28; docs/design/session-references §5.4): another
+ * session as the local person reads it: its brief (`--before` / `--limit`: a page of older turns;
+ * `--turn`: one turn in full), the text on stdout and the handle on stderr; `--json` the answer.
+ * Exit codes: 0; 65 `not_found` or a bad value; 69 no daemon, an older one, or not readable here
+ * yet (`not_yet`, `unsupported`); 75 `away`; 77 `not_allowed`; 1 `failed`.
+ */
+async function sessionCmd(a: CliArgs): Promise<number> {
+  const [sub, arg, ...extra] = a.rest;
+  if (sub !== 'read' || arg === undefined || extra.length) throw new ConfigError('usage: aio session read <session key | rf_… | local/<kind>/<native id>> [--before n] [--limit n] [--turn n] [--json]');
+  const turn = wholeOption(a, 'turn');
+  const before = wholeOption(a, 'before');
+  const limit = wholeOption(a, 'limit', 20);
+  if (turn !== undefined && (before !== undefined || limit !== undefined)) throw new ConfigError('session read: --turn goes alone (--before and --limit are for a page)');
+  const q: SessionReadQuery = { ...readTarget(arg), ...(before !== undefined ? { before } : {}), ...(limit !== undefined ? { limit } : {}), ...(turn !== undefined ? { turn } : {}) };
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let r: SessionReadAnswer;
+    try {
+      r = await client.sessionRead(q);
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame') {
+        console.error('aio session read: this daemon is older: it cannot read sessions (upgrade it)');
+        return 69;
+      }
+      console.error(`${e.code}: ${e.message}`);
+      return e.code === 'not_allowed' ? 77 : e.code === 'not_found' || e.code === 'bad_request' ? 65 : e.code === 'not_yet' || e.code === 'unsupported' ? 69 : e.code === 'away' ? 75 : 1;
+    }
+    if (a.values.json) {
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    console.log(r.text);
+    // Older turns go on from the oldest shown; a page that showed none (each had nothing left) from the oldest it covered.
+    const next = r.turns.first ?? Math.max(1, (before ?? r.turns.total + 1) - (limit ?? READ_PAGE_LIMIT_DEFAULT));
+    console.error(`${r.ref}${r.mode === 'page' && r.more ? ` (older turns: aio session read ${r.ref} --before ${next})` : ''}`);
+    return 0;
   } finally {
     client.close();
   }
@@ -2131,7 +2202,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
