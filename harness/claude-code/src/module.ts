@@ -101,6 +101,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
       ...(x.extraArgs ? { extraArgs: x.extraArgs } : {}),
       ...(x.additionalDirectories ? { additionalDirectories: x.additionalDirectories } : {}),
       ...(init.blobs ? { blobs: init.blobs } : {}),
+      ...(init.sessionFiles !== undefined ? { sessionFiles: init.sessionFiles } : {}),
     };
     return new ClaudeCodeHarness(config);
   },

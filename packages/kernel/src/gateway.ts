@@ -108,6 +108,9 @@ import {
   CommandModelSource,
   hasProcessSettings,
   sameModelProcess,
+  processSessionFilesDir,
+  sessionFilesDir,
+  sweepProcessSessionFiles,
   type CatalogEntry,
   type ModelProcessSettings,
   type ModelResolution,
@@ -603,6 +606,9 @@ export class Gateway {
   readonly blobs: FsBlobStore;
   /** The blob store as harness adapters get it (`HarnessFactoryInit.blobs`, the built-in ones too): read-only, bound. */
   readonly harnessBlobs: BlobAccess;
+  /** The session files root (`<dataDir>/session-files`, with a persistent log only) and this process's directory in it, which adapters get (`HarnessFactoryInit.sessionFiles`). */
+  private readonly sessionFilesRoot: string | undefined;
+  private readonly sessionFiles: string | undefined;
   /** The harness kinds (`GatewayOptions.harnessRegistry`): how instances are built, and what each kind declares. */
   readonly harnessRegistry: HarnessRegistry;
   /** The channel types (`GatewayOptions.channelRegistry`): how configured channels are built, who owns their ids, their default evidence. */
@@ -768,6 +774,10 @@ export class Gateway {
     this.namedRuns = new NamedRuns(modules.runDefaults(), (n) => Object.hasOwn(c.harnesses, n));
     this.namedRuns.check();
     this.modelSource = new CommandModelSource(() => c.models, (level, msg) => this.log(level, msg), process.env, { configure: 'the models section of the config' });
+    // Session files (a resolved model's settings overlays, PL-2) only where this daemon owns its data directory (a persistent log): emptied below.
+    // Under this process's pid: a daemon has no lock of its data directory, so it never sweeps a live one's (`sweepSessionFiles`).
+    this.sessionFilesRoot = !o.log && c.logPath !== ':memory:' ? sessionFilesDir(c.dataDir) : undefined;
+    this.sessionFiles = this.sessionFilesRoot !== undefined ? processSessionFilesDir(this.sessionFilesRoot) : undefined;
     // The default instance must be usable (e.g. its env refs set); others fail when a turn names them.
     // A module default is checked in `start`, once its module is loaded.
     if (o.harness || o.buildHarness || c.harnesses[c.defaultHarness]?.kind !== 'module') this.harness();
@@ -781,6 +791,7 @@ export class Gateway {
       privateDir(dirname(c.logPath), warn);
       privateDb(c.logPath, warn);
     }
+
     const log = o.log ?? new SqliteSessionLog({ path: c.logPath });
     const db = log instanceof SqliteSessionLog ? { db: log.db } : {};
     // RS-9: the host queue, outbox, launch records and host table share the log's database.
@@ -1464,6 +1475,7 @@ export class Gateway {
     try {
       // The modules' identities (the stranger approval's guests) before any input is identified.
       modules.identities((id, entries) => gw.setExtraIdentities(`module:${id}`, entries));
+      gw.sweepSessionFiles('start');
       await gw.loadHarnessModules();
       await gw.probeHarnesses();
       gw.harness();
@@ -1488,6 +1500,8 @@ export class Gateway {
       if (o.listen !== false) {
         gw.server = new LocalServer(gw, o.config.socketPath);
         await gw.server.listen();
+        // This daemon holds the socket: the data directory is its own, every other process's session files are stale.
+        gw.sweepSessionFiles('listening');
         // The socket directory is private (0700) by now; the token file is 0600 in it.
         gw.tokenFile = tokenPath(o.config.socketPath);
         writeTokenFile(gw.tokenFile, gw.token);
@@ -2005,6 +2019,17 @@ export class Gateway {
     return parsePlace(this.records.flag(placeFlag(sessionKey)));
   }
 
+  /**
+   * The session files a previous process left (it stopped without closing its sessions, or crashed)
+   * are removed (PL-2): at `'start'`, before any session opens, a dead process's (a live pid's may be
+   * a daemon starting at the same time); once `'listening'` on the socket, every other process's.
+   */
+  private sweepSessionFiles(when: 'start' | 'listening'): void {
+    if (this.sessionFilesRoot === undefined) return;
+    const n = sweepProcessSessionFiles(this.sessionFilesRoot, when);
+    if (n) this.log('info', `removed ${n} session file director${n === 1 ? 'y' : 'ies'} a previous daemon left`);
+  }
+
   /** An instance's adapter, built now: a registered kind's by its module, a module instance wraps what its factory returned at start. */
   private build(inst: HarnessInstance): HarnessAdapter {
     const own = this.o.buildHarness?.(inst);
@@ -2019,6 +2044,7 @@ export class Gateway {
         log: this.instanceLog(inst.name),
         harness: (name) => this.otherInstance(name),
         kernel: this.harnessKernel(),
+        ...(this.sessionFiles !== undefined ? { sessionFiles: this.sessionFiles } : {}),
       });
     const a = this.moduleAdapters.get(inst.name);
     if (!a) throw new Error(inst.unavailable ? `harness instance ${inst.name} is unavailable: ${inst.unavailable}` : `harness instance ${inst.name}: its module was not loaded`);
@@ -2073,6 +2099,7 @@ export class Gateway {
         log: this.instanceLog(inst.name),
         harness: (name) => this.otherInstance(name),
         blobs: this.harnessBlobs,
+        ...(this.sessionFiles !== undefined ? { sessionFiles: this.sessionFiles } : {}),
         env: inst.env,
         profiles: inst.profiles,
         commands: (cli) => {
@@ -5109,7 +5136,7 @@ ${a.summary}` }],
           let r = this.localModels.get(sessionKey);
           if (!r || r.name !== catalog || r.instance !== run.harness) {
             const x = await this.localResolve(catalog, run.harness);
-            if (!x.ok) throw Object.assign(new Error(`${x.error.code}: ${x.error.message}`), { code: x.error.code });
+            if (!x.ok) throw Object.assign(new Error(`${x.error.code}: ${x.error.message}`), { code: x.error.code, detail: x.error.detail });
             r = x.value;
             this.localModels.set(sessionKey, r);
             if (r.warn.length) this.hub.append(sessionKey, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'model_warn', message: `${r.name}: ${r.warn.join('; ')}`.slice(0, 2000) } });
@@ -7209,7 +7236,17 @@ ${a.summary}` }],
     } catch (e) {
       return { ok: false, error: { code: 'model_unavailable', message: `${instance} cannot start on this machine: ${e instanceof Error ? e.message : String(e)}`, detail: { model: name } } };
     }
-    return this.modelSource.resolve(name, inst, declares);
+    const r = await this.modelSource.resolve(name, inst, declares);
+    if (!r.ok) return r;
+    // What the adapter could not do with these settings is refused here, at the create's check, not at the first message.
+    let why: string | undefined;
+    try {
+      why = innerAdapter(this.harness(instance)).modelLaunchRefused?.({ launchArgs: r.value.settings.launchArgs, unsetEnv: r.value.settings.unset, options: inst.options });
+    } catch (e) {
+      why = e instanceof Error ? e.message : String(e);
+    }
+    if (why !== undefined) return { ok: false, error: { code: 'model_unavailable', message: `${name} cannot run on ${instance} here: ${why}`, detail: { model: name, reason: 'settings_overlay' } } };
+    return r;
   }
 
   /**
@@ -8206,7 +8243,7 @@ export class InstanceHarness extends WrappedHarness implements HarnessAdapter {
 export function buildHarness(
   i: HarnessInstance,
   blobs?: BlobAccess,
-  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness']; kernel?: HarnessKernel } = {},
+  o: { registry?: HarnessRegistry; log?: HarnessFactoryInit['log']; harness?: HarnessFactoryInit['harness']; kernel?: HarnessKernel; sessionFiles?: string } = {},
 ): InstanceHarness {
   if (i.unavailable) throw new Error(`harness instance ${i.name} is unavailable: ${i.unavailable}`);
   if (i.kind === 'module') throw new Error(`harness instance ${i.name} is a module harness; the gateway loads it at start`);
@@ -8223,6 +8260,7 @@ export function buildHarness(
         throw new Error(`harness instance ${i.name}: no instance ${JSON.stringify(name)} outside a gateway`);
       }),
     ...(blobs ? { blobs } : {}),
+    ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}),
     launch: i.launch,
     env: i.env,
     profiles: i.profiles,

@@ -282,6 +282,14 @@ export class ClaudeCodeSession implements HarnessSession {
     this.mode = init.permissionMode ?? permissionModeFor(init.profile, init.args.run.model);
   }
 
+  private readonly endHooks: (() => void)[] = [];
+
+  /** Run `f` once the session's CLI is over (its messages ended: it exited, or the session closed), before `close` resolves; at once when it is. */
+  onEnded(f: () => void): void {
+    if (this.exited) f();
+    else this.endHooks.push(f);
+  }
+
   /** Called once by the adapter after `query()` returned. */
   attach(q: QueryLike): void {
     this.q = q;
@@ -824,6 +832,13 @@ export class ClaudeCodeSession implements HarnessSession {
       failure = err;
     }
     this.exited = true;
+    for (const f of this.endHooks.splice(0)) {
+      try {
+        f();
+      } catch {
+        // a hook's failure is not the session's
+      }
+    }
     if (this.carried.size) this.giveUpCarried();
     for (const req of [...this.requests.values()]) this.cancelRequest(req, 'runtime_cancelled');
     const t = this.turn;

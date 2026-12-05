@@ -1,9 +1,11 @@
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { RunSpec } from '@agents-io/protocol';
 import { loadConfig, writePaneDefault, type Instance } from '../src/config.js';
+import { CREDENTIAL_HELPERS } from '@agents-io/harness-claude-code';
 import { claudePaneCommand } from '../src/pane/command.js';
 
 /*
@@ -53,17 +55,51 @@ describe('pane: the Claude Code command line', () => {
     expect(readdirSync(dir)).toEqual(['config.json']);
   });
 
-  it('a resolved model\'s settings file is layered with the instance\'s: alone, the file; over an object, its env merged in; over the instance\'s own file, refused model_unavailable #PL-8', () => {
+  it('a resolved model\'s settings file is laid over the instance\'s in a private session file (0600, in a 0700 directory) named by host and binding: its own file\'s permissions kept, the routing env over its env, the unset variable and the credential helpers emptied; isolated, the routing alone; an unreadable own file or no directory is refused model_unavailable, naming no value #PL-2 #PL-8', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aio-pane-settings-'));
-    const file = join(dir, 'route.json');
-    writeFileSync(file, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.com' } }));
-    const args = { uuid: 'u-1', run: run(), modelLaunchArgs: ['--settings', file] };
-    const at = (argv: string[]) => argv[argv.indexOf('--settings') + 1];
-    expect(at(claudePaneCommand(inst, args, {}).argv)).toBe(file);
-    const withObject = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: { env: { KEEP: '1' }, permissions: { deny: ['Bash(rm:*)'] } } } } as unknown as Instance;
-    expect(JSON.parse(at(claudePaneCommand(withObject, args, {}).argv))).toEqual({ env: { KEEP: '1', ANTHROPIC_BASE_URL: 'https://gateway.example.com' }, permissions: { deny: ['Bash(rm:*)'] } });
-    const withFile = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: '/etc/owner-settings.json' } } as unknown as Instance;
-    expect(() => claudePaneCommand(withFile, args, {})).toThrow(expect.objectContaining({ code: 'model_unavailable' }));
-    expect(at(claudePaneCommand(withFile, { uuid: 'u-2', run: run() }, {}).argv)).toBe('/etc/owner-settings.json');
+    const files = join(dir, 'session-files');
+    const key = `made-up-key-${randomUUID()}`;
+    const route = join(dir, 'route.json');
+    writeFileSync(route, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key } }));
+    const ownFile = join(dir, 'owner-settings.json');
+    writeFileSync(ownFile, JSON.stringify({ env: { KEEP: '1', ANTHROPIC_API_KEY: 'made-up-owner' }, permissions: { deny: ['Bash(rm:*)'] } }));
+    const args = { uuid: 'u-1', run: run(), modelLaunchArgs: ['--settings', route], modelUnset: ['ANTHROPIC_API_KEY'], sessionFiles: { dir: files, session: 'b_1', host: 'h_a' } };
+    // The catalog routes elsewhere: every credential helper emptied (no helper of the person's, in any settings layer, hands its key to that endpoint).
+    const helpers = Object.fromEntries(CREDENTIAL_HELPERS.map((h) => [h, '']));
+    const at = (argv: string[]) => argv[argv.indexOf('--settings') + 1]!;
+    const withFile = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: ownFile } } as unknown as Instance;
+    const c = claudePaneCommand(withFile, args, {});
+    expect(c.settingsFile).toBe(at(c.argv));
+    expect(c.settingsFile!.startsWith(files + '/')).toBe(true);
+    expect(statSync(c.settingsFile!).mode & 0o777).toBe(0o600);
+    expect(statSync(files).mode & 0o777).toBe(0o700);
+    expect(JSON.parse(readFileSync(c.settingsFile!, 'utf8'))).toEqual({ env: { KEEP: '1', ANTHROPIC_API_KEY: '', ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key }, permissions: { deny: ['Bash(rm:*)'] }, ...helpers });
+    // Never the content on the command line or in the environment it is given.
+    expect(JSON.stringify([c.argv, c.env, c.unset, c.note])).not.toContain(key);
+    const withObject = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: { env: { KEEP: '2' }, permissions: { deny: ['WebFetch'] } } } } as unknown as Instance;
+    const o = claudePaneCommand(withObject, args, {});
+    expect(JSON.parse(readFileSync(at(o.argv), 'utf8'))).toEqual({ env: { KEEP: '2', ANTHROPIC_API_KEY: '', ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key }, permissions: { deny: ['WebFetch'] }, ...helpers });
+    const iso = claudePaneCommand(withFile, { ...args, isolatedPosture: true }, {});
+    expect(JSON.parse(readFileSync(at(iso.argv), 'utf8'))).toEqual({ env: { ANTHROPIC_API_KEY: '', ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key }, ...helpers });
+    // One name per host and binding (a restarted executor writes it again where the terminal UI points; another host's same binding id is another file).
+    expect(readdirSync(files)).toEqual(['pane-h_a~b_1.json']);
+    const other = claudePaneCommand(withFile, { ...args, sessionFiles: { dir: files, session: 'b_1', host: 'h_b' } }, {});
+    expect(readdirSync(files).sort()).toEqual(['pane-h_a~b_1.json', 'pane-h_b~b_1.json']);
+    rmSync(other.settingsFile!);
+    const missing = { ...inst, launch: { claudePath: '/opt/stub/claude', settings: join(dir, 'none.json') } } as unknown as Instance;
+    for (const [i, a] of [[missing, args], [withFile, { ...args, sessionFiles: { dir: undefined, session: 'b_1' } }]] as const) {
+      let err: (Error & { code?: string; detail?: unknown }) | undefined;
+      try {
+        claudePaneCommand(i, a, {});
+      } catch (e) {
+        err = e as Error & { code?: string };
+      }
+      expect(err).toMatchObject({ code: 'model_unavailable', detail: { reason: 'settings_overlay' } });
+      expect(JSON.stringify([err!.message, err!.detail])).not.toContain('made-up');
+    }
+    expect(readdirSync(files)).toEqual(['pane-h_a~b_1.json']);
+    // Without a resolved settings file: the instance's own, as it was.
+    expect(at(claudePaneCommand(withFile, { uuid: 'u-2', run: run() }, {}).argv)).toBe(ownFile);
+    rmSync(dir, { recursive: true, force: true });
   });
 });

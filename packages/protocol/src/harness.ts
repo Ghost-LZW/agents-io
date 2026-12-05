@@ -52,9 +52,10 @@ export interface HarnessOpenArgs {
   unsetEnv?: string[];
   /**
    * A resolved model's command-line arguments for this session's harness process, already through
-   * the adapter's allowlist (`modelArgs`, INVARIANTS PL-8): only `launch` entries, never a
-   * permission, tool, MCP, settings or prompt flag (an adapter whose allowlist has no `launch`
-   * entry, as Claude Code's, never gets any). Never logged.
+   * the adapter's allowlist (`modelArgs`, INVARIANTS PL-8): only `launch` entries and a `settings`
+   * entry's routing-only file (Claude Code's `--settings <path>`, laid over the instance's own
+   * settings in a private session file, `HarnessFactoryInit.sessionFiles`), never a permission,
+   * tool, MCP or prompt flag. Never logged.
    */
   launchArgs?: string[];
 }
@@ -357,6 +358,18 @@ export interface HarnessAdapter {
    */
   readonly modelArgs?: readonly ModelArgRule[];
   /**
+   * Feature `models`: why this adapter could not open a session with a resolved model's process
+   * settings (`launchArgs`, `unsetEnv` as `HarnessOpenArgs` would carry them), or undefined. The
+   * host asks it when it resolves a name for a create or a set (this machine's create check, an
+   * executor's `place.check`), so what cannot be done is refused `model_unavailable` there
+   * (`detail.reason: "settings_overlay"`), not at the first message. It names no value (PL-2).
+   * `options`: the instance's own adapter options (what each of its opens gets in `HarnessOpenArgs.options`),
+   * so the check reads the settings its opens will. Claude Code: a resolved settings file over an
+   * instance's own settings that cannot be read as a JSON object, or with no session files directory
+   * to write the overlay in while there is something to lay it over or hide. Absent: nothing to refuse.
+   */
+  modelLaunchRefused?(s: { launchArgs?: readonly string[]; unsetEnv?: readonly string[]; options?: Readonly<Record<string, unknown>> }): string | undefined;
+  /**
    * Static: `'durable'` means a turn is dispatched by recording it, not by a call that waits for
    * the harness (a harness on another machine, docs/design/host-executor §6.2). For such an adapter
    * the session layer writes `turn.started{initiator:'host'}` itself and calls the session's
@@ -528,6 +541,15 @@ export interface HarnessFactoryInit {
    * with the same view; absent when the host has none.
    */
   blobs?: BlobAccess;
+  /**
+   * The host's session files directory: private (0700), in agents-io's own state on this machine
+   * (the daemon's `processSessionFilesDir` under its data directory, an executor's `sessionFilesDir`
+   * under its state directory), shared by its instances. An adapter keeps there only a file a session
+   * needs while it is open (Claude Code: a resolved model's settings overlay), 0600, named by
+   * `sessionFileName` (never by a secret), and removes it when the session ends; the host removes
+   * what a previous process left at its start. Never logged. Absent: none.
+   */
+  sessionFiles?: string;
 }
 
 /**

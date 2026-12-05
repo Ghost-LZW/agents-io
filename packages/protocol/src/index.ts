@@ -16,6 +16,7 @@ export * from './exec-wire.js';
 export * from './model-source.js';
 export * from './model-runner.js';
 export * from './keyfile.js';
+export * from './session-files.js';
 export * from './client.js';
 export * from './host.js';
 export * from './watch.js';

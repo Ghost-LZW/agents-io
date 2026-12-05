@@ -1,4 +1,4 @@
-import { defaultProfile, isEffort, layerResolvedSettings, permissionModeFor, type ClaudeProfile } from '@agents-io/harness-claude-code';
+import { defaultProfile, isEffort, permissionModeFor, settingsOverlay, type ClaudeProfile } from '@agents-io/harness-claude-code';
 import type { RunSpec } from '@agents-io/protocol';
 import { findOnPath, type Instance } from '../config.js';
 
@@ -18,7 +18,9 @@ import { findOnPath, type Instance } from '../config.js';
  * `env` over it (a `null` one removed), its `configDir` as `CLAUDE_CONFIG_DIR`, with the
  * parent-session markers unset (as `aio tui` does). Its `settings`, `settingSources`, `plugins` and
  * `additionalDirectories` go as the CLI's own flags, as the headless adapter passes them (not in the
- * isolated posture); its `mcpServers`, `skills` and `extraArgs` are not given to the terminal UI yet. The effort goes as `--effort` when it is a level Claude Code takes (as the
+ * isolated posture); with a resolved model's settings file, `--settings` is a private overlay file
+ * instead (`settingsOverlay`, its routing env over the instance's settings; in the isolated posture the
+ * routing alone), which the pane session removes when it ends; its `mcpServers`, `skills` and `extraArgs` are not given to the terminal UI yet. The effort goes as `--effort` when it is a level Claude Code takes (as the
  * headless session checks it); another is left out and named in `note`.
  */
 
@@ -45,6 +47,8 @@ export interface PaneCommand {
   unset: string[];
   /** What the open asked for that the terminal UI does not take. */
   note?: string;
+  /** The private settings overlay written for it (a resolved model's settings file, `settingsOverlay`): its session removes it when it ends. */
+  settingsFile?: string;
 }
 
 export interface PaneCommandArgs {
@@ -60,8 +64,14 @@ export interface PaneCommandArgs {
    */
   modelEnv?: Readonly<Record<string, string>>;
   modelUnset?: readonly string[];
-  /** A resolved model's command-line settings (its `--settings` file, PL-8), layered with the instance's by `layerResolvedSettings`. */
+  /**
+   * A resolved model's command-line settings (its `--settings` file, PL-8), laid over the instance's
+   * in a private session file (`settingsOverlay`) in `sessionFiles.dir`, named by `sessionFiles.host` and
+   * `.session` alone (`pane-<host>~<binding>.json`: every host's runtime shares the directory; a restarted
+   * executor following the terminal UI again writes it where it points).
+   */
   modelLaunchArgs?: readonly string[];
+  sessionFiles?: { dir: string | undefined; session: string; host?: string };
   instructions?: string;
   disallowedTools?: readonly string[];
   isolatedPosture?: boolean;
@@ -70,14 +80,21 @@ export interface PaneCommandArgs {
 
 const coded = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
 
-/** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
-/** The terminal UI's `--settings`: the instance's, with a resolved model's file layered over it (`layerResolvedSettings`); a refusal throws `model_unavailable`. */
-function settingsArg(own: string | Record<string, unknown> | undefined, modelLaunchArgs: readonly string[] | undefined): string[] {
-  const l = layerResolvedSettings(own as never, modelLaunchArgs);
-  if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch' });
-  return l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)];
+/**
+ * The terminal UI's `--settings`: the instance's own (none in the isolated posture), or with a resolved
+ * model's settings file the private overlay (`settingsOverlay`: a path, never its content on the command
+ * line); a refusal throws `model_unavailable` naming no value.
+ */
+function settingsArg(own: string | Record<string, unknown> | undefined, a: PaneCommandArgs, isolated: boolean, sources: readonly string[] | undefined): { argv: string[]; file?: string } {
+  const host = a.sessionFiles?.host;
+  // The terminal UI loads the user, project and local settings unless `--setting-sources` (given outside the isolated posture) leaves them out.
+  const lowerLayers = isolated || sources === undefined || sources.length > 0;
+  const l = settingsOverlay(own, { launchArgs: a.modelLaunchArgs, unsetEnv: a.modelUnset }, { dir: a.sessionFiles?.dir, owner: host !== undefined ? `pane-${host}` : 'pane', session: a.sessionFiles?.session ?? a.uuid, isolated, stable: true, lowerLayers });
+  if (!l.ok) throw coded('model_unavailable', l.message, { step: 'launch', reason: 'settings_overlay' });
+  return { argv: l.settings === undefined ? [] : ['--settings', typeof l.settings === 'string' ? l.settings : JSON.stringify(l.settings)], ...(l.file ? { file: l.file } : {}) };
 }
 
+/** The launch of a Claude Code instance in a pane; throws `pane_start_failed` (step `launch`) when there is no `claude` to run. */
 export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Readonly<Record<string, string | undefined>>): PaneCommand {
   const launch = (inst.launch ?? {}) as { claudePath?: string; configDir?: string; settings?: string | Record<string, unknown>; settingSources?: string[]; plugins?: string[]; additionalDirectories?: string[] };
   const env: Record<string, string> = {};
@@ -103,10 +120,12 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
   // The instance's flag-layer settings, setting sources, plugin and extra directories, as the headless
   // adapter gives them (none in the isolated posture); its `"env:NAME"` settings are already in `env`.
   const dirs = isolated ? [] : [...new Set([...(launch.additionalDirectories ?? []), ...((raw as { additionalDirectories?: string[] }).additionalDirectories ?? [])])];
+  // Last: it may write the overlay, and nothing after it throws.
+  const settings = settingsArg(launch.settings, a, isolated, launch.settingSources);
   const layered = isolated
-    ? []
+    ? settings.argv
     : [
-        ...settingsArg(launch.settings, a.modelLaunchArgs),
+        ...settings.argv,
         ...(launch.settingSources ? ['--setting-sources', launch.settingSources.join(',')] : []),
         ...(launch.plugins ?? []).flatMap((p) => ['--plugin-dir', p]),
         ...dirs.flatMap((d) => ['--add-dir', d]),
@@ -125,7 +144,7 @@ export function claudePaneCommand(inst: Instance, a: PaneCommandArgs, base: Read
     ...(a.prompt ? ['--', a.prompt] : []),
   ];
   const left = a.run.effort && !isEffort(a.run.effort) ? [`effort ${a.run.effort}`] : [];
-  return { argv, env, unset: [...new Set([...PARENT_SESSION_ENV, ...(a.modelUnset ?? [])])], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}) };
+  return { argv, env, unset: [...new Set([...PARENT_SESSION_ENV, ...(a.modelUnset ?? [])])], ...(left.length ? { note: `the terminal UI does not take ${left.join(', ')}` } : {}), ...(settings.file ? { settingsFile: settings.file } : {}) };
 }
 
 /** The first message as the terminal UI's initial prompt: its text blocks, joined; undefined when it has none. */

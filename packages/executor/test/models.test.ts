@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -255,6 +255,49 @@ describe('a model resolver on an executor', () => {
     expect(await src.resolve('ok', inst, OPEN)).toMatchObject({ ok: true, value: { model: 'm-1', settings: { env: { GW_KEY: 'k' } } } });
     const bypass = await sourceFor(stub.models, { profiles: { default: { bypassModels: ['m-*'] } } });
     expect(await bypass.src.resolve('ok', bypass.inst, OPEN)).toMatchObject({ ok: false, error: { code: 'model_unavailable', detail: { reason: 'bypass_models' } } });
+  });
+
+  it('a catalog\'s settings file over an instance\'s own settings that cannot be laid over is refused model_unavailable at place.check (the create\'s check), naming no value; a readable one passes; session files a previous executor left are removed at its start #PL-2 #PL-8', async () => {
+    const key = `made-up-key-${randomUUID()}`;
+    const dir = tmp('aio-overlay-exec-');
+    const route = join(dir, 'route.json');
+    writeFileSync(route, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key } }));
+    const ownFile = join(dir, 'owner-settings.json');
+    writeFileSync(ownFile, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
+    // A stand-in `claude` that only says its version (the adapter's probe).
+    const claude = join(dir, 'claude');
+    writeFileSync(claude, '#!/bin/sh\necho "2.1.291 (Claude Code)"\n', { mode: 0o755 });
+    const stub = stubResolver({ list: [{ name: 'routed', harness: 'claude-code' }], resolve: { routed: { harness: 'claude-code', args: ['--settings', route, '--model', 'gw-model-1'] } } });
+    const host = new FakeHost();
+    cleanup.push(() => host.close());
+    const url = await host.ready();
+    const s = setup(url, {
+      harnesses: {
+        bad: { use: 'claude-code', executable: claude, settings: join(dir, 'missing-settings.json') },
+        good: { use: 'claude-code', executable: claude, settings: ownFile },
+      },
+      models: stub.models,
+    });
+    // What a crashed executor left: removed at the start, before anything opens.
+    mkdirSync(join(s.stateDir, 'session-files'), { recursive: true });
+    writeFileSync(join(s.stateDir, 'session-files', 'claude-code~b_old~0000.json'), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: key } }), { mode: 0o600 });
+    const logs: string[] = [];
+    const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(logs), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    cleanup.push(() => exec.stop());
+    expect(readdirSync(join(s.stateDir, 'session-files'))).toEqual([]);
+    expect(statSync(join(s.stateDir, 'session-files')).mode & 0o777).toBe(0o700);
+    expect(logs.some((l) => l.includes('removed 1 session file'))).toBe(true);
+    await host.hello();
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+    host.send({ t: 'q', qid: 'q_bad', op: 'place.check', args: { namedModel: 'routed', target: 'bad' } });
+    const bad = await host.waitFor(() => host.link.frames.find((f) => f.t === 'qr' && f.qid === 'q_bad'));
+    expect(bad).toMatchObject({ ok: false, error: { code: 'model_unavailable', detail: { model: 'routed', reason: 'settings_overlay' } } });
+    host.send({ t: 'q', qid: 'q_good', op: 'place.check', args: { namedModel: 'routed', target: 'good' } });
+    expect(await host.waitFor(() => host.link.frames.find((f) => f.t === 'qr' && f.qid === 'q_good'))).toMatchObject({ ok: true, value: { target: 'good', model: { name: 'routed' } } });
+    // A check writes nothing; nothing of the made-up key in a frame, a log line or the state.
+    expect(readdirSync(join(s.stateDir, 'session-files'))).toEqual([]);
+    await exec.stop();
+    for (const [what, text] of [['frames', JSON.stringify(host.all())], ['logs', logs.join('\n')], ['state', filesUnder(s.stateDir)]] as const) expect(text.includes(key), what).toBe(false);
   });
 
   it('a name the resolver does not list, or lists as not ready, is refused without resolving it; a failing or wrong resolver is said with its one redacted line; a hung one and its children are stopped at the deadline #PL-3', async () => {

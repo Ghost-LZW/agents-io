@@ -954,6 +954,8 @@ built.
   a time.
 - **Allowlist.** Claude Code takes `--model` and `--effort` only: **no `--settings`** (a file or
   inline JSON can set permissions, hooks and a key helper; the endpoint and key come through `env`).
+  Since then: a routing-only settings file, laid over the instance's own (see "Settings overlay"
+  under the host half below).
   Codex takes `-m` / `--model` / `-c model=`, `-c model_reasoning_effort=`, and for its own
   app-server `-c model_provider=`, `-c model_providers.<id>.{name, base_url, env_key,
   env_key_instructions, wire_api, requires_openai_auth, request_max_retries, stream_max_retries,
@@ -1057,6 +1059,49 @@ INVARIANTS PL-2, PL-3, PL-4, PL-8), with these differences:
 - **Panes.** `executors.local`'s child config carries the daemon's `models` section, so a pane on
   this machine resolves the same names; on another machine `place.check` carries `pane` and
   `namedModel` together.
+- **Settings overlay (2026-12-05).** A catalog may hand Claude Code a settings file holding only its
+  routing `env` (`--settings <absolute path>`, checked at resolution, PL-8), so its endpoint wins over
+  the person's own settings. On the machine that runs the harness the adapter (headless) or the pane
+  command reads the instance's own `settings` (none, an object, inline JSON, or a file path: that
+  JSON), keeps everything but `env` exactly (permissions, hooks), lays the catalog's `env` over its
+  `env`, sets the resolution's `unset` variables empty in it (the flag layer wins over the user,
+  project and local settings the CLI also loads, so an empty value hides theirs; Claude Code reads
+  them by truthiness), sets the credential helpers (`apiKeyHelper`, `awsAuthRefresh`,
+  `awsCredentialExport`, `gcpAuthRefresh`) empty when the catalog's env routes the model (anything
+  but the model-choice variables), so no helper of the person's in any layer hands its key to the
+  catalog's endpoint, and writes the result to a private session file
+  (`HarnessFactoryInit.sessionFiles`: `<dataDir>/session-files/<pid>` on the daemon, only with a
+  persistent log; `<stateDir>/session-files` on an executor; 0700, files 0600, named
+  `claude-code~<session key>~<random>.json` headless, `pane-<host>~<binding>.json` for a pane: every
+  host's runtime shares the directory, a binding id is only its host's). A headless
+  session's base is `options.sdk.settings` when the open options set it (it wins over the instance's
+  anyway), and the overlay goes over it. Its path is the flag-layer settings (SDK `settings`,
+  the pane's `--settings`); the content is never on a command line, in a log, an error or a notice
+  (PL-2). The file goes when the session's CLI ends (headless: `ClaudeCodeSession.onEnded`) or the
+  pane session ends (`PaneSession.finish`). The executor empties the directory at start, under its
+  lock. The daemon has no lock of its data directory (a second one fails at its listen, after it
+  opened sessions), so each writes under its own pid: at start it removes its own pid's directory, a
+  dead pid's and stray entries, keeping a live pid's (one starting at the same time); once it listens
+  on its socket it removes every other (a reused pid's too). An executor following a live pane again
+  writes its file anew (the terminal UI reads it again later). In the isolated posture the instance's settings are left out and the
+  catalog's routing alone is given (before: neither, so the routing was lost). An instance object's
+  merge, which went inline on the pane's command line, is a file too. What cannot be done is refused
+  when the name is resolved (`HarnessAdapter.modelLaunchRefused`, asked by the daemon's
+  `localResolve` and the executor's `resolveFor`, so at the create's check and `place.check`):
+  `model_unavailable`, `detail.reason: "settings_overlay"` (kept on a turn's plan too), a reason
+  naming no value: the instance's settings are not a readable JSON object, or there is no session
+  files directory while there is something to lay over or hide (the catalog's file itself is given
+  only with no instance settings, or the isolated posture, and no user, project or local settings
+  loaded: `settingSources: []`). The check is asked with the instance's options, so it reads the
+  settings its opens will (`options.sdk.settings` first). The posture is not known at the check, so
+  the instance's settings are checked as a non-isolated open reads them. The open
+  checks again (the file may have changed) and refuses the same way. `models.list` is not per
+  instance and does not resolve names, so it cannot mark such an entry. A pane's file goes when its
+  binding closes although the terminal UI may keep running in its tab, and a restarted executor
+  writes it again only once it resolved the model again; whether Claude Code drops a flag settings
+  file that disappears mid-session is not verified. Rollback: revert the change; a model with a
+  settings file over an instance's settings file is refused at its first message again, and an
+  object's merge goes inline again.
 - **Not built.** `ModuleManifest.models`; `SessionLaunch.model` with catalog names (`session.prepare`,
   callouts; as for config names, §2.6 step 1 as built); a durable catalog cache.
 

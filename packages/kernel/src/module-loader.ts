@@ -170,6 +170,8 @@ export async function loadHarnessModule(o: {
   log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
   harness: (name: string) => HarnessAdapter;
   blobs: BlobAccess;
+  /** The host's session files directory (`HarnessFactoryInit.sessionFiles`), when it has one. */
+  sessionFiles?: string;
   env: Record<string, string | undefined>;
   profiles: Record<string, Record<string, unknown>>;
   /** Given the CLI commands a descriptor adds (`HarnessModule.cli`, checked), when it adds any. */
@@ -179,7 +181,7 @@ export async function loadHarnessModule(o: {
   const { value: factory, what } = await loadExport({ file: o.module.file, where, export: o.module.export, defaultName: 'createHarness', namedFallsBack: false });
   const descriptor = harnessDescriptor(factory);
   if (typeof factory !== 'function' && !descriptor) throw new Error(`${where}: ${what} is not a function`);
-  const init: HarnessFactoryInit = { name: o.name, config: o.module.config, log: o.log, harness: o.harness, blobs: o.blobs };
+  const init: HarnessFactoryInit = { name: o.name, config: o.module.config, log: o.log, harness: o.harness, blobs: o.blobs, ...(o.sessionFiles !== undefined ? { sessionFiles: o.sessionFiles } : {}) };
   let adapter: HarnessAdapter;
   let declares: HarnessDeclarations | undefined;
   if (descriptor) {
@@ -379,7 +381,11 @@ class DeclaredHarness implements HarnessAdapter {
     return this.inner.open(args);
   }
 
-  private method<K extends 'detach' | 'dispose' | 'nativeClient' | 'takeover'>(k: K): HarnessAdapter[K] {
+  get modelLaunchRefused(): HarnessAdapter['modelLaunchRefused'] {
+    return this.method('modelLaunchRefused');
+  }
+
+  private method<K extends 'detach' | 'dispose' | 'nativeClient' | 'takeover' | 'modelLaunchRefused'>(k: K): HarnessAdapter[K] {
     const f = this.inner[k] as unknown;
     if (typeof f !== 'function') return f as HarnessAdapter[K];
     return ((...args: unknown[]) => (f as (...a: unknown[]) => unknown).apply(this.inner, args)) as HarnessAdapter[K];
