@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { join } from 'node:path';
 import {
   execCid,
+  removeSessionFile,
   type Decision,
   type ExecPaneOpen,
   type HarnessAdapter,
@@ -174,6 +175,13 @@ export interface PaneDeps {
   inputPace?: Partial<InputPace>;
   /** Tests: the cards' pace. */
   cardsPace?: Partial<CardsPace>;
+  /**
+   * The executor's session files directory (`sessionFilesDir`): where a launch with a resolved model's
+   * settings file gets its private settings overlay, removed when the session ends. Absent: such a model is refused.
+   */
+  sessionFiles?: string;
+  /** The host this runtime serves (its id): a pane's overlay is named by host and binding (a binding id is only the host's). */
+  sessionFilesHost?: string;
 }
 
 /** A live process holding a native id (`PaneDeps.held`). */
@@ -334,6 +342,8 @@ export class PaneSession implements HarnessSession {
   private uuid: string | undefined;
   private pid: number | undefined;
   private command: PaneCommand | undefined;
+  /** Its private settings overlay (a resolved model's settings file): the terminal UI reads it at its start and again later; removed when this session ends. */
+  private settingsFile: string | undefined;
   /** The host's turn whose input is the initial prompt, until the transcript's first turn takes its id (its receipt). */
   private hostTurn: { turnId: string; mapped?: string; done?: boolean } | undefined;
   private parser: ClaudeTranscriptParser | undefined;
@@ -537,7 +547,8 @@ export class PaneSession implements HarnessSession {
     const launchId = randomId('l');
     let command: PaneCommand;
     try {
-      command = claudePaneCommand(opt.instance, { uuid, ...(resume !== undefined ? { resume: true } : {}), run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}), ...(args.launchArgs ? { modelLaunchArgs: args.launchArgs } : {}) }, d.env);
+      command = claudePaneCommand(opt.instance, { uuid, ...(resume !== undefined ? { resume: true } : {}), run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}), ...(args.launchArgs ? { modelLaunchArgs: args.launchArgs } : {}), sessionFiles: { dir: d.sessionFiles, session: args.sessionKey, ...(d.sessionFilesHost !== undefined ? { host: d.sessionFilesHost } : {}) } }, d.env);
+      this.keepSettingsFile(command.settingsFile);
     } catch (e) {
       this.phase = 'pending';
       const err = e as Error;
@@ -624,6 +635,15 @@ export class PaneSession implements HarnessSession {
     try {
       env = claudePaneCommand(opt.instance, { uuid: f.nativeId, run: args.run, ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}) }, d.env).env;
     } catch {}
+    // Its settings overlay written again (a restarted executor removed the last one at its start): the terminal UI reads it again later.
+    if (args.launchArgs?.length) {
+      try {
+        const c = claudePaneCommand(opt.instance, { uuid: f.nativeId, run: args.run, ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}), modelLaunchArgs: args.launchArgs, sessionFiles: { dir: d.sessionFiles, session: args.sessionKey, ...(d.sessionFilesHost !== undefined ? { host: d.sessionFilesHost } : {}) } }, d.env);
+        this.keepSettingsFile(c.settingsFile);
+      } catch (e) {
+        d.log?.('warn', `pane ${this.where}: its settings overlay was not written again (the terminal UI keeps what it read at its start): ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     for (const dir of [env.CLAUDE_CONFIG_DIR ?? opt.instance.env.CLAUDE_CONFIG_DIR, ...(d.settings.claudeConfigDirs ?? defaultClaudeConfigDirs(env))]) if (dir && !this.configDirs.includes(dir)) this.configDirs.push(dir);
     const c = f.cursor && f.cursor.nativeId === f.nativeId ? f.cursor : undefined;
     if (c?.blocked) this.blocked = { ...c.blocked };
@@ -646,8 +666,17 @@ export class PaneSession implements HarnessSession {
     w?.();
   }
 
+  /** The settings overlay of its terminal UI (the previous one removed); one written after this session ended is removed at once. */
+  private keepSettingsFile(file: string | undefined): void {
+    if (file === this.settingsFile) return;
+    removeSessionFile(this.settingsFile);
+    this.settingsFile = this.done ? (removeSessionFile(file), undefined) : file;
+  }
+
   private finish(): void {
     if (this.done) return;
+    removeSessionFile(this.settingsFile);
+    this.settingsFile = undefined;
     this.done = true;
     this.phase = 'ended';
     this.endedResolve();

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
@@ -366,6 +366,41 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     await c.input('launched-1', 'hello', 'queue');
     await until(() => w.gw.hub.log.read('launched-1', 0).some((e) => e.body.t === 'turn.completed'), 8000);
     expect(w.harness.sessions.at(-1)!.args.env).toMatchObject({ GW_KEY: secret, GW_URL: 'https://launch.example' });
+  });
+
+  it('a resolved settings file its adapter cannot lay over the instance\'s own settings is refused model_unavailable at the create (modelLaunchRefused), never at the first message, naming no value; session files a previous daemon left are removed at its start #PL-2 #PL-8', async () => {
+    const key = `made-up-key-${randomUUID()}`;
+    const dir = tmp('aio-overlay-host-');
+    const route = join(dir, 'route.json');
+    writeFileSync(route, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://gateway.example.test', ANTHROPIC_AUTH_TOKEN: key } }));
+    const stub = stubResolver({ list: [{ name: 'routed', harness: 'claude-code' }, { name: 'plain', harness: 'claude-code' }], resolve: { routed: { harness: 'claude-code', args: ['--settings', route] }, plain: { harness: 'claude-code', args: ['--model', 'm-1'] } } });
+    const asked: { launchArgs?: readonly string[] }[] = [];
+    const declares = {
+      modelLaunch: 'open',
+      modelArgs: [...OPEN.modelArgs!, { flag: '--settings', to: 'settings' }],
+      modelLaunchRefused: (m: { launchArgs?: readonly string[] }) => (asked.push(m), m.launchArgs?.includes('--settings') ? "this instance's own settings file could not be read as JSON on this machine" : undefined),
+    };
+    // What a crashed daemon left in its session files directory.
+    const data = tmp('aio-overlay-data-');
+    mkdirSync(join(data, 'session-files'), { recursive: true });
+    writeFileSync(join(data, 'session-files', 'claude-code~s_old~0000.json'), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: key } }), { mode: 0o600 });
+    // And under a dead process's pid (each daemon writes under its own).
+    mkdirSync(join(data, 'session-files', '4000000'));
+    writeFileSync(join(data, 'session-files', '4000000', 'claude-code~s_old~0001.json'), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: key } }), { mode: 0o600 });
+    const logs: string[] = [];
+    const w = await daemon({ dir: data, raw: { ...raw(), models: stub.models }, script: bound, declares: declares as never, gateway: { logger: (_l, m, d) => logs.push(`${m} ${d === undefined ? '' : JSON.stringify(d)}`) } });
+    expect(readdirSync(join(data, 'session-files'))).toEqual([]);
+    expect(statSync(join(data, 'session-files')).mode & 0o777).toBe(0o700);
+    const c = await w.client();
+    const r = await frame(c, { type: 'session.create', opId: 'o1', model: 'routed', input: text('hello') });
+    expect(r).toMatchObject({ ok: false, error: { code: 'model_unavailable', detail: { model: 'routed', reason: 'settings_overlay', machine: 'local' } } });
+    // Asked with the instance's options: the settings its opens read.
+    expect(asked.at(-1)).toMatchObject({ launchArgs: ['--settings', route], options: expect.any(Object) });
+    expect(w.harness.sessions).toHaveLength(0);
+    expect(w.gw.hub.log.sessions().filter((k) => k.startsWith('s:'))).toEqual([]);
+    // One without a settings file is not refused.
+    expect((await c.createSession({ model: 'plain' })).placement).toMatchObject({ model: 'plain', modelSource: 'catalog' });
+    expect(JSON.stringify([r, logs]).includes(key)).toBe(false);
   });
 
   it('refusals here: model_unknown, model_unavailable (not ready), model_source_failed (its redacted line), model_source_invalid (a variable a resolver may not set), a kind this machine runs no instance of; without a models section nothing changes #PL-3', async () => {

@@ -246,7 +246,7 @@ export function readConfigFile(path: string): ExecutorConfigFile {
 }
 
 /** Read the config and resolve every instance (kinds load here). `env` is the executor's own environment. */
-export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env): Promise<ExecutorConfig> {
+export async function loadConfig(path: string, env: Readonly<Record<string, string | undefined>> = process.env, o: { sessionFiles?: string } = {}): Promise<ExecutorConfig> {
   const file = readConfigFile(path);
   const base = dirname(path);
   const fromConfig = (p: string) => {
@@ -260,7 +260,7 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
       warnings.push(`harnesses.${name}: names starting "${OBSERVE_PREFIX}" are this executor's observe instances; this one is skipped`);
       continue;
     }
-    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig));
+    instances.set(name, await resolveInstance(name, entry as Record<string, unknown>, file, env, fromConfig, o.sessionFiles));
   }
   const observe = observeSettings(file, env, fromConfig);
   const pane = paneSettings(file, fromConfig);
@@ -410,6 +410,7 @@ async function resolveInstance(
   file: ExecutorConfigFile,
   procEnv: Readonly<Record<string, string | undefined>>,
   path: (p: string) => string,
+  sessionFiles?: string,
 ): Promise<Instance> {
   const where = `harnesses.${name}`;
   const fail = (msg: string): never => {
@@ -491,6 +492,8 @@ async function resolveInstance(
         harness: (other) => {
           throw new ConfigError(`${where}: another instance (${other}) is not reachable from an executor instance`);
         },
+        // The executor's private session files directory (a resolved model's settings overlay), emptied at its start.
+        ...(sessionFiles !== undefined ? { sessionFiles } : {}),
       });
       return adapter;
     },

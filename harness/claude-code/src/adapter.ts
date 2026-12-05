@@ -1,10 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, readFileSync } from 'node:fs';
+import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, HarnessTakeover, HarnessTakeoverArgs, NativePast, PastCursor, PastQuery } from '@agents-io/protocol';
+import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativePast, type PastCursor, type PastQuery } from '@agents-io/protocol';
 import { claudeConfigDirOf, claudePastSessions } from './past.js';
 import { blobResolvers } from './media.js';
+import { settingsOverlay, settingsOverlayRefused } from './overlay.js';
 import { AsyncQueue } from './queue.js';
 import { ClaudeCodeSession, defaultProfile, isEffort, permissionModeFor } from './session.js';
 import { claudeTuiTakeover } from './takeover.js';
@@ -85,6 +86,13 @@ export interface ClaudeCodeHarnessConfig {
    * (`blobResolvers`) unless the open options give `resolveImage` / `resolveFile`.
    */
   blobs?: BlobAccess;
+  /**
+   * The host's private session files directory (`HarnessFactoryInit.sessionFiles`): where a session
+   * with a resolved model's settings file gets its settings overlay (`settingsOverlay`), removed when
+   * the session ends. Absent: such a model is refused `model_unavailable`, unless there is nothing to
+   * lay it over or hide (no instance settings and no user, project or local settings loaded).
+   */
+  sessionFiles?: string;
   /** Injected `query` (tests). Default: the Agent SDK's. */
   query?: QueryFn;
   /** Override detected versions (tests). */
@@ -172,34 +180,6 @@ export const CLAUDE_CODE_DECLARATIONS = Object.freeze({
 }) satisfies HarnessDeclarations;
 
 /**
- * A resolved model's settings file (a resolver's `--settings`, PL-8: an absolute path whose JSON holds
- * only routing `env`, checked by `applyModelArgs`) layered with the instance's own `settings`, so the
- * catalog's routing wins over the person's own settings and a key never goes to another endpoint:
- * no instance settings, the file; instance settings as an object, its `env` merged over theirs; the
- * instance's settings as a file path, refused (`model_unavailable`): layering would drop the owner's
- * settings, which may hold permission rules. `launchArgs` without `--settings`: the instance's own.
- */
-export function layerResolvedSettings(
-  own: Options['settings'] | undefined,
-  launchArgs: readonly string[] | undefined,
-): { ok: true; settings: Options['settings'] | undefined } | { ok: false; message: string } {
-  const at = launchArgs ? launchArgs.indexOf('--settings') : -1;
-  if (at < 0) return { ok: true, settings: own };
-  const path = launchArgs![at + 1];
-  if (!path) return { ok: false, message: 'a resolved model named a settings file without its path' };
-  if (own === undefined) return { ok: true, settings: path };
-  if (typeof own === 'string') return { ok: false, message: "this instance has a settings file of its own; a resolved model's settings file cannot be layered over it (give the instance its settings as an object, or use a model without one)" };
-  let env: Record<string, string> = {};
-  try {
-    env = ((JSON.parse(readFileSync(path, 'utf8')) as { env?: Record<string, string> }).env ?? {}) as Record<string, string>;
-  } catch {
-    return { ok: false, message: "a resolved model's settings file could not be read" };
-  }
-  const base = own as Record<string, unknown>;
-  return { ok: true, settings: { ...base, env: { ...((base.env as Record<string, string> | undefined) ?? {}), ...env } } as Options['settings'] };
-}
-
-/**
  * Drives the locally installed Claude Code CLI through the official Agent SDK's
  * `query()` with streaming input. No agent loop of its own.
  */
@@ -223,6 +203,19 @@ export class ClaudeCodeHarness implements HarnessAdapter {
   takeover(a: HarnessTakeoverArgs): Promise<HarnessTakeover> {
     const executable = this.config.tuiCommand ?? this.config.claudePath;
     return claudeTuiTakeover(a, { ...(executable ? { executable } : {}), ...(this.config.configDir ? { configDir: this.config.configDir } : {}) });
+  }
+
+  /**
+   * Feature `models` (`HarnessAdapter.modelLaunchRefused`): a resolved model's settings file cannot be
+   * laid over this instance's own settings (`settingsOverlayRefused`): refused when the name is
+   * resolved, not at the first message. The posture is not known then: the settings are checked as a
+   * non-isolated open of this instance reads them (its options' `sdk.settings` over the instance's, as `open`).
+   */
+  modelLaunchRefused(s: { launchArgs?: readonly string[]; unsetEnv?: readonly string[]; options?: Readonly<Record<string, unknown>> }): string | undefined {
+    const sdk = (s.options as ClaudeCodeOptions | undefined)?.sdk;
+    const own = (sdk?.settings !== undefined ? sdk.settings : this.config.settings) as string | Record<string, unknown> | undefined;
+    const sources = sdk?.settingSources ?? this.config.settingSources;
+    return settingsOverlayRefused(own, s.launchArgs, this.config.sessionFiles, sources === undefined || sources.length > 0);
   }
 
   /**
@@ -423,9 +416,13 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const filteredConfigExtra = filterExtraArgs(c.extraArgs);
     const claudePath = this.claudePath();
 
-    // A resolved model's settings file over the instance's (feature `models`, PL-8); none in the isolated posture.
-    const layered = isolated ? { ok: true as const, settings: undefined } : layerResolvedSettings(c.settings, args.launchArgs);
-    if (!layered.ok) throw Object.assign(new Error(layered.message), { code: 'model_unavailable' });
+    // A resolved model's settings file laid over the instance's in a private session file (feature `models`, PL-2, PL-8):
+    // the instance's own settings in the isolated posture are none, the catalog's routing still applies. Removed when the session ends.
+    // The base is the settings the CLI would get without the model: `options.sdk.settings` wins over the instance's (not in the isolated posture).
+    const own = (!isolated && options.sdk?.settings !== undefined ? options.sdk.settings : c.settings) as string | Record<string, unknown> | undefined;
+    const sources = isolated ? [] : (options.sdk?.settingSources ?? c.settingSources);
+    const layered = settingsOverlay(own, args, { dir: c.sessionFiles, owner: 'claude-code', session: args.sessionKey, isolated, lowerLayers: sources === undefined || sources.length > 0 });
+    if (!layered.ok) throw Object.assign(new Error(layered.message), { code: 'model_unavailable', detail: { reason: 'settings_overlay' } });
     const sdkOptions: Options = {
       ...(layered.settings !== undefined ? { settings: layered.settings } : {}),
       ...(isolated ? { settingSources: [] } : c.settingSources ? { settingSources: c.settingSources } : {}),
@@ -435,6 +432,8 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       // Without a systemPrompt the SDK sends an empty one: no Claude Code prompt, no tool guidance.
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       ...sdkSpread,
+      // A resolved model's overlay already holds `options.sdk.settings` (its base): it goes over it.
+      ...(layered.file ? { settings: layered.file } : {}),
       // Enforce isolated posture over any options.sdk override.
       ...(isolated
         ? {
@@ -508,8 +507,15 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       home: env.HOME,
     };
 
-    const query = this.config.query ?? (await loadQuery());
-    session.attach(query({ prompt, options: sdkOptions }));
+    try {
+      const query = this.config.query ?? (await loadQuery());
+      session.attach(query({ prompt, options: sdkOptions }));
+    } catch (e) {
+      removeSessionFile(layered.file);
+      throw e;
+    }
+    // The overlay lives as long as the session's CLI (it reads its settings at start and again later); gone with it.
+    if (layered.file) session.onEnded(() => removeSessionFile(layered.file));
     return session;
   }
 }

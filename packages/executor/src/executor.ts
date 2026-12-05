@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs';
-import { ensurePrivateDir } from '@agents-io/protocol';
+import { ensurePrivateDir, resetSessionFiles, sessionFilesDir } from '@agents-io/protocol';
 import { HostRuntime, type ExecLog, type HostRuntimeOptions } from './bindings.js';
 import { loadConfig } from './config.js';
 import { readToken } from './join.js';
@@ -73,13 +73,22 @@ export interface RunningExecutor {
 export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   ensurePrivateDir(o.stateDir, 'state directory');
   const release = acquireLock(o.stateDir);
+  // Session files (a resolved model's settings overlays, PL-2): only while their session is open; what a previous process left is removed now, under the lock.
+  const sessionFiles = sessionFilesDir(o.stateDir);
+  try {
+    const n = resetSessionFiles(sessionFiles);
+    if (n) o.log('info', `removed ${n} session file${n === 1 ? '' : 's'} a previous executor left`);
+  } catch (e) {
+    release();
+    throw e;
+  }
   const runtimes = new Map<string, HostRuntime>();
   const dialers = new Map<string, Dialer>();
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
   const launcher = new LaunchServer(sock.path, o.log);
   try {
-    const config = await loadConfig(o.configPath);
+    const config = await loadConfig(o.configPath, process.env, { sessionFiles });
     for (const w of config.warnings ?? []) o.log('warn', w);
     // The sessions agents-io drives here itself are never listed as terminal agents (§3.5).
     const driven = function* () {
@@ -149,6 +158,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           launcher,
           self: o.self ?? selfCommand(),
           env: process.env,
+          sessionFiles,
           held: o.pane?.held ?? held,
           ...(o.pane?.proc ? { proc: o.pane.proc } : {}),
           ...(o.pane?.pace ? { pace: o.pane.pace } : {}),

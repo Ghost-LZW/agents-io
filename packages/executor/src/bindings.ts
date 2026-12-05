@@ -241,7 +241,8 @@ export class HostRuntime {
     for (const b of this.journal.bindings.values()) this.durableX.set(b.bid, b.lastX);
     this.observer = o.observer;
     this.unwatch = this.observer?.onChange(() => this.sendObserved());
-    this.paneDeps = o.pane && o.config.pane ? { ...o.pane, settings: o.config.pane } : undefined;
+    // Its pane sessions' settings overlays are named by this host too: every host's runtime shares the session files directory, and a binding id is the host's.
+    this.paneDeps = o.pane && o.config.pane ? { ...o.pane, settings: o.config.pane, sessionFilesHost: o.hostId } : undefined;
     this.models = o.models ?? new ModelSource(o.config, o.log);
   }
 
@@ -259,7 +260,17 @@ export class HostRuntime {
     } catch (err) {
       return { ok: false, error: { code: 'model_unavailable', message: `${inst.name} cannot start on this machine: ${err instanceof Error ? err.message : String(err)}`, detail: { model: name } } };
     }
-    return this.models.resolve(name, inst, declares);
+    const r = await this.models.resolve(name, inst, declares);
+    if (!r.ok) return r;
+    // What its harness could not do with these settings is refused here, at the create's check, not at the first message.
+    let why: string | undefined;
+    try {
+      why = inst.adapter(this.log).modelLaunchRefused?.({ launchArgs: r.value.settings.launchArgs, unsetEnv: r.value.settings.unset, options: inst.options });
+    } catch (err) {
+      why = `${inst.name} cannot start on this machine: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (why !== undefined) return { ok: false, error: { code: 'model_unavailable', message: `${name} cannot run on ${inst.name} here: ${why}`, detail: { model: name, reason: 'settings_overlay' } } };
+    return r;
   }
 
   /** What the queries ask of the resolver (`models.list`, `place.check` with `namedModel` / `bid`). */
