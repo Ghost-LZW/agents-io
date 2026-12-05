@@ -346,6 +346,21 @@ export const ClientFrame = Type.Union([
    */
   Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), force: Type.Optional(Type.Boolean()) }),
   /**
+   * Adopt a hand-opened terminal agent on demand (feature `session.adopt`, docs/design/observe-only
+   * §15.2): opens (idempotently) the host session that projects its transcript (history first page,
+   * then live) so content crosses the executor link only when asked (OV-8). Targets by `ref`,
+   * `(machine, pane)`, or `(machine?, nativeId)`. Value: `SessionAdoptAnswer`.
+   */
+  Type.Object({
+    v: V,
+    type: Type.Literal('session.adopt'),
+    id: Type.String(),
+    ref: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    machine: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    pane: Type.Optional(Type.Object({ mux: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })), id: Type.String({ minLength: 1, maxLength: 128 }) })),
+    nativeId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  }),
+  /**
    * Read another session (docs/HOSTS.md §4.28; docs/design/session-references §3, §5.1; INVARIANTS
    * RF-1, RF-9): its brief, a page of older turns (`before`, `limit`) or one turn (`turn`), reduced
    * (prompts labelled by speaker class and final answers only; never a tool call, a result or
@@ -496,6 +511,35 @@ export const SessionCaps = Type.Object({
 export type SessionCaps = Static<typeof SessionCaps>;
 
 /**
+ * Whether a chat view is available for an agent (feature `session.adopt`, docs/design/observe-only
+ * §15.5): `adopted` (a host session projects it now), `adoptable` (bound to a readable transcript on
+ * a ready machine; `session.adopt` opens its chat), or `not_readable` (`reason` + `message` say why).
+ */
+export const ChatAvailability = Type.Object(
+  {
+    status: Type.Union([Type.Literal('adopted'), Type.Literal('adoptable'), Type.Literal('not_readable')]),
+    reason: Type.Optional(Type.String()),
+    message: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ChatAvailability = Static<typeof ChatAvailability>;
+
+/**
+ * `session.adopt`'s arguments (feature `session.adopt`, docs/design/observe-only §15.2).
+ */
+export const SessionAdoptArgs = Type.Object(
+  {
+    ref: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    machine: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    pane: Type.Optional(Type.Object({ mux: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })), id: Type.String({ minLength: 1, maxLength: 128 }) })),
+    nativeId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  },
+  { additionalProperties: false },
+);
+export type SessionAdoptArgs = Static<typeof SessionAdoptArgs>;
+
+/**
  * Where a session runs, on which harness and model (feature `session.placement`, INVARIANTS PL-1;
  * docs/HOSTS.md §4.19): one object for a driven local session, a session on another machine
  * (`remote`) and an observed terminal agent. Derived by the daemon from what it knows; a field it
@@ -567,6 +611,8 @@ export const Placement = Type.Object(
     nativeId: Type.Optional(Type.String()),
     /** A terminal agent a person started by hand (`SessionInfo.observed`). */
     observed: Type.Boolean(),
+    /** Feature `session.adopt` (observe-only §15.5): whether chat is available (`adopted`, `adoptable`, `not_readable`). */
+    chat: Type.Optional(ChatAvailability),
     /**
      * Launch material (docs/design/launch-material, PL-12): what the session's latest launch got from
      * the owner's command or file on the machine that runs it (its `launch.material` event). `rev`
@@ -602,6 +648,10 @@ export const PlacementObserved = Type.Object(
     startedAt: Type.Number(),
     where: Type.Record(Type.String(), Type.Unknown()),
     pane: Type.Optional(ObservePane),
+    /** Hand-opened terminal agent: always `terminal` (observe-only §15.5). */
+    hosting: Type.Optional(Type.Literal('terminal')),
+    /** Whether a chat view is available (`adopted` / `adoptable` / `not_readable` and why). */
+    chat: Type.Optional(ChatAvailability),
     nativeId: Type.Optional(Type.String()),
     modelId: Type.Optional(Type.String()),
     state: Type.String(),
@@ -613,6 +663,19 @@ export const PlacementObserved = Type.Object(
   { additionalProperties: true },
 );
 export type PlacementObserved = Static<typeof PlacementObserved>;
+
+/** `session.adopt`'s answer (feature `session.adopt`, docs/design/observe-only §15.2). */
+export const SessionAdoptAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    machine: Type.String(),
+    nativeId: Type.String(),
+    alreadyAdopted: Type.Boolean(),
+    placement: Type.Optional(Placement),
+  },
+  { additionalProperties: true },
+);
+export type SessionAdoptAnswer = Static<typeof SessionAdoptAnswer>;
 
 /**
  * Whether a machine can host an agent in a new herdr tab (feature `session.pane`, the `machines`
@@ -775,6 +838,8 @@ export const PastSession = Type.Object(
     hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), Type.Literal('unknown')])),
     /** Feature `session.running` (SI-7): hosted: its `placement.running`. native: true while `native.live`, else false where the machine's `observed` list was read. Absent when it cannot be told. */
     running: Type.Optional(Type.Boolean()),
+    /** Feature `session.adopt` (observe-only §15.5): whether chat is available (`adopted`, `adoptable`, `not_readable`). */
+    chat: Type.Optional(ChatAvailability),
     /**
      * The cheap launch fields (feature `sessions.where`), each absent when nothing here knows it:
      * `version` what the harness said it is when it was last probed; `model` the model id it ran
@@ -983,5 +1048,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.adopt', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

@@ -159,6 +159,8 @@ export class ExecutorHost {
   audit: (machineId: string, what: string, data: Record<string, unknown>) => void = () => {};
   /** A join waits for the owner (the `executors` feature sends the approve card). */
   joinWaiting: (j: WaitingJoin) => void = () => {};
+  /** A machine sent its `observed` list (hello or frame): used by auto-adopt policy (observe-only §15.3). */
+  onObserved: (machineName: string, list: ObservedView[]) => void = () => {};
   /** Where invite links point (`executors.publicUrl`); set by the feature module while it listens. */
   publicUrl: string | undefined;
   /** A newer host process owns this database, or the epoch was raised too often: serve no executor (§4.4). */
@@ -930,6 +932,14 @@ export class ExecutorHost {
     this.db
       .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
       .run(TENANT, machineId, rev, JSON.stringify(list), Date.now());
+    const m = this.enroll.machineById(machineId);
+    if (m && m.state === 'approved') {
+      try {
+        this.onObserved(m.name, this.observedLists(m.name));
+      } catch {
+        // auto-adopt hook errors never break the executor link
+      }
+    }
   }
 
   /** Every approved machine's last list, machines by name, each list in the executor's order. */
@@ -986,6 +996,17 @@ export class ExecutorHost {
     const ids = JSON.parse(row.native_ids) as string[];
     if (ids.includes(nativeId)) return;
     this.db.prepare('UPDATE module_executors_observe SET native_ids = ? WHERE tenant = ? AND session_key = ?').run(JSON.stringify([...ids, nativeId]), TENANT, sessionKey);
+  }
+
+  /** Whether the owner explicitly forgot this native id on this machine (auto-adopt never resurrects it). */
+  isForgottenNative(machineId: string, nativeId: string): boolean {
+    const rows = this.db.prepare('SELECT native_ids FROM module_executors_observe WHERE tenant = ? AND machine_id = ? AND forgotten_at IS NOT NULL').all(TENANT, machineId) as { native_ids: string }[];
+    for (const r of rows) {
+      try {
+        if ((JSON.parse(r.native_ids) as string[]).includes(nativeId)) return true;
+      } catch {}
+    }
+    return false;
   }
 
   /** The terminal agent exited (`closed`), or the owner forgot it. */

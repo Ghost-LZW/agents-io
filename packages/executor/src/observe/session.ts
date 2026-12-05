@@ -13,11 +13,13 @@ import type {
 } from '@agents-io/protocol';
 import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, type ObservedLocal } from './discover.js';
+import type { ObservedKind } from './bind.js';
 import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
+import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
 
 /*
@@ -152,11 +154,15 @@ export interface ObservePace {
 }
 
 export interface ObserveHarnessOptions {
-  /** The instance name (`observe-claude`). */
+  /** The instance name (`observe-claude`, `observe-codex`). */
   name: string;
+  /** The harness kind this observe instance projects (default `'claude-code'`). */
+  kind?: ObservedKind;
   observer: Observer;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
   pace?: Partial<ObservePace>;
+  /** How many turns to import as the first page of history on first adoption (default 20, bounded by 2 MiB). */
+  historyTurns?: number;
   /** Tests: whether a pid is still there (default: signal 0). */
   alive?: (pid: number) => boolean;
   /** Typed input into herdr panes (`observe.input: "pane"`): the executor's herdr client. Absent: read only. */
@@ -184,16 +190,17 @@ export class ObserveHarness implements HarnessAdapter {
     const cursor = isObsCursor(raw) ? raw : undefined;
     const inputRaw = args.options?.[INPUT_OPTION];
     const input = isInputOption(inputRaw) ? inputRaw : undefined;
-    const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
+    const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : 'claude-code');
+    const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
-      s = new ObserveSession({ ...this.sessionOptions(), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(input ? { input } : {}) });
+      s = new ObserveSession({ ...this.sessionOptions(kind), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(input ? { input } : {}) });
     } else {
       // A reopen: its terminal agent is not listed and bound now. While its process lives the session
       // waits for it; gone while the executor was down, what it wrote is still read, then the session ends.
-      const path = cursor ? this.o.observer.discovery.findTranscript(cursor.nativeId) : undefined;
+      const path = cursor ? this.o.observer.discovery.findTranscript(cursor.nativeId, kind) : undefined;
       if (!cursor || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
-      s = new ObserveSession({ ...this.sessionOptions(), nativeId: cursor.nativeId, path, cursor, ...(input ? { input } : {}) });
+      s = new ObserveSession({ ...this.sessionOptions(kind), nativeId: cursor.nativeId, path, cursor, ...(input ? { input } : {}) });
     }
     this.sessions.add(s);
     this.o.observer.adopted.add(id);
@@ -209,13 +216,15 @@ export class ObserveHarness implements HarnessAdapter {
     await Promise.all([...this.sessions].map((s) => s.close('shutdown')));
   }
 
-  private sessionOptions() {
+  private sessionOptions(kind: ObservedKind) {
     return {
+      kind,
       observer: this.o.observer,
       pace: { runningMs: 250, idleMs: 1000, scanMs: 4000, ...this.o.pace },
+      ...(this.o.historyTurns !== undefined ? { historyTurns: this.o.historyTurns } : {}),
       alive: this.o.alive ?? alive,
       ...(this.o.log ? { log: this.o.log } : {}),
-      ...(this.o.herdr ? { herdr: this.o.herdr } : {}),
+      ...(this.o.herdr && kind === 'claude-code' ? { herdr: this.o.herdr } : {}),
       ...(this.o.inputPace ? { inputPace: this.o.inputPace } : {}),
       ...(this.o.cardsPace ? { cardsPace: this.o.cardsPace } : {}),
     };
@@ -223,8 +232,10 @@ export class ObserveHarness implements HarnessAdapter {
 }
 
 interface SessionOptions {
+  kind: ObservedKind;
   observer: Observer;
   pace: ObservePace;
+  historyTurns?: number;
   alive: (pid: number) => boolean;
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
   /** The terminal agent now; absent: a reopen looks for it (by the cursor's `owner`) and waits while its process lives. */
@@ -237,6 +248,23 @@ interface SessionOptions {
   inputPace?: Partial<InputPace>;
   cardsPace?: Partial<CardsPace>;
 }
+
+/** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`). */
+interface TranscriptParser {
+  readonly turnOpen: boolean;
+  readonly turnId: string | undefined;
+  readonly toolResults: number;
+  readonly modelId: string | undefined;
+  line(value: unknown): HarnessEvent[];
+  prime(value: unknown): void;
+  plan(value: unknown): HarnessEvent[];
+  idle(): HarnessEvent[];
+  end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[];
+}
+
+/** First-page history defaults on first adoption (§15.2): up to 20 recent turns within 2 MiB (always ≥1 turn). */
+const DEFAULT_HISTORY_TURNS = 20;
+const HISTORY_MAX_WINDOW = 2 * 1024 * 1024;
 
 /** Signal 0: is the pid there (the start is checked by the next scan). */
 function alive(pid: number): boolean {
@@ -283,7 +311,7 @@ const PRIME_WINDOW = 1024 * 1024;
  * transcript's lines before byte `to` (at most the last MiB), emitting nothing: a reopen from a
  * cursor (§4.6) and a pane session's start again or re-follow (session-placement §5.6 step 1c).
  */
-export function primeClaude(parser: ClaudeTranscriptParser, path: string, to: number): void {
+export function primeClaude(parser: Pick<TranscriptParser, 'prime'>, path: string, to: number, skipPrefixes: readonly string[] = CLAUDE_SKIP_PREFIXES): void {
   if (to <= 0) return;
   const from = Math.max(0, to - PRIME_WINDOW);
   const fd = openSync(path, 'r');
@@ -298,7 +326,7 @@ export function primeClaude(parser: ClaudeTranscriptParser, path: string, to: nu
   const lines = text.split('\n');
   if (from > 0) lines.shift(); // a partial first line
   for (const raw of lines) {
-    if (!raw || CLAUDE_SKIP_PREFIXES.some((p) => raw.startsWith(p))) continue;
+    if (!raw || skipPrefixes.some((p) => raw.startsWith(p))) continue;
     try {
       parser.prime(JSON.parse(raw));
     } catch {
@@ -322,7 +350,7 @@ export class ObserveSession implements HarnessSession {
   private native: string;
   private path: string;
   private fileKey: string;
-  private parser: ClaudeTranscriptParser;
+  private parser: TranscriptParser;
   private tail: JsonlTail | undefined;
   private target: ObservedLocal | undefined;
   private declaration: string = '';
@@ -367,7 +395,7 @@ export class ObserveSession implements HarnessSession {
     }
     // With the journal port there is input state even where nothing is typed (herdr off, `observe.input: "none"`): a
     // delivery an earlier process journaled is still looked for in the transcript and ends (never typed again).
-    const port = o.input;
+    const port = o.kind === 'claude-code' ? o.input : undefined;
     if (port)
       this.input = new PaneInput({
         pane: () => this.inputPane(),
@@ -570,9 +598,26 @@ export class ObserveSession implements HarnessSession {
 
   // ---- reading ----
 
-  private newParser(): ClaudeTranscriptParser {
+  private newParser(): TranscriptParser {
+    if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey });
     const cwd = this.target?.cwd;
     return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
+  }
+
+  private openingOptions(turns?: number) {
+    if (this.o.kind === 'codex') {
+      return {
+        opensTurn: codexOpensTurn,
+        ...(turns !== undefined ? { turns, maxWindow: HISTORY_MAX_WINDOW } : {}),
+      };
+    }
+    return {
+      opensTurn: claudeOpensTurn,
+      skipPrefixes: CLAUDE_SKIP_PREFIXES,
+      isPlan: claudeIsPlan,
+      planHint: CLAUDE_PLAN_HINT,
+      ...(turns !== undefined ? { turns, maxWindow: HISTORY_MAX_WINDOW } : {}),
+    };
   }
 
   private declarationNow(): ObserveDeclaration {
@@ -597,8 +642,8 @@ export class ObserveSession implements HarnessSession {
       this.tail = this.newTail(c.turnStart);
       return;
     }
-    // A first adoption (§4.2): the last turn and the latest plan.
-    const first = findOpening(this.path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT });
+    // A first adoption (§15.2): history first page (up to 20 recent turns within 2 MiB, always ≥1) and latest plan.
+    const first = findOpening(this.path, this.openingOptions(this.o.historyTurns ?? DEFAULT_HISTORY_TURNS));
     this.turnStart = first.start;
     this.n = 0;
     if (first.start > 0) this.prime(first.start);
@@ -608,12 +653,16 @@ export class ObserveSession implements HarnessSession {
   }
 
   private newTail(start: number): JsonlTail {
-    return new JsonlTail(this.path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log: (m) => this.o.log?.('debug', `observe ${this.native}: ${m}`) }, start);
+    const opts =
+      this.o.kind === 'codex'
+        ? { keyOf: codexKey, log: (m: string) => this.o.log?.('debug', `observe ${this.native}: ${m}`) }
+        : { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log: (m: string) => this.o.log?.('debug', `observe ${this.native}: ${m}`) };
+    return new JsonlTail(this.path, opts, start);
   }
 
   /** The cross-turn parser state (mode, model, whether turns end on `turn_duration`) from the lines before `to`, emitting nothing. */
   private prime(to: number): void {
-    primeClaude(this.parser, this.path, to);
+    primeClaude(this.parser, this.path, to, this.o.kind === 'codex' ? [] : CLAUDE_SKIP_PREFIXES);
   }
 
   private drain(): void {
@@ -625,7 +674,7 @@ export class ObserveSession implements HarnessSession {
         this.replaying = true;
         let start = 0;
         try {
-          start = findOpening(this.path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES }).start;
+          start = findOpening(this.path, this.openingOptions()).start;
         } catch {}
         this.parser = this.newParser();
         this.prime(start);
@@ -781,7 +830,7 @@ export class ObserveSession implements HarnessSession {
           t: 'request.opened',
           requestId,
           kind: 'question',
-          title: 'Claude Code is waiting for an answer in its terminal',
+          title: `${this.o.kind === 'codex' ? 'Codex' : 'Claude Code'} is waiting for an answer in its terminal`,
           risk: {},
           questions: [{ id: 'blocked', text: `Waiting for an answer in its terminal (${where}).` }],
           allowedDecisions: [],

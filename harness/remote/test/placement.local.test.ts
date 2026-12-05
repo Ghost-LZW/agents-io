@@ -96,8 +96,10 @@ describe('session placement on the executors side', () => {
           modelId: 'model-x',
           state: 'idle',
           input: 'pane',
+          hosting: 'terminal',
           bound: true,
           sessionKey: key,
+          chat: { status: 'adopted' },
         },
       ],
     });

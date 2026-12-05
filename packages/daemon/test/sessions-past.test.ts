@@ -102,13 +102,14 @@ describe('sessions.past', () => {
       // Features `sessions.where` and `session.running` (SI-1, SI-7): badged without a second request.
       hosting: 'headless',
       running: expect.any(Boolean),
+      chat: { status: 'adopted' },
       model: 'haiku',
       version: expect.any(String),
     });
     expect(a.sessions.find((s) => s.hosted?.sessionKey === s2)).toMatchObject({ title: 'Planned work', titleSource: 'session' });
     // A native entry is never badged `headless`: nothing read what started it (SI-1). No machine here
     // sends an `observed` list (no observe module), so `running` is left out rather than guessed false (SI-7).
-    expect(a.sessions[0]).toEqual({ native: {}, machine: 'local', cwd: shortenHome(work), kind: 'claude-code', nativeId: 'n-future', title: 'Ahead of time', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: Math.floor(now + 3_600_000), bytes: expect.any(Number), hosting: 'unknown' });
+    expect(a.sessions[0]).toEqual({ native: {}, machine: 'local', cwd: shortenHome(work), kind: 'claude-code', nativeId: 'n-future', title: 'Ahead of time', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: Math.floor(now + 3_600_000), bytes: expect.any(Number), hosting: 'unknown', chat: { status: 'not_readable', reason: 'not_running', message: 'earlier native session (not running; resume to open)' } });
     expect(a.sessions[0]).not.toHaveProperty('running');
   });
 
@@ -237,7 +238,7 @@ describe('sessions.past', () => {
     writeFileSync(join(home, 'session_index.jsonl'), line({ id, thread_name: 'Retry policy' }));
     const { w } = await world({ past: (q) => codexPastSessions(home, q) });
     const c = await w.client();
-    expect((await c.sessionsPast()).sessions).toEqual([{ native: {}, machine: 'local', cwd: '/w/app', kind: 'codex', nativeId: id, title: 'Retry policy', titleSource: 'native', createdAt: Date.parse('2026-12-01T10:00:00.000Z'), lastAt: expect.any(Number), bytes: expect.any(Number), hosting: 'unknown' }]);
+    expect((await c.sessionsPast()).sessions).toEqual([{ native: {}, machine: 'local', cwd: '/w/app', kind: 'codex', nativeId: id, title: 'Retry policy', titleSource: 'native', createdAt: Date.parse('2026-12-01T10:00:00.000Z'), lastAt: expect.any(Number), bytes: expect.any(Number), hosting: 'unknown', chat: { status: 'not_readable', reason: 'not_running', message: 'earlier native session (not running; resume to open)' } }]);
     const broken = await world({ past: async () => Promise.reject(new Error('EACCES: permission denied')) });
     const bc = await broken.w.client();
     await bc.input('s', 'hi');
@@ -310,7 +311,7 @@ describe('sessions.past', () => {
     const all = await c.sessionsPast();
     expect(errors(SessionsPastAnswer, all)).toEqual([]);
     expect(all.sessions.map((s) => `${s.machine}:${s.nativeId}`)).toEqual(['box-a:r1', 'local:n1', 'box-a:r2', 'local:n2', 'box-a:r3']);
-    expect(all.sessions[0]).toEqual({ native: {}, machine: 'box-a', cwd: '~/src/app', kind: 'claude-code', nativeId: 'r1', title: 'Remote one', titleSource: 'native', lastAt: at + 5_000, hosting: 'unknown', running: false });
+    expect(all.sessions[0]).toEqual({ native: {}, machine: 'box-a', cwd: '~/src/app', kind: 'claude-code', nativeId: 'r1', title: 'Remote one', titleSource: 'native', lastAt: at + 5_000, hosting: 'unknown', running: false, chat: { status: 'not_readable', reason: 'not_running', message: 'earlier native session (not running; resume to open)' } });
     // live: a terminal process box-a observes holds r2.
     expect(all.sessions[2]!.native).toEqual({ live: { ref: 'd_live', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } } });
     expect(all.partial).toEqual([

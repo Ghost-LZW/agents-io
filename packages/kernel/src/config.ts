@@ -1649,7 +1649,8 @@ function moduleSettings(
     if (already) return already;
     if (!x.enabled) return { id: x.id, enabled: false };
     // A module without settings (one a `modules` entry loaded too: its `config` may hold only `enabled`).
-    if (!x.m.config) return { id: x.id, enabled: true };
+    const ownerBy = extractOwnerBy(x.value);
+    if (!x.m.config) return { id: x.id, enabled: true, ...(ownerBy ? { ownerBy } : {}) };
     const config = x.m.config.resolve(x.value, {
       where: x.where!,
       ...(x.alias !== undefined ? { alias: x.alias } : {}),
@@ -1661,8 +1662,29 @@ function moduleSettings(
       fail: (msg) => fail(msg),
       ...(o.tenant ? { tenant: o.tenant } : {}),
     });
-    return { id: x.id, enabled: true, config };
+    return { id: x.id, enabled: true, config, ...(ownerBy ? { ownerBy } : {}) };
   });
+}
+
+/**
+ * Extract `ownerBy` rules from the owner's raw module config BEFORE the module's own `resolve()`
+ * runs (ID-10 amendment): only what the owner wrote in the config file counts; a module cannot
+ * forge `ownerBy` at resolve time or runtime.
+ */
+function extractOwnerBy(raw: unknown): { tenant?: string; user?: string }[] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const list = (raw as { ownerBy?: unknown }).ownerBy;
+  if (!Array.isArray(list) || !list.length) return undefined;
+  const out: { tenant?: string; user?: string }[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const e = entry as Record<string, unknown>;
+    const tenant = typeof e.tenant === 'string' && e.tenant.length > 0 && e.tenant.length <= 256 ? e.tenant : undefined;
+    const user = typeof e.user === 'string' && e.user.length > 0 && e.user.length <= 256 ? e.user : undefined;
+    if (tenant === undefined && user === undefined) continue;
+    out.push({ ...(tenant !== undefined ? { tenant } : {}), ...(user !== undefined ? { user } : {}) });
+  }
+  return out.length ? out : undefined;
 }
 
 /**

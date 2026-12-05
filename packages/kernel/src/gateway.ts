@@ -16,6 +16,8 @@ import {
   type ObserveDeclaration,
   type OverviewReadResult,
   type SessionCaps,
+  type SessionAdoptAnswer,
+  type SessionAdoptArgs,
   type Placement,
   type PlacementMachine,
   type AdminSession,
@@ -1306,6 +1308,7 @@ export class Gateway {
         return (await gw().withArchiveClose(r, key, archived, origin, opts ?? {})) as Awaited<ReturnType<KernelBackend['archiveSession']>>;
       },
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
+      adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       models: async (q) => {
         const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -1400,12 +1403,12 @@ export class Gateway {
         const lane = gw().lanes.get(key) ?? (await gw().laneAfterClose(key));
         return lane.command({ type: 'input', sessionKey: key, input, mode });
       },
-      laneWithdraw: async (key, inputIds, principal) => {
+      laneWithdraw: async (key, inputIds, principal, kind = 'peer') => {
         // No lane open: nothing is queued.
         const lane = gw().lanes.get(key);
         if (!lane) return [];
         const ids = new Set(inputIds);
-        const taken = await lane.take((i) => ids.has(i.inputId) && i.origin.kind === 'peer' && i.origin.principal?.id === principal, 'withdrawn');
+        const taken = await lane.take((i) => ids.has(i.inputId) && i.origin.kind === kind && i.origin.principal?.id === principal, 'withdrawn');
         return taken.map((i) => i.inputId);
       },
       laneHarness: (key, module) => gw().laneHarness(key, module),
@@ -1506,7 +1509,7 @@ export class Gateway {
     });
     const ref: { gw?: Gateway } = {};
     const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog);
-    await modules.setup((id) => kernelContext(id, backend));
+    await modules.setup((id, ownerBy) => kernelContext(id, backend, ownerBy));
     const gw = new Gateway(o, modules);
     ref.gw = gw;
     try {
@@ -6066,6 +6069,29 @@ ${a.summary}` }],
   }
 
   /**
+   * Feature `session.adopt` (observe-only §15.2): adopt a hand-opened terminal agent on demand so
+   * its transcript is projected (history first page, then live). Content crosses the executor link
+   * only because someone asked (OV-8). Allowed for the owner or a host.
+   */
+  async adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (!this.ownerOrHost(origin, this.ownerPrincipals())) {
+      return refusal('forbidden', 'adopting a terminal agent is allowed only for the owner or a host');
+    }
+    const provider = this.modules.placementProvider();
+    if (!provider?.adopt) {
+      return refusal('unsupported', 'this daemon has no executor module that can adopt terminal agents');
+    }
+    const by = origin.principal?.id ? `owner (${origin.principal.id})` : 'owner';
+    return provider.adopt({ ...args, by });
+  }
+
+  /** The `session.adopt` frame (LocalHost). */
+  sessionAdopt(args: SessionAdoptArgs, origin: Origin): Promise<Outcome> {
+    return this.adoptSession(args, origin);
+  }
+
+  /**
    * An input a session admitted found it archived (feature `session.archive`): it is back already
    * (the index folds `input.admitted` so), and `session.archived { archived: false }` says so in its
    * log, after that append (never inside it) and only while nothing else changed it since.
@@ -6825,6 +6851,7 @@ ${a.summary}` }],
       ...(chosen.mode !== undefined ? { mode: chosen.mode } : {}),
       ...(nativeId !== undefined ? { nativeId } : {}),
       observed,
+      chat: { status: 'adopted' as const },
       // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
       ...(row?.launch ? { launchMaterial: { ...row.launch, ...(row.launch.ignored ? { ignored: [...row.launch.ignored] } : {}) } } : {}),
     };
@@ -7796,7 +7823,7 @@ ${a.summary}` }],
    * observe child's under `local`): its `ref`, and its pane when it runs in one.
    */
   private pastLive(machines: PlacementMachine[]): (e: PastSession) => PastSession {
-    const held = new Map<string, { ref: string; pane?: ObservePane }>();
+    const held = new Map<string, { ref: string; pane?: ObservePane; adopted: boolean }>();
     // Features `sessions.where` and `session.running` (SI-1, SI-7): only a machine that sent an
     // `observed` list can say that nothing holds a native session there. One that sent none (no
     // observe, or away) leaves `running` out rather than guessing `false`.
@@ -7804,14 +7831,18 @@ ${a.summary}` }],
     for (const m of machines) {
       if (m.state === 'away') continue;
       if (m.observed !== undefined) readable.add(m.name);
-      for (const o of m.observed ?? []) if (o.nativeId !== undefined) held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, { ref: o.ref, ...(o.pane ? { pane: o.pane } : {}) });
+      for (const o of m.observed ?? []) if (o.nativeId !== undefined) held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, { ref: o.ref, ...(o.pane ? { pane: o.pane } : {}), adopted: o.sessionKey !== undefined });
     }
     return (e) => {
       if (!e.native) return e;
-      const live = e.nativeId !== undefined ? held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`) : undefined;
+      const hit = e.nativeId !== undefined ? held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`) : undefined;
       // A native entry is never badged `headless`: nothing read what started it (that is `session.info`'s).
-      if (live) return { ...e, native: { ...e.native, live }, hosting: 'terminal', running: true };
-      return readable.has(e.machine) ? { ...e, hosting: 'unknown', running: false } : { ...e, hosting: 'unknown' };
+      if (hit) {
+        const { adopted, ...live } = hit;
+        return { ...e, native: { ...e.native, live }, hosting: 'terminal', running: true, chat: { status: adopted ? 'adopted' : 'adoptable' } };
+      }
+      const chat = { status: 'not_readable' as const, reason: 'not_running', message: 'earlier native session (not running; resume to open)' };
+      return readable.has(e.machine) ? { ...e, hosting: 'unknown', running: false, chat } : { ...e, hosting: 'unknown', chat };
     };
   }
 
@@ -7961,6 +7992,7 @@ ${a.summary}` }],
       // Features `sessions.where` and `session.running` (SI-1, SI-7): badged without a second request.
       ...(p?.hosting !== undefined ? { hosting: p.hosting } : {}),
       ...(p?.running !== undefined ? { running: p.running } : {}),
+      chat: { status: 'adopted' as const },
       // The cheap launch fields a listing already holds; `session.info` gives what it was started with.
       ...(p?.harness?.version !== undefined ? { version: p.harness.version } : {}),
       ...(p?.modelId !== undefined ? { model: p.modelId } : {}),

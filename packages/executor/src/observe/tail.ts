@@ -260,6 +260,8 @@ export interface OpeningOptions {
   turns?: number;
   skipPrefixes?: readonly string[];
   window?: number;
+  /** Stop growing the window past this many bytes once at least one turn opener is found (first-page history cap). */
+  maxWindow?: number;
   planChunk?: number;
   planCap?: number;
 }
@@ -282,7 +284,7 @@ export function findOpening(path: string, o: OpeningOptions): { start: number; p
       start = openers[openers.length - want]!.offset;
       break;
     }
-    if (from === 0) {
+    if (from === 0 || (o.maxWindow !== undefined && window >= o.maxWindow && openers.length > 0)) {
       start = openers[0]?.offset ?? 0;
       break;
     }

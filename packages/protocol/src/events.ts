@@ -11,6 +11,15 @@ export type Tier = Static<typeof Tier>;
 export const Level = Type.Union([Type.Literal('primary'), Type.Literal('detail'), Type.Literal('debug')]);
 export type Level = Static<typeof Level>;
 
+export const ItemMedia = Type.Object({
+  kind: Type.Literal('image'),
+  mime: Type.Optional(Type.String()),
+  path: Type.Optional(Type.String()),
+  source: Type.Union([Type.Literal('user'), Type.Literal('read'), Type.Literal('tool')]),
+  bytes: Type.Optional(Type.Integer({ minimum: 0 })),
+});
+export type ItemMedia = Static<typeof ItemMedia>;
+
 export const ItemSummary = Type.Object({
   itemId: Type.String(),
   type: Type.Union([
@@ -38,6 +47,11 @@ export const ItemSummary = Type.Object({
   result: Type.Optional(
     Type.Object({ preview: Type.String(), truncated: Type.Union([Type.Boolean(), Type.Null()]), isError: Type.Boolean() }),
   ),
+  /**
+   * Images referenced by this item (by reference only, never raw image bytes; observe-only §15.4):
+   * user-attached images, image files opened by read tools, or tool-returned images.
+   */
+  media: Type.Optional(Type.Array(ItemMedia)),
   /**
    * An MCP tool call (`type: "mcp_tool"`, docs/HOSTS.md §4.4, INVARIANTS HC-7): the server and the tool
    * as the harness names them; `title` starts with `<server>.<name>`. Every harness adapter sets it;

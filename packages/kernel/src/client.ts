@@ -24,6 +24,8 @@ import {
   type Placement,
   type SessionCreateAnswer,
   type SessionCreateArgs,
+  type SessionAdoptAnswer,
+  type SessionAdoptArgs,
   type SessionCaps,
   type SessionCompactResult,
   type SessionPrewarmResult,
@@ -339,6 +341,16 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.close', sessionKey, ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionCloseAnswer;
+  }
+
+  /**
+   * Adopt a hand-opened terminal agent on demand (`session.adopt`, feature `session.adopt`):
+   * opens (idempotently) its host session so history + live transcript events flow.
+   */
+  async adoptSession(args: SessionAdoptArgs): Promise<SessionAdoptAnswer> {
+    const r = (await this.request({ type: 'session.adopt', ...args })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionAdoptAnswer;
   }
 
   /**

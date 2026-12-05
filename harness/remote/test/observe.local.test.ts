@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ExecEv, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey } from '../src/host.js';
-import { observeCommand } from '../src/observe.js';
+import { adoptObservedSession, chatAvailabilityOf, observeCommand } from '../src/observe.js';
+import { executorsModule } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
 /*
@@ -110,5 +111,81 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect((await observeCommand(kernel, h.host, { op: 'adopt', ref: B })) as { sessionKey: string }).toMatchObject({ sessionKey: key });
     expect(JSON.parse(h.host.observeRow(key)!.native_ids)).toEqual([A, B]);
     expect(h.host.observeRow(key)!.ended_at).toBeNull();
+  });
+
+  it('adoptObservedSession supports lookup by pane and nativeId, coalesces concurrent adoptions, and reports structured chat availability', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    const boundEntry: ExecObserved = {
+      ref: 'd_pane1',
+      harness: 'observe-codex',
+      kind: 'codex',
+      nativeId: A,
+      bound: true,
+      live: true,
+      startedAt: 1,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p2' },
+      state: 'idle',
+      input: 'none',
+    };
+    const unboundEntry: ExecObserved = {
+      ref: 'd_unb1',
+      harness: 'observe-claude',
+      kind: 'claude-code',
+      bound: false,
+      note: 'no transcript file yet',
+      live: true,
+      startedAt: 2,
+      where: { mux: 'herdr', server: 'default', pane: 'w1:p3' },
+      state: 'idle',
+      input: 'pane',
+    };
+    link.connect(hello({ observed: [boundEntry, unboundEntry], observedRev: 1 }));
+
+    const list = h.host.observedLists();
+    expect(chatAvailabilityOf(list[0]!)).toEqual({ status: 'adoptable' });
+    expect(chatAvailabilityOf(list[1]!)).toMatchObject({ status: 'not_readable', reason: 'no_transcript' });
+
+    // Unbound refusal carries structured reason.
+    let openCalls = 0;
+    let liveLane = false;
+    const kernel = {
+      lanes: {
+        has: () => liveLane,
+        open: async () => {
+          openCalls++;
+          await new Promise((r) => setTimeout(r, 15));
+          liveLane = true;
+        },
+      },
+      placement: { of: () => undefined },
+      events: () => [],
+      head: () => 0,
+    } as unknown as KernelContext;
+
+    expect(await adoptObservedSession(kernel, h.host, { ref: 'd_unb1', waitForBound: false })).toMatchObject({ ok: false, code: 'unbound', detail: { reason: 'no_transcript' } });
+
+    // Coalesced concurrent adopt by pane and by nativeId opens the lane only once.
+    const [r1, r2] = await Promise.all([
+      adoptObservedSession(kernel, h.host, { machine: 'box-a', pane: { id: 'w1:p2' }, waitForBound: false }),
+      adoptObservedSession(kernel, h.host, { machine: 'box-a', nativeId: A, waitForBound: false }),
+    ]);
+    expect(r1).toMatchObject({ ok: true, value: { sessionKey: observeSessionKey(machineId, A), machine: 'box-a', nativeId: A, alreadyAdopted: false } });
+    expect(r2).toMatchObject({ ok: true, value: { sessionKey: observeSessionKey(machineId, A), machine: 'box-a', nativeId: A, alreadyAdopted: false } });
+    expect(openCalls).toBe(1);
+
+    // Subsequent call sees alreadyAdopted: true and does not reopen.
+    const r3 = await adoptObservedSession(kernel, h.host, { ref: 'd_pane1', waitForBound: false });
+    expect(r3).toMatchObject({ ok: true, value: { alreadyAdopted: true } });
+    expect(openCalls).toBe(1);
+    expect(chatAvailabilityOf(h.host.observedLists()[0]!)).toEqual({ status: 'adopted' });
+  });
+
+  it('executorsModule config defaults observe.adopt to ask and parses scalar and per-machine maps', () => {
+    const resolve = (c: Record<string, unknown>) => executorsModule.config!.resolve(c, { fail: (m: string) => { throw new Error(m); } } as never);
+    expect(resolve({}).observeAdopt).toEqual({ default: 'ask', perMachine: {} });
+    expect(resolve({ observe: { adopt: 'mux' } }).observeAdopt).toEqual({ default: 'mux', perMachine: {} });
+    expect(resolve({ observe: { adopt: { local: 'mux', 'box-a': 'all' } } }).observeAdopt).toEqual({ default: 'ask', perMachine: { local: 'mux', 'box-a': 'all' } });
   });
 });

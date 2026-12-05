@@ -4,6 +4,7 @@ import { readConfigFile } from '../config.js';
 import { expandHome } from '../paths.js';
 import { Discovery, fileKeyOf, type DiscoverOptions, type ObservedLocal } from './discover.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
+import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
 import { whereLine } from './session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail } from './tail.js';
 
@@ -65,6 +66,7 @@ function configured(configPath: string | undefined, err: (s: string) => void): D
     return {
       ...(f.cwdRoots ? { cwdRoots: f.cwdRoots.map(expandHome) } : {}),
       ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(expandHome) } : {}),
+      ...(o.codexHomes ? { codexHomes: o.codexHomes.map(expandHome) } : {}),
       ...(o.herdr ? { herdr: o.herdr } : {}),
       ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
     };
@@ -99,7 +101,7 @@ function table(list: ObservedLocal[], outside: number): string {
   const rows = list.map((l) => {
     const e = l.entry;
     const where = whereLine(e.where).replace(/^its terminal$/, '-');
-    return [e.ref, 'claude', where, e.cwd ?? '-', time(e.startedAt), e.state, e.input, e.bound ? 'yes' : `no  (${e.note})`];
+    return [e.ref, e.kind === 'claude-code' ? 'claude' : e.kind, where, e.cwd ?? '-', time(e.startedAt), e.state, e.input, e.bound ? 'yes' : `no  (${e.note})`];
   });
   const head = ['ref', 'harness', 'where', 'cwd', 'started', 'state', 'input', 'bound'];
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => (c === head.length - 1 ? 0 : r[c]!.length))));
@@ -131,11 +133,14 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
   let cur = target;
   let nativeId = cur.entry.nativeId!;
   let path = cur.path!;
-  const newParser = () => new ClaudeTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) });
+  const isCodex = cur.entry.kind === 'codex';
+  const newParser = () => (isCodex ? new CodexTranscriptParser({ fileKey: fileKeyOf(nativeId, path) }) : new ClaudeTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) }));
   let parser = newParser();
   const opening = (withPlan: boolean) =>
-    findOpening(path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, ...(withPlan ? { isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT } : {}) });
-  const tailFrom = (start: number) => new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey }, start);
+    isCodex
+      ? findOpening(path, { opensTurn: codexOpensTurn })
+      : findOpening(path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, ...(withPlan ? { isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT } : {}) });
+  const tailFrom = (start: number) => (isCodex ? new JsonlTail(path, { keyOf: codexKey }, start) : new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey }, start));
   // A first look imports the last turn and the latest plan (§4.2); a conversation that starts under us is read whole.
   let first: ReturnType<typeof opening>;
   try {

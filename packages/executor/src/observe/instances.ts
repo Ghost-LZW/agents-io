@@ -16,7 +16,7 @@ import { ObserveHarness, type ObservePace } from './session.js';
  * a kind a config names: a configured instance named `observe-…` is skipped at load.
  */
 
-export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude' };
+export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude', codex: 'observe-codex' };
 
 /** Never built from a config entry: its adapter comes from `observeInstance`. */
 const observeModule: HarnessModule<undefined> = {
@@ -46,11 +46,12 @@ export function observeInstance(
     adapter: (log) =>
       (adapter ??= new ObserveHarness({
         name,
+        kind,
         observer,
         log: (level, msg) => log(level, `${name}: ${msg}`),
         ...(o.pace ? { pace: o.pace } : {}),
         ...(o.alive ? { alive: o.alive } : {}),
-        ...(o.herdr ? { herdr: o.herdr } : {}),
+        ...(o.herdr && kind === 'claude-code' ? { herdr: o.herdr } : {}),
         ...(o.inputPace ? { inputPace: o.inputPace } : {}),
         ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}),
       })),
@@ -84,6 +85,7 @@ export function addObserveInstances(
   const herdr = o.herdr && s.herdr !== 'off' && s.input === 'pane' ? o.herdr : undefined;
   const observer = new Observer({
     ...(s.claudeConfigDirs ? { claudeConfigDirs: s.claudeConfigDirs } : {}),
+    ...(s.codexHomes ? { codexHomes: s.codexHomes } : {}),
     cwdRoots: cfg.cwdRoots,
     herdr: s.herdr,
     ...(s.herdrPath ? { herdrPath: s.herdrPath } : {}),

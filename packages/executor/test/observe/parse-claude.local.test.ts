@@ -137,6 +137,69 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(events.find((e) => e.body.t === 'permission.mode')!.body).toMatchObject({ mode: 'plan' });
   });
 
+  it('preserves full multiline prompt text in inputSummary, emits image refs without raw base64 bytes, and captures subagent toolUseResult', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkmedia1', cwd: '/home/dev/src/app', now: () => 0 });
+    const fullPrompt = 'First line of prompt\nSecond line with details\nThird line';
+    const evs = [
+      ...p.line({
+        type: 'user',
+        uuid: 'u-m1',
+        promptId: 'pm-1',
+        timestamp: '2026-12-05T10:00:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: fullPrompt },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg==' } },
+          ],
+        },
+      }),
+      ...p.line({
+        type: 'assistant',
+        uuid: 'a-m1',
+        timestamp: '2026-12-05T10:00:01.000Z',
+        message: {
+          id: 'msg_m1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_img1', name: 'Read', input: { file_path: '/home/dev/src/app/diagram.png' } },
+            { type: 'tool_use', id: 'toolu_sub1', name: 'Agent', input: { description: 'Audit logs', prompt: 'Check logs' } },
+          ],
+        },
+      }),
+      ...p.line({
+        type: 'user',
+        uuid: 'u-m2',
+        timestamp: '2026-12-05T10:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_img1', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'RAW_BASE64_SHOULD_NOT_CROSS' } }] },
+            { type: 'tool_result', tool_use_id: 'toolu_sub1', content: '' },
+          ],
+        },
+        toolUseResult: { content: 'Subagent finished checking logs.' },
+      }),
+    ];
+    const serialized = JSON.stringify(evs);
+    expect(serialized).not.toContain('iVBORw0KGgo');
+    expect(serialized).not.toContain('RAW_BASE64_SHOULD_NOT_CROSS');
+
+    const items = evs.filter((e) => e.body.t === 'item.completed').map((e) => (e.body as { item: { itemId: string; type: string; title: string; inputSummary?: string; media?: unknown[]; result?: { preview?: string } } }).item);
+    const userItem = items.find((i) => i.type === 'user_message')!;
+    expect(userItem.inputSummary).toBe(fullPrompt);
+    expect(userItem.media).toEqual([{ kind: 'image', mime: 'image/png', bytes: 18, source: 'user' }]);
+
+    const readItem = items.find((i) => i.itemId === 'toolu_img1')!;
+    expect(readItem.media).toEqual([
+      expect.objectContaining({ kind: 'image', mime: 'image/png', source: 'tool' }),
+      expect.objectContaining({ kind: 'image', path: '/home/dev/src/app/diagram.png', source: 'read' }),
+    ]);
+
+    const subItem = items.find((i) => i.itemId === 'toolu_sub1')!;
+    expect(subItem.result?.preview).toContain('Subagent finished checking logs.');
+  });
+
   it('without turn_duration (older format): a later typed line completes the turn, tool_result lines never do, the live idle signal completes the last one', () => {
     const lines = parse('older.jsonl', (p) => p.idle()).map(brief);
     expect(lines.filter((l) => l.startsWith('turn.') || l.startsWith('text final'))).toEqual([

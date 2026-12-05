@@ -21,13 +21,14 @@ import {
   type Origin,
   type PlacementMachine,
   type PlacementObserved,
+  type SessionAdoptArgs,
   type RenderedMessage,
   type ReplyRoute,
 } from '@agents-io/protocol';
 import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
-import { OBSERVE_AGENT, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
+import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
 import { LOCAL_MACHINE_NAME, RemoteHarness } from './session.js';
 
@@ -74,6 +75,8 @@ export interface LocalPaneSection {
   closeWaitMs?: number;
 }
 
+export type ObserveAdoptMode = 'ask' | 'mux' | 'all';
+
 /** `executors` as written. */
 export interface ExecutorsSection {
   enabled?: boolean;
@@ -86,6 +89,14 @@ export interface ExecutorsSection {
    * `local` in a new herdr tab, and which observes this machine's terminal agents. Off by default.
    */
   local?: boolean | { pane?: LocalPaneSection; observe?: boolean };
+  /**
+   * Host-side observation policy (docs/design/observe-only §15.3): automatic adoption per machine.
+   * Off by default (`"ask"`). `"mux"` adopts every bound terminal agent running in a multiplexer on
+   * that machine; `"all"` adopts every bound terminal agent; a map sets it per machine name.
+   */
+  observe?: {
+    adopt?: ObserveAdoptMode | Record<string, ObserveAdoptMode>;
+  };
 }
 
 /** `executors` resolved. */
@@ -94,6 +105,8 @@ export interface ExecutorsConfig {
   publicUrl?: string;
   /** `executors.local` resolved: the child's directory, its pane-only instances and `pane` section. */
   local?: LocalChildConfig;
+  /** Resolved automatic adoption policy (`default`: `"ask"`, plus per-machine overrides). */
+  observeAdopt: { default: ObserveAdoptMode; perMachine: Record<string, ObserveAdoptMode> };
 }
 
 const Keys = {
@@ -127,6 +140,22 @@ const Keys = {
         { additionalProperties: false },
       ),
     ]),
+  ),
+  /** Host-side observation policy (docs/design/observe-only §15.3): automatic adoption per machine (off by default: "ask"). */
+  observe: Type.Optional(
+    Type.Object(
+      {
+        adopt: Type.Optional(
+          Type.Union([
+            Type.Literal('ask'),
+            Type.Literal('mux'),
+            Type.Literal('all'),
+            Type.Record(Type.String({ minLength: 1, maxLength: 128 }), Type.Union([Type.Literal('ask'), Type.Literal('mux'), Type.Literal('all')])),
+          ]),
+        ),
+      },
+      { additionalProperties: false },
+    ),
   ),
 };
 
@@ -189,7 +218,14 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
         ctx.fail(`${ctx.where}: a tenant's machines join the host's shared executor listener, which does not serve tenants yet (docs/design/tenants increment T2); until then only a tenant in tenants.local turns executors on`);
       }
       const local = s.local ? localChildConfig(s.local === true ? {} : s.local, ctx) : undefined;
-      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}) };
+      const rawAdopt = s.observe?.adopt;
+      const observeAdopt: ExecutorsConfig['observeAdopt'] =
+        typeof rawAdopt === 'string'
+          ? { default: rawAdopt, perMachine: {} }
+          : rawAdopt && typeof rawAdopt === 'object'
+            ? { default: rawAdopt['*'] ?? 'ask', perMachine: Object.fromEntries(Object.entries(rawAdopt).filter(([k]) => k !== '*')) }
+            : { default: 'ask', perMachine: {} };
+      return { listen: { host: s.listen?.host ?? '0.0.0.0', port: s.listen?.port ?? DEFAULT_EXECUTORS_PORT }, ...(s.publicUrl ? { publicUrl: s.publicUrl.replace(/\/+$/, '') } : {}), ...(local ? { local } : {}), observeAdopt };
     },
   },
   cli: {
@@ -383,6 +419,19 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       }
       // Terminal agents adopted from the machines' lists run on the agent `observe` (observe-only §2.3).
       const h = host;
+      const autoAdopt = (machineName: string, list: ObservedView[]) => {
+        const mode = cfg.observeAdopt.perMachine[machineName] ?? cfg.observeAdopt.default;
+        if (mode === 'ask' || kernel.stopping()) return;
+        for (const e of list) {
+          if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) continue;
+          if (mode === 'mux' && e.where.mux === 'none') continue;
+          if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
+          void adoptObservedSession(kernel, h, { ref: e.ref, machine: machineName, by: 'auto (config)', waitForBound: false }).then((r) => {
+            if (!r.ok) kernel.log('warn', `observe: auto-adopt ${machineName}/${e.ref} (${e.nativeId}): ${r.code}: ${r.message}`);
+          });
+        }
+      };
+      h.onObserved = autoAdopt;
       try {
         kernel.agents.provide?.(OBSERVE_AGENT, observeAdapter(kernel, () => h));
         reopenAdopted(kernel, h);
@@ -398,6 +447,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       if (host) {
         host.publicUrl = undefined;
         host.joinWaiting = () => {};
+        host.onObserved = () => {};
       }
       await listener?.close();
     },
@@ -423,6 +473,11 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         if (!row) return Promise.resolve({ state: 'not_running' });
         if (row.machine_id !== m.machine_id) return Promise.reject(Object.assign(new Error(`${sessionKey} ran on an earlier enrolment of ${machine}: its executor there cannot be asked; nothing was closed (aio panes clean --on ${machine} lists what agents-io opened there)`), { code: 'unreachable', detail: { machine } }));
         return closeOnMachine(host, machine, row.bid, o);
+      },
+      // Feature `session.adopt` (observe-only §15.2): adopt an observed terminal agent on demand.
+      adopt: (args: SessionAdoptArgs & { by?: string }) => {
+        if (!host) return Promise.resolve({ ok: false as const, code: 'unavailable', message: 'the executors module is not running' });
+        return adoptObservedSession(kernel, host, args);
       },
     },
     connect: (hello: unknown): KernelOutcome | Promise<KernelOutcome> => {
@@ -714,6 +769,8 @@ function observedEntry(e: ObservedView): PlacementObserved {
     startedAt: e.startedAt,
     where: { mux: w.mux, ...(w.server !== undefined ? { server: w.server } : {}), ...(w.pane !== undefined ? { pane: w.pane } : {}), ...(w.terminal !== undefined ? { terminal: w.terminal } : {}) },
     ...(pane ? { pane } : {}),
+    hosting: 'terminal',
+    chat: chatAvailabilityOf(e),
     ...(e.bound && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
     ...(typeof modelId === 'string' && modelId ? { modelId } : {}),
     state: e.state,
