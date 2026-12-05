@@ -1152,8 +1152,21 @@ $ aio exec models clear      # 去掉
 | `aio run --agent <name> --run-id <id> --cwd <dir> [--env K=V…] [--preset/--model/--effort/--profile …] [--input-id <id>] [--correlation <id>] -- <指令>` | `run.start`，阻塞到 `run.ended`，以 `exitCode` 退出；有 feature `waits` 时带只记 feed 的人等待者（`upstream: { person: <本地的人>, route: "none" }`），打印结局后把那一行标为已读；这个人的活跃等待已满（`limit`）时不带等待照常运行，多一行提示（§4.15） |
 | `aio run … --detach -- <指令>` | `run.start` 带 `upstream: { person: <本地的人> }`，马上返回；`aio wait <runId>`、`aio notify` 告诉你结果。运行已经在跑、你还不是它的等待者时，另发 `wait.add` 给你登记一个。没有 feature `waits` 的守护进程上拒绝（退出码 69），等待已满退出码 75 |
 | `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner]` / `aio wait list \| remove <id> \| resume <id>` / `aio notify [--all] [--follow]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15）；`aio wait` 遇到 `needs_you` 退出 10 |
-| `aio answer <会话键 \| runId> <requestId> (--allow \| --deny [理由] \| --choose 1[,2] \| --text <答案>)` | 本地客户端 `command { type: "resolve" }`，以本地的人身份（与 `aio attach` 的 `/approve`、`/deny` 相同）；`--choose` 按编号取问题选项的标签（`;` 分隔多个问题），读子会话日志里那条 `request.opened` |
+| `aio answer <会话键 \| runId> <requestId> (--allow [--always] \| --always \| --deny [理由] \| --choose 1[,2] \| --text <答案>)` | 本地客户端 `command { type: "resolve" }`，以本地的人身份（与 `aio attach` 的 `/approve`、`/deny` 相同）；`--always` 是 `allow_session`（`/approve <id> always`）；`--choose` 按编号取问题选项的标签（`;` 分隔多个问题），读子会话日志里那条 `request.opened` |
+| `aio stop [--session <键>] [--clear] [--op-id <id>] [--dry-run]` | 本地客户端 `command { type: "interrupt" }`（`--clear` 即 `cancelQueue`，`--op-id` 即帧的 `opId`，与 `aio attach` 的 `/interrupt` 相同）；没有在跑的轮次退出 0；`--dry-run` 只读 `sessions`，什么也不发 |
+| `aio choose [--session <键>] <choiceId> <n>[,<n>…]` | 本地客户端 `input`，内容是 `choice` 事件（与 `aio attach` 的 `/choose` 相同） |
+| `aio plan [on \| off \| default]` | `session.config.set { mode }`（§4.22） |
+| `aio topic list [--conversation <c> \| --session <键>]` / `aio topic switch <c> (<topicId> \| --new [--title <t>]) [--op-id <id>]` | `topic.list` / `topic.switch` |
+| `aio events [--session <键>] [--tier …] [--from <seq>] [--follow]` | `subscribe`：事件逐行打成 JSON（`SessionEvent`），不带 `--follow` 到日志头为止 |
+| `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
+| `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |
+| `aio run cancel <runId> [--reason <文字>]` | `run.cancel`；已经结束的运行退出 0（`cancelled: false`），不认识的 65 |
+| `aio message-ack --route <json> --message-id <id> --state working\|done\|failed\|none` / `aio conversation create …` | `message.ack` / `conversation.create` |
+| `aio history <cursor> [--scope thread\|chat] [--limit n]` | `history.read` |
+| `aio blob stat <ref> \| get <ref> [-o <文件>] \| put <文件 \| ->` | `blob.stat` / `blob.get` / `blob.put`（大的分段读写，读完按 ref 校验） |
+| `aio compact [--session <键>]` / `aio prewarm [--session <键>]` | `session.compact`（`busy` 退出 75）/ `session.prewarm` |
+| `aio overview` / `aio scopes [<scope>]` | `overview.read` / `scopes.list`、`scopes.channels` |
 | `aio tail --consumer <name>` / `aio ack --consumer <name> <cursor>` | §2.1 拉取 |
 | `aio bindings put < table.json` | `bindings.put` |
 | `aio explain <inputId>` | 路由解释（agent 输入另有 `cause`，被截停的有 `loopGuard`） |
@@ -1168,7 +1181,7 @@ $ aio exec models clear      # 去掉
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。
 
-`aio run` 的退出码：0 完成、1 失败、3 结果不明（ambiguous）、124 超时、130 被取消；其余命令：2 用法/配置错误，69 守护进程未运行，77 token 错误。
+每个命令的退出码是同一张表（`aio help`、`aio <命令> --help` 都印出它；packages/daemon/README.md "CLI"）：0 完成（包括无事可做，如没有在跑的轮次时 `aio stop`）、1 失败（运行或轮次失败、找不到、没答上、没生效）、2 用法/配置错误、3 `aio run` 结果不明（ambiguous）、10 `aio wait` 要你处理、65 守护进程拒绝了某个值（stderr 第一个词是它的代码）、69 守护进程未运行、没有 token 文件或版本太旧、70 herdr 标签页没起来或没关掉、75 稍后再试（机器不在、等待太多、会话忙）、77 不允许（策略或 token 错误）、124 超时、130 被取消（Ctrl-C）。会给人看的输出都有 `--json`（或逐行 JSON），不带时输出不变。
 
 ## 6. x-work-os 怎样用（例子）
 

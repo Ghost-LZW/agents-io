@@ -933,6 +933,13 @@ goes to its current topic, also from `per-thread` rules such as the default
 
 ## CLI
 
+The CLI is built for agents and scripts first: every command but `aio attach` and `aio tui` runs
+without a terminal (no prompt, no pager), each command that prints for a person takes `--json` (or
+prints JSON lines), the exit codes are one table for every command (below), and `aio <command>
+--help` (or `aio help <command>`) prints that command's usage lines, an example, the common options
+and the exit codes, so an agent needs no README to use one. A usage error ends with a line pointing
+at that help.
+
 ```
 aio serve | attach | input | sessions | watch …                 (as aio-dev; `aio-dev send` is `aio input`)
 aio run --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--timeout 10m] [--observe <route json> …]
@@ -940,11 +947,27 @@ aio run --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--ti
 aio wait <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner]
 aio wait list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>
 aio notify [--all] [--follow]
-aio answer <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
+aio answer <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--json]
 aio input … --notify <text>
+aio input … --input-id <id> <text>                            (your id for the input: a retry acts once, answered duplicate)
+aio stop [--session <key>] [--clear] [--op-id <id>] [--dry-run] [--json]
+aio choose [--session <key>] <choice id> <n>[,<n>…] [--json]
+aio plan [on | off | default] [--session <key>] [--json]
+aio topic list [--conversation <route key> | --session <key>] [--json]      (aio topics: the same)
+aio topic switch <conversation> (<topic id> | --new [--title <t>]) [--op-id <id>] [--json]
+aio events [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--follow]
+aio machines [--json] | aio features [--json]
+aio run cancel <run id> [--reason <text>]
 aio send --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
+aio send --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …]
+aio message-ack --route <route json> --message-id <id> --state working|done|failed|none
+aio conversation create --operation-id <id> --channel <c> --account <a> --title <name> [--description <d>] [--owner <id>] [--member <id> …]
 aio tail --consumer <name> [--from <cursor>] [--once]
-aio ack --consumer <name> <cursor>
+aio ack --consumer <name> <cursor> [--json]
+aio history <cursor> [--scope thread|chat] [--limit n]
+aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--name <n>]
+aio compact [--session <key>] [--input-id <id>] | aio prewarm [--session <key>]
+aio overview | aio scopes [<scope>]
 aio bindings put [--file table.json|-] | get
 aio explain <inputId>
 aio verify <channelRef>
@@ -955,7 +978,7 @@ aio console-link                                              (one-time console 
 aio tenant add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>] | list [--json] | stop <name> | start <name> | remove <name> [--purge]
 aio --tenant <name> <command …>                               (or $AIO_TENANT: any command against that tenant's home)
 aio acp --client <name> [--token-file <path>] [--session <key>]   (module acp-server: ACP on stdio, for an editor or t3code)
-aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json]
+aio exec join <invite link> [--no-run] | run | status [--json] | observe [--follow <ref>] [--json]
                                                               (the executor, on a machine that runs harnesses for a host
                                                                elsewhere; hands over to its program, see "Executors" above)
 ```
@@ -1094,9 +1117,64 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   it (docs/HOSTS.md §4.18).
 - `aio tail` prints one JSON `InboundItem` per line (with its `cursor`) and keeps
   long-polling; it never acks. `--once` prints what is pending and exits.
-- Exit codes besides a run's: 1 failed, 2 usage / config error (also an unknown
-  or interactive agent), 69 daemon not running (no socket or token file), 77 wrong
-  token.
+- Commands over frames that had none (each a thin client of the frame; the frame's own section in
+  docs/HOSTS.md says what it does):
+  - `aio stop` sends the `interrupt` command (what `/interrupt [--clear]` in `aio attach` sends):
+    the running turn stops, `--clear` also drops its queued inputs. Nothing running is not an
+    error (exit 0, `nothing running in <key>`; `--json` `{ stopped: false, reason: "no_active_turn" }`),
+    so a retry is safe; `--op-id <id>` (feature `client.opId`) makes the daemon act once for that id.
+    `--dry-run` reads `sessions` and says what it would stop and drop, sending nothing. 65
+    `unsupported` (the harness cannot be stopped from here; `--clear` still drops the queue), 77 not
+    allowed.
+  - `aio answer … --always` answers an approval `allow_session` (what `/approve <id> always` sends);
+    `--always` alone or with `--allow`.
+  - `aio choose <choice id> <n>[,<n>…]` sends the `choice` event an `ask_choice` question waits for
+    (what `/choose` in `aio attach` sends) and prints the input's id and disposition.
+  - `aio plan [on | off | default]` is `session.config.set { mode }` (`/plan` in a chat); without a
+    value it says the mode. Exit codes as `aio model`.
+  - `aio topic list` / `aio topic switch` are `topic.list` / `topic.switch` (`/topics`, `/switch`,
+    `/new` in a chat): 65 `unknown_topic`, `unknown_conversation`.
+  - `aio events` prints the session's events as JSON lines (`SessionEvent`) for a program, what
+    `aio attach` shows a person: without `--from` a snapshot first (a `native` event
+    `agents-io.snapshot`), without `--follow` it stops at the log's head.
+  - `aio machines` (`machines`) lists where a session can run, for `aio new --on`; `aio features`
+    (`client.features`) what this daemon speaks.
+  - Host commands (the token next to the socket): `aio run cancel <run id>` (`run.cancel`; a
+    detached run too; one that ended already: exit 0, `cancelled: false`; 65 `unknown_run`),
+    `aio compact` (`session.compact`; 75 `busy`, 65 `not_live`, `unsupported`), `aio prewarm`
+    (`session.prewarm`), `aio history <cursor>` (`history.read`), `aio blob stat | get | put`
+    (`blob.*`: an `aio tail` item's media, a file for `aio send`; `get` refuses a terminal stdout
+    without `-o`; `stat` exits 1 for a blob that is not there), `aio overview` (`overview.read`),
+    `aio scopes [<scope>]` (`scopes.list` / `scopes.channels`), `aio message-ack` (`message.ack`),
+    `aio send --update` (`deliver.update`; exit 1 unless `delivered`) and `aio conversation create`
+    (`conversation.create`). Each prints the frame's answer as JSON.
+- `--json` was added where a command printed only for a person: `aio input` (one object; with
+  `--wait` also the turn's `status` and `answer`), `aio new` (the create's answer, with `turn` when
+  its first turn was followed), `aio run` (the `run.ended` frame with `answer`; `--detach`: `runId`,
+  `state`, `wait`), `aio answer`, `aio watch`, `aio wait` (the notice, or the list),
+  `aio notify` (one notice per line), `aio schedule list | remove`, `aio ack`, `aio tenant add | start
+  | stop | remove`, `aio exec status` and `aio exec panes clean`. Without it the output is as
+  before.
+- `--dry-run` on `aio archive`, `aio unarchive` and `aio close` (as on `aio panes clean`): each
+  session as it is now (state, a running turn, queued inputs, a herdr tab), nothing changed; exit 65
+  when a key is not known (what the real command would answer `not_found`).
+- Exit codes, the same for every command (a command's usage line says which it uses; `aio help`
+  prints this table):
+
+  | code | meaning |
+  |---|---|
+  | 0 | done (also nothing to do: `aio stop` with nothing running, `aio run cancel` of a run that ended) |
+  | 1 | failed: the run or turn failed, not found, not answered or not applied (stderr says why) |
+  | 2 | usage or config error (also an unknown or interactive agent): `aio <command> --help` |
+  | 3 | `aio run`: the result is not known (ambiguous) |
+  | 10 | `aio wait`: the child needs you (it says how to answer) |
+  | 65 | refused: the daemon refused a value; its code is the first word on stderr |
+  | 69 | unavailable: no daemon on the socket, no token file next to it, or a daemon too old for the command |
+  | 70 | `aio new` / `aio close`: the herdr tab did not start or close |
+  | 75 | try again later: a machine away, too many waits, a busy session |
+  | 77 | not allowed (the daemon's policy, or a wrong token) |
+  | 124 | `--timeout` passed |
+  | 130 | interrupted (Ctrl-C) |
 
 ## Feature modules (core-slimming G6)
 

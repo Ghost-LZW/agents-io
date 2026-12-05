@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, TenantView } from '@agents-io/protocol';
 import { READ_PAGE_LIMIT_DEFAULT } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -42,7 +42,34 @@ import { formatNotice, formatWait, noticeExitCode, parseWaitEvents } from './wai
 import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } from './tenants.js';
 import { WATCH_SPEC_HELP, WatchSpecError, formatWatch, parseDuration, parseWatchSpec } from './watch-spec.js';
 
+/**
+ * The CLI's exit codes, one table for every command (a command uses the ones its usage line names).
+ * Stable: a script may branch on them. docs/HOSTS.md §5 and packages/daemon/README.md say the same.
+ */
+export const EXIT_CODES = `exit codes (every command; its usage line says which it uses)
+  0    done (also: nothing to do, e.g. aio stop with nothing running)
+  1    failed: the run or turn failed, not found, not answered or not applied (stderr says why)
+  2    usage or config error: aio <command> --help
+  3    aio run: the result is not known (ambiguous)
+  10   aio wait: the child needs you (it says how to answer: aio answer)
+  65   refused: the daemon refused a value; its code is the first word on stderr
+  69   unavailable: no daemon on the socket (start aio serve; --socket, $AIO_SOCKET), no token file
+       next to it, or a daemon too old for the command (upgrade it)
+  70   aio new / aio close: the herdr tab did not start or close
+  75   try again later: a machine away, too many waits, a busy session
+  77   not allowed (the daemon's policy, or a wrong token)
+  124  --timeout passed
+  130  interrupted (Ctrl-C)`;
+
+const COMMON_HELP = `common: --config <aio.config.json> (or $AIO_CONFIG)  --env-file <.env.live>  --tenant <name> (or $AIO_TENANT)
+        --socket <path> (or $AIO_SOCKET; default from the config)  --name <host name> (default aio-<command>)
+        host commands read the host token next to the socket (<socket>.token)`;
+
 const USAGE = `aio: the agents-io daemon and its CLI
+
+for agents and scripts: every command but attach and tui runs without a terminal (no prompt, no pager);
+--json (or JSON lines) on each command that prints for a person; exit codes below, the same for every
+command; aio <command> --help (or aio help <command>): that command's usage, an example and its exit codes
 
 daemon
   aio serve     [--harness <instance>] [--token-file <path>]   (stable host token: read, or generated 0600)
@@ -50,21 +77,45 @@ daemon
 local ends (as the local principal)
   aio attach    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--verbose]
   aio tui       [--session <key>]                                   (the harness's own terminal UI on the session: Codex over unix, Claude Code)
-  aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait [--timeout 2m]] [--notify] <text…>
-                                                                      (--wait: prints the answer; exits 1 if the input is rejected, 124 on --timeout;
+  aio input     [--session <key>] [--mode queue|steer|interrupt] [--wait [--timeout 2m]] [--notify] [--input-id <id>] [--json] <text…>
+                                                                      (--input-id: your id for it, so a retry acts once (it answers duplicate);
+                                                                       --wait: prints the answer; exits 1 if the input is rejected, 124 on --timeout;
                                                                        --notify: you are told when its turn ends, also after this command: aio notify)
-  aio wait      <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner]
+  aio wait      <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner] [--json]
                                                                       (blocks until the run ends, or the session's turn does; prints it;
                                                                        exit 0 completed, 1 failed, 124 timeout, 69 no daemon (or one without waits),
                                                                        75 too many waits, 10 needs you (it says how to answer). Ctrl-C or a daemon
                                                                        restart loses nothing)
-  aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>
-  aio notify    [--all] [--follow]                                    (what the runs and sessions you wait on did; marks it read)
-  aio answer    <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)
-                                                                      (answers what a child you wait on asks, as you; --choose: the
-                                                                       options as numbered, one question; ";" between questions)
+  aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>   [--json]
+  aio notify    [--all] [--follow] [--json]                           (what the runs and sessions you wait on did; marks it read;
+                                                                       --json: one notice per line)
+  aio answer    <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>) [--json]
+                                                                      (answers what a child you wait on asks, as you; --always: allow it
+                                                                       for the rest of the session; --choose: the options as numbered, one
+                                                                       question; ";" between questions; 1 not answered (it says why))
+  aio stop      [--session <key>] [--clear] [--op-id <id>] [--dry-run] [--json]
+                                                                      (stops the session's running turn, as /interrupt in aio attach; --clear also
+                                                                       drops its queued inputs; nothing running: exit 0, "nothing running";
+                                                                       --op-id: a retry with the same id acts once; --dry-run: says what it would
+                                                                       stop, sends nothing; 65 unsupported (it cannot be stopped from here:
+                                                                       --clear still drops the queue), 77 not allowed)
+  aio choose    [--session <key>] <choice id> <n>[,<n>…] [--json]     (answers an ask_choice question by the options' numbers, as /choose in
+                                                                       aio attach; prints the input id and what became of it)
+  aio plan      [on | off | default] [--session <key>] [--json]       (plan mode from the next turn; without a value: whether it is on;
+                                                                       exit codes as aio model)
+  aio topic     list [--conversation <route key> | --session <key>] [--json]      (aio topics: the same)
+  aio topic     switch <conversation> (<topic id> | --new [--title <t>]) [--op-id <id>] [--json]
+                                                                      (the topics of a flat conversation, newest first; switch makes one
+                                                                       current, or a new one; 65 unknown_topic, unknown_conversation; 77 not allowed)
+  aio events    [--session <key>] [--tier full|card|headline|final] [--from <seq>] [--follow]
+                                                                      (the session's events as JSON lines (SessionEvent): aio attach for
+                                                                       a program; without --from a snapshot first; without --follow it
+                                                                       ends at the log's head)
+  aio machines  [--json]                                              (where a session can run (aio new --on takes the name): state, harness
+                                                                       kinds, default directory, herdr; 69 an older daemon)
+  aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
-                [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [<first message…>]
+                [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
                                                                       (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
                                                                        --pane: in a new herdr tab on that machine, the first message as its
@@ -86,11 +137,12 @@ local ends (as the local principal)
   aio sessions  [--archived | --all] [--json]                         (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is;
                                                                        archived ones are left out: --archived lists only them, --all every one)
-  aio archive   <session key>… [--keep-open] [--force]                (put sessions away: out of aio sessions and a display's list, never deleted;
-  aio unarchive <session key>…                                         unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
+  aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
+  aio unarchive <session key>… [--dry-run]                              unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
                                                                        a session agents-io started in a herdr tab: its agent ends and that tab
-                                                                       closes too, unless --keep-open; --force: also over a running turn or typing)
-  aio close     <session key>… [--force]                              (end the agent agents-io started in a herdr tab for a session and close that
+                                                                       closes too, unless --keep-open; --force: also over a running turn or typing;
+                                                                       --dry-run: each session as it is now, nothing changed; --json: the answers)
+  aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
                                                                        unsupported, …), 69 away or too old, 70 close_failed, 77 not allowed)
@@ -105,21 +157,43 @@ local ends (as the local principal)
                                                                        of older turns; --turn: one turn in full; prints its handle rf_…;
                                                                        65 not_found or a bad value, 69 not readable here yet or an older
                                                                        daemon, 77 not allowed)
-  aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>
+  aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>   [--json]
 
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
   aio run       --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--timeout 10m]
                 [--observe <route json> …] [--preset <name>] [--model <m>] [--effort <e>] [--profile <p>]
-                [--input-id <id>] [--correlation <id>] [--detach] -- <instruction text>
+                [--input-id <id>] [--correlation <id>] [--detach] [--json] -- <instruction text>
                                                                       (blocks; exits with the run's exit code. --detach: returns at once;
-                                                                       aio wait <run id> / aio notify tell how it went)
+                                                                       aio wait <run id> / aio notify tell how it went; --json: the end
+                                                                       and the answer as one object)
+  aio run       cancel <run id> [--reason <text>]                     (stops a run, a --detach'ed one too; prints {runId, cancelled}; one that
+                                                                       ended already: exit 0, cancelled false; 65 unknown_run)
   aio send      --route <route json> --operation-id <id> [--file message.json|-] [--text <text>]
+  aio send      --update --route <route json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final] [--file …|--text …]
+                                                                      (edits a message aio send sent: deliver.update; exit 1 when not applied)
+  aio message-ack --route <route json> --message-id <id> --state working|done|failed|none
+                                                                      (the channel's mark on a message, e.g. a reaction; 65 unsupported)
+  aio conversation create --operation-id <id> --channel <c> --account <a> --title <name> [--description <d>] [--owner <id>] [--member <id> …]
+                                                                      (a conversation the channel makes, e.g. a group; the same
+                                                                       --operation-id again answers the first)
   aio tail      --consumer <name> [--from <cursor>] [--once]          (JSON lines, each with its cursor)
-  aio ack       --consumer <name> <cursor>
+  aio ack       --consumer <name> <cursor> [--json]
+  aio history   <cursor> [--scope thread|chat] [--limit n]            (earlier messages of the conversation an aio tail item is in, oldest first)
+  aio blob      stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime <type>] [--name <n>]
+                                                                      (the media of aio tail items, files for aio send: get writes the bytes
+                                                                       (-o, or stdout when it is not a terminal); put prints {ref, size};
+                                                                       stat: exit 1 when there is no such blob)
+  aio compact   [--session <key>] [--input-id <id>]                   (compacts a quiet live session's harness context, a turn of its own;
+                                                                       65 not_live, unsupported; 75 busy (try when it is quiet:
+                                                                       aio wait <key> --for turn); the same --input-id again starts nothing)
+  aio prewarm   [--session <key>]                                     (opens the session's harness ahead of input; nothing goes to a model;
+                                                                       {opened: false}: it was open; 65 not_found)
+  aio overview                                                        (agents, channels, bindings, watches, key metadata (never a key))
+  aio scopes    [<scope>]                                             (the agent inbox scopes; with one (agent:<name>): the channels feeding it)
   aio redispatch <cursor> [--agent <name>] [--session main|per-conversation|per-thread|topic|<key json>]
                 [--cwd <dir>] [--env K=V …]                           (a queued item to a session, original sender kept)
   aio schedule  add --id <id> (--cron "<m h dom mon dow>" [--tz <zone>] | --at <time> | --every <minutes>)
-                [--session <key> | --route <route json> | --to-host] --text <text>  | list [--session <key>] | remove <id>
+                [--session <key> | --route <route json> | --to-host] --text <text>  | list [--session <key>] [--json] | remove <id> [--json]
                                                                       (docs/design/schedules)
   aio bindings  put [--file table.json|-] | get
   aio explain   <inputId | operationId> [--chain]                    (routing record; a delivery's turn and inputs;
@@ -147,7 +221,7 @@ console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config 
 tenants (one host serving several people, each a home of their own; docs/design/tenants)
   aio tenant    add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>]
                                                                       (makes <tenants dir>/<name>/; starts it when the daemon runs)
-  aio tenant    list [--json] | stop <name> | start <name> | remove <name> [--purge]
+  aio tenant    list [--json] | stop <name> | start <name> | remove <name> [--purge]   (stop, start, remove: --json too)
   aio --tenant <name> <command …>                                     (any command against that tenant: its config, socket and env file; or $AIO_TENANT)
 
 executor (this machine runs harnesses for a host elsewhere; docs/HOSTS.md §4.14)
@@ -158,11 +232,80 @@ ${moduleUsage()}
 watch keys: ${WATCH_SPEC_HELP}
 
 --harness: a name from \`harnesses\` (or claude-code|codex: that kind's first instance)
-run exit codes: 0 completed, 1 failed, 3 ambiguous, 124 timed out, 130 interrupted
-other exit codes: 1 failed, 2 usage/config error, 69 daemon not running, 77 not authorized
 
-common: --config <aio.config.json> (or $AIO_CONFIG)  --env-file <.env.live>  --tenant <name> (or $AIO_TENANT)
-        --socket <path> (or $AIO_SOCKET; default from the config)  --name <host name> (default aio-<command>)`;
+${EXIT_CODES}
+
+${COMMON_HELP}`;
+
+/** What an agent types first, for `aio <command> --help`. */
+const EXAMPLES: Record<string, string[]> = {
+  input: ['aio input --session main --wait --timeout 10m --json "summarise the open issues"', 'aio input --session main --mode steer "use the staging config instead"'],
+  new: ['aio new --on box-a --cwd ~/src/app --json "fix the failing test"   # prints the key and follows the first turn', 'aio new --agent coder --detach --json "start on the refactor"'],
+  stop: ['aio stop --session main --json', 'aio stop --session main --clear --dry-run'],
+  choose: ['aio choose --session main ch_1 2'],
+  answer: ['aio answer main req_7 --allow --always', 'aio answer run_42 req_3 --choose 1 --json'],
+  plan: ['aio plan on --session main', 'aio plan --session main --json'],
+  model: ['aio model --session main --json', 'aio model preset:fast --session main'],
+  effort: ['aio effort high --session main'],
+  models: ['aio models --on box-a --json'],
+  sessions: ['aio sessions --json', 'aio sessions --past --on box-a --limit 20 --json'],
+  topic: ['aio topic list --session main --json', 'aio topic switch lark-bot:me:oc_123 --new --title "release notes"'],
+  events: ['aio events --session main --from 0          # the whole log as JSON lines, then exits', 'aio events --session main --tier card --follow'],
+  machines: ['aio machines --json'],
+  features: ['aio features | grep -x session.close'],
+  wait: ['aio wait main --for turn --timeout 30m --json', 'aio wait list --waiter me --json'],
+  notify: ['aio notify --json', 'aio notify --follow --json'],
+  watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
+  archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
+  unarchive: ['aio unarchive s:coder:abc123'],
+  close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
+  run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
+  send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
+  tail: ['aio tail --consumer worker --once'],
+  ack: ['aio ack --consumer worker 42 --json'],
+  history: ['aio history 42 --scope chat --limit 20'],
+  blob: ['aio blob get sha256:… -o photo.jpg', 'aio blob put report.pdf --mime application/pdf'],
+  compact: ['aio compact --session main'],
+  prewarm: ['aio prewarm --session main'],
+  overview: ['aio overview | jq .agents'],
+  scopes: ['aio scopes', 'aio scopes agent:coder'],
+  schedule: ['aio schedule add --id standup --cron "0 9 * * 1-5" --tz Europe/Berlin --session main --text "standup notes"', 'aio schedule list --json'],
+  explain: ['aio explain in_abc123 --chain'],
+  'message-ack': ['aio message-ack --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --message-id om_1 --state done'],
+  conversation: ['aio conversation create --operation-id op-7 --channel lark-bot --account me --title "incident 42" --member ou_1'],
+  tenant: ['aio tenant list --json'],
+};
+
+/** Another name of a command (`aio help topics` is `aio topic`'s). */
+const HELP_ALIASES: Record<string, string> = { topics: 'topic', console: 'console-link', unarchive: 'archive' };
+
+/**
+ * `aio <command> --help` / `aio help <command>`: that command's usage lines (with what they print
+ * and their exit codes), an example, the common options and the exit-code table. Undefined for a
+ * name the usage does not list.
+ */
+export function commandHelp(name: string): string | undefined {
+  const want = HELP_ALIASES[name] ?? name;
+  const blocks: string[][] = [];
+  let cur: string[] | undefined;
+  for (const line of USAGE.split('\n')) {
+    const m = /^ {2}aio (\S+)/.exec(line);
+    if (m) {
+      cur = m[1] === want ? [line] : undefined;
+      if (cur) blocks.push(cur);
+    } else if (cur && /^ {3,}\S/.test(line)) cur.push(line);
+    else cur = undefined;
+  }
+  if (!blocks.length) return undefined;
+  const examples = EXAMPLES[name] ?? EXAMPLES[want];
+  return [
+    `usage:\n${blocks.map((b) => b.join('\n')).join('\n')}`,
+    ...(want === 'watch' ? [`watch keys: ${WATCH_SPEC_HELP}`] : []),
+    ...(examples ? [`example${examples.length > 1 ? 's' : ''}:\n${examples.map((e) => `  ${e}`).join('\n')}`] : []),
+    COMMON_HELP,
+    EXIT_CODES,
+  ].join('\n\n');
+}
 
 /** The commands the built-in feature modules add (`ModuleManifest.cli`), for the help. */
 function moduleUsage(): string {
@@ -265,6 +408,24 @@ export function parseCli(argv: string[]): CliArgs {
         deny: { type: 'boolean' },
         choose: { type: 'string' },
         turn: { type: 'string' },
+        // Agent-first commands (aio stop, choose, topic, blob, history, …): docs in the USAGE below.
+        always: { type: 'boolean' },
+        clear: { type: 'boolean' },
+        'op-id': { type: 'string' },
+        'dry-run': { type: 'boolean' },
+        reason: { type: 'string' },
+        new: { type: 'boolean' },
+        output: { type: 'string', short: 'o' },
+        mime: { type: 'string' },
+        scope: { type: 'string' },
+        'message-id': { type: 'string' },
+        state: { type: 'string' },
+        update: { type: 'boolean' },
+        'provider-message-id': { type: 'string' },
+        sequence: { type: 'string' },
+        final: { type: 'boolean' },
+        description: { type: 'string' },
+        member: { type: 'string', multiple: true },
       },
     });
   } catch (e) {
@@ -278,7 +439,12 @@ export function parseCli(argv: string[]): CliArgs {
   if (values.limit !== undefined && !/^[1-9]\d*$/.test(values.limit)) throw new ConfigError('--limit must be a positive number');
   if (values.times !== undefined && !/^[1-9]\d*$/.test(values.times)) throw new ConfigError('--times must be a positive number');
   if (values.next !== undefined && !/^[1-9]\d*$/.test(values.next)) throw new ConfigError('--next must be a positive number');
-  return { cmd: values.help ? 'help' : cmd, values, rest };
+  if (values.sequence !== undefined && !/^\d+$/.test(values.sequence)) throw new ConfigError('--sequence must be a whole number');
+  if (values.scope !== undefined && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
+  if (values.state !== undefined && !['working', 'done', 'failed', 'none'].includes(values.state)) throw new ConfigError('--state must be working, done, failed or none');
+  // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
+  if (values.help) return { cmd: 'help', values, rest: positionals };
+  return { cmd, values, rest };
 }
 
 const str = (a: CliArgs, k: string) => (typeof a.values[k] === 'string' ? (a.values[k] as string) : undefined);
@@ -565,10 +731,11 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       }
       const s = tenantsSettings({ ...host.raw, tenants: host.raw.tenants ?? {} }, dirname(host.path))!;
       const dir = createTenant(s, n, { ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}), owners: list(a, 'owner'), ...(str(a, 'machine') ? { machine: str(a, 'machine')! } : {}) });
-      console.log(`tenant ${n}: ${dir}`);
+      if (!a.values.json) console.log(`tenant ${n}: ${dir}`);
       const client = await tenantClient(a);
       const r = client ? await tenantFrame(client, () => client.tenantApply(n)) : undefined;
-      if (r) console.log(tenantLine(r.tenant));
+      if (a.values.json) print({ name: n, dir, ...(r ? { tenant: r.tenant } : { started: false }) });
+      else if (r) console.log(tenantLine(r.tenant));
       else console.log(client ? 'the running daemon predates tenants: restart `aio serve` to start it' : 'it starts with `aio serve`');
       console.error(`next: its bot in ${join(dir, 'aio.config.json')} (channels) with its secrets in ${join(dir, '.env.live')}, then \`aio tenant start ${n}\`; commands for it: aio --tenant ${n} <command>`);
       return 0;
@@ -599,7 +766,8 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       const client = await tenantClient(a);
       const r = client ? await tenantFrame(client, () => (op === 'stop' ? client.tenantStop(n) : client.tenantApply(n))) : undefined;
       if (r) {
-        console.log(tenantLine(r.tenant));
+        if (a.values.json) print({ tenant: r.tenant });
+        else console.log(tenantLine(r.tenant));
         return r.tenant.state === 'failed' ? 1 : 0;
       }
       // The daemon does not run: only the mark it starts by.
@@ -609,7 +777,8 @@ async function tenantCmd(a: CliArgs): Promise<number> {
       const dir = tenantDir(s, n);
       const meta = readMeta(dir);
       writeMeta(dir, { ...meta, stopped: op === 'stop' ? true : undefined });
-      console.log(`tenant ${n}: ${op === 'stop' ? 'will not start' : 'starts'} with \`aio serve\``);
+      if (a.values.json) print({ name: n, daemon: false, startsWithServe: op !== 'stop' });
+      else console.log(`tenant ${n}: ${op === 'stop' ? 'will not start' : 'starts'} with \`aio serve\``);
       return 0;
     }
     case 'remove': {
@@ -629,7 +798,8 @@ async function tenantCmd(a: CliArgs): Promise<number> {
         // Its platform accounts are free again (TN-6).
         registry.release(n);
       }
-      console.log(r.removed === 'purged' ? `tenant ${n}: deleted` : `tenant ${n}: moved to ${r.to}`);
+      if (a.values.json) print({ name: n, ...r });
+      else console.log(r.removed === 'purged' ? `tenant ${n}: deleted` : `tenant ${n}: moved to ${r.to}`);
       return 0;
     }
     default:
@@ -665,9 +835,10 @@ async function input(a: CliArgs): Promise<number> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // --notify (WN-1): the wait first, on the input id this command chooses; no wait, no input.
-    const inputId = a.values.notify ? `in_cli_${randomUUID()}` : undefined;
+    // --input-id: the caller's id, so a retry is the same input (the session answers `duplicate`, acts once).
+    const inputId = str(a, 'input-id') ?? (a.values.notify ? `in_cli_${randomUUID()}` : undefined);
     let notifyWait: Wait | undefined;
-    if (inputId !== undefined) {
+    if (inputId !== undefined && a.values.notify) {
       await whoAmI(client);
       notifyWait = await client.waitAdd({ child: { sessionKey }, until: { inputId } });
     }
@@ -683,9 +854,16 @@ async function input(a: CliArgs): Promise<number> {
       if (notifyWait) await client.waitRemove(notifyWait.id).catch(() => undefined);
       throw e;
     }
-    console.log(`${r.inputId} ${r.disposition}`);
-    if (inputId !== undefined) console.error(`waiting: you (aio notify, aio wait ${sessionKey})`);
-    if (!sub) return 0;
+    const asJson = a.values.json === true;
+    if (!asJson) console.log(`${r.inputId} ${r.disposition}`);
+    if (notifyWait) console.error(`waiting: you (aio notify, aio wait ${sessionKey})`);
+    if (!sub || r.disposition === 'duplicate') {
+      // A retry of an --input-id sent before: nothing new runs; its turn is in the log (aio events, aio wait).
+      if (sub && !asJson) console.error(`${r.inputId} was sent before: nothing new runs (aio events --session ${sessionKey} shows its turn)`);
+      if (asJson) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}) });
+      await sub?.close();
+      return 0;
+    }
     let timedOut = false;
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
@@ -693,11 +871,14 @@ async function input(a: CliArgs): Promise<number> {
         void sub.close();
       }, timeoutMs);
     }
-    const code = await followTurn(sub, r.inputId);
+    const got: TurnOutcome | undefined = asJson ? {} : undefined;
+    const code = await followTurn(sub, r.inputId, got);
     if (code === undefined && timedOut) {
       console.error(`input: no answer within ${limit}`);
+      if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got, status: 'timeout' });
       return 124;
     }
+    if (got) print({ sessionKey, ...r, ...(notifyWait ? { wait: notifyWait.id } : {}), ...got });
     return code ?? 1;
   } finally {
     if (timer) clearTimeout(timer);
@@ -709,22 +890,36 @@ async function input(a: CliArgs): Promise<number> {
  * The turn an input starts, as `aio input --wait` shows it: its answer on stdout, 0 when it
  * completed, 1 when it failed or the input was refused; undefined when the subscription ended first.
  */
-async function followTurn(sub: AsyncIterable<SessionEvent>, inputId: string): Promise<number | undefined> {
+async function followTurn(sub: AsyncIterable<SessionEvent>, inputId: string, got?: TurnOutcome): Promise<number | undefined> {
   let turnId: string | undefined;
   for await (const e of sub) {
     const b = e.body;
     if (b.t === 'turn.started' && b.inputIds.includes(inputId)) turnId = b.turnId;
-    if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) console.log(b.text);
+    if (b.t === 'text.snapshot' && b.final && e.audience === 'answer' && turnId !== undefined && e.turnId === turnId) {
+      if (got) got.answer = got.answer === undefined ? b.text : `${got.answer}\n${b.text}`;
+      else console.log(b.text);
+    }
     if ((b.t === 'input.rejected' || b.t === 'input.cancelled') && b.inputIds.includes(inputId) && turnId === undefined) {
+      if (got) Object.assign(got, { status: b.t === 'input.rejected' ? 'rejected' : 'cancelled', reason: b.reason });
       console.error(`${b.t === 'input.rejected' ? 'rejected' : 'cancelled'}: ${b.reason}`);
       return 1;
     }
     if (b.t === 'turn.completed' && b.turnId === turnId) {
+      if (got) Object.assign(got, { turnId, status: b.status, ...(b.error ? { error: b.error } : {}) });
       if (b.status !== 'completed') console.error(`turn ${b.status}${b.error ? `: ${b.error.code}${b.error.message ? ` ${b.error.message}` : ''}` : ''}`);
       return b.status === 'completed' ? 0 : 1;
     }
   }
   return undefined;
+}
+
+/** What `followTurn` saw, for `--json` (`status`: the turn's, or rejected / cancelled / timeout). */
+interface TurnOutcome {
+  turnId?: string;
+  status?: string;
+  answer?: string;
+  reason?: string;
+  error?: unknown;
 }
 
 /** The codes of a value `aio new` was refused for (exit 65, the code first on stderr). */
@@ -861,24 +1056,32 @@ async function newSession(a: CliArgs): Promise<number> {
     }
     // The pane is said once, by the pane column (the placement column says it for `aio sessions`).
     const { hosting: _hosting, ...where } = r.placement ?? ({} as NonNullable<SessionCreateAnswer['placement']>);
-    console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(where)}` : ''}${paneColumn(r, pane === undefined)}`);
+    // --json: one object at the end (the create's answer, and the first turn's outcome when it was followed).
+    const asJson = a.values.json === true;
+    if (!asJson) console.log(`${r.sessionKey}${r.placement ? `  ${placementColumn(where)}` : ''}${paneColumn(r, pane === undefined)}`);
     if (!r.checked) console.error(`not checked: ${r.placement?.machine ?? 'that machine'}'s executor is older; a refused directory ends the first turn instead`);
     if (pane !== undefined && r.hosting === undefined) console.error('this daemon is older: it has no session.pane, so the session runs headless');
     if (r.paneStart?.state === 'failed') {
       // The machine's message says what comes next (the next message tries again, or the session cannot start again).
       console.error(`${r.paneStart.error?.code ?? 'pane_start_failed'}: ${r.paneStart.error?.message ?? 'the tab did not start'}`);
+      if (asJson) print(r);
       return 70;
     }
     if (r.paneStart?.state === 'waiting') console.error(`waiting in ${paneText(r.paneStart.pane ?? r.placement?.pane)}: answer its startup screen there`);
     if (r.input?.error) {
       console.error(`created; the first message was not taken: ${r.input.error.code}: ${r.input.error.message}`);
+      if (asJson) print(r);
       return 1;
     }
     if (!text) {
       console.error(`aio attach --session ${r.sessionKey} follows it; aio input --session ${r.sessionKey} <text> talks to it`);
+      if (asJson) print(r);
       return 0;
     }
-    if (a.values.detach || !r.input) return 0;
+    if (a.values.detach || !r.input) {
+      if (asJson) print(r);
+      return 0;
+    }
     // The session is new: everything from its first event is its own, so the subscription replays from the start.
     const sub = await client.subscribe({ sessionKey: r.sessionKey, tier: 'card', fromSeq: 0 });
     let timedOut = false;
@@ -888,11 +1091,14 @@ async function newSession(a: CliArgs): Promise<number> {
         void sub.close();
       }, timeoutMs);
     }
-    const code = await followTurn(sub, r.input.inputId);
+    const got: TurnOutcome | undefined = asJson ? {} : undefined;
+    const code = await followTurn(sub, r.input.inputId, got);
     if (code === undefined && timedOut) {
       console.error(`new: no answer within ${limit}`);
+      if (got) print({ ...r, turn: { ...got, status: 'timeout' } });
       return 124;
     }
+    if (got) print({ ...r, turn: got });
     return code ?? 1;
   } finally {
     if (timer) clearTimeout(timer);
@@ -1010,6 +1216,7 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
   if (!keys.length) throw new ConfigError(`aio ${name} <session key>… (aio sessions${archived ? '' : ' --archived'} lists them)`);
   const client = await LocalClient.connect(socketOf(a));
   try {
+    if (a.values['dry-run']) return await dryRunKeys(a, client, keys, name);
     let code = 0;
     const answers: unknown[] = [];
     for (const key of keys) {
@@ -1040,6 +1247,30 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
   }
 }
 
+/**
+ * `--dry-run` of `aio archive` / `unarchive` / `close`: each session as it is now (from `sessions`,
+ * archived ones too), nothing sent. Exit 65 when one is not known (the real command's `not_found`).
+ */
+async function dryRunKeys(a: CliArgs, client: LocalClient, keys: string[], what: string): Promise<number> {
+  const all = new Map((await client.sessions({ archived: 'include' })).map((x) => [x.sessionKey, x]));
+  const rows = keys.map((key) => {
+    const s = all.get(key);
+    if (!s) return { sessionKey: key, known: false as const };
+    const pane = s.placement?.pane;
+    return { sessionKey: key, known: true as const, state: s.state, archived: s.archivedAt !== undefined, ...(s.turnId ? { turnId: s.turnId } : {}), queued: s.queued, ...(pane ? { pane } : {}) };
+  });
+  if (a.values.json) print({ dryRun: true, command: what, sessions: rows });
+  else
+    for (const r of rows)
+      console.log(
+        !r.known
+          ? `${r.sessionKey}: not_found (aio sessions --all lists them)`
+          : `${r.sessionKey}: would ${what}; now ${r.state}${r.archived ? ', archived' : ''}${'turnId' in r ? `, turn ${r.turnId} running` : ''}${r.queued ? `, ${r.queued} queued` : ''}${'pane' in r ? ', in a herdr tab' : ''}`,
+      );
+  console.error('dry run: nothing was changed');
+  return rows.some((r) => !r.known) ? 65 : 0;
+}
+
 /** What an archive did to the session's herdr tab (feature `session.close`), after its line; nothing when nothing was asked or there was none. */
 function archiveCloseLine(r: SessionArchiveAnswer): string {
   const c = r.close;
@@ -1065,6 +1296,7 @@ async function closeCmd(a: CliArgs): Promise<number> {
   if (!keys.length) throw new ConfigError('aio close <session key>… [--force] (aio sessions lists them)');
   const client = await LocalClient.connect(socketOf(a));
   try {
+    if (a.values['dry-run']) return await dryRunKeys(a, client, keys, 'close');
     let code = 0;
     const answers: unknown[] = [];
     for (const key of keys) {
@@ -1260,21 +1492,24 @@ async function watch(a: CliArgs): Promise<number> {
     switch (sub) {
       case 'add': {
         const w = await client.watchAdd(parseWatchSpec(tokens, session ?? c.local.session));
-        console.log(formatWatch(w));
+        if (a.values.json) print(w);
+        else console.log(formatWatch(w));
         return 0;
       }
       case 'list':
       case 'ls': {
         const ws = await client.watchList(session);
-        for (const w of ws) console.log(formatWatch(w));
-        if (!ws.length) console.error('no watches');
+        if (a.values.json) print(ws);
+        else for (const w of ws) console.log(formatWatch(w));
+        if (!ws.length && !a.values.json) console.error('no watches');
         return 0;
       }
       case 'remove':
       case 'rm': {
         if (!tokens[0]) throw new ConfigError('usage: aio watch remove <id>');
         const r = await client.watchRemove(tokens[0]);
-        console.log(r.removed ? `removed ${tokens[0]}` : `no watch ${tokens[0]}`);
+        if (a.values.json) print({ watchId: tokens[0], ...r });
+        else console.log(r.removed ? `removed ${tokens[0]}` : `no watch ${tokens[0]}`);
         return r.removed ? 0 : 1;
       }
       default:
@@ -1354,6 +1589,12 @@ async function ackWaitNotices(a: CliArgs, wait: string): Promise<void> {
   }
 }
 
+/** A notice as `aio wait` prints it: a line for a person, or (`--json`) the notice as is. */
+function showNotice(a: CliArgs, n: WaitNotice): void {
+  if (a.values.json) print(n);
+  else console.log(formatNotice(n, { textChars: 2000 }));
+}
+
 /** `aio wait <child>`, or `aio wait list|remove|resume`. */
 async function waitCmd(a: CliArgs): Promise<number> {
   const [first, ...more] = a.rest;
@@ -1388,7 +1629,7 @@ async function waitCmd(a: CliArgs): Promise<number> {
       const n = (await client.noticesRead({ wait: m.id })).notices.find((x) => want.includes(x.event) || x.final);
       if (!n) continue;
       if (Date.now() - n.at > 60_000) console.error(`(told at ${new Date(n.at).toLocaleString()}; unread until now)`);
-      console.log(formatNotice(n, { textChars: 2000 }));
+      showNotice(a, n);
       await client.noticesAck({ wait: m.id, upTo: n.seq });
       return noticeExitCode(n);
     }
@@ -1413,7 +1654,7 @@ async function waitCmd(a: CliArgs): Promise<number> {
         for (const n of r.notices) {
           after = n.seq;
           if (!want.includes(n.event) && !n.final) continue;
-          console.log(formatNotice(n, { textChars: 2000 }));
+          showNotice(a, n);
           await client.noticesAck({ wait: wait.id, upTo: n.seq });
           return noticeExitCode(n);
         }
@@ -1423,7 +1664,7 @@ async function waitCmd(a: CliArgs): Promise<number> {
         if (now?.state === 'done') {
           const last = (await client.noticesRead({ wait: wait.id, all: true })).notices.filter((n) => n.final).at(-1);
           if (last) {
-            console.log(formatNotice(last, { textChars: 2000 }));
+            showNotice(a, last);
             return noticeExitCode(last);
           }
         }
@@ -1456,15 +1697,17 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
       let waiter = str(a, 'waiter');
       if (waiter === 'me') waiter = await whoAmI(client);
       const ws = await waitsCall(client.waitList({ ...(str(a, 'child') !== undefined ? { child: str(a, 'child')! } : {}), ...(waiter !== undefined ? { waiter } : {}) }));
-      for (const w of ws) console.log(formatWait(w));
-      if (!ws.length) console.error('no waits');
+      if (a.values.json) print(ws);
+      else for (const w of ws) console.log(formatWait(w));
+      if (!ws.length && !a.values.json) console.error('no waits');
       return 0;
     }
     const id = args[0];
     if (!id) throw new ConfigError(`usage: aio wait ${op} <id>`);
     try {
       const w = await waitsCall(op === 'resume' ? client.waitResume(id) : client.waitRemove(id));
-      console.log(`${w.id} ${w.state}`);
+      if (a.values.json) print(w);
+      else console.log(`${w.id} ${w.state}`);
       return 0;
     } catch (e) {
       if (e instanceof CommandError && (e.code === 'not_found' || e.code === 'bad_state' || e.code === 'forbidden')) {
@@ -1485,12 +1728,15 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
  */
 async function answerCmd(a: CliArgs): Promise<number> {
   const [first, requestId, ...why] = a.rest;
-  const usage = 'usage: aio answer <session key | run id> <request id> (--allow | --deny [why] | --choose 1[,2] | --text <answer>)';
+  const usage = 'usage: aio answer <session key | run id> <request id> (--allow [--always] | --always | --deny [why] | --choose 1[,2] | --text <answer>)';
   if (!first || !requestId) throw new ConfigError(usage);
   const choose = str(a, 'choose');
   const text = str(a, 'text');
-  const given = [a.values.allow === true, a.values.deny === true, choose !== undefined, text !== undefined].filter(Boolean).length;
-  if (given !== 1) throw new ConfigError(`${usage}: give exactly one of --allow, --deny, --choose, --text`);
+  // --always: allow for the rest of the session (`allow_session`, /approve <id> always in aio attach); alone or with --allow.
+  const always = a.values.always === true;
+  const allow = a.values.allow === true || always;
+  const given = [allow, a.values.deny === true, choose !== undefined, text !== undefined].filter(Boolean).length;
+  if (given !== 1) throw new ConfigError(`${usage}: give exactly one of --allow (--always), --deny, --choose, --text`);
   if (why.length && a.values.deny !== true) throw new ConfigError(usage);
   const client = await LocalClient.connect(socketOf(a));
   try {
@@ -1498,7 +1744,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
     const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
     if (child === undefined) throw new ConfigError(`aio answer: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
     let decision: Decision;
-    if (a.values.allow === true) decision = { kind: 'allow_once' };
+    if (allow) decision = always ? { kind: 'allow_session' } : { kind: 'allow_once' };
     else if (a.values.deny === true) decision = { kind: 'deny', ...(why.length ? { message: why.join(' ') } : {}) };
     else {
       const req = await openRequest(client, child, requestId);
@@ -1519,6 +1765,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
       }
       throw e;
     }
+    if (a.values.json) print({ sessionKey: child, requestId, decision: decision.kind, answered: true });
     console.error(`answered ${requestId} in ${child}`);
     return 0;
   } finally {
@@ -1598,7 +1845,8 @@ async function notifyCmd(a: CliArgs): Promise<number> {
     const first = await waitsCall(client.noticesRead({ all: a.values.all === true, limit: LIMIT }));
     let after = 0;
     const show = async (ns: typeof first.notices) => {
-      for (const n of ns) console.log(formatNotice(n, { time: true }));
+      // --json: one notice per line (JSON lines, as aio tail), so --follow streams.
+      for (const n of ns) console.log(a.values.json ? JSON.stringify(n) : formatNotice(n, { time: true }));
       const last = ns.at(-1);
       if (last) {
         after = last.seq;
@@ -1710,6 +1958,8 @@ async function ensureMyWait(a: CliArgs, child: string, person: string): Promise<
 }
 
 async function runCmd(a: CliArgs): Promise<number> {
+  // `aio run cancel <run id>`: no --agent, so never an instruction (aio run without --agent was a usage error).
+  if (a.rest[0] === 'cancel' && str(a, 'agent') === undefined) return runCancel(a);
   const req = runRequest(a);
   const quiet = a.values.quiet === true;
   const { client, hello } = await hostClientHello(a);
@@ -1722,12 +1972,14 @@ async function runCmd(a: CliArgs): Promise<number> {
       const me = await localPerson(a);
       const started = await client.runStart({ ...req, upstream: { person: me } });
       if (started.state === 'ended' && started.ended) {
-        console.log(`${req.runId} ended earlier: ${started.ended.status} (exit ${started.ended.exitCode})`);
+        if (a.values.json) print({ runId: req.runId, state: 'ended', ended: started.ended });
+        else console.log(`${req.runId} ended earlier: ${started.ended.status} (exit ${started.ended.exitCode})`);
         return 0;
       }
       // Running already: its wait (if any) is whoever started it; you are told only with a wait of your own.
       if (started.state === 'running') await ensureMyWait(a, `run:${req.runId}`, me);
-      console.log(`${req.runId} ${started.state === 'running' ? 'is running already' : 'started'}; waiting: you (aio notify, aio wait ${req.runId})`);
+      if (a.values.json) print({ runId: req.runId, state: started.state, ...(started.wait !== undefined ? { wait: started.wait } : {}) });
+      else console.log(`${req.runId} ${started.state === 'running' ? 'is running already' : 'started'}; waiting: you (aio notify, aio wait ${req.runId})`);
       return 0;
     } finally {
       client.close();
@@ -1776,7 +2028,9 @@ async function runCmd(a: CliArgs): Promise<number> {
     for (let i = 0; i < 50 && !completedSeen; i++) await new Promise((r) => setTimeout(r, 10));
     await sub.close();
     void pump;
-    if (answer) process.stdout.write(answer.endsWith('\n') ? answer : answer + '\n');
+    // --json: the end and the answer as one object (the exit code is the run's all the same).
+    if (a.values.json) print({ ...ended, runId: req.runId, answer: answer || null });
+    else if (answer) process.stdout.write(answer.endsWith('\n') ? answer : answer + '\n');
     if (!quiet) console.error(`run ${req.runId} ${ended.status} (exit ${ended.exitCode})${ended.error ? `: ${ended.error.code}${ended.error.message ? ` ${ended.error.message}` : ''}` : ''}`);
     // Printed here: its notice is read (it stays in the feed, unread, when this command was stopped first).
     if (started.wait !== undefined) await ackWaitNotices(a, started.wait);
@@ -1791,6 +2045,7 @@ async function runCmd(a: CliArgs): Promise<number> {
 }
 
 async function send(a: CliArgs): Promise<number> {
+  if (a.values.update === true) return sendUpdate(a);
   const route = json<ReplyRoute>(need(a, 'route'), '--route');
   const operationId = need(a, 'operation-id');
   const text = str(a, 'text');
@@ -1834,6 +2089,10 @@ async function schedule(a: CliArgs): Promise<number> {
       case 'list':
       case 'ls': {
         const r = await client.scheduleList(str(a, 'session'));
+        if (a.values.json) {
+          print(r);
+          return 0;
+        }
         // A schedule whose latest firing did not go out says why, after the rest of its line.
         for (const x of r.schedules) {
           const failed = x.lastFailure ? `\tlast firing (due ${new Date(x.lastFailure.scheduledAt).toISOString()}) not delivered: ${x.lastFailure.reason}` : '';
@@ -1846,7 +2105,8 @@ async function schedule(a: CliArgs): Promise<number> {
       case 'rm': {
         if (!tokens[0]) throw new ConfigError('usage: aio schedule remove <id>');
         const r = await client.scheduleRemove(tokens[0]);
-        console.log(r.removed ? `removed ${tokens[0]}` : `no schedule ${tokens[0]}`);
+        if (a.values.json) print(r);
+        else console.log(r.removed ? `removed ${tokens[0]}` : `no schedule ${tokens[0]}`);
         return r.removed ? 0 : 1;
       }
       default:
@@ -1898,7 +2158,8 @@ async function ack(a: CliArgs): Promise<number> {
   const client = await hostClient(a);
   try {
     const r = await client.inboundAck(consumer, Number(cursor));
-    console.log(`${r.consumer} acked ${r.acked}`);
+    if (a.values.json) print(r);
+    else console.log(`${r.consumer} acked ${r.acked}`);
     return 0;
   } finally {
     client.close();
@@ -2202,7 +2463,466 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+// ---- agents first: thin commands over frames that exist (stop, choose, plan, topics, events, machines, features,
+// run cancel, compact, prewarm, history, blob, overview, scopes, message-ack, send --update, conversation create) ----
+
+/** `--session`, else the config's local session (as `aio input`). */
+function sessionOf(a: CliArgs): string {
+  return str(a, 'session') ?? config(a, { channels: false }).local.session;
+}
+
+/** A refusal the CLI's way: the code first on stderr (a script reads the first word), then the exit code. */
+function refused(e: CommandError, code: number, hint?: string): number {
+  // CommandError's message starts with its code.
+  console.error(`${e.message}${hint ? `\n(${hint})` : ''}`);
+  return code;
+}
+
+/**
+ * `aio stop [--session <key>] [--clear] [--op-id <id>] [--dry-run] [--json]`: the `interrupt` command
+ * (what `/interrupt [--clear]` in `aio attach` sends). Nothing running is not an error: exit 0 and
+ * "nothing running" (a retry after a lost answer is safe). Exit codes: 0; 65 `unsupported`; 77 not
+ * allowed; 1 another refusal (its code first on stderr).
+ */
+async function stopCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError(`aio stop: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const sessionKey = sessionOf(a);
+    const clear = a.values.clear === true;
+    // What runs now (said in the answer: with --clear and nothing running, only the queue goes).
+    const s = (await client.sessions({ archived: 'include' })).find((x) => x.sessionKey === sessionKey);
+    if (a.values['dry-run']) {
+      const plan = { sessionKey, known: s !== undefined, turnId: s?.turnId ?? null, queued: s?.queued ?? 0, wouldStop: s?.turnId !== undefined, wouldDrop: clear ? (s?.queued ?? 0) : 0, ...(s?.caps ? { caps: s.caps } : {}) };
+      if (a.values.json) print({ dryRun: true, ...plan });
+      else console.log(`${sessionKey}: ${plan.wouldStop ? `would stop turn ${plan.turnId}` : 'nothing running'}${clear ? `; would drop ${plan.wouldDrop} queued input(s)` : ''}${s?.caps?.interrupt === false ? ' (this session cannot be stopped from here: only --clear acts)' : ''} (dry run: nothing sent)`);
+      return 0;
+    }
+    const opId = str(a, 'op-id');
+    const r = await client.exchange({ type: 'command', command: { type: 'interrupt', sessionKey, ...(clear ? { cancelQueue: true } : {}) }, ...(opId !== undefined ? { opId } : {}) });
+    if (r.ok || r.error?.code === 'no_active_turn') {
+      // `stopped`: the interrupt was taken and a turn was running when this command looked.
+      const stopped = r.ok && (s?.turnId !== undefined || !clear);
+      if (a.values.json) print({ sessionKey, stopped, ...(s?.turnId !== undefined && r.ok ? { turnId: s.turnId } : {}), ...(clear ? { cleared: r.ok } : {}), ...(stopped || (clear && r.ok) ? {} : { reason: 'no_active_turn' }), ...(r.replayed ? { replayed: true } : {}) });
+      else console.log(`${stopped ? `stopped ${sessionKey}` : `nothing running in ${sessionKey}`}${clear && r.ok ? '; its queue dropped' : ''}`);
+      return 0;
+    }
+    const e = new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+    if (e.code === 'forbidden' || e.code === 'unauthorized') return refused(e, 77);
+    if (e.code === 'unsupported') return refused(e, 65, 'this session\'s harness cannot be stopped from here; aio stop --clear still drops what waits');
+    if (e.code === 'op_id_conflict') return refused(e, 2, '--op-id names another command: give a new one');
+    return refused(e, 1);
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio choose [--session <key>] <choice id> <n>[,<n>…]`: an input carrying the `choice` event, the
+ * answer to an `ask_choice` question (what `/choose` in `aio attach` sends). Prints `<input id>
+ * <disposition>` (`--json`: the answer).
+ */
+async function chooseCmd(a: CliArgs): Promise<number> {
+  const [choiceId, nums, ...more] = a.rest;
+  const usage = 'usage: aio choose [--session <key>] <choice id> <n>[,<n>…]   (the options as numbered, from 1)';
+  const selected = (nums ?? '').split(',').map((x) => Number(x.trim()));
+  if (!choiceId || !nums || more.length || selected.some((n) => !Number.isInteger(n) || n < 1)) throw new ConfigError(usage);
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const r = await client.command<{ inputId: string; disposition: string }>({ type: 'input', sessionKey: sessionOf(a), mode: 'queue', input: { content: [{ type: 'event', name: 'choice', data: { choiceId, selected } }] } });
+    if (a.values.json) print(r);
+    else console.log(`${r.inputId} ${r.disposition}`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio plan [on | off | default]` (feature `session.config`): `session.config.set { mode }`; without a value, the session's mode. */
+async function planCmd(a: CliArgs): Promise<number> {
+  const value = a.rest.join(' ').trim();
+  if (value && !['on', 'off', 'default'].includes(value)) throw new ConfigError('usage: aio plan [on | off | default] [--session <key>] [--json]');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const sessionKey = sessionOf(a);
+    try {
+      const set = value ? ((await client.setSessionConfig(sessionKey, { mode: value === 'on' ? 'plan' : 'default' })) as Awaited<ReturnType<LocalClient['setSessionConfig']>> & { applies?: string }) : undefined;
+      const v = set ?? (await client.sessionConfig(sessionKey));
+      if (a.values.json) print(v);
+      else if (!set) console.log(`plan ${v.mode === 'plan' ? 'on' : 'off'} on ${v.harness.instance} (${v.harness.kind})${v.harness.plan ? '' : ' · this harness has no plan mode'}`);
+      else console.log(`plan ${set.mode === 'plan' ? 'on' : 'off'} ${appliesLine(set.applies, set.harness.kind)}`);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'forbidden') return refused(e, 77);
+      if (e.code === 'unsupported' || e.code === 'not_found') return refused(e, 65);
+      return await placeRefusal(client, e, 'plan', 'session.config');
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** One topic as `aio topic list` prints it. */
+function topicLine(t: Topic): string {
+  return [t.id, t.state, t.sessionKey, new Date(t.lastActiveAt).toISOString(), t.title !== undefined ? JSON.stringify(t.title) : '-'].join('  ');
+}
+
+/**
+ * `aio topic list [--conversation <c> | --session <key>]` / `aio topic switch <conversation>
+ * (<topic id> | --new [--title <t>]) [--op-id <id>]` (`topic.list` / `topic.switch`, decision 6).
+ * Exit codes: 0; 65 unknown_topic, unknown_conversation; 77 not allowed; 69 an older daemon.
+ */
+async function topicCmd(a: CliArgs): Promise<number> {
+  const [op = 'list', ...more] = a.cmd === 'topics' ? ['list', ...a.rest] : a.rest;
+  // The arguments first: a usage error is 2 whether or not a daemon runs.
+  let ask: (c: LocalClient) => Promise<void>;
+  if (op === 'list' || op === 'ls') {
+    if (more.length) throw new ConfigError(`aio topic list: unexpected ${more.join(' ')}`);
+    const conversation = str(a, 'conversation');
+    const sessionKey = str(a, 'session');
+    if (conversation !== undefined && sessionKey !== undefined) throw new ConfigError('aio topic list: --conversation or --session, not both');
+    ask = async (c) => {
+      const ts = await c.topicList({ ...(conversation !== undefined ? { conversation } : {}), ...(sessionKey !== undefined ? { sessionKey } : {}) });
+      if (a.values.json) print(ts);
+      else for (const t of ts) console.log(topicLine(t));
+      if (!ts.length && !a.values.json) console.error('no topics (only flat conversations have them)');
+    };
+  } else if (op === 'switch') {
+    const [conversation, topicId, ...extra] = more;
+    const fresh = a.values.new === true;
+    if (!conversation || extra.length || (fresh ? topicId !== undefined : topicId === undefined) || (!fresh && str(a, 'title') !== undefined))
+      throw new ConfigError('usage: aio topic switch <conversation> (<topic id> | --new [--title <t>]) [--op-id <id>] (aio topic list shows them)');
+    const opId = str(a, 'op-id');
+    const title = str(a, 'title');
+    ask = async (c) => {
+      const r = await c.call<TopicSwitchResult>('topic.switch', { conversation, ...(fresh ? { new: title !== undefined ? { title } : {} } : { topicId }), ...(opId !== undefined ? { opId } : {}) });
+      if (a.values.json) print(r);
+      else console.log(`${r.created ? 'new topic' : 'switched to'} ${topicLine(r.topic)}${r.previous ? `\n(was ${r.previous.id})` : ''}`);
+    };
+  } else throw new ConfigError(`unknown topic command ${op} (list, switch)`);
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    await ask(client);
+    return 0;
+  } catch (e) {
+    if (!(e instanceof CommandError)) throw e;
+    if (e.code === 'unknown_topic' || e.code === 'unknown_conversation') return refused(e, 65, 'aio topic list shows the topics and their conversations');
+    if (e.code === 'forbidden' || e.code === 'unauthorized') return refused(e, 77);
+    if (e.code === 'invalid_frame' || e.code === 'op_id_conflict') return refused(e, 2, e.code === 'op_id_conflict' ? '--op-id names another command: give a new one' : undefined);
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio events [--session <key>] [--tier …] [--from <seq>] [--follow]`: the session's events as JSON
+ * lines (`SessionEvent`; a snapshot is a `native` event `agents-io.snapshot`), up to the log's head,
+ * or on (`--follow`) until Ctrl-C or the daemon goes away.
+ */
+async function eventsCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError(`aio events: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
+  const client = await LocalClient.connect(socketOf(a));
+  const follow = a.values.follow === true;
+  const from = str(a, 'from') !== undefined ? Number(str(a, 'from')) : undefined;
+  let stop = false;
+  let sub: Awaited<ReturnType<LocalClient['subscribe']>> | undefined;
+  const onSig = () => {
+    stop = true;
+    void sub?.close();
+  };
+  process.on('SIGINT', onSig);
+  process.on('SIGTERM', onSig);
+  process.stdout.on('error', onSig); // EPIPE: the reader went away
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    sub = await client.subscribe({ sessionKey: sessionOf(a), tier: (str(a, 'tier') ?? 'full') as Tier, ...(from !== undefined ? { fromSeq: from } : {}) });
+    const head = sub.head;
+    // Nothing after --from: done at once (no snapshot comes for a cursor inside the log).
+    if (!follow && from !== undefined && from >= head) return 0;
+    const it = sub[Symbol.asyncIterator]();
+    for (;;) {
+      // Without --follow, a log that goes quiet before its head (it never should) ends after 5 s.
+      const late = follow ? undefined : new Promise<null>((r) => (timer = setTimeout(() => r(null), 5000)));
+      const next = await (late ? Promise.race([it.next(), late]) : it.next());
+      if (timer) clearTimeout(timer);
+      if (!next || next.done) break;
+      process.stdout.write(JSON.stringify(next.value) + '\n');
+      if (!follow && next.value.seq >= head) break;
+    }
+    return 0;
+  } catch (e) {
+    if (stop) return 0;
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+    process.off('SIGINT', onSig);
+    process.off('SIGTERM', onSig);
+    process.stdout.off('error', onSig);
+    await sub?.close().catch(() => undefined);
+    client.close();
+  }
+}
+
+/** `aio machines [--json]` (`machines`, feature `session.placement`): where a session can run. */
+async function machinesCmd(a: CliArgs): Promise<number> {
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let ms: PlacementMachine[];
+    try {
+      ms = await client.machines();
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      return await placeRefusal(client, e, 'machines', 'session.placement');
+    }
+    if (a.values.json) {
+      print({ machines: ms });
+      return 0;
+    }
+    for (const m of ms) {
+      const pane = m.pane ? `herdr ${m.pane.state ?? 'yes'} (default ${m.pane.default})` : 'no herdr';
+      console.log([m.name, m.state, m.kinds.join(',') || 'no harnesses', m.defaultCwd ?? '-', pane].join('  '));
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio features [--json]` (`client.features`): what this daemon speaks, one per line. */
+async function featuresCmd(a: CliArgs): Promise<number> {
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    const features = await client.features();
+    if (a.values.json) print({ features });
+    else for (const f of features) console.log(f);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio run cancel <run id> [--reason <text>]` (`run.cancel`): a run that ended already is not an error. */
+async function runCancel(a: CliArgs): Promise<number> {
+  const [, runId, ...more] = a.rest;
+  if (!runId || more.length) throw new ConfigError('usage: aio run cancel <run id> [--reason <text>]');
+  const id = runId.startsWith('run:') ? runId.slice(4) : runId;
+  const client = await hostClient(a);
+  try {
+    try {
+      print(await client.runCancel(id, str(a, 'reason')));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'run_ended') {
+        print({ runId: id, cancelled: false, reason: 'run_ended' });
+        return 0;
+      }
+      if (e.code === 'unknown_run') return refused(e, 65, 'aio sessions lists runs as run:<id>');
+      throw e;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio compact [--session <key>] [--input-id <id>]` (`session.compact`, CT-3). */
+async function compactCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError(`aio compact: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
+  const client = await hostClient(a);
+  try {
+    const sessionKey = sessionOf(a);
+    try {
+      print(await client.sessionCompact({ sessionKey, ...(str(a, 'input-id') !== undefined ? { inputId: str(a, 'input-id')! } : {}) }));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'busy') return refused(e, 75, `it compacts only while quiet: aio wait ${sessionKey} --for turn, then again`);
+      if (e.code === 'not_live') return refused(e, 65, 'only a session with an open harness compacts: aio prewarm, or send it input first');
+      if (e.code === 'unsupported' || e.code === 'not_found') return refused(e, 65);
+      throw e;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio prewarm [--session <key>]` (`session.prewarm`). */
+async function prewarmCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError(`aio prewarm: unexpected ${a.rest.join(' ')} (the session is --session <key>)`);
+  const client = await hostClient(a);
+  try {
+    try {
+      print(await client.sessionPrewarm({ sessionKey: sessionOf(a) }));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'not_found' || e.code === 'unsupported') return refused(e, 65, 'aio sessions lists the sessions this daemon knows');
+      throw e;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio history <cursor> [--scope thread|chat] [--limit n]` (`history.read`). */
+async function historyCmd(a: CliArgs): Promise<number> {
+  const [cursor, ...more] = a.rest;
+  if (!cursor || !/^\d+$/.test(cursor) || more.length) throw new ConfigError('usage: aio history <cursor> [--scope thread|chat] [--limit n]   (the cursor of an aio tail item)');
+  const limit = str(a, 'limit') !== undefined ? Number(str(a, 'limit')) : undefined;
+  if (limit !== undefined && limit > 200) throw new ConfigError('--limit: at most 200');
+  const client = await hostClient(a);
+  try {
+    print(await client.historyRead({ cursor: Number(cursor), scope: (str(a, 'scope') ?? 'thread') as 'thread' | 'chat', ...(limit !== undefined ? { limit } : {}) }));
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio blob stat <ref> | get <ref> [-o <file>] | put <file | -> [--mime] [--name]` (`blob.*`). */
+async function blobCmd(a: CliArgs): Promise<number> {
+  const [op, arg, ...more] = a.rest;
+  const usage = 'usage: aio blob stat <ref> | aio blob get <ref> [-o <file>] | aio blob put <file | -> [--mime <type>] [--name <n>]';
+  if (!op || !arg || more.length || !['stat', 'get', 'put'].includes(op)) throw new ConfigError(usage);
+  const out = str(a, 'output');
+  if (op === 'get' && out === undefined && process.stdout.isTTY) throw new ConfigError('aio blob get: stdout is a terminal: give -o <file>, or pipe it');
+  let bytes: Buffer | undefined;
+  if (op === 'put') {
+    if (arg === '-') {
+      if (process.stdin.isTTY) throw new ConfigError('aio blob put -: stdin is a terminal (pipe the bytes, or give a file)');
+      const chunks: Buffer[] = [];
+      for await (const c of process.stdin) chunks.push(c as Buffer);
+      bytes = Buffer.concat(chunks);
+    } else {
+      try {
+        bytes = readFileSync(arg);
+      } catch (e) {
+        throw new ConfigError(`cannot read ${arg}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
+      }
+    }
+  }
+  const client = await hostClient(a);
+  try {
+    if (op === 'stat') {
+      const r = await client.blobStat(arg);
+      print(r);
+      if (r === null) console.error(`no blob ${arg} (or not one this token may read)`);
+      return r === null ? 1 : 0;
+    }
+    if (op === 'get') {
+      const b = await client.readBlob(arg);
+      if (out !== undefined) {
+        writeFileSync(out, b);
+        console.error(`${b.byteLength} bytes to ${out}`);
+      } else await new Promise<void>((done, fail) => process.stdout.write(b, (e) => (e ? fail(e) : done())));
+      return 0;
+    }
+    const name = str(a, 'name') ?? (arg === '-' ? undefined : basename(arg));
+    print(await client.writeBlob(new Uint8Array(bytes!.buffer, bytes!.byteOffset, bytes!.byteLength), { ...(str(a, 'mime') !== undefined ? { mime: str(a, 'mime')! } : {}), ...(name !== undefined ? { name } : {}) }));
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio overview` (`overview.read`): a read-only snapshot for management, as JSON. */
+async function overviewCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio overview');
+  const client = await hostClient(a);
+  try {
+    print(await client.call('overview.read'));
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio scopes [<scope>]` (`scopes.list` / `scopes.channels`, feature `inbox.scopes`). */
+async function scopesCmd(a: CliArgs): Promise<number> {
+  const [scope, ...more] = a.rest;
+  if (more.length) throw new ConfigError('usage: aio scopes [<scope>]   (agent:<name>, or the agent\'s name)');
+  const client = await hostClient(a);
+  try {
+    print(scope === undefined ? await client.call('scopes.list') : await client.call('scopes.channels', { scope }));
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio message-ack --route <json> --message-id <id> --state …` (`message.ack`). */
+async function messageAckCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio message-ack --route <route json> --message-id <id> --state working|done|failed|none');
+  const route = json<ReplyRoute>(need(a, 'route'), '--route');
+  const messageId = need(a, 'message-id');
+  const state = need(a, 'state') as 'working' | 'done' | 'failed' | 'none';
+  const client = await hostClient(a);
+  try {
+    try {
+      print(await client.messageAck({ route, messageId, state }));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'unsupported') return refused(e, 65, 'this channel has no marks on messages');
+      throw e;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio send --update …` (`deliver.update`): edit (with --final, finalize) a message `aio send` sent. */
+async function sendUpdate(a: CliArgs): Promise<number> {
+  const route = json<ReplyRoute>(need(a, 'route'), '--route');
+  const operationId = need(a, 'operation-id');
+  const providerMessageId = need(a, 'provider-message-id');
+  const sequence = Number(need(a, 'sequence'));
+  const text = str(a, 'text');
+  const message: RenderedMessage = text !== undefined ? { text } : json<RenderedMessage>(await readInput(str(a, 'file')), 'the message');
+  const client = await hostClient(a);
+  try {
+    const r = await client.deliverUpdate({ operationId, route, providerMessageId, message, sequence, ...(a.values.final ? { final: true } : {}) });
+    print(r);
+    return r.status === 'delivered' ? 0 : 1;
+  } finally {
+    client.close();
+  }
+}
+
+/** `aio conversation create …` (`conversation.create`): a conversation the channel makes, e.g. a group. */
+async function conversationCmd(a: CliArgs): Promise<number> {
+  const [op, ...more] = a.rest;
+  const usage = 'usage: aio conversation create --operation-id <id> --channel <c> --account <a> --title <name> [--description <d>] [--owner <id>] [--member <id> …]';
+  if (op !== 'create' || more.length) throw new ConfigError(usage);
+  const owners = list(a, 'owner');
+  if (owners.length > 1) throw new ConfigError(`${usage}\n(one --owner)`);
+  const req = {
+    operationId: need(a, 'operation-id'),
+    channel: need(a, 'channel'),
+    account: need(a, 'account'),
+    name: need(a, 'title'),
+    ...(str(a, 'description') !== undefined ? { description: str(a, 'description')! } : {}),
+    ...(owners.length ? { owner: owners[0]! } : {}),
+    ...(list(a, 'member').length ? { members: list(a, 'member') } : {}),
+  };
+  const client = await hostClient(a);
+  try {
+    try {
+      print(await client.conversationCreate(req));
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'unsupported') return refused(e, 65, 'this channel cannot make conversations');
+      throw e;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
@@ -2342,7 +3062,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   }
   const a = parseCli(argv);
   if (a.cmd === 'help') {
-    console.log(USAGE);
+    // `aio help <command>` / `aio <command> --help`: that command's help; else (or a name it does not know) all of it.
+    const name = a.rest[0] === 'help' ? a.rest[1] : a.rest[0];
+    console.log((name !== undefined ? commandHelp(name) : undefined) ?? USAGE);
     return 0;
   }
   if (a.cmd === 'e2e') {
@@ -2372,6 +3094,22 @@ export function exitCodeFor(e: unknown): number {
   return 1;
 }
 
+/**
+ * What to do next after an error that ended a command, on a line of its own after the error (stderr):
+ * a usage error points at the command's help, a refusal for want of rights at what decides them.
+ */
+export function errorHint(code: number, argv: readonly string[]): string | undefined {
+  let name: string | undefined;
+  try {
+    name = argv[0] === 'exec' ? undefined : commandName(takeTenant(argv).argv);
+  } catch {
+    name = undefined;
+  }
+  if (code === 2) return name !== undefined && commandHelp(name) !== undefined ? `(aio ${name} --help: its usage, an example and the exit codes)` : '(aio help: the commands)';
+  if (code === 77) return '(not allowed: the daemon\'s policy decides; a host command needs the host token next to the socket, not a backend key)';
+  return undefined;
+}
+
 /** Run the CLI and exit the process with its code (the `aio` bin). */
 export function run(argv: string[]): void {
   // `aio exec`: this process becomes the executor where it can (exec.ts, `execve`); `main` runs it as a child.
@@ -2381,6 +3119,8 @@ export function run(argv: string[]): void {
     (e: Error) => {
       const code = exitCodeFor(e);
       console.error(code === 1 && !(e instanceof CommandError) ? (e.stack ?? e.message) : `aio: ${e.message}`);
+      const hint = errorHint(code, argv);
+      if (hint) console.error(hint);
       process.exit(code);
     },
   );
