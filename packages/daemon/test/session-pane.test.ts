@@ -323,6 +323,9 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     expect(yes.opened.filter((x) => x.pane)).toHaveLength(2);
     // The owner needs no grant.
     expect(await yes.kernel().sessions.create({ opId: 'y-3', machine: 'box-a', pane: true }, OWNER)).toMatchObject({ ok: true, value: { hosting: 'pane' } });
+    // With a directory too (a display's New agent sends one): the session's pinned launch runs on the placed instance (`@box-a/claude`), not only on a configured one.
+    const d = await yes.kernel().sessions.create({ opId: 'y-4', sessionKey: 'display:y', machine: 'box-a', cwd: '~/src/app', pane: true, input: hi }, DISPLAY);
+    expect(d).toMatchObject({ ok: true, value: { sessionKey: 'display:y', hosting: 'pane', paneStart: { state: 'started' } } });
   });
 
   it('local: a create on this machine in a tab goes to the local executor child\'s pane-only instance of the same name (@local/cc), checked there in the directory a lane would open in; without the child "required" is pane_unsupported local and true runs in this process; the same create works from local and from another machine #PL-9', async () => {
@@ -341,6 +344,17 @@ describe('session.pane step 1b: placement, the default, the grant, local, chat',
     expect(w.gw.hub.log.read(a.sessionKey, 0).find((e) => e.body.t === 'turn.started')!.body).toMatchObject({ run: { harness: '@local/cc' } });
     // Read only from here, as on any machine.
     await expect(c.input(a.sessionKey, 'more')).rejects.toMatchObject({ code: 'read_only: type in herdr w1:p3; input from here comes next' });
+    // A display's plugin (not the owner) with the grant, naming a directory in its roots: the pinned launch runs on @local/cc too.
+    const gc = boxA({ name: 'local', pane: READY });
+    const g = await daemon({ raw: { ...raw(), agents: { coder: { harness: 'cc', sessionParams: { cwdRoots: ['work'], envKeys: [], machines: ['local'], panes: true } } } }, moduleRegistry: new ModuleRegistry([...builtinModules.modules, gc.module]) });
+    const dir = join(g.dir, 'work');
+    const r = await gc.kernel().sessions.create({ opId: 'l-1', sessionKey: 'display:here', machine: 'local', cwd: dir, pane: true }, DISPLAY);
+    expect(r).toMatchObject({ ok: true, value: { sessionKey: 'display:here', hosting: 'pane' } });
+    // Its first message as the plugin sends it: open the lane, then the input (the tab opens with it).
+    await gc.kernel().lanes.open('display:here', 'coder');
+    await (await g.client()).input('display:here', 'hello');
+    await until(() => gc.opened.some((x) => x.pane));
+    expect(g.gw.placement('display:here')).toMatchObject({ machine: 'local', hosting: 'pane', harness: { instance: '@local/cc' } });
     // A headless create on local stays in this process.
     const headless = await c.createSession({ machine: 'local', input: hi });
     expect(w.gw.placement(headless.sessionKey)).toMatchObject({ machine: 'local', hosting: 'headless', harness: { instance: 'cc' } });
