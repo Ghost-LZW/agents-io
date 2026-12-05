@@ -537,7 +537,7 @@ export class PaneSession implements HarnessSession {
     const launchId = randomId('l');
     let command: PaneCommand;
     try {
-      command = claudePaneCommand(opt.instance, { uuid, ...(resume !== undefined ? { resume: true } : {}), run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}) }, d.env);
+      command = claudePaneCommand(opt.instance, { uuid, ...(resume !== undefined ? { resume: true } : {}), run: args.run, ...(args.instructions !== undefined ? { instructions: args.instructions } : {}), ...(args.disallowedTools ? { disallowedTools: args.disallowedTools } : {}), ...(args.isolatedPosture !== undefined ? { isolatedPosture: args.isolatedPosture } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(args.env ? { modelEnv: args.env } : {}), ...(args.unsetEnv ? { modelUnset: args.unsetEnv } : {}), ...(args.launchArgs ? { modelLaunchArgs: args.launchArgs } : {}) }, d.env);
     } catch (e) {
       this.phase = 'pending';
       const err = e as Error;

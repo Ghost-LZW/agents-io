@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import type { BlobAccess, HarnessAdapter, HarnessCaps, HarnessDeclarations, HarnessOpenArgs, HarnessSession, HarnessTakeover, HarnessTakeoverArgs, NativePast, PastCursor, PastQuery } from '@agents-io/protocol';
 import { claudeConfigDirOf, claudePastSessions } from './past.js';
@@ -158,16 +158,46 @@ export const CLAUDE_CODE_DECLARATIONS = Object.freeze({
   /** A resolved model's env, unset list and arguments reach the session's own CLI child through its open (feature `models`). */
   modelLaunch: 'open',
   /**
-   * What a model resolver's arguments may set (INVARIANTS PL-8): the model and the effort. Nothing
-   * else: no permission mode, tools, MCP config, system prompt, and no `--settings` (a settings file
-   * or inline JSON can set permissions, hooks and a key helper); a model's endpoint and key come
-   * through the resolver's `env`.
+   * What a model resolver's arguments may set (INVARIANTS PL-8): the model, the effort, and a
+   * settings file that holds only routing `env` (`to: "settings"`: an existing absolute path, its JSON
+   * only `env` with keys a resolver may set; never inline JSON, permissions, hooks or a key helper). A
+   * catalog writes one so that its routing wins over the person's own settings. Nothing else: no
+   * permission mode, tools, MCP config or system prompt.
    */
   modelArgs: Object.freeze([
     Object.freeze({ flag: '--model', to: 'model' } as const),
     Object.freeze({ flag: '--effort', to: 'effort' } as const),
+    Object.freeze({ flag: '--settings', to: 'settings' } as const),
   ]),
 }) satisfies HarnessDeclarations;
+
+/**
+ * A resolved model's settings file (a resolver's `--settings`, PL-8: an absolute path whose JSON holds
+ * only routing `env`, checked by `applyModelArgs`) layered with the instance's own `settings`, so the
+ * catalog's routing wins over the person's own settings and a key never goes to another endpoint:
+ * no instance settings, the file; instance settings as an object, its `env` merged over theirs; the
+ * instance's settings as a file path, refused (`model_unavailable`): layering would drop the owner's
+ * settings, which may hold permission rules. `launchArgs` without `--settings`: the instance's own.
+ */
+export function layerResolvedSettings(
+  own: Options['settings'] | undefined,
+  launchArgs: readonly string[] | undefined,
+): { ok: true; settings: Options['settings'] | undefined } | { ok: false; message: string } {
+  const at = launchArgs ? launchArgs.indexOf('--settings') : -1;
+  if (at < 0) return { ok: true, settings: own };
+  const path = launchArgs![at + 1];
+  if (!path) return { ok: false, message: 'a resolved model named a settings file without its path' };
+  if (own === undefined) return { ok: true, settings: path };
+  if (typeof own === 'string') return { ok: false, message: "this instance has a settings file of its own; a resolved model's settings file cannot be layered over it (give the instance its settings as an object, or use a model without one)" };
+  let env: Record<string, string> = {};
+  try {
+    env = ((JSON.parse(readFileSync(path, 'utf8')) as { env?: Record<string, string> }).env ?? {}) as Record<string, string>;
+  } catch {
+    return { ok: false, message: "a resolved model's settings file could not be read" };
+  }
+  const base = own as Record<string, unknown>;
+  return { ok: true, settings: { ...base, env: { ...((base.env as Record<string, string> | undefined) ?? {}), ...env } } as Options['settings'] };
+}
 
 /**
  * Drives the locally installed Claude Code CLI through the official Agent SDK's
@@ -393,8 +423,11 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const filteredConfigExtra = filterExtraArgs(c.extraArgs);
     const claudePath = this.claudePath();
 
+    // A resolved model's settings file over the instance's (feature `models`, PL-8); none in the isolated posture.
+    const layered = isolated ? { ok: true as const, settings: undefined } : layerResolvedSettings(c.settings, args.launchArgs);
+    if (!layered.ok) throw Object.assign(new Error(layered.message), { code: 'model_unavailable' });
     const sdkOptions: Options = {
-      ...(c.settings !== undefined && !isolated ? { settings: c.settings } : {}),
+      ...(layered.settings !== undefined ? { settings: layered.settings } : {}),
       ...(isolated ? { settingSources: [] } : c.settingSources ? { settingSources: c.settingSources } : {}),
       ...(!isolated && c.plugins?.length ? { plugins: c.plugins.map((path) => ({ type: 'local' as const, path })) } : {}),
       ...(!isolated && c.skills !== undefined ? { skills: c.skills } : {}),
