@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SessionArchiveAnswer, SessionInfo, SessionsPastAnswer, errors, type KernelContext, type ModuleManifest, type Origin, type SessionEvent } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry } from '@agents-io/kernel';
@@ -80,11 +80,17 @@ describe('session.archive', () => {
     expect(archivedEvents(w, 's1')).toEqual([{ t: 'session.archived', archived: true, by: 'me' }, { t: 'session.archived', archived: false, by: 'me' }]);
     expect(w.gw.hub.log.read('s1', head).map((e) => e.body.t)).toEqual(['session.archived', 'session.archived']);
     expect(keys(await c.sessions())).toEqual(['s1', 's2']);
-    // An opId: the retry gets the kept answer and acts on nothing.
+    // An opId: the retry gets the kept answer and acts on nothing, not even the tab close (feature
+    // `session.close`): by then a message may have put it back and started it in a new tab.
+    const closes = vi.spyOn(w.gw, 'withArchiveClose');
     const first = await c.exchange({ type: 'session.archive', sessionKey: 's2', opId: 'op-1' });
     expect(first).toMatchObject({ ok: true, opId: 'op-1', seq: expect.any(Number), value: { sessionKey: 's2', archived: true } });
+    expect(closes).toHaveBeenCalledTimes(1);
     await c.archive('s2', false);
+    const before = closes.mock.calls.length;
     expect(await c.exchange({ type: 'session.archive', sessionKey: 's2', opId: 'op-1' })).toMatchObject({ ok: true, replayed: true, value: { archived: true } });
+    expect(closes).toHaveBeenCalledTimes(before);
+    closes.mockRestore();
     expect((await c.sessions({ archived: 'only' })).length).toBe(0);
   });
 

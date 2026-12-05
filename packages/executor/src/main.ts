@@ -23,6 +23,8 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
  *   aio-exec models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear]
  *                                            this machine's model resolver (docs/design/session-placement
  *                                            §2.3): show, set or remove the commands
+ *   aio-exec panes clean [--dry-run]         with no executor running here: close the herdr tabs its
+ *                                            journals say it opened whose agent ended (§5.7)
  *   aio-exec pane-launch --socket <path> <id>  internal: the launcher the executor types into a new
  *                                            herdr tab (docs/design/session-placement §5.2 step 4)
  *
@@ -44,7 +46,7 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear]   [--state <dir>] [--config <file>] [--verbose]`;
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run]   [--state <dir>] [--config <file>] [--verbose]`;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
   const USAGE = usage(prog);
@@ -63,6 +65,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       list: { type: 'string' },
       resolve: { type: 'string' },
       timeout: { type: 'string' },
+      'dry-run': { type: 'boolean' },
     },
   });
   const [cmd, ...rest] = positionals;
@@ -107,7 +110,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   }
   if (cmd === 'run') return serve(stateDir, configPath, log, env);
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined || values.timeout !== undefined)) return (process.stderr.write(`${prog}: --list, --resolve and --timeout are options of models set\n${USAGE}\n`), 2);
+  if (cmd !== 'panes' && values['dry-run']) return (process.stderr.write(`${prog}: --dry-run is an option of panes clean\n${USAGE}\n`), 2);
   if (cmd === 'pane') return paneCommand(prog, configPath, rest);
+  if (cmd === 'panes') return panesCommand(prog, stateDir, configPath, rest, values['dry-run'] === true);
   if (cmd === 'models') return modelsCommand(prog, configPath, rest, values);
   if (cmd === 'observe') {
     // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
@@ -127,6 +132,41 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   }
   process.stderr.write(USAGE + '\n');
   return 2;
+}
+
+/**
+ * `panes clean [--dry-run]` (docs/design/session-placement §5.7): with no executor running here (its
+ * state lock), the tabs this machine's journals say agents-io opened: those whose agent ended are
+ * closed, the rest listed with why they stay. Exit 0; 75 the executor runs (the host's `aio panes
+ * clean` reaches it); 2 usage.
+ */
+async function panesCommand(prog: string, stateDir: string, configPath: string, rest: string[], dryRun: boolean): Promise<number> {
+  if (rest[0] !== 'clean' || rest.length !== 1) return (process.stderr.write(`usage: ${prog} panes clean [--dry-run]\n`), 2);
+  if (!existsSync(configPath)) return (process.stderr.write(`${prog}: no executor config at ${configPath}\n`), 1);
+  const { acquireLock } = await import('./lock.js');
+  let release: () => void;
+  try {
+    release = acquireLock(stateDir);
+  } catch (e) {
+    if (!(e instanceof LockError)) throw e;
+    process.stderr.write(`${prog} panes clean: the executor runs here${e.pid ? ` (pid ${e.pid})` : ''}: on the host, aio panes clean reaches it (or stop it first)\n`);
+    return 75;
+  }
+  try {
+    const { loadConfig } = await import('./config.js');
+    const { cleanPanes } = await import('./pane/clean.js');
+    const { PaneHerdr } = await import('./pane/herdr.js');
+    const { defaultClaudeConfigDirs } = await import('./observe/discover.js');
+    const cfg = await loadConfig(configPath);
+    if (!cfg.pane || cfg.pane.herdr === 'off') return (process.stdout.write('herdr is off here: no tabs to clean\n'), 0);
+    const dirs = [...new Set([...(cfg.pane.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...cfg.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
+    const lines = await cleanPanes({ stateDir, hosts: Object.keys(cfg.hosts), herdr: new PaneHerdr({ ...(cfg.pane.herdrPath ? { path: cfg.pane.herdrPath } : {}) }), claudeConfigDirs: dirs, dryRun });
+    if (!lines.length) process.stdout.write('no tabs agents-io opened are left here\n');
+    for (const l of lines) process.stdout.write(`${l.where}  ${l.label ? JSON.stringify(l.label) : '-'}  ${l.state}${l.why ? `: ${l.why}` : ''}\n`);
+    return 0;
+  } finally {
+    release();
+  }
 }
 
 /**
@@ -274,6 +314,8 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
                                                --headless opens in a new herdr tab (default headless)
   aio exec models [set --list "<cmd>" --resolve "<cmd> {name}" | clear]
                                                the model names this machine resolves (a command you configure)
+  aio exec panes clean [--dry-run]             with the executor stopped: close the herdr tabs agents-io
+                                               opened here whose agent ended
   aio exec --help                              the options`;
 
 /** This program's file: the script under Node, the binary itself when compiled (its `argv[1]` is no file). */

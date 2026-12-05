@@ -27,7 +27,9 @@ import { OWNER_LABEL } from '@agents-io/session';
  * owner in a one-to-one chat only (their titles are other conversations' content). `/archive`
  * (feature `session.archive`) puts the chat's current topic session away through
  * `KernelContext.sessions.archive` as the sender (the owner, or one who holds the session); the
- * topic stays, and the next message there brings the session back.
+ * topic stays, and the next message there brings the session back; its herdr tab agents-io opened
+ * closes too unless `--keep-open` (feature `session.close`). `/close [--force]` ends that agent and
+ * closes its tab without archiving (`KernelContext.sessions.close`), never another tab.
  */
 
 /** The `ownerCommands` section of the config file: only `enabled` (the daemon's). */
@@ -47,7 +49,8 @@ const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'bypass', help: '/bypass [on|off|default] — show or set Codex permissions for owner turns', helpBefore: 'tui' },
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
   { name: 'past', help: '/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)', helpBefore: 'tui' },
-  { name: 'archive', help: '/archive — put this topic’s session away (out of the session lists, nothing deleted); your next message here brings it back', helpBefore: 'tui' },
+  { name: 'archive', help: '/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its herdr tab closes too unless --keep-open); your next message here brings it back', helpBefore: 'tui' },
+  { name: 'close', help: '/close [--force] — end this topic’s agent that agents-io started in a herdr tab and close that tab (nothing deleted); your next message here starts it again in a new tab', helpBefore: 'tui' },
 ];
 
 export const ownerCommandsModule: ModuleManifest<OwnerCommandsConfig> = {
@@ -180,11 +183,42 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
   const handlers: Record<string, ModuleCommandHandler> = {
     past: (c) => pastList(k, c),
     archive: async (c) => {
-      if (c.args) return no('Usage: /archive (it puts this topic’s session away; your next message here brings it back)');
+      const flags = c.args.trim();
+      if (flags && flags !== '--keep-open' && flags !== '--force') return no('Usage: /archive [--keep-open | --force] (it puts this topic’s session away; your next message here brings it back)');
       const key = c.sessionKey;
-      const r = await k.sessions.archive(key, true, c.origin);
+      const r = await k.sessions.archive(key, true, c.origin, { close: flags !== '--keep-open', ...(flags === '--force' ? { force: true } : {}) });
       if (!r.ok) return no(r.code === 'not_found' ? 'Nothing to archive here yet: this topic has no session.' : `Not archived: ${r.message}`);
-      return ok(`Archived ${key}: it is out of the session lists now; nothing is deleted and the topic stays. Your next message here brings it back (or aio unarchive ${key}).`);
+      // Feature `session.close`: what archiving did to the herdr tab agents-io opened for it, when it had one.
+      const cl = r.value.close;
+      const tab = cl?.pane ? `herdr ${cl.pane.id}` : 'its herdr tab';
+      const said =
+        !cl || cl.state === 'skipped' || cl.state === 'not_running'
+          ? ''
+          : cl.state === 'closed'
+            ? ` Its agent ended and ${tab} closed.`
+            : cl.state === 'closing'
+              ? ` Its agent in ${tab} was asked to end; the tab closes when it does.`
+              : cl.state === 'pending'
+                ? ' Its machine did not answer the close in time.'
+                : ` ${tab} was left open: ${cl.message ?? cl.code} (/close${cl.code === 'session_busy' || cl.code === 'input_pending' ? ' --force' : ''} closes it).`;
+      return ok(`Archived ${key}: it is out of the session lists now; nothing is deleted and the topic stays. Your next message here brings it back (or aio unarchive ${key}).${said}`);
+    },
+    close: async (c) => {
+      const flags = c.args.trim();
+      if (flags && flags !== '--force') return no('Usage: /close [--force] (it ends this topic’s agent in its herdr tab and closes the tab; nothing is deleted)');
+      const key = c.sessionKey;
+      const r = await k.sessions.close(key, flags === '--force' ? { force: true } : {}, c.origin);
+      if (!r.ok) {
+        if (r.code === 'not_found') return no('Nothing to close here yet: this topic has no session.');
+        if (r.code === 'unsupported') return no(`Nothing to close: ${r.message}`);
+        return no(`Not closed: ${r.message}${r.code === 'session_busy' || r.code === 'input_pending' ? ' (/close --force closes it anyway)' : ''}`);
+      }
+      const v = r.value;
+      const tab = v.pane ? `herdr ${v.pane.id}` : 'its herdr tab';
+      if (v.state === 'closed') return ok(`Closed ${tab}: its agent ended; nothing is deleted. Your next message here starts it again in a new tab.`);
+      if (v.state === 'closing') return ok(`The agent in ${tab} was asked to end; the tab closes when it does.`);
+      if (v.state === 'pending') return ok('Its machine did not answer in time; aio panes clean shows what is left.');
+      return ok('Nothing agents-io started runs in a herdr tab for this session now.');
     },
     agent: async (c) => {
       const agents = k.agents.names();

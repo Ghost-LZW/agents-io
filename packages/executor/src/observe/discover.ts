@@ -69,6 +69,16 @@ export function procStat(pid: number): { startSec: number; command: string } | u
   return m && startSec !== undefined ? { startSec, command: m[2]!.trim() } : undefined;
 }
 
+/** `ps` state of one pid (`Z`: a zombie, ended and not reaped yet); undefined when `ps` does not list it. */
+export function procState(pid: number): string | undefined {
+  try {
+    const out = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', PATH: process.env.PATH ?? '/usr/bin:/bin' }, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const LSTART = /^\s*(\w{3})\s+(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})\s*$/;
 

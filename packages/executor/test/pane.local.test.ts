@@ -1,12 +1,15 @@
-import { appendFileSync, chmodSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { execCid, type ExecEv } from '@agents-io/protocol';
 import { runExecutor, type RunningExecutor } from '../src/executor.js';
+import { Journal } from '../src/journal.js';
 import { Binder, type BindFiles, type BindProc } from '../src/observe/bind.js';
 import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
+import { cleanPanes } from '../src/pane/clean.js';
+import { endProcess, type CloseDeps } from '../src/pane/close.js';
 import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
 import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
@@ -33,7 +36,7 @@ afterEach(async () => {
 const SECRET = 'sk-test-pane-secret-value-0000';
 
 describe('herdr, as the executor runs it for a pane #PL-9', () => {
-  it('asks only what the start needs, on the configured server: never --env, --machine, --remote or --focus; never moves, splits, focuses or closes, never starts an agent or reports one', async () => {
+  it('asks only what the start needs, on the configured server: never --env, --machine, --remote or --focus; never moves, splits or focuses, closes only one pane by id (§5.7), never starts an agent or reports one', async () => {
     const { exec, state } = fakeHerdr({ servers: [{ name: 'default', default: true }, { name: 'work', default: false }] });
     const h = new PaneHerdr({ exec });
     expect(await h.check()).toEqual({ ok: true, server: { name: 'default', isDefault: true } });
@@ -49,9 +52,14 @@ describe('herdr, as the executor runs it for a pane #PL-9', () => {
       ['session', 'list', '--json'],
       ['--session', 'work', 'tab', 'create', '--cwd', '/w', '--label', 'Fix it', '--no-focus'],
     ]);
+    // §5.7: one pane by id, nothing else (never a tab close, never a flag).
+    expect(() => allowed(['pane', 'close', 'w1:p1'])).not.toThrow();
+    expect(() => allowed(['--session', 'work', 'pane', 'close', 'w1:p1'])).not.toThrow();
     for (const bad of [
       ['tab', 'close', 'w1:t1'],
-      ['pane', 'close', 'w1:p1'],
+      ['pane', 'close'],
+      ['pane', 'close', 'w1:p1', 'w1:p2'],
+      ['pane', 'close', '--all'],
       ['pane', 'move', 'w1:p1'],
       ['pane', 'resize', 'w1:p1'],
       ['pane', 'split', 'w1:p1'],
@@ -184,7 +192,7 @@ describe('the launcher and its socket #PL-9', () => {
 });
 
 /** `aio-exec run` in this process with a Claude Code instance, its config dir, and the in-process herdr. */
-type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held'] };
+type StartOptions = { herdr?: Partial<FakeHerdrState>; stub?: (s: StubStart, st: FakeHerdrState) => void; alive?: (pid: number) => boolean; config?: Record<string, unknown>; startTimeoutMs?: number; execve?: boolean; paneOnly?: boolean; paneDefault?: 'pane' | 'headless'; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
 
 /** The pane options a test's `aio-exec run` gets (the same again after a restart). */
 const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
@@ -196,6 +204,7 @@ const paneRun = (exec: FakeHerdrExec, o: StartOptions) => ({
   held: o.held ?? (async () => []),
   ...(o.proc ? { proc: o.proc } : {}),
   ...(o.alive ? { alive: o.alive } : {}),
+  ...(o.kill ? { kill: o.kill } : {}),
   ...(o.execve !== undefined ? { execve: o.execve } : {}),
 });
 
@@ -267,7 +276,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -640,7 +649,7 @@ describe('panes, step 1b: what hello says, the default, pane-only instances, mov
     // The running executor says it at its next hello, without a restart.
     const { paneInfo } = await import('../src/query.js');
     const { PaneHerdr } = await import('../src/pane/herdr.js');
-    expect(await paneInfo({ herdr: 'auto', kinds: ['claude-code'], startTimeoutMs: 1000, default: 'headless' }, new PaneHerdr({ exec: t.herdrExec }), t.configPath)).toMatchObject({ default: 'pane' });
+    expect(await paneInfo({ herdr: 'auto', kinds: ['claude-code'], startTimeoutMs: 1000, default: 'headless', closeExitedMs: 10_000, closeWaitMs: 60_000 }, new PaneHerdr({ exec: t.herdrExec }), t.configPath)).toMatchObject({ default: 'pane' });
     expect(await main(['pane', 'default', 'maybe', '--config', t.configPath])).toBe(2);
     expect(await main(['pane', 'other', '--config', t.configPath])).toBe(2);
   }, 15_000);
@@ -988,5 +997,364 @@ describe('exit and restarts of a pane-hosted session, step 1c (session-placement
     expect(fresh().filter((e) => e.e.body.t === 'request.opened' && (e.e.body as { requestId: string }).requestId === requestId)).toEqual([]);
     expect(t.herdr.tabs).toHaveLength(1);
     expect(t.herdr.lines).toHaveLength(1);
+  }, 20_000);
+});
+
+describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-9', () => {
+  /**
+   * A pane session up on its first turn, idle (its registry says so), on a herdr whose server says
+   * its identity. Its "process" is this test's pid in the in-process herdr: `alive` and `kill` stand
+   * for it (a signal is recorded, never sent): SIGTERM ends it (herdr then says the pane exited)
+   * unless `ignoreTerm`.
+   */
+  async function up(o: StartOptions & { ignoreTerm?: boolean; registry?: 'idle' | 'busy' } = {}) {
+    const p = { gone: false, start: 100 };
+    const kills: [number, string][] = [];
+    let f!: FakeHerdrState;
+    const t = await start({
+      ...o,
+      alive: (pid) => (pid === process.pid ? !p.gone : (o.alive?.(pid) ?? false)),
+      proc: () => (p.gone ? undefined : { startSec: p.start, command: '/usr/local/bin/claude --session-id x' }),
+      kill: (pid, sig) => {
+        kills.push([pid, sig]);
+        if (o.ignoreTerm && sig === 'SIGTERM') return;
+        p.gone = true;
+        for (const pane of Object.values(f.terminals)) f.exited.add(pane);
+      },
+      config: { pane: { startTimeoutMs: 1000, closeWaitMs: 600, closeExitedMs: 150, ...((o.config?.pane as object) ?? {}) } },
+      herdr: { servers: [{ name: 'default', default: true, id: 'srv-1' }], ...o.herdr },
+      stub: (st, h) => {
+        const id = flag(st.argv, '--session-id') ?? flag(st.argv, '--resume')!;
+        const prompt = st.argv[st.argv.indexOf('--') + 1]!;
+        writeRegistry(st.env.CLAUDE_CONFIG_DIR!, h.shellPid, id, st.cwd, o.registry ?? 'idle');
+        writeTurn(st.env.CLAUDE_CONFIG_DIR!, st.cwd, id, prompt, `echo: ${prompt}`, { n: h.starts.length });
+      },
+    });
+    f = t.herdr;
+    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    await t.host.cmd(turn(2, 'turn_1', 'hi'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { input?: string } }).observe?.input === 'pane'));
+    const st = t.herdr.starts[0]!;
+    const uuid = flag(st.argv, '--session-id')!;
+    const rt = t.exec.runtimes.get(HOST_ID)!;
+    const transcript = join(t.claudeDir, 'projects', st.cwd.replace(/[^A-Za-z0-9-]/g, '-'), `${uuid}.jsonl`);
+    return { ...t, p, kills, st, uuid, rt, transcript };
+  }
+  const close = (n: number, id: string, extra: Record<string, unknown> = {}) => ({ cid: execCid.paneClose(id), n, op: 'paneClose' as const, bid: B, gen: 1, he: 1, why: 'archive' as const, by: 'me', ...extra });
+  const herdrWrites = (h: FakeHerdrState) => h.verbs.filter((v) => v === 'pane close' || v === 'tab close');
+
+  it('ends the agent it launched (SIGTERM to its journaled pid, close.sig first) and closes its pane by id after the own check; session.closing first, one notice; the transcript stays; the next message starts it again with --resume in one new tab', async () => {
+    const t = await up();
+    const r = await t.host.cmd(close(3, 'c1'));
+    expect(r).toMatchObject({ ok: true, value: { state: 'closed', pane: 'w1:p2', server: 'default' } });
+    expect(t.kills).toEqual([[process.pid, 'SIGTERM']]);
+    expect(t.herdr.closed).toEqual(['w1:p2']);
+    expect(herdrWrites(t.herdr)).toEqual(['pane close']);
+    // The journal: close (before the signal), close.sig, close.done; the tab is no longer one to close.
+    const c = t.rt.journal.closes.get(execCid.paneClose('c1'))!;
+    expect(c).toMatchObject({ why: 'archive', by: 'me', pid: process.pid, start: 100, sig: 'SIGTERM', done: { result: 'closed' } });
+    expect([...t.rt.journal.tabs.values()]).toEqual([]);
+    // The hook point, before the end; then the binding's one notice.
+    const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(closed.e.body).toMatchObject({ t: 'notice', message: 'closed herdr w1:p2 (asked by me); nothing is deleted: the next message starts it again in a new tab' });
+    const evs = bodies(t.host);
+    const hook = evs.findIndex((b) => b.t === 'session.closing');
+    expect(evs[hook]).toEqual({ t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: t.uuid }, pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } });
+    expect(hook).toBeLessThan(evs.length - 1);
+    // Nothing deleted: the harness's own transcript is there.
+    expect(statSync(t.transcript).size).toBeGreaterThan(0);
+    // A copy of the command: its stored answer, nothing sent again.
+    expect(await t.host.cmd(close(3, 'c1'))).toMatchObject({ ok: true, value: { state: 'closed' } });
+    expect(t.kills).toHaveLength(1);
+    // The next message: --resume in exactly one new tab (step 1c).
+    t.p.gone = false;
+    t.p.start = 200;
+    expect(await t.host.cmd({ ...paneOpen(4, 2), cwd: t.app })).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    expect(await t.host.cmd({ ...turn(5, 'turn_2', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.tabs.map((x) => x.pane)).toEqual(['w1:p2', 'w1:p3']);
+    expect(t.herdr.starts[1]!.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'again']);
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+  }, 20_000);
+
+  it('refuses while a turn runs (session_busy) or someone typed in the box or its screen cannot be read (input_pending), sending nothing and writing no close; force closes over typed text', async () => {
+    const busy = await up({ registry: 'busy' });
+    expect(await busy.host.cmd(close(3, 'b1'))).toMatchObject({ ok: false, error: { code: 'session_busy', detail: { pane: 'w1:p2' } } });
+    expect(busy.kills).toEqual([]);
+    expect(busy.rt.journal.closes.size).toBe(0);
+
+    const t = await up();
+    t.herdr.boxes['w1:p2'] = 'half a thought';
+    expect(await t.host.cmd(close(3, 'i1'))).toMatchObject({ ok: false, error: { code: 'input_pending', message: expect.stringContaining('someone may be typing in herdr w1:p2') } });
+    expect(t.kills).toEqual([]);
+    expect(herdrWrites(t.herdr)).toEqual([]);
+    expect(bodies(t.host).some((b) => b.t === 'session.closing')).toBe(false);
+    // An unreadable screen counts as typed.
+    t.herdr.boxes['w1:p2'] = '';
+    t.herdr.screen = () => '';
+    expect(await t.host.cmd(close(4, 'i2'))).toMatchObject({ ok: false, error: { code: 'input_pending' } });
+    t.herdr.screen = undefined;
+    t.herdr.boxes['w1:p2'] = 'half a thought';
+    expect(await t.host.cmd(close(5, 'i3', { force: true }))).toMatchObject({ ok: true, value: { state: 'closed' } });
+    expect(t.kills).toEqual([[process.pid, 'SIGTERM']]);
+  }, 30_000);
+
+  it('force stops a running turn first (Escape after a read, the Stop path), then closes; a process that ignores SIGTERM gets SIGKILL only with force, once its transcript is quiet, under the same check', async () => {
+    let transcript = '';
+    const sc = { working: false };
+    const t = await up({ ignoreTerm: true });
+    // A turn typed in the tab runs: its user line, no end yet; the screen shows it working.
+    transcript = t.transcript;
+    appendFileSync(transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: 'long job' }, uuid: 'u-9', promptId: `p-${t.uuid.slice(0, 8)}-9`, timestamp: new Date().toISOString(), sessionId: t.uuid, cwd: t.st.cwd, isSidechain: false, entrypoint: 'cli' }) + '\n');
+    sc.working = true;
+    t.herdr.screen = (p) => (p === 'w1:p2' && sc.working ? workingScreen() : undefined);
+    t.herdr.onKey = (_p, k) => {
+      if (k !== 'escape') return;
+      sc.working = false;
+      appendFileSync(transcript, JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: 5, uuid: 's-9', timestamp: new Date().toISOString(), sessionId: t.uuid, isSidechain: false }) + '\n');
+    };
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await t.host.cmd(close(3, 'f0'))).toMatchObject({ ok: false, error: { code: 'session_busy' } });
+    const r = await t.host.cmd(close(4, 'f1', { force: true }));
+    expect(t.herdr.keys.filter((k) => k.keys.includes('escape'))).toEqual([{ pane: 'w1:p2', keys: ['escape'] }]);
+    // It ignores SIGTERM: with force, SIGKILL once its transcript was quiet for 2 s, under the same check.
+    expect(r).toMatchObject({ ok: true, value: { state: 'closed' } });
+    expect(t.kills).toEqual([
+      [process.pid, 'SIGTERM'],
+      [process.pid, 'SIGKILL'],
+    ]);
+    expect(t.rt.journal.closes.get(execCid.paneClose('f1'))!.sig).toBe('SIGKILL');
+  }, 40_000);
+
+  it('without force, an agent that outlives the wait is answered closing; its pane closes once it ended; messages meanwhile are refused', async () => {
+    const t = await up({ ignoreTerm: true });
+    expect(await t.host.cmd(close(3, 'w1'))).toMatchObject({ ok: true, value: { state: 'closing', pane: 'w1:p2' } });
+    expect(t.kills).toEqual([[process.pid, 'SIGTERM']]);
+    expect(t.herdr.closed).toEqual([]);
+    expect(await t.host.cmd(turn(4, 'turn_2', 'still there?'))).toMatchObject({ ok: false, error: { code: 'input_unavailable', message: expect.stringContaining('is being closed') } });
+    expect(t.herdr.sent).toEqual([]);
+    // It ends by itself (its SessionEnd hooks done): the pane closes, the binding ends as a close.
+    t.p.gone = true;
+    t.herdr.exited.add('w1:p2');
+    await t.host.waitFor(() => t.herdr.closed.length === 1);
+    expect(t.herdr.closed).toEqual(['w1:p2']);
+    const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(closed.e.body).toMatchObject({ message: expect.stringContaining('closed herdr w1:p2') });
+  }, 20_000);
+
+  it('never a terminal it did not launch: one another hand started on its id is not_ours, nothing signalled or closed; a headless or adopted binding is pane_unsupported headless #PL-7', async () => {
+    const hand = process.pid + 7;
+    const t = await up({ alive: (pid) => pid === hand, held: async () => [{ pid: hand, startSec: 300, agentsIo: false, where: 'herdr w2:p7', herdr: { server: 'default', pane: 'w2:p7', terminal: 'term-hand' } }] });
+    t.p.gone = true;
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    writeRegistry(t.claudeDir, hand, t.uuid, t.st.cwd);
+    t.herdr.terminals['term-hand'] = 'w2:p7';
+    t.herdr.paneProc = { 'w2:p7': { shell: hand - 1, fg: hand } };
+    expect(await t.host.cmd({ ...paneOpen(3, 2), cwd: t.app })).toMatchObject({ ok: true, value: { mode: 'rebound', pane: { id: 'w2:p7' } } });
+    expect(await t.host.cmd({ ...close(4, 'h1'), gen: 2 })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'not_ours' } } });
+    expect(t.kills).toEqual([]);
+    expect(herdrWrites(t.herdr)).toEqual([]);
+    // A headless binding.
+    const H = bid('h');
+    await t.host.cmd({ cid: execCid.open(H, 1, 1), n: 1, op: 'open', bid: H, gen: 1, he: 1, harness: 'fake', run });
+    expect(await t.host.cmd({ cid: execCid.paneClose('h2'), n: 2, op: 'paneClose', bid: H, gen: 1, he: 1, why: 'close' })).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'headless' } } });
+  }, 20_000);
+
+  it('exit by itself: a clean exit closes its pane after the grace (session.closing exited); a crash (its registry left) keeps the tab; a tab whose terminal id now names another process is never closed', async () => {
+    const t = await up();
+    rmSync(join(t.claudeDir, 'sessions', `${process.pid}.json`));
+    t.p.gone = true;
+    t.herdr.exited.add('w1:p2');
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(bodies(t.host)).toContainEqual({ t: 'session.closing', why: 'exited', transcript: { instance: 'claude', nativeId: t.uuid }, pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } });
+    expect(t.herdr.closed).toEqual([]);
+    await t.host.waitFor(() => t.herdr.closed.length === 1);
+    expect(t.herdr.closed).toEqual(['w1:p2']);
+    expect(t.kills).toEqual([]);
+
+    // A crash: the registry file stays; the tab stays (its screen says why).
+    const crash = await up();
+    crash.p.gone = true;
+    crash.herdr.exited.add('w1:p2');
+    await crash.host.waitFor(() => crash.host.evs(B).find((e) => e.closed));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(crash.herdr.closed).toEqual([]);
+    expect(bodies(crash.host).some((b) => b.t === 'session.closing')).toBe(false);
+
+    // herdr restarted and gave the tab's terminal id to another pane: a person's shell there is never closed.
+    const moved = await up();
+    rmSync(join(moved.claudeDir, 'sessions', `${process.pid}.json`));
+    const terminal = Object.keys(moved.herdr.terminals)[0]!;
+    moved.p.gone = true;
+    moved.herdr.terminals = { [terminal]: 'w1:p8' };
+    moved.herdr.exited.add('w1:p8');
+    moved.herdr.servers = [{ name: 'default', default: true, id: 'srv-2' }];
+    moved.herdr.paneProc = { 'w1:p8': { shell: process.pid + 99 } };
+    await moved.host.waitFor(() => moved.host.evs(B).find((e) => e.closed));
+    await moved.host.waitFor(() => [...moved.rt.journal.closes.values()].find((c) => c.done));
+    expect([...moved.rt.journal.closes.values()][0]!.done).toMatchObject({ result: 'kept' });
+    expect(moved.herdr.closed).toEqual([]);
+    expect(await moved.host.cmd(close(3, 'm1'))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'unproven', pane: 'w1:p8' } } });
+    expect(moved.herdr.closed).toEqual([]);
+  }, 30_000);
+
+  it('a restart in the middle of a close: before its signal it is given up (nothing ended, a notice); after its signal it is finished once the agent ended (no second signal); a copy of the command gets that answer', async () => {
+    const t = await up();
+    const tab = [...t.rt.journal.tabs.values()][0]!;
+    await t.exec.stop();
+    // The previous process stopped right after `close` (fsynced), before its signal.
+    const j = Journal.open(join(t.stateDir, 'hosts', HOST_ID, 'journal'));
+    j.append({ k: 'close', bid: B, cid: execCid.paneClose('r1'), tab: tab.cid, why: 'archive', by: 'me', pid: process.pid, start: 100 }, true);
+    j.close();
+    const links = t.host.links.length;
+    const again = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    cleanup.push(() => again.stop());
+    await t.host.waitFor(() => t.host.links.length === links + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
+    t.host.send({ t: 'resume', acks: { [B]: Math.max(...t.host.evs(B).map((e) => e.x)) }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
+    const rt = again.runtimes.get(HOST_ID)!;
+    expect(rt.journal.closes.get(execCid.paneClose('r1'))!.done).toMatchObject({ result: 'abandoned' });
+    await t.host.waitFor(() => t.host.links.slice(links).flatMap((l) => l.frames).find((f) => f.t === 'ev' && f.e.body.t === 'notice' && String(f.e.body.message).includes('was given up')));
+    expect(t.kills).toEqual([]);
+    expect(t.herdr.closed).toEqual([]);
+    expect(await t.host.cmd(close(3, 'r1'))).toMatchObject({ ok: false, error: { code: 'unknown' } });
+
+    // Stopped after its signal: the agent ended meanwhile; the restarted executor closes its pane once, signals nothing.
+    await again.stop();
+    const j2 = Journal.open(join(t.stateDir, 'hosts', HOST_ID, 'journal'));
+    j2.append({ k: 'close', bid: B, cid: execCid.paneClose('r2'), tab: tab.cid, why: 'archive', by: 'me', pid: process.pid, start: 100 }, true);
+    j2.append({ k: 'close.sig', bid: B, cid: execCid.paneClose('r2'), sig: 'SIGTERM' }, true);
+    j2.close();
+    t.p.gone = true;
+    t.herdr.exited.add('w1:p2');
+    const links2 = t.host.links.length;
+    const third = await runExecutor({ stateDir: t.stateDir, configPath: t.configPath, log: quietLog(t.logs), timers, self: ['/usr/bin/node', '/opt/aio-exec/main.js'], pane: paneRun(t.herdrExec, t.o) });
+    cleanup.push(() => third.stop());
+    await t.host.waitFor(() => t.host.links.length === links2 + 1 && t.host.link.frames.find((f) => f.t === 'hello'));
+    t.host.send({ t: 'resume', acks: { [B]: Math.max(...t.host.evs(B).map((e) => e.x)) }, racks: {}, bindings: { [B]: 'keep' }, jidKnown: true, syncN: 1 });
+    await t.host.waitFor(() => t.herdr.closed.length === 1);
+    expect(t.herdr.closed).toEqual(['w1:p2']);
+    expect(t.kills).toEqual([]);
+    const rt3 = third.runtimes.get(HOST_ID)!;
+    await t.host.waitFor(() => rt3.journal.closes.get(execCid.paneClose('r2'))!.done);
+    expect(await t.host.cmd(close(4, 'r2'))).toMatchObject({ ok: true, value: { state: 'closed' } });
+    expect(t.herdr.closed).toHaveLength(1);
+  }, 30_000);
+
+  it('aio exec panes clean, with the executor stopped: --dry-run lists only the tabs its journal says it opened and writes nothing; then it closes those whose agent ended, keeps a live one and one not provably its own', async () => {
+    const t = await up();
+    const ended = await up();
+    // A crash in the second: its tab stays (no exit grace), herdr says the pane exited.
+    ended.p.gone = true;
+    ended.herdr.exited.add('w1:p2');
+    await ended.host.waitFor(() => ended.host.evs(B).find((e) => e.closed));
+    await ended.exec.stop();
+    // A tab of a person's in the same herdr: never listed (no journal record of it).
+    ended.herdr.terminals['term-person'] = 'w1:p40';
+    const deps = { alive: (pid: number) => pid === process.pid && !ended.p.gone, proc: () => (ended.p.gone ? undefined : { startSec: 100, command: '/usr/local/bin/claude' }) };
+    const o = { stateDir: ended.stateDir, hosts: [HOST_ID], herdr: new PaneHerdr({ exec: ended.herdrExec }), claudeConfigDirs: [ended.claudeDir], deps };
+    // A torn last record (a crash mid-write): a dry run reads around it and cuts nothing, writes nothing.
+    const jdir = join(ended.stateDir, 'hosts', HOST_ID, 'journal');
+    const segs = readdirSync(jdir).sort();
+    const last = join(jdir, segs.at(-1)!);
+    appendFileSync(last, '{"k":"ta');
+    const size = statSync(last).size;
+    const dry = await cleanPanes({ ...o, dryRun: true });
+    expect(dry).toEqual([{ host: HOST_ID, where: 'herdr w1:p2', label: 'Fix the README', state: 'would close' }]);
+    expect(ended.herdr.closed).toEqual([]);
+    expect(readdirSync(jdir).sort()).toEqual(segs);
+    expect(statSync(last).size).toBe(size);
+    expect(await cleanPanes({ ...o, dryRun: false })).toEqual([{ host: HOST_ID, where: 'herdr w1:p2', label: 'Fix the README', state: 'closed' }]);
+    expect(ended.herdr.closed).toEqual(['w1:p2']);
+    expect(await cleanPanes({ ...o, dryRun: true })).toEqual([]);
+    // A live agent of agents-io's is never ended by it (its session's close on the host does that).
+    await t.exec.stop();
+    const live = await cleanPanes({ stateDir: t.stateDir, hosts: [HOST_ID], herdr: new PaneHerdr({ exec: t.herdrExec }), claudeConfigDirs: [t.claudeDir], dryRun: false, deps: { alive: (pid: number) => pid === process.pid, proc: () => ({ startSec: 100, command: '/usr/local/bin/claude' }) } });
+    expect(live).toEqual([expect.objectContaining({ where: 'herdr w1:p2', state: 'kept', why: expect.stringContaining('close its session on the host') })]);
+    expect(t.herdr.closed).toEqual([]);
+    expect(t.kills).toEqual([]);
+  }, 20_000);
+
+  it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
+    const t = await up();
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close']);
+    const ask = async (qid: string) => {
+      t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
+      return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;
+    };
+    expect(await ask('q1')).toEqual([{ bid: B, cid: execCid.open(B, 1, 1), server: 'default', pane: 'w1:p2', label: 'Fix the README', state: 'running', closable: true, current: true, since: expect.any(Number) }]);
+    // The clean-up's `tab` never ends a live agent (only its session's close does): refused, nothing signalled or written.
+    expect(await t.host.cmd(close(3, 't1', { why: 'clean', tab: execCid.open(B, 1, 1), force: true }))).toMatchObject({ ok: false, error: { code: 'session_busy', message: expect.stringContaining('the clean-up ends none') } });
+    expect(t.kills).toEqual([]);
+    expect(t.rt.journal.closes.size).toBe(0);
+    const verbs = t.herdr.verbs.length;
+    t.p.gone = true;
+    t.herdr.exited.add('w1:p2');
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(await ask('q2')).toEqual([expect.objectContaining({ state: 'exited', closable: true, current: false })]);
+    expect(t.herdr.verbs.slice(verbs).filter((v) => v === 'pane close')).toEqual([]);
+    // herdr removed the pane by itself: left out and forgotten (journaled `tab.gone`), never asked about again.
+    t.herdr.terminals = {};
+    expect(await ask('q3')).toEqual([]);
+    expect([...t.rt.journal.tabs.values()]).toEqual([]);
+    const asked = t.herdr.verbs.length;
+    expect(await ask('q4')).toEqual([]);
+    expect(t.herdr.verbs.slice(asked)).toEqual([]);
+  }, 20_000);
+
+  it('a close that ends nothing is said in the session (a notice after session.closing); a later exit of that agent is an exit, not that close, and gets the exit grace', async () => {
+    const t = await up({ ignoreTerm: true });
+    expect(await t.host.cmd(close(3, 'g1'))).toMatchObject({ ok: true, value: { state: 'closing' } });
+    // It outlives the second wait too: the close gives up (step process), and the session hears so.
+    await t.host.waitFor(() => t.rt.journal.closes.get(execCid.paneClose('g1'))!.done);
+    expect(t.rt.journal.closes.get(execCid.paneClose('g1'))!.done).toMatchObject({ result: 'failed', step: 'process' });
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'notice' && String((b as { message?: string }).message).includes('gave up')));
+    // Later the person ends it cleanly by hand: an exit (its tab closes after the grace), not "closed … (asked by me)".
+    rmSync(join(t.claudeDir, 'sessions', `${process.pid}.json`));
+    t.p.gone = true;
+    t.herdr.exited.add('w1:p2');
+    const closed = await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+    expect(closed.e.body).toMatchObject({ message: expect.stringContaining('exited') });
+    expect(String((closed.e.body as { message?: string }).message)).not.toContain('asked by');
+    await t.host.waitFor(() => t.herdr.closed.length === 1);
+    expect(t.kills).toEqual([[process.pid, 'SIGTERM']]);
+  }, 20_000);
+
+  it('a forced close with no session following the agent still waits for a quiet transcript before SIGKILL, read from the file; a transcript that keeps growing gets none #PL-9', async () => {
+    const dir = tmp('aio-close-quiet-');
+    const file = join(dir, 't.jsonl');
+    writeFileSync(file, '');
+    const kills: string[] = [];
+    let alive = true;
+    const d: CloseDeps = {
+      herdr: new PaneHerdr({ exec: async () => ({ ok: true as const, stdout: '' }) }),
+      alive: () => alive,
+      proc: () => (alive ? { startSec: 100, command: '/usr/local/bin/claude' } : undefined),
+      launched: () => true,
+      kill: (_pid, sig) => {
+        kills.push(sig);
+        if (sig === 'SIGKILL') alive = false;
+      },
+    };
+    const tab = { bid: B, cid: 'c', server: 'default', tab: 'w1:t1', pane: 'w1:p2', terminal: 'term-1', pid: 4242, start: 100 };
+    const sigs: string[] = [];
+    // Growing: no SIGKILL, answered alive.
+    const grow = setInterval(() => appendFileSync(file, 'x\n'), 50);
+    let last = { size: -1, at: 0 };
+    const quiet = (ms: number) => () => {
+      const size = statSync(file).size;
+      if (size !== last.size) last = { size, at: Date.now() };
+      return Date.now() - last.at >= ms;
+    };
+    try {
+      expect(await endProcess(d, tab, { waitMs: 100, pollMs: 20, force: true, quiet: quiet(300), quietMs: 800, sig: (s) => sigs.push(s) })).toBe('alive');
+    } finally {
+      clearInterval(grow);
+    }
+    expect(kills).toEqual(['SIGTERM']);
+    // Quiet: SIGKILL, journaled first.
+    last = { size: -1, at: 0 };
+    expect(await endProcess(d, tab, { waitMs: 100, pollMs: 20, force: true, quiet: quiet(300), quietMs: 2000, sig: (s) => sigs.push(s) })).toBe('gone');
+    expect(kills).toEqual(['SIGTERM', 'SIGTERM', 'SIGKILL']);
+    expect(sigs).toEqual(['SIGTERM', 'SIGTERM', 'SIGKILL']);
   }, 20_000);
 });

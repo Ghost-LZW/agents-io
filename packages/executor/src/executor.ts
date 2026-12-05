@@ -51,7 +51,7 @@ export interface RunOptions {
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
-  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held'] };
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; proc?: PaneDeps['proc']; held?: PaneDeps['held']; kill?: PaneDeps['kill'] };
 }
 
 /** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
@@ -161,6 +161,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
           sessionFiles,
           held: o.pane?.held ?? held,
           ...(o.pane?.proc ? { proc: o.pane.proc } : {}),
+          ...(o.pane?.kill ? { kill: o.pane.kill } : {}),
           ...(o.pane?.pace ? { pace: o.pane.pace } : {}),
           ...(o.pane?.alive ? { alive: o.pane.alive } : {}),
           ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}),
@@ -180,6 +181,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       const journal = Journal.open(journalDir(o.stateDir, hostId));
       const runtime = new HostRuntime({ hostId, journal, config, log: o.log, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
       runtime.settleOrphans();
+      // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
+      runtime.resumeCloses();
       const dialer = new Dialer({ url, token, runtime, log: o.log, ...(o.timers ? { timers: o.timers } : {}) });
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);

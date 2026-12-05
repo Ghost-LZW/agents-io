@@ -71,7 +71,9 @@ export interface LocalHost {
   /** Feature `sessions.past`: the `sessions.past` frame's answer, as the connection's origin; without it the frame is `unsupported`. */
   sessionsPast?(q: SessionsPastQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.archive`: the `session.archive` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
-  sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
+  sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.config`: the `session.config.set` frame (once per principal and `opId`). */
   setSessionConfig?(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
@@ -445,7 +447,7 @@ export class FrameConn implements Peer {
     }
     if (f.type === 'session.archive') {
       if (!this.host.sessionArchive) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.archive is not supported by this server' });
-      const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+      const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}), ...(f.close !== undefined ? { close: f.close } : {}), ...(f.force !== undefined ? { force: f.force } : {}) };
       try {
         const r = await this.host.sessionArchive(args, this.origin(f.sessionKey));
         // `seq` and `replayed` only with an honoured `opId` (client.opId), as for every frame.
@@ -453,6 +455,14 @@ export class FrameConn implements Peer {
         return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) });
+      }
+    }
+    if (f.type === 'session.close') {
+      if (!this.host.sessionClose) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.close is not supported by this server' });
+      try {
+        return this.result(f.id, await this.host.sessionClose({ sessionKey: f.sessionKey, ...(f.force !== undefined ? { force: f.force } : {}) }, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
     }
     if (f.type === 'module.connect') return this.onModuleConnect(f);

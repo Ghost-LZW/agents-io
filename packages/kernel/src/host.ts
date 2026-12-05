@@ -971,7 +971,8 @@ export class HostService implements HostFrames {
  * `.effortSwitch` / `.efforts`, `control` `set_model` / `set_effort` answered, and `config.changed` in the log. `sessions.past`
  * (docs/HOSTS.md §4.23): the client frame `sessions.past` lists earlier sessions, hosted and this machine's harnesses' own. `session.archive`
  * (PL-11; docs/HOSTS.md §4.25): the client frame `session.archive` puts a session away or back, `sessions` takes `archived` and leaves
- * archived ones out by default, `SessionInfo.archivedAt`, and `session.archived` in the log. These are the
+ * archived ones out by default, `SessionInfo.archivedAt`, and `session.archived` in the log. `session.close` (PL-9; docs/HOSTS.md
+ * §4.26): the client frame `session.close`, `session.archive.close`, `KernelContext.sessions.close`, and `session.closing` in the log. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -1020,6 +1021,7 @@ export const FEATURES = [
   'session.config',
   'sessions.past',
   'session.archive',
+  'session.close',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

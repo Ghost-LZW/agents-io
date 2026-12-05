@@ -21,7 +21,12 @@ import type { OpenBody } from './open-args.js';
  * (docs/design/observe-only §5.3, §5.4: `intent`, `pasted`, `entered` fsynced before their bytes;
  * `res` journaled right after the event it came with), and a pane key's `key` (observe-only §6, §5.7
  * increment 5: a card's arrow or Enter, a deny's or a stop's Escape, fsynced before the key, under
- * the command's `cid`: a command with a journaled key is never run again).
+ * the command's `cid`: a command with a journaled key is never run again), and closing what it
+ * opened (docs/design/session-placement §5.7): `tab.moved` (the tab's terminal found again under a
+ * new id), `close` (fsynced before the first signal or herdr write of a close), `close.sig` (fsynced
+ * right before each signal), `close.done`, `tab.gone` (herdr removed it by itself). `Journal.tabs`
+ * keeps every tab a pane start opened (not only a binding's last), across `forget`, until a close
+ * ends it or it is found gone. `Journal.read` scans without writing (a dry run's).
  *
  * An observe session's `ev` carries `obs`, the transcript cursor its event came from
  * (docs/design/observe-only §4.6), in the same record, so the cursor and its event are journaled
@@ -62,7 +67,26 @@ export type JournalRecord =
    * line (fsynced; the uuid is then excluded from the observe scan). Kept across `forget`.
    */
   | { k: 'tab'; bid: string; cid: string }
-  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string }
+  /** `label` and `at` (§5.7: the clean-up's listing), `serverId` herdr's identity of that server then, when it says one. */
+  | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number }
+  /** §5.7: the tab of that start found again (its process, after a herdr restart that renumbered): its pane and terminal now. */
+  | { k: 'tab.moved'; bid: string; cid: string; pane: string; terminal?: string }
+  /**
+   * §5.7: the tab of that start is gone by itself (herdr lists no pane under its terminal id and no
+   * process of ours runs): forgotten, so the clean-up stops asking herdr about it. Nothing is closed.
+   */
+  | { k: 'tab.gone'; bid: string; cid: string }
+  /**
+   * §5.7: a close of the tab of start `tab` (its `tab.done` cid), under the close's own `cid` (the
+   * `paneClose` command's, or `e:<tab cid>` for an exit's): fsynced after every refusal passed and
+   * before any signal or herdr write. `pid` / `start` the process it ends (the `launch`'s); `at`
+   * (an exit's) when the pane closes.
+   */
+  | { k: 'close'; bid: string; cid: string; tab: string; why: 'archive' | 'close' | 'clean' | 'exited'; by?: string; pid?: number; start?: number; at?: number; force?: true }
+  /** §5.7: fsynced right before each signal of a close: a restart goes on only from one (a close without it is given up). */
+  | { k: 'close.sig'; bid: string; cid: string; sig: 'SIGTERM' | 'SIGKILL' }
+  /** §5.7: how a close ended: `closed` (the pane closed), `gone` (herdr had removed it), `kept` (not ours by then), `abandoned` (a restart before its signal), `failed` (`step`). */
+  | { k: 'close.done'; bid: string; cid: string; result: 'closed' | 'gone' | 'kept' | 'abandoned' | 'failed'; step?: 'process' | 'tab'; why?: string }
   /**
    * `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`); `start` its
    * start time (epoch seconds, step 1c: a restarted executor follows the same process again only when
@@ -93,6 +117,29 @@ export interface PaneRecord {
   /** Its binding was opened to start again, with no session yet (`bind` with `paneAgain`, step 1c). */
   again?: true;
 }
+
+/** A tab a pane start opened (§5.7): what proves it this executor's own. */
+export interface TabRecord {
+  bid: string;
+  /** The `tab.done`'s cid: the open's, or a start again's `startTurn`'s. */
+  cid: string;
+  server: string;
+  serverId?: string;
+  tab: string;
+  pane: string;
+  terminal?: string;
+  label?: string;
+  at?: number;
+  /** The process launched in it (`launch`): the shell's pid, `exec`ed into the launcher, then the harness. */
+  pid?: number;
+  start?: number;
+  uuid?: string;
+}
+
+/** A close (§5.7) and how far it got. */
+export type CloseRecord = Extract<JournalRecord, { k: 'close' }> & { sig?: 'SIGTERM' | 'SIGKILL'; done?: Extract<JournalRecord, { k: 'close.done' }> };
+
+export const tabKey = (bid: string, cid: string): string => `${bid} ${cid}`;
 
 export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
 
@@ -163,6 +210,10 @@ export class Journal {
   readonly obsCursors = new Map<string, ObsRecordCursor>();
   /** Pane starts by binding (kept across `forget`): at most one tab per open, and the uuids agents-io launched. */
   readonly panes = new Map<string, PaneRecord>();
+  /** Every tab a pane start opened (§5.7), by `tabKey(bid, cid)`, kept across `forget`; removed once a close ended it (`closed`, `gone`). */
+  readonly tabs = new Map<string, TabRecord>();
+  /** Closes by their cid (§5.7): pending ones and how each ended (a copy of the command gets its answer). */
+  readonly closes = new Map<string, CloseRecord>();
   jid = '';
   syncN = 0;
   /** The highest `hostEpoch` this journal has seen; lower ones are refused (§4.4). */
@@ -177,6 +228,18 @@ export class Journal {
   /** Open (or create) the journal in `dir`: scan every segment, drop a torn last record, append from there. */
   static open(dir: string): Journal {
     ensurePrivateDir(dir, 'journal directory');
+    return Journal.scan(dir, false);
+  }
+
+  /**
+   * The state of the journal in `dir`, read only (`aio exec panes clean --dry-run`, §5.7): a torn
+   * last record is skipped, never cut; no segment or `jid` is written. `append` throws.
+   */
+  static read(dir: string): Journal {
+    return Journal.scan(dir, true);
+  }
+
+  private static scan(dir: string, readOnly: boolean): Journal {
     const j = new Journal(dir);
     const segs = readdirSync(dir)
       .map((n) => /^seg-(\d+)\.jsonl$/.exec(n))
@@ -197,7 +260,7 @@ export class Journal {
         }
         j.apply(rec);
       }
-      if (n === segs[segs.length - 1]) {
+      if (n === segs[segs.length - 1] && !readOnly) {
         j.seg = n;
         j.fd = openSync(path, 'r+');
         // A record a crash cut short is dropped, so the next one starts on its own line.
@@ -209,6 +272,7 @@ export class Journal {
         j.size = Buffer.byteLength(text.slice(0, end));
       }
     }
+    if (readOnly) return j;
     if (j.fd < 0) j.rotate();
     if (!j.jid) j.append({ k: 'jid', jid: randomId('j'), at: Date.now() }, true);
     return j;
@@ -216,6 +280,7 @@ export class Journal {
 
   /** Append a record; `sync` fsyncs before returning (an intent: before the harness is called). */
   append(rec: JournalRecord, sync = false): void {
+    if (this.fd < 0) throw new Error('the journal is read only here (or closed)');
     const line = Buffer.from(JSON.stringify(rec) + '\n');
     if (this.size + line.length > SEGMENT_MAX && this.size > 0) {
       this.sync();
@@ -330,8 +395,43 @@ export class Journal {
       case 'launch': {
         const p = this.panes.get(rec.bid);
         const base: PaneRecord = p && p.cid === rec.cid ? p : { bid: rec.bid, cid: rec.cid, step: 'tab' };
-        const { k, launchId: _l, ...rest } = rec as typeof rec & { launchId?: string };
+        const { k, launchId: _l, label: _lb, serverId: _s, at: _a, ...rest } = rec as typeof rec & { launchId?: string; label?: string; serverId?: string; at?: number };
         this.panes.set(rec.bid, { ...base, ...rest, step: k });
+        const key = tabKey(rec.bid, rec.cid);
+        if (rec.k === 'tab.done') {
+          const { k: _k, ...t } = rec;
+          this.tabs.set(key, t);
+        } else {
+          const t = this.tabs.get(key);
+          if (t) Object.assign(t, { ...(rec.pid !== undefined ? { pid: rec.pid } : {}), ...(rec.start !== undefined ? { start: rec.start } : {}), uuid: rec.uuid });
+        }
+        return;
+      }
+      case 'tab.moved': {
+        const t = this.tabs.get(tabKey(rec.bid, rec.cid));
+        if (t) {
+          t.pane = rec.pane;
+          if (rec.terminal !== undefined) t.terminal = rec.terminal;
+        }
+        return;
+      }
+      case 'tab.gone':
+        this.tabs.delete(tabKey(rec.bid, rec.cid));
+        return;
+      case 'close':
+        this.closes.set(rec.cid, { ...rec });
+        return;
+      case 'close.sig': {
+        const c = this.closes.get(rec.cid);
+        if (c) c.sig = rec.sig;
+        return;
+      }
+      case 'close.done': {
+        const c = this.closes.get(rec.cid);
+        if (c) {
+          c.done = rec;
+          if (rec.result === 'closed' || rec.result === 'gone') this.tabs.delete(tabKey(c.bid, c.tab));
+        }
         return;
       }
     }

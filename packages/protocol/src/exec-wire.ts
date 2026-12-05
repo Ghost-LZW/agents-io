@@ -59,6 +59,14 @@ import { Decision } from './requests.js';
  * `resume`; at most one such tab per open, PL-9). Before any such tab the native id's holder is checked: a live process another hand
  * started in a herdr pane is followed instead (with a notice), one elsewhere refuses with the error
  * code `native_in_use`, and a check that could not run with `held_unknown` (PL-7).
+ *
+ * Closing what agents-io opened (session-placement §5.7, PL-9 as amended), additive: the executor
+ * feature `pane.close`, the command `paneClose` (cid `c:<id>`, answered `ExecPaneCloseValue`), the
+ * query op `pane.tabs` (the tabs its journal says it opened, read only), the error codes
+ * `session_busy`, `input_pending`, `close_failed`, `pane_unsupported` with `detail.reason`
+ * `headless` | `not_ours` | `unproven`, and the durable event `session.closing` (the hook point:
+ * a close began, before it ends the agent; a `notice` follows when it then ended nothing). An older
+ * executor lists no `pane.close`: a host closes nothing there.
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -609,6 +617,23 @@ export const EXEC_ERRORS = {
    * requests: a later step, host-executor §4.9). Nothing was pressed or sent.
    */
   decision_unavailable: { retryable: false },
+  /**
+   * Pane close (docs/design/session-placement §5.7, feature `pane.close`): a turn is running in the
+   * tab (its transcript has one open, a card or the choiceless request is open, or its registry says
+   * busy). Nothing was sent; `force` stops the turn first.
+   */
+  session_busy: { retryable: false },
+  /**
+   * Pane close: someone may be typing in the tab (text in its input box, a dialog the session did
+   * not open, a startup screen such as a sign-in, or a screen that cannot be read). Nothing was sent;
+   * `force` closes it anyway (what was typed there ends with the process).
+   */
+  input_pending: { retryable: false },
+  /**
+   * Pane close: the agent did not end within the wait after SIGTERM (`detail.step: "process"`; the tab
+   * closes when it ends), or herdr did not close the pane (`detail.step: "tab"`; the agent ended).
+   */
+  close_failed: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -725,7 +750,31 @@ export type ExecCloseCmd = Static<typeof ExecCloseCmd>;
 export const ExecRespondCmd = cmd('respond', { requestId: Type.String({ minLength: 1, maxLength: 512 }), decision: Decision });
 export type ExecRespondCmd = Static<typeof ExecRespondCmd>;
 
-export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd]);
+/**
+ * Feature `pane.close` (docs/design/session-placement §5.7, INVARIANTS PL-9): end the terminal UI
+ * this executor launched in a herdr tab and close that tab, only after it proves the tab its own
+ * (its journal's `tab.done` and `launch` records: terminal id, the pid with its start time running
+ * the harness or its launcher), never a terminal it adopted or a process a person started. `why`:
+ * what asked (`archive`, `close`, `clean`); `by`: who (a principal id, for the notice); `force`:
+ * stop a running turn first and close over text in the input box; `tab`: one start's tab of the
+ * binding (its journaled `cid`) for the clean-up, closed only with no live agent there (an exited
+ * one's, or agents-io's launcher before its `exec`); a live agent there is refused `session_busy`
+ * (only its session's close, without `tab`, ends it). Answered `ExecPaneCloseValue`, or refused
+ * `pane_unsupported` (`detail.reason`: `headless` not in a tab agents-io opened; `not_ours` a
+ * terminal another hand started; `unproven` a tab agents-io opened that its journal cannot prove
+ * its own now, e.g. a shell or another process at its root), `herdr_unavailable`, `session_busy`,
+ * `input_pending`, `close_failed` (`detail.step`: `process` | `tab`). Never deletes the harness's
+ * transcript. Only to an executor whose `hello` lists `pane.close`.
+ */
+export const ExecPaneCloseCmd = cmd('paneClose', {
+  why: Type.Union([Type.Literal('archive'), Type.Literal('close'), Type.Literal('clean')]),
+  by: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  force: Type.Optional(Type.Boolean()),
+  tab: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+});
+export type ExecPaneCloseCmd = Static<typeof ExecPaneCloseCmd>;
+
+export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd, ExecPaneCloseCmd]);
 export type ExecCmd = Static<typeof ExecCmd>;
 export type ExecOp = ExecCmd['op'];
 
@@ -740,6 +789,8 @@ export const execCid = {
   interrupt: (turnId: string) => `i:${turnId}`,
   close: (bid: string, he: number, gen: number) => `x:${bid}:${he}:${gen}`,
   respond: (requestId: string) => `r:${requestId}`,
+  /** One close request (its `opId`, or a fresh id): a copy of it gets the stored answer. */
+  paneClose: (id: string) => `c:${id}`,
 } as const satisfies Record<ExecOp, (...a: never[]) => string>;
 
 /**
@@ -781,6 +832,43 @@ export type ExecInterruptValue = Static<typeof ExecInterruptValue>;
 export const ExecRespondValue = Type.Object({ state: Type.Literal('applied') });
 export type ExecRespondValue = Static<typeof ExecRespondValue>;
 
+/**
+ * `paneClose` answers this (feature `pane.close`): `closed` the agent ended and its pane is closed
+ * (or herdr had removed it); `not_running` nothing of ours was left to close; `closing` the agent
+ * was asked to end (SIGTERM) and has not yet: its pane closes when it ends. `pane`: herdr's pane id
+ * it closed (or was in), `server` herdr's server.
+ */
+export const ExecPaneCloseValue = Type.Object({
+  state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing')]),
+  pane: Type.Optional(Type.String()),
+  server: Type.Optional(Type.String()),
+});
+export type ExecPaneCloseValue = Static<typeof ExecPaneCloseValue>;
+
+/**
+ * One tab `pane.tabs` lists (feature `pane.close`, session-placement §5.7): a tab this executor's
+ * journal says it opened, and what it is now. `state`: `running` (the agent it launched runs
+ * there), `exited` (it ended; herdr keeps the pane and says so), `closing` (a close is pending),
+ * `kept` (not ours to close now: `why` says, e.g. a shell or another process runs there, herdr
+ * restarted). `closable`: a close would act (`current`: its session's close; else the clean-up's
+ * `tab`, which ends no live agent: an earlier start's running agent is `closable: false` with
+ * `why`). A tab herdr no longer lists, with nothing of ours running, is left out and forgotten.
+ */
+export const ExecPaneTab = Type.Object({
+  bid: Type.String(),
+  cid: Type.String(),
+  server: Type.String(),
+  pane: Type.String(),
+  label: Type.Optional(Type.String()),
+  state: Type.Union([Type.Literal('running'), Type.Literal('exited'), Type.Literal('closing'), Type.Literal('kept')]),
+  closable: Type.Boolean(),
+  /** The binding's current start (its live session's tab), not an earlier start's. */
+  current: Type.Boolean(),
+  why: Type.Optional(Type.String()),
+  since: Type.Optional(Type.Number()),
+});
+export type ExecPaneTab = Static<typeof ExecPaneTab>;
+
 /** A command's refusal. `detail` (additive): what the refused value was (`pane_start_failed`'s `step` and `pane`, `herdr_unavailable`'s `reason`). */
 export const ExecError = Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) });
 export type ExecError = Static<typeof ExecError>;
@@ -806,10 +894,12 @@ export type ExecRes = Static<typeof ExecRes>;
  * `startTurn` (§2.3; listed whether or not a resolver is configured there). `respond`: it takes the
  * `respond` command (observe-only §6, increment 5: a menu card of a pane answered from a client).
  * `past`: it answers `past.list` (docs/design/session-placement §4.5 step 2: this machine's own
- * earlier harness sessions, for a host's `sessions.past`). A host never sends what a feature
- * carries to an executor that does not list it; an older host never sends it at all.
+ * earlier harness sessions, for a host's `sessions.past`). `pane.close`: it takes `paneClose` and
+ * answers `pane.tabs` (docs/design/session-placement §5.7: it closes only tabs it opened itself). A
+ * host never sends what a feature carries to an executor that does not list it; an older host
+ * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -824,9 +914,9 @@ export const EXEC_HOST_FEATURES = { respond: 'respond' } as const;
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
- * `past.list`.
+ * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'pane.tabs': EXEC_FEATURES.paneClose } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**

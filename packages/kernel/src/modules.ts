@@ -56,6 +56,7 @@ import type {
   SessionCreateArgs,
   SessionsPastAnswer,
   SessionArchiveAnswer,
+  SessionCloseAnswer,
   SessionsPastQuery,
   Policy,
   RenderedMessage,
@@ -1058,7 +1059,9 @@ export interface KernelBackend {
   /** `KernelContext.sessions.past`: the `sessions.past` frame, as `origin`. */
   sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.archive`: the `session.archive` frame, as `origin`. */
-  archiveSession(sessionKey: string, archived: boolean, origin: Origin): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  archiveSession(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
+  closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1234,10 +1237,15 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.past takes the caller's origin`);
         return live().sessionsPast(q ?? {}, origin);
       },
-      archive: (sessionKey, archived, origin) => {
+      archive: (sessionKey, archived, origin, opts) => {
         if (typeof archived !== 'boolean') throw new Error(`module ${id}: sessions.archive takes (sessionKey, archived: boolean, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.archive takes the caller's origin`);
-        return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin);
+        const o = isObject(opts) ? opts : {};
+        return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin, { ...(typeof o.close === 'boolean' ? { close: o.close } : {}), ...(o.force === true ? { force: true } : {}) });
+      },
+      close: (sessionKey, opts, origin) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);
+        return live().closeSession(text(sessionKey, 'sessions.close: sessionKey'), { ...(isObject(opts) && opts.force === true ? { force: true } : {}) }, origin);
       },
     },
     models: {

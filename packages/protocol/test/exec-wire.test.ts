@@ -113,8 +113,8 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past' });
-    expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close' });
+    expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'pane.tabs': 'pane.close' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024 });
     expect(errors(ExecHostFrame, { t: 'q', qid: 'q_3', op: 'past.list', args: { cwd: '~/src/app', under: false, before: { lastAt: 1, id: 'claude-code:x' }, limit: 30 } })).toEqual([]);
@@ -192,6 +192,23 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond' });
     expect(EXEC_ERRORS.stale_request.retryable).toBe(false);
     expect(EXEC_ERRORS.decision_unavailable.retryable).toBe(false);
+  });
+
+  it('closing what agents-io opened (session-placement §5.7): the paneClose command with its cid and answer, the pane.close feature and pane.tabs query, its error codes never retried; session.closing is an event an executor may send #PR-1 #PL-9', () => {
+    const close = { ...envelope, cid: execCid.paneClose('op_1'), op: 'paneClose', why: 'archive', by: 'local:owner' };
+    expect(close.cid).toBe('c:op_1');
+    expect(errors(ExecHostFrame, close)).toEqual([]);
+    expect(errors(ExecHostFrame, { ...close, why: 'clean', force: true, tab: 'o:b_x:1:1' })).toEqual([]);
+    expect(check(ExecHostFrame, { ...close, why: 'later' })).toBe(false);
+    expect(check(ExecHostFrame, { ...close, why: undefined })).toBe(false);
+    expect(check(ExecExecutorFrame, close)).toBe(false);
+    for (const state of ['closed', 'not_running', 'closing']) expect(check(wire.ExecPaneCloseValue, { state, pane: 'w1:p3', server: 'default' })).toBe(true);
+    expect(check(wire.ExecPaneCloseValue, { state: 'pending' })).toBe(false);
+    expect(check(wire.ExecPaneTab, { bid, cid: 'x', server: 'default', pane: 'w1:p3', state: 'exited', closable: true, current: false })).toBe(true);
+    for (const code of ['session_busy', 'input_pending', 'close_failed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
+    const ev = { t: 'ev', bid, esid, gen: 8, x: 3, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'session.closing', why: 'archive', by: 'me', transcript: { instance: 'claude', nativeId: 'u1' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p3' } } } };
+    expect(errors(ExecExecutorFrame, ev)).toEqual([]);
+    expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, why: 'whim' } } })).toBe(false);
   });
 
   it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {

@@ -422,6 +422,28 @@ export class ExecutorHost {
     return this.db.prepare('SELECT * FROM module_executors_sessions WHERE bid = ?').get(bid) as SessionRow | undefined;
   }
 
+  /** A binding this host has, by its id (session-placement §5.7: a tab an executor lists names its binding). */
+  bindingByBid(bid: string): SessionRow | undefined {
+    const row = this.sessionByBid(bid);
+    return row && row.tenant === TENANT ? row : undefined;
+  }
+
+  /** The generation of a binding's last `open` (a command that is no turn carries it; 0 before any). */
+  lastGen(bid: string): number {
+    const open = this.db.prepare("SELECT body_json FROM module_executors_outbox WHERE bid = ? AND op = 'open' ORDER BY n DESC LIMIT 1").get(bid) as { body_json: string } | undefined;
+    const gen = open ? (JSON.parse(open.body_json) as { gen?: unknown }).gen : undefined;
+    return typeof gen === 'number' ? gen : 0;
+  }
+
+  /**
+   * A command nobody waits for any more (session-placement §5.7: a close whose answer did not come
+   * in time): never sent or resent after this (a tab closing later on someone's screen would
+   * surprise them); one the executor already has runs there, and its answer changes nothing here.
+   */
+  abandonCommand(bid: string, cid: string): void {
+    this.db.prepare("UPDATE module_executors_outbox SET state = 'abandoned', at = ? WHERE bid = ? AND cid = ? AND state IN ('queued', 'sent')").run(Date.now(), bid, cid);
+  }
+
   /** The route of a binding this host knows, created on first use (its cursor recovered from the log). */
   route(bid: string): Route | undefined {
     let r = this.routes.get(bid);

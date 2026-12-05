@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -563,7 +563,17 @@ export interface ModulePlacement {
    * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
    * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'pane.tabs', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  /**
+   * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
+   * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
+   * (the session's placed adapter id) to end the agent it started in a herdr tab for it and close
+   * that tab (the executor command `paneClose`, on that binding's command order). Resolves the
+   * executor's answer (`{ state, pane?, server? }`, `state: "pending"` when it did not answer in
+   * time) or rejects with `{ code, message, detail? }`: `unreachable` (away), `unsupported`
+   * (`detail.reason`: `executor_too_old` | `headless`), or the executor's refusal.
+   */
+  paneClose?(machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }): Promise<Record<string, unknown>>;
 }
 
 /**
@@ -899,7 +909,15 @@ export interface KernelContext {
      * `not_found`, `unsupported` (`run:` keys). Decided by the kernel: a deployment's `Policy.control`
      * is not asked. The same state again writes nothing.
      */
-    archive(sessionKey: string, archived: boolean, origin: Origin): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    archive(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
+     * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for
+     * the session and close that tab, without archiving; only a tab agents-io opened itself. Who
+     * may: as `archive` (a display's plugin may close the sessions it holds). `opts.close` on
+     * `archive` (default true when archiving) does the same after archiving, and never fails it.
+     */
+    close(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /** The model names a machine knows (feature `models`): the `models` frame's answer. */
   readonly models: {

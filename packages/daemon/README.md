@@ -1050,6 +1050,20 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
   list them is said on stderr. Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
   (or one too old). In a chat, the owner's `/past` in a one-to-one chat lists them ten a page.
   `KernelBackend` gains `sessionsPast` (`KernelContext.sessions.past`).
+- `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end the agent
+  agents-io started in a herdr tab for each session and close that tab, only a tab agents-io opened
+  itself (its machine's executor proves it from its journal; never a terminal it adopted or a
+  process a person started). Nothing is deleted: the session's next message starts it again with
+  `--resume` in a new tab. Refused while a turn runs (`session_busy`) or someone may be typing there
+  (`input_pending`) unless `--force` (a running turn is stopped first). Exit codes: 65 refused, 69
+  its machine away or its executor too old, 70 `close_failed`, 77 not allowed. `aio archive` closes
+  it too (`--keep-open` does not); `aio panes clean [--on <machine>] [--dry-run] [--unknown]
+  [--force]` lists the tabs agents-io opened that are left (an exited agent's, an archived
+  session's; `--unknown` also a running one whose session this daemon does not know; `--force`
+  passes the refusals as `aio close --force` does) and closes them; on a machine with only the
+  executor, `aio exec panes clean [--dry-run]` while it is stopped. On stderr a refusal's code comes
+  first (`session_busy: …`).
+  In a chat: `/close [--force]`, `/archive [--keep-open]`. `KernelBackend` gains `closeSession`.
 - `aio archive <key>…` and `aio unarchive <key>…` (feature `session.archive`, docs/HOSTS.md §4.25):
   put sessions away, out of `aio sessions` and every display's list at once, or back. Nothing is
   deleted (the log, the index row and the harness's own files stay), and putting one back sends it

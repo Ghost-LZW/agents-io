@@ -14,11 +14,15 @@ import type { HerdrStatus } from '../observe/herdr.js';
  * the caller wraps it in bracketed-paste marks) and Enter (`pane send-keys <pane> enter`), into a
  * pane the executor bound (its own tab's, or an adopted terminal agent's); for cards and stop
  * (increment 5, observe-only §6 and §5.7) also `escape`, `up` and `down`, one key per call (OV-5,
- * OV-10: `PANE_KEYS`).
+ * OV-10: `PANE_KEYS`). For closing what it opened (session-placement §5.7, PL-9 as amended) also
+ * `pane close <pane>`: one pane id, no flag, only after the caller proved that pane its own (its
+ * journal's terminal id in a fresh `pane list`, and the process it launched there or herdr's word
+ * that it exited); herdr closes a tab with its last pane. One close at a time per server (`serial`).
  *
  * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
- * `--focus`, so no tab or pane is ever moved, resized, split, focused or closed, and herdr is never
- * given an agent to start (`agent start`) or a command to restore (`report-agent-session`).
+ * `--focus`, so no tab or pane is ever moved, resized, split or focused, none is closed but by
+ * `pane close <id>`, and herdr is never given an agent to start (`agent start`) or a command to
+ * restore (`report-agent-session`).
  */
 
 /** What one run of the binary gave: its stdout, or why not (`missing`: no such binary). */
@@ -42,7 +46,7 @@ export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
   });
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']);
+const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys', 'pane close']);
 /** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
 const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
 /**
@@ -69,6 +73,8 @@ export function allowed(argv: readonly string[]): void {
     const key = rest.slice(3).find((k) => !PANE_KEYS.has(k)) ?? (rest.length > 4 ? rest.slice(3).join(' ') : undefined);
     if (key !== undefined || rest.length < 4) throw new Error(`herdr: send-keys ${key ?? '(none)'} is never sent`);
   }
+  // One pane by id, nothing else (§5.7): never `tab close`, never a flag.
+  if (verb === 'pane close' && (rest.length !== 3 || rest[2]!.startsWith('-') || rest[2] === '')) throw new Error(`herdr: pane close takes one pane id`);
 }
 
 type Json = Record<string, unknown>;
@@ -90,6 +96,21 @@ function resultOf(text: string): Json | undefined {
 export interface PaneServer {
   name: string;
   isDefault: boolean;
+  /**
+   * What herdr says identifies this running server (§5.7: its `id`, else its `pid` with its start),
+   * when it says one: a tab journaled under another identity is another server's (herdr restarted
+   * and may have renumbered). Absent: herdr says none **(check herdr 0.9.3's `session list`)**.
+   */
+  id?: string;
+}
+
+/** A pane `pane list` gives: its id, its terminal, its tab, and whether herdr says its process exited (§5.7). */
+export interface ListedPane {
+  pane: string;
+  terminal?: string;
+  tab?: string;
+  /** herdr says the pane's process exited and keeps the pane (an explicit flag only; never guessed). */
+  exited?: boolean;
 }
 
 export type HerdrUnavailable = { ok: false; reason: 'not_installed' | 'not_running' | 'server_unknown'; message: string };
@@ -128,6 +149,8 @@ export interface PaneHerdrOptions {
   tabMs?: number;
   /** `pane run`: default 5 s. */
   runMs?: number;
+  /** `pane close`: default 10 s. */
+  closeMs?: number;
 }
 
 export class PaneHerdr {
@@ -137,6 +160,7 @@ export class PaneHerdr {
   private readonly tabMs: number;
   private readonly runMs: number;
   private readonly sendMs: number;
+  private readonly closeMs: number;
   /** Every argv this client ran (the #PL-9 test reads it). */
   readonly calls: string[][] = [];
 
@@ -147,6 +171,7 @@ export class PaneHerdr {
     this.tabMs = o.tabMs ?? 10_000;
     this.runMs = o.runMs ?? 5000;
     this.sendMs = o.sendMs ?? 3000;
+    this.closeMs = o.closeMs ?? 10_000;
   }
 
   private run(server: PaneServer | undefined, args: string[], ms: number): Promise<PaneHerdrResult> {
@@ -166,7 +191,7 @@ export class PaneHerdr {
     if (!r.ok) return r.missing ? { ok: false, reason: 'not_installed', message: 'herdr is not installed' } : { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const v = resultOf(r.stdout);
     if (!v || !Array.isArray(v.sessions)) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
-    const running = (v.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => ({ name: str(s.name)!, isDefault: s.default === true }));
+    const running = (v.sessions as Json[]).filter((s) => str(s?.name) && s.running !== false).map((s) => ({ name: str(s.name)!, isDefault: s.default === true, ...serverId(s) }));
     if (!running.length) return { ok: false, reason: 'not_running', message: 'herdr is not running' };
     const found = want !== undefined ? running.find((s) => s.name === want) : running.find((s) => s.isDefault);
     if (!found) return { ok: false, reason: 'server_unknown', message: want !== undefined ? `herdr has no server ${want}` : 'herdr has no default server running' };
@@ -243,7 +268,7 @@ export class PaneHerdr {
   }
 
   /** Every pane herdr lists on `server` with its terminal id (`pane list`); undefined when it did not answer. */
-  async panes(server: PaneServer): Promise<{ pane: string; terminal?: string }[] | undefined> {
+  async panes(server: PaneServer): Promise<ListedPane[] | undefined> {
     const r = await this.run(server, ['pane', 'list'], this.readMs);
     if (!r.ok) return undefined;
     const v = resultOf(r.stdout);
@@ -251,8 +276,34 @@ export class PaneHerdr {
     return (v.panes as Json[]).flatMap((p) => {
       const pane = str(p?.pane_id);
       const terminal = str(p?.terminal_id);
-      return pane ? [{ pane, ...(terminal ? { terminal } : {}) }] : [];
+      const tab = str(p?.tab_id);
+      // Only herdr's explicit word that the pane's process ended (§5.7) **(check herdr 0.9.3's field)**.
+      const exited = p?.exited === true || p?.dead === true || p?.state === 'exited' || p?.status === 'exited';
+      return pane ? [{ pane, ...(terminal ? { terminal } : {}), ...(tab ? { tab } : {}), ...(exited ? { exited: true } : {}) }] : [];
     });
+  }
+
+  /**
+   * `pane close <pane>` (§5.7): only a pane the caller proved its own in the same `pane list` it
+   * took the id from. Whether herdr answered; an error or a timeout may still have closed it (the
+   * caller lists again).
+   */
+  async paneClose(server: PaneServer, pane: string): Promise<boolean> {
+    return (await this.run(server, ['pane', 'close', pane], this.closeMs)).ok;
+  }
+
+  private readonly closing = new Map<string, Promise<unknown>>();
+  /** One close at a time per herdr server, each after the one before (§5.7): every check lists the panes again. */
+  serial<T>(server: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.closing.get(server) ?? Promise.resolve()).then(fn, fn);
+    this.closing.set(
+      server,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 
   /**
@@ -305,6 +356,15 @@ export class PaneHerdr {
     const s = str(a?.agent_status);
     return s === 'idle' || s === 'working' || s === 'blocked' || s === 'done' || s === 'unknown' ? s : undefined;
   }
+}
+
+/** A server's identity as `session list` gives it (§5.7): its `id`, else its `pid` and start; none when it says neither. */
+function serverId(s: Json): { id?: string } {
+  const id = str(s.id) ?? str(s.instance_id) ?? str(s.server_id);
+  if (id) return { id };
+  const pid = num(s.pid);
+  const at = num(s.started_at) ?? num(s.start_time) ?? str(s.started_at);
+  return pid !== undefined && at !== undefined ? { id: `pid:${pid}:${at}` } : {};
 }
 
 /** The shell is at its prompt: it is the foreground process group and nothing else runs in the foreground (as herdr's `agent.start` requires). */

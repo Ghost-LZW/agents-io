@@ -33,6 +33,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'config.changed',
   // Feature `session.archive`: the session was put away or back (no content), so every client's list follows.
   'session.archived',
+  // Feature `pane.close`: a pane-hosted session's agent is about to end and its tab to close (the hook point; no content).
+  'session.closing',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);
