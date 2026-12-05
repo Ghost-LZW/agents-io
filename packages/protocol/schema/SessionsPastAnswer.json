@@ -116,6 +116,38 @@
           "bytes": {
             "type": "number"
           },
+          "hosting": {
+            "anyOf": [
+              {
+                "const": "headless",
+                "type": "string"
+              },
+              {
+                "const": "pane",
+                "type": "string"
+              },
+              {
+                "const": "terminal",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ]
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string"
+          },
           "archived": {
             "const": true,
             "type": "boolean"

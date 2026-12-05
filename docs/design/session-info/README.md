@@ -1,8 +1,25 @@
 # What a display needs to show about a session: title, where and how it started, its background work
 
 > Status: design (2026-12-05), reviewed once (§11) and aligned with a display's written needs (§12).
-> Nothing here is built. Written against `main` at `6850d4e`; every `file:line` below was read then.
-> Nothing was run.
+> **Increment 1 built (2026-12-05: §9 steps 1a and 1b, features `sessions.where` and
+> `session.running`, INVARIANTS SI-1 and SI-7, docs/HOSTS.md §4.29)**: every listed session carries
+> `placement` with its machine (the fallback order of §1.2) and hosting, `placement.running`,
+> `placement.harness.version` from the probe, `SessionInfo.createdAt` / `.lastAt`, and
+> `PastSession.hosting` / `.running` / `.version` / `.model` / `.effort`, `pastHosted` on the same
+> function. Settled while building it: `Gateway.placement()` no longer answers `undefined` for a
+> session it knows (only `harness` is left out when no instance names it), so `placeOnFirstOpen`
+> checks `harness` where it used to check the placement itself; `running` is also left out for a
+> machine only a fallback names, and for an adopted agent whose machine sends no `observed` list at
+> all (a false there would be a guess); `aio sessions`'s where column gained `(not running)` rather
+> than a new column, so column positions a script reads are unchanged (§1.3 asked for columns; the
+> where column already names the machine, and `--json` carries every field); the chat `/status`
+> `Where:` line is unchanged, so "not running" is said there only for a pane session, as it already
+> was; `PastSession.version` /
+> `.model` / `.effort` carry what a listing already holds (the probe's version, the model the harness
+> last reported, the effort set for the session) and say nothing when they do not know it, while
+> "what it was started with", with a basis per field and an explicit `"unknown"`, stays §3's
+> (`session.info`). Steps 1c and 2 onward are not built. The rest of this page is design. Written
+> against `main` at `6850d4e`; every `file:line` below was read then.
 > Builds on docs/design/session-placement (§1 `placement`, §1.2.2 the session index and
 > `session.placed`, §4 `sessions.past`, §5 pane-hosted agents, §5.7 `session.close`, PL-1 to PL-11)
 > and docs/design/client-session-api (§0.1 `client.features`, §4 `item.get`, proposed CL-3). A launch-material

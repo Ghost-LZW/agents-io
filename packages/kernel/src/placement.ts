@@ -30,6 +30,9 @@ export function paneText(p: NonNullable<Placement['pane']>): string {
  * for one agents-io started in a herdr tab (feature `session.pane`)
  * `box-a:~/src/app claude-code fast · pane herdr w1:p3` while it runs there (`· pane (not running)`
  * before its first message, after it exited or when it did not start: no pane is said then, PL-1).
+ * Feature `session.running` (SI-7): a headless or adopted session no harness process holds now ends
+ * with `(not running)`; a pane one already says it. A session whose state cannot be told (its machine
+ * away, `placement.running` left out) says nothing: `away` is the chat's line and `state`'s.
  */
 export function placementColumn(p: Placement): string {
   const parts = [`${p.machine}:${p.cwd ?? '?'}`];
@@ -40,6 +43,7 @@ export function placementColumn(p: Placement): string {
   else if (p.model) parts.push(`${p.model}${p.effort ? `/${p.effort}` : ''}`);
   else if (p.effort) parts.push(`effort ${p.effort}`);
   if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}` : '· pane (not running)');
+  else if (p.running === false) parts.push('(not running)');
   return parts.join(' ');
 }
 

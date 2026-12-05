@@ -2181,6 +2181,8 @@ export class Gateway {
         });
       // Its probe does not depend on a session: what a session of it can do before its own lane probed (`sessionCaps`).
       this.instanceCaps.set(inst.name, probed.caps);
+      // Feature `sessions.where`: what it said it is, for `placement.harness.version`.
+      if (probed.version) this.instanceVersion.set(inst.name, probed.version);
     }
   }
 
@@ -2461,7 +2463,7 @@ export class Gateway {
       },
       resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
-      onCaps: (caps, harnessId, assumed) => this.keepCaps(sessionKey, caps, harnessId, assumed),
+      onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
@@ -2970,7 +2972,7 @@ export class Gateway {
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
       ...this.causeHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
-      onCaps: (caps, harnessId, assumed) => this.keepCaps(r.sessionKey, caps, harnessId, assumed),
+      onCaps: (caps, harnessId, assumed, version) => this.keepCaps(r.sessionKey, caps, harnessId, assumed, version),
     });
     this.lanes.set(r.sessionKey, lane);
     this.laneInfo.set(r.sessionKey, { agent: r.agent, cwd: r.cwd });
@@ -6676,8 +6678,12 @@ ${a.summary}` }],
       ...(s.attention ? { attention: s.attention } : {}),
       ...this.observedInfo(observed),
       ...(caps ? { caps } : {}),
-      ...(placement ? { placement } : {}),
+      // SI-1: every listed session has one (its machine and hosting always said).
+      placement,
       ...(row?.archivedAt !== undefined ? { archivedAt: row.archivedAt } : {}),
+      // Feature `sessions.where`: the index's own times, the same values its `sessions.past` entry has.
+      ...(row?.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
+      ...(row?.lastAt !== undefined ? { lastAt: row.lastAt } : {}),
     };
   }
 
@@ -6729,8 +6735,13 @@ ${a.summary}` }],
     return this.isOurSession(sessionKey) ? this.placement(sessionKey) : undefined;
   }
 
-  /** Feature `session.placement` (PL-1): where the session runs (`SessionInfo.placement`, the chat `/status`); undefined when it cannot be placed. */
-  placement(sessionKey: string): Placement | undefined {
+  /**
+   * Feature `session.placement` (PL-1): where the session runs (`SessionInfo.placement`, the chat
+   * `/status`). Since feature `sessions.where` (SI-1) every session this daemon knows has one: its
+   * machine and hosting kind are always said, and only `harness` is left out when no instance names
+   * it. Callers that take `undefined` for "unknown" now read the fields instead.
+   */
+  placement(sessionKey: string): Placement {
     return this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, this.index.get(sessionKey));
   }
 
@@ -6742,7 +6753,7 @@ ${a.summary}` }],
    * first open chose (`session.placed`); the model fields from what is set for the session
    * (`run:<key>`; a preset no longer given is not said), what the harness reported from the index.
    */
-  private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined): Placement | undefined {
+  private placementOf(sessionKey: string, boundHarness: string, row: IndexRow | undefined): Placement {
     // A task run's session: what it was bound to (its agent and overrides are the run's, not what `sessionRun` would pick).
     const taskRun = sessionKey.startsWith('run:');
     let run: KernelSessionRun | undefined;
@@ -6752,12 +6763,22 @@ ${a.summary}` }],
       run = undefined;
     }
     const provided = this.providedOf(sessionKey);
+    // SI-1: a session whose instance nothing names any more (its agent was removed, its log bound none)
+    // still has a machine and a hosting kind; only `harness` is left out (it is already optional).
     const instance = provided ? provided.adapter.id : (run?.harness ?? (boundHarness || undefined));
-    if (instance === undefined) return undefined;
-    const place = this.placeFor(sessionKey, instance, provided);
+    const place = instance !== undefined ? this.placeFor(sessionKey, instance, provided) : undefined;
     // A pane-hosted session (`origin: "pane"`) is agents-io's own: its model fields stay; its pane is the index's.
     const observed = row?.observe !== undefined && row.observe.origin !== 'pane';
-    const self = place ? place.self === true : true;
+    // SI-1: the machine, in order. `place` is what the session's own adapter says; after it, what the
+    // session's records name, so a session that ran elsewhere is never listed as this machine's
+    // because the executors module is down or its machine was un-enrolled. `local` only when nothing
+    // names another: for a session agents-io's own lanes run that is a fact (PL-1), and for a module
+    // agent's whose module is gone and that left no record it is PL-1's one known limit.
+    const named = place?.machine ?? this.placeRecord(sessionKey)?.machine ?? (instance !== undefined ? parsePlacedInstance(instance)?.machine : undefined) ?? row?.machine;
+    const machine = named ?? LOCAL_MACHINE;
+    // A fallback names it, so nothing of that machine can be read now: it is not this host's, and its state is unknown.
+    const fallback = place === undefined && named !== undefined && named !== LOCAL_MACHINE;
+    const self = place ? place.self === true : !fallback;
     const hostname = self ? (place?.hostname ?? osHostname()) : place?.hostname;
     let cwd: string | undefined;
     // A session created on another machine: the directory as that machine checked it (home shortened), else as sent.
@@ -6769,11 +6790,11 @@ ${a.summary}` }],
       const open = this.laneInfo.get(sessionKey)?.cwd;
       cwd = open !== undefined ? shortenHome(open) : ((taskRun ? undefined : this.chosenCwd(sessionKey)) ?? row?.cwd);
     }
-    const kind = place ? place.kind : provided ? undefined : (run?.kind ?? this.o.config.harnesses[instance]?.kind);
-    const state = this.availableOf(sessionKey, run, !!provided);
+    const kind = place ? place.kind : provided ? undefined : (run?.kind ?? (instance !== undefined ? this.o.config.harnesses[instance]?.kind : undefined));
+    const state = fallback ? undefined : this.availableOf(sessionKey, run, !!provided);
     const o = observed || taskRun ? undefined : this.runOverride(sessionKey);
     const chosen = o ? runPlacement(o, this.overridePreset(o) !== undefined) : {};
-    let nativeId = (observed ? row?.observeNative : undefined) ?? row?.natives[instance];
+    let nativeId = (observed ? row?.observeNative : undefined) ?? (instance !== undefined ? row?.natives[instance] : undefined);
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
     // Feature `session.pane`: what runs the harness. A pane-hosted session is one created in a tab (`place:` with `pane`), or one whose binding says agents-io started it there;
@@ -6783,15 +6804,18 @@ ${a.summary}` }],
     // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
     // started is not shown (herdr may have given its id to another tab since).
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
+    const version = instance !== undefined ? this.instanceVersion.get(instance) : undefined;
     return {
-      machine: place?.machine ?? LOCAL_MACHINE,
+      machine,
       self,
       ...(hostname ? { hostname } : {}),
       ...(state !== undefined ? { state } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       ...(paneShown ? { pane: paneShown } : {}),
       hosting,
-      harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}) },
+      // Feature `session.running` (SI-7): derived here, beside `state` and `caps.available`; left out when it cannot be told.
+      ...((r) => (r === undefined ? {} : { running: r }))(this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative })),
+      ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),
       ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
       ...(chosen.profile !== undefined ? { profile: chosen.profile } : {}),
@@ -6804,6 +6828,31 @@ ${a.summary}` }],
       // Launch material (PL-12): what its latest launch got, as its log says (the index); never the text.
       ...(row?.launch ? { launchMaterial: { ...row.launch, ...(row.launch.ignored ? { ignored: [...row.launch.ignored] } : {}) } } : {}),
     };
+  }
+
+  /**
+   * Feature `session.running` (SI-7): whether a process of the session's harness holds it now, from
+   * what this host already holds. Synchronous and local: a listing never queries a machine for it.
+   * Undefined means "cannot be told", and is left out of `placement` rather than guessed:
+   *  - its machine is away (this host's binding state is stale), or only a fallback names the machine
+   *    (§1.2: nothing of that machine can be read now);
+   *  - an adopted terminal agent whose machine sends no `observed` list at all (no observe there).
+   */
+  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined }): boolean | undefined {
+    if (o.fallback || o.state === 'away') return undefined;
+    // `aio tui` holds the session in a person's terminal: that terminal is the process running it.
+    if (this.takeovers.get(sessionKey)?.takeover.connected) return true;
+    if (o.observed) {
+      // An adopted agent runs while its machine's latest `observed` list still has it, whatever its
+      // `state` (an idle adopted terminal runs); the executor lists only live ones. Matched by the key
+      // it was adopted under, else by the native id its binding carries.
+      const m = this.machines().find((x) => x.name === o.machine);
+      if (m === undefined || m.state === 'away' || m.observed === undefined) return undefined;
+      return m.observed.some((e) => e.sessionKey === sessionKey || (o.observeNative !== undefined && e.nativeId === o.observeNative));
+    }
+    // Headless, and a tab agents-io opened: the lane that drives it, here (a remote session's lane is
+    // this host's too: its adapter holds the binding). A lane closed by its idle timeout is false.
+    return this.lanes.get(sessionKey)?.harnessOpen() === true;
   }
 
   /** Where the session's adapter on `instance` says it runs (`HarnessAdapter.placeOf`); undefined: on this machine. */
@@ -6826,7 +6875,8 @@ ${a.summary}` }],
     if (row?.placed) return;
     try {
       const p = this.placementOf(sessionKey, this.hub.snapshot(sessionKey).harness, row);
-      if (!p) return;
+      // PL-6: a session whose instance nothing names is not placed (as before SI-1, when it had no placement at all).
+      if (!p.harness) return;
       const place = p.self && p.machine === LOCAL_MACHINE && !p.observed ? undefined : this.placeFor(sessionKey, p.harness?.instance ?? '');
       this.hub.append(sessionKey, {
         ts: Date.now(),
@@ -7747,14 +7797,21 @@ ${a.summary}` }],
    */
   private pastLive(machines: PlacementMachine[]): (e: PastSession) => PastSession {
     const held = new Map<string, { ref: string; pane?: ObservePane }>();
+    // Features `sessions.where` and `session.running` (SI-1, SI-7): only a machine that sent an
+    // `observed` list can say that nothing holds a native session there. One that sent none (no
+    // observe, or away) leaves `running` out rather than guessing `false`.
+    const readable = new Set<string>();
     for (const m of machines) {
       if (m.state === 'away') continue;
+      if (m.observed !== undefined) readable.add(m.name);
       for (const o of m.observed ?? []) if (o.nativeId !== undefined) held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, { ref: o.ref, ...(o.pane ? { pane: o.pane } : {}) });
     }
     return (e) => {
-      if (!e.native || e.nativeId === undefined) return e;
-      const live = held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`);
-      return live ? { ...e, native: { ...e.native, live } } : e;
+      if (!e.native) return e;
+      const live = e.nativeId !== undefined ? held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`) : undefined;
+      // A native entry is never badged `headless`: nothing read what started it (that is `session.info`'s).
+      if (live) return { ...e, native: { ...e.native, live }, hosting: 'terminal', running: true };
+      return readable.has(e.machine) ? { ...e, hosting: 'unknown', running: false } : { ...e, hosting: 'unknown' };
     };
   }
 
@@ -7871,7 +7928,7 @@ ${a.summary}` }],
     };
   }
 
-  /** One hosted session as `sessions.past` lists it: its place as `SessionInfo.placement` says it, else as `session.placed` said. */
+  /** One hosted session as `sessions.past` lists it: its place as `SessionInfo.placement` says it (SI-1: the same function, so an entry and a live one never disagree), else as `session.placed` said. */
   private pastHosted(key: string, row: IndexRow): PastSession {
     let p: Placement | undefined;
     try {
@@ -7901,6 +7958,13 @@ ${a.summary}` }],
       ...(row.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
       lastAt: row.lastAt!,
       ...(row.archivedAt !== undefined ? { archived: true as const } : {}),
+      // Features `sessions.where` and `session.running` (SI-1, SI-7): badged without a second request.
+      ...(p?.hosting !== undefined ? { hosting: p.hosting } : {}),
+      ...(p?.running !== undefined ? { running: p.running } : {}),
+      // The cheap launch fields a listing already holds; `session.info` gives what it was started with.
+      ...(p?.harness?.version !== undefined ? { version: p.harness.version } : {}),
+      ...(p?.modelId !== undefined ? { model: p.modelId } : {}),
+      ...(p?.effort !== undefined ? { effort: p.effort } : {}),
     };
   }
 
@@ -7953,7 +8017,9 @@ ${a.summary}` }],
   /** Each instance's latest probe by any lane (`capsKnown` only: what a run-config change checks before a session's next turn binds the instance). */
   private readonly lastProbe = new Map<string, HarnessCaps>();
 
-  private keepCaps(sessionKey: string, caps: HarnessCaps, harnessId: string, assumed: boolean): void {
+  private keepCaps(sessionKey: string, caps: HarnessCaps, harnessId: string, assumed: boolean, version?: string): void {
+    // Feature `sessions.where`: the harness's version comes with the same probe, also an assumed-caps one; it is the instance's, not the session's.
+    if (version) this.instanceVersion.set(harnessId, version);
     if (assumed) this.probedCaps.delete(sessionKey);
     else {
       this.probedCaps.set(sessionKey, { harnessId, caps });
@@ -7972,6 +8038,14 @@ ${a.summary}` }],
   }
   /** Caps of the instances probed at start (`HarnessModule.probeAtStart`: their probe does not depend on a session). */
   private readonly instanceCaps = new Map<string, HarnessCaps>();
+
+  /**
+   * Feature `sessions.where` (SI-1): what each instance's harness said it is the last time anything
+   * probed it (`HarnessAdapter.probe`'s `version`), for `placement.harness.version`. Per instance,
+   * not per session: it is the binary's. Nothing probes on a listing, so an instance no lane has
+   * opened and that is not probed at start has none, and `version` is then left out.
+   */
+  private readonly instanceVersion = new Map<string, string>();
 
   /** Feature `session.caps` (CL-1): what the session can do (`SessionInfo.caps`, `subscribe`'s answer); undefined while unknown. */
   sessionCaps(sessionKey: string): SessionCaps | undefined {

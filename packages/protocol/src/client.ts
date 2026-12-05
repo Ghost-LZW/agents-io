@@ -529,8 +529,29 @@ export const Placement = Type.Object(
      * `aio tui` now). Absent on an older daemon: read `observed`.
      */
     hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')])),
-    /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine. */
-    harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()) })),
+    /**
+     * Feature `session.running` (INVARIANTS SI-7): a process of its harness holds the session now, so
+     * a message is answered without starting one. Derived from what this host already holds, never
+     * stored and never queried from a listing (no executor call):
+     *  - headless: its lane is open and its harness is open (a lane closed by its idle timeout is `false`);
+     *  - `pane`: the same, for the lane that drives that tab;
+     *  - `terminal` (an adopted agent): its machine's latest `observed` list still has it, whatever
+     *    its `state` (an idle adopted terminal runs); one `aio tui` holds now runs.
+     *
+     * **Absent when it cannot be told** (never a string, never a guess): the machine is away, so this
+     * host's binding state is stale; the machine is named by a fallback only (§1.2) so nothing of it
+     * can be read; or an adopted agent whose machine sends no `observed` list.
+     */
+    running: Type.Optional(Type.Boolean()),
+    /**
+     * Feature `sessions.where`: the herdr tab agents-io opened for a pane-hosted session, only while
+     * `running` (herdr may give its ids to another tab after). Sent by the machine's executor
+     * (`ExecOpenValue.tab`, a later increment): absent from an older executor, and from one that has
+     * not sent it yet.
+     */
+    tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String() }, { additionalProperties: true })),
+    /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine; `version` (feature `sessions.where`): what the harness said it is when it was last probed, absent while nothing probed it. */
+    harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()), version: Type.Optional(Type.String()) })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
     model: Type.Optional(Type.String()),
     /** Where `model` came from: `id` (a model id as given), `preset`, `instance` (a harness instance's own model; on another machine its executor's instance); later `catalog`. */
@@ -745,6 +766,25 @@ export const PastSession = Type.Object(
     createdAt: Type.Optional(Type.Number()),
     lastAt: Type.Number(),
     bytes: Type.Optional(Type.Number()),
+    /**
+     * Feature `sessions.where` (INVARIANTS SI-1): what ran the session, so a row is badged without a
+     * second request. hosted: its `placement.hosting`. native: `terminal` while `native.live`, else
+     * `unknown` (what its own file says comes with `session.info`). A display badges a native entry
+     * "earlier, not running" or "live terminal", never "headless": nothing read it.
+     */
+    hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), Type.Literal('unknown')])),
+    /** Feature `session.running` (SI-7): hosted: its `placement.running`. native: true while `native.live`, else false where the machine's `observed` list was read. Absent when it cannot be told. */
+    running: Type.Optional(Type.Boolean()),
+    /**
+     * The cheap launch fields (feature `sessions.where`), each absent when nothing here knows it:
+     * `version` what the harness said it is when it was last probed; `model` the model id it ran
+     * (hosted: the latest its harness reported); `effort` the effort set for it. What the session was
+     * *started* with, with a basis per field, is `session.info`'s (a later increment); these are what
+     * a listing already holds.
+     */
+    version: Type.Optional(Type.String()),
+    model: Type.Optional(Type.String()),
+    effort: Type.Optional(Type.String()),
     /** Feature `session.archive`: a hosted session put away (`session.archive`); absent otherwise. */
     archived: Type.Optional(Type.Literal(true)),
   },
@@ -887,6 +927,13 @@ export const SessionInfo = Type.Object({
   placement: Type.Optional(Placement),
   /** Feature `session.archive`: when it was put away (epoch ms of its `session.archived`); absent when it is not archived. */
   archivedAt: Type.Optional(Type.Number()),
+  /**
+   * Feature `sessions.where`: its first and latest durable event (epoch ms), from the session index,
+   * the same values its `sessions.past` entry has; absent for a session the index has no row for yet
+   * (a prepared one before its first event).
+   */
+  createdAt: Type.Optional(Type.Number()),
+  lastAt: Type.Optional(Type.Number()),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
