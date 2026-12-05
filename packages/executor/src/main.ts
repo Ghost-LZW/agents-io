@@ -46,7 +46,8 @@ import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
 /** The name the usage lines give: `aio exec` when reached through `aio` (the daemon sets it), else aio-exec. */
 export const EXEC_PROG_ENV = 'AIO_EXEC_PROG';
 
-const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run]   [--state <dir>] [--config <file>] [--verbose]`;
+const usage = (prog: string) => `usage: ${prog} join <invite link> [--no-run] | run | status [--json] | observe [--follow <ref>] [--json] | pane default [pane|headless] | models [set --list "<cmd>" --resolve "<cmd>" [--timeout <ms>] | clear] | panes clean [--dry-run] [--json]   [--state <dir>] [--config <file>] [--verbose]
+exit codes: 0 done, 1 failed (no executor config here: ${prog} join first), 2 usage, 75 the executor runs here (panes clean: stop it, or aio panes clean on the host)`;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, prog = 'aio-exec'): Promise<number> {
   const USAGE = usage(prog);
@@ -79,7 +80,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     process.stdout.write(USAGE + '\n');
     return cmd || values.help ? 0 : 2;
   }
-  if (cmd !== 'observe' && (values.follow !== undefined || values.json)) return (process.stderr.write(`${prog}: --follow and --json are options of observe\n${USAGE}\n`), 2);
+  if (cmd !== 'observe' && values.follow !== undefined) return (process.stderr.write(`${prog}: --follow is an option of observe\n${USAGE}\n`), 2);
+  if (values.json && cmd !== 'observe' && cmd !== 'status' && cmd !== 'panes') return (process.stderr.write(`${prog}: --json is an option of observe, status and panes clean\n${USAGE}\n`), 2);
   if (cmd === 'observe' && rest.length) return (process.stderr.write(`${prog} observe: unexpected "${rest[0]}" (follow one with --follow <ref>)\n`), 2);
   const stateDir = values.state ?? defaultStateDir(env);
   const configPath = values.config ?? defaultConfigPath(env);
@@ -112,7 +114,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   if (cmd !== 'models' && (values.list !== undefined || values.resolve !== undefined || values.timeout !== undefined)) return (process.stderr.write(`${prog}: --list, --resolve and --timeout are options of models set\n${USAGE}\n`), 2);
   if (cmd !== 'panes' && values['dry-run']) return (process.stderr.write(`${prog}: --dry-run is an option of panes clean\n${USAGE}\n`), 2);
   if (cmd === 'pane') return paneCommand(prog, configPath, rest);
-  if (cmd === 'panes') return panesCommand(prog, stateDir, configPath, rest, values['dry-run'] === true);
+  if (cmd === 'panes') return panesCommand(prog, stateDir, configPath, rest, values['dry-run'] === true, values.json === true);
   if (cmd === 'models') return modelsCommand(prog, configPath, rest, values);
   if (cmd === 'observe') {
     // Loaded here: `run` never loads the observer, `observe` never connects anywhere.
@@ -122,11 +124,19 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     return observeCommand({ configPath, signal: stop.signal, ...(values.follow !== undefined ? { follow: values.follow } : {}), ...(values.json ? { json: true } : {}) });
   }
   if (cmd === 'status') {
-    if (!existsSync(configPath)) return (process.stdout.write(`no executor config at ${configPath}\n`), 1);
-    const cfg = readConfigFile(configPath);
-    for (const [hostId, { url }] of Object.entries(cfg.hosts)) {
-      process.stdout.write(`${hostId}  ${url}  token: ${existsSync(tokenPath(stateDir, hostId)) ? 'yes' : 'missing (join again)'}\n`);
+    // --json: `{ config, joined, hosts: [{ id, url, token }], harnesses }` (`joined: false` and exit 1 with no config here).
+    if (!existsSync(configPath)) {
+      if (values.json) process.stdout.write(JSON.stringify({ config: configPath, joined: false, hosts: [], harnesses: [] }) + '\n');
+      else process.stdout.write(`no executor config at ${configPath}\n`);
+      return 1;
     }
+    const cfg = readConfigFile(configPath);
+    const hosts = Object.entries(cfg.hosts).map(([id, { url }]) => ({ id, url, token: existsSync(tokenPath(stateDir, id)) }));
+    if (values.json) {
+      process.stdout.write(JSON.stringify({ config: configPath, joined: true, hosts, harnesses: Object.keys(cfg.harnesses) }) + '\n');
+      return 0;
+    }
+    for (const h of hosts) process.stdout.write(`${h.id}  ${h.url}  token: ${h.token ? 'yes' : 'missing (join again)'}\n`);
     process.stdout.write(`harnesses: ${Object.keys(cfg.harnesses).join(', ') || 'none'}\n`);
     return 0;
   }
@@ -140,8 +150,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
  * closed, the rest listed with why they stay. Exit 0; 75 the executor runs (the host's `aio panes
  * clean` reaches it); 2 usage.
  */
-async function panesCommand(prog: string, stateDir: string, configPath: string, rest: string[], dryRun: boolean): Promise<number> {
-  if (rest[0] !== 'clean' || rest.length !== 1) return (process.stderr.write(`usage: ${prog} panes clean [--dry-run]\n`), 2);
+async function panesCommand(prog: string, stateDir: string, configPath: string, rest: string[], dryRun: boolean, json = false): Promise<number> {
+  if (rest[0] !== 'clean' || rest.length !== 1) return (process.stderr.write(`usage: ${prog} panes clean [--dry-run] [--json]\n`), 2);
   if (!existsSync(configPath)) return (process.stderr.write(`${prog}: no executor config at ${configPath}\n`), 1);
   const { acquireLock } = await import('./lock.js');
   let release: () => void;
@@ -158,9 +168,11 @@ async function panesCommand(prog: string, stateDir: string, configPath: string, 
     const { PaneHerdr } = await import('./pane/herdr.js');
     const { defaultClaudeConfigDirs } = await import('./observe/discover.js');
     const cfg = await loadConfig(configPath);
-    if (!cfg.pane || cfg.pane.herdr === 'off') return (process.stdout.write('herdr is off here: no tabs to clean\n'), 0);
+    if (!cfg.pane || cfg.pane.herdr === 'off') return (process.stdout.write(json ? JSON.stringify({ dryRun, herdr: false, tabs: [] }) + '\n' : 'herdr is off here: no tabs to clean\n'), 0);
     const dirs = [...new Set([...(cfg.pane.claudeConfigDirs ?? defaultClaudeConfigDirs()), ...[...cfg.instances.values()].flatMap((i) => ((i.launch as { configDir?: string } | undefined)?.configDir ? [(i.launch as { configDir: string }).configDir] : []))])];
     const lines = await cleanPanes({ stateDir, hosts: Object.keys(cfg.hosts), herdr: new PaneHerdr({ ...(cfg.pane.herdrPath ? { path: cfg.pane.herdrPath } : {}) }), claudeConfigDirs: dirs, dryRun });
+    // --json: one object, each tab as cleanPanes said it (`where`, `label`, `state`, `why`).
+    if (json) return (process.stdout.write(JSON.stringify({ dryRun, herdr: true, tabs: lines }) + '\n'), 0);
     if (!lines.length) process.stdout.write('no tabs agents-io opened are left here\n');
     for (const l of lines) process.stdout.write(`${l.where}  ${l.label ? JSON.stringify(l.label) : '-'}  ${l.state}${l.why ? `: ${l.why}` : ''}\n`);
     return 0;
@@ -308,13 +320,13 @@ The host's commands (aio serve, aio attach, aio input, …) come with the daemon
 
   aio exec join <invite link> [--no-run]       join a host (its owner approves), then serve it
   aio exec run                                 serve the hosts this machine joined
-  aio exec status                              which hosts, and whether this machine has their token
+  aio exec status [--json]                     which hosts, and whether this machine has their token
   aio exec observe [--follow <ref>] [--json]   the terminal agents started by hand here
   aio exec pane default [pane|headless]        whether a session created here without --pane or
                                                --headless opens in a new herdr tab (default headless)
   aio exec models [set --list "<cmd>" --resolve "<cmd> {name}" | clear]
                                                the model names this machine resolves (a command you configure)
-  aio exec panes clean [--dry-run]             with the executor stopped: close the herdr tabs agents-io
+  aio exec panes clean [--dry-run] [--json]    with the executor stopped: close the herdr tabs agents-io
                                                opened here whose agent ended
   aio exec --help                              the options`;
 

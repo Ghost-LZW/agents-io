@@ -155,7 +155,8 @@ describe('host inbound queue', () => {
     await until(() => got.length === 2);
     expect(got.map((i) => i.channelRef)).toEqual(['channel:fake/m1', 'channel:fake/m2']);
     expect(got[0]!.input.origin.principal?.id).toBe('fake:alice');
-    expect(w.gw.hostQueue.cursor('xwo')).toBe(got[1]!.cursor);
+    // The host pushed the item before answering: the cursor moves when that answer arrives.
+    await until(() => w.gw.hostQueue.cursor('xwo') === got[1]!.cursor);
 
     // A host that never answers: the item stays, and comes again on the next connection.
     h.onRequest('inbound', () => new Promise(() => {}));
