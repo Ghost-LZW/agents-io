@@ -257,16 +257,24 @@ export function shownName(name: string, max = 60): string {
 
 /** A line of a resolver's stderr with every word that looks like a secret replaced (it may be logged and answered). */
 export function redactLine(line: string): string {
-  return line
+  return redactWords(line).replace(/\b(bearer|basic)\s+\S+/gi, '$1 [redacted]');
+}
+
+/**
+ * Every whitespace-separated word of a text that looks like a secret replaced (`[redacted]`, or
+ * `key=[redacted]`): `redactLine`'s word test, without its catch-all after `bearer` / `basic`
+ * (a brief's prose keeps "a basic test"; docs/design/session-references §3.2).
+ */
+export function redactWords(text: string): string {
+  return text
     .split(/(\s+)/)
     .map((w) => {
-      if (/^\s+$/.test(w)) return w;
+      if (w === '' || /^\s+$/.test(w)) return w;
       const eq = w.indexOf('=');
       const k = eq > 0 ? w.slice(0, eq) : undefined;
       return secretLooking(eq > 0 ? w.slice(eq + 1) : w, k) || (k !== undefined && SECRET_NAME.test(k)) ? (k !== undefined ? `${k}=[redacted]` : '[redacted]') : w;
     })
-    .join('')
-    .replace(/\b(bearer|basic)\s+\S+/gi, '$1 [redacted]');
+    .join('');
 }
 
 const unquote = (v: string) => (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v);

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/RefReason",
+  "anyOf": [
+    {
+      "const": "away",
+      "type": "string"
+    },
+    {
+      "const": "not_yet",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "type": "string"
+    },
+    {
+      "const": "budget",
+      "type": "string"
+    },
+    {
+      "const": "not_allowed",
+      "type": "string"
+    },
+    {
+      "const": "shared_session",
+      "type": "string"
+    },
+    {
+      "const": "other_io",
+      "type": "string"
+    },
+    {
+      "const": "no_executor",
+      "type": "string"
+    },
+    {
+      "const": "self",
+      "type": "string"
+    },
+    {
+      "const": "not_found",
+      "type": "string"
+    },
+    {
+      "const": "pane_input",
+      "type": "string"
+    },
+    {
+      "const": "not_hosted",
+      "type": "string"
+    },
+    {
+      "const": "not_running",
+      "type": "string"
+    },
+    {
+      "const": "wait_cycle",
+      "type": "string"
+    },
+    {
+      "const": "unsupported",
+      "type": "string"
+    },
+    {
+      "const": "ask_depth",
+      "type": "string"
+    },
+    {
+      "const": "ask_cap",
+      "type": "string"
+    },
+    {
+      "const": "ask_timeout",
+      "type": "string"
+    },
+    {
+      "const": "loop_guard",
+      "type": "string"
+    }
+  ]
+}

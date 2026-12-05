@@ -2,8 +2,9 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativePast, type PastCursor, type PastQuery } from '@agents-io/protocol';
+import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
 import { claudeConfigDirOf, claudePastSessions } from './past.js';
+import { readClaudeTurns } from './read-turns.js';
 import { blobResolvers } from './media.js';
 import { settingsOverlay, settingsOverlayRefused } from './overlay.js';
 import { AsyncQueue } from './queue.js';
@@ -224,6 +225,14 @@ export class ClaudeCodeHarness implements HarnessAdapter {
    */
   pastSessions(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }> {
     return claudePastSessions(claudeConfigDirOf(this.config), q);
+  }
+
+  /**
+   * One of Claude Code's own sessions in this instance's config dir as turns (`HarnessAdapter.readTurns`,
+   * docs/design/session-references §3.1): read from its transcript on demand, for the host to reduce.
+   */
+  readTurns(q: { nativeId: string }): Promise<TranscriptRead | undefined> {
+    return readClaudeTurns(claudeConfigDirOf(this.config), q.nativeId);
   }
 
   private claudePath(): string {

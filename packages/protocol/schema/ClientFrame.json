@@ -1120,6 +1120,137 @@
       "required": [
         "v",
         "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.read",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ref": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "session"
+              ],
+              "properties": {
+                "session": {
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "machine",
+                "kind",
+                "nativeId"
+              ],
+              "properties": {
+                "machine": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "kind": {
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "nativeId": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "machine",
+                "pane"
+              ],
+              "properties": {
+                "machine": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "pane": {
+                  "type": "object",
+                  "required": [
+                    "id"
+                  ],
+                  "properties": {
+                    "server": {
+                      "maxLength": 256,
+                      "type": "string"
+                    },
+                    "id": {
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "machine",
+                "observed"
+              ],
+              "properties": {
+                "machine": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "observed": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "before": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 20,
+          "type": "integer"
+        },
+        "turn": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
         "id",
         "watch"
       ],

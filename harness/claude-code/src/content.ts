@@ -74,8 +74,23 @@ export interface ConvertResult {
   notices: string[];
 }
 
-/** Converts one ContentBlock to Messages API user blocks. */
+/**
+ * An input's own text with every line that would read as agents-io's own (`[agents-io …`, the
+ * preface and the reference frames) behind a zero-width space: only the adapter writes those lines,
+ * so a sender cannot forge another sender's preface, for the model or for a reader of the transcript
+ * (`promptsOf`; docs/design/session-references §3.1).
+ */
+export function escapeOwnLines(text: string): string {
+  return text.replace(/^([^\S\n]*)\[agents-io\b/gm, '$1\u200b[agents-io');
+}
+
+/** Converts one ContentBlock to Messages API user blocks (an input's own lines that read as agents-io's escaped, `escapeOwnLines`). */
 export async function convertBlock(b: ContentBlock, resolveImage?: ImageResolver, resolveFile?: FileResolver): Promise<ConvertResult> {
+  const r = await convertRaw(b, resolveImage, resolveFile);
+  return { ...r, blocks: r.blocks.map((u) => (u.type === 'text' ? { ...u, text: escapeOwnLines(u.text) } : u)) };
+}
+
+async function convertRaw(b: ContentBlock, resolveImage?: ImageResolver, resolveFile?: FileResolver): Promise<ConvertResult> {
   switch (b.type) {
     case 'text':
       return { blocks: [{ type: 'text', text: b.text }], notices: [] };

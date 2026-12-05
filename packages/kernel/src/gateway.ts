@@ -78,6 +78,11 @@ import {
   type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
+  type SessionReadQuery,
+  type SessionReadAnswer,
+  type RefTarget,
+  READ_PAGE_LIMIT_DEFAULT,
+  REF_HANDLE,
   type RunConfigApplies,
   type SessionConfig,
   type SessionConfigSet,
@@ -184,6 +189,15 @@ import {
   isSnapshotEvent,
   type Subscription,
   type NewTopicFlags,
+  LogTurns,
+  reduceBrief,
+  reducePage,
+  reduceTurn,
+  renderRead,
+  turnsFromTranscript,
+  type BriefHeader,
+  type BriefTurn,
+  type Reduced,
 } from '@agents-io/session';
 import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, scheduleRouteRefusal, toolCatalog, type TopicHandover } from '@agents-io/host-mcp';
 import { NO_REGISTRIES } from './core.js';
@@ -211,6 +225,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, type IndexPosition, type IndexRow } from './session-index.js';
+import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
   catalogEntries,
@@ -737,6 +752,8 @@ export class Gateway {
   private readonly laneInfo = new Map<string, { agent: AgentConfig; cwd?: string }>();
   /** Feature `session.placement`: one row per session, derived from its log and the tables (PL-6). */
   private readonly index: SessionIndex;
+  /** Handles of reads of other sessions (docs/design/session-references §3.4, RF-9): one per reader and target, in the host's database. */
+  private readonly refs: RefHandles;
   /** Lanes opened for a session not placed yet: `session.placed` is written once one records an event (PL-6). */
   private readonly unplaced = new Map<string, AgentConfig>();
   /** Feature `session.archive`: per session, the seq of the admitted input whose put-back `session.archived` is still to be written (`unarchivedByInput`). */
@@ -848,6 +865,7 @@ export class Gateway {
       tables: (key) => this.indexTables(key),
       warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
     });
+    this.refs = new RefHandles(this.records.db);
     this.hub.onAppend((e) => {
       // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
       const b = e.body;
@@ -7592,6 +7610,137 @@ ${a.summary}` }],
   }
 
   /**
+   * `session.read` (docs/HOSTS.md §4.28; docs/design/session-references §3, §5.1; INVARIANTS RF-1,
+   * RF-9): another session's brief, a page of its older turns or one turn, reduced by the pure
+   * reduction of `@agents-io/session` (`brief.ts`). The reader: an owner, the local person or a host
+   * connection (they may read every session, §6.2); anyone else `not_allowed`, nothing read or
+   * minted (agents come with the directory). Its turns: a hosted session's from the host's log (a
+   * native id a hosted session is bound to is that session); a harness session on this machine
+   * agents-io does not host from its in-process instance's `readTurns` (its transcript, read now,
+   * never stored); another machine's `not_yet` (its executor cannot read it yet). The reader's
+   * handle (`person:<principal>`, one per target) is minted only once the turns were read and the
+   * part asked for exists, so a refused read mints nothing. Nothing of what is read is logged.
+   */
+  async sessionRead(q: SessionReadQuery, origin: Origin): Promise<Outcome> {
+    const owners = this.ownerPrincipals();
+    if (!this.ownerOrHost(origin, owners)) return refusal('not_allowed', 'reading another session is for an owner or a host connection', { reason: 'not_allowed' });
+    if ((q.ref === undefined) === (q.target === undefined)) return refusal('bad_request', 'give a handle (ref) or a target, one of them');
+    if (q.turn !== undefined && (q.before !== undefined || q.limit !== undefined)) return refusal('bad_request', 'turn goes alone: before and limit are for a page');
+    let target: RefTarget;
+    if (q.ref !== undefined) {
+      const row = REF_HANDLE.test(q.ref) ? this.refs.get(q.ref) : undefined;
+      // Not told apart: never given, dropped (unused too long, or past the count), or malformed.
+      if (!row) return refusal('not_allowed', `no handle ${q.ref} here: read its session again for a new one`, { reason: 'not_allowed' });
+      target = row.target;
+    } else target = q.target!;
+    const got = await this.readTurnsOf(target, owners);
+    if (!got.ok) return got;
+    const home = homedir();
+    let red: Reduced | undefined;
+    if (q.turn !== undefined) {
+      red = reduceTurn(got.turns, q.turn, { home });
+      if (!red) return refusal('bad_request', `no turn ${q.turn}: ${reduceTurn(got.turns, 1, { home })?.total ?? 0} turns have ended`, { turn: q.turn });
+    } else if (q.before !== undefined || q.limit !== undefined) {
+      red = reducePage(got.turns, { home, limit: q.limit ?? READ_PAGE_LIMIT_DEFAULT, ...(q.before !== undefined ? { before: q.before } : {}) });
+    }
+    // Read: the reader's handle of the target now exists (one per reader and target, RF-9).
+    const ref = q.ref ?? this.refs.mint(`person:${origin.principal?.id ?? 'host'}`, got.target);
+    if (q.ref !== undefined) this.refs.touch(q.ref);
+    red ??= reduceBrief(got.turns, { home, ref });
+    const mode = q.turn !== undefined ? ('turn' as const) : q.before !== undefined || q.limit !== undefined ? ('page' as const) : ('brief' as const);
+    const header: BriefHeader = { ...got.header, ref, source: got.source, mode };
+    return {
+      ok: true,
+      value: {
+        ref,
+        text: renderRead(header, red, { home }),
+        mode,
+        turns: { total: red.total, ...(red.first !== undefined ? { first: red.first, last: red.last } : {}), ...(red.asOf !== undefined ? { asOf: red.asOf } : {}) },
+        ...(red.more ? { more: true } : {}),
+        target: got.target,
+        source: got.source,
+        ...(red.working ? { working: true as const } : {}),
+      } satisfies SessionReadAnswer,
+    };
+  }
+
+  /** A target's turns for `sessionRead`: the hosted session's log, or this machine's harness transcript; a refusal with its `RefReason` as the code. */
+  private async readTurnsOf(target: RefTarget, owners: string[]): Promise<TurnsRead> {
+    const no = (reason: string, message: string) => refusal(reason, message, { reason });
+    if ('pane' in target || 'observed' in target) return no('unsupported', 'a pane or an observed entry is not read yet: give its session key, or machine/kind/nativeId');
+    if ('session' in target) return this.readHostedTurns(target.session);
+    // A native id a hosted session is (or was) bound to: that session, from the log (a native id is one harness session wherever it is).
+    for (const r of this.index.natives()) {
+      if (r.nativeIds.some((id) => (id.includes('/') ? id.slice(id.indexOf('/') + 1) : id) === target.nativeId)) return this.readHostedTurns(r.sessionKey);
+    }
+    if (target.machine !== LOCAL_MACHINE) {
+      if (!this.machines().some((m) => m.name === target.machine)) return no('not_found', `no machine ${target.machine} here`);
+      return no('not_yet', `${target.machine}: its own sessions are not read from here yet (only the sessions this host runs there)`);
+    }
+    const c = this.o.config;
+    let readers = 0;
+    for (const inst of Object.values(c.harnesses)) {
+      if ((inst.kind !== target.kind && inst.kind !== 'module') || this.runsElsewhere(inst.name)) continue;
+      const a = this.declared(inst.name);
+      const inner = a ? innerAdapter(a) : undefined;
+      if (!inner || typeof inner.readTurns !== 'function') continue;
+      readers++;
+      let read;
+      try {
+        read = await inner.readTurns({ nativeId: target.nativeId });
+      } catch (e) {
+        return no('failed', `${inst.name}: ${homeShortened((e as Error).message)}`);
+      }
+      if (!read) continue;
+      // A turn the transcript left open is still running only while a terminal process of its kind here holds the session (this machine's observed list); else it was cut off.
+      const here = this.machines().find((m) => m.name === LOCAL_MACHINE);
+      const live = here?.state !== 'away' && (here?.observed ?? []).some((o) => o.kind === target.kind && o.nativeId === target.nativeId);
+      return {
+        ok: true,
+        turns: turnsFromTranscript(read.turns, owners, { live }),
+        target: { machine: LOCAL_MACHINE, kind: target.kind, nativeId: target.nativeId },
+        source: 'transcript',
+        header: { kind: target.kind, machine: LOCAL_MACHINE, ...(read.cwd !== undefined ? { cwd: shortenHome(read.cwd) } : {}), ...(read.title !== undefined ? { title: read.title } : {}) },
+      };
+    }
+    return readers ? no('not_found', `no ${target.kind} session ${target.nativeId} on this machine`) : no('not_yet', `no harness instance here reads ${target.kind} sessions yet`);
+  }
+
+  /** A hosted session's turns from the host's log, and what its header says. */
+  private readHostedTurns(key: string): TurnsRead {
+    const log = this.hub.log;
+    const row = this.index.get(key);
+    if (log.head(key) === 0 && !row) return refusal('not_found', `no session ${key} here`, { reason: 'not_found' });
+    const turns = new LogTurns();
+    const BATCH = 1000;
+    for (let from = 0; ; ) {
+      const batch = log.read(key, from, BATCH);
+      for (const e of batch) turns.add(e);
+      if (batch.length < BATCH) break;
+      from = batch.at(-1)!.seq;
+    }
+    const machine = row?.machine ?? LOCAL_MACHINE;
+    const m = machine !== LOCAL_MACHINE ? this.machines().find((x) => x.name === machine) : undefined;
+    const snap = this.hub.snapshot(key);
+    const state = row?.archivedAt !== undefined ? 'archived' : snap.state === 'running' ? 'working' : snap.state === 'requires_action' ? 'needs_you' : snap.state;
+    const title = row?.title ?? row?.firstLine;
+    return {
+      ok: true,
+      turns: turns.turns(),
+      target: { session: key },
+      source: 'log',
+      header: {
+        ...(row?.kind !== undefined ? { kind: row.kind } : {}),
+        machine,
+        ...(row?.cwd !== undefined ? { cwd: shortenHome(row.cwd) } : {}),
+        ...(title !== undefined ? { title } : {}),
+        hosted: { sessionKey: key, state },
+        ...(m?.state === 'away' && row?.lastAt !== undefined ? { away: row.lastAt } : {}),
+      },
+    };
+  }
+
+  /**
    * `native.live` (feature `sessions.past`, step 2): a native entry whose native id a terminal
    * process of its kind on its machine holds now, from that machine's `observed` list (the local
    * observe child's under `local`): its `ref`, and its pane when it runs in one.
@@ -8366,6 +8515,11 @@ function checkCatalogShape(raw: unknown): CatalogEntry[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   return raw.every((e) => e && typeof e === 'object' && typeof (e as { name?: unknown }).name === 'string' && typeof (e as { harness?: unknown }).harness === 'string') ? (raw as CatalogEntry[]) : undefined;
 }
+
+/** What `Gateway.sessionRead` read of a target: its turns, the target as resolved, the source and the header's facts; or a refusal (`RefReason` as the code). */
+type TurnsRead =
+  | { ok: true; turns: BriefTurn[]; target: RefTarget; source: 'log' | 'transcript'; header: Omit<BriefHeader, 'ref' | 'source' | 'mode'> }
+  | { ok: false; code: string; message: string; detail?: Record<string, unknown> };
 
 function innerAdapter(a: HarnessAdapter): HarnessAdapter {
   return a instanceof InstanceHarness ||

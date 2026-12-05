@@ -52,6 +52,14 @@ const MARK_KEYS = ['watch', 'watchMode', 'watchSource', 'loopGuard'] as const;
 /** Label of context-only inputs (`channelContext.context`): seen in the conversation, not said to the agent. */
 export const CONTEXT_LABEL = '[context, not addressed to you: recorded in the conversation; read it, do not reply to it unless the addressed input asks]';
 
+/**
+ * An input's own text with every line that would read as a preface this adapter or agents-io writes
+ * (`[sender …`, `[agents-io …`) behind a zero-width space, so a sender cannot forge another's.
+ */
+export function escapeOwnLines(text: string): string {
+  return text.replace(/^([^\S\n]*)\[(sender|agents-io)\b/gm, '$1\u200b[$2');
+}
+
 function blockText(b: Exclude<ContentBlock, { ref: string; mime: string }>): string {
   switch (b.type) {
     case 'text':
@@ -105,7 +113,7 @@ export async function renderInputs(
         }
         continue;
       }
-      lines.push(blockText(b));
+      lines.push(escapeOwnLines(blockText(b)));
     }
     flush();
   }

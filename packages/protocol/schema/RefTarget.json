@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/RefTarget",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "session"
+      ],
+      "properties": {
+        "session": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "machine",
+        "kind",
+        "nativeId"
+      ],
+      "properties": {
+        "machine": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "kind": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "nativeId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "machine",
+        "pane"
+      ],
+      "properties": {
+        "machine": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "pane": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "server": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "id": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "machine",
+        "observed"
+      ],
+      "properties": {
+        "machine": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "observed": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        }
+      }
+    }
+  ]
+}

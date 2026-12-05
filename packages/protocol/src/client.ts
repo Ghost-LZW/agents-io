@@ -4,6 +4,7 @@ import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { Level, ObservePane, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
+import { SessionReadFields } from './refs.js';
 import { ResultFrame } from './wire.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
@@ -344,6 +345,20 @@ export const ClientFrame = Type.Union([
    * (`detail.step`: `process` | `tab`), `unreachable` (its machine is away: refused, never queued).
    */
   Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), force: Type.Optional(Type.Boolean()) }),
+  /**
+   * Read another session (docs/HOSTS.md §4.28; docs/design/session-references §3, §5.1; INVARIANTS
+   * RF-1, RF-9): its brief, a page of older turns (`before`, `limit`) or one turn (`turn`), reduced
+   * (prompts labelled by speaker class and final answers only; never a tool call, a result or
+   * reasoning). `ref` (a handle `rf_…`) or `target`: a hosted session (from the host's log), or
+   * `{ machine: "local", kind, nativeId }` (a harness session on this machine agents-io does not host,
+   * from its transcript; a native id a hosted session is bound to is read from the log). The reader's
+   * handle is minted (one per reader and target) only when something is read. Value:
+   * `SessionReadAnswer`. Not advertised in `client.features` yet (it comes with `agents.directory`):
+   * an owner or host connection only; anyone else `not_allowed`. Errors (the `RefReason` as `code`):
+   * `not_allowed`, `not_found`, `not_yet` (another machine's not-hosted session, or a harness that
+   * cannot read its transcript), `failed`, `unsupported` (a pane or observed target), `bad_request`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.read'), id: Type.String(), ...SessionReadFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -908,7 +923,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.close → `SessionCloseAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -921,5 +936,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
