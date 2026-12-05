@@ -226,10 +226,37 @@ func (x *app) fail(ctx context.Context, rec itemRec, why string) {
 	})
 	x.keepSeq(rec)
 	log.Printf("chat: item %s failed (%s)", short(rec.ID)[:12], failKind(why))
-	if x.mark(ctx, rec, markFailed) {
-		_, _ = st.update(rec.ID, func(r *itemRec) { r.Inbox.FailMarked = true })
-	}
+	x.markFailedOnce(ctx, rec.ID)
 	x.inboxChanged()
+}
+
+// markFailedOnce puts an item's failed mark unless it is on already, or being asked now: fail and markFailedLeft (the
+// router up again) may both reach it, and the channel message gets the mark once. Left unmarked when the router
+// could not be asked (markFailedLeft tries again at the next connection).
+func (x *app) markFailedOnce(ctx context.Context, id string) {
+	st := x.store()
+	if st == nil {
+		return
+	}
+	x.mu.Lock()
+	if x.failMarking[id] {
+		x.mu.Unlock()
+		return
+	}
+	x.failMarking[id] = true
+	x.mu.Unlock()
+	defer func() {
+		x.mu.Lock()
+		delete(x.failMarking, id)
+		x.mu.Unlock()
+	}()
+	rec, ok := st.get(id)
+	if !ok || rec.State != stateFailed || rec.Inbox.FailMarked {
+		return
+	}
+	if x.mark(ctx, rec, markFailed) {
+		_, _ = st.update(id, func(r *itemRec) { r.Inbox.FailMarked = true })
+	}
 }
 
 // markFailedLeft puts the failed mark on the channel messages of items that failed while the router was away (a
@@ -244,9 +271,7 @@ func (x *app) markFailedLeft(ctx context.Context) {
 		if rec.State != stateFailed || rec.Inbox.FailMarked || rec.Inbox.Done != "" || time.Since(rec.Inbox.Since) > 24*time.Hour {
 			continue
 		}
-		if x.mark(ctx, rec, markFailed) {
-			_, _ = st.update(rec.ID, func(r *itemRec) { r.Inbox.FailMarked = true })
-		}
+		x.markFailedOnce(ctx, rec.ID)
 	}
 }
 

@@ -116,21 +116,22 @@ var defaultTimings = timings{
 type app struct {
 	tm timings
 
-	mu        sync.Mutex
-	set       settings
-	off       bool   // the connector is turned off: nothing is started
-	missing   string // why the settings cannot connect yet
-	storeErr  bool
-	st        *store
-	rt        *router
-	api       *hubClient
-	lacking   []string // hub scopes not granted
-	hubNotify *ext.Hub
-	active    map[string]bool // channel conversations, and target Agent sessions, with a run under way
-	markQuiet map[string]bool // channels whose marks the router refused: said once
-	running   int             // round trips under way (a run may hold more than one key of active)
-	agentMiss map[string]bool // agent targets whose session was not available when last used
-	changed   *time.Timer
+	mu          sync.Mutex
+	set         settings
+	off         bool   // the connector is turned off: nothing is started
+	missing     string // why the settings cannot connect yet
+	storeErr    bool
+	st          *store
+	rt          *router
+	api         *hubClient
+	lacking     []string // hub scopes not granted
+	hubNotify   *ext.Hub
+	active      map[string]bool // channel conversations, and target Agent sessions, with a run under way
+	markQuiet   map[string]bool // channels whose marks the router refused: said once
+	failMarking map[string]bool // items whose failed mark is being asked now (markFailedOnce): asked once at a time
+	running     int             // round trips under way (a run may hold more than one key of active)
+	agentMiss   map[string]bool // agent targets whose session was not available when last used
+	changed     *time.Timer
 	// unreadable counts the pushed items this run could not read and filed as placeholders (status says so).
 	unreadable int
 	// sending counts the delivers under way per conversation (channel:account:conversation); sendFlight has the
@@ -154,7 +155,7 @@ type app struct {
 }
 
 func newApp(tm timings) *app {
-	return &app{tm: tm, missing: wordsNotConfigured, active: map[string]bool{}, markQuiet: map[string]bool{}, agentMiss: map[string]bool{},
+	return &app{tm: tm, missing: wordsNotConfigured, active: map[string]bool{}, markQuiet: map[string]bool{}, failMarking: map[string]bool{}, agentMiss: map[string]bool{},
 		sending: map[string]int{}, sendFlight: map[string]chan struct{}{}, scopeWakeCh: make(chan struct{}, 1), wakeCh: make(chan struct{}, 1)}
 }
 
