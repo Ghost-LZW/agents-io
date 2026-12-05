@@ -13,7 +13,8 @@ import { paneLaunch } from '../../src/pane/launch.js';
  * Claude Code would. For typed input (step 2) also `pane read` (a Claude Code screen: its input box
  * holds what `pane send-text` typed, bracketed-paste marks removed; a dialog when the test says),
  * `pane send-text` and `pane send-keys` (Enter hands the box's text to `onEnter`, which writes the
- * transcript turn as Claude Code would, and empties the box).
+ * transcript turn as Claude Code would, and empties the box). For cards and stop (increment 5) a test
+ * may script the screen itself (`screen`) and what each key does (`onKey`).
  */
 
 export interface StubStart {
@@ -59,6 +60,10 @@ export interface FakeHerdrState {
   onEnter: (pane: string, text: string) => void;
   /** Right after a paste (someone typing then). */
   afterPaste?: (pane: string) => void;
+  /** The screen a test scripts (a menu, a working turn); undefined: the input box as above. */
+  screen?: (pane: string) => string | undefined;
+  /** What a key does on a scripted screen (after it is recorded). */
+  onKey?: (pane: string, key: string) => void;
 }
 
 const RULE = '─'.repeat(60);
@@ -133,7 +138,7 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
         return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal })) } });
       case 'pane read': {
         const pane = args[2]!;
-        return { ok: true, stdout: claudeScreen(state.boxes[pane] ?? '', state.dialogs.has(pane)) };
+        return { ok: true, stdout: state.screen?.(pane) ?? claudeScreen(state.boxes[pane] ?? '', state.dialogs.has(pane)) };
       }
       case 'pane send-text': {
         const pane = args[2]!;
@@ -146,6 +151,10 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
       case 'pane send-keys': {
         const pane = args[2]!;
         state.keys.push({ pane, keys: args.slice(3) });
+        if (state.screen?.(pane) !== undefined) {
+          for (const k of args.slice(3)) state.onKey?.(pane, k);
+          return ok({ id: '1', result: {} });
+        }
         if (args.slice(3).includes('enter') && !state.dialogs.has(pane)) {
           const text = state.boxes[pane] ?? '';
           state.boxes[pane] = '';

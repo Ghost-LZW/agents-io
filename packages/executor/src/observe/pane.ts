@@ -6,8 +6,13 @@ import type { PaneHerdr, PaneServer } from '../pane/herdr.js';
  * herdr first, over the executor's own herdr client (OV-9): the screen (`pane read`), herdr's state
  * of the agent there (`agent list`), the paste (`pane send-text`, wrapped in bracketed-paste marks
  * here, since herdr's `send-text` is literal and Claude Code turns bracketed paste on) and Enter
- * (`pane send-keys … enter`). tmux comes later. Nothing here decides whether to type: `input.ts` does.
+ * (`pane send-keys … enter`); for cards and stop (increment 5) one key at a time (`key`: Escape, an
+ * arrow, Enter). tmux comes later. Nothing here decides whether to type or press: `input.ts` and
+ * `cards.ts` do.
  */
+
+/** The keys a card or a stop presses (herdr's names, `PANE_KEYS`): one per call. */
+export type PaneKey = 'enter' | 'escape' | 'up' | 'down';
 
 export interface InputPane {
   /** `herdr w1:p3`, for messages. */
@@ -20,6 +25,8 @@ export interface InputPane {
   paste(text: string): Promise<boolean>;
   /** One Enter. */
   enter(): Promise<boolean>;
+  /** One key (a card's arrow or Enter, a deny's or a stop's Escape). */
+  key(k: PaneKey): Promise<boolean>;
   /**
    * The pane still holds the agent the session bound (PL-9, OV-4: keys go only into the pane it
    * bound): asked right before the paste and before each Enter, since the pane id the session
@@ -68,6 +75,10 @@ export function herdrPane(herdr: PaneHerdr, server: string | PaneServer, pane: (
     enter: async () => {
       const s = await srv();
       return s ? herdr.sendKeys(s, pane(), ['enter']) : false;
+    },
+    key: async (k) => {
+      const s = await srv();
+      return s ? herdr.sendKeys(s, pane(), [k]) : false;
     },
     holds: async () => {
       if (!holder.alive()) return false;

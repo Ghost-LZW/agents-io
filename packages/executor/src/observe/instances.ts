@@ -3,6 +3,7 @@ import type { HarnessModule } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance, ObserveSettings } from '../config.js';
 import type { PaneHerdr } from '../pane/herdr.js';
 import type { LaunchedPane } from './bind.js';
+import type { CardsPace } from './cards.js';
 import type { HerdrExec } from './herdr.js';
 import type { InputPace } from './input.js';
 import { Observer } from './observer.js';
@@ -29,7 +30,7 @@ const observeModule: HarnessModule<undefined> = {
 export function observeInstance(
   kind: ObserveSettings['kinds'][number],
   observer: Observer,
-  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace> } = {},
+  o: { pace?: Partial<ObservePace>; alive?: (pid: number) => boolean; herdr?: PaneHerdr; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace> } = {},
 ): Instance {
   const name = OBSERVE_INSTANCE[kind];
   let adapter: ObserveHarness | undefined;
@@ -51,6 +52,7 @@ export function observeInstance(
         ...(o.alive ? { alive: o.alive } : {}),
         ...(o.herdr ? { herdr: o.herdr } : {}),
         ...(o.inputPace ? { inputPace: o.inputPace } : {}),
+        ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}),
       })),
   };
 }
@@ -72,6 +74,7 @@ export function addObserveInstances(
     log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
     herdr?: PaneHerdr;
     inputPace?: Partial<InputPace>;
+    cardsPace?: Partial<CardsPace>;
     /** Tests: how discovery runs herdr. */
     herdrExec?: HerdrExec;
   } = {},
@@ -93,6 +96,6 @@ export function addObserveInstances(
     ...(o.herdrExec ? { herdrExec: o.herdrExec } : {}),
   });
   for (const kind of s.kinds)
-    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}) }));
+    cfg.instances.set(OBSERVE_INSTANCE[kind], observeInstance(kind, observer, { ...(o.pace ? { pace: o.pace } : {}), ...(o.alive ? { alive: o.alive } : {}), ...(herdr ? { herdr } : {}), ...(o.inputPace ? { inputPace: o.inputPace } : {}), ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}) }));
   return observer;
 }

@@ -799,7 +799,7 @@ answer is in that turn.
 
 ### 5.7 Interrupt
 
-`interrupt{turnId}`: only when the parsed open turn is that turn (PR-3: never a later one). Pane: read
+Built for herdr and Claude Code in increment 5 (§11 "As built (5)"). `interrupt{turnId}`: only when the parsed open turn is that turn (PR-3: never a later one). Pane: read
 the screen; working cues → journal the `key` step, then `keys(["Escape"])` once; a dialog → the same
 Escape answers it "no", and its request is resolved `deny`. Codex native: `turn/interrupt`. The turn
 ends by its own events (`turn_aborted`, "Request interrupted by user").
@@ -808,7 +808,9 @@ ends by its own events (`turn_aborted`, "Request interrupted by user").
 
 ## 6. Confirmation menus as cards
 
-Only where a pane can be read (`answers:"screen"`). Mechanism (in `observe/screen.ts`), described:
+Only where a pane can be read (`answers:"screen"`). Built for herdr and Claude Code in increment 5:
+where it differs from this section (the card's kind and decisions, the id, the keys), see §11
+"As built (5)". Mechanism (in `observe/screen.ts`), described:
 
 1. **Parse.** From the bottom of the screen: drop box-drawing borders, remember the last long rule as
    the dialog's top, find the last numbered line (`1.`/`1)`, optionally behind a cursor glyph) or
@@ -1302,6 +1304,85 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
    `HostRuntime`/`RemoteSession`, stepwise keys, card reload by fingerprint, Esc interrupt, the
    lark-bot Interrupt button; then §10 items 1-3 reuse the screen code (moved to its own package
    then).
+   **As built (5, herdr and Claude Code only, 2026-12-05)**, where it differs from §6, §5.7 and the
+   text above (docs/HOSTS.md §4.21 "第 3 步", §4.14; INVARIANTS OV-5, OV-10, PL-9; session-placement
+   §5.6 step 3, the same code):
+   - Scope: the sessions that take typed input (increment 4): an adopted terminal agent in a herdr
+     pane and a pane-hosted session, on a host whose `welcome.features` lists `respond`
+     (`EXEC_HOST_FEATURES`; an older host's lane would decide a card by its policy, so there they
+     stay choiceless and no key is pressed). They declare `answers: "screen"` and `interrupt: "keys"`; the
+     observe instance's caps say `interrupt`, `approvals` and `questions` (the declaration says what
+     one session takes; a read-only one declares `none` and the lane still answers its stop
+     `unsupported`). Not built: the lark-bot Interrupt button, §10's reuse for driven sessions, tmux,
+     Codex.
+   - Files: `observe/screen.ts` `readClaudeMenu` (the menu: header, what it asks about, the question,
+     2-9 options numbered from 1 with descriptions, the cursor, a permission menu's roles, the
+     fingerprint: a hash of all it shows but the cursor), `observe/cards.ts` `PaneCards` (cards,
+     answers, stop), `observe/pane.ts` `key`; `pane/herdr.ts` `PANE_KEYS` now `enter`, `escape`,
+     `up`, `down`, one key per call.
+   - Recognised (§6 step 2, tightened to the safe side): exactly one `❯` cursor, consecutive numbers
+     from 1, nothing below the options but their descriptions and at most 4 lines with no input box,
+     rule, footer or working cue (so a menu drawn between two rules is not recognised yet **(check
+     on the installed version)**), no checkbox options (a multi-select stays choiceless). The card
+     opens only while herdr says `blocked` (a pane herdr detected no agent in keeps the choiceless
+     request) and after two reads at least 300 ms apart, in the same turn and with the same count of
+     tool results read from the transcript. While a card can open, the choiceless request waits
+     `graceMs` (about 1.6 s) into a blocked period, so a menu does not first flash a choiceless
+     request; when a card closes and herdr still says blocked with no card, the choiceless request
+     opens again under a new id (`<id>:<n>`), so a waiting terminal is never left with nothing open.
+   - The card (§6 said `kind` is always `question`; the owner's rule maps the menu's own options): a
+     permission menu (exactly one plain Yes, at most one "don't ask again" / "allow all … during this
+     session", exactly one No) is `tool_approval` (`file_change`, `risk.writes`, for an edit or a
+     write) whose `allowedDecisions` are the decisions it offers (`allow_once`, `allow_session` with
+     `allowAlways`, `deny`); any other numbered menu (AskUserQuestion, the plan approval) is a
+     `question` with `allowedDecisions: ["answer", "deny"]` (`["deny"]` when no option can be pressed).
+     Both carry `questions[0]` (`id: "menu"`, the question, its header, the labels and descriptions of
+     the options a card can press) and `inputPreview` (the header, what it asks about, and under "Only
+     in its terminal:" the options left there, each with why). Left to the terminal (`MenuOption.held`,
+     never pressed, refused `decision_unavailable`): a "don't ask again" Claude Code keeps beyond its
+     session (a Bash command's, a domain's, an MCP server's rule in its settings), a free-text option
+     (`Type something.`: it opens Claude Code's own field), an option that changes the permission mode
+     (a plan's "auto-accept edits", "bypass permissions"). `allow_session` is offered only for the
+     edit menu's "allow all edits during this session", which accepts every edit for the rest of
+     Claude Code's session (the option's `description` says so). The id is `m:<fileKey>:<fp8>:<6 random hex>` (`m:<uuid>:…` in a pane
+     session): unique per card rather than deterministic, so an answer's cid `r:<requestId>` is never
+     reused; the open card rides in the cursor (`card`), so a reopen that finds the same menu keeps
+     it (no second card) when it shows in the same turn and no key of its answer was journaled, and
+     one that does not resolves it. Two menus with the same text are the same menu on screen: a card
+     closes (and the menu still there gets a fresh one) when its turn ends or a tool result is read
+     after it opened (a menu answered in the terminal and an identical one shown after it); two
+     identical menus in one turn with no tool result between them are still one card (a known limit).
+   - Keys (§6 "Answer"): arrows to the chosen option, a read that finds the cursor there, then Enter;
+     `deny` is Escape; no digit is ever sent (Claude Code's menus choose on a digit, with no read
+     before the confirming key). Every key: the pane still holding the bound agent (`holds`, asked
+     first so the read is the last look), a fresh read whose fingerprint matches, the card's turn still
+     open and no tool result read since, the key journaled (`key`, fsync) under the command's cid, then
+     the key. A mismatch stops with `stale_request`, a decision the menu does not offer or leaves to the
+     terminal with `decision_unavailable`; either way a notice, the card resolved and a fresh card for
+     the menu still there (the lane has already resolved the request: no card stays open on the
+     executor for it). A request that is no card (the choiceless one) is refused `decision_unavailable`. A command with a journaled key is never run again (a resend after a
+     restart: its stored result, or `unknown`, nothing pressed). After an answer the same menu is
+     not carded again for 2 s (`quietMs`).
+   - Stop (§5.7): `interrupt` reaches the session also for a turn the host did not dispatch (an `o:`
+     turn); the session presses Escape only for the turn its transcript has open, after a read that
+     shows the working cue or the open card's menu (never a dialog it cannot tell or a menu no card
+     shows: a person's own picker), journaled under `i:<turnId>`; when it presses nothing a notice says
+     so (the command still answers `interrupting`; one stop per turn, its cid). A card that Escape answered
+     closes at the next read (`request.resolved` by the harness, not `deny`).
+   - Host: `RemoteSession.respond` sends the command only to an executor that lists `respond` and
+     never waits for it (a refusal is said in the session by the executor). The executor applies it
+     to a pane's cards only: a driven harness's own request is refused `decision_unavailable`
+     (host-executor §4.9's respond, with its transaction and re-send, is a later step). The lane never answers a
+     screen card automatically: the policy's `human` resolver as it is (a `host` one answers only on a
+     named person's behalf, `onBehalfOf`), else a person (the turn's owner, and any owner through
+     `Policy.control`), no deadline; a cancelled card presses nothing (the executor is not told: its
+     card stays until the menu changes or the turn ends). A request with empty `allowedDecisions` (the
+     choiceless one) is nobody's to answer, as with `answers: "none"`. The host's own "always"
+     (`allowSessionAs`) does not answer later cards: each waits for a person.
+   - Rollback: revert the change, the executor first. An older executor declares `answers` and
+     `interrupt` `none`, lists no `respond` (the host refuses answers as "not carried yet"), presses
+     no key, and skips the journal's `key` records; a new executor under an older host sees no
+     `respond` in its `welcome` and declares none either.
 6. **Stall detection** (§7) for observed and driven pane sessions; takeover (§10.6); ambiguous
    evidence (§10.7).
 7. **More multiplexers and harnesses**: zellij and wezterm panes where addressable; further
@@ -1322,7 +1403,7 @@ which harness version it models.
 | Codex parser | `parse-codex.local.test.ts`, `fixtures/observe/codex/*.jsonl` | `task_started`/`item_completed`/`task_complete`; one command gives exactly one item (call + output + `CommandExecution`); one answer gives exactly one text; `turn_trigger` → initiator; `task_complete.error` → failed; function and custom tool calls with outputs; failed exit code; `turn_aborted`; `update_plan`; compaction; token counts |
 | Tail and replay | `tail.local.test.ts` | a line split across two reads; a file truncated and rewritten (inode change) resumes after the last seen key with no repeat; restart from the last `ev` cursor emits each event once (incl. an open `message.id` buffer); re-follow with a new `bid` continues from the per-native cursor; opening a long file imports only the last turn and the latest plan |
 | Binding | `bind.local.test.ts` (table-driven, fake `ps`/registry/fs) | registry id wins over a newer file in the same dir and over argv; a stale registry file (dead pid, or mismatched start) is not explicit; `procStart` in UTC matches `lstart` under a non-UTC `TZ`; explicit id with a missing file stays unbound and its id is never a candidate for another process; two processes in one cwd: both unbound; one process, one candidate: bound; Codex header-only rollouts not claimed; Codex resume without id: unbound with a note; side chains excluded; agents-io descendants never listed, even with `--resume` in argv; pane reuse retires claims; pid reuse; `/clear` re-binds in place; a second process on an adopted id is not auto-adopted; excluded ids not listed |
-| Screen | `packages/executor/test/observe/screen.test.ts`, `fixtures/screens/*.txt` | a Claude edit-approval menu; folder trust; a Codex numbered menu with a cursor (keys are arrows + Enter); a Markdown numbered list in an answer is not a menu; idle prompt below a list is not a menu; CJK labels wrap; spinner/timer lines and digits do not change the progress hash |
+| Screen | `packages/executor/test/observe/screen.test.ts` (as built: screens written in `test/observe/menus.ts`), `cards.local.test.ts`, `observe-cards.local.test.ts` | a Claude edit-approval menu; folder trust; a Codex numbered menu with a cursor (keys are arrows + Enter); a Markdown numbered list in an answer is not a menu; idle prompt below a list is not a menu; CJK labels wrap; spinner/timer lines and digits do not change the progress hash |
 | herdr | `packages/executor/test/observe/herdr.local.test.ts` with a fake `herdr` binary (`observe.herdrPath` pointing at a script that prints fixed JSON envelopes) | `session list` + `agent list` per server + `pane process-info` bind a pane to the `ps` process by `shell_pid` on its ancestor chain, also while another program holds the pane's foreground; two servers with the same pane id `w1:p1` stay apart; an agent herdr has not detected is still given its pane through `pane list`; a `pane move` (new pane id, same `terminal_id`) re-emits `session.bound` and is not a restart; `agent_session` kind `id` is explicit, below a live registry file; `agent_status` mapping incl. `idle`/`done` → `idle` and `blocked` → `requires_action` with one choiceless request and no card, resolved when `blocked` ends; a timeout's deny on it sends no key; `title`/`terminal_title` never in `observed`; `where` and `session.bound.observe.pane` carry the herdr server and pane id; no `--machine`/`--remote` in any argv; herdr missing or failing → no error, `input:"none"`, the note; the executor runs no program but `herdr`, `ps`, `lsof`, `tmux` (`#OV-9`, a spawn spy); no raw screen text in any frame (`#OV-10`) |
 | Input | `input.local.test.ts` with a fake pane | refused over a dialog, over typed text, on unknown screens; in a herdr pane accepted on `idle` and `done`, refused on `working`, `blocked`, `unknown`; exact bytes of the bracketed paste with `ESC[201~` removed (herdr: wrapped by the executor, since `send-text` is literal); delays by size; intent and `pasted` fsync before the bytes; no Enter when the box holds more than our text; collapsed paste placeholder accepted; receipt matches and maps the native turn to the host turn with `nativeTurnId`; slash input receipt; no receipt → one Enter only while exactly our text remains → `ambiguous delivery_unconfirmed`; restart with `pasted` and no `entered`: no Enter, the stated reason; restart with an intent: receipt found → accepted, not found → unknown, nothing pasted; card answer stops when the fingerprint changes between arrows and Enter |
 | Host | `harness/remote/test/observe.local.test.ts` | filter fences non-`o:` turns on observe bindings and passes `o:` with `foreign` and `harness`; a replayed `o:` turn matching a host turn's `nativeTurnId` is fenced; `lanes.open` with `resume` is idempotent; the host writes `continuity` on a new native id; admission rejects on `input:"none"` and for non-owners, with the reason on the reply route; resume of a known native id re-binds the same session only when it has no live binding; list numbers refused after a `rev` change |

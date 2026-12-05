@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
+
 /*
  * What a Claude Code terminal UI's screen says, for typed input (docs/design/observe-only §5.3 steps
  * 2, 5 and 7, increment 4): pure, from the pane's visible text as herdr reads it (`pane read --source
  * visible`, plain). Only what the input guard needs: whether the bottom shows the idle input box and
  * what it holds, a dialog (a numbered menu with its cursor, a "Do you want to …" box), the working
- * cue (`esc to interrupt`), else unknown. Menus as cards (their choices and keys) come with increment
- * 5, which extends this file.
+ * cue (`esc to interrupt`), else unknown. Menus as cards (increment 5, §6): `readClaudeMenu` below.
  *
  * The input box, as Claude Code 2.1 draws it (check against the installed version): between two
  * horizontal rules, its first line starting with the prompt mark `>` (or `❯`), continuation lines
@@ -116,4 +117,181 @@ export function boxHolds(box: string, text: string): boolean {
     return m[1] === undefined ? lines === 1 && text.length > 200 : lines > 1 && (Number(m[1]) === lines - 1 || Number(m[1]) === lines);
   }
   return squash(b) === squash(text) && squash(text) !== '';
+}
+
+// ---- menus as cards (docs/design/observe-only §6, increment 5) ----
+
+/*
+ * A menu Claude Code draws at the bottom of its screen while it waits (check against the installed
+ * version): a permission menu (a header such as `Bash command` or `Edit file`, what it would run or
+ * change, `Do you want to proceed?`, then `❯ 1. Yes` / `2. Yes, and don't ask again …` / `3. No, and
+ * tell Claude what to do differently (esc)`), or a question with numbered options (AskUserQuestion,
+ * the plan approval), each option maybe with an indented description line, a key hint below
+ * (`Enter to select · ↑/↓ to navigate · Esc to cancel`). Drawn between rules or in a rounded box.
+ *
+ * Recognised only when it is surely a live menu (the safe side: else the choiceless request stays):
+ * 2 to 9 options numbered 1..n, exactly one cursor (`❯`), nothing below them but their descriptions
+ * and at most 4 lines (a key hint, a border): no input box, footer or working cue there (an answer's
+ * Markdown list, or a person typing `1. …` in the box, fails this); no checkbox options (a
+ * multi-select is not answered from here). Its fingerprint hashes what it shows but its cursor (the
+ * header, what it asks about, the question, the options), so an arrow keeps it and any other change
+ * does not (two menus showing the same text are the same menu to it: `cards.ts` also ties a card to
+ * its turn and to the transcript's tool results). Some options are left to the terminal (`held`): a
+ * "don't ask again" that Claude Code keeps beyond its session (a Bash command's, a domain's, an MCP
+ * server's rule in its settings; only its edit menu's "during this session" is offered, and that one
+ * accepts every edit for the rest of its session), a question's free-text choice, a choice that
+ * changes the permission mode. Raw screen text never leaves the executor (OV-10): only this verdict,
+ * as the card.
+ */
+
+/** What an option of a permission menu does: the decision it is (`allow_once` Yes, `allow_session` Yes and don't ask again, `deny` No). */
+export type MenuRole = 'allow_once' | 'allow_session' | 'deny';
+
+/**
+ * Why an option is left to the terminal (never pressed from a card): `persists` a "don't ask again"
+ * that Claude Code keeps beyond its session (a rule in its settings: a command's, a domain's, a
+ * server's), `free_text` a choice that opens its own text field (`Type something.`), `mode` a choice
+ * that changes its permission mode (a plan's "auto-accept edits", "bypass permissions").
+ */
+export type MenuHeld = 'persists' | 'free_text' | 'mode';
+
+export interface MenuOption {
+  n: number;
+  label: string;
+  description?: string;
+  role?: MenuRole;
+  /** Shown on the card but never pressed from it (the person chooses it in the terminal). */
+  held?: MenuHeld;
+}
+
+export interface ClaudeMenu {
+  /** `permission`: a tool's Yes / don't ask again / No; `question`: any other numbered choice. */
+  kind: 'permission' | 'question';
+  /** A permission menu's subject: `file` an edit or a write, `tool` a command or another tool. */
+  target?: 'file' | 'tool';
+  header?: string;
+  title: string;
+  /** What it asks about (the command, the file and its change), as shown. */
+  preview?: string;
+  options: MenuOption[];
+  /** The option the cursor is on. */
+  cursor: number;
+  fp: string;
+}
+
+const OPTION = /^(\s*)(❯\s*)?(\d)[.)]\s+(\S.*?)\s*$/;
+const BORDER = /^\s*[╭╰][─╌]+[╮╯]\s*$/;
+const FOOTER = /\? for shortcuts/;
+const CHECKBOX = /^(\[[ xX✓✔]?\]|[☐☑☒◯◉●○])\s/;
+const ALLOW_ONCE = /^yes(, proceed)?\.?$/i;
+const ALLOW_SESSION = /^yes, (and )?((don'?t|do not) ask again|always allow|allow all\b.*\bduring this session)/i;
+/** A "don't ask again" that ends with Claude Code's session (its edit menu's): the only one a card offers as `allow_session`. */
+const SESSION_ONLY = /\bduring this session\b/i;
+/** A question's option that opens Claude Code's own text field. */
+const FREE_TEXT = /^(type something|type here|other \(type)/i;
+/** A question's option that changes Claude Code's permission mode (a plan's approval). */
+const MODE = /\b(auto-accept|accept edits|bypass permissions|dangerously|don'?t ask again)\b/i;
+const DENY = /^no\b/i;
+const FILE = /\b(make this edit|edit|create|write|overwrite)\b/i;
+
+/** One screen line without the rounded box's sides. */
+const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l;
+
+/** The menu at the bottom of the screen, when there surely is one; else undefined. */
+export function readClaudeMenu(text: string): ClaudeMenu | undefined {
+  const raw = text.replace(/\r\n?/g, '\n').split('\n').map(strip).slice(-SCREEN_LINES);
+  while (raw.length && raw[raw.length - 1] === '') raw.pop();
+  const lines = raw.map(inner);
+  // The last option: near the bottom.
+  let last = -1;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 1 - 16); i -= 1) {
+    if (OPTION.test(lines[i]!)) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return undefined;
+  // Upward over consecutive numbers, the lines between two options being the upper one's description.
+  const found: { i: number; n: number; label: string; cursor: boolean; col: number; desc: string[] }[] = [];
+  let pending: string[] = [];
+  let blanks = 0;
+  for (let i = last; i >= 0; i -= 1) {
+    const l = lines[i]!;
+    const m = OPTION.exec(l);
+    if (m) {
+      const n = Number(m[3]);
+      const want = found.length ? found[found.length - 1]!.n - 1 : n;
+      if (n !== want) return undefined;
+      found.push({ i, n, label: m[4]!, cursor: m[2] !== undefined, col: l.length - l.trimStart().length + (m[2]?.length ?? 0) + 3, desc: pending.reverse() });
+      pending = [];
+      blanks = 0;
+      if (n === 1) break;
+      continue;
+    }
+    if (l.trim() === '') {
+      if (++blanks > 1) return undefined;
+      continue;
+    }
+    blanks = 0;
+    // Only an indented line under an option is its description.
+    if (!found.length || l.length - l.trimStart().length < 3) return undefined;
+    pending.push(l.trim());
+  }
+  if (!found.length || found[found.length - 1]!.n !== 1) return undefined;
+  const opts = found.reverse();
+  if (opts.length < 2 || opts.length > 9) return undefined;
+  if (opts.filter((o) => o.cursor).length !== 1) return undefined;
+  if (opts.some((o) => CHECKBOX.test(o.label))) return undefined;
+  // Below the last option: its description, then at most 4 lines, none the input box, its footer, or the working cue.
+  const lastCol = opts[opts.length - 1]!.col;
+  const below = lines.slice(last + 1);
+  let k = 0;
+  const lastDesc: string[] = [];
+  while (k < below.length && below[k]!.trim() !== '' && below[k]!.length - below[k]!.trimStart().length >= lastCol - 1 && !BORDER.test(raw[last + 1 + k]!)) lastDesc.push(below[k++]!.trim());
+  const rest = below.slice(k).filter((l, j) => l.trim() !== '' && !BORDER.test(raw[last + 1 + k + j]!));
+  if (rest.length > 4) return undefined;
+  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || PROMPT.test(l) || FOOTER.test(l) || WORKING.test(l))) return undefined;
+  opts[opts.length - 1]!.desc = lastDesc;
+  // The question: the first line above the options; what it asks about: the lines above it, up to the menu's top.
+  let t = opts[0]!.i - 1;
+  while (t >= 0 && lines[t]!.trim() === '') t -= 1;
+  if (t < 0 || RULE.test(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
+  const title = lines[t]!.trim();
+  const body: string[] = [];
+  for (let i = t - 1; i >= Math.max(0, t - 14); i -= 1) {
+    if (RULE.test(raw[i]!) || BORDER.test(raw[i]!)) break;
+    body.unshift(lines[i]!.trim());
+  }
+  while (body.length && body[0] === '') body.shift();
+  while (body.length && body[body.length - 1] === '') body.pop();
+  if (lines.slice(t).some((l) => WORKING.test(l))) return undefined;
+  const header = body[0] || undefined;
+  const preview = body.slice(1).join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined;
+  const options: MenuOption[] = opts.map((o) => ({ n: o.n, label: o.label, ...(o.desc.length ? { description: o.desc.join(' ') } : {}) }));
+  const cursor = opts.find((o) => o.cursor)!.n;
+  // A permission menu: exactly one plain Yes, at most one "don't ask again", exactly one No, nothing else.
+  const roleOf = (label: string): MenuRole | undefined => {
+    const l = label.replace(/\s*\((esc|shift\+tab|tab)\)\s*$/i, '').trim();
+    return ALLOW_ONCE.test(l) ? 'allow_once' : ALLOW_SESSION.test(l) ? 'allow_session' : DENY.test(l) ? 'deny' : undefined;
+  };
+  const roles = options.map((o) => roleOf(o.label));
+  const count = (r: MenuRole) => roles.filter((x) => x === r).length;
+  const permission = roles.every((r) => r !== undefined) && count('allow_once') === 1 && count('allow_session') <= 1 && count('deny') === 1;
+  if (permission)
+    options.forEach((o, i) => {
+      o.role = roles[i];
+      if (o.role === 'allow_session' && !SESSION_ONLY.test(o.label)) o.held = 'persists';
+    });
+  else
+    options.forEach((o) => {
+      if (FREE_TEXT.test(o.label)) o.held = 'free_text';
+      else if (MODE.test(o.label)) o.held = 'mode';
+    });
+  const kind = permission ? 'permission' : 'question';
+  const target = permission ? (FILE.test(title) || FILE.test(header ?? '') ? 'file' : 'tool') : undefined;
+  const fp = createHash('sha256')
+    .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
+    .digest('hex')
+    .slice(0, 16);
+  return { kind, ...(target ? { target } : {}), ...(header ? { header } : {}), title, ...(preview ? { preview } : {}), options, cursor, fp };
 }

@@ -1,6 +1,7 @@
 import {
   EXEC_CLOSE,
   EXEC_FEATURES,
+  EXEC_HOST_FEATURES,
   EXEC_LIMITS,
   EXEC_QUERY_DEADLINE_MS,
   EXEC_VERSION,
@@ -595,7 +596,7 @@ export class ExecutorHost {
     this.links.set(link.machineId, link);
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
-    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [] };
+    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond] };
   }
 
   /** The link is gone: the machine is away; its sessions stay open (§7.1). */

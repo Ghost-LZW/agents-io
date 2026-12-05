@@ -17,8 +17,9 @@ import type {
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf } from '../observe/discover.js';
+import { PaneCards, type CardsPace } from '../observe/cards.js';
 import { PaneInput, type InputPace } from '../observe/input.js';
-import { herdrPane } from '../observe/pane.js';
+import { herdrPane, type InputPane } from '../observe/pane.js';
 import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, type InputOption } from '../observe/session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, JsonlTail } from '../observe/tail.js';
@@ -53,8 +54,12 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  * binding's closing notice says so). A pane moved to another workspace gets a new pane id and keeps
  * its terminal: herdr's `pane list` is asked for the tab's terminal id (every `moveMs`), and a new id
  * is declared again (`session.bound` with the new `pane`, step 1b).
- * Nothing is typed into the pane but the launch line and a host input's paste and Enter (#PL-9,
- * OV-4), and the pane is never closed.
+ * Cards and stop (step 3; observe-only §6, §5.7, `cards.ts`): once it is up, the declaration says
+ * `answers: "screen"` and `interrupt: "keys"`; while herdr says `blocked`, a Claude Code menu read
+ * stably on its screen replaces the choiceless request with a card, whose answer is pressed as the
+ * menu's own keys (OV-5), and a stop of the open turn presses Escape once.
+ * Nothing is typed into the pane but the launch line, a host input's paste and Enter, and a card's or
+ * a stop's keys (#PL-9, OV-4, OV-5), and the pane is never closed.
  */
 
 /** The executor-internal open option of a pane open (the host cannot send `options`). */
@@ -116,9 +121,11 @@ export interface PaneDeps {
   alive?: (pid: number) => boolean;
   /** Tests: typed input's pace. */
   inputPace?: Partial<InputPace>;
+  /** Tests: the cards' pace. */
+  cardsPace?: Partial<CardsPace>;
 }
 
-/** Pane sessions' caps: typed input is declared per session (`session.bound.observe.input`); cards and stop come with step 3. */
+/** Pane sessions' caps: what one session takes is declared per session (`session.bound.observe`: `input`, `answers`, `interrupt`). */
 export const PANE_CAPS: HarnessCaps = { ...OBSERVE_CAPS };
 
 /** Signal 0: is the pid there. */
@@ -261,6 +268,12 @@ export class PaneSession implements HarnessSession {
   private settle!: (s: 'started' | 'waiting' | 'failed') => void;
   /** Typed input (step 2) and the receipts that make a native turn the host's (the first message's too). */
   private readonly input: PaneInput;
+  /** Menus as cards and stop (step 3). */
+  private readonly cards: PaneCards;
+  /** herdr's last word on the agent: `blocked` (a menu may show). */
+  private herdrBlocked = false;
+  /** When herdr first said blocked in this period (the choiceless request waits `graceMs` for a card). */
+  private blockedSince: number | undefined;
 
   constructor(private readonly o: SessionOptions) {
     this.ended = new Promise((r) => (this.endedResolve = r));
@@ -276,10 +289,11 @@ export class PaneSession implements HarnessSession {
     this.realCwd = real;
     this.configDirs = [];
     const port = o.opt.input;
+    // Only once it is up (ready), and only where step 2's journal is there to record each step first.
+    // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
+    const paneNow = (): InputPane | undefined => (this.phase === 'ready' && port ? herdrPane(o.deps.herdr, o.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => o.tab.terminal }) : undefined);
     this.input = new PaneInput({
-      // Only once it is up (ready), and only where step 2's journal is there to record each step first.
-      // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
-      pane: () => (this.phase === 'ready' && port ? herdrPane(o.deps.herdr, o.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => o.tab.terminal }) : undefined),
+      pane: paneNow,
       step: (st) => port!.step(st),
       emit: (events) => {
         for (const e of events) this.track(e);
@@ -287,6 +301,18 @@ export class PaneSession implements HarnessSession {
       nativeId: () => this.uuid,
       ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
       ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
+    });
+    this.cards = new PaneCards({
+      pane: () => (this.takesCards() ? paneNow() : undefined),
+      key: port?.key ? (cid, key) => port.key!(cid, key) : undefined,
+      emit: (events) => this.out(events),
+      base: () => `m:${this.uuid ?? 'pane'}`,
+      turn: () => (this.parser?.turnOpen ? this.parser.turnId : undefined),
+      mark: () => this.parser?.toolResults,
+      ...(port?.keyed ? { keyed: (cid: string) => port.keyed!(cid) } : {}),
+      beforeOpen: () => this.resolveBlocked(),
+      ...(o.deps.log ? { log: (level, msg) => o.deps.log!(level, `pane ${this.where}: ${msg}`) } : {}),
+      ...(o.deps.cardsPace ? { pace: o.deps.cardsPace } : {}),
     });
   }
 
@@ -337,15 +363,30 @@ export class PaneSession implements HarnessSession {
     return 'not_steerable';
   }
 
-  /** Nothing is typed into the pane before pane input lands (step 3). */
-  async interrupt(_turnId: string): Promise<void> {}
+  /** Stop (step 3): only the turn its transcript has open (PR-3), Escape once after a read that shows it working or its card's menu. */
+  async interrupt(turnId: string): Promise<void> {
+    const native = this.parser?.turnOpen ? this.parser.turnId : undefined;
+    if (native === undefined || (this.input.hostOf(native) ?? native) !== turnId) return;
+    // Nothing to stop on its screen: said, so a Stop that pressed nothing is not taken for one that did.
+    if (!(await this.cards.interrupt(`i:${turnId}`)))
+      this.out([{ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `Stop was not pressed: ${this.where} shows neither a running turn nor its card's menu; stop it in its terminal` } } as HarnessEvent]);
+  }
 
-  async respond(_requestId: string, _decision: Decision): Promise<void> {}
+  /** Cards and stop here: once up, keys journaled, and a host that takes them (`InputOption.cards`: its `welcome` lists `respond`). */
+  private takesCards(): boolean {
+    return this.phase === 'ready' && this.o.opt.input?.key !== undefined && this.o.opt.input.cards?.() === true;
+  }
+
+  /** A card's answer as the menu's keys (step 3, OV-5); a choiceless request has nothing to press. */
+  async respond(requestId: string, decision: Decision): Promise<void> {
+    await this.cards.respond(requestId, decision);
+  }
 
   /** The host stopped following it: the terminal UI and its tab stay as they are (they are the person's now). */
   async close(_reason: string): Promise<void> {
     this.closing = true;
     this.input.close();
+    this.cards.close();
     // A launch still waiting for its launcher is called off: a launcher that reports later is refused, nothing starts in a tab nobody follows.
     if (this.launchId !== undefined && this.phase === 'launching') this.o.deps.launcher.cancel(this.launchId, 'the executor stopped following this session');
     this.wake?.();
@@ -454,11 +495,12 @@ export class PaneSession implements HarnessSession {
 
   private declaration(): ObserveDeclaration {
     const input = this.phase === 'ready' && this.o.opt.input !== undefined;
+    const keys = input && this.takesCards();
     const extra = this.command?.note ? ` (${this.command.note})` : '';
     return {
       input: input ? 'pane' : 'none',
-      answers: 'none',
-      interrupt: 'none',
+      answers: keys ? 'screen' : 'none',
+      interrupt: keys ? 'keys' : 'none',
       fidelity: 'transcript',
       where: this.where,
       pane: this.pane(),
@@ -572,6 +614,7 @@ export class PaneSession implements HarnessSession {
       if (!live) {
         this.drain();
         this.resolveBlocked();
+        this.cards.drop();
         this.out(this.parser?.end('process_exited') ?? []);
         this.endHostTurn();
         this.input.exited(this.where);
@@ -581,7 +624,11 @@ export class PaneSession implements HarnessSession {
         this.out(this.parser?.idle() ?? []);
         this.input.idle();
       }
+      // The host's features may change with its link (cards: `welcome`): declared again when they do.
+      this.bound();
       await this.input.poll();
+      // Menus as cards (step 3): read while herdr says it is blocked, or while a card is open.
+      await this.cards.poll(this.herdrBlocked);
       if (Date.now() - lastMove >= pace.moveMs) {
         lastMove = Date.now();
         await this.followMove();
@@ -589,9 +636,16 @@ export class PaneSession implements HarnessSession {
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
         const status = await deps.herdr.agentStatus(this.o.server, this.paneId);
+        this.herdrBlocked = status === 'blocked';
         if (status === 'blocked') {
-          if (!this.blocked) this.openBlocked('Claude Code is waiting for an answer in its terminal', `Waiting for an answer in its terminal (${this.where}).`);
-        } else if (status !== undefined) this.resolveBlocked();
+          this.blockedSince ??= Date.now();
+          // A card shows what it waits for: no choiceless request beside it, nor one a card would replace at once (a card that closed: it opens again, a new id).
+          const grace = this.takesCards() && Date.now() - this.blockedSince < this.cards.graceMs;
+          if (!this.blocked && !this.cards.busy && !grace) this.openBlocked('Claude Code is waiting for an answer in its terminal', `Waiting for an answer in its terminal (${this.where}).`);
+        } else if (status !== undefined) {
+          this.blockedSince = undefined;
+          this.resolveBlocked();
+        }
       }
       await this.pause(this.parser?.turnOpen || this.input.busy ? pace.runningMs : pace.idleMs);
     }

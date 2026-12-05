@@ -83,6 +83,45 @@ describe('observed session admission (observe-only §5.5)', () => {
     expect(attention().reasons.some((r) => r.kind === 'request')).toBe(false);
   });
 
+  it('a menu card of a terminal that takes keys (answers: screen) is never answered automatically: no auto deny, no deadline; an owner answers it and only then does the decision reach the harness; a cancelled one presses nothing #OV-5', async () => {
+    const harness = new ManualHarness();
+    const { lane, events } = setup({ harness, requestTimeoutMs: 50 });
+    expect(await lane.command({ type: 'input', sessionKey: 's1', input: input('first'), mode: 'queue' })).toMatchObject({ ok: true });
+    await until(() => harness.session !== undefined && harness.session.starts.length === 1);
+    const s = harness.session!;
+    s.complete(s.starts[0]!.turnId, [s.starts[0]!.inputs[0]!.inputId]);
+    s.push({ t: 'session.bound', nativeId: 'n', observe: { ...readOnly, input: 'pane', answers: 'screen', interrupt: 'keys', note: 'messages are typed into herdr w1:p1 as you' } });
+    s.push({ t: 'turn.started', turnId: 'o:p-1', inputIds: [], replyRoute: null, initiator: 'foreign' }, { turnId: 'o:p-1' });
+    const card = { t: 'request.opened', requestId: 'm:k:1a2b3c4d:aabbcc', kind: 'tool_approval', title: 'Claude Code asks in herdr w1:p1: Do you want to proceed?', risk: {}, inputPreview: 'Bash command\nls', allowedDecisions: ['allow_once', 'allow_session', 'deny'], allowAlways: true, defaultDeny: false } as const;
+    s.push(card as never, { turnId: 'o:p-1' });
+    await until(() => bodies(events(), 'request.opened').length === 1);
+    await new Promise((r) => setTimeout(r, 120));
+    // Under the default policy nobody the turn names could be asked: it waits for a person, past the deadline.
+    expect(bodies(events(), 'request.resolved')).toEqual([]);
+    expect(bodies(events(), 'request.opened')[0]).toMatchObject({ requestId: card.requestId, resolver: { kind: 'human', note: 'messages are typed into herdr w1:p1 as you' } });
+    expect(s.responses).toEqual([]);
+    // A guest cannot answer it; an owner (as one may type there) can, and the decision reaches the harness.
+    expect(await lane.command({ type: 'resolve', sessionKey: 's1', requestId: card.requestId, decision: { kind: 'allow_once' }, origin: input('x', { principal: 'fake:guest', labels: [] }).origin } as never)).toMatchObject({ ok: false, reason: 'not_eligible' });
+    expect(await lane.command({ type: 'resolve', sessionKey: 's1', requestId: card.requestId, decision: { kind: 'allow_session' }, origin: input('x').origin } as never)).toMatchObject({ ok: true });
+    await until(() => s.responses.length === 1);
+    expect(s.responses[0]).toMatchObject({ requestId: card.requestId, decision: { kind: 'allow_session' } });
+    // Cancelled (not a person's answer): resolved on the host, nothing pressed.
+    const second = { ...card, requestId: 'm:k:1a2b3c4d:ddeeff' };
+    s.push(second as never, { turnId: 'o:p-1' });
+    await until(() => bodies(events(), 'request.opened').length === 2);
+    lane.cancelRequest(second.requestId, 'held');
+    await until(() => bodies(events(), 'request.resolved').length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.responses).toHaveLength(1);
+    // The executor's choiceless request (no choices: "waiting in its terminal") is answered there only: nobody here can, nothing reaches the harness.
+    const waiting = { t: 'request.opened', requestId: 'b:k:o:p-1:s7', kind: 'question', title: 'Claude Code is waiting for an answer in its terminal', risk: {}, questions: [{ id: 'blocked', text: 'Waiting.' }], allowedDecisions: [], allowAlways: false, defaultDeny: false } as const;
+    s.push(waiting as never, { turnId: 'o:p-1' });
+    await until(() => bodies(events(), 'request.opened').length === 3);
+    expect(bodies(events(), 'request.opened')[2]).toMatchObject({ requestId: waiting.requestId, resolver: { kind: 'human', principals: [] } });
+    expect(await lane.command({ type: 'resolve', sessionKey: 's1', requestId: waiting.requestId, decision: { kind: 'deny' }, origin: input('x').origin } as never)).toMatchObject({ ok: false, reason: 'not_eligible' });
+    expect(s.responses).toHaveLength(1);
+  });
+
   it('agent_blocked: the input waits for the next idle signal (not a timer), is tried once more, then rejected with the reason on its route; a refusal after the paste is rejected at once', async () => {
     const harness = new ManualHarness();
     const { lane, hub, events } = setup({ harness, observable: true });

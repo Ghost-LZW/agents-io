@@ -80,6 +80,8 @@ export const run = { harness: 'host-name', model: 'm', profile: 'default' };
 export class FakeHost {
   readonly wss: WebSocketServer;
   hostEpoch = 1;
+  /** The host features its `welcome` lists (a host that takes cards, increment 5, by default). */
+  features: string[] = ['respond'];
   linkEpoch = 0;
   token = TOKEN;
   hostId = HOST_ID;
@@ -108,7 +110,7 @@ export class FakeHost {
       });
       ws.on('close', () => this.wake());
       this.linkEpoch += 1;
-      this.send({ t: 'welcome', v: 1, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch: this.linkEpoch, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [] });
+      this.send({ t: 'welcome', v: 1, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch: this.linkEpoch, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [...this.features] });
     });
   }
 

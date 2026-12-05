@@ -321,6 +321,12 @@ interface PendingRequest {
   audience: SessionEvent['audience'];
   timer?: ReturnType<typeof setTimeout>;
   abort?: AbortController;
+  /**
+   * A menu card of a terminal agent's pane (`session.bound.observe.answers: "screen"`, observe-only §6):
+   * its answer is pressed as keys in someone's terminal, so only a person's answer reaches it (an owner
+   * may answer, as an owner may type there), never an automatic, model or timeout decision.
+   */
+  screen?: boolean;
 }
 
 const principalId = (i: InputRecord) => i.origin.principal?.id;
@@ -688,7 +694,12 @@ export class Lane {
    * cannot be interrupted. (Commands are serial with the start of a turn: none sees one starting.)
    */
   stoppable(): boolean {
-    return !this.turn || this.caps?.interrupt !== false;
+    return !this.turn || this.harnessStops();
+  }
+
+  /** The harness says it can be interrupted; an observed session also declares how (`observe.interrupt`, `none`: it cannot from here). */
+  private harnessStops(): boolean {
+    return this.caps?.interrupt !== false && this.observeDeclaration()?.interrupt !== 'none';
   }
 
   /** Whether the harness of the open binding (or the last one, or the lane's first) takes a new turn now (`HarnessAdapter.availability`). */
@@ -1364,7 +1375,7 @@ export class Lane {
     if (t && !(await allowed('interrupt', this.context()))) return { ok: false, reason: 'forbidden' };
     // CL-1: a harness that says it cannot be interrupted from here is not asked to. Without
     // `cancelQueue` nothing is done; with it the queue is still cleared and the turn goes on (a notice says so).
-    const stoppable = !t || this.caps?.interrupt !== false;
+    const stoppable = !t || this.harnessStops();
     if (!stoppable && !cancelQueue) return { ok: false, reason: 'unsupported' };
     // Before anything is done: a retry acts on this turn (or on none), never on one that starts later.
     if (turnId === undefined && pinned === undefined) hooks?.resolved?.(t?.turnId ?? null);
@@ -2304,7 +2315,10 @@ export class Lane {
     // needing a person (nobody here can resolve it), with no deadline, until the harness resolves it
     // or its turn ends; never denied for want of someone to ask.
     const observed = this.observeDeclaration();
-    if (observed && observed.answers === 'none') {
+    // A pane's menu card (`answers: "screen"`) has choices; a request without any there (the executor's
+    // choiceless "waiting in its terminal") is answered in the terminal only, as with `none`.
+    if (observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
+    if (observed && (observed.answers === 'none' || observed.answers === 'screen')) {
       const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
       const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience) };
       this.requests.set(b.requestId, p);
@@ -2357,6 +2371,42 @@ export class Lane {
         this.arm(b.requestId, p);
         this.refreshState();
         return;
+    }
+  }
+
+  /**
+   * A card of a terminal agent's pane (observe-only §6, increment 5): the policy says who is asked
+   * (its `human` or `host` resolver as it is); an automatic or model answer is never pressed in a
+   * terminal, so then it waits for a person (the turn's owner, and any owner: `canAnswerScreen`), with
+   * the declaration's note. No deadline (the menu waits in the terminal; the executor closes the card
+   * when it is answered or changes there).
+   */
+  private async openScreenCard(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
+    const ctx = this.context(e.turnId);
+    let resolver: Resolver;
+    try {
+      resolver = await this.policy.resolve(b, ctx, e.native !== undefined ? { native: e.native } : undefined);
+    } catch {
+      resolver = { kind: 'auto', decision: { kind: 'deny' } };
+    }
+    if (resolver.kind !== 'human' && resolver.kind !== 'host') {
+      const owner = ctx.owner ?? ctx.inputs.find((i) => i.origin.principal)?.origin.principal?.id;
+      const route = ctx.replyRoute;
+      resolver = { kind: 'human', principals: owner ? [owner] : [], routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
+    }
+    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true };
+    this.requests.set(b.requestId, p);
+    this.resolved.delete(b.requestId);
+    this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+    this.refreshState();
+  }
+
+  /** Whoever may type into an observed terminal (an owner, `Policy.control`) may answer its card too (observe-only §5.5, §6). */
+  private async canAnswerScreen(origin: Origin): Promise<boolean> {
+    try {
+      return (await this.policy.control({ sessionKey: this.sessionKey, op: 'interrupt', origin })) === 'allow';
+    } catch {
+      return false;
     }
   }
 
@@ -2441,8 +2491,10 @@ export class Lane {
     // The host keeps "always" itself (human resolver `allowSessionAs`): the harness gets a plain allow.
     const toHarness: Decision =
       decision.kind === 'allow_session' && p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
+    // A pane's card gets keys only from a person (or the host on a named one's behalf): a cancelled or timed-out one presses nothing.
+    const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
     try {
-      await this.session?.respond(id, toHarness);
+      if (pressed) await this.session?.respond(id, toHarness);
     } catch (err) {
       this.emit({ turnId: p.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: `respond failed: ${errMsg(err)}` } });
     }
@@ -2466,10 +2518,12 @@ export class Lane {
       else return { ok: false, reason: 'not_awaiting_resolve' };
     } else if (p.resolver.kind === 'human') {
       const id = origin.principal?.id;
-      if (!id || !p.resolver.principals.includes(id)) return { ok: false, reason: 'not_eligible' };
+      if (!id || (!p.resolver.principals.includes(id) && !(p.screen && (await this.canAnswerScreen(origin))))) return { ok: false, reason: 'not_eligible' };
       by = { kind: 'human', id };
     } else if (p.resolver.kind === 'host') {
       if (origin.kind !== 'system') return { ok: false, reason: 'not_eligible' };
+      // A pane's card is pressed into someone's terminal: the host answers it only on a named person's behalf (`onBehalfOf`).
+      if (p.screen) return { ok: false, reason: 'not_eligible' };
       by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}) };
     } else return { ok: false, reason: 'not_awaiting_resolve' };
     if (!decisionAllowed(p.body, decision)) return { ok: false, reason: 'decision_not_allowed' };

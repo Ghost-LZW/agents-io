@@ -38,7 +38,10 @@ import type { MachineRow } from './tables.js';
  *
  * Phase-2 limits on a remote instance: no session env (`sessionEnv: refused`), no host MCP (the
  * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
- * turn) and `respond` is refused until those commands exist (§12.3 (2)).
+ * turn). `respond` goes as the `respond` command to an executor whose `hello` lists the feature
+ * `respond` (observe-only §6, increment 5: a pane's menu card answered as its keys there; never
+ * waited for: a refusal comes back as the executor's notice and a fresh card); to an older one it is
+ * refused as before.
  */
 
 /** The machine name of the host's own machine (its local observe child, observe-only §8.4): never an executor's invite. */
@@ -217,8 +220,9 @@ export class RemoteHarness implements HarnessAdapter {
 
   /** Answered from the machine's last `hello`, also while it is away. */
   async probe(): Promise<{ version: string; caps: HarnessCaps; assumed?: boolean }> {
-    // An observed terminal agent: nothing can be done to it from here yet (observe-only §2.5 item 1).
-    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: false, approvals: false, questions: false, resume: false, switchModelMidSession: false, switchProfileMidSession: false, switchEffortMidSession: false } };
+    // An observed terminal agent: what one session takes is its declaration (`session.bound.observe`:
+    // `answers: "screen"`, `interrupt: "keys"` where its pane takes keys, increment 5); these are the most any can.
+    if (this.o.observe) return { version: 'observe', caps: { ...FALLBACK_CAPS, interrupt: true, approvals: true, questions: true, resume: false, switchModelMidSession: false, switchProfileMidSession: false, switchEffortMidSession: false } };
     const m = this.host.machine(this.o.launch.machine);
     const inv = m ? this.host.inventory(m.machine_id, this.o.launch.target) : undefined;
     const caps = inv ? { ...inv.caps } : { ...FALLBACK_CAPS };
@@ -372,8 +376,17 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.host.pump();
   }
 
-  async respond(_requestId: string, _decision: Decision): Promise<void> {
-    throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet`);
+  /**
+   * Feature `respond` (observe-only §6): the decision as a command (cid `r:<requestId>`), sent like
+   * `interrupt` and never waited for; the executor presses the menu's keys after a fresh read, or
+   * refuses with a notice and a fresh card. An executor without the feature: refused as before.
+   */
+  async respond(requestId: string, decision: Decision): Promise<void> {
+    this.alive();
+    if (!(this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(EXEC_FEATURES.respond))
+      throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet (its executor is too old: update it)`);
+    this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), { gen: this.gen, requestId, decision });
+    this.host.pump();
   }
 
   async close(reason: string): Promise<void> {

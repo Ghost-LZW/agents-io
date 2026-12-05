@@ -7,6 +7,7 @@ import { Journal } from './journal.js';
 import { Dialer, type DialerOptions } from './link.js';
 import { acquireLock } from './lock.js';
 import { addObserveInstances } from './observe/instances.js';
+import type { CardsPace } from './observe/cards.js';
 import type { Observer } from './observe/observer.js';
 import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
@@ -42,11 +43,11 @@ export interface RunOptions {
   timers?: DialerOptions['timers'];
   adapterDeadlineMs?: { open: number; other: number };
   /** Tests: the observer's `ps`, its scan and the sessions' pace (the e2e's `AIO_EXEC_OBSERVE_PS`), typed input's pace. */
-  observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
+  observe?: { ps?: () => string; scanMs?: number; pace?: Partial<ObservePace>; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace>; herdrExec?: HerdrExec; alive?: (pid: number) => boolean };
   /** This program as a command line, for the launch line (default: this Node and its script, or the binary). */
   self?: string[];
   /** Tests: the pane sessions' pace, how herdr is run, and whether a pane's process lives. */
-  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace> };
+  pane?: { pace?: Partial<PacePane>; exec?: PaneHerdrExec; alive?: (pid: number) => boolean; execve?: boolean; inputPace?: Partial<InputPace>; cardsPace?: Partial<CardsPace> };
 }
 
 /** This program as a command line: Node with its flags and the script, or a compiled binary alone. */
@@ -100,6 +101,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       ...(o.observe?.scanMs !== undefined ? { scanMs: o.observe.scanMs } : {}),
       ...(o.observe?.pace ? { pace: o.observe.pace } : {}),
       ...(o.observe?.inputPace ? { inputPace: o.observe.inputPace } : {}),
+      ...(o.observe?.cardsPace ? { cardsPace: o.observe.cardsPace } : {}),
       ...(o.observe?.herdrExec ? { herdrExec: o.observe.herdrExec } : {}),
       ...(o.observe?.alive ? { alive: o.observe.alive } : {}),
     });
@@ -109,7 +111,7 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     else {
       try {
         await launcher.start();
-        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}), ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}) };
+        pane = { herdr, launcher, self: o.self ?? selfCommand(), env: process.env, ...(o.pane?.pace ? { pace: o.pane.pace } : {}), ...(o.pane?.alive ? { alive: o.pane.alive } : {}), ...(o.pane?.inputPace ? { inputPace: o.pane.inputPace } : {}), ...(o.pane?.cardsPace ? { cardsPace: o.pane.cardsPace } : {}) };
       } catch (e) {
         o.log('warn', `panes are off: the launcher's socket ${sock.path} does not listen (${e instanceof Error ? e.message : String(e)})`);
       }

@@ -11,8 +11,10 @@ import type { HerdrStatus } from '../observe/herdr.js';
  * where that pane is now (`pane list`, by its terminal id: a pane moved to another workspace gets a
  * new pane id, step 1b). For pane input (observe-only §5.3, increment 4; session-placement §5.6 step
  * 2) also a pane's screen (`pane read --source visible`), the paste (`pane send-text`: literal text,
- * the caller wraps it in bracketed-paste marks) and Enter (`pane send-keys <pane> enter`: the only
- * key, OV-10), into a pane the executor bound (its own tab's, or an adopted terminal agent's).
+ * the caller wraps it in bracketed-paste marks) and Enter (`pane send-keys <pane> enter`), into a
+ * pane the executor bound (its own tab's, or an adopted terminal agent's); for cards and stop
+ * (increment 5, observe-only §6 and §5.7) also `escape`, `up` and `down`, one key per call (OV-5,
+ * OV-10: `PANE_KEYS`).
  *
  * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
  * `--focus`, so no tab or pane is ever moved, resized, split, focused or closed, and herdr is never
@@ -43,8 +45,13 @@ export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
 const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']);
 /** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
 const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
-/** The keys `pane send-keys` may send: Enter only (no raw keystroke passthrough, OV-10; Esc and arrows come with cards and interrupt). */
-export const PANE_KEYS: ReadonlySet<string> = new Set(['enter']);
+/**
+ * The keys `pane send-keys` may send, one per call: Enter (a typed input's, a card's choice), Escape
+ * (a card's deny, a stop) and the arrows a card's choice moves by (observe-only §6, §5.7). No raw
+ * keystroke passthrough (OV-10): no digit (it would choose at once in Claude Code's menus, without
+ * the read before the confirming key), no letter, no control key.
+ */
+export const PANE_KEYS: ReadonlySet<string> = new Set(['enter', 'escape', 'up', 'down']);
 /** Flags it never passes, whatever the verb. */
 const NEVER = new Set(['--env', '--machine', '--remote', '--focus']);
 
@@ -58,7 +65,8 @@ export function allowed(argv: readonly string[]): void {
   const bad = flags.find((a) => NEVER.has(a) || NEVER.has(a.split('=')[0]!));
   if (bad) throw new Error(`herdr: ${bad} is never used`);
   if (verb === 'pane send-keys') {
-    const key = rest.slice(3).find((k) => !PANE_KEYS.has(k));
+    // One key per call: each is journaled and checked against a fresh read on its own (OV-5).
+    const key = rest.slice(3).find((k) => !PANE_KEYS.has(k)) ?? (rest.length > 4 ? rest.slice(3).join(' ') : undefined);
     if (key !== undefined || rest.length < 4) throw new Error(`herdr: send-keys ${key ?? '(none)'} is never sent`);
   }
 }

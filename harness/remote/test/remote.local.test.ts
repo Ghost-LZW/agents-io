@@ -126,6 +126,14 @@ describe('remote harness over a real link (host-executor §4, §5, §6)', () => 
       { op: 'open', state: 'done' },
       { op: 'startTurn', state: 'done' },
     ]);
+    // Feature `respond` (observe-only §6, increment 5): a decision goes as the respond command (cid `r:<requestId>`), never waited for;
+    // in this step the executor applies it only to a pane's cards: a driven harness's request is refused there (nothing sent to it).
+    expect(h.host.execInfo(joined.machineId)?.features).toContain('respond');
+    await session.respond('req_1', { kind: 'deny' });
+    const answered = await waitFor(() => h.db.prepare("SELECT cid, state, body_json, result_json FROM module_executors_outbox WHERE op = 'respond' AND state IN ('done', 'failed')").get() as { cid: string; state: string; body_json: string; result_json: string } | undefined);
+    expect(answered).toMatchObject({ cid: 'r:req_1', state: 'failed' });
+    expect(JSON.parse(answered.result_json)).toMatchObject({ error: { code: 'decision_unavailable' } });
+    expect(JSON.parse(answered.body_json)).toMatchObject({ requestId: 'req_1', decision: { kind: 'deny' } });
     await session.close('test');
     await consuming;
   }, 30_000);

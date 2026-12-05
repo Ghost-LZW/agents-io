@@ -4,6 +4,7 @@ import { HarnessCaps, RunSpec } from './run.js';
 import { HarnessEvent, ObservePane } from './events.js';
 import { HarnessDeclares } from './wire.js';
 import { MODEL_NAME_PATTERN } from './model-source.js';
+import { Decision } from './requests.js';
 
 /*
  * The executor link (docs/design/host-executor §3, §5): a session host and an executor, the
@@ -40,6 +41,15 @@ import { MODEL_NAME_PATTERN } from './model-source.js';
  * additive: a session whose `session.bound.observe` says `input: "pane"` takes `startTurn` (typed into
  * its pane under the exact-box rule); the error codes `agent_blocked` (retryable) and `input_too_long`,
  * the unknown-outcome code `delivery_unconfirmed`.
+ *
+ * Cards and stop in a pane (observe-only §6, §5.7 increment 5, session-placement §5.6 step 3; herdr
+ * and Claude Code), additive: the executor feature `respond` and the command `respond` (a decision for
+ * a request the binding's session opened: a menu card in its pane; cid `r:<requestId>`, answered
+ * `{state: "applied"}`; only for a pane's cards in this step: a driven harness's requests come later,
+ * host-executor §4.9), the error codes `stale_request` (the menu changed or went away: nothing was
+ * pressed; a fresh card shows what is there now) and `decision_unavailable` (the menu does not offer
+ * that decision). A host sends `respond` only to an executor whose `hello` lists `respond`; an
+ * executor declares cards only to a host whose `welcome.features` lists `respond` (`EXEC_HOST_FEATURES`).
  */
 
 /** The WebSocket subprotocol; it fixes the frame version (only `welcome` repeats it as `v`). */
@@ -565,6 +575,18 @@ export const EXEC_ERRORS = {
    * opened with; the host closes the binding and opens it again with `resume`, then runs the turn.
    */
   reopen_needed: { retryable: false },
+  /**
+   * Respond (observe-only §6, increment 5): the request is not open on that screen any more (the menu
+   * changed, went away, or the session is not followed here). Nothing was pressed; a menu still shown
+   * gets a fresh card.
+   */
+  stale_request: { retryable: false },
+  /**
+   * Respond: the menu does not offer that decision (its card's `allowedDecisions` say which it does),
+   * an answer names no option of it, or the binding takes no answers this way (a driven harness's own
+   * requests: a later step, host-executor §4.9). Nothing was pressed or sent.
+   */
+  decision_unavailable: { retryable: false },
 } as const satisfies Record<string, { retryable: boolean }>;
 export type ExecErrorCode = keyof typeof EXEC_ERRORS;
 
@@ -668,7 +690,17 @@ export type ExecInterruptCmd = Static<typeof ExecInterruptCmd>;
 export const ExecCloseCmd = cmd('close', { reason: Type.String() });
 export type ExecCloseCmd = Static<typeof ExecCloseCmd>;
 
-export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd]);
+/**
+ * Feature `respond` (observe-only §6, increment 5): the decision for a request the binding's session
+ * opened (a menu card of a pane: its keys stay on the executor, chosen from the decision after a
+ * fresh read of the screen). Answered `ExecRespondValue`, or refused `stale_request`,
+ * `decision_unavailable`, `unknown` (keys of this cid were journaled before a restart: never pressed
+ * again). Only to an executor whose `hello` lists `respond`.
+ */
+export const ExecRespondCmd = cmd('respond', { requestId: Type.String({ minLength: 1, maxLength: 512 }), decision: Decision });
+export type ExecRespondCmd = Static<typeof ExecRespondCmd>;
+
+export const ExecCmd = Type.Union([ExecOpenCmd, ExecStartTurnCmd, ExecInterruptCmd, ExecCloseCmd, ExecRespondCmd]);
 export type ExecCmd = Static<typeof ExecCmd>;
 export type ExecOp = ExecCmd['op'];
 
@@ -682,6 +714,7 @@ export const execCid = {
   startTurn: (turnId: string) => `t:${turnId}`,
   interrupt: (turnId: string) => `i:${turnId}`,
   close: (bid: string, he: number, gen: number) => `x:${bid}:${he}:${gen}`,
+  respond: (requestId: string) => `r:${requestId}`,
 } as const satisfies Record<ExecOp, (...a: never[]) => string>;
 
 /**
@@ -719,6 +752,10 @@ export type ExecStartTurnValue = Static<typeof ExecStartTurnValue>;
 export const ExecInterruptValue = Type.Object({ state: Type.Union([Type.Literal('interrupting'), Type.Literal('not_running')]) });
 export type ExecInterruptValue = Static<typeof ExecInterruptValue>;
 
+/** `respond` answers this (feature `respond`): the menu's keys were pressed, each after a fresh read that matched its card. */
+export const ExecRespondValue = Type.Object({ state: Type.Literal('applied') });
+export type ExecRespondValue = Static<typeof ExecRespondValue>;
+
 /** A command's refusal. `detail` (additive): what the refused value was (`pane_start_failed`'s `step` and `pane`, `herdr_unavailable`'s `reason`). */
 export const ExecError = Type.Object({ code: Type.String(), message: Type.String(), retryable: Type.Boolean(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) });
 export type ExecError = Static<typeof ExecError>;
@@ -741,10 +778,22 @@ export type ExecRes = Static<typeof ExecRes>;
  * the executor answers `q` with `qr` (op `place.check`). `pane`: it takes `open.pane` and
  * `place.check` with `pane: true` (docs/design/session-placement §5.3). `models`: it answers
  * `models.list` and `place.check` with `namedModel` / `bid`, and takes `namedModel` on `open` and
- * `startTurn` (§2.3; listed whether or not a resolver is configured there). A host never sends
- * what a feature carries to an executor that does not list it; an older host never sends it at all.
+ * `startTurn` (§2.3; listed whether or not a resolver is configured there). `respond`: it takes the
+ * `respond` command (observe-only §6, increment 5: a menu card of a pane answered from a client). A
+ * host never sends what a feature carries to an executor that does not list it; an older host never
+ * sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond' } as const;
+
+/**
+ * Host features (`welcome.features`) an executor checks before it declares what needs them.
+ * `respond`: the host's lane takes a pane's menu cards (`session.bound.observe.answers: "screen"`:
+ * only a person's answer, never an automatic or timed-out one, observe-only §6) and sends their
+ * answers as `respond`; an executor declares `answers: "screen"` / `interrupt: "keys"` only to a host
+ * that lists it (an older host's lane would treat a card as an ordinary request, decide it by policy
+ * and press nothing). An older executor ignores the list.
+ */
+export const EXEC_HOST_FEATURES = { respond: 'respond' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

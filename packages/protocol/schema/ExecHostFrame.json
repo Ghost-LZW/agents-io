@@ -1037,6 +1037,151 @@
               "type": "string"
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "cid",
+            "n",
+            "op",
+            "bid",
+            "gen",
+            "he",
+            "requestId",
+            "decision"
+          ],
+          "properties": {
+            "t": {
+              "const": "cmd",
+              "type": "string"
+            },
+            "cid": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "n": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "op": {
+              "const": "respond",
+              "type": "string"
+            },
+            "bid": {
+              "pattern": "^b_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "gen": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "esid": {
+              "pattern": "^e_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "he": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requestId": {
+              "minLength": 1,
+              "maxLength": 512,
+              "type": "string"
+            },
+            "decision": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "allow_once",
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "allow_session",
+                      "type": "string"
+                    },
+                    "updatedPermissions": {}
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "deny",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "interruptTurn": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "answers"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "answer",
+                      "type": "string"
+                    },
+                    "answers": {
+                      "type": "object",
+                      "patternProperties": {
+                        "^(.*)$": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "payload"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "native",
+                      "type": "string"
+                    },
+                    "payload": {}
+                  }
+                }
+              ]
+            }
+          }
         }
       ]
     },

@@ -201,6 +201,7 @@ export class ClaudeTranscriptParser {
   private model = '';
   /** A `compact_boundary` was seen: its summary line says nothing new. */
   private compacted = false;
+  private results = 0;
   private out: HarnessEvent[] = [];
   private ts = 0;
 
@@ -212,6 +213,11 @@ export class ClaudeTranscriptParser {
 
   get turnId(): string | undefined {
     return this.turn?.turnId;
+  }
+
+  /** How many tool results it has read (a menu answered: its tool ran; `cards.ts` ties a card to this). */
+  get toolResults(): number {
+    return this.results;
   }
 
   /** The model of the last main-thread assistant line read (not a side chain's, not `<synthetic>`); undefined before one. */
@@ -429,6 +435,7 @@ export class ClaudeTranscriptParser {
   }
 
   private result(b: Line, v: Line): void {
+    this.results += 1;
     if (!this.turn) return;
     const id = String(b.tool_use_id);
     const known = this.tools.get(id);

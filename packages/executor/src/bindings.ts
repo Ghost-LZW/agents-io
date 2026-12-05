@@ -2,6 +2,7 @@ import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jso
 import {
   EXEC_ERRORS,
   EXEC_FEATURES,
+  EXEC_HOST_FEATURES,
   EXEC_LIMITS,
   EXEC_OBSERVED_LIMITS,
   execError,
@@ -18,6 +19,7 @@ import {
   type ExecQuery,
   type ExecRack,
   type ExecRes,
+  type ExecRespondCmd,
   type ExecResume,
   type ExecStartTurnCmd,
   type ExecWelcome,
@@ -72,6 +74,16 @@ import { PANE_OPTION, PaneHarness, type PaneDeps, type PaneOpenOption } from './
  * result (`native.input` on the event it came with) right after that event. At start the open turns
  * of an observe binding with such a delivery are left to its reopen (the receipt in the transcript
  * says how they ended, never typed again); a pane binding's are settled as any (it is not reopened).
+ *
+ * Cards and stop in a pane (observe-only §6, §5.7 increment 5; session-placement §5.6 step 3; feature
+ * `respond`): the same port journals each key (`key`, fsync) under its command's `cid` before it is
+ * pressed (`r:<requestId>` a card's answer, `i:<turnId>` a stop). A `respond` or `interrupt` whose
+ * cid has a journaled key and no result (a crash while it pressed) is never run again: `respond`
+ * answers `unknown` (and a card the cursor kept for it is not kept: the menu still there gets a fresh
+ * card), `interrupt` `interrupting`. Sessions declare cards and stop only while the host's `welcome`
+ * lists the host feature `respond` (`EXEC_HOST_FEATURES`). An `interrupt` of an observe or pane binding goes
+ * to its session also for a turn the host did not dispatch (a turn typed in the terminal): the
+ * session presses Escape only for the turn its transcript has open (PR-3).
  */
 
 export const EXEC_IMPL_VERSION = '0.1.0';
@@ -168,6 +180,11 @@ export class HostRuntime {
   private readonly outQ: ExecExecutorFrame[] = [];
   private flushScheduled = false;
   private stopped = false;
+  /**
+   * The last host's `welcome.features` (kept while the link is down): pane sessions declare cards and
+   * stop only while it lists `respond` (an older host's lane would decide a card by policy).
+   */
+  private hostFeatures: ReadonlySet<string> = new Set();
   private readonly observer: Observer | undefined;
   /** The `observed` rev this link has; a newer one goes out at most every `EXEC_OBSERVED_LIMITS.minMs`. */
   private sentRev = -1;
@@ -351,6 +368,13 @@ export class HostRuntime {
         if (this.stopped && st.step !== 'pasted') throw Object.assign(new Error(`the executor is stopping${st.step === 'intent' ? '; nothing was typed' : ''}`), { code: 'input_unavailable' });
         this.journal.append({ k: 'input', bid, ...st }, true);
       },
+      key: (cid, key) => {
+        // A card's or a stop's key (OV-5): on disk before it is pressed; none while stopping.
+        if (this.stopped) throw Object.assign(new Error('the executor is stopping; nothing was pressed'), { code: 'stale_request' });
+        this.journal.append({ k: 'key', bid, cid, key }, true);
+      },
+      keyed: (cid) => this.journal.bindings.get(bid)?.keyed.has(cid) === true,
+      cards: () => this.hostFeatures.has(EXEC_HOST_FEATURES.respond),
       ...(resume?.length ? { resume } : {}),
     };
   }
@@ -464,6 +488,7 @@ export class HostRuntime {
     this.link = link;
     this.synced = false;
     this.window = { ...w.limits.window };
+    this.hostFeatures = new Set(w.features);
     this.sentX.clear();
     this.replayTo.clear();
     link.send(await this.hello());
@@ -590,7 +615,8 @@ export class HostRuntime {
       // `query`: it answers the host's `q` (`place.check`, docs/design/session-placement §2.3).
       // `pane`: it opens agents in herdr tabs (`open.pane`, `place.check` with `pane`, §5.3).
       // `models`: it answers `models.list`, resolves `namedModel` (with or without a resolver configured here, §2.3).
-      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models] },
+      // `respond`: it takes a card's answer (observe-only §6, increment 5).
+      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models, EXEC_FEATURES.respond] },
       inventory: await this.inventory(),
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
@@ -653,9 +679,13 @@ export class HostRuntime {
         return this.startTurn(c, b);
       case 'interrupt': {
         if (!b) return { t: 'res', cid: c.cid, ok: true, value: { state: 'not_running' } };
+        // Escape was journaled for it before a restart (OV-5): never pressed again.
+        if (b.keyed.has(c.cid)) return this.result(b, c, { ok: true, value: { state: 'interrupting' } });
         const live = this.live.get(b.bid);
         const t = b.turns.get(c.turnId);
-        if (!live || !t || (t.state !== 'accepted' && t.state !== 'running' && t.state !== 'intent')) return this.result(b, c, { ok: true, value: { state: 'not_running' } });
+        // A pane's session (observed, or pane-hosted) also stops a turn typed in its terminal: it checks the turn itself (PR-3).
+        const pane = live !== undefined && (this.isObserve(b.harness) || this.paneInstances.has(live.instance));
+        if (!live || (t ? !isOpen(t) : !pane)) return this.result(b, c, { ok: true, value: { state: 'not_running' } });
         live.interrupting.add(c.turnId);
         try {
           await bounded(this.dispatch(live.instance, { type: 'interrupt', sessionKey: b.bid, turnId: c.turnId }), this.deadlines.other);
@@ -664,6 +694,8 @@ export class HostRuntime {
         }
         return this.result(b, c, { ok: true, value: { state: 'interrupting' } });
       }
+      case 'respond':
+        return this.respond(c, b);
       case 'close': {
         if (!b) return { t: 'res', cid: c.cid, ok: true };
         await this.closeLive(b.bid, c.reason);
@@ -674,6 +706,36 @@ export class HostRuntime {
         return this.result(b, c, { ok: true });
       }
     }
+  }
+
+  /**
+   * `respond` (feature `respond`; observe-only §6): the decision goes to the binding's session, which
+   * presses the menu's keys (each journaled first under this cid). Never run again once a key of it
+   * is journaled (a crash while it pressed): `unknown`, nothing pressed.
+   */
+  private async respond(c: ExecRespondCmd, b: BindingState | undefined): Promise<ExecRes> {
+    if (!b) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_request', `no binding ${c.bid} on this machine; nothing was pressed`) };
+    // The host does not wait for this answer: a refusal is also said in the session (a stale card's own notice comes with its fresh card).
+    const refuse = (error: ExecError, say = error.code !== 'stale_request'): ExecRes => {
+      if (say) this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `the answer was not pressed: ${error.message}` } });
+      return this.result(b, c, { ok: false, error });
+    };
+    if (b.keyed.has(c.cid)) return refuse(execError('unknown', 'it was being pressed when the executor restarted; it is not pressed again: look at the terminal'));
+    const live = this.live.get(b.bid);
+    if (!live) return refuse(execError('stale_request', 'this session is not followed here now; nothing was pressed'), true);
+    // Cards of a pane only (increment 5): a driven harness's own requests are answered through `respond` with a later step
+    // (host-executor §4.9: the decision written with the lane's `request.resolved`, re-sent after a host crash).
+    if (!this.isObserve(b.harness) && !this.paneInstances.has(live.instance)) return refuse(execError('decision_unavailable', `answering a request of ${b.harness} on this machine from the host comes with a later step; nothing was sent`));
+    try {
+      await bounded(this.dispatch(live.instance, { type: 'respond', sessionKey: b.bid, requestId: c.requestId, decision: c.decision }), this.deadlines.other);
+    } catch (err) {
+      if (err instanceof Timeout) {
+        this.log('warn', `respond ${c.requestId}: no answer within ${this.deadlines.other} ms`);
+        return refuse(execError('unknown', 'it did not finish in time; some of its keys may have been pressed: look at the terminal'));
+      }
+      return refuse(adapterError(err, 'stale_request'));
+    }
+    return this.result(b, c, { ok: true, value: { state: 'applied' } });
   }
 
   private async open(c: ExecOpenCmd, b: BindingState | undefined): Promise<ExecRes> {

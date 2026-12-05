@@ -113,7 +113,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models' });
     const q = { t: 'q', qid: 'q_1', op: 'place.check', args: { cwd: '~/src/app', kind: 'claude-code' } };
     expect(errors(ExecHostFrame, q)).toEqual([]);
@@ -173,6 +173,22 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(wire.EXEC_ERRORS.agent_blocked.retryable).toBe(true);
     expect(wire.EXEC_ERRORS.input_too_long.retryable).toBe(false);
     expect(wire.EXEC_UNKNOWN_OUTCOME_CODES).toContain('delivery_unconfirmed');
+  });
+
+  it('cards and stop additions (observe-only §6, increment 5): the respond command with its cid and answer, the respond feature, stale_request and decision_unavailable never retried #PR-1 #OV-5', () => {
+    const respond = { ...envelope, cid: execCid.respond('m:k:1a2b3c4d:aabbcc'), op: 'respond', requestId: 'm:k:1a2b3c4d:aabbcc', decision: { kind: 'allow_once' } };
+    expect(respond.cid).toBe('r:m:k:1a2b3c4d:aabbcc');
+    expect(errors(ExecHostFrame, respond)).toEqual([]);
+    expect(errors(ExecHostFrame, { ...respond, decision: { kind: 'answer', answers: { menu: 'Blue' } } })).toEqual([]);
+    expect(check(ExecHostFrame, { ...respond, decision: { kind: 'press', key: 'x' } })).toBe(false);
+    expect(check(ExecHostFrame, { ...respond, requestId: '' })).toBe(false);
+    expect(check(ExecExecutorFrame, respond)).toBe(false);
+    expect(check(wire.ExecRespondValue, { state: 'applied' })).toBe(true);
+    expect(wire.EXEC_FEATURES.respond).toBe('respond');
+    // The host's side: an executor declares cards only to a host whose welcome lists it.
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond' });
+    expect(EXEC_ERRORS.stale_request.retryable).toBe(false);
+    expect(EXEC_ERRORS.decision_unavailable.retryable).toBe(false);
   });
 
   it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {
