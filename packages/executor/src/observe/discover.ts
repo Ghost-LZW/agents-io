@@ -396,7 +396,7 @@ export class Discovery {
   /** The machine's herdr, unless `observe.herdr` is `off`. */
   readonly herdr: HerdrClient | undefined;
   private readonly dirs: string[];
-  private readonly codexDirs: string[];
+  private resolvedCodexDirs: string[] | undefined;
   private readonly home: string;
   private readonly roots: string[];
   private readonly registryCache = new Map<string, { mtimeMs: number; size: number; reg: ClaudeRegistry | undefined }>();
@@ -414,9 +414,14 @@ export class Discovery {
   constructor(private readonly o: DiscoverOptions = {}) {
     this.home = o.home ?? homedir();
     this.dirs = [...(o.claudeConfigDirs ?? defaultClaudeConfigDirs(process.env, this.home))];
-    this.codexDirs = [...(o.codexHomes ?? defaultCodexHomes(process.env, this.home))];
+    if (o.codexHomes) this.resolvedCodexDirs = [...o.codexHomes];
     this.roots = (o.cwdRoots ?? ['/']).map((r) => resolve(r));
     this.herdr = o.herdr === 'off' ? undefined : new HerdrClient({ ...(o.herdrPath ? { path: o.herdrPath } : {}), ...(o.herdrExec ? { exec: o.herdrExec } : {}) });
+  }
+
+  private getCodexDirs(): string[] {
+    if (!this.resolvedCodexDirs) this.resolvedCodexDirs = [...defaultCodexHomes(process.env, this.home)];
+    return this.resolvedCodexDirs;
   }
 
   /** The config dirs it reads (for a transcript found by id alone). */
@@ -605,7 +610,7 @@ export class Discovery {
     }
     if (!real.endsWith('.jsonl')) return undefined;
     if (kind === 'codex') {
-      if (!this.codexDirs.some((d) => real.startsWith(join(d, 'sessions') + sep))) return undefined;
+      if (!this.getCodexDirs().some((d) => real.startsWith(join(d, 'sessions') + sep))) return undefined;
       const meta = codexRolloutMeta(real);
       return meta?.id && !meta.subagent && SESSION_ID.test(meta.id) ? meta.id : undefined;
     }
@@ -632,7 +637,7 @@ export class Discovery {
   private walkCodexRollouts(recentOnly: boolean): { path: string; mtimeMs: number; birthMs: number }[] {
     const out: { path: string; mtimeMs: number; birthMs: number }[] = [];
     const cutoffMs = recentOnly ? (this.o.now ?? Date.now)() - 14 * 24 * 3600 * 1000 : 0;
-    for (const home of this.codexDirs) {
+    for (const home of this.getCodexDirs()) {
       const root = join(home, 'sessions');
       let years: string[] = [];
       try {
