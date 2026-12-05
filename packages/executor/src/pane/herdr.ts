@@ -101,6 +101,14 @@ export interface NewTab {
   terminal?: string;
 }
 
+/**
+ * Whether a pane's `process-info` shows `pid` (step 1c): its shell (a terminal UI agents-io launched
+ * `exec`s in the tab's shell) or its foreground (one a person started from the shell).
+ */
+export function holdsPid(p: PaneProcess, pid: number): boolean {
+  return p.shellPid === pid || p.foregroundGroup === pid || p.foregroundPids.includes(pid);
+}
+
 /** `pane process-info` of the new pane: its shell and what runs in the foreground. */
 export interface PaneProcess {
   shellPid?: number;
@@ -220,11 +228,45 @@ export class PaneHerdr {
    * list that terminal (it is gone, or herdr lists no terminal ids).
    */
   async paneOfTerminal(server: PaneServer, terminal: string): Promise<string | undefined> {
+    return (await this.terminalPane(server, terminal)).pane;
+  }
+
+  /**
+   * As `paneOfTerminal`, saying whether herdr answered (step 1c): `{ answered: true }` without a
+   * pane is a terminal herdr does not list now (it ended, or herdr restarted and renumbered).
+   */
+  async terminalPane(server: PaneServer, terminal: string): Promise<{ answered: boolean; pane?: string }> {
+    const panes = await this.panes(server);
+    if (!panes) return { answered: false };
+    const pane = panes.find((p) => p.terminal === terminal)?.pane;
+    return { answered: true, ...(pane ? { pane } : {}) };
+  }
+
+  /** Every pane herdr lists on `server` with its terminal id (`pane list`); undefined when it did not answer. */
+  async panes(server: PaneServer): Promise<{ pane: string; terminal?: string }[] | undefined> {
     const r = await this.run(server, ['pane', 'list'], this.readMs);
     if (!r.ok) return undefined;
     const v = resultOf(r.stdout);
-    const panes = Array.isArray(v?.panes) ? (v!.panes as Json[]) : [];
-    return str(panes.find((p) => str(p?.terminal_id) === terminal)?.pane_id);
+    if (!v || !Array.isArray(v.panes)) return undefined;
+    return (v.panes as Json[]).flatMap((p) => {
+      const pane = str(p?.pane_id);
+      const terminal = str(p?.terminal_id);
+      return pane ? [{ pane, ...(terminal ? { terminal } : {}) }] : [];
+    });
+  }
+
+  /**
+   * The pane that holds `pid` and its terminal (step 1c: a pane whose terminal id herdr no longer
+   * lists, or lists under a pane that does not hold the process, after a herdr restart that kept it):
+   * `pane list`, then `pane process-info` of each, read only (`holdsPid`: its shell, or its
+   * foreground). Undefined when none is, or herdr did not answer.
+   */
+  async paneOfPid(server: PaneServer, pid: number): Promise<{ pane: string; terminal?: string } | undefined> {
+    for (const p of (await this.panes(server)) ?? []) {
+      const info = await this.processInfo(server, p.pane);
+      if (info && holdsPid(info, pid)) return p;
+    }
+    return undefined;
   }
 
   /**

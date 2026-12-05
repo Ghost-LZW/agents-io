@@ -456,6 +456,8 @@ export class PaneInput {
       if (b.t === 'turn.started' && !this.map.has(b.turnId)) {
         if (this.first) {
           this.map.set(b.turnId, { host: this.first.host, inputIds: this.first.inputIds, consumed: false });
+          // Journaled as a receipt (session-placement §5.6 step 1c): a restarted executor that follows the same process maps it again.
+          res ??= { step: 'res', turnId: this.first.host, state: 'accepted', nativeTurn: b.turnId };
           this.first = undefined;
         } else if (this.awaitTurn) {
           this.map.set(b.turnId, { host: this.awaitTurn.host, inputIds: this.awaitTurn.inputIds, consumed: true });

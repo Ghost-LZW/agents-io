@@ -2030,7 +2030,7 @@ With a fake `herdr` binary (as observe-only §12's herdr row) and a fake termina
   same create works on `local` and from a chat, and `aio sessions` shows the pane.
 - **Step 1c. Exit and restarts**: the exit path, the start again with `--resume <current id>` in a new tab,
   the held check before any new tab and the re-bind to a process another hand started (with its
-  notice), herdr restarts, the executor-restart cases from the journal.
+  notice), herdr restarts, the executor-restart cases from the journal. Built (as built below).
 - **Step 2. Input, and the default** (needs observe-only increment 4: `pane.ts` over herdr, `input.ts` with
   the exact-box rule, receipts, step records): pane sessions declare `input: "pane"`; the queued
   retry; `/to`. From here `pane.default` is `pane`: a create that names a machine where herdr answers
@@ -2310,6 +2310,84 @@ PL-9; observe-only §11 "As built (5)", the same code (`observe/cards.ts`, `obse
   executor's reducer. A new executor under an older host sees no `respond` in `welcome` and
   declares neither.
 
+**As built (step 1c, exit and restarts, 2026-12-05).** docs/HOSTS.md §4.21 "第 1c 步"; INVARIANTS
+PL-9, PL-7 (its executor half). It supersedes step 1a's "a pane binding is never rebuilt" and the
+step 2 and 3 notes that a pane binding is not followed after an executor restart. Differences and
+choices:
+
+- **Following the same process again.** The `launch` record carries the shell's pid start time
+  (`start`, epoch seconds, from `ps -o lstart`; 1a deferred it). At the executor's start, and on a
+  host's `resume`, every pane binding that has not ended is followed again when that pid is alive
+  with that start time (a journal from before: the pid's registry file `procStart`, `ps lstart` text
+  read as UTC) and runs the harness (a registry file whose `procStart` matches, or its command is
+  `claude`), else it is taken as gone. When that cannot be told (`ps` silent, or an old journal with
+  no registry start to compare) it is never taken for an exit: the executor's own reopen leaves it
+  (no event, not ended) for the host's `open`, where the held check decides (its own pid, with the
+  journaled start when there is one). Its pane now: by its terminal id, counted only when that pane's
+  `process-info` shows the process (a herdr restart reuses terminal ids), else by its pid (`pane
+  list`, then `pane process-info` of each pane, read only: a herdr restart with live handoff that
+  renumbered panes and terminals). Typed input, a card's keys and Stop check the pane the same way
+  first (`herdrPane.holds` with the pid: its shell or its foreground). A pane session's
+  events now carry the observe cursor (`native.obs`: restart point, count, owner key, the choiceless
+  request and the card open then), so a follow reads the transcript from there and sends nothing
+  twice; without a usable cursor it reads on from the transcript's end. The binding keeps its esid;
+  the host's `open` with `pane` of a binding followed here answers `rebound` whatever esid or model
+  name it carries, now with `hosting`, `pane` (as its last `session.bound` declared it) and
+  `paneStart: started`. Gone
+  meanwhile: what it wrote is read, then it ends as an exit does.
+- **Deliveries across a restart.** The first message is journaled as an `input` delivery (`intent`,
+  `entered`, before the launch line) and its receipt (the first turn) as its `res`, so a follow maps
+  it again; open turns with a delivery are left to the follow by `settleOrphans`, as an observe
+  binding's are. Nothing is typed or pressed again (OV-4, OV-5).
+- **The daemon restarting.** The kernel opens, at start, the lane of every session whose `place:`
+  record has a pane on an executor's machine, that has a native id and is not archived
+  (`reopenPaneSessions`), so the transcript's events reach the session without a new input. With
+  `executors.local` the local child restarts with the daemon and follows the process itself; the
+  lane's `open` (with the binding's `esid` and `resume: <id>`) is then answered `rebound`. A session
+  whose agent exited is opened too: the executor answers `pending` with no session (a `bind` with
+  `paneAgain`), so such reopens never take `maxConcurrentHarnesses` slots, and the executor's own
+  reopen at start skips it.
+- **Exit, then the next message.** After an exit the binding ends as in 1a (one notice, `closed`).
+  A later `open` with `pane` (it may carry `resume` naming the binding's own native id; another id is
+  still `pane_unsupported resume`) opens no tab and answers `paneStart: pending`; the next
+  `startTurn` runs steps 1-6 in **one** new tab with `--resume <native id>` (every other argument and
+  the environment as the first launch: model, permission mode, instructions, a resolved model's
+  settings) and its input as the initial prompt, reading the transcript from where it ended. The
+  tab's `tab`, `tab.done` and `launch` (`resume: true`) are journaled under that `startTurn`'s `cid`,
+  so a copy of the command gets its stored answer and never a second tab. At most one such tab per
+  open (PL-9): a tab create that times out fails that message (`pane_start_failed tab`), and every
+  later message of that open is `pane_start_failed` too ("asks at most once per open": run `claude
+  --resume <id>` in that tab, which the next message follows, or open the session again); a start
+  again that did not launch is closed, holding no harness slot. The count is in memory: an executor
+  restart is a new open. A start that never wrote a transcript (its launch failed) still cannot start again
+  (`input_unavailable` / `pane_start_failed`, "create a new one"). The "current id" is the binding's
+  native id (the minted uuid until `/clear` is followed, which is not built).
+- **The held check.** Before the new tab (at the `open`, and again right before the tab at the
+  `startTurn`): the observer's scan, or a `Discovery` of its own where observing is off, lists every
+  live process holding the id by its live registry file or argv (`--resume`, `--session-id`), listed
+  or hidden, with a terminal or without one (a headless `claude -p --resume`: a script, the SDK)
+  (`Discovery.heldBy`); the `open`'s check may share a scan up to 3 s old (a daemon's burst of
+  reopens runs one), the one before the tab is always new. Not seen: a process whose registry file is
+  stale or missing and whose argv names no id (a known gap, PL-7). The binding's own pid (with its
+  journaled start time when there is one): followed. Exactly one holder in a herdr pane, not under
+  agents-io: followed instead of a new tab (`hand`), with a notice ("…runs on this
+  session's conversation without agents-io's settings (model, environment); after it exits, the next
+  message starts it again in a new tab"), its declaration without `origin`, input and cards as any
+  pane binding's. Any other holder: `native_in_use` (new executor error code, `detail.nativeId`,
+  `pid`, `where`); the check could not run: `held_unknown` (new). Neither opens or launches anything.
+- **Not built in 1c:** `session.placed` with `pane: null` at an exit (the pane is shown only while the
+  binding is live, so nothing points at a stale id); `placement.hosting: "terminal"` while a
+  hand-started process is followed (it stays `pane`); following `/clear` and `/resume` in the pane;
+  the 1a design's "one more start timeout" for a `launch` record without a bound binding (a
+  restarted executor decides at once: the process runs the harness, or it is gone, or it cannot
+  tell and leaves it to the host's `open`); an executor without an observer runs `ps` once per held
+  check (shared for 3 s at an `open`).
+- Rollback: revert, the executor first. An older executor ignores the `launch` record's `start` and
+  `resume` (and a `bind` record's `paneAgain`) and answers a pane binding it does not follow as
+  before (`pane_start_failed` / `input_unavailable`, no tab); a first message's `input` records are
+  settled `executor_restarted` by it, never typed. Only the host: no lane is opened at its start (a pane session's events wait
+  in the executor's journal for its next input), nothing else changes.
+
 ## 6. Proposed invariants (PL)
 
 Added to docs/INVARIANTS.md with the increments that make them true:
@@ -2342,7 +2420,10 @@ Added to docs/INVARIANTS.md with the increments that make them true:
   `RunSpec.profile` or an isolated posture.
 - **PL-9** agents-io starts an agent in a pane only by opening a new herdr tab on the machine that
   runs it, at most once per open, for a create that asked for a pane or took that machine's pane
-  default, and only for a client that declared `session.pane` (or the CLI and chat paths); it never
+  default, and only for a client that declared `session.pane` (or the CLI and chat paths), or (step
+  1c) to start that pane session again after its agent exited, at most once per open (by the next
+  input after it), after the held check (PL-7); after an executor or daemon restart it follows the
+  same process again (pid and start time), never a second tab for it; it never
   moves, resizes, splits, focuses or closes a tab or pane, never starts a plain terminal, never gives
   herdr a command to run (no `agent.start`, no `resume_argv`), never starts a second process on a
   native id a live process holds, and sends keys only into a pane it bound (its own, or an adopted

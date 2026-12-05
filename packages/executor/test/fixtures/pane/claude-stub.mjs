@@ -3,6 +3,7 @@
 // its --session-id, then the initial prompt's turn in its transcript, as Claude Code would, and
 // stays until the test lets it go. What is typed into its pane and entered (the fake herdr's
 // `pane-<n>.typed`) becomes a turn of its transcript too: the user line, `echo: <text>`, its end.
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -12,7 +13,8 @@ if (argv[0] === '--version') {
   process.exit(0);
 }
 const flag = (f) => (argv.indexOf(f) >= 0 ? argv[argv.indexOf(f) + 1] : undefined);
-const id = flag('--session-id');
+// A start again after an exit resumes the conversation (`--resume <id>`, session-placement §5.6 step 1c): the same transcript.
+const id = flag('--session-id') ?? flag('--resume');
 const prompt = argv.includes('--') ? argv[argv.indexOf('--') + 1] : undefined;
 const dir = process.env.CLAUDE_CONFIG_DIR;
 const record = process.env.STUB_RECORD;
@@ -20,9 +22,18 @@ const env = Object.fromEntries(['ANTHROPIC_MODEL', 'E2E_SECRET', 'TERM', 'HERDR_
 appendFileSync(record, JSON.stringify({ argv, env, pid: process.pid, cwd: process.cwd() }) + '\n');
 mkdirSync(join(dir, 'sessions'), { recursive: true });
 const reg = join(dir, 'sessions', `${process.pid}.json`);
-writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'busy' }));
+// Its process's start, as Claude Code writes it (`ps lstart` text in UTC): how a restarted executor knows the registry file is this process's.
+let procStart;
+try {
+  procStart = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } }).trim();
+} catch {}
+writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'busy', procStart }));
 const folder = join(dir, 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'));
 let k = 0;
+try {
+  // Resumed: its turns go on after the ones the transcript has.
+  k = readFileSync(join(folder, `${id}.jsonl`), 'utf8').split('\n').filter((l) => l.includes('"type":"user"')).length;
+} catch {}
 /** One turn in the transcript, as Claude Code writes it for a prompt. */
 const turn = (text) => {
   k += 1;
@@ -39,7 +50,7 @@ if (prompt) turn(prompt);
 // What the fake herdr's Enter handed this pane: each a turn.
 const typed = process.env.HERDR_PANE_ID ? join(dirname(record), `pane-${process.env.HERDR_PANE_ID.split('p')[1]}.typed`) : undefined;
 let taken = 0;
-writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
+writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'idle', procStart }));
 const quit = `${record}.quit`;
 const t = setInterval(() => {
   if (typed && existsSync(typed)) {

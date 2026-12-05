@@ -278,6 +278,35 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
 
 const PRIME_WINDOW = 1024 * 1024;
 
+/**
+ * A Claude parser's cross-turn state (mode, model, whether turns end on `turn_duration`) from the
+ * transcript's lines before byte `to` (at most the last MiB), emitting nothing: a reopen from a
+ * cursor (§4.6) and a pane session's start again or re-follow (session-placement §5.6 step 1c).
+ */
+export function primeClaude(parser: ClaudeTranscriptParser, path: string, to: number): void {
+  if (to <= 0) return;
+  const from = Math.max(0, to - PRIME_WINDOW);
+  const fd = openSync(path, 'r');
+  let text: string;
+  try {
+    const buf = Buffer.allocUnsafe(to - from);
+    const got = readSync(fd, buf, 0, buf.length, from);
+    text = buf.subarray(0, got).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+  const lines = text.split('\n');
+  if (from > 0) lines.shift(); // a partial first line
+  for (const raw of lines) {
+    if (!raw || CLAUDE_SKIP_PREFIXES.some((p) => raw.startsWith(p))) continue;
+    try {
+      parser.prime(JSON.parse(raw));
+    } catch {
+      // not a whole line
+    }
+  }
+}
+
 export class ObserveSession implements HarnessSession {
   readonly events: AsyncIterable<HarnessEvent>;
   /** Settles when the session has ended (closed by the host, or the terminal agent exited); what it queued is still read. */
@@ -584,27 +613,7 @@ export class ObserveSession implements HarnessSession {
 
   /** The cross-turn parser state (mode, model, whether turns end on `turn_duration`) from the lines before `to`, emitting nothing. */
   private prime(to: number): void {
-    if (to <= 0) return;
-    const from = Math.max(0, to - PRIME_WINDOW);
-    const fd = openSync(this.path, 'r');
-    let text: string;
-    try {
-      const buf = Buffer.allocUnsafe(to - from);
-      const got = readSync(fd, buf, 0, buf.length, from);
-      text = buf.subarray(0, got).toString('utf8');
-    } finally {
-      closeSync(fd);
-    }
-    const lines = text.split('\n');
-    if (from > 0) lines.shift(); // a partial first line
-    for (const raw of lines) {
-      if (!raw || CLAUDE_SKIP_PREFIXES.some((p) => raw.startsWith(p))) continue;
-      try {
-        this.parser.prime(JSON.parse(raw));
-      } catch {
-        // not a whole line
-      }
-    }
+    primeClaude(this.parser, this.path, to);
   }
 
   private drain(): void {

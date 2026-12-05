@@ -16,7 +16,8 @@ import type { OpenBody } from './open-args.js';
  * Records (`k`): `jid`, `bind`, `gen` (a rebind), `native`, `ev`, `intent`, `res`, `turn` (a turn
  * ended here without an event: its session was closed by the host), `ack` and `rack` (hints: the
  * authoritative values come with `resume`), `sync`, `epoch`, `forget`, and a pane start's `tab`,
- * `tab.done` and `launch` (docs/design/session-placement §5.3), and pane input's steps `input`
+ * `tab.done` and `launch` (docs/design/session-placement §5.3; a start again after an exit, step
+ * 1c, journals them again under the `startTurn`'s `cid`), and pane input's steps `input`
  * (docs/design/observe-only §5.3, §5.4: `intent`, `pasted`, `entered` fsynced before their bytes;
  * `res` journaled right after the event it came with), and a pane key's `key` (observe-only §6, §5.7
  * increment 5: a card's arrow or Enter, a deny's or a stop's Escape, fsynced before the key, under
@@ -36,7 +37,12 @@ export type EventClass = 'A' | 'B';
 
 export type JournalRecord =
   | { k: 'jid'; jid: string; at: number }
-  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string }
+  /**
+   * `paneAgain` (session-placement §5.6 step 1c): a pane binding opened to start again after its
+   * terminal UI exited, with no session (its next `startTurn` opens one, and a tab): never followed
+   * at start; cleared by the next `tab` of that binding.
+   */
+  | { k: 'bind'; bid: string; esid: string; gen: number; he: number; harness: string; open: OpenBody; nativeId?: string; paneAgain?: true }
   | { k: 'gen'; bid: string; gen: number; he: number }
   | { k: 'native'; bid: string; nativeId: string }
   | { k: 'ev'; bid: string; esid: string; gen: number; x: number; cls: EventClass; e: HarnessEvent; closed?: { reason: string }; obs?: ObsRecordCursor }
@@ -57,8 +63,13 @@ export type JournalRecord =
    */
   | { k: 'tab'; bid: string; cid: string }
   | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string }
-  /** `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`). */
-  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; launchId: string }
+  /**
+   * `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`); `start` its
+   * start time (epoch seconds, step 1c: a restarted executor follows the same process again only when
+   * pid and start match); `resume` a start again after an exit (`--resume <uuid>`, step 1c), whose
+   * `cid` is the `startTurn`'s that opened its tab.
+   */
+  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; start?: number; resume?: true; launchId: string }
   /** A step of typed input into a pane (observe-only §5.3): keyed by the host turn. */
   | ({ k: 'input'; bid: string } & (InputStep | InputRes))
   /** A key into a pane (observe-only §6, §5.7), fsynced before it, under the command it answers (`r:<requestId>`, `i:<turnId>`). */
@@ -75,6 +86,12 @@ export interface PaneRecord {
   terminal?: string;
   uuid?: string;
   pid?: number;
+  /** The pid's start time (epoch seconds), journaled from step 1c on. */
+  start?: number;
+  /** A start again with `--resume <uuid>` after an exit (step 1c). */
+  resume?: true;
+  /** Its binding was opened to start again, with no session yet (`bind` with `paneAgain`, step 1c). */
+  again?: true;
 }
 
 export type EvRecord = Extract<JournalRecord, { k: 'ev' }>;
@@ -271,6 +288,11 @@ export class Journal {
         this.seenEpoch = Math.max(this.seenEpoch, rec.he);
         return;
       case 'bind': {
+        const p = this.panes.get(rec.bid);
+        if (p) {
+          if (rec.paneAgain) p.again = true;
+          else delete p.again;
+        }
         const b = this.bindings.get(rec.bid);
         if (b) {
           Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });

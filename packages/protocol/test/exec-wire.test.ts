@@ -137,7 +137,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(wire.ExecOpenValue, value)).toBe(true);
     expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'failed', error: { code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab' } } } })).toBe(true);
     expect(check(wire.ExecOpenValue, { ...value, paneStart: { state: 'gone' } })).toBe(false);
-    for (const code of ['herdr_unavailable', 'pane_unsupported', 'pane_start_failed'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
+    for (const code of ['herdr_unavailable', 'pane_unsupported', 'pane_start_failed', 'native_in_use', 'held_unknown'] as const) expect(EXEC_ERRORS[code].retryable).toBe(false);
     expect(execError('pane_start_failed', 'x', { step: 'tab', pane: 'w1:p3' })).toEqual({ code: 'pane_start_failed', message: 'x', retryable: false, detail: { step: 'tab', pane: 'w1:p3' } });
     const res = { t: 'res', cid: 'o:x', ok: false, error: execError('herdr_unavailable', 'herdr is not running', { reason: 'not_running' }) };
     expect(errors(ExecExecutorFrame, res)).toEqual([]);
