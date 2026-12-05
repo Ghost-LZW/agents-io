@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readClaudeMenu, readClaudeScreen } from '../../src/observe/screen.js';
 import { cardBody, optionOf } from '../../src/observe/cards.js';
@@ -106,5 +107,22 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     expect(readClaudeScreen(typed)).toEqual({ kind: 'idle', box: 'what can you do' });
     const empty = ['', rule, '❯\u00a0\x1b[0m', rule, footer].join('\n');
     expect(readClaudeScreen(empty)).toEqual({ kind: 'idle', box: '' });
+  });
+
+  it('a real Claude Code 2.1 Bash menu (captured from herdr, with and without colours) is a permission card: Yes once, the project rule and auto mode left to the terminal, No; the same fingerprint either way #OV-5', () => {
+    const at = (f: string) => readFileSync(new URL(`../fixtures/screens/claude-2.1-bash-menu.${f}.txt`, import.meta.url), 'utf8');
+    for (const f of ['plain', 'ansi']) {
+      expect(readClaudeScreen(at(f)).kind).toBe('dialog');
+      const m = readClaudeMenu(at(f))!;
+      expect(m).toMatchObject({ kind: 'permission', target: 'tool', header: 'Bash command', title: 'Do you want to proceed?', cursor: 1 });
+      expect(m.options.map((o) => [o.n, o.role, o.held])).toEqual([
+        [1, 'allow_once', undefined],
+        [2, 'allow_session', 'persists'],
+        [3, undefined, 'mode'],
+        [4, 'deny', undefined],
+      ]);
+      expect(m.preview).toContain('date >> when.txt');
+    }
+    expect(readClaudeMenu(at('ansi'))!.fp).toBe(readClaudeMenu(at('plain'))!.fp);
   });
 });

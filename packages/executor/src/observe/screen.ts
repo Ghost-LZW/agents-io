@@ -224,7 +224,9 @@ const SESSION_ONLY = /\bduring this session\b/i;
 /** A question's option that opens Claude Code's own text field. */
 const FREE_TEXT = /^(type something|type here|other \(type)/i;
 /** A question's option that changes Claude Code's permission mode (a plan's approval). */
-const MODE = /\b(auto-accept|accept edits|bypass permissions|dangerously|don'?t ask again)\b/i;
+const MODE = /\b(auto-accept|accept edits|bypass permissions|dangerously|don'?t ask again|auto mode)\b/i;
+/** A permission menu's other "Yes, and …" (Claude Code 2.1: "Yes, and switch to auto mode"): shown, left to the terminal. */
+const YES_AND = /^yes, and\b/i;
 const DENY = /^no\b/i;
 const FILE = /\b(make this edit|edit|create|write|overwrite)\b/i;
 
@@ -233,7 +235,8 @@ const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l
 
 /** The menu at the bottom of the screen, when there surely is one; else undefined. */
 export function readClaudeMenu(text: string): ClaudeMenu | undefined {
-  const raw = text.replace(/\r\n?/g, '\n').split('\n').map(strip).slice(-SCREEN_LINES);
+  // Escape sequences off (the pane is read with `--ansi`, `readClaudeScreen`).
+  const raw = text.replace(/\r\n?/g, '\n').split('\n').map((l) => strip(plain(l))).slice(-SCREEN_LINES);
   while (raw.length && raw[raw.length - 1] === '') raw.pop();
   const lines = raw.map(inner);
   // The last option: near the bottom.
@@ -310,10 +313,14 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
   };
   const roles = options.map((o) => roleOf(o.label));
   const count = (r: MenuRole) => roles.filter((x) => x === r).length;
-  const permission = roles.every((r) => r !== undefined) && count('allow_once') === 1 && count('allow_session') <= 1 && count('deny') === 1;
+  // Claude Code 2.1 adds other "Yes, and …" options (switch to auto mode): they keep it a permission menu, left to the terminal.
+  const other = (i: number) => roles[i] === undefined && YES_AND.test(options[i]!.label) && MODE.test(options[i]!.label);
+  const permission = roles.every((r, i) => r !== undefined || other(i)) && count('allow_once') === 1 && count('allow_session') <= 1 && count('deny') === 1;
   if (permission)
     options.forEach((o, i) => {
-      o.role = roles[i];
+      const role = roles[i];
+      if (role) o.role = role;
+      else o.held = 'mode';
       if (o.role === 'allow_session' && !SESSION_ONLY.test(o.label)) o.held = 'persists';
     });
   else

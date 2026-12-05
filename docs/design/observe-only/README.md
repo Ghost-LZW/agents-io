@@ -1301,7 +1301,12 @@ session gets the choiceless request, which a wait reports as `needs_you` (waited
    turn first). After a turn Claude Code 2.1 draws a suggested next prompt dim in the empty box
    (`❯ ESC[2mcat when.txt ESC[0m`), which plain text cannot tell from a person's typing: input read it as "someone is
    typing" and held every next message. The pane is read with `--ansi` now, and text drawn dim in the box is a
-   suggestion (an empty box); plain text there is still typing.
+   suggestion (an empty box); plain text there is still typing. The real Bash menu of Claude Code 2.1.322 (`Bash command`, a tip line,
+   the command between dashed rules, `Do you want to proceed?`, `1. Yes`, `2. Yes, and always allow access to <dir>
+   from this project`, `3. Yes, and switch to auto mode · …`, `4. No`, `Esc to cancel · Tab to amend`) is a permission
+   card: Yes once and No pressable, the project rule (kept beyond the session) and auto mode (a mode change) left to
+   the terminal. The menu reader strips escape sequences too, since the pane is read with `--ansi`; the captured
+   screens (scrubbed) are test fixtures.
 
 5. **Menus as cards and interrupt.** `observe/screen.ts`, the `respond` command on the wire and in
    `HostRuntime`/`RemoteSession`, stepwise keys, card reload by fingerprint, Esc interrupt, the
