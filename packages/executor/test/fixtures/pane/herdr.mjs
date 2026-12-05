@@ -2,9 +2,12 @@
 // State in the JSON file $FAKE_HERDR_STATE (one call per process). `tab create` starts a pane: a
 // "shell" (pane-shell.mjs) in the tab's directory with herdr's variables and what a person's rc
 // files might set; `pane run` hands it the line; `pane process-info` reports it at its prompt;
-// `pane list` gives each tab's pane with its terminal.
+// `pane list` gives each tab's pane with its terminal. For typed input: `pane read` shows a Claude
+// Code screen whose input box holds what `pane send-text` typed (bracketed-paste marks removed);
+// `pane send-keys … enter` hands the box's text to the pane's agent (a line in `pane-<n>.typed`,
+// which claude-stub.mjs reads) and empties the box. `dialog: true` on a pane shows a dialog instead.
 import { spawn } from 'node:child_process';
-import { mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -87,6 +90,40 @@ switch (verb) {
   case 'pane list':
     out({ id: '1', result: { panes: (state.panes ?? []).map((p) => ({ pane_id: p.pane, terminal_id: p.terminal })) } });
     done();
+  case 'pane read': {
+    const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
+    if (!p) done(1);
+    process.stdout.write(screen(p.box ?? '', p.dialog === true) + '\n');
+    done();
+  }
+  case 'pane send-text': {
+    const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
+    if (!p) done(1);
+    state.sent = [...(state.sent ?? []), { pane: argv[2], text: argv[3] }];
+    p.box = (p.box ?? '') + argv[3].replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '');
+    out({ id: '1', result: {} });
+    done();
+  }
+  case 'pane send-keys': {
+    const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
+    if (!p) done(1);
+    state.keys = [...(state.keys ?? []), { pane: argv[2], keys: argv.slice(3) }];
+    if (argv.slice(3).includes('enter') && p.box && !p.dialog) {
+      appendFileSync(join(dirname(file), `pane-${p.pane.split('p')[1]}.typed`), JSON.stringify(p.box) + '\n');
+      p.box = '';
+    }
+    out({ id: '1', result: {} });
+    done();
+  }
   default:
     done(2);
+}
+
+/** A Claude Code 2.1 screen as `pane read --source visible` prints it. */
+function screen(box, dialog) {
+  const rule = '─'.repeat(60);
+  const head = ['╭───────────────────────────────╮', '│ ✻ Welcome to Claude Code!     │', '╰───────────────────────────────╯', ''];
+  if (dialog) return [...head, '╭' + '─'.repeat(40) + '╮', '│ Do you want to proceed?                │', '│ ❯ 1. Yes                               │', '╰' + '─'.repeat(40) + '╯'].join('\n');
+  const lines = box.split('\n');
+  return [...head, rule, `> ${lines[0]}`, ...lines.slice(1).map((l) => `  ${l}`), rule, '  ? for shortcuts'].join('\n');
 }

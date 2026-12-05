@@ -72,6 +72,11 @@ export const ExecutorConfigSchema = Type.Object(
           herdr: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('off')])),
           /** Default `herdr` on PATH. */
           herdrPath: Type.Optional(Type.String({ minLength: 1 })),
+          /**
+           * `pane` (default): a terminal agent in a herdr pane takes typed input from the host (its
+           * owners), under the exact-box rule (observe-only §5.3); `none`: read only everywhere.
+           */
+          input: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('none')])),
         },
         { additionalProperties: false },
       ),
@@ -215,6 +220,8 @@ export interface ObserveSettings {
   claudeConfigDirs?: string[];
   herdr: 'auto' | 'off';
   herdrPath?: string;
+  /** `observe.input` (default `pane`). */
+  input: 'pane' | 'none';
 }
 
 /** Instance names starting so are the executor's own observe instances: a configured one is skipped. */
@@ -394,7 +401,7 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
     kind === 'claude-code' && (findOnPath('claude', env.PATH) !== undefined || (dirs ?? [env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude'), join(homedir(), '.config', 'claude')]).some((d) => !!d && existsSync(d)));
   const kinds = o.harnesses ?? (['claude-code'] as const).filter(installed);
   if (!kinds.length) return undefined;
-  return { kinds: [...kinds], ...(dirs ? { claudeConfigDirs: dirs } : {}), herdr: o.herdr ?? 'auto', ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}) };
+  return { kinds: [...kinds], ...(dirs ? { claudeConfigDirs: dirs } : {}), herdr: o.herdr ?? 'auto', ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}), input: o.input ?? 'pane' };
 }
 
 async function resolveInstance(

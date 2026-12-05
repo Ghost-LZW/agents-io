@@ -11,8 +11,11 @@ import type {
   RunSpec,
   SteerResult,
 } from '@agents-io/protocol';
+import type { PaneHerdr } from '../pane/herdr.js';
 import { fileKeyOf, type ObservedLocal } from './discover.js';
+import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
+import { herdrPane, type InputPane } from './pane.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
 
@@ -43,6 +46,11 @@ import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine 
  * and is sent again when it changes (a pane move). In a herdr pane, herdr's `blocked` opens a
  * choiceless request ("answer in the terminal", §6) and its end resolves it. The terminal agent's
  * exit drains the transcript, ends a still open turn `ambiguous process_exited`, and ends the session.
+ *
+ * Typed input (increment 4, §5.3): in a herdr pane herdr answered for, with `observe.input: "pane"`,
+ * the declaration says `input: "pane"` and `startTurn` types the host's input into the pane under the
+ * exact-box rule (`input.ts`): the native turn its receipt finds is the host's turn. Elsewhere read
+ * only, as before. Nothing else is ever typed (OV-3, OV-4): no key but the paste and its Enter.
  */
 
 /** The transcript cursor an observe session's event carries (`native.obs`). */
@@ -59,6 +67,19 @@ export interface ObsCursor {
 
 /** The executor-internal open option a reopen passes (the host cannot send `options`). */
 export const OBSERVE_CURSOR_OPTION = 'observeCursor';
+
+/**
+ * The executor-internal open option for typed input (observe-only §5.3, §5.4): how a step is
+ * journaled (fsynced, before its bytes) and, on a reopen, the deliveries the journal holds.
+ */
+export const INPUT_OPTION = 'paneInput';
+
+export interface InputOption {
+  step(s: InputStep): void;
+  resume?: InputState[];
+}
+
+export const isInputOption = (v: unknown): v is InputOption => !!v && typeof v === 'object' && typeof (v as InputOption).step === 'function';
 
 export const isObsCursor = (v: unknown): v is ObsCursor => {
   const c = v as ObsCursor | null;
@@ -109,6 +130,9 @@ export interface ObserveHarnessOptions {
   pace?: Partial<ObservePace>;
   /** Tests: whether a pid is still there (default: signal 0). */
   alive?: (pid: number) => boolean;
+  /** Typed input into herdr panes (`observe.input: "pane"`): the executor's herdr client. Absent: read only. */
+  herdr?: PaneHerdr;
+  inputPace?: Partial<InputPace>;
 }
 
 export class ObserveHarness implements HarnessAdapter {
@@ -128,16 +152,18 @@ export class ObserveHarness implements HarnessAdapter {
     if (id === undefined) throw coded('observe_gone', 'adopting a terminal agent needs its conversation id (resume); see the observed list');
     const raw = args.options?.[OBSERVE_CURSOR_OPTION];
     const cursor = isObsCursor(raw) ? raw : undefined;
+    const inputRaw = args.options?.[INPUT_OPTION];
+    const input = isInputOption(inputRaw) ? inputRaw : undefined;
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
-      s = new ObserveSession({ ...this.sessionOptions(), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}) });
+      s = new ObserveSession({ ...this.sessionOptions(), target: live, nativeId: id, path: live.path!, ...(cursor ? { cursor } : {}), ...(input ? { input } : {}) });
     } else {
       // A reopen: its terminal agent is not listed and bound now. While its process lives the session
       // waits for it; gone while the executor was down, what it wrote is still read, then the session ends.
       const path = cursor ? this.o.observer.discovery.findTranscript(cursor.nativeId) : undefined;
       if (!cursor || !path) throw coded('observe_gone', `no terminal agent holds conversation ${id} on this machine now (it exited, or it is not bound: aio exec observe)`);
-      s = new ObserveSession({ ...this.sessionOptions(), nativeId: cursor.nativeId, path, cursor });
+      s = new ObserveSession({ ...this.sessionOptions(), nativeId: cursor.nativeId, path, cursor, ...(input ? { input } : {}) });
     }
     this.sessions.add(s);
     this.o.observer.adopted.add(id);
@@ -159,6 +185,8 @@ export class ObserveHarness implements HarnessAdapter {
       pace: { runningMs: 250, idleMs: 1000, scanMs: 4000, ...this.o.pace },
       alive: this.o.alive ?? alive,
       ...(this.o.log ? { log: this.o.log } : {}),
+      ...(this.o.herdr ? { herdr: this.o.herdr } : {}),
+      ...(this.o.inputPace ? { inputPace: this.o.inputPace } : {}),
     };
   }
 }
@@ -173,6 +201,9 @@ interface SessionOptions {
   nativeId: string;
   path: string;
   cursor?: ObsCursor;
+  herdr?: PaneHerdr;
+  input?: InputOption;
+  inputPace?: Partial<InputPace>;
 }
 
 /** Signal 0: is the pid there (the start is checked by the next scan). */
@@ -192,19 +223,22 @@ export function whereLine(w: ObservedLocal['entry']['where'] | undefined): strin
   return [mux, w.terminal ?? ''].filter(Boolean).join(' · ') || 'its terminal';
 }
 
-/** The session's declaration (§2.5, §5.1): read only in 1b/1c; the herdr pane for a display's join. */
-export function declarationOf(target: ObservedLocal | undefined): ObserveDeclaration {
+/**
+ * The session's declaration (§2.5, §5.1): the herdr pane for a display's join; `input: "pane"` where
+ * typed input goes into that pane (increment 4), else read only.
+ */
+export function declarationOf(target: ObservedLocal | undefined, input = false): ObserveDeclaration {
   const w = target?.entry.where;
   const where = whereLine(w);
   const pane = w?.mux === 'herdr' && w.pane ? { mux: 'herdr', ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   return {
-    input: 'none',
+    input: input ? 'pane' : 'none',
     answers: 'none',
     interrupt: 'none',
     fidelity: 'transcript',
     where,
     ...(pane ? { pane } : {}),
-    note: `read only: ${where === 'its terminal' ? 'a terminal' : where}; type in its terminal`,
+    note: input ? `messages are typed into ${where} as you` : `read only: ${where === 'its terminal' ? 'a terminal' : where}; type in its terminal`,
   };
 }
 
@@ -243,6 +277,8 @@ export class ObserveSession implements HarnessSession {
   private sent = new Set<string>();
   private sentTurn: string | undefined;
   private replaying = false;
+  /** Typed input (increment 4), when this executor types into herdr panes. */
+  private readonly input: PaneInput | undefined;
 
   constructor(private readonly o: SessionOptions) {
     this.native = o.nativeId;
@@ -258,7 +294,39 @@ export class ObserveSession implements HarnessSession {
       const pid = pidOf(c.owner);
       if (!o.target && c.owner && pid !== undefined) this.awaiting = { owner: c.owner, pid };
     }
+    // With the journal port there is input state even where nothing is typed (herdr off, `observe.input: "none"`): a
+    // delivery an earlier process journaled is still looked for in the transcript and ends (never typed again).
+    const port = o.input;
+    if (port)
+      this.input = new PaneInput({
+        pane: () => this.inputPane(),
+        step: (s) => port.step(s),
+        emit: (events) => this.signal(events),
+        nativeId: () => this.native,
+        ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
+        ...(o.inputPace ? { pace: o.inputPace } : {}),
+      });
   }
+
+  /** The herdr pane typed input goes into now: the terminal agent's, while herdr answers for it. */
+  private inputPane(): InputPane | undefined {
+    const t = this.target;
+    const w = t?.entry.where;
+    if (!this.o.herdr || !t?.herdr || w?.mux !== 'herdr' || !w.pane) return undefined;
+    const server = w.server ?? 'default';
+    // One per server (it looks the server up once); the pane id is read at each use (a move gives a new one).
+    // It must still hold the terminal agent this session follows: its process, and the terminal herdr gave its pane (OV-4).
+    if (this.paneOf?.server !== server)
+      this.paneOf = {
+        server,
+        pane: herdrPane(this.o.herdr, server, () => this.target?.entry.where.pane ?? w.pane!, {
+          alive: () => this.target !== undefined && this.o.alive(this.target.pid),
+          terminal: () => this.target?.herdr?.terminal,
+        }),
+      };
+    return this.paneOf.pane;
+  }
+  private paneOf: { server: string; pane: InputPane } | undefined;
 
   nativeId(): string | undefined {
     return this.native;
@@ -271,8 +339,13 @@ export class ObserveSession implements HarnessSession {
     });
   }
 
-  async startTurn(_turnId: string, _inputs: InputRecord[], _run?: RunSpec): Promise<void> {
-    throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+  /** Typed into its herdr pane (§5.3 steps 1-4; the rest follows on its own), or refused read only. */
+  async startTurn(turnId: string, inputs: InputRecord[], _run?: RunSpec): Promise<void> {
+    if (!this.input || !this.inputPane() || this.done) throw coded('input_unavailable', `read only: ${this.declarationNow().note ?? 'type in its terminal'}`);
+    // What the transcript holds now: the receipt is looked for after it.
+    if (this.tail) this.drain();
+    await this.input.start(turnId, inputs, this.tail?.offset ?? 0);
+    this.wake?.();
   }
 
   async steer(_inputs: InputRecord[], _expectedTurnId: string): Promise<SteerResult> {
@@ -287,6 +360,7 @@ export class ObserveSession implements HarnessSession {
 
   async close(_reason: string): Promise<void> {
     this.closing = true;
+    this.input?.close();
     this.wake?.();
     this.finish();
     await this.ended;
@@ -331,6 +405,7 @@ export class ObserveSession implements HarnessSession {
       this.skipTo = undefined;
     }
     const owner = this.target?.owner ?? this.awaiting?.owner;
+    const prior = e.native as Record<string, unknown> | undefined;
     const obs: ObsCursor = {
       nativeId: this.native,
       fileKey: this.fileKey,
@@ -339,7 +414,7 @@ export class ObserveSession implements HarnessSession {
       ...(owner ? { owner } : {}),
       ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
     };
-    this.push({ ...e, native: { obs } });
+    this.push({ ...e, native: { ...(prior && typeof prior === 'object' ? prior : {}), obs } });
   }
 
   /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
@@ -348,7 +423,9 @@ export class ObserveSession implements HarnessSession {
       this.turnStart = l.offset;
       this.n = 0;
     }
-    for (const e of this.parser.line(l.value)) {
+    const parsed = this.parser.line(l.value);
+    // The receipt of typed input (§5.3 step 6): a native turn that is a host turn carries its id.
+    for (const e of this.input ? this.input.lineEvents(l.value, l.offset, parsed) : parsed) {
       if (e.body.t === 'turn.started') {
         this.turnStart = l.offset;
         this.n = 0;
@@ -380,7 +457,7 @@ export class ObserveSession implements HarnessSession {
       this.turnStart = this.tail?.offset ?? this.turnStart;
       this.n = 0;
     }
-    for (const e of events) this.out(e, { turnStart: this.turnStart, n: this.n });
+    for (const e of events) this.out(this.input ? this.input.rewrite(e) : e, { turnStart: this.turnStart, n: this.n });
   }
 
   // ---- reading ----
@@ -391,7 +468,7 @@ export class ObserveSession implements HarnessSession {
   }
 
   private declarationNow(): ObserveDeclaration {
-    return declarationOf(this.target);
+    return declarationOf(this.target, this.input !== undefined && this.inputPane() !== undefined);
   }
 
   private bound(): HarnessEvent {
@@ -482,6 +559,8 @@ export class ObserveSession implements HarnessSession {
 
   private async run(): Promise<void> {
     this.open();
+    // Deliveries an earlier process journaled without a result: their receipts are looked for in what is read again (§5.4).
+    if (this.input && this.o.input?.resume?.length) this.input.resume(this.o.input.resume);
     // A reopen's replay reads every line there is at once: past it, nothing is dropped any more.
     this.drain();
     this.skipTo = undefined;
@@ -506,6 +585,7 @@ export class ObserveSession implements HarnessSession {
           this.drain();
           this.resolveBlocked();
           this.signal(this.parser.end('process_exited'));
+          this.input?.exited(whereLine(this.target?.entry.where));
           break;
         }
         if (now.path && now.entry.nativeId && now.entry.nativeId !== this.native) {
@@ -531,9 +611,13 @@ export class ObserveSession implements HarnessSession {
         this.awaiting = undefined;
         // A pane move, or herdr answering again: the declaration changed.
         if (JSON.stringify(this.declarationNow()) !== this.declaration) this.signal([this.bound()]);
-        if (now.entry.state === 'idle') this.signal(this.parser.idle());
+        if (now.entry.state === 'idle') {
+          this.signal(this.parser.idle());
+          this.input?.idle();
+        }
         this.herdrState(now);
       }
+      if (this.input) await this.input.poll();
       await this.pause();
     }
     if (!this.closing) this.finish();
@@ -541,7 +625,7 @@ export class ObserveSession implements HarnessSession {
 
   private async pause(): Promise<void> {
     await new Promise<void>((done) => {
-      const timer = setTimeout(done, this.parser.turnOpen ? this.o.pace.runningMs : this.o.pace.idleMs);
+      const timer = setTimeout(done, this.parser.turnOpen || this.input?.busy ? this.o.pace.runningMs : this.o.pace.idleMs);
       this.wake = () => (clearTimeout(timer), done());
     });
     this.wake = undefined;

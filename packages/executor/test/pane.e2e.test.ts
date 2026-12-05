@@ -17,7 +17,9 @@ import { loader, root, tmp } from './helpers.js';
  * `aio new --on box-a --cwd <dir> --model instance:claude --pane "hi"` opens one tab there, whose
  * shell becomes the launcher and then the stub, started with the executor's session id and the
  * instance's model, in the executor's environment; the turn shows in the host's log, placement
- * reports the pane. Then each refusal code, the headless fallback, a failed start.
+ * reports the pane. Typed input from the host (step 2) goes into the pane (bracketed paste, Enter
+ * after the exact-box check) and its turn answers there. Then each refusal code, the headless
+ * fallback, a failed start.
  */
 
 const CLI = join(root, 'packages', 'daemon', 'src', 'cli.ts');
@@ -86,7 +88,16 @@ const live = async () => {
   const r = await ask(socket, { op: 'list' });
   return r.ok ? (r.value as { name: string; live: boolean }[]).find((m) => m.name === 'box-a') : undefined;
 };
-const herdr = () => JSON.parse(readFileSync(herdrState, 'utf8')) as { running: boolean; tabFail?: boolean; panes?: { pane: string; cwd: string; label: string; shellPid: number }[]; lines?: { pane: string; line: string }[]; calls?: string[][] };
+const herdr = () =>
+  JSON.parse(readFileSync(herdrState, 'utf8')) as {
+    running: boolean;
+    tabFail?: boolean;
+    panes?: { pane: string; cwd: string; label: string; shellPid: number; box?: string }[];
+    lines?: { pane: string; line: string }[];
+    sent?: { pane: string; text: string }[];
+    keys?: { pane: string; keys: string[] }[];
+    calls?: string[][];
+  };
 /** Changes the fake herdr's state under the lock its processes take (the executor polls herdr meanwhile: a write of theirs must not undo this one). */
 const setHerdr = async (patch: Record<string, unknown>) => {
   const lock = `${herdrState}.lock`;
@@ -181,7 +192,7 @@ afterAll(async () => {
 });
 
 describe('aio new --pane on another machine (session-placement §5, step 1a)', () => {
-  it('opens one new tab there running Claude Code on the executor session id and the model, in the executor environment; the turn shows in the host log, placement reports the pane; read only from here #PL-9', async () => {
+  it('opens one new tab there running Claude Code on the executor session id and the model, in the executor environment; the turn shows in the host log, placement reports the pane; input from here is typed into it #PL-9 #OV-4', async () => {
     const app = join(work, 'app');
     const r = await cli(['new', '--on', 'box-a', '--cwd', app, '--model', 'instance:claude', '--title', 'Fix the README', '--pane', '--timeout', '90s', 'hi']);
     expect(r.code, r.out + r.err + logs()).toBe(0);
@@ -198,7 +209,7 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(h.lines![0]!.line).toMatch(/^ exec '.+' 'pane-launch' '--socket' '[^']+' l_[a-z2-7]{26}$/);
     expect(h.calls!.map((c) => c.filter((a) => !a.startsWith(' exec')).slice(0, 2).join(' '))).toEqual(expect.arrayContaining(['session list', 'tab create', 'pane process-info', 'pane run']));
     for (const c of h.calls!) {
-      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|tab create|pane process-info|pane run|agent list|pane list)$/);
+      expect(c.slice(0, 2).join(' ')).toMatch(/^(session list|tab create|pane process-info|pane run|agent list|pane list|pane read|pane send-text|pane send-keys)$/);
       for (const f of ['--env', '--machine', '--remote', '--focus']) expect(c.filter((a) => !a.startsWith(' exec'))).not.toContain(f);
     }
 
@@ -219,11 +230,13 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     const evs = events(key);
     const started = evs.find((e) => e.body.t === 'turn.started')!;
     expect(evs).toContainEqual(expect.objectContaining({ turnId: started.turnId, body: expect.objectContaining({ t: 'turn.completed', status: 'completed' }) }));
-    expect(evs.find((e) => e.body.t === 'session.bound')!.body).toMatchObject({ observe: { origin: 'pane', input: 'none', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } } });
+    expect(evs.find((e) => e.body.t === 'session.bound')!.body).toMatchObject({ observe: { origin: 'pane', input: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } } });
+    // The first message was consumed: it is not sent again.
+    expect(evs.filter((e) => e.body.t === 'input.consumed')).toHaveLength(1);
     const list = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const info = list.find((x) => x.sessionKey === key)!;
     expect(info.placement).toMatchObject({ machine: 'box-a', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, nativeId: uuid, observed: false, model: 'instance:claude', modelId: 'claude-e2e-model' });
-    expect(info.caps).toMatchObject({ readOnly: true });
+    expect(info.caps).toMatchObject({ readOnly: false, input: 'limited' });
 
     // A model's key reached the harness's environment only: not the host's log, the executor's journal, herdr's argv.
     const journal = join(execBase, 'state', 'hosts');
@@ -233,10 +246,22 @@ describe('aio new --pane on another machine (session-placement §5, step 1a)', (
     expect(JSON.stringify(evs)).not.toContain(SECRET);
     expect(daemon.out() + daemon.err() + exec!.out() + exec!.err()).not.toContain(SECRET);
 
-    // Typed input from here is refused with the reason; nothing more is typed into the tab.
-    const more = await cli(['input', '--config', join(dir, 'aio.config.json'), '--session', key, 'more']);
-    expect(more.code).not.toBe(0);
-    expect(more.out + more.err).toContain('read_only: type in herdr w1:p2; input from here comes next');
+    // Typed input from here goes into the tab (the paste, then Enter) and its answer comes back here.
+    const more = await cli(['input', '--config', join(dir, 'aio.config.json'), '--session', key, '--wait', '--timeout', '60s', 'more']);
+    expect(more.code, more.out + more.err + logs()).toBe(0);
+    expect(more.out).toContain('echo: more');
+    expect(herdr().sent).toEqual([{ pane: 'w1:p2', text: '\x1b[200~more\x1b[201~' }]);
+    expect(herdr().keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    const done = events(key).filter((e) => e.body.t === 'turn.completed');
+    expect(done.at(-1)!.body).toMatchObject({ status: 'completed' });
+    expect(events(key).filter((e) => e.body.t === 'input.consumed')).toHaveLength(2);
+    // Someone typing in the tab: the message waits, nothing typed over it.
+    const p = herdr().panes!.map((x) => (x.pane === 'w1:p2' ? { ...x, box: 'their own words' } : x));
+    await setHerdr({ panes: p });
+    const blocked = await cli(['input', '--config', join(dir, 'aio.config.json'), '--session', key, 'later']);
+    expect(blocked.code, blocked.out + blocked.err).toBe(0);
+    await waitFor('the refusal', () => events(key).some((e) => e.body.t === 'turn.completed' && (e.body as { error?: { code?: string } }).error?.code === 'agent_blocked'), 30_000, logs);
+    expect(herdr().sent).toHaveLength(1);
     expect(herdr().lines).toHaveLength(1);
     expect(herdr().panes).toHaveLength(1);
   }, 150_000);

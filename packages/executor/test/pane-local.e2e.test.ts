@@ -147,7 +147,7 @@ describe('aio new --pane on this machine (session-placement §5.3, step 1b)', ()
     const list = JSON.parse((await cli(['sessions', '--json'])).out) as SessionInfo[];
     const info = list.find((x) => x.sessionKey === key)!;
     expect(info.placement).toMatchObject({ machine: 'local', self: true, hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, nativeId: uuid, harness: { instance: '@local/claude', target: 'claude' } });
-    expect(info.caps).toMatchObject({ readOnly: true });
+    expect(info.caps).toMatchObject({ readOnly: false, input: 'limited' });
     const text = (await cli(['sessions'])).out.split('\n').find((l) => l.startsWith(key))!;
     expect(text).toContain('· pane herdr w1:p2');
 

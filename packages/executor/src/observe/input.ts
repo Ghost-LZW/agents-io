@@ -1,0 +1,565 @@
+import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
+import { claudeInputLine } from './parse-claude.js';
+import type { InputPane } from './pane.js';
+import { boxHolds, isCollapsed, readClaudeScreen, SCREEN_LINES, type ClaudeScreen } from './screen.js';
+
+/*
+ * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
+ * and Claude Code), for an adopted terminal agent and for a pane-hosted session alike
+ * (docs/design/session-placement §5.6 step 2). One host-dispatched turn:
+ *
+ *   1. render: the inputs' text as typed (`/compact` works), control characters but `\n` and `\t`
+ *      removed, `ESC[201~` too; over 16 KiB: `input_too_long`; anything but text, or text starting
+ *      with `!` (Claude Code's bash mode: a shell command run without its permission prompt) or `#`
+ *      (its memory mode): `input_unavailable`, nothing typed;
+ *   2. read the screen: herdr's state must be `idle` or `done` (when it detected the agent) and the
+ *      bottom the idle input box, empty; the pane must still hold the agent this session bound
+ *      (`holds`: its process, and its terminal under that pane id); else `agent_blocked` with the
+ *      reason, nothing typed (OV-4). These reads take at most `startBudgetMs` (past it: `agent_blocked`,
+ *      nothing typed, so the paste never lands after the host's deadline), and a session closed
+ *      meanwhile types nothing;
+ *   3. journal the intent (fsync): the turn, the fingerprint (first 64 normalised characters), the
+ *      transcript offset before;
+ *   4. the bracketed paste (`ESC[200~ … ESC[201~` around it: herdr's `send-text` is literal), then
+ *      journal `pasted`; `startTurn` answers here (accepted);
+ *   5. after 300 ms (550 above 1.5 KB, 800 above 4 KB) read again: Enter only if herdr confirmed the
+ *      paste, the pane still holds the bound agent, no dialog shows and the box holds exactly our
+ *      text (or the collapsed `[Pasted text #N +M lines]`): journal `entered` (fsync), then Enter.
+ *      Else no Enter: the turn ends `failed agent_blocked` (not retried: our text may be in its box)
+ *      and says so;
+ *   6. the receipt: the first typed user line after the offset whose text starts with the
+ *      fingerprint, or for `/x` its `<command-name>/x</command-name>` line (for `/compact` also the
+ *      compaction). Found: that native turn is the host's turn (its events carry the host's turn id,
+ *      `input.consumed` names the inputs), so its answer goes to the sender;
+ *   7. not found in 8 s: read again; only while the box still holds exactly our text, no dialog
+ *      shows and the pane still holds the bound agent, a second `entered` and one more Enter, 6 s more. Still nothing: `turn.completed
+ *      ambiguous delivery_unconfirmed`; never typed again.
+ *
+ * A refusal at step 2 arms a readiness watch: the screen is read again every second for 10 s, then
+ * every 5 s (for at most 10 minutes; off the session's loop, one read at a time), and once it would take a paste the session says `session.state idle` (at most three
+ * times, 3 s apart, until the next input: one that crosses the refusal on the link is not lost), the
+ * host's signal to try the input once more.
+ *
+ * At most once (§5.4): intent, `pasted` and `entered` are journaled (fsync) before their bytes; the
+ * receipt's result rides on the event it came with (`native.input`, journaled right after it, so a
+ * restart that reads the line again finds the same receipt and the host sees nothing twice). After a
+ * restart a delivery journaled without a result is never pasted or entered again: its receipt is
+ * looked for from its offset; not found, the turn ends `ambiguous delivery_unconfirmed` (without
+ * `entered`: "our message may still be in its input box": a crash between the paste and its
+ * `pasted` record leaves only the intent, so the intent alone does not prove nothing was pasted).
+ */
+
+export const INPUT_MAX = 16 * 1024;
+const FP_CHARS = 64;
+
+export type InputResState = 'accepted' | 'unconfirmed' | 'blocked' | 'failed' | 'done';
+
+/** A step journaled before its bytes (fsync). */
+export type InputStep =
+  | { step: 'intent'; turnId: string; fp: string; offset: number; inputIds: string[]; nativeId?: string; slash?: string }
+  | { step: 'pasted'; turnId: string }
+  | { step: 'entered'; turnId: string; n: number };
+
+/** A receipt's or a delivery's result: journaled right after the event it rides on (`native.input`). */
+export interface InputRes {
+  step: 'res';
+  turnId: string;
+  state: InputResState;
+  /** The native turn that became the host's. */
+  nativeTurn?: string;
+  /** It became the host's after a slash command's record (whose `input.consumed` went out then). */
+  slash?: boolean;
+}
+
+/** What the journal knows of one delivery (restored after a restart). */
+export interface InputState {
+  turnId: string;
+  fp: string;
+  offset: number;
+  inputIds: string[];
+  nativeId?: string;
+  slash?: string;
+  step: 'intent' | 'pasted' | 'entered';
+  res?: { state: InputResState; nativeTurn?: string; slash?: boolean };
+}
+
+export interface InputPace {
+  /** Step 5's delays by size. */
+  delayMs: [small: number, mid: number, large: number];
+  receiptMs: number;
+  secondMs: number;
+  /** The readiness watch: how often, how far apart the (at most three) idle signals are, for how long. */
+  readyEveryMs: number;
+  readyRepeatMs: number;
+  readyForMs: number;
+  /** A slash command that opened no turn and printed nothing ends once the agent is idle this long after its receipt. */
+  slashIdleMs: number;
+  /** A restarted delivery's receipt window after the replay. */
+  resumeMs: number;
+  /** Steps 1-2's reads at most this long; past it nothing is typed (the host's `startTurn` deadline is 10 s, the paste up to 3 s). */
+  startBudgetMs: number;
+}
+
+export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000 };
+
+export interface PaneInputOptions {
+  /** The pane now; undefined: no way to type now. */
+  pane: () => InputPane | undefined;
+  /** Journal a step, fsynced, before its bytes. */
+  step: (s: InputStep) => void;
+  /** Events no transcript line gave (a delivery's end, the idle signal). */
+  emit: (events: HarnessEvent[]) => void;
+  /** The native conversation now (a delivery from another one is not resumed). */
+  nativeId?: () => string | undefined;
+  log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string) => void;
+  pace?: Partial<InputPace>;
+}
+
+const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+/** The idle box holds exactly our text: what it shows, or (our text looking like the dim suggestion) its raw text. */
+const holdsOurs = (sc: Extract<ClaudeScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Step 1: the inputs' text as typed. Throws `input_unavailable` (not text) or `input_too_long`. */
+export function renderInput(inputs: readonly InputRecord[], where: string): string {
+  const parts: string[] = [];
+  for (const c of inputs.flatMap((i) => i.content)) {
+    if (c.type === 'text') parts.push(c.text);
+    else if (c.type === 'quote') parts.push(`> ${c.text.split('\n').join('\n> ')}`);
+    else throw coded('input_unavailable', `only text is typed into ${where} (this message has ${c.type === 'image' ? 'an image' : c.type === 'audio' ? 'an audio file' : c.type === 'event' ? 'an event' : `a ${c.type}`}); nothing was typed: send it as text`);
+  }
+  const text = sanitize(parts.join('\n\n')).trim();
+  if (!text) throw coded('input_unavailable', `the message has no text to type into ${where}; nothing was typed`);
+  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode.
+  if (text.startsWith('!')) throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (Claude Code's bash mode); nothing was typed: start it with another character`);
+  if (text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
+  if (Buffer.byteLength(text) > INPUT_MAX) throw coded('input_too_long', `the message is longer than ${INPUT_MAX / 1024} KiB; nothing was typed into ${where}: send a shorter one`);
+  return text;
+}
+
+/** Control characters except `\n` and `\t` removed, and every bracketed-paste end mark (a paste never ends early). */
+export function sanitize(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replaceAll('\x1b[201~', '').replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g, '');
+}
+
+/** The first 64 characters, whitespace collapsed. */
+export function fingerprint(s: string): string {
+  return s.replace(/\s+/g, ' ').trim().slice(0, FP_CHARS);
+}
+
+/** `/x` of an input that is a slash command. */
+export function slashOf(text: string): string | undefined {
+  const m = /^(\/[A-Za-z0-9][\w:.-]*)(\s|$)/.exec(text);
+  return m?.[1];
+}
+
+/** Step 5's delay. */
+export function delayFor(text: string, pace: Pick<InputPace, 'delayMs'> = INPUT_PACE): number {
+  const n = Buffer.byteLength(text);
+  return n > 4096 ? pace.delayMs[2] : n > 1536 ? pace.delayMs[1] : pace.delayMs[0];
+}
+
+interface Delivery {
+  turnId: string;
+  inputIds: string[];
+  /** Absent for a delivery an earlier process journaled (its text is not kept). */
+  text?: string;
+  fp: string;
+  slash?: string;
+  offset: number;
+  found: boolean;
+  done: boolean;
+  wake?: () => void;
+}
+
+interface Mapped {
+  host: string;
+  inputIds: string[];
+  /** `input.consumed` went out after its `turn.started`. */
+  consumed: boolean;
+}
+
+const ev = (body: HarnessEvent['body'], turnId?: string, extra: Partial<HarnessEvent> = {}): HarnessEvent =>
+  ({ ts: Date.now(), ...(turnId !== undefined ? { turnId } : {}), level: 'primary', audience: body.t === 'text.snapshot' ? 'answer' : 'status', durability: 'durable', ...extra, body }) as HarnessEvent;
+
+const withRes = (e: HarnessEvent, res: InputRes): HarnessEvent => ({ ...e, native: { ...((e.native as Record<string, unknown> | undefined) ?? {}), input: res } });
+
+export class PaneInput {
+  private readonly pace: InputPace;
+  private delivery: Delivery | undefined;
+  /** Native turn → the host turn it is. */
+  private readonly map = new Map<string, Mapped>();
+  /** A slash command's receipt was seen: the next turn the terminal opens is its, or its output ends it. */
+  private awaitTurn: { host: string; inputIds: string[]; since: number } | undefined;
+  /** The pane session's first message (its initial prompt): the first turn the transcript opens. */
+  private first: { host: string; inputIds: string[] } | undefined;
+  /** Our text left in the box (no Enter): its fingerprint, so a later refusal says so. */
+  private staleFp: string | undefined;
+  /** The readiness watch after a refusal. */
+  private ready: { since: number; until: number; next: number; last: number; said: number } | undefined;
+  /** The readiness watch's read in flight (one at a time, off the session's loop). */
+  private polling = false;
+  private closed = false;
+
+  constructor(private readonly o: PaneInputOptions) {
+    this.pace = { ...INPUT_PACE, ...o.pace };
+  }
+
+  /** A delivery is in flight (the session reads its transcript at its running pace then). */
+  get busy(): boolean {
+    return (this.delivery !== undefined && !this.delivery.done) || this.awaitTurn !== undefined;
+  }
+
+  /** The host turn a native turn became, if it did. */
+  hostOf(nativeTurn: string | undefined): string | undefined {
+    return nativeTurn !== undefined ? this.map.get(nativeTurn)?.host : undefined;
+  }
+
+  /** The pane session's first message: the first turn the transcript opens is `host`. */
+  expectFirst(host: string, inputIds: string[]): void {
+    this.first = { host, inputIds };
+  }
+
+  /**
+   * After a restart (§5.4): what the journal holds of deliveries whose host turn is open. A receipt
+   * found keeps mapping its native turn; one without a result is looked for again (never typed again).
+   */
+  resume(states: readonly InputState[]): void {
+    for (const s of states) {
+      if (s.nativeId !== undefined && this.o.nativeId?.() !== undefined && s.nativeId !== this.o.nativeId()) {
+        // Typed into another conversation of this terminal (a `/clear` followed before the restart): its receipt is not in this
+        // transcript. Its turn ends here (never typed again); left open, the binding would answer `busy` for good.
+        if (s.res === undefined) this.endResumed(s, `the executor restarted while typing into ${this.o.pane()?.where() ?? 'its terminal'}, which holds another conversation now; it is not typed again`);
+        continue;
+      }
+      if (s.res?.state === 'accepted') {
+        if (s.res.nativeTurn !== undefined) this.map.set(s.res.nativeTurn, { host: s.turnId, inputIds: s.inputIds, consumed: s.res.slash === true });
+        else if (s.slash !== undefined) this.awaitTurn = { host: s.turnId, inputIds: s.inputIds, since: Date.now() };
+        continue;
+      }
+      if (s.res) continue;
+      // `intent` too: a crash between the paste and its `pasted` record leaves only the intent.
+      if (s.step !== 'entered') this.staleFp = s.fp;
+      const d: Delivery = { turnId: s.turnId, inputIds: s.inputIds, fp: s.fp, ...(s.slash !== undefined ? { slash: s.slash } : {}), offset: s.offset, found: false, done: false };
+      this.delivery = d;
+      void this.resumed(d, s.step).catch((e: unknown) => this.o.log?.('error', `input ${s.turnId}: ${e instanceof Error ? e.message : String(e)}`));
+    }
+  }
+
+  /** Steps 1-4 for one host turn: resolves once pasted (accepted); throws the refusal. `offset`: the transcript read so far. */
+  async start(turnId: string, inputs: readonly InputRecord[], offset: number): Promise<void> {
+    const began = Date.now();
+    const pane = this.o.pane();
+    if (!pane || this.closed) throw coded('input_unavailable', 'no way to type into this terminal now');
+    if (this.delivery && !this.delivery.done) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
+    const text = renderInput(inputs, pane.where());
+    const why = (await this.blockedWhy(pane)) ?? ((await pane.holds()) ? undefined : 'it no longer holds the agent this session follows');
+    if (why) {
+      this.armReady();
+      throw coded('agent_blocked', `${pane.where()}: ${why}`);
+    }
+    // The host's deadline, a close or a stop may have come while herdr answered: then nothing is typed (finding: a late paste).
+    const late = () => {
+      if (this.closed) throw coded('input_unavailable', `the session closed before the message was typed into ${pane.where()}; nothing was typed`);
+      if (Date.now() - began > this.pace.startBudgetMs) {
+        this.armReady();
+        throw coded('agent_blocked', `${pane.where()}: herdr answered too slowly to type in time; nothing was typed`);
+      }
+    };
+    late();
+    const fp = fingerprint(text);
+    const slash = slashOf(text);
+    const inputIds = inputs.map((i) => i.inputId);
+    const nativeId = this.o.nativeId?.();
+    // Step 3: on disk before any byte reaches the pane (OV-4).
+    this.o.step({ step: 'intent', turnId, fp, offset, inputIds, ...(nativeId !== undefined ? { nativeId } : {}), ...(slash !== undefined ? { slash } : {}) });
+    late();
+    const d: Delivery = { turnId, inputIds, text, fp, ...(slash !== undefined ? { slash } : {}), offset, found: false, done: false };
+    this.delivery = d;
+    this.ready = undefined;
+    this.staleFp = undefined;
+    const ok = await pane.paste(text);
+    try {
+      this.o.step({ step: 'pasted', turnId });
+    } catch (e) {
+      // The bytes went out: the turn is refused, and the next input's refusal names our text in the box.
+      d.done = true;
+      this.staleFp = fp;
+      throw coded('input_unavailable', `${e instanceof Error ? e.message : String(e)}: our message may be in the input box of ${pane.where()}, not sent: press Enter there or clear it`);
+    }
+    void this.deliver(d, pane, ok).catch((e: unknown) => {
+      this.o.log?.('error', `input ${turnId}: ${e instanceof Error ? e.stack : String(e)}`);
+      if (!d.done && !d.found) this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', `typed into ${pane.where()}; its delivery could not be followed (${e instanceof Error ? e.message : String(e)})`);
+    });
+  }
+
+  /** Why the pane would not take a paste now (§5.3 step 2), or undefined. */
+  private async blockedWhy(pane: InputPane): Promise<string | undefined> {
+    const st = await pane.status();
+    if (st !== undefined && st !== 'idle' && st !== 'done') return st === 'working' ? 'it is working' : st === 'blocked' ? 'it is asking a question in its terminal' : 'herdr does not know its state';
+    const raw = await pane.read(SCREEN_LINES);
+    if (raw === undefined) return 'herdr did not show its screen';
+    const sc = readClaudeScreen(raw);
+    if (sc.kind === 'dialog') return 'it is asking a question in its terminal';
+    if (sc.kind === 'working') return 'it is working';
+    if (sc.kind === 'unknown') return 'its screen does not show the input prompt';
+    if (sc.box !== '') return this.staleFp !== undefined && (isCollapsed(sc.box) || fingerprint(sc.box).startsWith(this.staleFp.slice(0, 16))) ? 'our earlier message is still in its input box; press Enter there or clear it' : 'someone is typing in the terminal';
+    return undefined;
+  }
+
+  /** Steps 5 and 7 (the receipt, step 6, comes from `lineEvents`). */
+  private async deliver(d: Delivery, pane: InputPane, pasted: boolean): Promise<void> {
+    const text = d.text!;
+    await sleep(delayFor(text, this.pace));
+    if (d.found || d.done || this.closed) return;
+    const raw = await pane.read(SCREEN_LINES);
+    if (d.found || d.done || this.closed) return;
+    const sc = raw !== undefined ? readClaudeScreen(raw) : ({ kind: 'unknown' } as const);
+    if (!pasted) {
+      // herdr did not confirm it (a timeout may still land it later): never an Enter on a paste we cannot vouch for.
+      this.staleFp = d.fp;
+      return this.settle(d, 'blocked', 'failed', 'agent_blocked', `herdr did not confirm the paste into ${pane.where()}; not sent: if our text shows in its input box, press Enter there or clear it`);
+    }
+    if (sc.kind !== 'idle' || !holdsOurs(sc, text)) {
+      this.staleFp = d.fp;
+      const why = sc.kind === 'dialog' ? 'a question showed in its terminal' : sc.kind === 'working' ? 'it started working' : sc.kind === 'unknown' ? 'its screen changed' : 'its input box holds more than our message (someone typing)';
+      return this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: ${why}; our text is in its input box: press Enter there or clear it`);
+    }
+    if (!(await this.enter(d, pane, 1))) return;
+    if (await this.waitFound(d, this.pace.receiptMs)) return;
+    // Step 7: one more Enter only while exactly our text is in the box and no dialog shows.
+    const again = await pane.read(SCREEN_LINES);
+    if (d.found || d.done || this.closed) return;
+    const sc2 = again !== undefined ? readClaudeScreen(again) : undefined;
+    if (sc2?.kind === 'idle' && holdsOurs(sc2, text)) {
+      if (!(await this.enter(d, pane, 2))) return;
+      if (await this.waitFound(d, this.pace.secondMs)) return;
+    }
+    if (d.found || d.done || this.closed) return;
+    this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', `typed into ${pane.where()}; its transcript never showed it`);
+  }
+
+  /**
+   * One Enter (§5.3 steps 5 and 7): only while the pane still holds the bound agent (a pane id now
+   * someone else's, or another agent in it, gets nothing), journaled (fsync) before it. False: the
+   * delivery ended here (not sent, our text in the box) or meanwhile.
+   */
+  private async enter(d: Delivery, pane: InputPane, n: number): Promise<boolean> {
+    const holds = await pane.holds();
+    if (d.found || d.done || this.closed) return false;
+    if (!holds) {
+      this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent: the pane no longer holds the agent this session follows`);
+      return false;
+    }
+    try {
+      this.o.step({ step: 'entered', turnId: d.turnId, n });
+    } catch (e) {
+      this.staleFp = d.fp;
+      this.settle(d, 'blocked', 'failed', 'agent_blocked', `our message was pasted into ${pane.where()} but not sent (${e instanceof Error ? e.message : String(e)}); our text is in its input box: press Enter there or clear it`);
+      return false;
+    }
+    await pane.enter();
+    return true;
+  }
+
+  /** A delivery an earlier process journaled without a result: only its receipt is looked for. */
+  private async resumed(d: Delivery, step: InputState['step']): Promise<void> {
+    if (await this.waitFound(d, this.pace.resumeMs)) return;
+    if (d.found || d.done || this.closed) return;
+    const where = this.o.pane()?.where() ?? 'its terminal';
+    const message =
+      step === 'pasted'
+        ? `the executor restarted while typing into ${where}; our earlier message is still in its input box: press Enter there or clear it`
+        : step === 'intent'
+          ? `the executor restarted while typing into ${where}; its transcript does not show the message, which may be in its input box (press Enter there or clear it); it is not typed again`
+          : `the executor restarted while typing into ${where}; its transcript does not show the message; it is not typed again`;
+    this.settle(d, 'unconfirmed', 'ambiguous', 'delivery_unconfirmed', message);
+  }
+
+  /** A journaled delivery this session cannot follow: its host turn ends now, never typed again. */
+  private endResumed(s: InputState, message: string): void {
+    const end = ev({ t: 'turn.completed', turnId: s.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message } }, s.turnId);
+    this.o.emit([withRes(end, { step: 'res', turnId: s.turnId, state: 'unconfirmed' })]);
+  }
+
+  private waitFound(d: Delivery, ms: number): Promise<boolean> {
+    if (d.found) return Promise.resolve(true);
+    return new Promise((done) => {
+      const timer = setTimeout(() => {
+        d.wake = undefined;
+        done(d.found);
+      }, ms);
+      d.wake = () => {
+        clearTimeout(timer);
+        d.wake = undefined;
+        done(d.found);
+      };
+    });
+  }
+
+  /** The delivery ends without a receipt: the host turn ends here, its result journaled with it. */
+  private settle(d: Delivery, state: InputResState, status: 'failed' | 'ambiguous', code: string, message: string): void {
+    if (d.done) return;
+    d.done = true;
+    d.wake?.();
+    const end = ev({ t: 'turn.completed', turnId: d.turnId, status, error: { code, retryable: false, message } }, d.turnId);
+    this.o.emit([withRes(end, { step: 'res', turnId: d.turnId, state })]);
+  }
+
+  /**
+   * One transcript line's parsed events, with the receipt applied (§5.3 step 6): a native turn that
+   * is a host turn carries the host's id (`turn.started` `initiator: "host"` and `nativeTurnId`),
+   * followed by `input.consumed`; a slash command's record, its output or its compaction end the
+   * host turn. Deterministic for the same line and the same journaled state, so a reopen that reads
+   * the line again gives the same events (OV-6). `offset`: the line's byte offset.
+   */
+  lineEvents(value: unknown, offset: number, parsed: HarnessEvent[]): HarnessEvent[] {
+    const d = this.delivery;
+    const watching = d !== undefined && !d.done && !d.found && offset >= d.offset;
+    const il = watching || this.awaitTurn ? claudeInputLine(value) : undefined;
+    const out: HarnessEvent[] = [];
+    let res: InputRes | undefined;
+    let after: HarnessEvent[] = [];
+    if (watching && il) {
+      const hit = d.slash !== undefined ? (il.k === 'command' && il.name === d.slash) || (d.slash === '/compact' && il.k === 'compact') : (il.k === 'prompt' || il.k === 'queued') && fingerprint(il.text).startsWith(d.fp);
+      if (hit) {
+        d.found = true;
+        d.wake?.();
+        const opened = parsed.find((e) => e.body.t === 'turn.started');
+        if (d.slash !== undefined) {
+          // A command: consumed now; the turn it opens, its output or its compaction is the rest of the host turn.
+          this.awaitTurn = { host: d.turnId, inputIds: d.inputIds, since: Date.now() };
+          out.push(withRes(ev({ t: 'input.consumed', inputIds: d.inputIds, turnId: d.turnId }, d.turnId), { step: 'res', turnId: d.turnId, state: 'accepted' }));
+        } else if (il.k === 'prompt' && opened && opened.body.t === 'turn.started') {
+          this.map.set(opened.body.turnId, { host: d.turnId, inputIds: d.inputIds, consumed: false });
+          res = { step: 'res', turnId: d.turnId, state: 'accepted', nativeTurn: opened.body.turnId };
+        } else {
+          // Taken into a turn already running in the terminal (`queued_command`, the edge of §5.3): the host turn ends here.
+          const running = parsed.find((e) => e.turnId !== undefined)?.turnId;
+          const r: InputRes = { step: 'res', turnId: d.turnId, state: 'done' };
+          after = [
+            ev({ t: 'input.consumed', inputIds: d.inputIds, turnId: d.turnId }, d.turnId),
+            ev({ t: 'notice', code: 'other', message: `taken into turn ${running ?? 'already running'} in the terminal; its answer is there` }, d.turnId),
+            withRes(ev({ t: 'turn.completed', turnId: d.turnId, status: 'completed' }, d.turnId), r),
+          ];
+        }
+        d.done = true;
+      }
+    }
+    for (const e of parsed) {
+      const b = e.body;
+      if (b.t === 'turn.started' && !this.map.has(b.turnId)) {
+        if (this.first) {
+          this.map.set(b.turnId, { host: this.first.host, inputIds: this.first.inputIds, consumed: false });
+          this.first = undefined;
+        } else if (this.awaitTurn) {
+          this.map.set(b.turnId, { host: this.awaitTurn.host, inputIds: this.awaitTurn.inputIds, consumed: true });
+          res = { step: 'res', turnId: this.awaitTurn.host, state: 'accepted', nativeTurn: b.turnId, slash: true };
+          this.awaitTurn = undefined;
+        }
+      }
+      const mapped = this.rewrite(e);
+      out.push(mapped);
+      if (b.t === 'turn.started') {
+        const m = this.map.get(b.turnId);
+        if (m && !m.consumed) {
+          m.consumed = true;
+          out.push(ev({ t: 'input.consumed', inputIds: m.inputIds, turnId: m.host }, m.host));
+        }
+      }
+    }
+    // A slash command's own end: its output, or the compaction it asked for.
+    if (this.awaitTurn && il && (il.k === 'stdout' || il.k === 'compact') && !out.some((e) => e.body.t === 'turn.started')) {
+      const a = this.awaitTurn;
+      this.awaitTurn = undefined;
+      for (let i = 0; i < out.length; i += 1) if (out[i]!.turnId === undefined && out[i]!.body.t !== 'input.consumed') out[i] = { ...out[i]!, turnId: a.host };
+      if (il.k === 'stdout' && il.text) out.push(ev({ t: 'text.snapshot', text: il.text, final: true }, a.host));
+      out.push(withRes(ev({ t: 'turn.completed', turnId: a.host, status: 'completed' }, a.host), { step: 'res', turnId: a.host, state: 'done' }));
+    }
+    out.push(...after);
+    if (res) {
+      // The receipt's result rides on the last event of its line: journaled right after it.
+      const i = out.length - 1;
+      if (i >= 0) out[i] = withRes(out[i]!, res);
+    }
+    return out;
+  }
+
+  /** An event with the host's turn id where its native turn is a host turn. */
+  rewrite(e: HarnessEvent): HarnessEvent {
+    const b = e.body as { t: string; turnId?: string };
+    const native = e.turnId ?? b.turnId;
+    const m = native !== undefined ? this.map.get(native) : undefined;
+    if (!m) return e;
+    const body = { ...e.body } as Record<string, unknown>;
+    if (body.turnId === native) body.turnId = m.host;
+    if (body.t === 'turn.started') {
+      body.initiator = 'host';
+      body.nativeTurnId = native!.startsWith('o:') ? native!.slice(2) : native;
+    }
+    return { ...e, ...(e.turnId !== undefined ? { turnId: m.host } : {}), body: body as HarnessEvent['body'] };
+  }
+
+  /** The agent says it is idle (its registry, or herdr): a slash command that opened no turn and printed nothing ends. */
+  idle(): void {
+    const a = this.awaitTurn;
+    if (!a || Date.now() - a.since < this.pace.slashIdleMs) return;
+    this.awaitTurn = undefined;
+    this.o.emit([withRes(ev({ t: 'turn.completed', turnId: a.host, status: 'completed' }, a.host), { step: 'res', turnId: a.host, state: 'done' })]);
+  }
+
+  /** The agent exited: a delivery without its receipt, and a command still open, end here. */
+  exited(where: string): void {
+    const d = this.delivery;
+    if (d && !d.done && !d.found) this.settle(d, 'unconfirmed', 'ambiguous', 'process_exited', `the agent in ${where} exited before its transcript showed the message`);
+    const a = this.awaitTurn;
+    this.awaitTurn = undefined;
+    if (a) this.o.emit([withRes(ev({ t: 'turn.completed', turnId: a.host, status: 'completed' }, a.host), { step: 'res', turnId: a.host, state: 'done' })]);
+    this.close();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.ready = undefined;
+    this.delivery?.wake?.();
+  }
+
+  /** Watch for the pane to take a paste again (after a refusal): `poll` says `session.state idle` then. */
+  armReady(): void {
+    const now = Date.now();
+    this.ready = { since: now, until: now + this.pace.readyForMs, next: now + this.pace.readyEveryMs, last: 0, said: 0 };
+  }
+
+  /**
+   * The readiness watch (call it from the session's loop; it never waits there: the read runs on
+   * its own, one at a time): `session.state idle` once a paste would be taken. Every `readyEveryMs`
+   * for the first ten of them, then five times as far apart (two herdr calls a read).
+   */
+  poll(): Promise<void> {
+    const r = this.ready;
+    const now = Date.now();
+    if (!r || now < r.next || this.closed || this.polling) return Promise.resolve();
+    if (now > r.until) {
+      this.ready = undefined;
+      return Promise.resolve();
+    }
+    const every = this.pace.readyEveryMs;
+    r.next = now + (now - r.since < 10 * every ? every : 5 * every);
+    const pane = this.o.pane();
+    if (!pane || (this.delivery && !this.delivery.done)) return Promise.resolve();
+    this.polling = true;
+    void this.blockedWhy(pane)
+      .then((why) => {
+        if (why !== undefined || this.closed || this.ready !== r || now - r.last < this.pace.readyRepeatMs) return;
+        r.last = now;
+        r.said += 1;
+        if (r.said >= 3) this.ready = undefined;
+        this.o.emit([ev({ t: 'session.state', state: 'idle' }, undefined, { level: 'debug' })]);
+      })
+      .catch((e: unknown) => this.o.log?.('debug', `readiness: ${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => (this.polling = false));
+    return Promise.resolve();
+  }
+}

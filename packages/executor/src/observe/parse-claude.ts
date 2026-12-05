@@ -83,6 +83,44 @@ function classifyUser(v: Line): UserKind {
   return { k: 'open', initiator: 'foreign', title: promptTitle(text, images) };
 }
 
+/** What a line says that typed input may have become (observe-only §5.3 step 6, the receipt). */
+export type ClaudeInputLine =
+  /** A prompt typed in the terminal (or queued behind a running turn and started as its own). */
+  | { k: 'prompt'; text: string }
+  /** A slash command's record (`<command-name>/x</command-name>`): noise to the parser, a receipt here. */
+  | { k: 'command'; name: string }
+  /** A local command's output (`<local-command-stdout>`). */
+  | { k: 'stdout'; text: string }
+  /** A prompt typed while a turn ran, taken into that turn (`queued_command`). */
+  | { k: 'queued'; text: string }
+  /** A compaction's boundary (`/compact`). */
+  | { k: 'compact' };
+
+const COMMAND_NAME = /<command-name>\s*(\/[^<\s]+)\s*<\/command-name>/;
+const LOCAL_STDOUT = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/;
+
+/** A main-thread line as the receipt of typed input reads it; undefined for anything else. */
+export function claudeInputLine(value: unknown): ClaudeInputLine | undefined {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object' || v.isSidechain === true) return undefined;
+  if (v.type === 'system' && v.subtype === 'compact_boundary') return { k: 'compact' };
+  if (v.type === 'attachment') {
+    const a = v.attachment as Line | undefined;
+    if (a?.type !== 'queued_command' || a.isMeta === true) return undefined;
+    const text = textOf(a.prompt).text;
+    return text !== undefined ? { k: 'queued', text: unwrap(text) } : undefined;
+  }
+  if (v.type !== 'user') return undefined;
+  const u = classifyUser(v);
+  const { text } = textOf(v.message?.content);
+  if (u.k === 'open') return u.initiator === 'foreign' && text !== undefined ? { k: 'prompt', text: unwrap(text) } : undefined;
+  if (u.k !== 'none' || text === undefined) return undefined;
+  const cmd = COMMAND_NAME.exec(text);
+  if (cmd) return { k: 'command', name: cmd[1]! };
+  const out = LOCAL_STDOUT.exec(text);
+  return out ? { k: 'stdout', text: out[1]!.trim() } : undefined;
+}
+
 /** A line that starts a turn (for `findOpening`): a typed, queued or background prompt. */
 export function claudeOpensTurn(value: unknown): boolean {
   const v = value as Line | null;

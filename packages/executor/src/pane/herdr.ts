@@ -9,7 +9,10 @@ import type { HerdrStatus } from '../observe/herdr.js';
  * timeout does not prove that nothing opened), the new pane's shell (`pane process-info`), the one
  * launch line into that pane (`pane run`), herdr's state of the agent there (`agent list`), and
  * where that pane is now (`pane list`, by its terminal id: a pane moved to another workspace gets a
- * new pane id, step 1b).
+ * new pane id, step 1b). For pane input (observe-only §5.3, increment 4; session-placement §5.6 step
+ * 2) also a pane's screen (`pane read --source visible`), the paste (`pane send-text`: literal text,
+ * the caller wraps it in bracketed-paste marks) and Enter (`pane send-keys <pane> enter`: the only
+ * key, OV-10), into a pane the executor bound (its own tab's, or an adopted terminal agent's).
  *
  * Every argv passes `allowed`: a closed list of verbs, never `--env`, `--machine`, `--remote` or
  * `--focus`, so no tab or pane is ever moved, resized, split, focused or closed, and herdr is never
@@ -37,7 +40,11 @@ export const execPaneHerdr: PaneHerdrExec = (path, args, timeoutMs) =>
   });
 
 /** The verbs (first two words after an optional `--session <name>`) this client may run. */
-const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list']);
+const VERBS = new Set(['session list', 'tab create', 'pane process-info', 'pane run', 'agent list', 'pane list', 'pane read', 'pane send-text', 'pane send-keys']);
+/** Verbs whose last argument is text herdr types (the launch line, a paste): only the flags before it are checked. */
+const TEXT_VERBS = new Set(['pane run', 'pane send-text']);
+/** The keys `pane send-keys` may send: Enter only (no raw keystroke passthrough, OV-10; Esc and arrows come with cards and interrupt). */
+export const PANE_KEYS: ReadonlySet<string> = new Set(['enter']);
 /** Flags it never passes, whatever the verb. */
 const NEVER = new Set(['--env', '--machine', '--remote', '--focus']);
 
@@ -46,10 +53,14 @@ export function allowed(argv: readonly string[]): void {
   const rest = argv[0] === '--session' ? argv.slice(2) : argv;
   const verb = rest.slice(0, 2).join(' ');
   if (!VERBS.has(verb)) throw new Error(`herdr: ${verb} is never run by agents-io`);
-  // The launch line is one argument (the command herdr types); only flags around it are checked.
-  const flags = verb === 'pane run' ? rest.slice(0, 3) : rest;
+  // The launch line and a paste are one argument each (text herdr types); only flags around them are checked.
+  const flags = TEXT_VERBS.has(verb) ? rest.slice(0, 3) : rest;
   const bad = flags.find((a) => NEVER.has(a) || NEVER.has(a.split('=')[0]!));
   if (bad) throw new Error(`herdr: ${bad} is never used`);
+  if (verb === 'pane send-keys') {
+    const key = rest.slice(3).find((k) => !PANE_KEYS.has(k));
+    if (key !== undefined || rest.length < 4) throw new Error(`herdr: send-keys ${key ?? '(none)'} is never sent`);
+  }
 }
 
 type Json = Record<string, unknown>;
@@ -93,8 +104,10 @@ export interface PaneHerdrOptions {
   /** `observe.herdrPath` (default `herdr` on PATH). */
   path?: string;
   exec?: PaneHerdrExec;
-  /** A read (`session list`, `pane process-info`, `agent list`): default 2 s. */
+  /** A read (`session list`, `pane process-info`, `agent list`, `pane read`): default 2 s. */
   readMs?: number;
+  /** `pane send-text` and `pane send-keys`: default 3 s. */
+  sendMs?: number;
   /** `tab create`: default 10 s, outside the observe scan's budget. */
   tabMs?: number;
   /** `pane run`: default 5 s. */
@@ -107,6 +120,7 @@ export class PaneHerdr {
   private readonly readMs: number;
   private readonly tabMs: number;
   private readonly runMs: number;
+  private readonly sendMs: number;
   /** Every argv this client ran (the #PL-9 test reads it). */
   readonly calls: string[][] = [];
 
@@ -116,6 +130,7 @@ export class PaneHerdr {
     this.readMs = o.readMs ?? 2000;
     this.tabMs = o.tabMs ?? 10_000;
     this.runMs = o.runMs ?? 5000;
+    this.sendMs = o.sendMs ?? 3000;
   }
 
   private run(server: PaneServer | undefined, args: string[], ms: number): Promise<PaneHerdrResult> {
@@ -202,6 +217,31 @@ export class PaneHerdr {
     const v = resultOf(r.stdout);
     const panes = Array.isArray(v?.panes) ? (v!.panes as Json[]) : [];
     return str(panes.find((p) => str(p?.terminal_id) === terminal)?.pane_id);
+  }
+
+  /**
+   * The pane's screen as it shows now (`pane read --source visible`, plain text), its last `lines`
+   * lines; undefined when herdr did not answer. herdr prints the text, or (an older or newer CLI)
+   * its API envelope `{type: "pane_read", read: {text}}`: both are read.
+   */
+  async read(server: PaneServer, pane: string, lines = 40): Promise<string | undefined> {
+    const r = await this.run(server, ['pane', 'read', pane, '--source', 'visible', '--lines', String(lines)], this.readMs);
+    if (!r.ok) return undefined;
+    const v = resultOf(r.stdout);
+    const read = (v?.read && typeof v.read === 'object' ? v.read : v) as Json | undefined;
+    const text = typeof read?.text === 'string' ? read.text : v ? undefined : r.stdout;
+    if (text === undefined) return undefined;
+    return text.replace(/\r\n?/g, '\n').split('\n').slice(-lines).join('\n');
+  }
+
+  /** Literal text into the pane (`pane send-text`): herdr types it as it is. */
+  async sendText(server: PaneServer, pane: string, text: string): Promise<boolean> {
+    return (await this.run(server, ['pane', 'send-text', pane, text], this.sendMs)).ok;
+  }
+
+  /** Keys into the pane (`pane send-keys`): only those `PANE_KEYS` lists. */
+  async sendKeys(server: PaneServer, pane: string, keys: readonly string[]): Promise<boolean> {
+    return (await this.run(server, ['pane', 'send-keys', pane, ...keys], this.sendMs)).ok;
   }
 
   /** herdr's state of the agent it detected in `pane` (`agent list`), when it detected one. */

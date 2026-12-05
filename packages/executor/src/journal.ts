@@ -2,6 +2,7 @@ import { closeSync, fsyncSync, ftruncateSync, openSync, readdirSync, readFileSyn
 import { join } from 'node:path';
 import { ensurePrivateDir, type ExecError, type ExecTurnState, type HarnessEvent } from '@agents-io/protocol';
 import { randomId } from './ids.js';
+import type { InputRes, InputState, InputStep } from './observe/input.js';
 import type { OpenBody } from './open-args.js';
 
 /*
@@ -15,7 +16,9 @@ import type { OpenBody } from './open-args.js';
  * Records (`k`): `jid`, `bind`, `gen` (a rebind), `native`, `ev`, `intent`, `res`, `turn` (a turn
  * ended here without an event: its session was closed by the host), `ack` and `rack` (hints: the
  * authoritative values come with `resume`), `sync`, `epoch`, `forget`, and a pane start's `tab`,
- * `tab.done` and `launch` (docs/design/session-placement §5.3).
+ * `tab.done` and `launch` (docs/design/session-placement §5.3), and pane input's steps `input`
+ * (docs/design/observe-only §5.3, §5.4: `intent`, `pasted`, `entered` fsynced before their bytes;
+ * `res` journaled right after the event it came with).
  *
  * An observe session's `ev` carries `obs`, the transcript cursor its event came from
  * (docs/design/observe-only §4.6), in the same record, so the cursor and its event are journaled
@@ -53,7 +56,9 @@ export type JournalRecord =
   | { k: 'tab'; bid: string; cid: string }
   | { k: 'tab.done'; bid: string; cid: string; server: string; tab: string; pane: string; terminal?: string }
   /** `pid`: the tab's shell, which the launcher and then the terminal UI keep (`exec`). */
-  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; launchId: string };
+  | { k: 'launch'; bid: string; cid: string; uuid: string; server: string; pane: string; terminal?: string; pid?: number; launchId: string }
+  /** A step of typed input into a pane (observe-only §5.3): keyed by the host turn. */
+  | ({ k: 'input'; bid: string } & (InputStep | InputRes));
 
 /** What the journal knows of a binding's pane start (the last open that asked for one). */
 export interface PaneRecord {
@@ -119,6 +124,8 @@ export interface BindingState {
   ended?: boolean;
   /** Command results by `cid`. */
   results: Map<string, ResRecord>;
+  /** Pane input deliveries by host turn (observe-only §5.4): what a reopen needs. */
+  inputs: Map<string, InputState>;
   turns: Map<string, TurnRecord>;
 }
 
@@ -278,6 +285,7 @@ export class Journal {
             events: [],
             results: new Map(),
             turns: new Map(),
+            inputs: new Map(),
           });
         return;
       }
@@ -352,6 +360,21 @@ export class Journal {
       case 'end':
         b.ended = true;
         return;
+      case 'input': {
+        if (rec.step === 'intent') {
+          const { k: _k, bid: _b, step: _s, ...rest } = rec;
+          b.inputs.set(rec.turnId, { ...rest, step: 'intent' });
+          // At most a few deliveries are kept: the oldest settled ones go first.
+          if (b.inputs.size > 32) for (const [id, x] of b.inputs) if (b.inputs.size > 32 && x.res) b.inputs.delete(id);
+          return;
+        }
+        const x = b.inputs.get(rec.turnId);
+        if (!x) return;
+        if (rec.step === 'res') x.res = { state: rec.state, ...(rec.nativeTurn !== undefined ? { nativeTurn: rec.nativeTurn } : {}), ...(rec.slash ? { slash: true } : {}) };
+        else if (rec.step === 'pasted' && x.step === 'intent') x.step = 'pasted';
+        else if (rec.step === 'entered') x.step = 'entered';
+        return;
+      }
     }
   }
 }

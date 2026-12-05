@@ -169,6 +169,10 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(wire.EXEC_ERRORS.observe_gone.retryable).toBe(false);
     expect(wire.EXEC_ERRORS.input_unavailable.retryable).toBe(false);
     expect(wire.EXEC_UNKNOWN_OUTCOME_CODES).toContain('process_exited');
+    // Pane input (increment 4): a pane not ready is retried by the host; too long and an unconfirmed delivery are not.
+    expect(wire.EXEC_ERRORS.agent_blocked.retryable).toBe(true);
+    expect(wire.EXEC_ERRORS.input_too_long.retryable).toBe(false);
+    expect(wire.EXEC_UNKNOWN_OUTCOME_CODES).toContain('delivery_unconfirmed');
   });
 
   it('ping and pong carry a timestamp; bye names a reason and, for a stale host epoch, the epoch seen #PR-1', () => {

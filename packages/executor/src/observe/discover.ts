@@ -260,7 +260,8 @@ export interface ObservedEntry {
   where: Where;
   /** In a herdr pane herdr's `agent_status` (`blocked` → `requires_action`), else the registry's status. */
   state: 'running' | 'idle' | 'requires_action' | 'unknown';
-  input: 'none';
+  /** `pane`: in a herdr pane herdr answered for, with `observe.input: "pane"` (typed input, increment 4); else `none`. */
+  input: 'none' | 'pane';
   note?: string;
 }
 
@@ -296,6 +297,8 @@ export interface DiscoverOptions {
   herdrPath?: string;
   /** Tests: how the herdr binary is run. */
   herdrExec?: HerdrExec;
+  /** `observe.input`: `pane` lists a terminal agent in a herdr pane as taking typed input (increment 4). Default `none`. */
+  input?: 'pane' | 'none';
 }
 
 export const refOf = (owner: string): string => `d_${base32(createHash('sha256').update(owner).digest()).slice(0, 10)}`;
@@ -467,7 +470,7 @@ export class Discovery {
         ...(p.cwd ? { cwd: this.short(p.cwd) } : {}),
         where: m.where,
         state,
-        input: 'none',
+        input: this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });

@@ -2255,6 +2255,28 @@ with these differences and the choices the design left open:
   id>`). The observed list still hides the launched process instead of listing it bound with its
   session key.
 
+**As built (step 2, input only, 2026-12-05).** docs/HOSTS.md §4.21 "第 2 步"; INVARIANTS OV-4,
+PL-9; observe-only §11 "As built (4)", the same code (`observe/input.ts`). Differences and choices:
+
+- A pane session declares `input: "pane"` once it is ready (note "messages are typed into herdr
+  w1:p3"); before that a `startTurn` is `agent_blocked` while it starts (the session says
+  `session.state idle` once its box is empty) and `input_unavailable` at a startup screen, as before.
+  Its caps follow (`input: "limited"`, `readOnly: false`).
+- The queued retry: the lane keeps an input the pane refused (`agent_blocked`) for the session's next
+  `session.state idle` and tries it at each one for 10 minutes (`LaneOptions.blockedRetryMs`), then
+  rejects it with the reason; an observed session tries once.
+- The first message's turn now carries `input.consumed` (before, the host requeued the first message
+  once after its turn, which typed input would have pasted a second time).
+- Not in this step: the default (`pane.default` stays `headless`: the owner decides that separately),
+  `/to`, cards and stop (step 3), Codex (step 4). A pane binding is still not followed after an
+  executor restart (step 1c): its open turn ends `executor_restarted`, nothing is typed.
+- After review (same day): before the paste and each Enter the pane must still hold the terminal UI
+  this session launched (its pid alive, its tab's terminal id still under the pane id the session
+  types into; PL-9), checked fresh since `followMove` runs every 4 s; the other fixes are observe-only
+  §11 "As built (4)" "After review".
+- Rollback: revert; an older executor declares `input: "none"` again and the host refuses typed
+  input to pane sessions with `read_only:` as in step 1b.
+
 ## 6. Proposed invariants (PL)
 
 Added to docs/INVARIANTS.md with the increments that make them true:
