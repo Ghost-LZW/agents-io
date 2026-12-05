@@ -1,14 +1,17 @@
+import { randomUUID } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { Type } from '@sinclair/typebox';
 import {
   encodeFrame,
+  execCid,
   EXEC_FEATURES,
   EXEC_QUERY_OPS,
   PROTOCOL_VERSION,
   type AdminContext,
   type AdminRoute,
+  type ExecPaneTab,
   type ExecQueryOp,
   type KernelContext,
   type KernelOutcome,
@@ -66,6 +69,9 @@ export interface LocalPaneSection {
   default?: 'pane' | 'headless';
   server?: string;
   startTimeoutMs?: number;
+  /** §5.7: the grace before a tab whose agent exited cleanly is closed (`false`: never). */
+  closeExitedMs?: number | false;
+  closeWaitMs?: number;
 }
 
 /** `executors` as written. */
@@ -109,6 +115,10 @@ const Keys = {
                 default: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('headless')])),
                 server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
                 startTimeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 600_000 })),
+                /** docs/design/session-placement §5.7: the grace before a tab whose agent exited cleanly closes (`false`: never). */
+                closeExitedMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0, maximum: 3_600_000 }), Type.Literal(false)])),
+                // At most 60 s: the host waits `PANE_CLOSE_WAIT_MS` for a close's answer, which must cover this wait.
+                closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
               },
               { additionalProperties: false },
             ),
@@ -120,13 +130,14 @@ const Keys = {
   ),
 };
 
-/** What `aio executor …` sends (`module.connect`'s `hello`). */
+/** What `aio executor …` sends (`module.connect`'s `hello`); `panes.clean` is `aio panes clean` (session-placement §5.7). */
 export type ExecutorCommand =
   | { op: 'invite'; name: string; approved?: boolean }
   | { op: 'approve'; name: string }
   | { op: 'reject'; name: string }
   | { op: 'revoke'; name: string }
-  | { op: 'list' };
+  | { op: 'list' }
+  | { op: 'panes.clean'; machine?: string; dryRun?: boolean; force?: boolean; unknown?: boolean };
 
 /** What `aio executor list` shows of a machine: its row, whether it is connected, what its last `hello` said it drives and where, and whether it opens herdr tabs. */
 export type MachineListEntry = MachineView & { live: boolean; kinds?: string[]; defaultCwd?: string; pane?: { state: string; default: 'pane' | 'headless' } };
@@ -162,7 +173,7 @@ function withRunning(ctx: AdminContext, fn: (m: NonNullable<ReturnType<typeof ru
 export const executorsModule: ModuleManifest<ExecutorsConfig> = {
   id: EXECUTORS_MODULE_ID,
   kind: 'feature',
-  needs: ['kernel:db', 'kernel:owner', 'kernel:ownerRoute', 'kernel:send', 'kernel:channelFor'],
+  needs: ['kernel:db', 'kernel:owner', 'kernel:ownerRoute', 'kernel:send', 'kernel:channelFor', 'kernel:sessions'],
   admin: { routes: consoleRoutes },
   // A tenant's machines join the host's shared executor listener (docs/design/tenants §4.4): the host sets `listen` and `publicUrl`.
   tenantSafe: true,
@@ -186,6 +197,11 @@ export const executorsModule: ModuleManifest<ExecutorsConfig> = {
       usage: 'invite <machine> [--approved] | approve <machine> | reject <machine> | revoke <machine> | list [--json]   (machines whose executor, aio exec on that machine, runs this daemon\'s remote harnesses)',
       options: { approved: 'boolean', json: 'boolean' },
       run: (a) => executorCli(a),
+    },
+    panes: {
+      usage: 'clean [--on <machine>] [--dry-run] [--unknown] [--force] [--json]   (the herdr tabs agents-io opened on the executors\' machines: close those whose agent ended or whose session is archived)',
+      options: { on: 'string', 'dry-run': 'boolean', unknown: 'boolean', force: 'boolean', json: 'boolean' },
+      run: (a) => panesCli(a),
     },
     observe: {
       usage: "[--machine <m>] | follow <#|ref> | adopt <#|ref> | forget <session>   (claude sessions started by hand on an executor's machine: list them, follow one read only)",
@@ -384,6 +400,18 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
         return queryMachine(host, machine, op, args, signal);
       },
+      // Feature `session.close` (session-placement §5.7): the session's binding there, closed by its executor.
+      // Only "never opened there" is answered here; anything this host cannot ask is said so, never guessed.
+      paneClose: (machine: string, sessionKey: string, instance: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean }) => {
+        if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
+        const m = host.machine(machine);
+        if (!m || m.state !== 'approved') return Promise.reject(Object.assign(new Error(`no approved machine ${machine}: its executor cannot be asked; nothing was closed (a tab may still be open there)`), { code: 'machine_unknown', detail: { machine } }));
+        const row = host.bindingOf(sessionKey, instance);
+        // No binding row (rows are never deleted): no open was ever sent there, so agents-io opened no tab for it.
+        if (!row) return Promise.resolve({ state: 'not_running' });
+        if (row.machine_id !== m.machine_id) return Promise.reject(Object.assign(new Error(`${sessionKey} ran on an earlier enrolment of ${machine}: its executor there cannot be asked; nothing was closed (aio panes clean --on ${machine} lists what agents-io opened there)`), { code: 'unreachable', detail: { machine } }));
+        return closeOnMachine(host, machine, row.bid, o);
+      },
     },
     connect: (hello: unknown): KernelOutcome | Promise<KernelOutcome> => {
       if (!host || kernel.stopping()) return { ok: false, code: 'unavailable', message: 'the executors module is not running' };
@@ -394,6 +422,10 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       try {
         const op = (hello as { op?: unknown } | null)?.op;
         if (op === 'observed' || op === 'adopt' || op === 'forget') return observeCommand(kernel, host, observeArgs(hello)).then((value): KernelOutcome => ({ ok: true, value }), refused);
+        if (op === 'panes.clean') {
+          const c = (hello ?? {}) as Record<string, unknown>;
+          return panesClean(kernel, host, { ...(typeof c.machine === 'string' && c.machine ? { machine: c.machine } : {}), dryRun: c.dryRun === true, force: c.force === true, unknown: c.unknown === true }).then((value): KernelOutcome => ({ ok: true, value }));
+        }
         return { ok: true, value: command(host, hello, act) };
       } catch (e) {
         return refused(e);
@@ -453,6 +485,126 @@ export async function queryMachine(host: ExecutorHost, machine: string, op: Exec
   const r = await host.query(m.machine_id, op, sent, undefined, signal);
   if (!r.ok) throw no(r.error?.code ?? 'refused', r.error?.message ?? 'refused', r.error?.detail);
   return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;
+}
+
+/**
+ * How long the host waits for a close's answer: above the executor's worst case (a forced Stop's
+ * 15 s, `pane.closeWaitMs` at most 60 s, the quiet transcript's 10 s and SIGKILL's 2 s, its herdr
+ * calls), so `pending` means the link or the executor did not answer, not a slow agent.
+ */
+export const PANE_CLOSE_WAIT_MS = 150_000;
+
+/**
+ * Close a binding's herdr tab on its machine (feature `session.close`, session-placement §5.7): the
+ * executor command `paneClose` on that binding's command order, waited for. Refused, never queued,
+ * while the machine is away (`unreachable`: a tab closing later on someone's screen would surprise
+ * them) or its executor is older (`unsupported`, `executor_too_old`). No answer in time: `pending`
+ * (the link broke, or the executor did not answer: the close may still finish there), and the
+ * command is never sent or resent after that.
+ */
+export async function closeOnMachine(host: ExecutorHost, machine: string, bid: string, o: { why: 'archive' | 'close' | 'clean'; by?: string; force?: boolean; tab?: string }, ms = PANE_CLOSE_WAIT_MS): Promise<Record<string, unknown>> {
+  const no = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+  const m = host.machine(machine);
+  if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine });
+  if (!host.isLive(m.machine_id)) throw no('unreachable', `${machine} is away: nothing was closed (a close is never queued: run it again when ${machine} is back)`, { machine });
+  if (!(host.execInfo(m.machine_id)?.features ?? []).includes(EXEC_FEATURES.paneClose)) throw no('unsupported', `${machine}'s aio-exec is older: it closes no tabs (update it there); nothing was closed`, { reason: 'executor_too_old', machine });
+  const cid = execCid.paneClose(randomUUID());
+  const answer = host.result(cid, ms);
+  host.enqueue(bid, 'paneClose', cid, { gen: host.lastGen(bid), why: o.why, ...(o.by !== undefined ? { by: o.by } : {}), ...(o.force ? { force: true } : {}), ...(o.tab !== undefined ? { tab: o.tab } : {}) });
+  host.pump();
+  const r = await answer;
+  if (!r) {
+    host.abandonCommand(bid, cid);
+    return { state: 'pending' };
+  }
+  if (!r.ok) throw no(r.error?.code ?? 'close_failed', r.error?.message ?? 'refused', r.error?.detail);
+  return (r.value && typeof r.value === 'object' ? r.value : {}) as Record<string, unknown>;
+}
+
+/** One line of `aio panes clean` (session-placement §5.7). */
+export interface PanesCleanLine {
+  machine: string;
+  /** `herdr w1:p3` on that machine; absent for a machine that was not asked. */
+  where?: string;
+  label?: string;
+  session?: string;
+  /** The tab's state there (`ExecPaneTab.state`), `archived` with a running one's session archived. */
+  state?: string;
+  /** `close` (would, with --dry-run), `closed`, `kept` (`why`), `failed` (`why`). */
+  action: 'close' | 'closed' | 'kept' | 'failed';
+  why?: string;
+  /** It ends a running agent. */
+  ends?: boolean;
+}
+
+/**
+ * `aio panes clean [--on <machine>] [--dry-run] [--unknown] [--force]` (session-placement §5.7):
+ * every live machine's `pane.tabs` (the tabs its executor's journal says agents-io opened there),
+ * joined with this host's sessions. A candidate: an exited agent's tab, an earlier start's launcher
+ * (no agent: `closable`), the current agent of a session that is archived, or (`--unknown`) that
+ * this host does not know: those end it, with the same refusals as `aio close` (`--force` passes
+ * them: Stop, typed text discarded, SIGKILL once its transcript is quiet). Kept: a running agent of
+ * a session in use, an earlier start's live agent (the executor ends none by the clean-up), one
+ * whose session is unknown here (without `--unknown`), anything the executor says is not its own
+ * now. One close at a time; `--dry-run` asks and closes nothing. The owner's (the local socket).
+ */
+export async function panesClean(kernel: KernelContext, host: ExecutorHost, o: { machine?: string; dryRun: boolean; force: boolean; unknown?: boolean }): Promise<PanesCleanLine[]> {
+  const out: PanesCleanLine[] = [];
+  const archived = new Map(kernel.sessions.list().map((s) => [s.sessionKey, (s as { archivedAt?: number }).archivedAt !== undefined]));
+  for (const m of host.enroll.list()) {
+    if (m.state !== 'approved' || (o.machine !== undefined && m.name !== o.machine)) continue;
+    if (!host.isLive(m.machineId)) {
+      out.push({ machine: m.name, action: 'kept', why: 'away: not asked' });
+      continue;
+    }
+    if (!(host.execInfo(m.machineId)?.features ?? []).includes(EXEC_FEATURES.paneClose)) {
+      out.push({ machine: m.name, action: 'kept', why: 'its aio-exec is older: it lists and closes no tabs (update it there)' });
+      continue;
+    }
+    const r = await host.query(m.machineId, 'pane.tabs', {});
+    if (!r.ok) {
+      out.push({ machine: m.name, action: 'failed', why: r.error?.message ?? 'it did not answer' });
+      continue;
+    }
+    const tabs = ((r.value as { tabs?: ExecPaneTab[] } | undefined)?.tabs ?? []) as ExecPaneTab[];
+    for (const t of tabs) {
+      const row = host.bindingByBid(t.bid);
+      const key = row?.session_key;
+      const where = `herdr ${t.server !== 'default' ? `${t.server} ` : ''}${t.pane}`;
+      const isArchived = key !== undefined && archived.get(key) === true;
+      const line: PanesCleanLine = { machine: m.name, where, ...(t.label !== undefined ? { label: t.label } : {}), ...(key !== undefined ? { session: key } : {}), state: t.state === 'running' && isArchived ? 'running, archived' : t.state, action: 'kept' };
+      let ask: { tab?: string } | undefined;
+      if (t.state === 'closing') line.why = 'a close is under way';
+      else if (t.state === 'kept') line.why = t.why ?? 'not agents-io’s to close now';
+      else if (!row) line.why = 'this host no longer has its session (aio exec panes clean on that machine)';
+      else if (t.state === 'exited') ask = { tab: t.cid };
+      else if (!t.current) {
+        // An earlier start's: its launcher (no agent) is closed; a live agent there never by the clean-up.
+        if (t.closable) ask = { tab: t.cid };
+        else line.why = t.why ?? 'an agent agents-io started still runs there: aio close ends it';
+      } else if (isArchived) ask = {};
+      else if (key === undefined || !archived.has(key)) {
+        if (o.unknown) ask = {};
+        else line.why = 'its session is unknown here: --unknown closes it';
+      } else line.why = 'in use';
+      if (ask) {
+        line.action = 'close';
+        if (t.state === 'running') line.ends = true;
+        if (!o.dryRun) {
+          try {
+            const v = await closeOnMachine(host, m.name, t.bid, { why: 'clean', by: 'aio panes clean', ...(o.force ? { force: true } : {}), ...ask });
+            line.action = v.state === 'closed' || v.state === 'not_running' ? 'closed' : 'failed';
+            if (line.action === 'failed') line.why = v.state === 'closing' ? 'the agent was asked to end; its tab closes when it does' : 'no answer in time (it may still close there)';
+          } catch (e) {
+            line.action = 'failed';
+            line.why = `${(e as { code?: string }).code ?? 'refused'}: ${(e as Error).message}`;
+          }
+        }
+      }
+      out.push(line);
+    }
+  }
+  return out;
 }
 
 /** An `aio observe` command as the socket brought it (unchecked JSON). */
@@ -591,6 +743,39 @@ async function executorCli(a: ModuleCliArgs): Promise<number> {
   return 0;
 }
 
+/** `aio panes clean [--on <machine>] [--dry-run] [--unknown] [--force] [--json]` (session-placement §5.7). Exit 0; 1 a close failed; 69 no daemon; 2 usage. */
+async function panesCli(a: ModuleCliArgs): Promise<number> {
+  const [op, ...more] = a.positionals;
+  if (op !== 'clean' || more.length) {
+    process.stderr.write('usage: aio panes clean [--on <machine>] [--dry-run] [--unknown] [--force] [--json]\n');
+    return 2;
+  }
+  let socket: string;
+  try {
+    socket = a.socket();
+  } catch (e) {
+    process.stderr.write(`aio panes: ${(e as Error).message}\n`);
+    return 2;
+  }
+  const on = typeof a.options.on === 'string' ? a.options.on : undefined;
+  const r = await ask(socket, { op: 'panes.clean', ...(on !== undefined ? { machine: on } : {}), dryRun: a.options['dry-run'] === true, force: a.options.force === true, unknown: a.options.unknown === true });
+  if (!r.ok) {
+    process.stderr.write(`aio panes: ${r.code === 'unsupported' ? 'this daemon does not run executors (the executors section of its config)' : r.message}\n`);
+    return r.code === 'unreachable' ? 69 : r.code === 'unsupported' ? 2 : 1;
+  }
+  const lines = r.value as PanesCleanLine[];
+  if (a.options.json === true) {
+    process.stdout.write(`${JSON.stringify(lines, null, 2)}\n`);
+    return lines.some((l) => l.action === 'failed') ? 1 : 0;
+  }
+  if (!lines.length) process.stdout.write('no herdr tabs agents-io opened are left\n');
+  for (const l of lines) {
+    const what = l.action === 'close' ? (l.ends ? 'close (ends the agent)' : 'close') : l.action === 'kept' ? `kept: ${l.why ?? ''}` : l.action === 'failed' ? `failed: ${l.why ?? ''}` : 'closed';
+    process.stdout.write(`${[l.machine, l.where ?? '-', l.label !== undefined ? JSON.stringify(l.label) : '-', l.session ?? '-', l.state ?? '-', what].join('  ')}\n`);
+  }
+  return lines.some((l) => l.action === 'failed') ? 1 : 0;
+}
+
 function render(cmd: ExecutorCommand, v: unknown): string {
   switch (cmd.op) {
     case 'invite': {
@@ -628,6 +813,8 @@ function render(cmd: ExecutorCommand, v: unknown): string {
         .join('\n')
         .concat('\n');
     }
+    case 'panes.clean':
+      return `${JSON.stringify(v)}\n`;
   }
 }
 

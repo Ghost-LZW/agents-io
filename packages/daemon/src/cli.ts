@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionCreateAnswer, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, SessionArchiveAnswer, SessionCreateAnswer, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, TuiAttach, Wait, WaitEvent, TenantView } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -85,8 +85,14 @@ local ends (as the local principal)
   aio sessions  [--archived | --all] [--json]                         (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is;
                                                                        archived ones are left out: --archived lists only them, --all every one)
-  aio archive   <session key>…                                        (put sessions away: out of aio sessions and a display's list, never deleted;
-  aio unarchive <session key>…                                         unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed)
+  aio archive   <session key>… [--keep-open] [--force]                (put sessions away: out of aio sessions and a display's list, never deleted;
+  aio unarchive <session key>…                                         unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed;
+                                                                       a session agents-io started in a herdr tab: its agent ends and that tab
+                                                                       closes too, unless --keep-open; --force: also over a running turn or typing)
+  aio close     <session key>… [--force]                              (end the agent agents-io started in a herdr tab for a session and close that
+                                                                       tab, never another tab; nothing is deleted: its next message starts it
+                                                                       again in a new tab; 65 refused (its code first: session_busy, input_pending,
+                                                                       unsupported, …), 69 away or too old, 70 close_failed, 77 not allowed)
   aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--archived] [--limit n] [--before <cursor>] [--json]
                                                                       (earlier sessions, newest first: the ones this daemon ran and the
                                                                        harnesses' own on this machine, with titles and times; --under: the
@@ -241,6 +247,8 @@ export function parseCli(argv: string[]): CliArgs {
         pane: { type: 'boolean' },
         past: { type: 'boolean' },
         archived: { type: 'boolean' },
+        'keep-open': { type: 'boolean' },
+        force: { type: 'boolean' },
         under: { type: 'boolean' },
         before: { type: 'string' },
         'pane-required': { type: 'boolean' },
@@ -998,9 +1006,10 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
     const answers: unknown[] = [];
     for (const key of keys) {
       try {
-        const r = await client.archive(key, archived);
+        // Feature `session.close`: archiving also closes the herdr tab agents-io opened for it, unless --keep-open.
+        const r = await client.archive(key, archived, undefined, archived ? { close: a.values['keep-open'] !== true, ...(a.values.force ? { force: true } : {}) } : {});
         answers.push(r);
-        if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)` : `unarchived ${r.sessionKey}`);
+        if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)${archiveCloseLine(r)}` : `unarchived ${r.sessionKey}`);
       } catch (e) {
         if (!(e instanceof CommandError)) throw e;
         let c: number;
@@ -1013,6 +1022,69 @@ async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
           console.error(e.message);
           c = e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : e.code === 'not_found' || e.code === 'unsupported' ? 65 : 1;
         }
+        if (code === 0) code = c;
+      }
+    }
+    if (a.values.json) console.log(JSON.stringify(answers, null, 2));
+    return code;
+  } finally {
+    client.close();
+  }
+}
+
+/** What an archive did to the session's herdr tab (feature `session.close`), after its line; nothing when nothing was asked or there was none. */
+function archiveCloseLine(r: SessionArchiveAnswer): string {
+  const c = r.close;
+  if (!c || c.state === 'skipped') return '';
+  const where = c.pane ? `herdr ${c.pane.server && c.pane.server !== 'default' ? `${c.pane.server} ` : ''}${c.pane.id}` : 'its herdr tab';
+  if (c.state === 'closed') return `; closed ${where}`;
+  if (c.state === 'not_running') return '';
+  if (c.state === 'closing') return `; ${where} was asked to end: its tab closes when it does`;
+  if (c.state === 'pending') return `; its machine did not answer the close in time (aio panes clean shows what is left)`;
+  return `; ${where} left open: ${c.message ?? c.code ?? 'refused'} (aio close ${r.sessionKey}${c.code === 'session_busy' || c.code === 'input_pending' ? ' --force' : ''})`;
+}
+
+/**
+ * `aio close <key>… [--force]` (feature `session.close`, docs/HOSTS.md §4.26): end the agent
+ * agents-io started in a herdr tab for each session and close that tab (never another tab; nothing
+ * deleted), one line each (`--json`: the answers). Exit codes: 0; 65 refused (`not_found`,
+ * `unsupported`, `session_busy`, `input_pending`, `herdr_unavailable`; the code first on stderr); 69
+ * no daemon, one without the feature, a machine away or an older executor; 70 `close_failed`; 77
+ * not allowed; 2 no key. The first failure's code when several keys are given.
+ */
+async function closeCmd(a: CliArgs): Promise<number> {
+  const keys = a.rest.filter((k) => k.trim() !== '');
+  if (!keys.length) throw new ConfigError('aio close <session key>… [--force] (aio sessions lists them)');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let code = 0;
+    const answers: unknown[] = [];
+    for (const key of keys) {
+      try {
+        const r = await client.closeSession(key, a.values.force ? { force: true } : {});
+        answers.push(r);
+        const where = r.pane ? `herdr ${r.pane.server && r.pane.server !== 'default' ? `${r.pane.server} ` : ''}${r.pane.id}` : 'its herdr tab';
+        if (!a.values.json)
+          console.log(
+            r.state === 'closed'
+              ? `closed ${where} (${r.sessionKey}); nothing is deleted: its next message starts it again in a new tab`
+              : r.state === 'closing'
+                ? `${r.sessionKey}: the agent in ${where} was asked to end; its tab closes when it does`
+                : r.state === 'pending'
+                  ? `${r.sessionKey}: its machine did not answer in time (aio panes clean shows what is left)`
+                  : `${r.sessionKey}: nothing agents-io started runs in a herdr tab for it now`,
+          );
+      } catch (e) {
+        if (!(e instanceof CommandError)) throw e;
+        let c: number;
+        if (e.code === 'invalid_frame' || (e.code === 'unsupported' && /session\.close is not supported/.test(e.message))) {
+          console.error('aio close: this daemon is older: it has no session.close (upgrade it)');
+          return 69;
+        }
+        // The code first (docs/HOSTS.md §4.26): a script reads the first word.
+        console.error(`${e.code}: ${e.message}`);
+        const reason = e.detail?.reason;
+        c = e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : e.code === 'close_failed' ? 70 : e.code === 'unreachable' || reason === 'executor_too_old' ? 69 : 65;
         if (code === 0) code = c;
       }
     }
@@ -2059,7 +2131,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

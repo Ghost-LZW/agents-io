@@ -269,6 +269,24 @@ export const Body = Type.Union([
     inputId: Type.Optional(Type.String()),
   }),
   /**
+   * The hook point before a pane-hosted session's agent is ended and its herdr tab closed (feature
+   * `pane.close`, docs/design/session-placement §5.7): written by the executor that runs it, once
+   * the close passed every refusal and right before its first signal (`archive`, `close`, `clean`),
+   * or when the agent exited by itself and its tab will close after the grace (`exited`). `by`: who
+   * asked (a principal id); `transcript`: where the conversation is kept (names only, never a path:
+   * the machine as the host names it, the executor's instance, the native id; enough for
+   * `sessions.past`); `pane`: the tab's pane. It says a close began, not that it ended the agent:
+   * when it then ends nothing (a restart before its signal, the process no longer ours, an agent
+   * that does not end) a `notice` in the same session says so; the session's end says it closed. It
+   * cannot delay or veto the close; nothing is built on it yet. Durable, card tier, no content.
+   */
+  T('session.closing', {
+    why: Type.Union([Type.Literal('archive'), Type.Literal('close'), Type.Literal('clean'), Type.Literal('exited')]),
+    by: Type.Optional(Type.String()),
+    transcript: Type.Object({ machine: Type.Optional(Type.String()), instance: Type.Optional(Type.String()), nativeId: Type.Optional(Type.String()) }, { additionalProperties: true }),
+    pane: Type.Optional(ObservePane),
+  }),
+  /**
    * The harness is up and took the turn's input (Claude Code: its `system/init`, at the start of each
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).

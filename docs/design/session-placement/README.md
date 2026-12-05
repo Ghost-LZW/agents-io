@@ -10,7 +10,9 @@
 > OV-8 amendment as decided) are built: see the as-built notes under §4.5. §2.6 step 2 (the
 > resolver) is built, both halves (an executor's, then the host's: the daemon's own `models`
 > section, catalog names in listing, create, run config and turns), except
-> `ModuleManifest.models`: see the as-built notes under §2.6. The rest is not implemented. Written against
+> `ModuleManifest.models`: see the as-built notes under §2.6. §5.7 (closing what agents-io opened:
+> `session.close`, archive closing, the exit grace, `aio panes clean`) is built: see its as-built
+> notes. The rest is not implemented. Written against
 > `main` at `fbca31b`; every `file:line` below was read then. Nothing was run.
 > Builds on docs/design/client-session-api (§1 `session.caps`, §0.1 `client.features`, §3
 > `session.history`; the caps increment is being implemented now: this page adds fields to its
@@ -1729,7 +1731,8 @@ The boundary is observe-only's: understanding the conversation (the transcript, 
 steps of an input) is the executor's; the raw screen, the pane tree, the live terminal and a person's
 typing are the display's node's. agents-io reads herdr directly (OV-9) and creates nothing but the
 new tab: it never moves, resizes, splits, focuses or closes a tab or pane, its own included, and never
-gives herdr a command to run for it (#PL-9). Standalone: herdr plus agents-io on a machine is enough;
+gives herdr a command to run for it (#PL-9; *amended with §5.7, built:* it closes only panes of tabs it
+opened itself). Standalone: herdr plus agents-io on a machine is enough;
 nothing here needs a display.
 
 ### 5.1 Today
@@ -2490,6 +2493,342 @@ choices:
   settled `executor_restarted` by it, never typed. Only the host: no lane is opened at its start (a pane session's events wait
   in the executor's journal for its next input), nothing else changes.
 
+### 5.7 Closing what agents-io opened (`session.close`)
+
+**Ruling (owner, 2026-12-05).** agents-io closes only its own: a tab it opened itself. A hand-opened
+terminal it adopted is never closed, moved or resized. Archiving a session whose tab agents-io
+opened ends its terminal UI cleanly and closes that tab; a person can ask for the same without
+archiving, and for a clean-up of agents-io's leftover tabs; a tab whose agent exited by itself is
+closed after a short grace. Closing never deletes the harness's transcript: the session stays in
+`sessions.past`, and its next message starts it again with `--resume` in a new tab (§5.6 step 1c).
+A hook point (an event before the close) is added; nothing is built on it. Status: built (the
+three increments below in one change; as-built notes at the end), revised after the design review
+of 2026-12-05 (how each finding was taken, at the end).
+
+**What "its own" is.** Only the executor's journal proves it; never a label, a cwd, a process name
+or herdr's agent detection:
+
+- the **tab**: a `tab.done` record of a binding of this executor (server, the server's identity
+  when herdr says one, tab id, root pane id, terminal id, label, time). A record without a tab id
+  or a terminal id (`tabCreate` may answer none) is never closed;
+- the **process**: that start's `launch` record (pid and start time: the tab's shell, `exec`'d into
+  the launcher, then into the harness). A launch without a start time (an older journal) is never
+  ours to signal. A `hand` follow (§5.6 1c) and an adopted terminal have no launch of ours: their
+  process is never signalled, their tab never closed.
+
+The journal knows every tab, not only a binding's last start (`Journal.panes`): `Journal.tabs` (by
+binding and the start's `cid`), from `tab.done` and `launch`, kept across `forget`, moved by
+`tab.moved` (the process found again under a new terminal id after a herdr restart that kept it:
+the same rule as `followMove`), removed only by a `close.done` that found the pane closed or gone.
+Each executor reads only its own state directory (its journals are per host); `aio exec panes
+clean` takes only that directory's lock.
+
+**The own check**, fresh before every signal and every herdr write of a close, on one `pane list`
+snapshot (`pane/close.ts`):
+
+- `live`: the journaled pid is alive and not a zombie (`ps` state `Z` has ended), has the
+  journaled start time (±1 s), runs the harness (Claude Code by its command line or the
+  instance's executable, or the registry file of that pid with the same start) or agents-io's
+  launcher (`pane-launch`), never a shell (an `exec` that failed leaves an interactive shell at its
+  prompt, with the same pid and start, that a person may be using), and is the root process
+  (`shell_pid`) of the pane herdr lists under the journaled terminal id, or, when herdr renumbered,
+  of a pane listed under another terminal id (journaled as `tab.moved`);
+- `exited`: not `live`, and herdr lists the journaled terminal id with an explicit exited flag, on
+  a server whose identity equals the one journaled at `tab.done`. herdr not saying either: never
+  `exited` (a herdr restart may have renumbered, and that terminal id may name a person's pane
+  whose command ended) **(check what herdr 0.9.3 says: an exited flag in `pane list`, an id or pid
+  and start in `session list`)**;
+- `gone`: not `live`, and herdr lists no pane under that terminal id: nothing to close;
+- `not_ours` with why: anything else (a shell or another process at the pane's root, another
+  server identity);
+- herdr not answering, or an answer that cannot be read: `herdr_unavailable`, never "no process".
+
+Only `pane close <pane>` is ever sent, with the pane id from the same snapshot; herdr closes a tab
+with its last pane **(check)**. `tab close` is never used: between a check and a tab close a
+person may split the tab, and a tab id may be positional (closing several renumbers the rest).
+Closes on one herdr server run one at a time, each with a fresh list (`PaneHerdr.serial`), whether
+asked, an exit's grace or the clean-up. Between the check and the write there is no lock in herdr;
+the window is one call.
+
+**The clean end** (executor command `paneClose { why, by?, force?, tab? }`, feature `pane.close`,
+cid `c:<id>`): on the binding's command order, never beside its typed input, a card's keys or a
+Stop; a `startTurn` behind it waits, and one that comes while a close is pending is refused
+(`input_unavailable`: "herdr w1:p3 is being closed"), so no second process starts on the native id
+while the old one ends.
+
+1. **Refusals, before anything is touched.** Not a pane binding: `pane_unsupported` (`detail.reason:
+   "headless"`). Started there by another hand, or not ours by the own check: `pane_unsupported`
+   (`not_ours`). herdr not answering: `herdr_unavailable` (no signal either). For a live harness of
+   a session this process follows: a turn running (the transcript has one open, typed input under
+   way (`intent` or `pasted` without its Enter), a card or the choiceless request open, the
+   registry's `busy`) is `session_busy`; one read of the screen (the exact-box reader) that shows
+   anything but an empty input box is `input_pending` ("someone may be typing in herdr w1:p3":
+   text in the box, a dialog the session did not open, a screen that cannot be read), `working` is
+   `session_busy`; a startup screen (`starting`: a sign-in, a trust question, someone may be pasting
+   a key) is `input_pending`. A launch under way never meets a close: both run on the binding's
+   command order, so the close waits for the open or message that launches (at most its report
+   time); should one, it is `session_busy`. A tab agents-io opened that the own check cannot prove
+   its own now: `pane_unsupported` (`unproven`). With `tab` (the clean-up), a live agent is refused
+   `session_busy` (only a launcher, before its `exec`, is ended): only its session's close ends a
+   live agent. A live agent of ours this process
+   does not follow (an earlier start's, a binding the host stopped following): its registry's
+   `busy` and one screen read decide the same; a launcher's own failure text is not read.
+2. **`force: true`** stops a running turn first through the Stop path (§5.6 step 3: Escape after a
+   read, OV-5, the key journaled under the close's cid) and waits up to 15 s for the transcript to
+   end it (else `session_busy`, nothing else done); the box and a startup screen are then not
+   checked (what was typed ends with the process).
+3. **Journal** `close { bid, cid, tab, why, by, pid, start, force }` (fsync), then the event
+   `session.closing` (class A: fsynced before it is sent): the hook point, written only once the
+   close passed every refusal. From this record the binding's end is a close, not an exit: its
+   notice says so and no exit grace runs.
+4. **End the process.** The own check (`live`) again, then `close.sig SIGTERM` (fsync), SIGTERM to
+   the journaled pid; wait while it lives, up to `pane.closeWaitMs` (default 60 s: Claude Code runs
+   its SessionEnd hooks and writes its last lines on SIGTERM as on `/exit` **(check how long its
+   hooks run, and what it does with background shells and MCP servers)**). Still alive: without
+   `force` the answer is `{ state: "closing" }` and the close is watched: its pane closes when the
+   agent ends (given up as `close.done failed process` after a second wait, with a notice); with
+   `force`, once its transcript has not grown for 2 s (its file's size, read whether or not a
+   session follows it; waited for at most 10 s, and a transcript still growing then gets no
+   SIGKILL: `closing`), the own check again, `close.sig SIGKILL`, SIGKILL, 2 s. `pane.closeWaitMs`
+   is at most 60 s, so the executor answers within the host's 150 s. Typing `/exit` is not used: it needs an empty box and collides with a person
+   typing, cannot pass a startup screen, and is a command on someone's screen.
+5. **Close the pane**: the own check again. `gone` (herdr removed the pane when its process
+   ended): done, nothing sent. `exited`: `herdr [--session <s>] pane close <pane>`, then the list
+   again: gone is `closed`; still there, or not `exited` (a person ran something there meanwhile,
+   another server identity): `close_failed` (`detail.step: "tab"`: "the agent ended; herdr w1:p3
+   stayed open: …"). Never retried in the same command. `close.done { result }`.
+6. **Answer** `{ state: "closed", pane, server }`; `{ state: "not_running" }` when nothing of ours
+   is left (no tab, or herdr no longer lists it). The binding's notice: "closed herdr w1:p3 (asked
+   by <who>); nothing is deleted: the next message starts it again in a new tab"; the next message
+   does that (§5.6 step 1c: the held check, `--resume`, one new tab).
+
+**Exit by itself** (`/exit` typed, a crash, herdr ending it), detected as today by the pane
+session's liveness poll. Only an agent that was up and ended cleanly (Claude Code removed the
+registry file of its pid; a crash leaves it **(check that `/exit` and SIGTERM remove it)**): the
+executor journals `close` with `why: "exited"` and `at` (the exit plus `pane.closeExitedMs`,
+default 10 s; `false` keeps such tabs), writes `session.closing` (`exited`), and runs step 5 at
+`at`. A crash and a start that failed keep their tab (the screen says why) until a close or the
+clean-up. Where herdr removes a pane whose process ended, there is nothing left to close.
+
+**Restarts.** At its start the executor reads every `close` without `close.done`: `exited` is
+armed again (at once when past). A requested close without `close.sig` is given up (`close.done
+abandoned` and a notice "the close of herdr w1:p3 was given up: the executor restarted before it
+ended the agent; nothing was ended (close it again)"): the refusals are never skipped by a restart
+hours later. One with `close.sig` is watched: no second signal, its pane closes once the agent
+ended, nothing is ever typed. A copy of the command (same `cid`) gets its stored result, else the
+answer `close.done` gives (`abandoned`: `unknown`).
+
+**Host side** (feature `session.close` in `client.features`; only to executors that list
+`pane.close`):
+
+- Client frame `session.close { sessionKey, force? }` closes without archiving; answer
+  `SessionCloseAnswer { sessionKey, state: "closed" | "not_running" | "closing" | "pending", pane? }`.
+  `pending`: the machine did not answer within 150 s (the link dropped, or the executor did not
+  answer: it may still finish there; 150 s is above its worst case): the command is then never
+  sent or resent (`abandoned` in the outbox), and `aio panes clean` shows what is left. Errors:
+  `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` | `unproven` |
+  `executor_too_old`), `session_busy`, `input_pending`, `herdr_unavailable`, `close_failed`
+  (`detail.step`), and `unreachable` for a machine away (refused, never queued: a tab closing later
+  on someone's screen is a surprise), unknown, revoked, or an earlier enrolment of it (its executor
+  cannot be asked). The host answers `not_running` itself only for a session that never had a
+  binding there (rows are never deleted: agents-io opened nothing for it).
+- `session.archive` gains `close?: boolean` (default `true` with `archived: true`) and `force?`:
+  the archive is done first, unchanged (PL-11), then the close above; the answer gains `close:
+  SessionArchiveClose { state, pane?, code?, message? }` (absent for a session never created in a
+  tab). An archive never fails because of its close: headless or another hand's is `skipped`;
+  busy, typed, herdr down, away, an older executor, `unproven` `refused` with the code and message
+  (the CLI and chat say it). It closes only while the session is archived now, and a replay of the
+  archive's `opId` answers the receipt only (no `close`): by then a message may have put it back
+  and started it in a new tab, which an old request must not end. `close: false` archives and
+  leaves the agent running. Unarchive never opens a tab (the next message does).
+- Who may: as PL-11 (owners, host connections, the holder by `sessionHolder`); the clean-up:
+  whoever reaches the daemon's local socket (the owner).
+- `KernelContext.sessions.close(key, { force }, origin)`; `KernelContext.sessions.archive` takes
+  `{ close, force }`; `ModulePlacement.paneClose` (the executors module) sends `paneClose` on the
+  session's binding and waits for its answer.
+- **The hook point**: event `session.closing { t, why: "archive" | "close" | "clean" | "exited",
+  by?, transcript: { machine, instance, nativeId }, pane }`, durable, card tier, no content,
+  written by the executor (step 3), the machine added by the host as it names it (the executor
+  filter); names only (no path, PL-1), enough for `sessions.past` and a later `past.read`. It
+  cannot delay or veto the close; a plugin reads it from the log or `Hub.onAppend`. Nothing is built
+  on it.
+- **What a display sees**: `session.closing`; `session.archived` when archived; the binding's
+  closing notice; `placement.pane` gone (PL-1); the session in `sessions.past`.
+
+**Clean-up.** Executor `q` op `pane.tabs` (read only) lists its journal's tabs herdr still lists,
+with their state now: `running`, `exited`, `closing` (a pending close), `kept` (with why: not
+ours now), `current` (the binding's live start) and `closable` (an earlier start's live agent is
+not: only its launcher is). A tab herdr no longer lists, with nothing of ours running, is
+forgotten (journal `tab.gone`) so it is not asked about again. The executors module joins this
+host's sessions: a candidate is an `exited` tab or an earlier start's launcher still waiting for
+Enter (both with `tab`), or a `running` current one whose session is archived (ending the agent:
+the same refusals as `aio close`); with `--unknown` also a `running` current one whose session
+this host does not know; `--force` only passes the refusals (it never widens what is closed); one
+in use, an earlier start's live agent, `kept` and `closing` are kept and said why; a tab whose
+binding this host no longer has is kept ("aio exec panes clean on that machine"). A person's tab
+is never listed (no record of it).
+
+```text
+$ aio panes clean --dry-run
+box-a  herdr w1:p7  "Fix the README"  s:coder:k3q7…  exited             close
+box-a  herdr w1:p9  "probe"           s:coder:p2m9…  running, archived  close (ends the agent)
+box-a  herdr w1:p4  "scratch"         s:coder:x8c1…  running            kept: in use
+box-a  herdr w1:p2  "old"             s:coder:z4a1…  kept               kept: a shell or a process agents-io did not start runs there
+```
+
+- CLI: `aio close <key>… [--force]` (exit 65 refused, 69 away or too old, 70 `close_failed`, 77);
+  `aio archive <key>… [--keep-open] [--force]` (`archived s1 (…); closed herdr w1:p3`, or `…; herdr
+  w1:p3 left open: … (aio close s1 --force)`; the archive's exit code); `aio panes clean [--on
+  <machine>] [--dry-run] [--unknown] [--force] [--json]` (exit 1 when a close failed). A refusal on
+  stderr starts with its code (`session_busy: box-a: …`).
+- Standalone, no daemon: `aio exec panes clean [--dry-run]` on the machine while its executor is
+  stopped (under its state lock; exit 75 while it runs: the host's `aio panes clean` reaches it):
+  journal and herdr only, so only tabs without a live agent (`exited`); a live one is said and kept.
+  `--dry-run` reads the journal only (`Journal.read`: not even a torn last record is cut); its
+  closes are no session's, so a restart that finds one unfinished tells no session.
+- Chat: `/close [--force]` closes the topic's session's tab; `/archive [--keep-open | --force]`
+  closes it too and its reply says so or why not.
+
+**PL-9 amendment** (replaces "never moves, resizes, splits, focuses or closes a tab or pane"; in
+docs/INVARIANTS.md): "… it never moves, resizes, splits or focuses a tab or pane, and closes only a
+pane of a tab it opened itself: one its journal records (`tab.done`: tab id and terminal id; the
+`launch` pid with its start time), after re-checking on a fresh `pane list`, before each signal and
+each write, that the terminal id is listed and its root process is that pid with that start
+running the harness or its launcher (never a shell), or that herdr says that pane exited on the
+same server; it closes only by `pane close <pane>` (closing our pane of a tab a person split lets
+herdr resize the panes left: allowed); it signals only the process it launched (SIGTERM; SIGKILL
+only when forced), never one in a terminal it adopted or one a person started. It closes when the
+session is archived or closed on request (refused while a turn runs, someone may be typing, or at
+a startup screen, unless forced: Stop first), when that agent exited cleanly by itself (after
+`pane.closeExitedMs`), and on the owner's clean-up. A close never deletes the harness's transcript
+or the session (PL-11)." PL-11 gains: "archiving a pane-hosted session closes its tab (PL-9) unless
+asked not to; the archive itself never fails because of it."
+
+**Increments** (planned as three PRs; built together):
+
+- **Close 1, executor**: `pane close <id>` in the allowlist (one id, no flags); `Journal.tabs`,
+  `tab.moved`, `close` / `close.sig` / `close.done`, `tab.done.label` / `.serverId` / `.at`;
+  `paneClose`, feature `pane.close`, the own check, the signals, the exit grace, restarts. Fake
+  herdr: `pane close`, `tab close`, a server identity, an exited flag (an ended pane kept until
+  closed); claude-stub ends on SIGTERM as on `/exit` (and a mode that ignores it, and a crash).
+- **Close 2, host**: `session.close`, `session.archive.close` / `.force`, `session.closing` through
+  the executor filter, the KernelContext calls, `aio close`, `aio archive --keep-open`, `/close`,
+  `/archive`'s reply; HOSTS §4.26, CHANNELS, INVARIANTS PL-9 and PL-11.
+- **Close 3, clean-up**: `pane.tabs`, `aio panes clean`, `aio exec panes clean`.
+
+**Tests** (fake herdr and stub claude only; a test signals only processes it started, the
+in-process ones record their signals and send none): executor (`pane.local.test.ts`, "closing what
+it opened"): archive-like close ends the launched pid (SIGTERM, `close.sig` first) and closes its
+pane by id, `session.closing` first, one notice, the transcript kept, the next message `--resume`
+in one new tab, a copy of the command answered from the journal; `session_busy` (registry busy),
+`input_pending` (text in the box, an unreadable screen) with nothing written or sent, `force` over
+typed text; `force` presses Escape on a working screen and SIGKILLs a stub that ignores SIGTERM
+only once its transcript is quiet; without force a stub that outlives the wait is `closing`, its
+pane closes once it ends, a message meanwhile is refused; a terminal another hand started is
+`not_ours`, a headless binding `headless`, nothing signalled; a clean exit closes after the grace,
+a crash keeps the tab, a terminal id given to another process on another server identity is never
+closed; a restart before the signal gives the close up (notice, nothing ended, copy `unknown`), one
+after it finishes once the agent ended with no second signal; `pane.tabs`; `aio exec panes clean`
+(dry run, then close; a live agent kept). End to end (`pane-close.e2e.test.ts`, daemon and
+`aio-exec` from source): `aio archive` ends the stub by SIGTERM and closes `w1:p2` only, the hook
+event in the host log with `machine`, the transcript kept, unarchive and a message `--resume` in
+`w1:p3`, `aio close`; a crashed stub's tab listed by `aio panes clean --dry-run` (nothing closed),
+then closed, a person's tab in the same herdr never listed or closed. Protocol (`exec-wire.test.ts`):
+the command, cid, answer, tab listing, error codes, the event.
+
+**Failures, in short**: herdr down: refused, nothing done (a pending exit close waits for the next
+start). Pane already gone: done. Process won't end: `closing`, then `close_failed process` after a
+second wait, the tab left. Pane close fails: the agent has ended, the tab is left for `aio panes
+clean`. Machine away: refused (`unreachable`), an archive still archives.
+
+**Design review (2026-12-05), how each finding was taken.** (1) Taken: the own check needs the root
+`shell_pid` to be the journaled pid, a journaled start time, and a command line that is the harness
+or the launcher (`holdsPid`'s foreground match and a missing start no longer pass). (2) Taken: a
+shell at the root is never ours, not even by default in the clean-up; the `idle` and `failed`
+classes are gone (a failed start whose launcher waits for Enter is ours by its launcher; one whose
+`exec` failed shows a shell and is kept). (3) Taken: `tab.done` journals herdr's server identity;
+`exited` only on herdr's explicit flag and the same identity; herdr not answering is never "no
+process". (4) Taken: identity is the terminal id plus the root process; the pane id comes from the
+same snapshot; only `pane close`; a record without tab or terminal id is never closed; one close at
+a time per server with a fresh list. (5) Taken (the first option): `close.sig` before each signal;
+a restart gives up a close that has none. (6) Taken: SIGTERM, then a wait of `pane.closeWaitMs` (60
+s) answered `closing` beyond it; SIGKILL only with `force` and a quiet transcript; a zombie counts
+as ended. (7) Partly: the close runs on the binding's command order, typed input under way is
+`session_busy`, a message during a pending close is refused, a launch waiting for its launcher is
+called off first; **not taken**: refusing while the harness has live child processes, because
+Claude Code's MCP servers are children of every session, so every close would be refused; SIGTERM
+lets Claude Code end its background shells as `/exit` does, and what it does with them is in the
+checks below. (8) Taken: a startup screen is `input_pending` unless `force` (the simpler of the two
+options). (9) Taken: `session.closing` is written by the executor after the refusals, with `close`;
+the host writes nothing before. (10) Taken: a terminal found again by its process is `tab.moved`;
+a record goes only when a close finds its pane closed or gone. (11) Taken: only a clean exit (its
+registry file removed) closes after the grace; a crash keeps its tab; §9 (b) stays open for the
+owner. (12) Taken: a running agent whose session this host does not know is kept unless `--force`,
+and listed. (13) Taken: one state directory per executor, its own lock (written above). (14)
+Taken: the PL-9 text allows the resize of a split tab's other panes; `input_pending` replaces
+`agent_blocked` for a close; a close the host did not hear back is `pending`.
+
+**Code review (2026-12-05), how each finding was taken.** (1) Taken: a replay of
+`session.archive`'s `opId` answers the receipt only and closes nothing (the session may have been
+put back and started in a new tab since); a close runs only while the session is archived now. (2)
+Taken: a forced close with no session following the agent reads its transcript's size from the
+file (journaled uuid, the instance's Claude Code directories); a transcript still growing after 10
+s gets no SIGKILL (`closing`), as PL-9 says. (3) Taken: with `tab` a live agent is refused
+`session_busy` (a launcher is ended), `pane.tabs` marks an earlier start's live agent `closable:
+false`, and the host sends `tab` only for those; the adopted-terminal check stays for closes
+without `tab` (a `tab` names a start in the journal, never a hand's terminal, and the own check
+proves it). (4) Taken: `aio panes clean --unknown` widens what is closed, `--force` only passes
+refusals. (5) Taken: `pane.closeWaitMs` is at most 60 s and the host waits 150 s (above the
+executor's worst case); `pending` says the close may still finish there. (6) Partly: an unknown or
+revoked machine, or an earlier enrolment of it, is `unreachable`; a session with no binding row
+there stays `not_running`, because rows are never deleted, so no open (and no tab) was ever sent
+for it. (7) Taken as a notice: `session.closing` means a close began; when it then ends nothing
+(the process not ours by then, an agent that does not end; a restart before the signal already had
+one) a notice in the session says so; no new event type. (8) Taken: a close that ended nothing
+(`step: "process"`, `abandoned`) is no reason for a later exit, which is an exit with its grace.
+(9) Taken: `aio exec panes clean`'s unfinished closes tell no session at a restart; its
+`--dry-run` reads with `Journal.read` (nothing cut, created or appended). (10) Taken: a tab herdr no
+longer lists with nothing of ours running is forgotten (`tab.gone`) by `pane.tabs`, a close and
+the standalone clean-up. (11) Taken: the own check's refusal is `detail.reason: "unproven"`,
+`refused` in an archive's answer and said by the CLI and chat; `not_ours` stays for another hand's
+terminal (`skipped`). (12) Taken: `aio close` prints `<code>: <message>` on stderr. (13) **Not
+taken**: a close cannot meet a launch under way, because both run on the binding's command order
+(the close waits behind the open or message that launches); the cancel the first review asked
+for was unreachable and is gone, and `closeRefusal` answers `session_busy` should a launch ever be
+under way. The two notes (SIGKILL reaches only the one pid, so Claude Code's children may be
+orphaned; "clean exit = registry file removed" unverified) are in the checks below.
+
+**Checks still open** (herdr 0.9.3 and Claude Code, on a real machine): whether `pane list` says a
+pane's process exited, and how; whether herdr keeps such a pane or removes it (the latter makes
+the exit grace a no-op); whether closing a tab's last pane closes the tab; whether `session list`
+gives a server id or pid and start; whether tab and pane ids are positional; how long Claude Code's
+SessionEnd hooks run on SIGTERM, and what it does with background shells and MCP servers; whether
+`/exit` and SIGTERM remove its registry file (`sessions/<pid>.json`) and a crash leaves it; that
+an older session reader skips the unknown durable event type `session.closing` (rollback); what
+happens to Claude Code's child processes (MCP servers, background shells) after a forced SIGKILL,
+which reaches only the journaled pid.
+
+**As built (2026-12-05).** Executor: `pane/close.ts` (the own check, `endProcess`, `closePane`),
+`pane/clean.ts` (`aio exec panes clean`), `HostRuntime.paneClose` / `runClose` / `exitClose` /
+`resumeCloses` / `paneTabs` in `bindings.ts`, `PaneSession.closeRefusal` and the `ended` / `moved`
+hooks, `PaneHerdr.paneClose` / `serial` and the server identity, config `pane.closeExitedMs` /
+`pane.closeWaitMs` (also in `executors.local.pane`). Host: `ExecutorHost.bindingByBid` /
+`lastGen` / `abandonCommand`, `closeOnMachine` and `panesClean` in the executors module (its CLI
+`aio panes`), `session.closing` through the executor filter (machine added), `Gateway.closeSession`
+/ `withArchiveClose`, the frame in `local-server.ts`, `LocalClient.closeSession`, `aio close`,
+`aio archive --keep-open --force`, `/close`, `/archive [--keep-open | --force]`. Not built:
+`aio exec panes clean` through a running executor's socket (it refuses with exit 75 while one
+runs); `opId` on `session.close` (a second close answers `not_running`); a refusal on live child
+processes (above); anything on the hook point.
+
+Rollback: revert, the executor first. An older executor lists no `pane.close`: the host answers
+`unsupported` (`executor_too_old`) and an archive's close `refused`, nothing is closed, as before;
+its journal reducer skips `close`, `close.sig`, `close.done`, `tab.moved`, `tab.gone` and the new `tab.done`
+fields, and its allowlist refuses `pane close` again. Reverting the host: `session.close` is an
+unknown frame, `session.archive.close` / `.force` are ignored (archive only), `aio close` and `aio
+panes` are unknown commands, and `session.closing` events already in a log are an event type an
+older reader skips **(check)**.
+
 ## 6. Proposed invariants (PL)
 
 Added to docs/INVARIANTS.md with the increments that make them true:
@@ -2531,7 +2870,9 @@ Added to docs/INVARIANTS.md with the increments that make them true:
   native id a live process holds, and sends keys only into a pane it bound (its own, or an adopted
   observed one) under OV-4 and OV-5, plus the one launch line into the tab it just opened. A model's
   settings and the harness's environment reach that harness only through the executor's local
-  launcher: never through herdr, a shell line or the launcher's arguments (PL-2).
+  launcher: never through herdr, a shell line or the launcher's arguments (PL-2). (*Amended with
+  §5.7, built:* it closes only panes of tabs it opened itself, after the own check; docs/INVARIANTS.md
+  has the amended text.)
 - **PL-10** (added with §4.5 step 1, another machine's with step 2) A listing of earlier sessions
   serves titles only to whom may read them (owners and hosts; another principal only the hosted
   sessions it holds, and no executor is asked for it), reads only metadata (each listed native
@@ -2598,8 +2939,8 @@ step 3), observe-only §8.4 (pane-only instances, with §5.6 step 1b), this page
 - **Plain terminals from agents-io, agents from a display's node**: a plain terminal is the display's
   node's (its narrow `terminal.start`); an agent in a pane is agents-io's (§5). Neither starts the
   other's.
-- **Arranging or reusing tabs**: agents-io opens a new tab and leaves layout, focus and closing to the
-  person and the display; a restart after an exit opens another new tab rather than typing into the
+- **Arranging or reusing tabs**: agents-io opens a new tab and leaves layout and focus to the person
+  and the display, and closing too except for its own tabs (§5.7); a restart after an exit opens another new tab rather than typing into the
   old one (§5.2).
 - **herdr's `agent.start` and `agent prompt` for pane sessions**: `agent.start` runs only the kind's
   canonical executable and could take a model's settings only through herdr; `agent prompt` submits
@@ -2651,3 +2992,10 @@ step 3), observe-only §8.4 (pane-only instances, with §5.6 step 1b), this page
 - **After an exit** (§5.2): a new tab with `--resume` (recommended; the old tab ends with the agent,
   since its shell `exec`'d into it), after the held check, binding a process that already holds the
   id instead of starting a second one.
+- **Closing (§5.7; built with the recommended answers, each easy to change)**, for the owner: (a) who may close, or archive and so close, a tab on the
+  person's screen: as PL-11 (owners, host connections and the session's holder, so a display's
+  plugin may close the tabs of the sessions it holds; recommended), or owners only; (b) the exit
+  grace, 10 s by default, and failed starts keeping their tab until a close or the clean-up
+  (recommended: their screen says why), or closing those after the grace too; (c) `--force`
+  discarding text a person left in the input box (recommended: one flag that also stops a running
+  turn), or a running turn only, never typed text.

@@ -16,6 +16,68 @@
     },
     "archivedAt": {
       "type": "number"
+    },
+    "close": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "const": "closed",
+              "type": "string"
+            },
+            {
+              "const": "not_running",
+              "type": "string"
+            },
+            {
+              "const": "closing",
+              "type": "string"
+            },
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "const": "skipped",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "type": "string"
+            }
+          ]
+        },
+        "pane": {
+          "additionalProperties": true,
+          "type": "object",
+          "required": [
+            "mux",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          }
+        },
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
     }
   }
 }

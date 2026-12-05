@@ -314,7 +314,36 @@ export const ClientFrame = Type.Union([
    * Errors: `not_found` (no such session), `forbidden`, `unsupported` (a task run's `run:` key).
    * `opId` (optional, `OpId`): the same `opId` again answers the kept answer.
    */
-  Type.Object({ v: V, type: Type.Literal('session.archive'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), archived: Type.Optional(Type.Boolean()), opId: Type.Optional(OpId) }),
+  Type.Object({
+    v: V,
+    type: Type.Literal('session.archive'),
+    id: Type.String(),
+    sessionKey: Type.String({ minLength: 1 }),
+    archived: Type.Optional(Type.Boolean()),
+    opId: Type.Optional(OpId),
+    /**
+     * Feature `session.close` (docs/HOSTS.md §4.26; INVARIANTS PL-9): with `archived: true`, also end
+     * the agent agents-io started in a herdr tab for this session and close that tab (default
+     * `true`; `false` leaves it running). The archive is done first and never fails because of it:
+     * the answer's `close` says what happened. Ignored when putting a session back.
+     */
+    close: Type.Optional(Type.Boolean()),
+    /** With `close`: stop a running turn first and close over text left in the tab's input box. */
+    force: Type.Optional(Type.Boolean()),
+  }),
+  /**
+   * End the agent agents-io started in a herdr tab for this session and close that tab, without
+   * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
+   * opened itself, proven by its machine's executor journal; never a terminal it adopted or a process
+   * a person started. Nothing is deleted: the session stays (and in `sessions.past`), and its next
+   * message starts the agent again with `--resume` in a new tab. Refused while a turn runs
+   * (`session_busy`) or the tab's input box holds text (`input_pending`) unless `force` (a running
+   * turn is stopped first). Value: `SessionCloseAnswer`. Who may: as `session.archive`. Errors:
+   * `not_found`, `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` |
+   * `executor_too_old`), `session_busy`, `input_pending`, `herdr_unavailable`, `close_failed`
+   * (`detail.step`: `process` | `tab`), `unreachable` (its machine is away: refused, never queued).
+   */
+  Type.Object({ v: V, type: Type.Literal('session.close'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }), force: Type.Optional(Type.Boolean()) }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -711,7 +740,51 @@ export type SessionsPastAnswer = Static<typeof SessionsPastAnswer>;
  * `session.archive`'s answer (feature `session.archive`): the session, whether it is archived now,
  * and since when (epoch ms of its `session.archived`; absent when it is not).
  */
-export const SessionArchiveAnswer = Type.Object({ sessionKey: Type.String(), archived: Type.Boolean(), archivedAt: Type.Optional(Type.Number()) }, { additionalProperties: true });
+/**
+ * `session.close`'s answer (feature `session.close`, docs/HOSTS.md §4.26): `closed` the agent ended
+ * and its tab is closed; `not_running` nothing of agents-io's was left to close; `closing` the agent
+ * was asked to end and has not yet (its tab closes when it ends); `pending` the machine did not
+ * answer in time (the link dropped, or its executor did not answer: it may still close there):
+ * `aio panes clean` shows what is left. `pane`: the tab's pane.
+ */
+export const SessionCloseAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing'), Type.Literal('pending')]),
+    pane: Type.Optional(Type.Object({ mux: Type.String(), server: Type.Optional(Type.String()), id: Type.String() }, { additionalProperties: true })),
+  },
+  { additionalProperties: true },
+);
+export type SessionCloseAnswer = Static<typeof SessionCloseAnswer>;
+
+/**
+ * What an archive did to the session's tab (`SessionArchiveAnswer.close`, feature `session.close`):
+ * a `SessionCloseAnswer`'s `state` and `pane`, or `skipped` (nothing to close: headless, or adopted
+ * from another hand) or `refused` (`code` and `message` as `session.close` would refuse, also a tab
+ * agents-io opened that it cannot prove its own now: `detail.reason` `unproven`). A replay of the
+ * archive (`opId`) has no `close`: it closes nothing again.
+ */
+export const SessionArchiveClose = Type.Object(
+  {
+    state: Type.Union([Type.Literal('closed'), Type.Literal('not_running'), Type.Literal('closing'), Type.Literal('pending'), Type.Literal('skipped'), Type.Literal('refused')]),
+    pane: Type.Optional(Type.Object({ mux: Type.String(), server: Type.Optional(Type.String()), id: Type.String() }, { additionalProperties: true })),
+    code: Type.Optional(Type.String()),
+    message: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type SessionArchiveClose = Static<typeof SessionArchiveClose>;
+
+export const SessionArchiveAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    archived: Type.Boolean(),
+    archivedAt: Type.Optional(Type.Number()),
+    /** Feature `session.close`: what archiving did to the session's herdr tab (absent: nothing asked, a session never created in a tab, or a daemon without the feature). */
+    close: Type.Optional(SessionArchiveClose),
+  },
+  { additionalProperties: true },
+);
 export type SessionArchiveAnswer = Static<typeof SessionArchiveAnswer>;
 
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
@@ -819,7 +892,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.close → `SessionCloseAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -832,5 +905,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

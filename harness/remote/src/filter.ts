@@ -82,6 +82,8 @@ const HARNESS_BODIES = new Set([
   'request.resolved',
   'usage',
   'notice',
+  // The hook point before a pane-hosted agent is ended and its tab closed (session-placement §5.7).
+  'session.closing',
 ]);
 
 /** Notice codes only the host writes about executors (and, observe-only §2.5, about an observed session's end); an executor's are rewritten to `other` (§6.7). */
@@ -131,6 +133,12 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     case 'session.ready':
       if (typeof b.nativeId === 'string') b.nativeId = `${ctx.machineId}/${b.nativeId}`;
       break;
+    case 'session.closing': {
+      // The hook point before a close (session-placement §5.7): the machine as this host names it, beside the executor's instance and native id (names only).
+      const t = b.transcript !== null && typeof b.transcript === 'object' && !Array.isArray(b.transcript) ? (b.transcript as Record<string, unknown>) : {};
+      b.transcript = { ...(typeof t.instance === 'string' ? { instance: t.instance } : {}), ...(typeof t.nativeId === 'string' ? { nativeId: t.nativeId } : {}), machine: ctx.machineName };
+      break;
+    }
   }
   const turnId = typeof b.turnId === 'string' ? b.turnId : e.turnId;
   if (turnId === undefined) return { event: e, effects };

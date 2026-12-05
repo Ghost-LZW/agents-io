@@ -1182,6 +1182,82 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
+            "cid",
+            "n",
+            "op",
+            "bid",
+            "gen",
+            "he",
+            "why"
+          ],
+          "properties": {
+            "t": {
+              "const": "cmd",
+              "type": "string"
+            },
+            "cid": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "n": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "op": {
+              "const": "paneClose",
+              "type": "string"
+            },
+            "bid": {
+              "pattern": "^b_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "gen": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "esid": {
+              "pattern": "^e_[a-z2-7]{26}$",
+              "type": "string"
+            },
+            "he": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "why": {
+              "anyOf": [
+                {
+                  "const": "archive",
+                  "type": "string"
+                },
+                {
+                  "const": "close",
+                  "type": "string"
+                },
+                {
+                  "const": "clean",
+                  "type": "string"
+                }
+              ]
+            },
+            "by": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            },
+            "force": {
+              "type": "boolean"
+            },
+            "tab": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
         }
       ]
     },

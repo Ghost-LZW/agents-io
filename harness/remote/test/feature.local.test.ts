@@ -3,7 +3,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { KernelContext, KernelOutcome, ModuleCliArgs } from '@agents-io/protocol';
-import { ask, executorsInstance, executorsModule } from '../src/feature.js';
+import type { ExecPaneTab } from '@agents-io/protocol';
+import type { ExecutorHost } from '../src/host.js';
+import { ask, executorsInstance, executorsModule, panesClean } from '../src/feature.js';
 import { FakeLog, joinReq, tmp } from './helpers.js';
 
 /*
@@ -44,7 +46,7 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(executorsModule.config!.defaultEnabled).toBe(false);
     expect(executorsModule.config!.resolve({}, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 7443 } });
     expect(executorsModule.config!.resolve({ listen: { port: 9000 }, publicUrl: 'http://h.example:9000/' }, {} as never)).toEqual({ listen: { host: '0.0.0.0', port: 9000 }, publicUrl: 'http://h.example:9000' });
-    expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'observe']);
+    expect(Object.keys(executorsModule.cli!)).toEqual(['executor', 'panes', 'observe']);
     expect(executorsModule.admin!.routes!.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /api/executors', 'POST /api/executors/:machine/approve', 'POST /api/executors/:machine/reject', 'POST /api/executors/:machine/revoke']);
   });
 
@@ -162,5 +164,67 @@ describe('feature module executors (host-executor §4.1)', () => {
     expect(await executorsModule.cli!.executor!.run(a)).toBe(0);
     w.mockRestore();
     expect(out).toBe(`${link}\n\nOn box-a: aio exec join '${link}'\nthen approve it: aio executor approve box-a. The link is valid until 2026-01-01T00:00:00.000Z.\n`);
+  });
+
+  it('aio panes clean: an exited tab and an earlier start\'s launcher by tab; an archived session\'s current agent without; an earlier start\'s live agent, a session in use and (without --unknown) an unknown one kept; --force passes refusals only #PL-9', async () => {
+    const tab = (bid: string, cid: string, state: ExecPaneTab['state'], current: boolean, closable: boolean, why?: string): ExecPaneTab => ({ bid, cid, server: 'default', pane: `w1:${bid}`, state, current, closable, ...(why ? { why } : {}) });
+    const tabs = [
+      tab('p1', 'o1', 'exited', false, true),
+      tab('p2', 'o2', 'running', false, true),
+      tab('p3', 'o3', 'running', false, false, 'an agent agents-io started still runs there, not followed now: aio close <its session> ends it, or end it there'),
+      tab('p4', 'o4', 'running', true, true),
+      tab('p5', 'o5', 'running', true, true),
+      tab('p6', 'o6', 'running', true, true),
+    ];
+    const keys: Record<string, string> = { p1: 's1', p2: 's2', p3: 's3', p4: 's-archived', p5: 's-in-use', p6: 's-unknown' };
+    const sent: Record<string, unknown>[] = [];
+    let answer: ((r: unknown) => void) | undefined;
+    const host = {
+      enroll: { list: () => [{ name: 'box-a', machineId: 'm1', state: 'approved' }] },
+      machine: () => ({ name: 'box-a', machine_id: 'm1', state: 'approved' }),
+      isLive: () => true,
+      execInfo: () => ({ features: ['query', 'pane', 'pane.close'] }),
+      query: async () => ({ ok: true, value: { tabs } }),
+      bindingByBid: (bid: string) => ({ bid, session_key: keys[bid], machine_id: 'm1' }),
+      result: () => new Promise((r) => (answer = r)),
+      lastGen: () => 1,
+      enqueue: (bid: string, op: string, cid: string, body: Record<string, unknown>) => {
+        sent.push({ bid, op, ...body });
+        queueMicrotask(() => answer?.({ t: 'res', cid, ok: true, value: { state: 'closed' } }));
+      },
+      pump: () => {},
+      abandonCommand: () => {},
+    } as unknown as ExecutorHost;
+    const k = { sessions: { list: () => [{ sessionKey: 's-archived', archivedAt: 1 }, { sessionKey: 's-in-use' }, { sessionKey: 's1' }, { sessionKey: 's2' }, { sessionKey: 's3' }] } } as unknown as KernelContext;
+    const out = await panesClean(k, host, { dryRun: false, force: false });
+    expect(out.map((l) => [l.where, l.action, l.why])).toEqual([
+      ['herdr w1:p1', 'closed', undefined],
+      ['herdr w1:p2', 'closed', undefined],
+      ['herdr w1:p3', 'kept', tabs[2]!.why],
+      ['herdr w1:p4', 'closed', undefined],
+      ['herdr w1:p5', 'kept', 'in use'],
+      ['herdr w1:p6', 'kept', 'its session is unknown here: --unknown closes it'],
+    ]);
+    expect(sent).toEqual([
+      { bid: 'p1', op: 'paneClose', gen: 1, why: 'clean', by: 'aio panes clean', tab: 'o1' },
+      { bid: 'p2', op: 'paneClose', gen: 1, why: 'clean', by: 'aio panes clean', tab: 'o2' },
+      { bid: 'p4', op: 'paneClose', gen: 1, why: 'clean', by: 'aio panes clean' },
+    ]);
+    // --unknown takes the unknown session's agent too (still with the refusals); --force alone does not, it only passes refusals.
+    sent.length = 0;
+    await panesClean(k, host, { dryRun: false, force: true });
+    expect(sent.map((x) => [x.bid, x.force])).toEqual([
+      ['p1', true],
+      ['p2', true],
+      ['p4', true],
+    ]);
+    sent.length = 0;
+    await panesClean(k, host, { dryRun: false, force: false, unknown: true });
+    expect(sent.map((x) => [x.bid, x.force])).toEqual([
+      ['p1', undefined],
+      ['p2', undefined],
+      ['p4', undefined],
+      ['p6', undefined],
+    ]);
   });
 });

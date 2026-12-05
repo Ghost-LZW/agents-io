@@ -61,6 +61,7 @@ import {
   type SessionConfigSet,
   type SessionsPastAnswer,
   type SessionArchiveAnswer,
+  type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
 } from '@agents-io/protocol';
@@ -310,10 +311,21 @@ export class LocalClient {
    * true); `opId` (default: none) makes a retry answer the first. A refusal throws a `CommandError`
    * with its code and `detail`.
    */
-  async archive(sessionKey: string, archived = true, opId?: string): Promise<SessionArchiveAnswer> {
-    const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async archive(sessionKey: string, archived = true, opId?: string, o: { close?: boolean; force?: boolean } = {}): Promise<SessionArchiveAnswer> {
+    const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}), ...(o.close !== undefined ? { close: o.close } : {}), ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionArchiveAnswer;
+  }
+
+  /**
+   * End the agent agents-io started in a herdr tab for a session and close that tab (`session.close`,
+   * feature `session.close`): `force` stops a running turn first and closes over typed text. A
+   * refusal throws a `CommandError` with its code and `detail`.
+   */
+  async closeSession(sessionKey: string, o: { force?: boolean } = {}): Promise<SessionCloseAnswer> {
+    const r = (await this.request({ type: 'session.close', sessionKey, ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionCloseAnswer;
   }
 
   /**

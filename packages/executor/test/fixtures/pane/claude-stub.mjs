@@ -52,12 +52,22 @@ const typed = process.env.HERDR_PANE_ID ? join(dirname(record), `pane-${process.
 let taken = 0;
 writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: id, cwd: process.cwd(), kind: 'interactive', entrypoint: 'cli', status: 'idle', procStart }));
 const quit = `${record}.quit`;
+// SIGTERM (a close, session-placement §5.7) ends it as /exit would: its registry file removed, the
+// last line written, exit 0, unless the test said to ignore it (`.ignore-term`). `.crash-<pid>` ends it at
+// once without cleaning up (a crash: its registry file stays).
+process.on('SIGTERM', () => {
+  if (existsSync(`${record}.ignore-term`)) return;
+  appendFileSync(`${record}.ended`, JSON.stringify({ ended: 'SIGTERM', pid: process.pid }) + '\n');
+  rmSync(reg, { force: true });
+  process.exit(0);
+});
 const t = setInterval(() => {
   if (typed && existsSync(typed)) {
     const all = readFileSync(typed, 'utf8').split('\n').filter(Boolean);
     for (const line of all.slice(taken)) turn(JSON.parse(line));
     taken = all.length;
   }
+  if (existsSync(`${record}.crash-${process.pid}`)) process.exit(1);
   if (!existsSync(quit)) return;
   clearInterval(t);
   rmSync(reg, { force: true });

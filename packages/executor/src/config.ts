@@ -101,6 +101,14 @@ export const ExecutorConfigSchema = Type.Object(
            * `headless` (the built-in default until pane input lands). `aio exec pane default` sets it.
            */
           default: Type.Optional(Type.Union([Type.Literal('pane'), Type.Literal('headless')])),
+          /**
+           * A tab agents-io opened whose agent exited by itself cleanly is closed this long after the
+           * exit, when herdr keeps it (docs/design/session-placement §5.7; default 10 s); `false`
+           * keeps such tabs open. A crash or a failed start keeps its tab (its screen says why).
+           */
+          closeExitedMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0, maximum: 3_600_000 }), Type.Literal(false)])),
+          /** How long a close waits for the agent to end after SIGTERM before it answers `closing` (§5.7; default and at most 60 s: the host waits 150 s for a close's answer). */
+          closeWaitMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 60_000 })),
         },
         { additionalProperties: false },
       ),
@@ -211,6 +219,10 @@ export interface PaneSettings {
   default: 'pane' | 'headless';
   /** `observe.claudeConfigDirs` (absent: the defaults), where a pane's registry file and transcript are looked for besides its own `CLAUDE_CONFIG_DIR`. */
   claudeConfigDirs?: string[];
+  /** §5.7: the grace before a tab whose agent exited cleanly is closed (`false`: never). Default 10 s. */
+  closeExitedMs: number | false;
+  /** §5.7: how long a close waits for the agent to end after SIGTERM. Default 60 s. */
+  closeWaitMs: number;
 }
 
 /** The `observe` section resolved (observe-only §2.2). */
@@ -386,6 +398,8 @@ export function paneSettings(file: ExecutorConfigFile, path: (p: string) => stri
     startTimeoutMs: p.startTimeoutMs ?? 30_000,
     default: p.default ?? 'headless',
     ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(path) } : {}),
+    closeExitedMs: p.closeExitedMs ?? 10_000,
+    closeWaitMs: p.closeWaitMs ?? 60_000,
   };
 }
 

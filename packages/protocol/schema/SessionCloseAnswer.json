@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionCloseAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "state"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "closed",
+          "type": "string"
+        },
+        {
+          "const": "not_running",
+          "type": "string"
+        },
+        {
+          "const": "closing",
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "type": "string"
+        }
+      ]
+    },
+    "pane": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "mux",
+        "id"
+      ],
+      "properties": {
+        "mux": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -6,7 +6,11 @@
 // Code screen whose input box holds what `pane send-text` typed (bracketed-paste marks removed);
 // `pane send-keys … enter` hands the box's text to the pane's agent (a line in `pane-<n>.typed`,
 // which claude-stub.mjs reads) and empties the box. `dialog: true` on a pane shows a dialog instead.
-import { spawn } from 'node:child_process';
+// Closing (session-placement §5.7): `session list` says the server's identity (`serverId`), `pane
+// list` says a pane `exited` once its shell's process ended (this herdr keeps such panes until
+// closed), `pane close <pane>` removes it and `tab close <tab>` removes its panes (ending a process
+// still running there with SIGHUP, as a closed terminal would: only processes this fake started).
+import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +52,7 @@ const done = (code = 0) => {
 };
 if (verb === 'session list') {
   if (!state.running) done(1);
-  out({ sessions: [{ name: 'default', default: true, running: true }] });
+  out({ sessions: [{ name: 'default', default: true, running: true, id: state.serverId ?? 'fake-server-1' }] });
   done();
 }
 if (!state.running) done(1);
@@ -88,8 +92,23 @@ switch (verb) {
     out({ id: '1', result: { agents: [] } });
     done();
   case 'pane list':
-    out({ id: '1', result: { panes: (state.panes ?? []).map((p) => ({ pane_id: p.pane, terminal_id: p.terminal })) } });
+    out({ id: '1', result: { panes: (state.panes ?? []).map((p) => ({ pane_id: p.pane, terminal_id: p.terminal, tab_id: p.tab ?? `w1:t${p.pane.split('p')[1]}`, ...(running(p.shellPid) ? {} : { exited: true }) })) } });
     done();
+  case 'pane close':
+  case 'tab close': {
+    const id = argv[2];
+    const gone = (state.panes ?? []).filter((p) => (verb === 'pane close' ? p.pane === id : (p.tab ?? `w1:t${p.pane.split('p')[1]}`) === id));
+    if (!gone.length) done(1);
+    for (const p of gone) {
+      try {
+        process.kill(p.shellPid, 'SIGHUP');
+      } catch {}
+    }
+    state.closed = [...(state.closed ?? []), ...gone.map((p) => p.pane)];
+    state.panes = (state.panes ?? []).filter((p) => !gone.includes(p));
+    out({ id: '1', result: {} });
+    done();
+  }
   case 'pane read': {
     const p = (state.panes ?? []).find((x) => x.pane === argv[2]);
     if (!p) done(1);
@@ -117,6 +136,20 @@ switch (verb) {
   }
   default:
     done(2);
+}
+
+/** Whether a pane's process still runs (a zombie has ended). */
+function running(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    return !execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
+  } catch {
+    return false;
+  }
 }
 
 /** A Claude Code 2.1 screen as `pane read --source visible` prints it. */

@@ -74,6 +74,8 @@ import {
   type PastSession,
   type SessionsPastAnswer,
   type SessionArchiveAnswer,
+  type SessionArchiveClose,
+  type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
   type RunConfigApplies,
@@ -1267,10 +1269,11 @@ export class Gateway {
       features: () => gw().clientFeatures(),
       createSession: (args, origin) => gw().createSession(args, origin) as ReturnType<KernelBackend['createSession']>,
       sessionsPast: (q, origin) => gw().sessionsPast(q, origin) as ReturnType<KernelBackend['sessionsPast']>,
-      archiveSession: async (key, archived, origin) => {
+      archiveSession: async (key, archived, origin, opts) => {
         const { seq: _seq, ...r } = gw().archiveSession(key, archived, origin);
-        return r as Awaited<ReturnType<KernelBackend['archiveSession']>>;
+        return (await gw().withArchiveClose(r, key, archived, origin, opts ?? {})) as Awaited<ReturnType<KernelBackend['archiveSession']>>;
       },
+      closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       models: async (q) => {
         const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -5935,14 +5938,93 @@ ${a.summary}` }],
     });
   }
 
-  /** The `session.archive` frame (LocalHost): once per principal and `opId` when it has one (PR-3); `archiveSession`. */
-  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+  /**
+   * The `session.archive` frame (LocalHost): once per principal and `opId` when it has one (PR-3);
+   * `archiveSession`. Then (feature `session.close`) the session's herdr tab is closed unless
+   * `close: false` (`withArchiveClose`). Not part of the receipt and never run on a replay: the
+   * replay answers the receipt only (no `close`), since by then a message may have put the session
+   * back and started it again in a new tab, which an old request must not end (`aio close` closes
+   * it on purpose).
+   */
+  async sessionArchive(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     const archived = args.archived ?? true;
-    if (args.opId === undefined) return this.archiveSession(args.sessionKey, archived, origin);
-    return this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
+    const opts = { ...(args.close !== undefined ? { close: args.close } : {}), ...(args.force ? { force: true } : {}) };
+    if (args.opId === undefined) return this.withArchiveClose(this.archiveSession(args.sessionKey, archived, origin), args.sessionKey, archived, origin, opts);
+    const r = await this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.archive', sessionKey: args.sessionKey }, async (op) =>
       this.archiveSession(args.sessionKey, archived, origin, { within: (answer, seq) => op.settle(answer, seq) }),
     );
+    if (r.replayed) return r;
+    return this.withArchiveClose(r, args.sessionKey, archived, origin, opts);
+  }
+
+  /**
+   * Feature `session.close` (PL-11 with PL-9, docs/HOSTS.md §4.26): an archive done, the session's
+   * herdr tab is closed (`close`, default true with `archived: true`), and the answer says how in
+   * `close`; the archive never fails because of it: a session never created in a tab has no
+   * `close`, one agents-io did not start (adopted, another hand's: `not_ours`) is `skipped`, a
+   * refusal (busy, typed, herdr down, away, an older executor, a tab agents-io opened that it cannot
+   * prove its own now: `unproven`) `refused` with its code and message. Only while the session is
+   * archived now (a message may have put it back meanwhile).
+   */
+  async withArchiveClose<R extends Outcome>(r: R, key: string, archived: boolean, origin: Origin, o: { close?: boolean; force?: boolean }): Promise<R> {
+    if (!r.ok || !archived || o.close === false || this.index.archivedAt(key) === undefined) return r;
+    const place = this.placeRecord(key);
+    // A session never started in a herdr tab: nothing to say (the answer is as before).
+    if (!place?.pane || !parsePlacedInstance(place.instance)) return r;
+    let close: SessionArchiveClose;
+    {
+      const c = await this.closeSession(key, { why: 'archive', ...(o.force ? { force: true } : {}) }, origin);
+      if (c.ok) {
+        const v = c.value as SessionCloseAnswer;
+        close = { state: v.state, ...(v.pane ? { pane: v.pane } : {}) };
+      } else {
+        const reason = (c as { detail?: { reason?: unknown } }).detail?.reason;
+        close = { state: c.code === 'unsupported' && (reason === 'headless' || reason === 'not_ours') ? 'skipped' : 'refused', code: c.code, message: c.message };
+      }
+    }
+    return { ...r, value: { ...(r.value as object), close } };
+  }
+
+  /**
+   * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; PL-9): end the
+   * agent agents-io started in a herdr tab for `key` and close that tab, through the machine's
+   * executor (`ModulePlacement.paneClose`), which proves the tab its own and refuses what it must.
+   * Who may: as `archiveSession`. Never deletes anything: the session stays (and in `sessions.past`),
+   * its next message starts the agent again with `--resume` in a new tab. Refusals: `not_found`,
+   * `forbidden`, `unsupported` (`detail.reason`: `headless` | `not_ours` | `unproven` | `executor_too_old`),
+   * `unreachable` (its machine is away: never queued), and the executor's (`session_busy`,
+   * `input_pending`, `herdr_unavailable`, `close_failed`).
+   */
+  async closeSession(key: string, o: { force?: boolean; why?: 'close' | 'archive' }, origin: Origin): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; it runs in no herdr tab`, { sessionKey: key, reason: 'headless' });
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    const owners = this.ownerPrincipals();
+    const principal = origin.principal?.id;
+    if (!this.ownerOrHost(origin, owners) && (principal === undefined || this.sessionHolder(key, owners) !== principal))
+      return refusal('forbidden', `closing ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key });
+    const place = this.placeRecord(key);
+    const placed = place?.pane ? parsePlacedInstance(place.instance) : undefined;
+    if (!place || !placed) return refusal('unsupported', `${key} does not run in a herdr tab agents-io opened (it runs headless); nothing was closed`, { sessionKey: key, reason: 'headless' });
+    const provider = this.modules.placementProvider();
+    if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
+    try {
+      const v = await provider.paneClose(placed.machine, key, place.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
+      const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
+      const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
+      return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
+    } catch (e) {
+      const err = e as { code?: string; message?: string; detail?: Record<string, unknown> };
+      const code = err.code === 'pane_unsupported' ? 'unsupported' : err.code === 'machine_away' || err.code === 'machine_unknown' ? 'unreachable' : (err.code ?? 'close_failed');
+      return refusal(code, `${placed.machine}: ${err.message ?? 'refused'}`, { ...(err.detail ?? {}), sessionKey: key, machine: placed.machine });
+    }
+  }
+
+  /** The `session.close` frame (LocalHost). */
+  sessionClose(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome> {
+    return this.closeSession(args.sessionKey, { why: 'close', ...(args.force ? { force: true } : {}) }, origin);
   }
 
   /**

@@ -14,7 +14,9 @@ import { paneLaunch } from '../../src/pane/launch.js';
  * holds what `pane send-text` typed, bracketed-paste marks removed; a dialog when the test says),
  * `pane send-text` and `pane send-keys` (Enter hands the box's text to `onEnter`, which writes the
  * transcript turn as Claude Code would, and empties the box). For cards and stop (increment 5) a test
- * may script the screen itself (`screen`) and what each key does (`onKey`).
+ * may script the screen itself (`screen`) and what each key does (`onKey`). For closing (§5.7)
+ * `pane close <pane>` (its terminal goes; `closeFails`: herdr refuses and keeps it), a server
+ * identity in `session list` (`servers[].id`) and an exited flag in `pane list` (`exited`).
  */
 
 export interface StubStart {
@@ -27,7 +29,7 @@ export interface StubStart {
 export interface FakeHerdrState {
   installed: boolean;
   running: boolean;
-  servers: { name: string; default: boolean }[];
+  servers: { name: string; default: boolean; id?: string }[];
   /** `tab create` times out (it may still have opened one). */
   tabTimeout: boolean;
   /** `pane process-info` reports another foreground process this many times first (an rc file); Infinity: never at its prompt. */
@@ -46,6 +48,11 @@ export interface FakeHerdrState {
   lines: { pane: string; line: string }[];
   /** What the launcher gets as its pane's environment (the person's rc files may set more). */
   paneEnv: Record<string, string>;
+  /** §5.7: panes whose process herdr says exited (it keeps them until closed). */
+  exited: Set<string>;
+  /** §5.7: `pane close` as asked, and whether herdr refuses it. */
+  closed: string[];
+  closeFails?: boolean;
   /** What the "harness" does once `exec`ed. */
   stub: (s: StubStart) => void;
   /** Override the pane id the launcher sees (a report from another pane). */
@@ -89,6 +96,8 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     busy: 0,
     shellPid: process.pid,
     blocked: new Set(),
+    exited: new Set(),
+    closed: [],
     tabs: [],
     terminals: {},
     verbs: [],
@@ -111,7 +120,7 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
     const server = argv[0] === '--session' ? argv[1]! : 'default';
     const verb = args.slice(0, 2).join(' ');
     state.verbs.push(verb);
-    if (verb === 'session list') return state.running ? ok({ sessions: state.servers.map((s) => ({ name: s.name, default: s.default, running: true })) }) : { ok: false, missing: false, timedOut: false };
+    if (verb === 'session list') return state.running ? ok({ sessions: state.servers.map((s) => ({ name: s.name, default: s.default, running: true, ...(s.id ? { id: s.id } : {}) })) }) : { ok: false, missing: false, timedOut: false };
     if (!state.running) return { ok: false, missing: false, timedOut: false };
     switch (verb) {
       case 'tab create': {
@@ -139,7 +148,15 @@ export function fakeHerdr(over: Partial<FakeHerdrState> = {}): { exec: PaneHerdr
       case 'agent list':
         return ok({ id: '1', result: { agents: [...state.blocked].map((p) => ({ pane_id: p, agent: 'claude', agent_status: 'blocked' })) } });
       case 'pane list':
-        return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal })) } });
+        return ok({ id: '1', result: { panes: Object.entries(state.terminals).map(([terminal, pane]) => ({ pane_id: pane, terminal_id: terminal, ...(state.exited.has(pane) ? { exited: true } : {}) })) } });
+      case 'pane close': {
+        const pane = args[2]!;
+        state.closed.push(pane);
+        if (state.closeFails) return { ok: false, missing: false, timedOut: false };
+        for (const [terminal, p] of Object.entries(state.terminals)) if (p === pane) delete state.terminals[terminal];
+        state.exited.delete(pane);
+        return ok({ id: '1', result: {} });
+      }
       case 'pane read': {
         const pane = args[2]!;
         return { ok: true, stdout: state.screen?.(pane) ?? claudeScreen(state.boxes[pane] ?? '', state.dialogs.has(pane)) };

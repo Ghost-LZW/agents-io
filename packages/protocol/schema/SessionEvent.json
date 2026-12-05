@@ -1783,6 +1783,77 @@
         {
           "type": "object",
           "required": [
+            "t",
+            "why",
+            "transcript"
+          ],
+          "properties": {
+            "t": {
+              "const": "session.closing",
+              "type": "string"
+            },
+            "why": {
+              "anyOf": [
+                {
+                  "const": "archive",
+                  "type": "string"
+                },
+                {
+                  "const": "close",
+                  "type": "string"
+                },
+                {
+                  "const": "clean",
+                  "type": "string"
+                },
+                {
+                  "const": "exited",
+                  "type": "string"
+                }
+              ]
+            },
+            "by": {
+              "type": "string"
+            },
+            "transcript": {
+              "additionalProperties": true,
+              "type": "object",
+              "properties": {
+                "machine": {
+                  "type": "string"
+                },
+                "instance": {
+                  "type": "string"
+                },
+                "nativeId": {
+                  "type": "string"
+                }
+              }
+            },
+            "pane": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "mux",
+                "id"
+              ],
+              "properties": {
+                "mux": {
+                  "type": "string"
+                },
+                "server": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
             "t"
           ],
           "properties": {

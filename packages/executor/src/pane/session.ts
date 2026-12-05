@@ -21,6 +21,7 @@ import { randomId } from '../ids.js';
 import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf, procStat } from '../observe/discover.js';
 import { PaneCards, type CardsPace } from '../observe/cards.js';
 import { fingerprint, PaneInput, type InputPace, type InputState } from '../observe/input.js';
+import { readClaudeScreen } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, type InputOption, type ObsCursor } from '../observe/session.js';
@@ -81,7 +82,10 @@ import { launchLine, type LaunchOutcome, type LaunchServer } from './launch.js';
  *     turn's input as its prompt, reading the transcript from where it ends now.
  *
  * Nothing is typed into the pane but the launch line, a host input's paste and Enter, and a card's or
- * a stop's keys (#PL-9, OV-4, OV-5), and the pane is never closed.
+ * a stop's keys (#PL-9, OV-4, OV-5). Closing (§5.7) is the executor's (`pane/close.ts`): this
+ * session says what a close must refuse now (`closeRefusal`: a running turn, someone typing, a
+ * startup screen), stops a running turn for a forced one (the Stop path), and says how it ended
+ * (`PaneHooks.ended`: an exit after it was up, or a start that failed), for the exit's grace close.
  */
 
 /** The executor-internal open option of a pane open (the host cannot send `options`). */
@@ -95,11 +99,15 @@ const coded = (code: string, message: string, detail?: Record<string, unknown>) 
 export interface PaneHooks {
   /** Before `tab create` (fsynced). */
   tab(cid?: string): void;
-  tabDone(t: { server: string; tab: string; pane: string; terminal?: string }, cid?: string): void;
+  tabDone(t: { server: string; tab: string; pane: string; terminal?: string; label?: string; serverId?: string; at?: number }, cid?: string): void;
   /** Before the launch line (fsynced): the uuid is excluded from the observe scan from here on. */
   launch(l: { uuid: string; server: string; pane: string; terminal?: string; pid: number; start?: number; resume?: true; launchId: string }, cid?: string): void;
   /** The launcher `exec`ed the terminal UI (not journaled: the closing notice says `exited` rather than `did not start`). */
   started?(): void;
+  /** §5.7: the tab's terminal found under another pane or terminal id (a move, a herdr restart): journaled as `tab.moved`. */
+  moved?(pane: string, terminal: string | undefined): void;
+  /** §5.7: how the session ended by itself: `exited` once it was up (its process gone), `failed` before (its tab keeps the reason). */
+  ended?(how: 'exited' | 'failed'): void;
 }
 
 /** A terminal UI to follow again (step 1c): no tab, no launch. */
@@ -163,6 +171,8 @@ export interface PaneDeps {
   pace?: Partial<PacePane>;
   /** Tests: whether a pid is there (default signal 0). */
   alive?: (pid: number) => boolean;
+  /** Tests: how a close signals the process it launched (§5.7; default `process.kill`). */
+  kill?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => void;
   /** A pid's start time and command line (default `ps`, `procStat`): journaled at the launch, compared at a follow (step 1c). */
   proc?: (pid: number) => { startSec: number; command: string } | undefined;
   /**
@@ -265,6 +275,12 @@ export class PaneHarness implements HarnessAdapter {
     return s;
   }
 
+  /** The live session of a binding (`sessionKey`), for a close (§5.7). */
+  sessionFor(key: string): PaneSession | undefined {
+    for (const s of this.sessions) if (s.key === key) return s;
+    return undefined;
+  }
+
   private track(s: PaneSession): PaneSession {
     this.sessions.add(s);
     s.ended.then(() => this.sessions.delete(s));
@@ -290,7 +306,7 @@ async function openTab(d: PaneDeps, pace: PacePane, cwd: string, opt: PaneOpenOp
   const made = await d.herdr.tabCreate(server, { cwd, label });
   if (!made.ok) throw coded('pane_start_failed', `${made.message}; a tab may have opened on this machine: close it if it is empty`, { step: 'tab' });
   const tab = made.tab;
-  opt.hooks.tabDone({ server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}) }, cid);
+  opt.hooks.tabDone({ server: server.name, tab: tab.tab, pane: tab.pane, ...(tab.terminal ? { terminal: tab.terminal } : {}), label, ...(server.id !== undefined ? { serverId: server.id } : {}), at: Date.now() }, cid);
   const where = paneWhere(server, tab.pane);
   // 3. Shell: at its prompt, nothing else in the foreground, before anything is typed.
   const until = Date.now() + pace.shellMs;
@@ -435,6 +451,53 @@ export class PaneSession implements HarnessSession {
       ...(o.deps.cardsPace ? { pace: o.deps.cardsPace } : {}),
     });
   }
+
+  /** The binding (`sessionKey`). */
+  get key(): string {
+    return this.o.args.sessionKey;
+  }
+
+  /**
+   * §5.7: what a close must refuse now, or undefined. A launch under way cannot meet a close (both
+   * run on the binding's command order: the close waits for the open or message that launches);
+   * should one, it is a turn starting (`session_busy` unless `force`). A startup screen (a
+   * sign-in, a trust question: someone may be answering it) is `input_pending` unless `force`. Once
+   * up: a running turn (its transcript, typed input under way, a card or the choiceless request, the
+   * registry's `busy`) is `session_busy`; `force` presses Stop first (Escape after a read, OV-5,
+   * journaled under `cid`) and waits up to `stopMs` for the turn to end. Then, unless `force`, one
+   * read of the screen: only an empty input box passes (`working` is busy; text, a dialog, a screen
+   * that cannot be read is `input_pending`).
+   */
+  async closeRefusal(force: boolean, cid: string, stopMs = 15_000): Promise<{ code: 'session_busy' | 'input_pending'; message: string } | undefined> {
+    const where = this.where;
+    // Not reached through the command order (above); never taken as idle.
+    if (this.phase === 'launching') return force ? undefined : { code: 'session_busy', message: `the agent in ${where} is starting with a message; stop it, or close with --force` };
+    if (this.phase === 'starting' && this.waiting) return force ? undefined : { code: 'input_pending', message: `${where} shows a startup screen (someone may be answering it there); close with --force to end it anyway` };
+    if (this.phase !== 'ready') return undefined;
+    const busy = () => !this.done && (this.parser?.turnOpen === true || this.input.busy || this.cards.busy || this.cards.card !== undefined || this.blocked !== undefined || this.registry()?.status === 'busy');
+    if (busy()) {
+      if (!force) return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
+      if (this.parser?.turnOpen || this.cards.card !== undefined) await this.cards.interrupt(cid).catch(() => false);
+      const until = Date.now() + stopMs;
+      while (busy() && Date.now() < until) await sleep(this.o.pace.pollMs);
+      return busy() ? { code: 'session_busy', message: `the turn running in ${where} did not stop within ${Math.round(stopMs / 1000)} s; nothing was ended` } : undefined;
+    }
+    if (force) return undefined;
+    const text = await this.o.deps.herdr.read(this.server, this.paneId);
+    const sc = text === undefined ? ({ kind: 'unknown' } as const) : readClaudeScreen(text);
+    if (sc.kind === 'idle' && sc.box === '') return undefined;
+    if (sc.kind === 'working') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
+    const what = sc.kind === 'idle' ? 'there is text in its input box' : sc.kind === 'dialog' ? 'a dialog is open there' : 'its screen could not be read';
+    return { code: 'input_pending', message: `someone may be typing in ${where} (${what}); close with --force to discard it` };
+  }
+
+  /** §5.7: its transcript has not grown for `ms` (a forced close's SIGKILL waits for that). */
+  transcriptQuiet(ms = 2000): boolean {
+    const size = this.transcriptSize();
+    if (size !== this.lastSize.size) this.lastSize = { size, at: Date.now() };
+    return Date.now() - this.lastSize.at >= ms;
+  }
+  private lastSize = { size: -1, at: 0 };
 
   /** The pane, in `ObservePane`'s shape (none before a start again opened its tab). */
   pane(): { mux: 'herdr'; server: string; id: string } | undefined {
@@ -901,6 +964,7 @@ export class PaneSession implements HarnessSession {
     while (!this.closing && !this.done && this.phase !== 'ready') {
       if (!this.isAlive()) {
         this.exitedBeforeReady();
+        this.o.opt.hooks.ended?.('failed');
         return this.finish();
       }
       if (this.registry()?.ours) break;
@@ -936,6 +1000,7 @@ export class PaneSession implements HarnessSession {
         this.signal(this.parser?.end('process_exited') ?? []);
         this.endHostTurn();
         this.input.exited(this.where);
+        this.o.opt.hooks.ended?.('exited');
         break;
       }
       if (this.registry()?.status === 'idle') {
@@ -1013,6 +1078,8 @@ export class PaneSession implements HarnessSession {
     }
     if (now === undefined || (now === this.paneId && terminal === this.terminal)) return;
     this.o.deps.log?.('info', `pane ${this.where}: now ${now}${terminal !== undefined ? ` (terminal ${terminal})` : ''}`);
+    // A start of this session's own (not one another hand started): its tab record follows (§5.7).
+    if (!this.followed?.hand) this.o.opt.hooks.moved?.(now, terminal);
     this.paneId = now;
     this.terminal = terminal;
     this.where = paneWhere(this.server, now);
