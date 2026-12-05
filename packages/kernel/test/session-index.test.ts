@@ -35,6 +35,8 @@ function randomEvent(r: () => number, ts: number): { harness: string; e: Harness
     { t: 'permission.mode', mode: 'default', previous: 'default', model: pick(['m7', 'm8']), trigger: 'x' },
     { t: 'topic.changed', conversation: 'c', to: 'tp_1', reason: 'new' },
     { t: 'notice', code: 'other', message: 'y' },
+    { t: 'session.archived', archived: r() < 0.6, by: 'x' },
+    { t: 'input.admitted', inputId: `i${ts}`, disposition: pick(['new_turn', 'queued', 'observe_only']), ...(r() < 0.7 ? { input: { inputId: `i${ts}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } } : {}) },
   ] as HarnessEvent['body'][]);
   return { harness, e: ev(ts, body) };
 }
@@ -182,6 +184,73 @@ describe('session index', () => {
     const fifth = new SessionIndex(db, sources(log));
     expect(fifth.get('c')).toMatchObject({ firstLine: 'late', createdAt: 300, lastAt: 500 });
     expect(fifth.page(undefined, 1)).toEqual(['c']);
+  });
+
+  it('keeps whether a session is archived: session.archived sets it (since the first of a run) and moves no time, an input it admitted (not observe_only, not a retry with no input) clears it; a build gives the same; a dirty row of a trimmed log keeps it; a table from before the columns starts unarchived; a row an older daemon moved on is caught up #PL-6 #PL-11', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog({ retain: 3 });
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, ts: number, body: HarnessEvent['body']) => idx.fold(log.append(key, { ...ev(ts, body), harness: 'cc' }));
+    const admitted = (disposition: 'new_turn' | 'queued' | 'steer' | 'observe_only') =>
+      ({ t: 'input.admitted', inputId: `i_${disposition}`, disposition, input: { inputId: `i_${disposition}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } }) as HarnessEvent['body'];
+    const lastAt = () => idx.get('s')!.lastAt;
+    add('s', 100, { t: 'session.placed', machine: 'local', cwd: '~/a' });
+    expect(idx.get('s')!.archivedAt).toBeUndefined();
+    add('s', 110, { t: 'session.archived', archived: true, by: 'fake:alice' });
+    add('s', 120, { t: 'session.archived', archived: true, by: 'fake:alice' });
+    expect(idx.get('s')!.archivedAt).toBe(110);
+    // Putting it away is not activity: when it last changed stays.
+    expect(lastAt()).toBe(100);
+    add('s', 130, admitted('observe_only'));
+    expect(idx.get('s')!.archivedAt).toBe(110);
+    // A failed turn's retry admits again an input it had taken (no input on the event): not a new one.
+    add('s', 135, { t: 'input.admitted', inputId: 'i_retry', disposition: 'queued' });
+    expect(idx.get('s')!.archivedAt).toBe(110);
+    add('s', 140, admitted('queued'));
+    expect(idx.get('s')!.archivedAt).toBeUndefined();
+    add('s', 150, { t: 'session.archived', archived: true, by: 'x' });
+    add('s', 160, { t: 'session.archived', archived: false, by: 'x' });
+    expect(idx.get('s')!.archivedAt).toBeUndefined();
+    expect(lastAt()).toBe(140);
+    add('s', 170, { t: 'session.archived', archived: true, by: 'x' });
+    expect(idx.get('s')!.archivedAt).toBe(170);
+    // Opening again (a build of what is behind: nothing) keeps it.
+    expect(new SessionIndex(db, sources(log)).get('s')!.archivedAt).toBe(170);
+    // A dirty row of a trimmed log whose session.archived is trimmed away: kept from the old row.
+    for (let i = 0; i < 5; i++) add('s', 200 + i, { t: 'notice', code: 'other', message: 'y' });
+    expect(log.read('s', 0).some((e) => e.body.t === 'session.archived')).toBe(false);
+    db.prepare('UPDATE session_index SET dirty = 1').run();
+    expect(new SessionIndex(db, sources(log)).get('s')!.archivedAt).toBe(170);
+    // ... but not when what is left of the log put it back.
+    add('s', 300, admitted('steer'));
+    for (let i = 0; i < 2; i++) add('s', 310 + i, { t: 'notice', code: 'other', message: 'y' });
+    db.prepare('UPDATE session_index SET archived_at = 170, dirty = 1').run();
+    expect(new SessionIndex(db, sources(log)).get('s')!.archivedAt).toBeUndefined();
+
+    // A build from a whole log gives the same row.
+    const full = new MemorySessionLog();
+    const live = new SessionIndex(new DatabaseSync(':memory:'), sources(full));
+    live.fold(full.append('t', { ...ev(1, { t: 'session.archived', archived: true, by: 'x' }), harness: 'cc' }));
+    live.fold(full.append('t', { ...ev(2, { t: 'notice', code: 'other', message: 'y' }), harness: 'cc' }));
+    expect({ ...new SessionIndex(new DatabaseSync(':memory:'), sources(full)).get('t'), placed: true }).toEqual({ ...live.get('t'), placed: true });
+    expect(live.get('t')!.archivedAt).toBe(1);
+
+    // A table from before the columns: added, every row folded up to its seq (no log has the event yet).
+    const odb = new DatabaseSync(':memory:');
+    const olog = new MemorySessionLog();
+    new SessionIndex(odb, sources(olog));
+    olog.append('u', { ...ev(1, { t: 'notice', code: 'other', message: 'y' }), harness: 'cc' });
+    new SessionIndex(odb, sources(olog));
+    odb.exec('ALTER TABLE session_index DROP COLUMN archived_at; ALTER TABLE session_index DROP COLUMN archived_seq');
+    const upgraded = new SessionIndex(odb, sources(olog));
+    expect(upgraded.get('u')!.archivedAt).toBeUndefined();
+    expect((odb.prepare('SELECT archived_seq FROM session_index WHERE session_key = ?').get('u') as { archived_seq: number }).archived_seq).toBe(1);
+    upgraded.fold(olog.append('u', { ...ev(5, { t: 'session.archived', archived: true, by: 'x' }), harness: 'cc' }));
+    expect(upgraded.get('u')!.archivedAt).toBe(5);
+    // After a rollback an older daemon admits an input and moves the row on without this column: the next open puts it back.
+    const e = olog.append('u', { ...ev(6, admitted('new_turn')), harness: 'cc' });
+    odb.prepare('UPDATE session_index SET seq = ?, listed_seq = ? WHERE session_key = ?').run(e.seq, e.seq, 'u');
+    expect(new SessionIndex(odb, sources(olog)).get('u')!.archivedAt).toBeUndefined();
   });
 
   it('keeps every native id a session was bound to (a harness may bind a new one mid-way), the earlier ones too, across a build and a rebuild #PL-6 #PL-10', () => {

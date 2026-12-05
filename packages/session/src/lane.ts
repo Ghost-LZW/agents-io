@@ -2058,7 +2058,8 @@ export class Lane {
         return;
       case 'session.placed':
       case 'config.changed':
-        // The daemon's own records of where it placed the session (PL-6) and of a run-config change (PL-4): an adapter (a bridge, an executor's relay) never writes them.
+      case 'session.archived':
+        // The daemon's own records of where it placed the session (PL-6), of a run-config change (PL-4) and of putting it away (PL-11): an adapter (a bridge, an executor's relay) never writes them.
         return;
       default:
         this.emitHarness(e, gen);

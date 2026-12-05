@@ -82,9 +82,12 @@ local ends (as the local principal)
                                                                        --new-context: a model of another harness, in a new conversation;
                                                                        65 refused (its code first: model_unknown, model_other_harness,
                                                                        effort_unknown, unsupported, …), 69 no daemon or an older one)
-  aio sessions  [--json]                                              (one line each: what it can do (can steer,stop,queue | read only),
-                                                                       then attention, what is pending now; --json: SessionInfo[] as is)
-  aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--limit n] [--before <cursor>] [--json]
+  aio sessions  [--archived | --all] [--json]                         (one line each: what it can do (can steer,stop,queue | read only),
+                                                                       then attention, what is pending now; --json: SessionInfo[] as is;
+                                                                       archived ones are left out: --archived lists only them, --all every one)
+  aio archive   <session key>…                                        (put sessions away: out of aio sessions and a display's list, never deleted;
+  aio unarchive <session key>…                                         unarchive, or a message to it, puts it back; 65 not_found, 77 not allowed)
+  aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--archived] [--limit n] [--before <cursor>] [--json]
                                                                       (earlier sessions, newest first: the ones this daemon ran and the
                                                                        harnesses' own on this machine, with titles and times; --under: the
                                                                        directory's subdirectories too; the last line says how to page on;
@@ -237,6 +240,7 @@ export function parseCli(argv: string[]): CliArgs {
         json: { type: 'boolean' },
         pane: { type: 'boolean' },
         past: { type: 'boolean' },
+        archived: { type: 'boolean' },
         under: { type: 'boolean' },
         before: { type: 'string' },
         'pane-required': { type: 'boolean' },
@@ -653,7 +657,7 @@ async function input(a: CliArgs): Promise<number> {
     }
     // `card`, not `final`: it also carries `input.rejected` / `input.cancelled`, so a wait for an input
     // that never starts a turn (e.g. the harness failed to start) ends instead of blocking forever.
-    const sub = a.values.wait ? await client.subscribe({ sessionKey, tier: 'card', fromSeq: (await client.sessions()).find((s) => s.sessionKey === sessionKey)?.head ?? 0 }) : undefined;
+    const sub = a.values.wait ? await client.subscribe({ sessionKey, tier: 'card', fromSeq: (await client.sessions({ archived: 'include' })).find((s) => s.sessionKey === sessionKey)?.head ?? 0 }) : undefined;
     let r: { inputId: string; disposition: string };
     try {
       r = await client.input(sessionKey, text, (str(a, 'mode') ?? 'queue') as 'queue', inputId);
@@ -950,8 +954,16 @@ async function tui(a: CliArgs): Promise<number> {
 
 async function sessions(a: CliArgs): Promise<number> {
   if (a.values.past) return pastSessions(a);
+  if (a.values.archived && a.values.all) throw new ConfigError('aio sessions: --archived or --all, not both');
   const client = await LocalClient.connect(socketOf(a));
-  const list = await client.sessions();
+  // Feature `session.archive`: the archived sessions are left out unless asked for (--archived: only them, --all: every one).
+  const archived = a.values.archived ? ('only' as const) : a.values.all ? ('include' as const) : undefined;
+  // An older daemon ignores the filter and lists every session: --archived there would print them all as if put away.
+  if (archived === 'only' && !(await archiveSupported(client, 'sessions --archived'))) {
+    client.close();
+    return 69;
+  }
+  const list = await client.sessions(archived ? { archived } : {});
   client.close();
   if (a.values.json) {
     console.log(JSON.stringify(list, null, 2));
@@ -959,6 +971,56 @@ async function sessions(a: CliArgs): Promise<number> {
   }
   for (const s of list) console.log(sessionLine(s));
   return 0;
+}
+
+/** The daemon has feature `session.archive`; else says so (`aio <what>`: upgrade it) and false. */
+async function archiveSupported(client: LocalClient, what: string): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.archive')) return true;
+  console.error(`aio ${what}: this daemon is older: it has no session.archive (upgrade it)`);
+  return false;
+}
+
+/**
+ * `aio archive <key>…` / `aio unarchive <key>…` (feature `session.archive`): put each session away
+ * (out of `aio sessions` and a display's list, everywhere at once; never deleted) or back, one line
+ * each (`--json`: the answers). Exit codes: 0, 65 refused (`not_found`, `unsupported`; the code
+ * first on stderr), 77 not allowed, 69 no daemon or one without the feature, 2 no key; the first
+ * failure's code when several keys are given (the others are still done).
+ */
+async function archiveCmd(a: CliArgs, archived: boolean): Promise<number> {
+  const name = archived ? 'archive' : 'unarchive';
+  const keys = a.rest.filter((k) => k.trim() !== '');
+  if (!keys.length) throw new ConfigError(`aio ${name} <session key>… (aio sessions${archived ? '' : ' --archived'} lists them)`);
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let code = 0;
+    const answers: unknown[] = [];
+    for (const key of keys) {
+      try {
+        const r = await client.archive(key, archived);
+        answers.push(r);
+        if (!a.values.json) console.log(r.archived ? `archived ${r.sessionKey} (aio unarchive ${r.sessionKey} puts it back; a message to it does too)` : `unarchived ${r.sessionKey}`);
+      } catch (e) {
+        if (!(e instanceof CommandError)) throw e;
+        let c: number;
+        if (e.code === 'invalid_frame') {
+          if (!(await archiveSupported(client, name))) return 69;
+          console.error(`aio ${name}: ${e.message}`);
+          c = 2;
+        } else {
+          // CommandError's message starts with its code.
+          console.error(e.message);
+          c = e.code === 'forbidden' || e.code === 'unauthorized' ? 77 : e.code === 'not_found' || e.code === 'unsupported' ? 65 : 1;
+        }
+        if (code === 0) code = c;
+      }
+    }
+    if (a.values.json) console.log(JSON.stringify(answers, null, 2));
+    return code;
+  } finally {
+    client.close();
+  }
 }
 
 /**
@@ -980,9 +1042,13 @@ async function pastSessions(a: CliArgs): Promise<number> {
     ...(str(a, 'kind') !== undefined ? { kind: str(a, 'kind')! } : {}),
     ...(str(a, 'before') !== undefined ? { before: str(a, 'before')! } : {}),
     ...(limit !== undefined ? { limit } : {}),
+    // Feature `session.archive`: --archived lists only the hosted sessions put away (else every one, an archived one marked).
+    ...(a.values.archived ? { archived: 'only' as const } : {}),
   };
   const client = await LocalClient.connect(socketOf(a));
   try {
+    // An older daemon ignores the filter: --archived there would list every session.
+    if (a.values.archived && !(await archiveSupported(client, 'sessions --past --archived'))) return 69;
     let r: SessionsPastAnswer;
     try {
       r = await client.sessionsPast(q);
@@ -999,7 +1065,7 @@ async function pastSessions(a: CliArgs): Promise<number> {
     for (const l of pastLines(r)) console.log(l);
     if (r.next) {
       const arg = (x: string) => (/^[\w@%+=:,./~-]+$/.test(x) ? x : `'${x.replace(/'/g, `'\\''`)}'`);
-      const again = ['sessions', '--past', ...(on !== undefined ? ['--on', on] : []), ...(cwd !== undefined ? ['--cwd', cwd] : []), ...(a.values.under ? ['--under'] : []), ...(q.agent !== undefined ? ['--agent', q.agent] : []), ...(q.kind !== undefined ? ['--kind', q.kind] : []), ...(limit !== undefined ? ['--limit', String(limit)] : [])];
+      const again = ['sessions', '--past', ...(on !== undefined ? ['--on', on] : []), ...(cwd !== undefined ? ['--cwd', cwd] : []), ...(a.values.under ? ['--under'] : []), ...(q.agent !== undefined ? ['--agent', q.agent] : []), ...(q.kind !== undefined ? ['--kind', q.kind] : []), ...(a.values.archived ? ['--archived'] : []), ...(limit !== undefined ? ['--limit', String(limit)] : [])];
       console.log(`  (more: aio ${again.map(arg).join(' ')} --before ${r.next})`);
     }
     return 0;
@@ -1025,11 +1091,11 @@ export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): stri
 /**
  * One line of `aio sessions`: key, state, seq, then what applies of turn, requests, launch, what the
  * session can do (feature `session.caps`: `can steer,stop,queue`, `read only`; no column while
- * unknown), where it runs (feature `session.placement`: `box-a:~/src/app claude-code fast/high`) and
- * attention (feature `attention`).
+ * unknown), where it runs (feature `session.placement`: `box-a:~/src/app claude-code fast/high`),
+ * attention (feature `attention`) and `archived` for one put away (feature `session.archive`).
  */
 export function sessionLine(s: SessionInfo): string {
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}`;
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
 }
 
 /**
@@ -1163,7 +1229,7 @@ async function waitCmd(a: CliArgs): Promise<number> {
   const socket = socketOf(a);
   let client = await LocalClient.connect(socket);
   try {
-    const keys = new Set((await client.sessions()).map((x) => x.sessionKey));
+    const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
     const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
     if (child === undefined) throw new ConfigError(`aio wait: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
     const isRun = child.startsWith('run:');
@@ -1284,7 +1350,7 @@ async function answerCmd(a: CliArgs): Promise<number> {
   if (why.length && a.values.deny !== true) throw new ConfigError(usage);
   const client = await LocalClient.connect(socketOf(a));
   try {
-    const keys = new Set((await client.sessions()).map((x) => x.sessionKey));
+    const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
     const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
     if (child === undefined) throw new ConfigError(`aio answer: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
     let decision: Decision;
@@ -1992,7 +2058,7 @@ async function consoleLink(a: CliArgs): Promise<number> {
   return 0;
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

@@ -60,6 +60,8 @@ import {
   type SessionConfig,
   type SessionConfigSet,
   type SessionsPastAnswer,
+  type SessionArchiveAnswer,
+  type ArchivedFilter,
   type SessionsPastQuery,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
@@ -303,8 +305,24 @@ export class LocalClient {
     return r.value as SessionsPastAnswer;
   }
 
-  async sessions(): Promise<SessionInfo[]> {
-    const r = await this.request({ type: 'sessions' });
+  /**
+   * Put a session away or back (`session.archive`, feature `session.archive`): `archived` (default
+   * true); `opId` (default: none) makes a retry answer the first. A refusal throws a `CommandError`
+   * with its code and `detail`.
+   */
+  async archive(sessionKey: string, archived = true, opId?: string): Promise<SessionArchiveAnswer> {
+    const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionArchiveAnswer;
+  }
+
+  /**
+   * The daemon's sessions. `archived` (feature `session.archive`): left out, the daemon's default
+   * (`exclude`: not the archived ones); `include` for every one, `only` for those. A daemon without
+   * the feature lists all whatever is asked.
+   */
+  async sessions(q: { archived?: ArchivedFilter } = {}): Promise<SessionInfo[]> {
+    const r = await this.request({ type: 'sessions', ...(q.archived !== undefined ? { archived: q.archived } : {}) });
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
     return r.value as SessionInfo[];
   }

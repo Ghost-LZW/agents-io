@@ -148,9 +148,9 @@ export function pastWhen(ts: number, now: number = Date.now()): string {
   return day(d);
 }
 
-/** What an entry is, as a listing says it: `idle (hosted s:coder:k3q…)`, or `not hosted`. */
+/** What an entry is, as a listing says it: `idle (hosted s:coder:k3q…)` (`, archived` when put away, feature `session.archive`), or `not hosted`. */
 export function pastState(e: PastSession): string {
-  return e.hosted ? `${e.hosted.state} (hosted ${e.hosted.sessionKey})` : 'not hosted';
+  return e.hosted ? `${e.hosted.state} (hosted ${e.hosted.sessionKey}${e.archived ? ', archived' : ''})` : 'not hosted';
 }
 
 /** A partial machine as a listing says it. */

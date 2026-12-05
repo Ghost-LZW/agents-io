@@ -31,6 +31,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'session.placed',
   // Feature `session.config`: what the next turns run was changed (names only), so every client follows.
   'config.changed',
+  // Feature `session.archive`: the session was put away or back (no content), so every client's list follows.
+  'session.archived',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

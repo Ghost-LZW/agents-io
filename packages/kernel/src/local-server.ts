@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionConfigSet, type SessionCreateArgs, type SessionsPastQuery, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionConfigSet, type SessionCreateArgs, type SessionsPastQuery, type ArchivedFilter, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -52,7 +52,8 @@ export interface LocalHost {
   readonly hub: Hub;
   localOrigin(sessionKey: string): Origin;
   command(cmd: ClientCommand, origin: Origin): Promise<Outcome>;
-  sessions(): SessionInfo[];
+  /** `archived` (feature `session.archive`): which sessions by whether they are put away; the `sessions` frame asks `exclude` when it does not say. */
+  sessions(archived?: ArchivedFilter): SessionInfo[];
   /** Feature `session.caps` (CL-1): what a session can do, for `subscribe`'s answer; undefined while unknown. */
   sessionCaps?(sessionKey: string): SessionCaps | undefined;
   /** `client.features`: what this daemon speaks (as `host.hello` lists it); without it the answer lists none. */
@@ -69,6 +70,8 @@ export interface LocalHost {
   sessionConfigAnswer?(sessionKey: string): Outcome;
   /** Feature `sessions.past`: the `sessions.past` frame's answer, as the connection's origin; without it the frame is `unsupported`. */
   sessionsPast?(q: SessionsPastQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.archive`: the `session.archive` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
+  sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.config`: the `session.config.set` frame (once per principal and `opId`). */
   setSessionConfig?(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
@@ -393,7 +396,7 @@ export class FrameConn implements Peer {
       return;
     }
     const f: ClientFrame = p.frame;
-    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions() });
+    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude') });
     if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
     if (f.type === 'machines') {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
@@ -438,6 +441,18 @@ export class FrameConn implements Peer {
         return this.result(f.id, await this.host.sessionsPast(q, this.origin('')));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.archive') {
+      if (!this.host.sessionArchive) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.archive is not supported by this server' });
+      const args = { sessionKey: f.sessionKey, ...(f.archived !== undefined ? { archived: f.archived } : {}), ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+      try {
+        const r = await this.host.sessionArchive(args, this.origin(f.sessionKey));
+        // `seq` and `replayed` only with an honoured `opId` (client.opId), as for every frame.
+        const { seq: _seq, replayed: _replayed, ...plain } = r;
+        return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) });
       }
     }
     if (f.type === 'module.connect') return this.onModuleConnect(f);

@@ -55,6 +55,7 @@ import type {
   SessionConfigSet,
   SessionCreateArgs,
   SessionsPastAnswer,
+  SessionArchiveAnswer,
   SessionsPastQuery,
   Policy,
   RenderedMessage,
@@ -1056,6 +1057,8 @@ export interface KernelBackend {
   models(q: ModelsQuery): Promise<ModelsAnswer>;
   /** `KernelContext.sessions.past`: the `sessions.past` frame, as `origin`. */
   sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.sessions.archive`: the `session.archive` frame, as `origin`. */
+  archiveSession(sessionKey: string, archived: boolean, origin: Origin): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1230,6 +1233,11 @@ export function kernelContext(id: string, k: KernelBackend): KernelContext {
         if (q !== undefined && !isObject(q)) throw new Error(`module ${id}: sessions.past takes { machine?, cwd?, … }`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.past takes the caller's origin`);
         return live().sessionsPast(q ?? {}, origin);
+      },
+      archive: (sessionKey, archived, origin) => {
+        if (typeof archived !== 'boolean') throw new Error(`module ${id}: sessions.archive takes (sessionKey, archived: boolean, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.archive takes the caller's origin`);
+        return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin);
       },
     },
     models: {
