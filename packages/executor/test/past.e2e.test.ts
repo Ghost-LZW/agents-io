@@ -205,7 +205,7 @@ describe('another machine\'s own sessions over the executor link (session-placem
       'claude-code:aaaa0001-0000-4000-8000-000000000001',
     ]);
     const byId = (id: string) => all.sessions.find((s) => s.nativeId === id)!;
-    expect(byId('aaaa0002-0000-4000-8000-000000000002')).toEqual({ native: {}, machine: 'box-p', cwd: work, kind: 'claude-code', nativeId: 'aaaa0002-0000-4000-8000-000000000002', title: 'Refactor the parser', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: (T - 300) * 1000, bytes: expect.any(Number) });
+    expect(byId('aaaa0002-0000-4000-8000-000000000002')).toEqual({ native: {}, machine: 'box-p', cwd: work, kind: 'claude-code', nativeId: 'aaaa0002-0000-4000-8000-000000000002', title: 'Refactor the parser', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: (T - 300) * 1000, bytes: expect.any(Number), hosting: 'unknown', running: false });
     expect(byId('bbbb0001-0000-4000-8000-000000000001')).toMatchObject({ kind: 'codex', cwd: work, title: 'Add retries to the client', titleSource: 'native' });
     // Held by a terminal process box-p observes: its ref (no pane: herdr is off there).
     expect(byId(LIVE).native).toEqual({ live: { ref: expect.stringMatching(/^d_/) } });
