@@ -226,8 +226,28 @@ func (x *app) fail(ctx context.Context, rec itemRec, why string) {
 	})
 	x.keepSeq(rec)
 	log.Printf("chat: item %s failed (%s)", short(rec.ID)[:12], failKind(why))
-	x.mark(ctx, rec, markFailed)
+	if x.mark(ctx, rec, markFailed) {
+		_, _ = st.update(rec.ID, func(r *itemRec) { r.Inbox.FailMarked = true })
+	}
 	x.inboxChanged()
+}
+
+// markFailedLeft puts the failed mark on the channel messages of items that failed while the router was away (a
+// failure found at start, before the router is up, is the usual one), once the router is up again. Not for an item
+// the owner has dealt with since (its thread is done), nor one older than a day.
+func (x *app) markFailedLeft(ctx context.Context) {
+	st := x.store()
+	if st == nil {
+		return
+	}
+	for _, rec := range st.all() {
+		if rec.State != stateFailed || rec.Inbox.FailMarked || rec.Inbox.Done != "" || time.Since(rec.Inbox.Since) > 24*time.Hour {
+			continue
+		}
+		if x.mark(ctx, rec, markFailed) {
+			_, _ = st.update(rec.ID, func(r *itemRec) { r.Inbox.FailMarked = true })
+		}
+	}
 }
 
 // failKind is a failure's name for the log (the sentences are for people).

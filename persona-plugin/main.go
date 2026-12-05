@@ -262,6 +262,8 @@ func (x *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	x.rt.onUp = func() {
 		x.wake()
 		x.wakeScopes()
+		// A failure the router was not there to hear (at start, or while it was away) gets its mark now.
+		go x.markFailedLeft(ctx)
 	}
 	log.Printf("start: chat=%v rules(chat=%d guest=%d) journal=%d dests=%d bad=%d agents=%d bad=%d", x.api != nil,
 		len(set.chatRules), len(set.guestRules), len(st.items), len(set.dests), len(set.badDests), len(set.agents), len(set.badAgents))

@@ -158,6 +158,9 @@ type inboxRec struct {
 	Closed bool `json:"closed,omitempty"`
 	// Marked: the done mark was put on the channel message (once).
 	Marked bool `json:"marked,omitempty"`
+	// FailMarked: the failed mark was put on the channel message. A failure while the router was away leaves it
+	// false, and the mark is put when the router is up again (markFailedLeft).
+	FailMarked bool `json:"fail_marked,omitempty"`
 }
 
 // Run states.

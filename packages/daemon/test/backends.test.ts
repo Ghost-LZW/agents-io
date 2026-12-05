@@ -1587,7 +1587,9 @@ describe('backends', () => {
     expect(await part(b2.c, 'u1', 400, Buffer.alloc(1, 1), true)).toMatchObject({ ok: false, error: { code: 'bad_offset', message: 'expected offset 0' } });
     // What it had staged is still its own (state goes with the id): its quota is as full as before.
     expect(await put(b2.c, Buffer.from([0, 0]))).toMatchObject({ ok: false, error: { code: 'quota_exceeded' } });
-  });
+    // About 270 round trips in a row (the default 256-upload limit is what it checks, so it cannot be smaller): about
+    // a second here, more than vitest's default 5 s on a busy shared CI runner.
+  }, 30_000);
 
   // Keys themselves (stored hashed, issue / rotate / revoke, forget): backend-keys.test.ts.
 });
