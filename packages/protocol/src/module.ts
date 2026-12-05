@@ -557,8 +557,13 @@ export interface ModulePlacement {
    * `model_source_invalid`), and with `sessionKey` and `instance` (host-side names, never sent) the
    * module puts that session's binding id there as `bid`, so the answer's `process` says whether
    * the name needs a new harness process for it.
+   *
+   * Feature `past` (docs/HOSTS.md §4.23, only to a machine whose executor lists `past`):
+   * `past.list` `{ cwd?, under?, kind?, before?, limit }` answers that machine's own earlier harness
+   * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
+   * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
 
 /**

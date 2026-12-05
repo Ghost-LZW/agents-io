@@ -39,6 +39,7 @@ import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, type BindingState, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
+import { pastList, shortenMessage } from './past.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
@@ -852,8 +853,9 @@ export class HostRuntime {
 
   /** A host's query (`q`, feature `query`): answered at once on the link it came on, never journaled. */
   query(q: ExecQuery, port: LinkPort): void {
-    void answerQuery(q, this.cfg, this.paneDeps?.herdr, this.queryModels())
-      .catch((err: unknown) => ({ t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: err instanceof Error ? err.message : String(err), retryable: true } }))
+    void answerQuery(q, this.cfg, this.paneDeps?.herdr, this.queryModels(), (args) => pastList(args, this.cfg, this.boundNatives(), this.log))
+      // The message may name a file: this machine's home shown as `~` (PL-1).
+      .catch((err: unknown) => ({ t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: shortenMessage(err), retryable: true } }))
       .then((answer) => {
         try {
           port.send(answer);
@@ -877,6 +879,13 @@ export class HostRuntime {
     await new Promise((r) => setImmediate(r));
     this.stopped = true;
     this.flushNow();
+  }
+
+  /** Feature `past`: the native ids this host's bindings hold (`past.list` leaves them out: the host lists them as hosted). */
+  private boundNatives(): Set<string> {
+    const out = new Set<string>();
+    for (const b of this.journal.bindings.values()) if (b.nativeId !== undefined) out.add(b.nativeId);
+    return out;
   }
 
   // ---- hello --------------------------------------------------------------
@@ -907,7 +916,8 @@ export class HostRuntime {
       // `pane`: it opens agents in herdr tabs (`open.pane`, `place.check` with `pane`, §5.3).
       // `models`: it answers `models.list`, resolves `namedModel` (with or without a resolver configured here, §2.3).
       // `respond`: it takes a card's answer (observe-only §6, increment 5).
-      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models, EXEC_FEATURES.respond] },
+      // `past`: it answers `past.list`, its own earlier harness sessions (session-placement §4.5 step 2).
+      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models, EXEC_FEATURES.respond, EXEC_FEATURES.past] },
       inventory: await this.inventory(),
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },

@@ -32,10 +32,20 @@ export interface QueryModels {
 
 const qerr = (e: ModelSourceError): ExecQueryError => ({ code: e.code, message: e.message, retryable: false, detail: e.detail });
 
-/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`). */
-export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels): Promise<ExecQueryResult> {
-  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models)) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
+/**
+ * Feature `past` (session-placement §4.5 step 2): `past.list`, this machine's own earlier harness
+ * sessions (`past.ts` `pastList`, with the native ids this host's bindings hold).
+ */
+export type QueryPast = (args: Record<string, unknown>) => Promise<{ ok: true; value: unknown } | { ok: false; error: ExecQueryError }>;
+
+/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`); `past`: it lists its sessions (feature `past`). */
+export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels, past?: QueryPast): Promise<ExecQueryResult> {
+  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past)) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
   if (q.op === 'models.list') return { t: 'qr', qid: q.qid, ok: true, value: await models!.list() };
+  if (q.op === 'past.list') {
+    const r = await past!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
   const name = typeof q.args.namedModel === 'string' && q.args.namedModel !== '' ? q.args.namedModel : undefined;
   if (name !== undefined && !models) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', 'this executor does not resolve model names') };
   let args = q.args;

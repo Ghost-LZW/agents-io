@@ -1041,11 +1041,13 @@ aio exec join <invite link> [--no-run] | run | status | observe [--follow <ref>]
 - `aio sessions --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--limit n]
   [--before <cursor>] [--json]` (feature `sessions.past`, docs/HOSTS.md §4.23): earlier sessions,
   newest first, one line each (number, when, agent, kind, `machine:dir`, title, `idle (hosted
-  <key>)` or `not hosted`): the sessions this daemon ran (from the session index) and Claude Code's
-  and Codex's own sessions on this machine (from their session files: the start and end of each
-  listed file, never the conversation). A native session a hosted one is bound to is listed once.
-  The last line says how to page on (`--before c_…`); another machine's own sessions are not listed
-  yet (said on stderr). Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
+  <key>)` or `not hosted`, with `, live in herdr w1:p1` while a terminal process holds it): the
+  sessions this daemon ran (from the session index) and Claude Code's and Codex's own sessions on
+  this machine (from their session files: the start and end of each listed file, never the
+  conversation) and on each connected executor machine (asked over the link, `past.list`, for the
+  owner only; never stored here). A native session a hosted one is bound to is listed once. The
+  last line says how to page on (`--before c_…`); a machine whose executor is away or too old to
+  list them is said on stderr. Exit codes: 65 a refused value (`machine_unknown`, `no_agent`), 69 no daemon
   (or one too old). In a chat, the owner's `/past` in a one-to-one chat lists them ten a page.
   `KernelBackend` gains `sessionsPast` (`KernelContext.sessions.past`).
 - `aio archive <key>…` and `aio unarchive <key>…` (feature `session.archive`, docs/HOSTS.md §4.25):

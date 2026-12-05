@@ -1077,7 +1077,8 @@ async function pastSessions(a: CliArgs): Promise<number> {
 /**
  * The lines of `aio sessions --past`: a header, then one per session: its number on this page,
  * when it last changed, the agent, the harness kind, where (`machine:dir`), the title and what it is
- * (`idle (hosted s:coder:k3q…)`, or `not hosted` for a harness's own session).
+ * (`idle (hosted s:coder:k3q…)`, or `not hosted` for a harness's own session, `, live in herdr
+ * w1:p1` while a terminal process on its machine holds it).
  */
 export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): string[] {
   if (!r.sessions.length) return [];

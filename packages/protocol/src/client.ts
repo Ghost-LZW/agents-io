@@ -668,7 +668,14 @@ export type ModelsAnswer = Static<typeof ModelsAnswer>;
 export const PastSession = Type.Object(
   {
     hosted: Type.Optional(Type.Object({ sessionKey: Type.String(), agent: Type.Optional(Type.String()), state: Type.String() }, { additionalProperties: true })),
-    native: Type.Optional(Type.Object({}, { additionalProperties: true })),
+    /**
+     * A native session agents-io does not host. `live` (§4.5 step 2): a terminal process on that
+     * machine holds it now (its `observed` entry's `ref`, and its pane in the `ObservePane` shape when
+     * it runs in one), so a display can offer Follow rather than Resume.
+     */
+    native: Type.Optional(
+      Type.Object({ live: Type.Optional(Type.Object({ ref: Type.String(), pane: Type.Optional(ObservePane) }, { additionalProperties: true })) }, { additionalProperties: true }),
+    ),
     machine: Type.String(),
     cwd: Type.Optional(Type.String()),
     kind: Type.Optional(Type.String()),
@@ -688,8 +695,10 @@ export type PastSession = Static<typeof PastSession>;
 /**
  * `sessions.past`'s answer: one page, newest first; `next` (absent: no more) is the `before` of the
  * next page; `partial` names each machine whose native sessions are left out of it and why
- * (`not_yet`: another machine's, listed from a later version; `failed`: its harness's files could
- * not be read, `message` says why; `not_allowed`: the caller may not read them), never guessed.
+ * (`not_yet`: its executor does not list them, an older `aio-exec` without the feature `past`;
+ * `away`: its executor is not connected now; `failed`: its harness's files could not be read, or
+ * its executor did not answer, `message` says why; `not_allowed`: the caller may not read them),
+ * never guessed.
  */
 export const SessionsPastAnswer = Type.Object({
   sessions: Type.Array(PastSession),

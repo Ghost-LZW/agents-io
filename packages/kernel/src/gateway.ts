@@ -68,6 +68,8 @@ import {
   type KernelNamedModel,
   type ModelsAnswer,
   type ModelsQuery,
+  type ModulePlacement,
+  type ObservePane,
   type PastCursor,
   type PastSession,
   type SessionsPastAnswer,
@@ -202,7 +204,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, type IndexPosition, type IndexRow } from './session-index.js';
-import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
+import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
   catalogEntries,
   checkLocalCwd,
@@ -7357,10 +7359,14 @@ ${a.summary}` }],
    * §4.2, step 1): the sessions this daemon hosted (the session index: title, times, agent, place)
    * and the harnesses' own sessions on this machine it never hosted (each in-process instance's
    * `pastSessions`), merged newest first; a native session a hosted one was bound to is listed once,
-   * as hosted. Another machine's native sessions are `partial` (`not_yet`: step 2 lists them over
-   * the executor link). Titles are conversation content: an owner's or a host's call gets
-   * everything; any other principal only the hosted sessions it holds (`sessionHolder`), the native
-   * part `not_allowed`. Task runs (`run:…`) are not listed (`aio runs` has them).
+   * as hosted. Another machine's native sessions (step 2) come from its executor (`past.list`, the
+   * executor feature `past`), asked only for a caller allowed them: an executor without the feature
+   * is `partial` `not_yet`, one not connected `away`. `native.live`: a terminal process that machine
+   * observes holds it (its `observed` entry). Titles are conversation content: an owner's or a
+   * host's call gets everything; any other principal only the hosted sessions it holds
+   * (`sessionHolder`), the native part `not_allowed` on every machine, and no executor is asked
+   * (OV-8). Nothing of a native entry is written to the log or the index. Task runs (`run:…`) are
+   * not listed (`aio runs` has them).
    */
   async sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<Outcome> {
     const c = this.o.config;
@@ -7386,47 +7392,80 @@ ${a.summary}` }],
     const agentPlace = agent ? this.placeFor(`s:${agent.name}:`, agent.harness) : undefined;
     const agentMachine = agent ? (agentPlace?.machine ?? LOCAL_MACHINE) : undefined;
     const partial: { machine: string; reason: string; message?: string }[] = [];
-    const notYet = (m: string) => {
-      if (m !== LOCAL_MACHINE && !partial.some((p) => p.machine === m)) partial.push({ machine: m, reason: 'not_yet', message: `${m}'s own sessions are not listed yet (only the sessions this host ran there)` });
+    const say = (machine: string, reason: string, message: string) => {
+      if (!partial.some((p) => p.machine === machine && p.reason === reason && p.message === message)) partial.push({ machine, reason, message });
     };
-    // The native part: this machine's, for an owner or a host; another machine's comes with step 2.
+    // The native part: each machine's own sessions, for an owner or a host only (OV-8: no executor is asked for anyone else).
     const nativeMachine = agentMachine ?? q.machine;
-    if (nativeMachine !== undefined) notYet(nativeMachine);
-    else for (const m of machines) notYet(m.name);
     // Only archived sessions (feature `session.archive`): only hosted ones are, so no native part is asked.
     const onlyArchived = q.archived === 'only';
-    if (onlyArchived) partial.length = 0;
     const nativeHere = !onlyArchived && (nativeMachine === undefined || nativeMachine === LOCAL_MACHINE) && (q.machine === undefined || q.machine === LOCAL_MACHINE);
-    if (nativeHere && !full) partial.push({ machine: LOCAL_MACHINE, reason: 'not_allowed', message: 'the harnesses\' own sessions are listed for an owner or a host only' });
+    if (nativeHere && !full) say(LOCAL_MACHINE, 'not_allowed', 'the harnesses\' own sessions are listed for an owner or a host only');
+    const elsewhere = onlyArchived ? [] : machines.filter((m) => m.name !== LOCAL_MACHINE && (nativeMachine === undefined || m.name === nativeMachine) && (q.machine === undefined || m.name === q.machine));
 
     const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners })];
-    const names: string[] = [];
+    // What each native source is, for a failure's `partial`: this machine's instance, or another machine.
+    const names: ({ local: string } | { machine: string })[] = [];
+    // A native session a hosted one was bound to (on any machine) is listed as hosted only.
+    const hosted = this.hostedNatives();
     if (nativeHere && full) {
       const kindOk = (inst: HarnessInstance) => q.kind === undefined || inst.kind === 'module' || inst.kind === q.kind;
       const insts = agent ? [c.harnesses[agent.harness]].filter((i): i is HarnessInstance => i !== undefined) : Object.values(c.harnesses);
       const cwd = q.cwd !== undefined ? expandHome(q.cwd) : agent ? (agent.cwd ?? c.harnesses[agent.harness]?.cwd ?? c.cwd ?? process.cwd()) : undefined;
-      // A native session a hosted one was bound to (on this machine) is listed as hosted only.
-      const hosted = this.hostedNatives();
       const seen = new Set<string>();
       for (const inst of insts) {
         if (!kindOk(inst) || this.runsElsewhere(inst.name)) continue;
         const a = this.declared(inst.name);
         const inner = a ? innerAdapter(a) : undefined;
         if (!inner || typeof inner.pastSessions !== 'function') continue;
-        names.push(inst.name);
+        names.push({ local: inst.name });
         sources.push(this.pastNativeSource(inner, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, before, kind: q.kind, ...(inst.kind !== 'module' ? { kindHint: inst.kind } : {}), hosted, seen }));
       }
     }
+    // Another machine's own sessions (step 2): its executor's `past.list`, for an owner or a host; else said, never guessed.
+    const provider = this.modules.placementProvider();
+    // A slow or broken executor fails its source past this (each ask waits at most the query deadline).
+    const until = Date.now() + PAST_REMOTE_BUDGET.ms;
+    for (const m of elsewhere) {
+      if (!full) {
+        say(m.name, 'not_allowed', `${m.name}'s own sessions are listed for an owner or a host only`);
+        continue;
+      }
+      if (m.state === 'away') {
+        say(m.name, 'away', `${m.name} is away: its own sessions are not listed (only the sessions this host ran there)`);
+        continue;
+      }
+      if (!provider?.query || !(m.features ?? []).includes('past')) {
+        say(m.name, 'not_yet', `${m.name}'s own sessions are not listed: its aio-exec is older (update it there); only the sessions this host ran there are`);
+        continue;
+      }
+      // The directory as that machine says it (`~` its home): the caller's, else the agent's there, else that machine's default.
+      const cwd = q.cwd ?? (agent && m.name === agentMachine ? (agentPlace?.cwd ?? m.defaultCwd) : undefined);
+      // An agent's sessions there are those in its directory: with none known, that machine is not listed (never all of it).
+      if (agent && cwd === undefined) {
+        say(m.name, 'failed', `${m.name}: @${agent.name}'s directory there is not known (give a directory)`);
+        continue;
+      }
+      const kind = q.kind ?? (agent && m.name === agentMachine ? agentPlace?.kind : undefined);
+      names.push({ machine: m.name });
+      sources.push(this.pastRemoteSource(provider, m.name, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, before, ...(kind !== undefined ? { kind } : {}), hosted, until, failed: (msg) => say(m.name, 'failed', msg) }));
+    }
     const { items, more } = await mergePast(sources, limit, (i, e) => {
-      if (i === 0) this.log('warn', `sessions.past: the session index could not be read: ${e.message}`);
+      if (i === 0) return this.log('warn', `sessions.past: the session index could not be read: ${e.message}`);
+      const n = names[i - 1]!;
       // An error names files: this machine's home shown as `~` (a listing goes to displays and chats).
-      else partial.push({ machine: LOCAL_MACHINE, reason: 'failed', message: `${names[i - 1]}: ${homeShortened(e.message)}` });
+      if ('local' in n) return say(LOCAL_MACHINE, 'failed', `${n.local}: ${homeShortened(e.message)}`);
+      const code = (e as { code?: string }).code;
+      if (code === 'machine_away') say(n.machine, 'away', `${n.machine} went away: its own sessions are not listed`);
+      else if (code === 'unsupported') say(n.machine, 'not_yet', `${n.machine}'s own sessions are not listed: its aio-exec is older (update it there)`);
+      else say(n.machine, 'failed', `${n.machine} did not list its own sessions: ${e.message}`);
     });
     const last = items.at(-1);
+    const live = this.pastLive(machines);
     return {
       ok: true,
       value: {
-        sessions: items.map((x) => x.entry),
+        sessions: items.map((x) => live(x.entry)),
         ...(more && last ? { next: encodePastCursor(last.pos) } : {}),
         ...(partial.length ? { partial } : {}),
       } satisfies SessionsPastAnswer,
@@ -7434,31 +7473,113 @@ ${a.summary}` }],
   }
 
   /**
-   * The bare native ids hosted sessions on this machine were bound to, each one they ever were (an
-   * executor's `<machine id>/` prefix taken off when that machine is this one: where `session.placed`
-   * last said it ran, else its placement).
+   * The bare native ids hosted sessions were bound to, each one they ever were (an executor's
+   * `<machine id>/` prefix taken off), on any machine: a native id names one harness session (a
+   * Claude Code or Codex id is a UUID), so it is hosted wherever it is listed. Not filed by machine:
+   * a session that moved, or whose machine is not known any more, still has its old ids here.
    */
   private hostedNatives(): Set<string> {
     const out = new Set<string>();
     for (const r of this.index.natives()) {
-      let machine = r.machine;
       for (const id of r.nativeIds) {
         const slash = id.indexOf('/');
-        if (slash < 0) {
-          out.add(id);
-          continue;
-        }
-        if (machine === undefined) {
-          try {
-            machine = this.placement(r.sessionKey)?.machine ?? '';
-          } catch {
-            machine = '';
-          }
-        }
-        if (machine === LOCAL_MACHINE) out.add(id.slice(slash + 1));
+        out.add(slash < 0 ? id : id.slice(slash + 1));
       }
     }
     return out;
+  }
+
+  /**
+   * `native.live` (feature `sessions.past`, step 2): a native entry whose native id a terminal
+   * process of its kind on its machine holds now, from that machine's `observed` list (the local
+   * observe child's under `local`): its `ref`, and its pane when it runs in one.
+   */
+  private pastLive(machines: PlacementMachine[]): (e: PastSession) => PastSession {
+    const held = new Map<string, { ref: string; pane?: ObservePane }>();
+    for (const m of machines) {
+      if (m.state === 'away') continue;
+      for (const o of m.observed ?? []) if (o.nativeId !== undefined) held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, { ref: o.ref, ...(o.pane ? { pane: o.pane } : {}) });
+    }
+    return (e) => {
+      if (!e.native || e.nativeId === undefined) return e;
+      const live = held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`);
+      return live ? { ...e, native: { ...e.native, live } } : e;
+    };
+  }
+
+  /**
+   * Another machine's own sessions for `sessions.past` (step 2): its executor's `past.list`, asked
+   * page by page from the listing's cursor (a hosted cursor's time: all of that time's native ones
+   * after it, `""`), less those a hosted session there was bound to. What it answers is checked
+   * field by field and passed on, never stored (OV-8); an executor that gives a `next` not after
+   * where it was asked from is taken as done.
+   */
+  private pastRemoteSource(
+    provider: ModulePlacement,
+    machine: string,
+    o: { cwd?: string; under: boolean; before: PastPos | undefined; kind?: string; hosted: Set<string>; until: number; failed: (message: string) => void },
+  ): PastSource {
+    let cursor: PastCursor | undefined;
+    let started = false;
+    let asks = 0;
+    const str = (v: unknown, max: number) => (typeof v === 'string' && v.length <= max ? v : undefined);
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    return {
+      fill: async (want) => {
+        if (++asks > PAST_REMOTE_BUDGET.asks) throw new Error(`asked ${PAST_REMOTE_BUDGET.asks} times for one page`);
+        if (Date.now() > o.until) throw new Error(`no page within ${PAST_REMOTE_BUDGET.ms / 1000} s`);
+        const before = started ? cursor : o.before ? { lastAt: o.before.lastAt, id: o.before.id.startsWith('n:') ? o.before.id.slice(2) : '' } : undefined;
+        const v = await provider.query!(machine, 'past.list', {
+          ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
+          under: o.under,
+          ...(o.kind !== undefined ? { kind: o.kind } : {}),
+          ...(before ? { before } : {}),
+          limit: Math.min(Math.max(1, want), PAST_LIMIT_MAX),
+        });
+        started = true;
+        for (const f of Array.isArray(v.failed) ? v.failed : []) {
+          const h = str((f as { harness?: unknown })?.harness, 256);
+          const m = str((f as { message?: unknown })?.message, 4096);
+          if (h !== undefined && m !== undefined) o.failed(`${h}: ${m}`);
+        }
+        const items: PastItem[] = [];
+        for (const raw of Array.isArray(v.sessions) ? (v.sessions as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const nativeId = str(raw.nativeId, 256);
+          const kind = str(raw.kind, 64);
+          const lastAt = num(raw.lastAt);
+          if (!nativeId || !kind || lastAt === undefined) continue;
+          const pos = { lastAt, id: nativePastId(kind, nativeId) };
+          if (o.before && !pastAfter(pos, o.before)) continue;
+          if (o.kind !== undefined && kind !== o.kind) continue;
+          if (o.hosted.has(nativeId)) continue;
+          const cwd = str(raw.cwd, 4096);
+          const title = str(raw.title, 1024);
+          const titleSource = raw.titleSource === 'native' || raw.titleSource === 'first_message' ? raw.titleSource : undefined;
+          const createdAt = num(raw.createdAt);
+          const bytes = num(raw.bytes);
+          items.push({
+            pos,
+            entry: {
+              native: {},
+              machine,
+              ...(cwd !== undefined ? { cwd } : {}),
+              kind,
+              nativeId,
+              ...(title !== undefined ? { title, ...(titleSource ? { titleSource } : {}) } : {}),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              lastAt,
+              ...(bytes !== undefined ? { bytes } : {}),
+            },
+          });
+        }
+        const n = v.next as { lastAt?: unknown; id?: unknown } | undefined;
+        const next = n && typeof n === 'object' && num(n.lastAt) !== undefined && typeof n.id === 'string' ? { lastAt: n.lastAt as number, id: n.id } : undefined;
+        if (!next || (before && !pastAfter(next, before))) return { items, done: true };
+        cursor = next;
+        return { items, done: false };
+      },
+    };
   }
 
   /** The hosted part of `sessions.past`: the index newest first, filtered; for a caller that is not the owner, only the sessions it holds. */

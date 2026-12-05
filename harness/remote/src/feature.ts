@@ -9,6 +9,7 @@ import {
   PROTOCOL_VERSION,
   type AdminContext,
   type AdminRoute,
+  type ExecQueryOp,
   type KernelContext,
   type KernelOutcome,
   type ModuleActionResult,
@@ -379,7 +380,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
       machines: () => (host ? placementMachines(host) : []),
       adapterFor: (machine: string, target: string, o: { cwdOf(sessionKey: string): string | undefined; paneOf?(sessionKey: string): { label?: string } | undefined; namedOf?(sessionKey: string): string | undefined }) =>
         placedAdapter(kernel, machine, target, o.cwdOf, o.paneOf, o.namedOf),
-      query: (machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal) => {
+      query: (machine: string, op: ExecQueryOp, args: Record<string, unknown>, signal?: AbortSignal) => {
         if (!host) return Promise.reject(Object.assign(new Error('the executors module is not running'), { code: 'unavailable' }));
         return queryMachine(host, machine, op, args, signal);
       },
@@ -432,7 +433,7 @@ export const placedAdapterId = (machine: string, target: string): string => `@${
  * `{ code, message, detail? }` (`machine_unknown`, `machine_away`, `unsupported` when its executor
  * does not list the op's feature, or the executor's own refusal).
  */
-export async function queryMachine(host: ExecutorHost, machine: string, op: 'place.check' | 'models.list', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+export async function queryMachine(host: ExecutorHost, machine: string, op: ExecQueryOp, args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const no = (code: string, message: string, detail?: Record<string, unknown>) => Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
   const m = host.machine(machine);
   if (!m || m.state !== 'approved') throw no('machine_unknown', `no approved machine ${machine}`, { machine, ...(m ? { state: m.state } : {}) });
