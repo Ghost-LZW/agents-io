@@ -174,6 +174,7 @@ export const ResolvedRef = Type.Object({
 //   'no_executor'     the display's machine is not an agents-io machine (picker only, §9.3)
 //   'self'            a reference to, or an ask of, the receiving / asking session itself
 //   'not_found'       only for a reader who may read every session: no such session, or a pane with no agent
+//   'pane_input'      the receiving session takes input by typing into a terminal pane: a brief is not typed (§9.5)
 //   ask only:  'not_hosted' | 'not_running' | 'wait_cycle' | 'unsupported' | 'ask_depth' | 'ask_cap' | 'ask_timeout' | 'loop_guard'
 ```
 
@@ -431,7 +432,7 @@ paragraph to say so.
 | `agents.list { machine?, cwd?, under?, kind?, state?, past?, before?, limit? }` | `{ agents: AgentEntry[], next?, partial? }` |
 | `session.read { ref \| target, mode?, before?, limit?, turn? }` | `{ ref, text, turns, more?, source }` or a `RefReason` |
 | `session.ask { target, question, refs?, wait?: "block" \| "notify" }` | `{ ask, inputId, wait }`; with `block` (CLI) the answer when it comes |
-| `refs.reads { session?, reader?, into?, since?, limit? }` | the read record (§6.4) |
+| `refs.reads { session?, reader?, readerSession?, into?, since?, limit? }` | the read record (§6.4) |
 
 ```ts
 export const AgentEntry = Type.Object({
@@ -797,6 +798,52 @@ picker's io. **Corrections**:
 
 The picker is shown only where the io declares `session.refs` (and lists only with
 `agents.directory`).
+
+### 9.5 The display's four open questions, answered
+
+The display's write-up lists four questions for the io to settle. Each answer here is final for
+increment 3 unless the owner changes it.
+
+1. **Does the receipt echo `title` and `computer`?** Yes, both, as `title` and `machine` on each
+   entry of `input.admitted.refs` and of the command's answer (§2.2, §9.2). `title` is present only
+   when the sender may read titles (§6); when absent, the display keeps the title its own picker
+   showed. `machine` is agents-io's machine name; the display's plugin maps it back to its node
+   (§9.3). For a hosted session whose machine is away, `machine` is still given and `attached.away`
+   says as of when.
+2. **Does `session.create` take `refs` on its first input?** Yes. `session.create`'s `input` is
+   sent through the normal input path once the session exists, so `input.refs` is taken there with
+   the same shape, limits and feature gate (`session.refs`). The new session's audience is decided
+   as for any other (§6.5): a session a display's plugin creates under its own principal counts as
+   shared unless that plugin declared `hold { audience: "owner" }` when it took it, so a plugin that
+   offers the picker in New agent declares that first. The create answer's `input` (`{inputId,
+   disposition}`) gains the same `refs` as the command's answer, and the first input's
+   `input.admitted` carries them too. One exception, from 4 below: a create with `pane` gets `pane_input` for every
+   reference.
+3. **Agents of another io, or reached through a link?** Not readable; shown disabled with
+   `other_io` (§9.4), as the display does today. agents-io resolves only sessions of its own
+   deployment; across deployments there is only the mailbox, and any wider rule belongs to the
+   layer that links deployments (§6.3, Q4). Two corrections stand: this io's sessions on an away
+   machine stay enabled, and items the sender may not read are disabled with `readable`'s reason.
+4. **A read for Details' "Agents this agent has read".** `refs.reads { into: <session> }` lists
+   every brief, page and turn that landed in that session (references on its inputs and its own
+   `session_read` calls), newest first; `refs.reads { readerSession: <session> }` lists only what
+   that session's agent read itself through the tool (`via: "tool"`). Each row is the read record
+   of §6.6: target by name, `at`, `mode`, turn range, `chars`, `source`, `audience`, `inputId` when
+   it came with an input; never content and never a title. The display shows the target's title
+   from its own listing (`agents.list`), not from the record. Who may call it: the owner, a host
+   connection, and a plugin for the sessions it holds or for a person it forwards (RF-4); an agent
+   may ask only about its own session. On the client wire it is the frame `refs.reads`; for a
+   plugin, `KernelContext.agents.reads(q, origin)`; on the CLI, `aio refs reads --into <session>`.
+   It comes with increment 4 (feature `agents.directory`); until then a display can derive the
+   list from `input.admitted.refs` in the session's own log, which is what it does today.
+
+**Receiving sessions that take input by typing (pane-hosted and adopted terminals).** A brief is a
+content block with a `ref` mark (RF-10); a terminal box has neither blocks nor marks, and pasting
+up to 24,000 characters of quoted text into someone's terminal is not a message. Until a later
+increment gives such sessions a file or tool to read from, every reference on an input to a
+session whose `session.bound.observe.input` is `pane` is answered `unread: {reason: "pane_input"}`,
+nothing is read or recorded, and the text is typed as sent. A display hides or disables its picker
+in such a session's composer (the reason is known before sending, from `session.bound`).
 
 ---
 
