@@ -250,7 +250,9 @@ func TestSendRepeatedIsSentOnce(t *testing.T) {
 // TestSendRepeatedWhileTheFirstIsUnderWay: a repeat that arrives before the router answered the first call waits for
 // it and says the same; the router is asked once.
 func TestSendRepeatedWhileTheFirstIsUnderWay(t *testing.T) {
-	r, fr, _, _ := sendRig(t)
+	// The router answers after 150 ms; the call's own budget is far above that, so a slow runner (-race on a shared CI
+	// machine) never turns the first call into an unknown outcome. Only the overlap matters here.
+	r, fr, _, _ := sendRig(t, withTimings(func(tm *timings) { tm.send, tm.deliver = 3*time.Second, 3*time.Second }))
 	fr.set(func(f *fakeRouter) {
 		f.onDeliver = func(int, map[string]any) *fakeAnswer { return &fakeAnswer{delay: 150 * time.Millisecond} }
 	})
