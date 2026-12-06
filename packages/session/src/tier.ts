@@ -41,6 +41,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'session.closing',
   // Launch material (PL-12): what a launch got (a rev, names; no content), so a card client re-reads the placement.
   'launch.material',
+  // Feature `session.compacted` (HC-10): durable typed compaction boundary (with optional bounded summary), so every client can draw a divider.
+  'session.compacted',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

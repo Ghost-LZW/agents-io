@@ -569,7 +569,15 @@ export class AcpSession implements HarnessSession {
     this.endMessage(t);
     this.cancelRequests(t.turnId);
     // Items the agent never finished: closed, so the turn's stream is whole (HC-1).
-    for (const [itemId, s] of t.items) this.emit({ t: 'item.completed', item: { ...s.item, status: 'skipped' } }, { turnId: t.turnId, itemId });
+    for (const [itemId, s] of t.items) {
+      this.emit({ t: 'item.completed', item: { ...s.item, status: 'skipped' } }, { turnId: t.turnId, itemId });
+      if (this.link.flavor.compaction(s.view)) {
+        this.emit(
+          { t: 'session.compacted', scope: 'context', status: 'failed', compactionId: `compaction:${itemId}`, error: error?.message ?? `compaction ${status}` },
+          { turnId: t.turnId },
+        );
+      }
+    }
     t.items.clear();
     // An input the model may not have read took its preface with it.
     if (!t.consumed) this.memo.reset();
@@ -699,7 +707,11 @@ export class AcpSession implements HarnessSession {
       ...(summary ? { inputSummary: summary } : {}),
       ...(tool ? { tool } : {}),
     };
-    if (first) this.emit({ t: 'item.started', item: { ...s.item, status: 'running' } }, at);
+    const isCompaction = this.link.flavor.compaction(v);
+    if (first) {
+      this.emit({ t: 'item.started', item: { ...s.item, status: 'running' } }, at);
+      if (isCompaction) this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: `compaction:${id}` }, { turnId: t.turnId });
+    }
     const files = diffFiles(u.content);
     if (files.length) this.emit({ t: 'diff.updated', files }, at);
     const status = itemStatus(u.status ?? undefined);
@@ -711,6 +723,18 @@ export class AcpSession implements HarnessSession {
     const result = resultOf(u.content, u.rawOutput, status === 'failed');
     t.items.delete(id);
     this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}) } }, at);
+    if (isCompaction) {
+      this.emit(
+        {
+          t: 'session.compacted',
+          scope: 'context',
+          status: status === 'failed' ? 'failed' : 'completed',
+          compactionId: `compaction:${id}`,
+          ...(status === 'failed' && result?.preview ? { error: result.preview.slice(0, 300) } : {}),
+        },
+        { turnId: t.turnId },
+      );
+    }
   }
 
   /** `session/request_permission`: a request of the running turn; outside one it is answered cancelled. */

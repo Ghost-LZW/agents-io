@@ -11,7 +11,7 @@ import type {
   RunSpec,
   SteerResult,
 } from '@agents-io/protocol';
-import { PrefaceMemo } from '@agents-io/protocol';
+import { clipCompactionSummary, PrefaceMemo } from '@agents-io/protocol';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
 import { AsyncQueue } from './queue.js';
@@ -270,6 +270,12 @@ export class ClaudeCodeSession implements HarnessSession {
    */
   private lastWords: { id: string; text: string } | undefined;
   private unownedActivity = false;
+  /** Active compaction boundary id (for pairing running → completed/failed states). */
+  private activeCompactionId: string | undefined;
+  /** Last completed compaction boundary metadata (for attaching the immediately following summary text). */
+  private lastCompaction:
+    | { compactionId?: string; trigger?: 'auto' | 'manual'; preTokens?: number; postTokens?: number; durationMs?: number }
+    | undefined;
   private closing = false;
   private exited = false;
   private pumpDone: Promise<void> = Promise.resolve();
@@ -975,21 +981,65 @@ export class ClaudeCodeSession implements HarnessSession {
           { native: m },
         );
       case 'compact_boundary': {
-        const c = m.compact_metadata;
+        const c = ((m.compact_metadata && typeof m.compact_metadata === 'object' ? m.compact_metadata : {}) as {
+          trigger?: unknown;
+          pre_tokens?: unknown;
+          post_tokens?: unknown;
+          duration_ms?: unknown;
+        });
+        const uuid = (m as { uuid?: unknown }).uuid;
         this.memo.reset();
+        const trigger = c.trigger === 'auto' || c.trigger === 'manual' ? c.trigger : undefined;
+        const preTokens = typeof c.pre_tokens === 'number' && Number.isFinite(c.pre_tokens) && c.pre_tokens >= 0 ? Math.floor(c.pre_tokens) : undefined;
+        const postTokens = typeof c.post_tokens === 'number' && Number.isFinite(c.post_tokens) && c.post_tokens >= 0 ? Math.floor(c.post_tokens) : undefined;
+        const durationMs = typeof c.duration_ms === 'number' && Number.isFinite(c.duration_ms) && c.duration_ms >= 0 ? Math.floor(c.duration_ms) : undefined;
+        const compactionId = this.activeCompactionId ?? (typeof uuid === 'string' && uuid.length > 0 ? `compaction:${uuid}` : undefined);
+        this.activeCompactionId = undefined;
+        this.lastCompaction = {
+          ...(compactionId ? { compactionId } : {}),
+          ...(trigger ? { trigger } : {}),
+          ...(preTokens !== undefined ? { preTokens } : {}),
+          ...(postTokens !== undefined ? { postTokens } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        };
+        this.emit(
+          {
+            t: 'session.compacted',
+            scope: 'context',
+            status: 'completed',
+            ...this.lastCompaction,
+          },
+          { native: m },
+        );
         return this.emit(
           {
             t: 'notice',
             code: 'compacting',
-            message: `context compacted (${c.trigger}) ${c.pre_tokens}${c.post_tokens !== undefined ? ` → ${c.post_tokens}` : ''} tokens`,
+            message: `context compacted (${String(c.trigger ?? 'unknown')}) ${String(c.pre_tokens ?? '')}${c.post_tokens !== undefined ? ` → ${String(c.post_tokens)}` : ''} tokens`,
           },
           { native: m },
         );
       }
       case 'status':
-        if (m.status === 'compacting') return this.emit({ t: 'notice', code: 'compacting', message: 'compacting context' }, { native: m });
-        if (m.compact_result === 'failed')
+        if (m.status === 'compacting') {
+          if (!this.activeCompactionId) {
+            const uuid = (m as { uuid?: unknown }).uuid;
+            this.activeCompactionId = typeof uuid === 'string' && uuid.length > 0 ? `compaction:${uuid}` : `compaction:${randomUUID()}`;
+            this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: this.activeCompactionId }, { native: m });
+          }
+          return this.emit({ t: 'notice', code: 'compacting', message: 'compacting context' }, { native: m });
+        }
+        if (m.compact_result === 'failed') {
+          const compactionId = this.activeCompactionId;
+          this.activeCompactionId = undefined;
+          this.lastCompaction = undefined;
+          const errMsg = m.compact_error ? oneLine(String(m.compact_error), 300) : 'compaction failed';
+          this.emit(
+            { t: 'session.compacted', scope: 'context', status: 'failed', ...(compactionId ? { compactionId } : {}), error: errMsg },
+            { native: m },
+          );
           return this.emit({ t: 'notice', code: 'other', message: `compaction failed${m.compact_error ? `: ${m.compact_error}` : ''}` }, { native: m });
+        }
         return this.native('system/status', m);
       case 'task_started':
         if (m.tool_use_id && this.items.has(m.tool_use_id))
@@ -1108,15 +1158,54 @@ export class ClaudeCodeSession implements HarnessSession {
 
   private onUser(m: Extract<SDKMessage, { type: 'user' }>): void {
     const content = m.message?.content;
-    if (!Array.isArray(content)) return this.native('user', m);
     let mapped = false;
-    for (const block of content as unknown as { type: string; [k: string]: unknown }[]) {
-      if (block.type === 'tool_result') {
-        mapped = true;
-        this.completeItem(String(block.tool_use_id), block.content, block.is_error === true, m);
+    if (Array.isArray(content)) {
+      for (const block of content as unknown as { type: string; [k: string]: unknown }[]) {
+        if (block.type === 'tool_result') {
+          mapped = true;
+          this.completeItem(String(block.tool_use_id), block.content, block.is_error === true, m);
+        }
       }
+      if (mapped) return;
     }
-    if (!mapped) this.native('user', m);
+    const isSummary = (m as { isCompactSummary?: unknown }).isCompactSummary === true;
+    const summaryText =
+      typeof content === 'string'
+        ? content.trim()
+        : Array.isArray(content)
+          ? (content as unknown as { type?: string; text?: unknown }[])
+              .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+              .map((b) => b.text as string)
+              .join('\n')
+              .trim()
+          : '';
+    if (isSummary || summaryText.startsWith('This session is being continued')) {
+      const clipped = clipCompactionSummary(summaryText);
+      const prev = this.lastCompaction;
+      this.lastCompaction = undefined;
+      const uuid = (m as { uuid?: unknown }).uuid;
+      const summarized = (m as { summarizedTurnPromptUuids?: unknown }).summarizedTurnPromptUuids;
+      const compactedTurns = Array.isArray(summarized) ? summarized.length : undefined;
+      if (clipped || compactedTurns !== undefined) {
+        this.emit(
+          {
+            t: 'session.compacted',
+            scope: 'context',
+            status: 'completed',
+            ...(prev ?? (typeof uuid === 'string' && uuid.length > 0 ? { compactionId: `compaction:${uuid}` } : {})),
+            ...(clipped ?? {}),
+            ...(compactedTurns !== undefined ? { compactedTurns } : {}),
+          },
+          { native: m },
+        );
+      }
+      const chars = clipped?.summaryChars ?? 0;
+      return this.emit(
+        { t: 'notice', code: 'other', message: chars > 0 ? `compaction summary (${chars} chars)` : 'compaction summary' },
+        { level: 'detail', audience: 'status', native: m },
+      );
+    }
+    this.native('user', m);
   }
 
   private completeItem(id: string, content: unknown, isError: boolean, m: SDKMessage): void {
@@ -1299,6 +1388,12 @@ export class ClaudeCodeSession implements HarnessSession {
       // kept for that result's preview, is not held on to for it (a Write's whole content).
       for (const rec of this.items.values()) if (rec.turnId === t.turnId) rec.input = undefined;
     }
+    if (this.activeCompactionId) {
+      const errMsg = error?.message ? oneLine(error.message, 300) : `compaction ${status}`;
+      this.emit({ t: 'session.compacted', scope: 'context', status: 'failed', compactionId: this.activeCompactionId, error: errMsg });
+      this.activeCompactionId = undefined;
+    }
+    this.lastCompaction = undefined;
     this.emit({
       t: 'turn.completed',
       turnId: t.turnId,

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { inputSummary, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
-import type { Body, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, type Body, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -46,7 +46,7 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '
 type UserKind =
   | { k: 'results'; blocks: Line[]; interrupted: boolean }
   | { k: 'interrupted' }
-  | { k: 'compact' }
+  | { k: 'compact'; summaryText: string; compactedTurns?: number }
   | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[] }
   | { k: 'none' };
 
@@ -89,7 +89,11 @@ function classifyUser(v: Line): UserKind {
     return { k: 'results', blocks: content.filter((b) => b?.type === 'tool_result'), interrupted: !!text && INTERRUPTED.test(text) };
   }
   if (text === undefined && !images) return { k: 'none' };
-  if (v.isCompactSummary === true || text?.startsWith(CONTINUED)) return { k: 'compact' };
+  const plainCheck = unwrap(text ?? '');
+  if (v.isCompactSummary === true || text?.startsWith(CONTINUED) || plainCheck.startsWith(CONTINUED)) {
+    const compactedTurns = Array.isArray(v.summarizedTurnPromptUuids) ? v.summarizedTurnPromptUuids.length : undefined;
+    return { k: 'compact', summaryText: plainCheck || (text ?? '').trim(), ...(compactedTurns !== undefined ? { compactedTurns } : {}) };
+  }
   if (text !== undefined && INTERRUPTED.test(text)) return { k: 'interrupted' };
   const origin = v.origin?.kind;
   const source = v.promptSource;
@@ -226,8 +230,11 @@ export class ClaudeTranscriptParser {
   private mode: string | undefined;
   private reported: string | undefined;
   private model = '';
-  /** A `compact_boundary` was seen: its summary line says nothing new. */
+  /** A `compact_boundary` was seen: remember its metadata to attach the immediately following summary text. */
   private compacted = false;
+  private lastCompaction:
+    | { compactionId: string; trigger?: 'auto' | 'manual'; preTokens?: number; postTokens?: number; durationMs?: number }
+    | undefined;
   private results = 0;
   private out: HarnessEvent[] = [];
   private ts = 0;
@@ -347,11 +354,34 @@ export class ClaudeTranscriptParser {
       case 'interrupted':
         this.complete('interrupted');
         return;
-      case 'compact':
-        if (!this.compacted) this.compaction(v, false);
+      case 'compact': {
+        const clipped = clipCompactionSummary(u.summaryText);
+        if (!this.compacted) {
+          this.compaction(v, false, {
+            ...(clipped ?? {}),
+            ...(u.compactedTurns !== undefined ? { compactedTurns: u.compactedTurns } : {}),
+          });
+        } else if (clipped || u.compactedTurns !== undefined) {
+          const prev = this.lastCompaction;
+          this.emit({
+            t: 'session.compacted',
+            scope: 'context',
+            status: 'completed',
+            ...(prev ?? { compactionId: typeof v.uuid === 'string' && v.uuid ? `compaction:${v.uuid}` : `compaction:${this.o.fileKey}:${this.ts}` }),
+            ...(clipped ?? {}),
+            ...(u.compactedTurns !== undefined ? { compactedTurns: u.compactedTurns } : {}),
+          });
+        }
         this.compacted = false;
+        this.lastCompaction = undefined;
+        const chars = clipped?.summaryChars ?? 0;
+        const msg = chars > 0 ? `compaction summary (${chars} chars)` : 'compaction summary';
+        this.emitDetailNotice(msg, typeof v.uuid === 'string' ? `summary:${v.uuid}` : undefined);
         return;
+      }
       case 'open': {
+        this.compacted = false;
+        this.lastCompaction = undefined;
         const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
         this.open(v, u.initiator, base);
         if (u.notice !== undefined) {
@@ -535,12 +565,61 @@ export class ClaudeTranscriptParser {
     this.emit({ t: 'item.completed', item }, id);
   }
 
-  private compaction(v: Line, boundary: boolean): void {
+  private emitDetailNotice(message: string, itemId?: string): void {
+    const turnId = this.turn?.turnId;
+    this.out.push({
+      ts: this.ts,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(itemId !== undefined ? { itemId } : {}),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'notice', code: 'other', message },
+    });
+  }
+
+  private compaction(
+    v: Line,
+    boundary: boolean,
+    extra?: { summary?: string; summaryTruncated?: true; summaryChars?: number; compactedTurns?: number },
+  ): void {
     this.flush();
     this.compacted = boundary;
+    const rawMeta = (v.compactMetadata && typeof v.compactMetadata === 'object' ? v.compactMetadata : v.compact_metadata && typeof v.compact_metadata === 'object' ? v.compact_metadata : undefined) as Line | undefined;
+    const nonNeg = (x: unknown): number | undefined => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.floor(x) : undefined);
+    const trigger = rawMeta?.trigger === 'auto' || rawMeta?.trigger === 'manual' ? rawMeta.trigger : undefined;
+    const preTokens = nonNeg(rawMeta?.preTokens ?? rawMeta?.pre_tokens);
+    const postTokens = nonNeg(rawMeta?.postTokens ?? rawMeta?.post_tokens);
+    const durationMs = nonNeg(rawMeta?.durationMs ?? rawMeta?.duration_ms);
+    const summaryChars = extra?.summaryChars && extra.summaryChars > 0 ? extra.summaryChars : nonNeg(rawMeta?.summaryChars ?? rawMeta?.summary_chars);
+    const compactedTurns = extra?.compactedTurns !== undefined && extra.compactedTurns >= 0 ? extra.compactedTurns : undefined;
+    const compactionId = typeof v.uuid === 'string' && v.uuid ? `compaction:${v.uuid}` : `compaction:${this.o.fileKey}:${this.ts}`;
     const itemId = `compaction:${v.uuid}:0`;
+    this.lastCompaction = boundary
+      ? {
+          compactionId,
+          ...(trigger ? { trigger } : {}),
+          ...(preTokens !== undefined ? { preTokens } : {}),
+          ...(postTokens !== undefined ? { postTokens } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        }
+      : undefined;
+    this.emit({
+      t: 'session.compacted',
+      scope: 'context',
+      status: 'completed',
+      compactionId,
+      ...(trigger ? { trigger } : {}),
+      ...(preTokens !== undefined ? { preTokens } : {}),
+      ...(postTokens !== undefined ? { postTokens } : {}),
+      ...(extra?.summary !== undefined ? { summary: extra.summary } : {}),
+      ...(extra?.summaryTruncated ? { summaryTruncated: true } : {}),
+      ...(summaryChars !== undefined ? { summaryChars } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(compactedTurns !== undefined ? { compactedTurns } : {}),
+    });
     this.emit({ t: 'item.completed', item: { itemId, type: 'compaction', title: 'compacted the conversation', status: 'completed' } }, itemId);
-    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' });
+    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' }, itemId);
   }
 
   private open(v: Line, initiator: 'foreign' | 'harness', base: string | undefined): void {
@@ -630,8 +709,28 @@ export function onceKey(e: HarnessEvent): string | undefined {
       return `${b.t}:${turn}:${b.mode}`;
     case 'plan.updated':
       return `${b.t}:${turn}:${JSON.stringify(b.steps)}`;
+    case 'session.compacted': {
+      const sig = createHash('sha256')
+        .update(
+          JSON.stringify([
+            b.status,
+            b.trigger ?? '',
+            b.preTokens ?? null,
+            b.postTokens ?? null,
+            b.summaryChars ?? null,
+            b.summaryTruncated ?? false,
+            b.summary !== undefined,
+            b.durationMs ?? null,
+            b.compactedTurns ?? null,
+            b.error ?? '',
+          ]),
+        )
+        .digest('hex')
+        .slice(0, 12);
+      return `${b.t}:${b.compactionId ?? `${turn}:${e.ts}`}:${b.status}:${sig}`;
+    }
     case 'notice':
-      return `${b.t}:${turn}:${e.ts}:${b.message}`;
+      return `${b.t}:${turn}:${b.code}:${e.itemId ?? e.ts}:${b.message}`;
     default:
       return undefined;
   }

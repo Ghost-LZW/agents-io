@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, watch, type FSWatcher } from 'node:fs';
+import { closeSync, openSync, readSync, statSync, watch, type FSWatcher } from 'node:fs';
 import type {
   Decision,
   HarnessAdapter,
@@ -73,6 +73,8 @@ export interface ObsCursor {
   fileKey: string;
   turnStart: number;
   n: number;
+  /** Key of the transcript line at `turnStart` (guards reopen across in-place rewrites/checkpoints). */
+  turnKey?: string;
   /** The terminal agent's process (`pid:<pid>:<start>`): a reopen waits for it while it lives. */
   owner?: string;
   /** The choiceless request open then (herdr's `blocked`): a reopen resolves it once herdr says otherwise. */
@@ -112,6 +114,7 @@ export const isInputOption = (v: unknown): v is InputOption => !!v && typeof v =
 export const isObsCursor = (v: unknown): v is ObsCursor => {
   const c = v as ObsCursor | null;
   if (!c || typeof c !== 'object' || typeof c.nativeId !== 'string' || typeof c.fileKey !== 'string' || !Number.isSafeInteger(c.turnStart) || !Number.isSafeInteger(c.n)) return false;
+  if (c.turnKey !== undefined && typeof c.turnKey !== 'string') return false;
   if (c.owner !== undefined && typeof c.owner !== 'string') return false;
   const b = c.blocked;
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
@@ -309,6 +312,98 @@ export function declarationOf(target: ObservedLocal | undefined, input = false, 
   };
 }
 
+/** Bounded dedup set cap for in-place transcript rewrites (covers many turns + checkpoints). */
+const SENT_CAP = 16_384;
+
+/**
+ * Verify or relocate a persisted `turnStart` byte offset on reopen (e.g. after an in-place
+ * transcript rewrite around a compaction/checkpoint). Returns the byte offset to tail from and
+ * whether `skipTo` (skipping the first `c.n` events from that line) still applies.
+ */
+function resolveReopenStart(
+  path: string,
+  turnStart: number,
+  turnKey: string | undefined,
+  keyOf: (v: unknown) => string | undefined,
+  skipPrefixes: readonly string[],
+): { start: number; exact: boolean } | undefined {
+  let size: number;
+  try {
+    size = statSync(path).size;
+  } catch {
+    return undefined;
+  }
+  const readLineKeyAt = (off: number): string | undefined => {
+    if (off < 0 || off >= size) return undefined;
+    const fd = openSync(path, 'r');
+    try {
+      if (off > 0) {
+        const prev = Buffer.allocUnsafe(1);
+        if (readSync(fd, prev, 0, 1, off - 1) !== 1 || prev[0] !== 0x0a) return undefined;
+      }
+      const chunks: Buffer[] = [];
+      const buf = Buffer.allocUnsafe(64 * 1024);
+      let pos = off;
+      let total = 0;
+      while (pos < size && total < 16 * 1024 * 1024) {
+        const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+        if (n <= 0) break;
+        const nl = buf.subarray(0, n).indexOf(0x0a);
+        if (nl >= 0) {
+          chunks.push(Buffer.from(buf.subarray(0, nl)));
+          break;
+        }
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+        pos += n;
+        total += n;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw || skipPrefixes.some((p) => raw.startsWith(p))) return undefined;
+      return keyOf(JSON.parse(raw));
+    } catch {
+      return undefined;
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  if (turnStart >= 0 && turnStart <= size) {
+    if (turnKey === undefined) {
+      if (turnStart === 0 || turnStart === size) return { start: turnStart, exact: true };
+      const fd = openSync(path, 'r');
+      try {
+        const prev = Buffer.allocUnsafe(1);
+        if (readSync(fd, prev, 0, 1, turnStart - 1) === 1 && prev[0] === 0x0a) return { start: turnStart, exact: true };
+      } finally {
+        closeSync(fd);
+      }
+    } else if (turnStart < size && readLineKeyAt(turnStart) === turnKey) {
+      return { start: turnStart, exact: true };
+    }
+  }
+
+  // Offset drifted (file rewritten in place while executor was down): scan for `turnKey`,
+  // falling back for agy keys (`ag:<step_index>:<type>:...`) to the stable step prefix when a step
+  // mutated in place (e.g., CHECKPOINT RUNNING → DONE) so earlier turns are never re-emitted.
+  if (turnKey !== undefined) {
+    const agyPrefixMatch = /^(ag:\d+:[^:]+:)/.exec(turnKey);
+    const agyPrefix = agyPrefixMatch?.[1];
+    let prefixOffset: number | undefined;
+    const tail = new JsonlTail(path, { skipPrefixes }, 0);
+    for (;;) {
+      const r = tail.poll();
+      for (const l of r.lines) {
+        const k = keyOf(l.value);
+        if (k === turnKey) return { start: l.offset, exact: true };
+        if (agyPrefix && prefixOffset === undefined && k?.startsWith(agyPrefix)) prefixOffset = l.offset;
+      }
+      if (!r.lines.length) break;
+    }
+    if (prefixOffset !== undefined) return { start: prefixOffset, exact: false };
+  }
+  return undefined;
+}
+
 const PRIME_WINDOW = 1024 * 1024;
 
 /**
@@ -359,11 +454,12 @@ export class ObserveSession implements HarnessSession {
   private tail: JsonlTail | undefined;
   private target: ObservedLocal | undefined;
   private declaration: string = '';
-  /** The cursor of the next event: the restart point and how many events came since it. */
+  /** The cursor of the next event: the restart point, its line key, and how many events came since it. */
   private turnStart = 0;
+  private turnKey: string | undefined;
   private n = 0;
-  /** Offset of a deferred turn start (Codex `task_started` before `UserMessage`) so `turnStart` stays anchored there. */
-  private pendingTurnStart: number | undefined;
+  /** Offset and key of a deferred turn start (Codex `task_started` before `UserMessage`) so `turnStart` stays anchored there. */
+  private pendingTurnStart: { offset: number; key?: string } | undefined;
   /** A reopen drops every event at or below this cursor. */
   private skipTo: { turnStart: number; n: number } | undefined;
   /** herdr said `blocked`: the choiceless request open for it, and how many blocked periods this turn had (without herdr's seq). */
@@ -371,9 +467,12 @@ export class ObserveSession implements HarnessSession {
   private blockedCount = new Map<string, number>();
   /** A reopen without its terminal agent listed and bound: the process it waits for. */
   private awaiting: { owner: string; pid: number } | undefined;
-  /** What was sent of the current turn (`onceKey`), and whether a rewritten transcript is being read again. */
+  /**
+   * Bounded FIFO set of `onceKey`s already emitted across turns and checkpoints, so an in-place
+   * transcript rewrite (`rewritten: "lost"`) replaying from `findOpening` never re-emits events
+   * already recorded (even across a checkpoint or harness-initiated turn).
+   */
   private sent = new Set<string>();
-  private sentTurn: string | undefined;
   private replaying = false;
   /** Typed input (increment 4), when this executor types into herdr panes. */
   private readonly input: PaneInput | undefined;
@@ -549,8 +648,23 @@ export class ObserveSession implements HarnessSession {
     }
   }
 
+  private rememberSent(key: string): void {
+    if (this.sent.has(key)) return;
+    this.sent.add(key);
+    if (this.sent.size > SENT_CAP) {
+      const oldest = this.sent.values().next().value;
+      if (oldest !== undefined) this.sent.delete(oldest);
+    }
+  }
+
+  private keyOf(value: unknown): string | undefined {
+    if (this.o.kind === 'codex') return codexKey(value);
+    if (this.o.kind === 'agy') return agyKey(value);
+    return claudeKey(value);
+  }
+
   /** An event with the cursor it came from (§4.6); one at or below a reopen's cursor is dropped. */
-  private out(e: HarnessEvent, cursor: { turnStart: number; n: number }): void {
+  private out(e: HarnessEvent, cursor: { turnStart: number; n: number; turnKey?: string }): void {
     if (this.skipTo) {
       if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
       this.skipTo = undefined;
@@ -563,6 +677,7 @@ export class ObserveSession implements HarnessSession {
       fileKey: this.fileKey,
       turnStart: cursor.turnStart,
       n: cursor.n,
+      ...(cursor.turnKey ? { turnKey: cursor.turnKey } : {}),
       ...(owner ? { owner } : {}),
       ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
       ...(this.cards?.card ? { card: this.cards.card } : {}),
@@ -575,8 +690,10 @@ export class ObserveSession implements HarnessSession {
   private line(l: TailLine): void {
     const prevOpen = this.parser.turnOpen;
     const prevTurnId = this.parser.turnId;
+    const lineKey = this.keyOf(l.value);
     if (!prevOpen) {
       this.turnStart = l.offset;
+      this.turnKey = lineKey;
       this.n = 0;
       this.pendingTurnStart = undefined;
     }
@@ -587,37 +704,37 @@ export class ObserveSession implements HarnessSession {
         this.reportedModel = model;
         this.n += 1;
         if (this.replaying && model === this.emittedModel) return;
-        this.out(this.ready(model), { turnStart: this.turnStart, n: this.n });
+        this.out(this.ready(model), { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) });
       }
     };
     // The receipt of typed input (§5.3 step 6): a native turn that is a host turn carries its id.
     for (const e of this.input ? this.input.lineEvents(l.value, l.offset, parsed) : parsed) {
       if (e.body.t === 'turn.started') {
         if (this.pendingTurnStart !== undefined) {
+          this.turnStart = this.pendingTurnStart.offset;
+          this.turnKey = this.pendingTurnStart.key;
           this.pendingTurnStart = undefined;
         } else {
           this.turnStart = l.offset;
+          this.turnKey = lineKey;
           this.n = 0;
-        }
-        if (e.body.turnId !== this.sentTurn) {
-          this.sent.clear();
-          this.sentTurn = e.body.turnId;
         }
       }
       if (e.body.t === 'turn.completed') emitModelIfChanged();
       this.n += 1;
-      // A rewritten transcript read again: what was sent of this turn is not sent again.
+      // A rewritten transcript read again: what was sent before is not sent again (across turns and checkpoints).
       const key = onceKey(e);
       if (key !== undefined) {
         if (this.replaying && this.sent.has(key)) continue;
-        this.sent.add(key);
+        this.rememberSent(key);
       }
-      this.out(e, { turnStart: this.turnStart, n: this.n });
+      this.out(e, { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) });
     }
     if (this.parser.turnStartPending && (!prevOpen || this.parser.turnId !== prevTurnId)) {
       this.turnStart = l.offset;
+      this.turnKey = lineKey;
       this.n = 0;
-      this.pendingTurnStart = l.offset;
+      this.pendingTurnStart = { offset: l.offset, ...(lineKey ? { key: lineKey } : {}) };
     }
     emitModelIfChanged();
   }
@@ -631,9 +748,10 @@ export class ObserveSession implements HarnessSession {
     // Between turns the restart point moves past what was read; within one it stays at the turn's start.
     if (!this.parser.turnOpen) {
       this.turnStart = this.tail?.offset ?? this.turnStart;
+      this.turnKey = undefined;
       this.n = 0;
     }
-    for (const e of events) this.out(this.input ? this.input.rewrite(e) : e, { turnStart: this.turnStart, n: this.n });
+    for (const e of events) this.out(this.input ? this.input.rewrite(e) : e, { turnStart: this.turnStart, n: this.n, ...(this.turnKey ? { turnKey: this.turnKey } : {}) });
   }
 
   // ---- reading ----
@@ -688,13 +806,31 @@ export class ObserveSession implements HarnessSession {
   private open(): void {
     const c = this.o.cursor;
     if (c && c.nativeId === this.native && c.fileKey === this.fileKey) {
-      // Reopen (§4.6): from the restart point, with the mode and model the lines before it set; events up to the cursor are not sent again.
-      this.prime(c.turnStart);
+      // Reopen (§4.6): verify/relocate `turnStart` (handles in-place rewrites around checkpoints while down),
+      // prime cross-turn state before it, and drop events at or below the cursor when exact.
+      const skipPrefixes = this.o.kind === 'claude-code' ? CLAUDE_SKIP_PREFIXES : [];
+      const resolved = resolveReopenStart(this.path, c.turnStart, c.turnKey, (v) => this.keyOf(v), skipPrefixes);
+      if (resolved) {
+        this.prime(resolved.start);
+        this.reportedModel = this.parser.modelId;
+        this.turnStart = resolved.start;
+        this.turnKey = resolved.exact ? c.turnKey : undefined;
+        this.n = 0;
+        this.skipTo = resolved.exact ? { turnStart: resolved.start, n: c.n } : undefined;
+        this.tail = this.newTail(resolved.start);
+        return;
+      }
+      // Rewritten while down and the prior line is gone: start cleanly from the latest turn opening.
+      let start = 0;
+      try {
+        start = findOpening(this.path, this.openingOptions()).start;
+      } catch {}
+      this.prime(start);
       this.reportedModel = this.parser.modelId;
-      this.turnStart = c.turnStart;
+      this.turnStart = start;
+      this.turnKey = undefined;
       this.n = 0;
-      this.skipTo = { turnStart: c.turnStart, n: c.n };
-      this.tail = this.newTail(c.turnStart);
+      this.tail = this.newTail(start);
       return;
     }
     // A first adoption (§15.2): history first page (up to 20 recent turns within 2 MiB, always ≥1) and latest plan.
@@ -731,14 +867,21 @@ export class ObserveSession implements HarnessSession {
     for (;;) {
       const r = this.tail!.poll();
       if (r.rewritten === 'lost') {
-        // Read the last turn again with a fresh parser: its ids are the same, and what was sent of it is not sent again.
-        if (this.o.kind === 'agy') this.o.log?.('debug', `observe ${this.native}: transcript rewritten in place; re-reading last turn`);
+        // Read again with a fresh parser: ids are deterministic, and the cross-turn `sent` set suppresses
+        // everything already emitted. Prefer relocating `this.turnKey` (or its agy step prefix) so a
+        // mutated CHECKPOINT followed by a new turn is not skipped; else read the last 2 turns.
+        if (this.o.kind === 'agy') this.o.log?.('debug', `observe ${this.native}: transcript rewritten in place; re-reading from checkpoint/turn`);
         else this.signal([notice('the transcript was rewritten; reading from the start of its last turn')]);
         this.replaying = true;
-        let start = 0;
-        try {
-          start = findOpening(this.path, this.openingOptions()).start;
-        } catch {}
+        const skipPrefixes = this.o.kind === 'claude-code' ? CLAUDE_SKIP_PREFIXES : [];
+        let start: number | undefined =
+          this.turnKey !== undefined ? resolveReopenStart(this.path, this.turnStart, this.turnKey, (v) => this.keyOf(v), skipPrefixes)?.start : undefined;
+        if (start === undefined) {
+          start = 0;
+          try {
+            start = findOpening(this.path, this.openingOptions(2)).start;
+          } catch {}
+        }
         this.parser = this.newParser();
         this.pendingTurnStart = undefined;
         this.prime(start);

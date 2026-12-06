@@ -1293,4 +1293,29 @@ describe('live (realtime voice, decision 11)', () => {
     await c.done;
     expect(c.of('live.ended')).toEqual([{ t: 'live.ended', liveId: 'L2', reason: 'session closed' }]);
   });
+
+  it('headless Codex emits session.compacted when a contextCompaction item completes #HC-10', async () => {
+    const { fake, harness } = setup();
+    const s = await open(harness);
+    const c = collector(s);
+    fake.onTurnStart = (p, tid) => {
+      const th = p.threadId as string;
+      fake.notify('turn/started', { threadId: th, turn: { id: tid, status: 'inProgress', items: [] } });
+      fake.notify('item/started', { threadId: th, turnId: tid, item: { type: 'contextCompaction', id: 'cmp-1' }, startedAtMs: 1 });
+      fake.notify('item/completed', { threadId: th, turnId: tid, item: { type: 'contextCompaction', id: 'cmp-1' }, completedAtMs: 2 });
+      fake.notify('item/completed', { threadId: th, turnId: tid, item: { type: 'userMessage', id: 'u1', clientId: p.clientUserMessageId, content: [{ type: 'text', text: 'hi' }] }, completedAtMs: 3 });
+      fake.completeTurn(th, tid, 'completed');
+    };
+    await s.startTurn('T1', [input('i1', 'hi')]);
+    await c.until(isCompleted);
+    expect(c.of('session.compacted')).toEqual([
+      { t: 'session.compacted', scope: 'context', status: 'running', compactionId: 'compaction:cmp-1' },
+      { t: 'session.compacted', scope: 'context', status: 'completed', compactionId: 'compaction:cmp-1' },
+    ]);
+    const ev = c.events.find((e) => e.body.t === 'session.compacted' && e.body.status === 'completed')!;
+    expect(ev.level).toBe('primary');
+    expect(ev.audience).toBe('status');
+    expect(ev.durability).toBe('durable');
+    await s.close('done');
+  });
 });

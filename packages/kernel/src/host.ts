@@ -1035,6 +1035,7 @@ export const FEATURES = [
   'session.history',
   'session.rename',
   'session.info',
+  'session.compacted',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

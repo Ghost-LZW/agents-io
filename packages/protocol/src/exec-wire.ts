@@ -967,7 +967,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

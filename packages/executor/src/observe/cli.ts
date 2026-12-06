@@ -289,6 +289,14 @@ function render(e: HarnessEvent, initiators: ReadonlyMap<string, string>): strin
       return b.final ? `  answer:\n${indent(b.text)}\n` : '';
     case 'permission.mode':
       return `  mode: ${b.mode}\n`;
+    case 'session.compacted': {
+      if (b.status === 'running') return `  ⇣ compacting context…\n`;
+      if (b.status === 'failed') return `  ✗ compaction failed${b.error ? `: ${b.error}` : ''}\n`;
+      const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n));
+      const sizes = b.preTokens !== undefined ? ` (${fmtTok(b.preTokens)}${b.postTokens !== undefined ? ` → ${fmtTok(b.postTokens)}` : ''} tokens)` : '';
+      const sum = b.summaryChars !== undefined ? ` · summary ${b.summaryChars} chars` : '';
+      return `  ── context compacted${sizes}${sum}\n`;
+    }
     case 'notice':
       if (e.level === 'detail' && e.turnId && initiators.get(e.turnId) === 'harness') return `  woken by: ${b.message}\n`;
       return `  ! ${b.message}\n`;

@@ -292,6 +292,12 @@ export function withholdingFold(): WithholdingFold {
             out = { ...body, input: { ...input, content: input.content.map((c) => (c.type === 'text' ? { ...c, text: '' } : c)) } };
           }
           break;
+        case 'session.compacted':
+          if (body.summary !== undefined) {
+            const { summary: _s, ...c } = body;
+            out = c;
+          }
+          break;
       }
       if (!out && view.native === undefined) return view;
       return { ...rest, body: out ?? view.body, withheld: w } as V & { withheld?: Withheld };

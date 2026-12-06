@@ -270,7 +270,7 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     b.connect(hello());
     expect(a.link.closed).toEqual({ code: EXEC_CLOSE.superseded, reason: 'superseded' });
     expect(a.host.isLive(a.machineId)).toBe(true);
-    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'launch.material', 'observed.512'] });
+    expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'launch.material', 'observed.512', 'session.compacted'] });
   });
 
   it('sync returns close for already-ended (fully applied and settled) or forgotten observe bindings, and keeps ones with unapplied events or unracked command results', async () => {

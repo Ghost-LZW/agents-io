@@ -2344,6 +2344,87 @@
           "type": "object",
           "required": [
             "t",
+            "scope",
+            "status"
+          ],
+          "properties": {
+            "t": {
+              "const": "session.compacted",
+              "type": "string"
+            },
+            "scope": {
+              "const": "context",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "const": "running",
+                  "type": "string"
+                },
+                {
+                  "const": "completed",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "type": "string"
+                }
+              ]
+            },
+            "compactionId": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "trigger": {
+              "anyOf": [
+                {
+                  "const": "auto",
+                  "type": "string"
+                },
+                {
+                  "const": "manual",
+                  "type": "string"
+                }
+              ]
+            },
+            "preTokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "postTokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "summary": {
+              "maxLength": 24000,
+              "type": "string"
+            },
+            "summaryTruncated": {
+              "type": "boolean"
+            },
+            "summaryChars": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "durationMs": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "compactedTurns": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "maxLength": 300,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "t",
             "snapshot"
           ],
           "properties": {
