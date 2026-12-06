@@ -843,6 +843,9 @@
             "maxLength": 64,
             "type": "string"
           }
+        },
+        "dispatchedBy": {
+          "type": "string"
         }
       }
     },
@@ -1052,6 +1055,9 @@
             "maxLength": 64,
             "type": "string"
           }
+        },
+        "dispatchedBy": {
+          "type": "string"
         }
       }
     },
@@ -2593,6 +2599,44 @@
         },
         "waiter": {
           "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "dispatched.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "by": {
+          "type": "string"
+        },
+        "of": {
+          "type": "string"
+        },
+        "orphaned": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
         }
       }
     },

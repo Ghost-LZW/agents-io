@@ -1,0 +1,398 @@
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import {
+  DISPATCH_LIMIT_DEFAULT,
+  DISPATCH_LIMIT_MAX,
+  routeKey,
+  type DispatchKind,
+  type DispatchOutcome,
+  type DispatchRecord,
+  type DispatchState,
+  type DispatchWaiter,
+  type DispatchedQuery,
+  type RunEnded,
+  type Waiter,
+} from '@agents-io/protocol';
+
+/*
+ * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9):
+ * who dispatched whom, who waits on it, and how it ended. Lives in the daemon's shared SQLite
+ * database alongside `DaemonRecords` and `WaitRegistry`, so records survive restarts.
+ */
+
+export type SettledDispatchState = 'completed' | 'failed' | 'cancelled' | 'timeout';
+
+export interface RecordDispatchInput {
+  id?: string;
+  kind: DispatchKind;
+  by: {
+    sessionKey?: string;
+    principal?: string;
+  };
+  target: {
+    sessionKey: string;
+    runId?: string;
+    label?: string;
+  };
+  waitId?: string;
+  waiter: DispatchWaiter | null;
+  createdAt?: number;
+}
+
+interface DispatchRow {
+  id: string;
+  kind: DispatchKind;
+  by_session: string | null;
+  by_principal: string | null;
+  target_session: string;
+  run_id: string | null;
+  label: string | null;
+  wait_id: string | null;
+  waiter_json: string | null;
+  state: DispatchState;
+  outcome_json: string | null;
+  created_at: number;
+  ended_at: number | null;
+}
+
+const isActiveState = (state: string): boolean => state === 'active' || state === 'orphaned';
+
+/** Clean a short label to a single line of at most 200 characters. */
+function cleanLabel(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 200 ? cleaned.slice(0, 200) : cleaned;
+}
+
+function cleanOptional(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Convert a `Waiter` (which may carry a structured `ReplyRoute`) into a wire `DispatchWaiter`. */
+export function toDispatchWaiter(w: Waiter): DispatchWaiter {
+  if ('session' in w) return { session: w.session };
+  const route = w.route === undefined ? undefined : typeof w.route === 'string' ? w.route : routeKey(w.route);
+  return { person: w.person, ...(route !== undefined ? { route } : {}) };
+}
+
+/** Map a `RunEnded.status` to a settled `DispatchState`. */
+export function dispatchStateOfRun(status: RunEnded['status']): SettledDispatchState {
+  switch (status) {
+    case 'completed':
+      return 'completed';
+    case 'timeout':
+      return 'timeout';
+    case 'interrupted':
+      return 'cancelled';
+    case 'failed':
+    case 'ambiguous':
+      return 'failed';
+  }
+}
+
+export class DispatchStore {
+  private readonly now: () => number;
+  private readonly q: Record<
+    | 'insert'
+    | 'get'
+    | 'settle'
+    | 'markWaitGone'
+    | 'attachWait'
+    | 'settleTargetOnEnd'
+    | 'findActiveForEnded'
+    | 'markOrphanedById',
+    StatementSync
+  >;
+
+  constructor(
+    readonly db: DatabaseSync,
+    opts: { now?: () => number } = {},
+  ) {
+    this.now = opts.now ?? (() => Date.now());
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dispatches (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        by_session TEXT,
+        by_principal TEXT,
+        target_session TEXT NOT NULL,
+        run_id TEXT,
+        label TEXT,
+        wait_id TEXT,
+        waiter_json TEXT,
+        state TEXT NOT NULL,
+        outcome_json TEXT,
+        created_at INTEGER NOT NULL,
+        ended_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS dispatches_by ON dispatches (by_session, created_at);
+      CREATE INDEX IF NOT EXISTS dispatches_target ON dispatches (target_session, created_at);
+      CREATE INDEX IF NOT EXISTS dispatches_wait ON dispatches (wait_id);
+    `);
+    this.q = {
+      insert: this.db.prepare(
+        `INSERT INTO dispatches (id, kind, by_session, by_principal, target_session, run_id, label, wait_id, waiter_json, state, outcome_json, created_at, ended_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+      ),
+      get: this.db.prepare('SELECT * FROM dispatches WHERE id = ?'),
+      settle: this.db.prepare(
+        `UPDATE dispatches
+         SET state = ?, outcome_json = ?, ended_at = ?
+         WHERE (id = ? OR target_session = ?) AND state IN ('active', 'orphaned')`,
+      ),
+      markWaitGone: this.db.prepare(
+        `UPDATE dispatches
+         SET wait_id = NULL, waiter_json = NULL, state = 'orphaned'
+         WHERE wait_id = ? AND state IN ('active', 'orphaned')`,
+      ),
+      attachWait: this.db.prepare(
+        `UPDATE dispatches
+         SET wait_id = ?, waiter_json = ?, state = 'active'
+         WHERE target_session = ? AND state IN ('active', 'orphaned') AND waiter_json IS NULL`,
+      ),
+      settleTargetOnEnd: this.db.prepare(
+        `UPDATE dispatches
+         SET state = 'completed', outcome_json = ?, ended_at = ?
+         WHERE target_session = ? AND state IN ('active', 'orphaned')`,
+      ),
+      findActiveForEnded: this.db.prepare(
+        `SELECT id, by_session, wait_id, waiter_json, state
+         FROM dispatches
+         WHERE state IN ('active', 'orphaned') AND (by_session = ? OR waiter_json LIKE '%"session"%')`,
+      ),
+      markOrphanedById: this.db.prepare(
+        `UPDATE dispatches
+         SET wait_id = NULL, waiter_json = NULL, state = 'orphaned'
+         WHERE id = ? AND state IN ('active', 'orphaned')`,
+      ),
+    };
+  }
+
+  /** Insert a durable dispatch record and return its current view. */
+  record(input: RecordDispatchInput): DispatchRecord {
+    const id = input.id ?? `dp_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const bySession = cleanOptional(input.by.sessionKey);
+    const byPrincipal = cleanOptional(input.by.principal);
+    const runId = cleanOptional(input.target.runId);
+    const label = cleanLabel(input.target.label);
+    const waitId = cleanOptional(input.waitId);
+    const waiter = input.waiter ?? null;
+    const state: DispatchState = waiter === null ? 'orphaned' : 'active';
+    const createdAt = input.createdAt ?? this.now();
+    this.q.insert.run(
+      id,
+      input.kind,
+      bySession ?? null,
+      byPrincipal ?? null,
+      input.target.sessionKey,
+      runId ?? null,
+      label ?? null,
+      waitId ?? null,
+      waiter !== null ? JSON.stringify(waiter) : null,
+      state,
+      createdAt,
+    );
+    return {
+      id,
+      kind: input.kind,
+      by: {
+        ...(bySession !== undefined ? { sessionKey: bySession } : {}),
+        ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
+      },
+      target: {
+        sessionKey: input.target.sessionKey,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(label !== undefined ? { label } : {}),
+      },
+      ...(waitId !== undefined ? { waitId } : {}),
+      waiter,
+      state,
+      orphaned: waiter === null,
+      createdAt,
+    };
+  }
+
+  /** Fetch one dispatch record by id, computing effective state. */
+  get(
+    id: string,
+    isWaitAlive?: (waitId: string) => boolean,
+    isSessionEnded?: (sessionKey: string) => boolean,
+  ): DispatchRecord | undefined {
+    const row = this.q.get.get(id) as DispatchRow | undefined;
+    return row ? toRecord(row, isWaitAlive, isSessionEnded) : undefined;
+  }
+
+  /** Settle active/orphaned dispatches matching an id or target session key. */
+  settle(
+    targetSessionOrId: string,
+    state: SettledDispatchState,
+    outcome: DispatchOutcome,
+    endedAt: number = this.now(),
+  ): number {
+    const cleanOutcome: DispatchOutcome = {
+      status: outcome.status,
+      ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    };
+    const r = this.q.settle.run(state, JSON.stringify(cleanOutcome), endedAt, targetSessionOrId, targetSessionOrId) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /** Clear wait_id and mark waiter gone on active dispatches referencing `waitId`. */
+  markWaitGone(waitId: string): number {
+    const r = this.q.markWaitGone.run(waitId) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /** Attach an active wait to an active/orphaned dispatch that currently has no waiter. */
+  attachWait(targetSession: string, waitId: string, waiter: DispatchWaiter): number {
+    const r = this.q.attachWait.run(waitId, JSON.stringify(waiter), targetSession) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /**
+   * Handle a session ending:
+   * 1. Settle any still-active dispatch targeting `sessionKey` as `completed`.
+   * 2. For active dispatches whose dispatcher or session waiter is `sessionKey`, mark them
+   *    orphaned (`waiter = null`) when no live waiter remains.
+   */
+  markSessionEnded(
+    sessionKey: string,
+    endedAt: number = this.now(),
+    isWaitAlive?: (waitId: string) => boolean,
+  ): void {
+    this.q.settleTargetOnEnd.run(JSON.stringify({ status: 'completed' } satisfies DispatchOutcome), endedAt, sessionKey);
+    const rows = this.q.findActiveForEnded.all(sessionKey) as Array<{
+      id: string;
+      by_session: string | null;
+      wait_id: string | null;
+      waiter_json: string | null;
+      state: string;
+    }>;
+    for (const row of rows) {
+      const waiter = parseWaiter(row.waiter_json);
+      if (waiter !== null && 'session' in waiter && waiter.session === sessionKey) {
+        this.q.markOrphanedById.run(row.id);
+        continue;
+      }
+      if (row.by_session === sessionKey) {
+        if (waiter === null || (row.wait_id !== null && isWaitAlive !== undefined && !isWaitAlive(row.wait_id))) {
+          this.q.markOrphanedById.run(row.id);
+        }
+      }
+    }
+  }
+
+  /**
+   * Query dispatch records newest-first, computing effective `orphaned` and `state`.
+   * Optional `visible` predicate filters before applying `limit`.
+   */
+  list(
+    query: DispatchedQuery = {},
+    isWaitAlive?: (waitId: string) => boolean,
+    isSessionEnded?: (sessionKey: string) => boolean,
+    visible?: (d: DispatchRecord) => boolean,
+  ): DispatchRecord[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (query.by !== undefined) {
+      clauses.push('(by_session = ? OR by_principal = ?)');
+      params.push(query.by, query.by);
+    }
+    if (query.of !== undefined) {
+      clauses.push('target_session = ?');
+      params.push(query.of);
+    }
+    if (query.active === true || query.orphaned === true) {
+      clauses.push("state IN ('active', 'orphaned')");
+    } else if (query.active === false) {
+      clauses.push("state NOT IN ('active', 'orphaned')");
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const sql = `SELECT * FROM dispatches ${where} ORDER BY created_at DESC, rowid DESC`;
+    const rows = this.db.prepare(sql).all(...(params as never[])) as unknown as DispatchRow[];
+    const limit = Math.max(1, Math.min(query.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
+    const out: DispatchRecord[] = [];
+    for (const row of rows) {
+      const rec = toRecord(row, isWaitAlive, isSessionEnded);
+      if (query.orphaned !== undefined && rec.orphaned !== query.orphaned) continue;
+      if (visible && !visible(rec)) continue;
+      out.push(rec);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+}
+
+function parseWaiter(raw: string | null): DispatchWaiter | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as DispatchWaiter;
+  } catch {
+    return null;
+  }
+}
+
+function parseOutcome(raw: string | null): DispatchOutcome | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as DispatchOutcome;
+  } catch {
+    return undefined;
+  }
+}
+
+function toRecord(
+  row: DispatchRow,
+  isWaitAlive?: (waitId: string) => boolean,
+  isSessionEnded?: (sessionKey: string) => boolean,
+): DispatchRecord {
+  const parsedWaiter = parseWaiter(row.waiter_json);
+  const outcome = parseOutcome(row.outcome_json);
+  const active = isActiveState(row.state);
+
+  let orphaned = false;
+  let state: DispatchState = row.state;
+  let waiter: DispatchWaiter | null = parsedWaiter;
+  let waitId: string | undefined = row.wait_id ?? undefined;
+
+  if (active) {
+    const deadWait = row.wait_id !== null && isWaitAlive !== undefined && !isWaitAlive(row.wait_id);
+    const deadWaiterSession = parsedWaiter !== null && 'session' in parsedWaiter && isSessionEnded !== undefined && isSessionEnded(parsedWaiter.session);
+    const deadBySession =
+      row.by_session !== null &&
+      (parsedWaiter === null || ('session' in parsedWaiter && parsedWaiter.session === row.by_session)) &&
+      isSessionEnded !== undefined &&
+      isSessionEnded(row.by_session);
+    orphaned = row.state === 'orphaned' || parsedWaiter === null || deadWait || deadWaiterSession || deadBySession;
+    state = orphaned ? 'orphaned' : 'active';
+    if (orphaned) {
+      waiter = null;
+      waitId = undefined;
+    }
+  }
+
+  return {
+    id: row.id,
+    kind: row.kind,
+    by: {
+      ...(row.by_session !== null ? { sessionKey: row.by_session } : {}),
+      ...(row.by_principal !== null ? { principal: row.by_principal } : {}),
+    },
+    target: {
+      sessionKey: row.target_session,
+      ...(row.run_id !== null ? { runId: row.run_id } : {}),
+      ...(row.label !== null ? { label: row.label } : {}),
+    },
+    ...(waitId !== undefined ? { waitId } : {}),
+    waiter,
+    state,
+    orphaned,
+    ...(outcome !== undefined ? { outcome } : {}),
+    createdAt: row.created_at,
+    ...(row.ended_at !== null ? { endedAt: row.ended_at } : {}),
+  };
+}

@@ -4,6 +4,7 @@ import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
+import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
@@ -819,6 +820,11 @@ export interface KernelExternalSubscription extends KernelSubscription {
   readonly replayed: readonly SessionEvent[];
 }
 
+/** Durable dispatch records view (`KernelContext.dispatches`, feature `dispatches`, EX-9). */
+export interface KernelDispatches {
+  list(query: DispatchedQuery, origin: Origin): DispatchedAnswer;
+}
+
 /**
  * What a module gets of the kernel: views of the host's core objects, each an existing capability
  * of the host (nothing a built-in feature could not already do). A module is in-process code the
@@ -886,6 +892,8 @@ export interface KernelContext {
    * sends, in `external:<client>`). Only native events: every other kind is the kernel's to write.
    */
   appendNative(logKey: string, e: { name: string; native: unknown; level: Level; audience: Audience; visibility: SessionEvent['visibility'] }): void;
+  /** Durable dispatch records (feature `dispatches`, EX-9): who dispatched whom, who waits, and outcome. */
+  readonly dispatches: KernelDispatches;
   /** The daemon's sessions. */
   readonly sessions: {
     /** As `GET /api/sessions` lists them. */

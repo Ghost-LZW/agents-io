@@ -17,6 +17,7 @@ export * from './listen.js';
 export * from './client.js';
 export * from './host.js';
 export * from './runs.js';
+export * from './dispatches.js';
 export * from './records.js';
 export * from './token.js';
 // What a session can do (feature `session.caps`), and the words the CLI and chat use for it.

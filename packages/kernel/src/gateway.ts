@@ -4,6 +4,7 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
   InboundEnvelope,
+  DISPATCH_LIMIT_MAX,
   PROTOCOL_VERSION,
   errors,
   filterLaunchFlags,
@@ -11,6 +12,11 @@ import {
   routeKey,
   type AdminQueue,
   type BackendAccess,
+  type DispatchRecord,
+  type DispatchWaiter,
+  type DispatchedAnswer,
+  type DispatchedQuery,
+  type Waiter,
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
@@ -236,6 +242,7 @@ import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
+import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
@@ -777,6 +784,8 @@ export class Gateway {
   private readonly index: SessionIndex;
   /** Handles of reads of other sessions (docs/design/session-references §3.4, RF-9): one per reader and target, in the host's database. */
   private readonly refs: RefHandles;
+  /** Feature `dispatches` (EX-9): durable dispatch records in the daemon's shared SQLite database. */
+  readonly dispatches: DispatchStore;
   /** Lanes opened for a session not placed yet: `session.placed` is written once one records an event (PL-6). */
   private readonly unplaced = new Map<string, AgentConfig>();
   /** Feature `session.archive`: per session, the seq of the admitted input whose put-back `session.archived` is still to be written (`unarchivedByInput`). */
@@ -893,6 +902,7 @@ export class Gateway {
       warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
     });
     this.refs = new RefHandles(this.records.db);
+    this.dispatches = new DispatchStore(this.records.db);
     this.hub.onAppend((e) => {
       // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
       const b = e.body;
@@ -1065,6 +1075,8 @@ export class Gateway {
       registerWait: (o) => this.waits.registerRun(o),
       waitOf: (runId) => this.waits.waitOf(runId),
       dropWait: (id) => this.waits.drop(id),
+      recordDispatch: (d) => this.recordRunDispatch(d),
+      settleDispatch: (frame) => this.settleRunDispatch(frame),
       log: (level, msg, data) => this.log(level, msg, data),
     });
     this.host = new HostService({
@@ -1130,8 +1142,16 @@ export class Gateway {
         this.emitAgentEvent({ event: 'agent.needs_you', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `needs_you:${key}:${attention.seq}` });
       }
     });
-    // Emit local turn.completed events into agentEvent watches.
+    // Emit local turn.completed events into agentEvent watches, and track session_ended for dispatches (EX-9).
     this.hub.onEvent((e) => {
+      if (e.body.t === 'notice' && e.body.code === 'session_ended') {
+        try {
+          this.dispatches.markSessionEnded(e.sessionKey, e.ts, (id) => this.isWaitAlive(id));
+        } catch (err) {
+          this.log('warn', `dispatches: markSessionEnded(${e.sessionKey}) failed: ${(err as Error).message}`);
+        }
+        return;
+      }
       if (e.body.t !== 'turn.completed') return;
       const agent = this.agentOfSession(e.sessionKey);
       this.emitAgentEvent({
@@ -1166,6 +1186,20 @@ export class Gateway {
       mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
       send: (route, l) => this.sendWaitLine(route, l),
       mayOperate: async (child, origin) => (await this.policy.control({ sessionKey: child, op: 'interrupt', origin })) === 'allow',
+      onWaitStopped: (waitId) => {
+        try {
+          this.dispatches.markWaitGone(waitId);
+        } catch (err) {
+          this.log('warn', `dispatches: markWaitGone(${waitId}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitActive: (wait) => {
+        try {
+          this.dispatches.attachWait(wait.child.sessionKey, wait.id, toDispatchWaiter(wait.waiter));
+        } catch (err) {
+          this.log('warn', `dispatches: attachWait(${wait.child.sessionKey}) failed: ${(err as Error).message}`);
+        }
+      },
       settings: c.waits ?? DEFAULT_WAITS,
       log: (level, msg, data) => this.log(level, msg, data),
     });
@@ -1348,6 +1382,11 @@ export class Gateway {
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),
       appendNative: (key, e) => {
         gw().hub.append(key, { ts: Date.now(), level: e.level, audience: e.audience, durability: 'durable', visibility: e.visibility, body: { t: 'native', name: e.name }, native: e.native });
+      },
+      dispatchedList: (q, origin) => {
+        const r = gw().dispatchedList(q, origin);
+        if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+        return r.value as DispatchedAnswer;
       },
       sessions: () => gw().adminSessions().sessions,
       knownSession: (key) => gw().isOurSession(key),
@@ -7341,6 +7380,78 @@ ${a.summary}` }],
     return removed;
   }
 
+  private recordRunDispatch(d: { runId: string; sessionKey: string; dispatchedBy?: string; upstream?: Waiter; waitId?: string; origin: Origin }): void {
+    const explicitBy = typeof d.dispatchedBy === 'string' && d.dispatchedBy.trim() ? d.dispatchedBy.trim() : undefined;
+    const upstreamSession = d.upstream && 'session' in d.upstream ? d.upstream.session : undefined;
+    const bySession = explicitBy ?? upstreamSession;
+    const byPrincipal = d.origin.principal?.id;
+    const waiter: DispatchWaiter | null = d.upstream ? toDispatchWaiter(d.upstream) : bySession !== undefined ? { session: bySession } : null;
+    this.dispatches.record({
+      kind: 'run',
+      by: {
+        ...(bySession !== undefined ? { sessionKey: bySession } : {}),
+        ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
+      },
+      target: {
+        sessionKey: d.sessionKey,
+        runId: d.runId,
+      },
+      ...(d.waitId !== undefined ? { waitId: d.waitId } : {}),
+      waiter,
+    });
+  }
+
+  private settleRunDispatch(frame: RunEnded): void {
+    const error = frame.error ? (frame.error.message ?? frame.error.code) : undefined;
+    this.dispatches.settle(frame.sessionKey, dispatchStateOfRun(frame.status), {
+      status: frame.status,
+      exitCode: frame.exitCode,
+      ...(error !== undefined ? { error } : {}),
+    });
+  }
+
+  private isWaitAlive(waitId: string): boolean {
+    const w = this.waits.dispatcher.registry.get(waitId);
+    return w !== undefined && w.state === 'active';
+  }
+
+  private isSessionEnded(sessionKey: string): boolean {
+    if (sessionKey.startsWith('run:')) return this.runs.settled(sessionKey.slice(4)) !== undefined;
+    return this.index.get(sessionKey)?.endedAt !== undefined;
+  }
+
+  /**
+   * Feature `dispatches` (EX-9; docs/HOSTS.md §4.35): list durable dispatch records visible to `origin`.
+   * Owner and host see all; non-owner sees only dispatches involving sessions they hold or dispatched;
+   * backend keys receive `forbidden`.
+   */
+  dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
+    if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
+    if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > DISPATCH_LIMIT_MAX)) {
+      return refusal('invalid_frame', `limit is 1 to ${DISPATCH_LIMIT_MAX}`, { limit: q.limit });
+    }
+    const owners = this.ownerPrincipals();
+    const full = this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    const visible = full
+      ? undefined
+      : (d: DispatchRecord): boolean => {
+          if (principal === undefined) return false;
+          if (d.by.principal === principal) return true;
+          if (d.waiter !== null && 'person' in d.waiter && d.waiter.person === principal) return true;
+          if (this.sessionHolder(d.target.sessionKey, owners) === principal) return true;
+          if (d.by.sessionKey !== undefined && this.sessionHolder(d.by.sessionKey, owners) === principal) return true;
+          return false;
+        };
+    const dispatches = this.dispatches.list(
+      q,
+      (id) => this.isWaitAlive(id),
+      (key) => this.isSessionEnded(key),
+      visible,
+    );
+    return { ok: true, value: { dispatches } satisfies DispatchedAnswer };
+  }
+
   private onRunEnded(frame: RunEnded, info: { agent: string }): void {
     // Before any cleanup: the run's waits hear `finished` (a person's row is in the feed before run.ended goes out).
     this.waits.runEnded(frame.sessionKey, `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`);
@@ -7950,7 +8061,28 @@ ${a.summary}` }],
     const created = plan !== undefined && !this.sessionExists(sessionKey);
     // Who created it is kept with its place (`PlaceRecord.creator`): it holds the session (`ControlArgs.holder`) while every turn there is its own.
     const creator = origin.principal?.id;
-    if (created) this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
+    if (created) {
+      this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
+      const explicitBy = typeof args.dispatchedBy === 'string' && args.dispatchedBy.trim() ? args.dispatchedBy.trim() : undefined;
+      const agentBy = origin.kind === 'agent' ? agentSessionKeyOf(origin) : undefined;
+      const bySession = explicitBy ?? agentBy;
+      if (bySession !== undefined || origin.kind === 'agent') {
+        const byPrincipal = origin.principal?.id;
+        const waiter: DispatchWaiter | null = bySession !== undefined ? { session: bySession } : null;
+        this.dispatches.record({
+          kind: 'session',
+          by: {
+            ...(bySession !== undefined ? { sessionKey: bySession } : {}),
+            ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
+          },
+          target: {
+            sessionKey,
+            ...(args.title !== undefined ? { label: args.title } : {}),
+          },
+          waiter,
+        });
+      }
+    }
     const checked = plan ? plan.checked : prior?.unchecked !== true;
     let input: SessionCreateAnswer['input'];
     if (args.input) {
@@ -10078,4 +10210,22 @@ function formatStartedLine(row: IndexRow, placement: Placement | undefined): str
   const lm = o.launchMaterial ?? (row.launch?.state === 'applied' && row.launch.rev ? { v: 1, rev: row.launch.rev } : undefined);
   if (lm) parts.push(`launch material ${lm.rev}`);
   return `Started: ${parts.join(' · ')}`;
+}
+
+function isBackendOrigin(origin: Origin): boolean {
+  if ((origin.principal?.labels ?? []).includes('backend')) return true;
+  if (typeof origin.principal?.id === 'string' && origin.principal.id.startsWith('backend:')) return true;
+  if (typeof origin.via === 'string' && origin.via.startsWith('backend:')) return true;
+  return false;
+}
+
+function agentSessionKeyOf(origin: Origin): string | undefined {
+  const pid = origin.principal?.id;
+  if (typeof pid === 'string' && pid.startsWith('session:') && pid.length > 'session:'.length) {
+    return pid.slice('session:'.length);
+  }
+  if (typeof origin.via === 'string' && origin.via.startsWith('session:') && origin.via.length > 'session:'.length) {
+    return origin.via.slice('session:'.length);
+  }
+  return undefined;
 }

@@ -6,8 +6,8 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -91,6 +91,12 @@ local ends (as the local principal)
                                                                        75 too many waits, 10 needs you (it says how to answer). Ctrl-C or a daemon
                                                                        restart loses nothing; --json: the notice, or {status: "timeout"})
   aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove <id> | resume <id>   [--json]
+  aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]
+                                                                      (durable dispatch records: who dispatched whom, who waits, and
+                                                                       how it ended; --by: dispatched by a session or principal;
+                                                                       --of: reverse lookup for a target session; --orphaned: active
+                                                                       dispatches waited on by nobody; --active: non-settled only;
+                                                                       --json: { dispatches }; 69 older daemon, 77 not allowed)
   aio notify    [--all] [--follow] [--json]                           (what the runs and sessions you wait on did; marks it read;
                                                                        --json: one notice per line)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
@@ -134,7 +140,7 @@ local ends (as the local principal)
                                                                        kinds, default directory, herdr; 69 an older daemon)
   aio features  [--json]                                              (what this daemon speaks: check one before a newer command)
   aio new       [--agent <a>] [--on <machine>] [--cwd <dir>] [--harness <h>] [--model <name>] [--effort <e>] [--title <t>]
-                [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
+                [--by <session>] [--pane | --pane-required | --headless] [--detach] [--timeout 2m] [--json] [<first message…>]
                                                                       (a session there: prints its key and where it runs, then follows
                                                                        the first message's turn as input --wait does (--detach: returns at once);
                                                                        --pane: in a new herdr tab on that machine, the first message as its
@@ -193,7 +199,7 @@ local ends (as the local principal)
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
   aio run       --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--timeout 10m]
                 [--observe <route json> …] [--preset <name>] [--model <m>] [--effort <e>] [--profile <p>]
-                [--input-id <id>] [--correlation <id>] [--detach] [--json] -- <instruction text>
+                [--input-id <id>] [--correlation <id>] [--by <session>] [--detach] [--json] -- <instruction text>
                                                                       (blocks; exits with the run's exit code. --detach: returns at once;
                                                                        aio wait <run id> / aio notify tell how it went; --json: the end
                                                                        and the answer as one object)
@@ -285,6 +291,7 @@ const EXAMPLES: Record<string, string[]> = {
   machines: ['aio machines --json'],
   features: ['aio features | grep -x session.close'],
   wait: ['aio wait main --for turn --timeout 30m --json', 'aio wait list --waiter me --json'],
+  dispatched: ['aio dispatched --by s:coder:abc123 --json', 'aio dispatched --of run:fix-1 --json', 'aio dispatched --orphaned'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
@@ -403,6 +410,10 @@ export function parseCli(argv: string[]): CliArgs {
         for: { type: 'string' },
         child: { type: 'string' },
         waiter: { type: 'string' },
+        by: { type: 'string' },
+        of: { type: 'string' },
+        orphaned: { type: 'boolean' },
+        active: { type: 'boolean' },
         all: { type: 'boolean' },
         follow: { type: 'boolean' },
         id: { type: 'string' },
@@ -1108,6 +1119,7 @@ async function newSession(a: CliArgs): Promise<number> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     let r: SessionCreateAnswer;
+    const dispatchedBy = str(a, 'by') ?? (process.env.AIO_SESSION_KEY?.trim() || undefined);
     try {
       r = await client.createSession({
         ...(str(a, 'agent') !== undefined ? { agent: str(a, 'agent')! } : {}),
@@ -1117,6 +1129,7 @@ async function newSession(a: CliArgs): Promise<number> {
         ...(str(a, 'model') !== undefined ? { model: str(a, 'model')! } : {}),
         ...(str(a, 'effort') !== undefined ? { effort: str(a, 'effort')! } : {}),
         ...(str(a, 'title') !== undefined ? { title: str(a, 'title')! } : {}),
+        ...(dispatchedBy !== undefined ? { dispatchedBy } : {}),
         ...(text ? { input: { content: [{ type: 'text', text }] } } : {}),
         ...(pane !== undefined ? { pane } : {}),
         // This client prints the pane's answer: a machine's `pane.default` applies to a create that names it without a pane flag.
@@ -2387,6 +2400,82 @@ async function listenCmd(a: CliArgs): Promise<number> {
 }
 
 /**
+ * `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]`
+ * (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9).
+ */
+async function dispatchedCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]');
+  const rawLimit = str(a, 'limit');
+  const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > DISPATCH_LIMIT_MAX)) {
+    throw new ConfigError(`aio dispatched: --limit must be 1 to ${DISPATCH_LIMIT_MAX}`);
+  }
+  const q: DispatchedQuery = {
+    ...(str(a, 'by') !== undefined ? { by: str(a, 'by')! } : {}),
+    ...(str(a, 'of') !== undefined ? { of: str(a, 'of')! } : {}),
+    ...(a.values.orphaned === true ? { orphaned: true } : {}),
+    ...(a.values.active === true ? { active: true } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    let ans;
+    try {
+      ans = await client.dispatched(q);
+    } catch (e) {
+      if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+        const feats = await client.features().catch(() => [] as string[]);
+        if (!feats.includes('dispatches')) {
+          console.error('aio dispatched: this daemon is older: it has no dispatches (upgrade it)');
+          return 69;
+        }
+      }
+      if (e instanceof CommandError && e.code === 'forbidden') {
+        console.error(`aio dispatched: ${e.message}`);
+        return 77;
+      }
+      throw e;
+    }
+    if (a.values.json) {
+      print(ans);
+      return 0;
+    }
+    if (!ans.dispatches.length) {
+      console.error('no dispatches');
+      return 0;
+    }
+    for (const line of formatDispatchesTable(ans.dispatches)) console.log(line);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+function formatDispatchWaiter(w: DispatchRecord['waiter']): string {
+  if (w === null) return 'nobody';
+  if ('session' in w) return `session:${w.session}`;
+  return w.route !== undefined ? `person:${w.person} (${w.route})` : `person:${w.person}`;
+}
+
+function formatDispatchesTable(rows: DispatchRecord[]): string[] {
+  const cells = rows.map((d) => [
+    d.id,
+    d.kind,
+    d.state,
+    d.by.sessionKey ?? d.by.principal ?? '-',
+    d.target.sessionKey,
+    formatDispatchWaiter(d.waiter),
+    d.outcome
+      ? `${d.outcome.status}${d.outcome.exitCode !== undefined ? ` (exit ${d.outcome.exitCode})` : ''}${d.outcome.error ? `: ${d.outcome.error}` : ''}`
+      : (d.target.label ?? '-'),
+  ]);
+  const headers = ['ID', 'KIND', 'STATE', 'BY', 'TARGET', 'WAITER', 'OUTCOME'];
+  const all = [headers, ...cells];
+  const widths = headers.map((_, i) => Math.max(...all.map((r) => r[i]!.length)));
+  return all.map((r) => r.map((c, i) => (i === widths.length - 1 ? c : c.padEnd(widths[i]!))).join('  '));
+}
+
+/**
  * `aio answer <child> <requestId> (--allow | --deny [why] | --choose 1[,2] | --text …)`: resolve a
  * child's open request as the local person (the `resolve` command `aio attach`'s /approve and /deny
  * send). The lane checks who may answer (RQ-1): a request the policy, or the waits step, asked of you.
@@ -2573,6 +2662,7 @@ export function runRequest(a: CliArgs, cwd = process.cwd()): Omit<RunStart, 'v' 
   const timeout = str(a, 'timeout');
   // The daemon checks them (`bad_override`); an older one ignores them (feature `run.overrides`).
   const overrides = Object.fromEntries((['preset', 'model', 'effort', 'profile'] as const).flatMap((k) => (str(a, k) !== undefined ? [[k, str(a, k)!]] : [])));
+  const dispatchedBy = str(a, 'by') ?? (process.env.AIO_SESSION_KEY?.trim() || undefined);
   return {
     runId: str(a, 'run-id') ?? `run_${randomUUID()}`,
     agent,
@@ -2584,6 +2674,7 @@ export function runRequest(a: CliArgs, cwd = process.cwd()): Omit<RunStart, 'v' 
     ...(Object.keys(overrides).length ? { overrides } : {}),
     ...(str(a, 'input-id') !== undefined ? { inputId: str(a, 'input-id')! } : {}),
     ...(str(a, 'correlation') !== undefined ? { correlation: str(a, 'correlation')! } : {}),
+    ...(dispatchedBy !== undefined ? { dispatchedBy } : {}),
   };
 }
 
@@ -3588,7 +3679,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

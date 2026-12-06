@@ -61,6 +61,10 @@ export interface KernelWaitsDeps {
   send?(route: ReplyRoute, line: { operationId: string; sessionKey: string; text: string; actions?: { id: string; label: string }[] }): Promise<unknown>;
   /** Delivered once per claimed event for a session waiter (`{ session: string }`). */
   onSessionWait?(w: Wait, d: WaitDelivery): void;
+  /** Feature `dispatches` (EX-9): called when a wait is stopped or deleted. */
+  onWaitStopped?(waitId: string): void;
+  /** Feature `dispatches` (EX-9): called when a wait becomes active (added or resumed). */
+  onWaitActive?(wait: Wait): void;
   settings?: WaitsSettings;
   log: LogFn;
   now?: () => number;
@@ -281,9 +285,11 @@ export class KernelWaits {
       const next = this.dispatcher.stopWait(waitId)!;
       // A stale button (an old digest line, an old /waits): a finished wait is left as it is.
       if (next.state !== 'stopped') return { ok: false, text: `Wait ${waitId} already ended.` };
+      this.d.onWaitStopped?.(waitId);
       return { ok: true, text: `Stopped notices from ${next.child.sessionKey} (${waitId}); /waits resume ${waitId} tells them again.` };
     }
     const r = this.dispatcher.resume(waitId);
+    if (r.ok) this.d.onWaitActive?.(r.wait);
     return r.ok ? { ok: true, text: `Notices from ${r.wait.child.sessionKey} resumed (${waitId}).` } : { ok: false, text: `Not resumed: ${r.message}` };
   }
 
@@ -293,6 +299,7 @@ export class KernelWaits {
 
   drop(id: string): void {
     this.dispatcher.delete(id);
+    this.d.onWaitStopped?.(id);
   }
 
   /**
@@ -331,7 +338,9 @@ export class KernelWaits {
     });
     if (!r.ok) return fail(r.code, r.message);
     this.dispatcher.kick(r.wait.id);
-    return ok(this.dispatcher.registry.get(r.wait.id) ?? r.wait);
+    const stored = this.dispatcher.registry.get(r.wait.id) ?? r.wait;
+    if (stored.state === 'active') this.d.onWaitActive?.(stored);
+    return ok(stored);
   }
 
   /** `wait.remove`: stop telling (resumable). */
@@ -339,7 +348,9 @@ export class KernelWaits {
     const w = this.dispatcher.registry.get(id);
     if (!w) return fail('not_found', `no wait ${id}`);
     if (!this.mayManage(origin, w)) return fail('forbidden', `wait ${id} is not yours to stop`);
-    return ok(this.dispatcher.stopWait(id));
+    const stopped = this.dispatcher.stopWait(id);
+    if (stopped?.state === 'stopped') this.d.onWaitStopped?.(id);
+    return ok(stopped);
   }
 
   /** `wait.resume`. */
@@ -348,6 +359,7 @@ export class KernelWaits {
     if (!w) return fail('not_found', `no wait ${id}`);
     if (!this.mayManage(origin, w)) return fail('forbidden', `wait ${id} is not yours to resume`);
     const r = this.dispatcher.resume(id);
+    if (r.ok) this.d.onWaitActive?.(r.wait);
     return r.ok ? ok(r.wait) : fail(r.code, r.message);
   }
 

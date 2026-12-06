@@ -59,6 +59,8 @@ import {
   type TopicSwitchResult,
   type TuiAttach,
   type NoticesReadResult,
+  type DispatchedAnswer,
+  type DispatchedQuery,
   type Wait,
   type WaitAddRequest,
   type Watch,
@@ -538,6 +540,11 @@ export class LocalClient {
 
   waitList(f: { child?: string; waiter?: string } = {}): Promise<Wait[]> {
     return this.value({ type: 'wait.list', ...f });
+  }
+
+  /** Feature `dispatches` (EX-9): durable dispatch records (who dispatched whom, who waits, and outcome). */
+  dispatched(q: DispatchedQuery = {}): Promise<DispatchedAnswer> {
+    return this.value({ type: 'dispatched.list', ...q });
   }
 
   /** This connection's person's feed (`waitMs`: wait that long for a row when there is none). */
