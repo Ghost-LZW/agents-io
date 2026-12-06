@@ -402,6 +402,42 @@ export const Body = Type.Union([
   /** The permission mode the turn runs in (HC-5): at its start, and each tightening within it (HC-6). */
   T('permission.mode', { mode: Type.String(), previous: Type.String(), model: Type.String(), trigger: Type.String() }),
   /**
+   * The harness compacted its context window here (feature `session.compacted`, INVARIANTS HC-10):
+   * one durable, typed boundary in the session's log at the point where compaction happened, with
+   * the same shape across every harness agents-io follows or hosts (Claude Code, Codex, agy, ACP;
+   * headless and observed). Running and failed compactions are states (`status`) of the same
+   * boundary (paired by `compactionId`). Where the harness wrote a summary, `summary` carries the
+   * bounded text (≤ 24,000 chars, ending with `…` when truncated) alongside `summaryTruncated` and
+   * `summaryChars` for click-to-unfold display. Events before it remain in the log and are served
+   * unchanged by replay and `session.history`.
+   */
+  T('session.compacted', {
+    /** What was compacted. */
+    scope: Type.Literal('context'),
+    /** Lifecycle state of this compaction boundary: running, completed, or failed. */
+    status: Type.Union([Type.Literal('running'), Type.Literal('completed'), Type.Literal('failed')]),
+    /** Deterministic id for pairing running → completed/failed states and deduplicating rewrites. */
+    compactionId: Type.Optional(Type.String({ maxLength: 128 })),
+    /** How compaction was triggered, when the harness reports it. */
+    trigger: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('manual')])),
+    /** Context tokens before compaction, when reported. */
+    preTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Context tokens after compaction, when reported. */
+    postTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Bounded compaction summary text (≤ 24,000 chars, ending with `…` when truncated), for click-to-unfold display. */
+    summary: Type.Optional(Type.String({ maxLength: 24_000 })),
+    /** True when `summary` was truncated (by agents-io's cap or by the harness's transcript exporter). */
+    summaryTruncated: Type.Optional(Type.Boolean()),
+    /** Size in characters of the compaction summary before truncation (or as reported by the harness). */
+    summaryChars: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Compaction duration in milliseconds, when reported. */
+    durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Number of prior turns/messages summarized, when reported. */
+    compactedTurns: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Error summary when `status === 'failed'`. */
+    error: Type.Optional(Type.String({ maxLength: 300 })),
+  }),
+  /**
    * Folded state for late joiners; sent before live events when the requested
    * fromSeq is no longer retained, or is ahead of the log's head. `seq` on this
    * event is the last folded seq.
@@ -608,3 +644,69 @@ export const SessionEvent = Type.Composite([
   HarnessEvent,
 ]);
 export type SessionEvent = Static<typeof SessionEvent>;
+
+const nonNegInt = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 && Number.isSafeInteger(Math.floor(v)) ? Math.floor(v) : undefined;
+
+/** Maximum characters carried in `session.compacted.summary` (same 24 KiB bound as full user prompts). */
+export const COMPACTION_SUMMARY_MAX = 24_000;
+
+/** Bound a compaction summary text to `COMPACTION_SUMMARY_MAX`, recording its full size and truncation mark. */
+export function clipCompactionSummary(
+  raw: string | undefined,
+  alreadyTruncated = false,
+): { summary: string; summaryChars: number; summaryTruncated?: true } | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const summaryChars = trimmed.length;
+  if (summaryChars > COMPACTION_SUMMARY_MAX) {
+    return { summary: `${trimmed.slice(0, COMPACTION_SUMMARY_MAX - 1)}…`, summaryChars, summaryTruncated: true };
+  }
+  return { summary: trimmed, summaryChars, ...(alreadyTruncated ? { summaryTruncated: true } : {}) };
+}
+
+/**
+ * Validate and rebuild a `session.compacted` body from untrusted input (an executor proxy or a
+ * harness adapter, INVARIANTS HC-10). Strips unknown fields and enforces bounded metadata and
+ * bounded summary text; returns undefined if `t`, `scope`, or `status` is invalid.
+ */
+export function checkCompactedBody(raw: unknown): BodyOf<'session.compacted'> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const b = raw as Record<string, unknown>;
+  if (b.t !== 'session.compacted') return undefined;
+  if (b.scope !== 'context') return undefined;
+  const status = b.status === 'running' || b.status === 'completed' || b.status === 'failed' ? b.status : undefined;
+  if (status === undefined) return undefined;
+  const out: BodyOf<'session.compacted'> = { t: 'session.compacted', scope: 'context', status };
+  if (typeof b.compactionId === 'string' && b.compactionId.length > 0 && b.compactionId.length <= 128 && !/[\x00-\x1f\x7f]/.test(b.compactionId)) {
+    out.compactionId = b.compactionId;
+  }
+  if (b.trigger === 'auto' || b.trigger === 'manual') out.trigger = b.trigger;
+  const preTokens = nonNegInt(b.preTokens);
+  if (preTokens !== undefined) out.preTokens = preTokens;
+  const postTokens = nonNegInt(b.postTokens);
+  if (postTokens !== undefined) out.postTokens = postTokens;
+  if (typeof b.summary === 'string' && b.summary.trim().length > 0) {
+    const clipped = clipCompactionSummary(b.summary, b.summaryTruncated === true);
+    if (clipped) {
+      out.summary = clipped.summary;
+      if (clipped.summaryTruncated) out.summaryTruncated = true;
+      const reportedChars = nonNegInt(b.summaryChars);
+      out.summaryChars = reportedChars !== undefined && reportedChars >= clipped.summaryChars ? reportedChars : clipped.summaryChars;
+    }
+  } else {
+    if (b.summaryTruncated === true) out.summaryTruncated = true;
+    const summaryChars = nonNegInt(b.summaryChars);
+    if (summaryChars !== undefined) out.summaryChars = summaryChars;
+  }
+  const durationMs = nonNegInt(b.durationMs);
+  if (durationMs !== undefined) out.durationMs = durationMs;
+  const compactedTurns = nonNegInt(b.compactedTurns);
+  if (compactedTurns !== undefined) out.compactedTurns = compactedTurns;
+  if (typeof b.error === 'string' && b.error.trim().length > 0) {
+    const err = b.error.replace(/\s+/g, ' ').trim();
+    out.error = err.length > 300 ? `${err.slice(0, 299)}…` : err;
+  }
+  return out;
+}

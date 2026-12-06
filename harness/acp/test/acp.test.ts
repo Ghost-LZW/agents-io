@@ -103,8 +103,18 @@ describe('the ACP harness: contract', () => {
 
     // Claude Code's ACP agent reports a compaction (its own too) as a tool call the claude flavor knows.
     const b = fake({}, { flavor: 'claude' });
-    await turns(b.h, [say('i1', 'hello'), say('i2', 'compacting'), say('i3', 'after')]);
+    const bs = await b.h.open(openArgs());
+    const bev = events(bs);
+    for (const [i, x] of [say('i1', 'hello'), say('i2', 'compacting'), say('i3', 'after')].entries()) {
+      await bs.startTurn(`t${i}`, [x], run);
+      await bev.until(completed(`t${i}`));
+    }
+    await bs.close('done');
     expect(prompts(b.calls())).toEqual([full('hello'), bare('compacting'), full('after')]);
+    expect(bev.of('session.compacted')).toEqual([
+      { t: 'session.compacted', scope: 'context', status: 'running', compactionId: expect.stringMatching(/^compaction:/) },
+      { t: 'session.compacted', scope: 'context', status: 'completed', compactionId: expect.stringMatching(/^compaction:/) },
+    ]);
     // The generic flavor knows no such report.
     const c = fake();
     await turns(c.h, [say('i1', 'hello'), say('i2', 'compacting'), say('i3', 'after')]);

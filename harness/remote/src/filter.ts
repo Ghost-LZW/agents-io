@@ -1,4 +1,4 @@
-import { checkLaunchRecord, execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import { checkCompactedBody, checkLaunchRecord, execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -86,6 +86,8 @@ const HARNESS_BODIES = new Set([
   'session.closing',
   // What the owner's launch material gave a launch there (docs/design/launch-material, PL-12): every field checked again below.
   'launch.material',
+  // Durable typed compaction boundary (INVARIANTS HC-10): rebuilt field by field below.
+  'session.compacted',
 ]);
 
 /** Notice codes only the host writes about executors (and, observe-only §2.5, about an observed session's end); an executor's are rewritten to `other` (§6.7). */
@@ -142,6 +144,15 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       // Of the session, never of a turn.
       const { turnId: _turn, ...of } = e;
       return { event: { ...of, body: r } as HarnessEvent, effects };
+    }
+    case 'session.compacted': {
+      const r = checkCompactedBody(b);
+      if (!r) return { effects };
+      e.level = 'primary';
+      e.audience = 'status';
+      e.durability = 'durable';
+      e.body = r;
+      break;
     }
     case 'session.closing': {
       // The hook point before a close (session-placement §5.7): the machine as this host names it, beside the executor's instance and native id (names only).

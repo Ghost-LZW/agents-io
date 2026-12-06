@@ -383,6 +383,7 @@ describe('event mapping', () => {
     expect(prog.every((e) => e.durability === 'ephemeral')).toBe(true);
 
     expect(bodies(evs, 'plan.updated')[0]!.steps).toEqual([{ text: 'a', status: 'completed' }, { text: 'b', status: 'in_progress' }]);
+    expect(bodies(evs, 'session.compacted')).toEqual([{ t: 'session.compacted', scope: 'context', status: 'completed', compactionId: expect.stringMatching(/^compaction:/), trigger: 'auto', preTokens: 1000, postTokens: 100 }]);
     expect(bodies(evs, 'notice').map((n) => n.code)).toEqual(['compacting', 'api_retry', 'rate_limited']);
     expect(bodies(evs, 'headline')[0]!.text).toBe('Listed files');
     expect(bodies(evs, 'native').map((n) => n.name)).toEqual(expect.arrayContaining(['system/init', 'system/hook_started']));
@@ -755,6 +756,35 @@ describe('run changes and close', () => {
     const evs = await collectUntil(it, () => false);
     expect(bodies(evs, 'turn.completed')[0]).toMatchObject({ status: 'interrupted' });
     conform(evs);
+  });
+
+  it('headless Claude Code emits running/completed/failed session.compacted states, attaches summary text, and classifies compaction summary user messages as detail notices #HC-10', async () => {
+    const { s, q, it, give, conform } = await setup();
+    give('t1', 'i1');
+    await s.startTurn('t1', [input('i1', 'continue')]);
+    await q.waitWritten(1);
+    const summary = 'This session is being continued from a previous conversation. Key state summarized.';
+    q.push(
+      sdk.init(),
+      sdk.system('status', { uuid: 'st-1', status: 'compacting' }),
+      sdk.system('compact_boundary', { uuid: 'cb-9', compact_metadata: { trigger: 'manual', pre_tokens: 80000, post_tokens: 4200, duration_ms: 9100 } }),
+      { type: 'user', isCompactSummary: true, message: { role: 'user', content: summary }, uuid: 'u-sum', session_id: 'sess-1' } as any,
+      sdk.system('status', { uuid: 'st-2', status: 'compacting' }),
+      sdk.system('status', { uuid: 'st-3', compact_result: 'failed', compact_error: 'context service timed out' }),
+      sdk.text('a1', 'Continued cleanly.'),
+      sdk.result({ uuids: [uuidOf(q, 0)], result: 'Continued cleanly.' }),
+    );
+    const evs = await collectUntil(it, isTurnCompleted);
+    conform(evs);
+    expect(bodies(evs, 'session.compacted')).toEqual([
+      { t: 'session.compacted', scope: 'context', status: 'running', compactionId: 'compaction:st-1' },
+      { t: 'session.compacted', scope: 'context', status: 'completed', compactionId: 'compaction:st-1', trigger: 'manual', preTokens: 80000, postTokens: 4200, durationMs: 9100 },
+      { t: 'session.compacted', scope: 'context', status: 'completed', compactionId: 'compaction:st-1', trigger: 'manual', preTokens: 80000, postTokens: 4200, durationMs: 9100, summary, summaryChars: summary.length },
+      { t: 'session.compacted', scope: 'context', status: 'running', compactionId: 'compaction:st-2' },
+      { t: 'session.compacted', scope: 'context', status: 'failed', compactionId: 'compaction:st-2', error: 'context service timed out' },
+    ]);
+    const summaryNotice = evs.find((e) => e.body.t === 'notice' && e.body.message === `compaction summary (${summary.length} chars)`);
+    expect(summaryNotice).toMatchObject({ level: 'detail', audience: 'status', durability: 'durable' });
   });
 });
 

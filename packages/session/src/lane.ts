@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  checkCompactedBody,
   checkLaunchRecord,
   routeKey,
   type BodyOf,
@@ -2122,6 +2123,12 @@ export class Lane {
         // What the owner's launch material gave this launch (PL-12): written by the process that launched; checked again here, whoever sent it (unknown state or source: dropped).
         const r = checkLaunchRecord(b);
         if (r) this.emitHarness({ ...e, body: r }, gen);
+        return;
+      }
+      case 'session.compacted': {
+        // Durable typed compaction boundary (HC-10): checked field by field with bounded summary text.
+        const r = checkCompactedBody(b);
+        if (r) this.emitHarness({ ...e, level: 'primary', audience: 'status', durability: 'durable', body: r }, gen);
         return;
       }
       case 'session.placed':

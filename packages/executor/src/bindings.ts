@@ -2318,8 +2318,12 @@ export function evFrame(e: EvRecord, hostFeatures: ReadonlySet<string>): ExecEv 
  * coded `other`). Its place in the binding's sequence is kept.
  */
 function forHost(e: HarnessEvent, hostFeatures: ReadonlySet<string>): HarnessEvent {
+  const body = e.body as { t: string; code?: string; state?: string; status?: string; rev?: string; reason?: string; error?: string };
+  if (!hostFeatures.has(EXEC_HOST_FEATURES.compacted) && body.t === 'session.compacted') {
+    const msg = body.status === 'running' ? 'compacting context' : body.status === 'failed' ? `compaction failed${body.error ? `: ${body.error}` : ''}` : 'the conversation was compacted';
+    return { ...e, level: 'detail', audience: 'status', body: { t: 'notice', code: body.status === 'failed' ? 'other' : 'compacting', message: msg } };
+  }
   if (hostFeatures.has(EXEC_HOST_FEATURES.launchMaterial)) return e;
-  const body = e.body as { t: string; code?: string; state?: string; rev?: string; reason?: string };
   if (body.t === 'launch.material')
     return { ...e, level: 'debug', audience: 'internal', body: { t: 'notice', code: 'other', message: `launch material ${body.state === 'applied' ? `applied${body.rev ? ` (rev ${body.rev})` : ''}` : `skipped (${body.reason ?? 'invalid'})`}` } };
   if (body.t === 'notice' && body.code === 'launch_material') return { ...e, body: { ...(e.body as { t: 'notice'; message: string }), code: 'other' } };

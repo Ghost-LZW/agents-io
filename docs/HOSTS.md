@@ -1260,6 +1260,33 @@ $ aio exec models clear      # 去掉
 - **Multiplexer workspace & tab place (`Placement.tab`, `PlacementObserved.tab`, OV-8/OV-9)**: For both pane-hosted sessions and hand-opened `herdr` sessions, `Placement.tab` (and `PlacementObserved.tab` / `ExecObservedWhere`) carries `{ mux: "herdr", server, id, pane?, workspaceId?, workspaceLabel?, label? }` populated from local `herdr workspace list` and `herdr tab list` (single-line cleaned, ≤128 chars, never pane screen bytes or conversation-derived `title` / `terminal_title*`). Rendered as `"workspace › tab"` in `aio sessions`, `aio info`, and chat `/status` when present.
 - **CLI & chat**: `aio info (<sessionKey> | --native <machine> <kind> <nativeId>) [--json]` (exit codes 0, 2 usage, 65 refused, 69 older daemon, 75 machine away, 77 not allowed); chat `/status` appends a `Started:` line after `Where:` once a session has opened.
 
+### 4.34 Durable compaction boundary (feature `session.compacted`; INVARIANTS HC-10)
+
+Every harness agents-io hosts or follows (Claude Code, Codex, agy, ACP; headless and observed) records a context compaction as one durable, typed `session.compacted` event (`level: "primary"`, `audience: "status"`, `durability: "durable"`, `visibility: "participants"`, included in `card` and `full` tiers) at the exact point in the session log where compaction occurred. Running and failed compactions are states (`status`) of the same boundary, paired by `compactionId`:
+
+```jsonc
+{
+  "t": "session.compacted",
+  "scope": "context",
+  "status": "completed",              // "running" | "completed" | "failed"
+  "compactionId": "compaction:u-1",   // optional deterministic id pairing running -> completed/failed and deduping rewrites
+  "trigger": "auto",                  // optional: "auto" | "manual"
+  "preTokens": 152000,                // optional: context tokens before compaction
+  "postTokens": 9800,                 // optional: context tokens after compaction
+  "summary": "Summary text...",       // optional: bounded summary text (<= 24,000 chars, ending with "…" when truncated) for click-to-unfold display
+  "summaryTruncated": true,           // optional: true when clipped by agents-io's 24,000-char cap or the harness's transcript exporter
+  "summaryChars": 28410,              // optional: full summary length in chars before truncation (or as reported by the harness)
+  "durationMs": 53511,                // optional: compaction duration in ms
+  "compactedTurns": 4,                // optional: summarized turns count
+  "error": "compaction failed"        // optional: <= 300 chars when status === "failed"
+}
+```
+
+- **Folding by `compactionId`**: A compaction may emit `status: "running"` while in progress, then `status: "completed"` (or `status: "failed"`) with the same `compactionId`. On Claude Code (where `compact_boundary` precedes `isCompactSummary`), a second `status: "completed"` event with the same `compactionId` attaches `summary` / `summaryChars` / `summaryTruncated` / `compactedTurns` alongside the boundary's token counts. Displays fold `session.compacted` events sharing a `compactionId` into one divider.
+- **Nothing before compaction is lost**: Compaction never deletes or truncates prior durable events from the session log. Replay (`subscribe` with `fromSeq`) and backward paging (`session.history`) return pre-compaction events, the `session.compacted` boundary, and post-compaction events in `seq` order.
+- **Compaction summary messages & U20**: A harness's own post-compaction summary message (Claude Code `isCompactSummary` / `This session is being continued…`, Codex `compacted.payload.message` or summary `UserMessage`, agy `CHECKPOINT.content` or `<CONVERSATION_SUMMARY>`) is never emitted as a person's `user_message` or as an assistant `text.snapshot`; besides being attached (bounded) to `session.compacted.summary`, it is classified as a quiet `detail` notice (`level: "detail"`, `audience: "status"`, `body: { t: "notice", code: "other", message: "compaction summary (<N> chars)" }`). Inside a U20 checked turn, `withholding` strips `summary` until the exit check passes.
+- **Observed `agy` cursor and in-place rewrites**: `ObsCursor` carries `{ nativeId, fileKey, turnStart, n, turnKey? }`. Between turns, `turnStart` advances to the `CHECKPOINT` line (with `turnKey = agyKey(line)`); mid-turn, `turnStart` stays anchored at the turn's opening line while `n` increments past the checkpoint's events. Live in-place rewrites (`rewritten: "lost"`) replay from the latest turn opening while deduplicating against a bounded cross-turn `onceKey` set (`SENT_CAP = 16,384`), so events already recorded before or at the checkpoint are never dropped from the log and never re-emitted. On reopen after an offline rewrite, `resolveReopenStart` relocates `turnStart` by `turnKey` when byte offsets shift.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

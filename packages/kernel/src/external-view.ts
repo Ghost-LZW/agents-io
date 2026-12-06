@@ -19,7 +19,7 @@ import { passes, withholding, withholdingFold, type SessionLog } from '@agents-i
 export type ExternalSource = Pick<KernelContext, 'events' | 'subscribe'>;
 
 /** Events that a checked turn may make withheld (`withholding`); every other kind never is. */
-const MAY_WITHHOLD = new Set<string>(['text.delta', 'text.snapshot', 'item.started', 'item.completed', 'item.progress', 'headline', 'native', 'request.opened', 'input.admitted']);
+const MAY_WITHHOLD = new Set<string>(['text.delta', 'text.snapshot', 'item.started', 'item.completed', 'item.progress', 'headline', 'native', 'request.opened', 'input.admitted', 'session.compacted']);
 
 /** An event that makes the log's later events checked (`withholding` reads them). */
 function checks(e: SessionEvent): boolean {

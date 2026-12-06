@@ -136,7 +136,31 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(lines).toContain('item.completed user:u-0301:0 user_message completed Which database should we use? [1 image]');
     expect(lines).toContain('item.started toolu_ask1 tool AskUserQuestion: Which one do you prefer?');
     expect(lines.filter((l) => l.startsWith('item.completed toolu_ask1'))).toHaveLength(1);
-    expect(lines.slice(-2)).toEqual(['item.completed compaction:s-0302:0 compaction completed ', 'notice compacting: the conversation was compacted']);
+    expect(events.find((e) => e.body.t === 'session.compacted')?.body).toEqual({
+      t: 'session.compacted',
+      scope: 'context',
+      status: 'completed',
+      compactionId: 'compaction:s-0302',
+      trigger: 'manual',
+      preTokens: 1000,
+      postTokens: 100,
+    });
+    const compactedWithSummary = events.filter((e) => e.body.t === 'session.compacted').at(-1)?.body;
+    expect(compactedWithSummary).toMatchObject({
+      t: 'session.compacted',
+      scope: 'context',
+      status: 'completed',
+      compactionId: 'compaction:s-0302',
+      preTokens: 1000,
+      postTokens: 100,
+      summaryChars: 108,
+    });
+    expect(lines.slice(-4)).toEqual([
+      'item.completed compaction:s-0302:0 compaction completed ',
+      'notice compacting: the conversation was compacted',
+      'session.compacted',
+      'notice other: compaction summary (108 chars)',
+    ]);
     expect(lines.filter((l) => l.startsWith('turn.'))).toEqual(['turn.started o:p-0301 foreign', 'turn.completed o:p-0301 completed']);
     expect(events.find((e) => e.body.t === 'permission.mode')!.body).toMatchObject({ mode: 'plan' });
   });

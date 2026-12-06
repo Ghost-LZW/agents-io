@@ -1,4 +1,4 @@
-import type { Body, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, type Body, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
 
 /*
@@ -24,6 +24,7 @@ const BROWSER_CTX = /<in-app-browser-context>[\s\S]*?<\/in-app-browser-context>/
 const CODEX_STRIP_BLOCKS = /<(system-reminder|environment_context|permissions instructions|collaboration_mode|INSTRUCTIONS)>[\s\S]*?<\/\1>/gi;
 const CODEX_NOISE_RE = /^(?:<turn_aborted>[\s\S]*<\/turn_aborted>|# AGENTS\.md instructions for\b[\s\S]*)$/i;
 const CODEX_WAKE_RE = /^<(?:task-notification|subagent_notification)\b/i;
+const CODEX_SUMMARY_RE = /^(?:This session is being continued\b|Another language model started to solve this problem\b|<compaction_summary\b)/i;
 const SHELL_WRAP = /^\/(?:usr\/)?bin\/(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/;
 
 const oneLine = (s: string, max: number): string => {
@@ -164,7 +165,7 @@ interface CodexTurn {
   itemSeq: number;
 }
 
-function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'none'; title: string; fullText?: string; media: ItemMedia[] } {
+function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[] } {
   const texts: string[] = [];
   const rawTexts: string[] = [];
   const media: ItemMedia[] = [];
@@ -185,6 +186,9 @@ function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'none'; title: 
   const plain = texts.join('\n').trim();
   const rawJoined = rawTexts.join('\n').trim();
   if (!media.length && !plain && rawJoined) return { kind: 'none', title: '', media };
+  if (!media.length && CODEX_SUMMARY_RE.test(plain)) {
+    return { kind: 'summary', title: 'compaction summary', summaryChars: plain.length, media };
+  }
   if (!media.length && CODEX_WAKE_RE.test(plain)) {
     return { kind: 'wake', title: plain.toLowerCase().startsWith('<subagent_notification') ? 'a message from another agent' : 'a background task finished', media };
   }
@@ -208,7 +212,17 @@ function extractAgentText(item: Line): string {
 export class CodexTranscriptParser {
   private turn: CodexTurn | undefined;
   private model = '';
-  private compacted = false;
+  /** Active compaction boundary being assembled across `compacted`, `context_compacted`, and `ContextCompaction` in any order. */
+  private activeCompaction:
+    | {
+        compactionId: string;
+        preTokens?: number;
+        summary?: string;
+        summaryTruncated?: true;
+        summaryChars?: number;
+        durationMs?: number;
+      }
+    | undefined;
   private results = 0;
   private out: HarnessEvent[] = [];
   private ts = 0;
@@ -281,8 +295,7 @@ export class CodexTranscriptParser {
         if (typeof v.payload?.model === 'string' && v.payload.model) this.model = v.payload.model;
         break;
       case 'compacted':
-        if (!this.compacted) this.emitCompaction(`compaction:${this.o.fileKey}:${ord}`);
-        this.compacted = false;
+        this.onCompactedLine(v.payload as Line | undefined, ord);
         break;
       case 'event_msg':
         this.onEventMsg(v.payload as Line | undefined, ord);
@@ -324,9 +337,13 @@ export class CodexTranscriptParser {
         return;
       }
       case 'item_completed':
-        this.onItemCompleted(p.item as Line | undefined, ord, typeof p.turn_id === 'string' ? p.turn_id : undefined);
+        this.onItemCompleted(p.item as Line | undefined, ord, typeof p.turn_id === 'string' ? p.turn_id : undefined, p);
+        return;
+      case 'context_compacted':
+        this.onCompactionItem(undefined, ord, p);
         return;
       case 'task_complete': {
+        this.activeCompaction = undefined;
         if (!this.turn) return;
         const lastMsg = typeof p.last_agent_message === 'string' && p.last_agent_message.trim() ? p.last_agent_message : undefined;
         if (lastMsg && !this.turn.finalEmitted) {
@@ -345,6 +362,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'turn_aborted': {
+        this.activeCompaction = undefined;
         if (!this.turn) return;
         this.complete('interrupted');
         return;
@@ -389,7 +407,7 @@ export class CodexTranscriptParser {
     return this.turn;
   }
 
-  private onItemCompleted(item: Line | undefined, ord: string, rawTurnId?: string): void {
+  private onItemCompleted(item: Line | undefined, ord: string, rawTurnId?: string, envelope?: Line): void {
     if (!item || typeof item !== 'object' || typeof item.type !== 'string') return;
     const maxPreview = this.o.previewChars ?? 400;
     const nextSeq = this.turn ? ++this.turn.itemSeq : ++this.seq;
@@ -399,6 +417,12 @@ export class CodexTranscriptParser {
       case 'UserMessage': {
         const u = parseUserMessage(item);
         if (u.kind === 'none') return;
+        if (u.kind === 'summary') {
+          const msg = u.summaryChars && u.summaryChars > 0 ? `compaction summary (${u.summaryChars} chars)` : 'compaction summary';
+          this.emitDetailNotice(msg, `summary:${itemId}`);
+          return;
+        }
+        this.activeCompaction = undefined;
         const userSig = u.fullText ?? u.title;
         if (this.turn?.emittedUserText !== undefined && this.turn.emittedUserText === userSig) return;
         const turn = this.ensureTurn(ord, u.kind === 'wake' ? 'harness' : 'foreign', rawTurnId);
@@ -432,6 +456,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'AgentMessage': {
+        this.activeCompaction = undefined;
         const turn = this.ensureTurn(ord, 'harness', rawTurnId);
         const text = extractAgentText(item);
         if (!text) return;
@@ -571,8 +596,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'ContextCompaction': {
-        this.compacted = true;
-        this.emitCompaction(itemId);
+        this.onCompactionItem(item, ord, envelope);
         return;
       }
       default:
@@ -580,9 +604,113 @@ export class CodexTranscriptParser {
     }
   }
 
-  private emitCompaction(itemId: string): void {
+  private onCompactedLine(payload: Line | undefined, ord: string): void {
+    const rawMsg = typeof payload?.message === 'string' ? payload.message : undefined;
+    const clipped = clipCompactionSummary(rawMsg);
+    const usage = payload?.latest_token_usage_record?.usage as Line | undefined;
+    const rawTok = usage?.input_tokens ?? usage?.total_tokens;
+    const preTokens = typeof rawTok === 'number' && Number.isFinite(rawTok) && rawTok >= 0 ? Math.floor(rawTok) : undefined;
+    const compId =
+      typeof payload?.compaction_response_id === 'string' && payload.compaction_response_id
+        ? `compaction:${payload.compaction_response_id}`
+        : `compaction:${this.o.fileKey}:${ord}`;
+    const cur = this.activeCompaction;
+    if (cur) {
+      let changed = false;
+      if (preTokens !== undefined && cur.preTokens === undefined) {
+        cur.preTokens = preTokens;
+        changed = true;
+      }
+      if (clipped !== undefined && cur.summary === undefined) {
+        cur.summary = clipped.summary;
+        cur.summaryChars = clipped.summaryChars;
+        if (clipped.summaryTruncated) cur.summaryTruncated = true;
+        changed = true;
+      }
+      if (changed) {
+        this.emit({
+          t: 'session.compacted',
+          scope: 'context',
+          status: 'completed',
+          compactionId: cur.compactionId,
+          ...(cur.preTokens !== undefined ? { preTokens: cur.preTokens } : {}),
+          ...(cur.summary !== undefined ? { summary: cur.summary } : {}),
+          ...(cur.summaryTruncated ? { summaryTruncated: true } : {}),
+          ...(cur.summaryChars !== undefined ? { summaryChars: cur.summaryChars } : {}),
+          ...(cur.durationMs !== undefined ? { durationMs: cur.durationMs } : {}),
+        });
+      }
+    } else {
+      this.activeCompaction = {
+        compactionId: compId,
+        ...(preTokens !== undefined ? { preTokens } : {}),
+        ...(clipped ?? {}),
+      };
+      this.emitCompaction(compId, this.activeCompaction);
+    }
+    if (clipped) {
+      this.emitDetailNotice(`compaction summary (${clipped.summaryChars} chars)`, `summary:${this.o.fileKey}:${ord}`);
+    }
+  }
+
+  private onCompactionItem(item: Line | undefined, ord: string, envelope?: Line): void {
+    const startedAt = typeof envelope?.started_at_ms === 'number' ? envelope.started_at_ms : undefined;
+    const completedAt = typeof envelope?.completed_at_ms === 'number' ? envelope.completed_at_ms : undefined;
+    const durationMs = startedAt !== undefined && completedAt !== undefined && completedAt >= startedAt ? Math.floor(completedAt - startedAt) : undefined;
+    const cur = this.activeCompaction;
+    if (cur) {
+      if (durationMs !== undefined && cur.durationMs === undefined) {
+        cur.durationMs = durationMs;
+        this.emit({
+          t: 'session.compacted',
+          scope: 'context',
+          status: 'completed',
+          compactionId: cur.compactionId,
+          ...(cur.preTokens !== undefined ? { preTokens: cur.preTokens } : {}),
+          ...(cur.summary !== undefined ? { summary: cur.summary } : {}),
+          ...(cur.summaryTruncated ? { summaryTruncated: true } : {}),
+          ...(cur.summaryChars !== undefined ? { summaryChars: cur.summaryChars } : {}),
+          durationMs: cur.durationMs,
+        });
+      }
+      return;
+    }
+    const compId = typeof item?.id === 'string' && item.id ? `compaction:${item.id}` : `compaction:${this.o.fileKey}:${ord}`;
+    this.activeCompaction = { compactionId: compId, ...(durationMs !== undefined ? { durationMs } : {}) };
+    this.emitCompaction(compId, this.activeCompaction);
+  }
+
+  private emitDetailNotice(message: string, itemId?: string): void {
+    const turnId = this.turn?.turnId;
+    this.out.push({
+      ts: this.ts,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(itemId !== undefined ? { itemId } : {}),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'notice', code: 'other', message },
+    });
+  }
+
+  private emitCompaction(
+    itemId: string,
+    meta?: { preTokens?: number; postTokens?: number; summary?: string; summaryTruncated?: true; summaryChars?: number; durationMs?: number },
+  ): void {
+    this.emit({
+      t: 'session.compacted',
+      scope: 'context',
+      status: 'completed',
+      compactionId: itemId,
+      ...(meta?.preTokens !== undefined ? { preTokens: meta.preTokens } : {}),
+      ...(meta?.postTokens !== undefined ? { postTokens: meta.postTokens } : {}),
+      ...(meta?.summary !== undefined ? { summary: meta.summary } : {}),
+      ...(meta?.summaryTruncated ? { summaryTruncated: true } : {}),
+      ...(meta?.summaryChars !== undefined ? { summaryChars: meta.summaryChars } : {}),
+      ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+    });
     this.emit({ t: 'item.completed', item: { itemId, type: 'compaction', title: 'compacted the conversation', status: 'completed' } }, itemId);
-    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' });
+    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' }, itemId);
   }
 
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }, durationMs?: number): void {

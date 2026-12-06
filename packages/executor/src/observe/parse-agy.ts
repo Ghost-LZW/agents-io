@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import type { Body, BodyOf, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, type Body, type BodyOf, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 type PlanStep = BodyOf<'plan.updated'>['steps'][number];
 
@@ -39,6 +39,7 @@ const STRIP_BLOCKS: readonly RegExp[] = [
   /<attached_images>[\s\S]*?<\/attached_images>/g,
 ];
 const HARNESS_INJECTED_RE = /<(?:EPHEMERAL_MESSAGE|SYSTEM_MESSAGE|USER_SETTINGS_CHANGE|ADDITIONAL_METADATA|system-reminder|task-notification)\b/i;
+const COMPACT_SUMMARY_RE = /^(?:This session is being continued\b|<CONVERSATION_SUMMARY\b)/i;
 const INTERRUPTED_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?:\s+please continue\b.*)?$/i;
 const TIMESTAMP_HEADER_RE = /^(?:Created At: [^\r\n]*\r?\n)(?:Completed At: [^\r\n]*\r?\n)?(?:Output:\r?\n)?/;
 const TRUNCATION_RE = /\n?<truncated \d+ bytes>\n?/;
@@ -72,6 +73,16 @@ function isAgyCancelledStatus(status: unknown): boolean {
   if (typeof status !== 'string') return false;
   const s = status.trim().toUpperCase();
   return s === 'CANCELLED' || s === 'CANCELED' || s === 'CORTEX_STEP_STATUS_CANCELLED' || s === 'CORTEX_STEP_STATUS_CANCELED';
+}
+
+function isAgyFailedStatus(status: unknown): boolean {
+  if (typeof status !== 'string') return false;
+  const s = status.trim().toUpperCase();
+  return s === 'ERROR' || s === 'FAILED' || s === 'CORTEX_STEP_STATUS_ERROR' || s === 'CORTEX_STEP_STATUS_FAILED' || isAgyCancelledStatus(s);
+}
+
+function isAgyCompactSummary(raw: string, text: string, mediaCount: number): boolean {
+  return mediaCount === 0 && (COMPACT_SUMMARY_RE.test(text) || /<CONVERSATION_SUMMARY\b/i.test(raw));
 }
 
 function isImagePath(p: string | undefined): boolean {
@@ -232,8 +243,10 @@ export function agyInputLine(value: unknown): { k: 'prompt'; text: string } | { 
   const source = typeof v.source === 'string' ? v.source : '';
   if (source && source !== 'USER_EXPLICIT') return undefined;
   const raw = typeof v.content === 'string' ? v.content : '';
-  const { text } = agyCleanUserText(raw);
+  const { text, attachedImages } = agyCleanUserText(raw);
   if (!text) return undefined;
+  const mediaCount = attachedImages.length + (Array.isArray(v.media) ? v.media.length : 0);
+  if (isAgyCompactSummary(raw, text, mediaCount)) return undefined;
   if (text.startsWith('/')) {
     const name = text.split(/\s+/)[0]!;
     return name === '/compact' ? { k: 'compact' } : { k: 'command', name };
@@ -247,9 +260,11 @@ export function agyOpensTurn(value: unknown): boolean {
   if (!v || typeof v !== 'object' || v.type !== 'USER_INPUT') return false;
   const source = typeof v.source === 'string' ? v.source : '';
   const raw = typeof v.content === 'string' ? v.content : '';
+  const { text, attachedImages } = agyCleanUserText(raw);
+  const mediaCount = attachedImages.length + (Array.isArray(v.media) ? v.media.length : 0);
+  if (isAgyCompactSummary(raw, text, mediaCount)) return false;
   if (!source || source === 'USER_EXPLICIT') {
-    const { text, attachedImages } = agyCleanUserText(raw);
-    if (!text && !attachedImages.length && !(Array.isArray(v.media) && v.media.length) && HARNESS_INJECTED_RE.test(raw)) return false;
+    if (!text && mediaCount === 0 && HARNESS_INJECTED_RE.test(raw)) return false;
   }
   return true;
 }
@@ -455,6 +470,10 @@ export class AgyTranscriptParser {
   private expectedTools = new Map<number, string>();
   /** Fallback FIFO queue of open tool `itemId`s. */
   private pendingQueue: string[] = [];
+  /** Running `CHECKPOINT` step indices already emitted as `status: "running"`. */
+  private runningCheckpoints = new Set<number>();
+  /** Settled `CHECKPOINT` step indices already emitted (prevents duplicate emission on duplicate/rewritten lines). */
+  private emittedCheckpoints = new Set<number>();
 
   constructor(private readonly o: AgyParserOptions) {}
 
@@ -536,7 +555,7 @@ export class AgyTranscriptParser {
         this.onErrorMessage(v);
         break;
       case 'CHECKPOINT':
-        this.onCheckpoint(stepIdx);
+        this.onCheckpoint(v, stepIdx);
         break;
       case 'SYSTEM_MESSAGE':
         // Background task / subagent notifications: wait for planner work before opening a harness turn.
@@ -584,6 +603,12 @@ export class AgyTranscriptParser {
     ];
     // Purely harness-injected metadata/reminder wrappers with no real user request are not user prompts.
     if (initiator === 'foreign' && !text && !media.length && HARNESS_INJECTED_RE.test(raw)) return;
+    // A compaction summary injected as USER_INPUT is neither a person's prompt nor an assistant reply.
+    if (isAgyCompactSummary(raw, text, media.length)) {
+      const chars = (text || raw).trim().length;
+      this.emitNotice(chars > 0 ? `compaction summary (${chars} chars)` : 'compaction summary', `summary:${this.o.fileKey}:s${stepIdx}`);
+      return;
+    }
     this.openTurn(stepIdx, initiator);
     if (initiator === 'harness') {
       // System / background-task / subagent wakes are not user prompts: emit a quiet detail notice.
@@ -750,10 +775,50 @@ export class AgyTranscriptParser {
     }
   }
 
-  private onCheckpoint(stepIdx: number): void {
+  private onCheckpoint(v: Line, stepIdx: number): void {
     const itemId = `compaction:${this.o.fileKey}:s${stepIdx}`;
+    if (isAgyRunningStatus(v.status)) {
+      if (!this.runningCheckpoints.has(stepIdx) && !this.emittedCheckpoints.has(stepIdx)) {
+        this.runningCheckpoints.add(stepIdx);
+        this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: itemId });
+      }
+      return;
+    }
+    if (this.emittedCheckpoints.has(stepIdx)) return;
+    this.emittedCheckpoints.add(stepIdx);
+    const errText = typeof v.error === 'string' && v.error.trim() ? v.error.trim() : '';
+    const isError = errText !== '' || isAgyFailedStatus(v.status);
+    if (isError) {
+      this.emit({
+        t: 'session.compacted',
+        scope: 'context',
+        status: 'failed',
+        compactionId: itemId,
+        error: oneLine(errText || (isAgyCancelledStatus(v.status) ? 'compaction cancelled' : 'compaction failed'), 300),
+      });
+      return;
+    }
+    const tokSrc = (v.usage && typeof v.usage === 'object' ? (v.usage as Line) : v) as Line;
+    const inTok = typeof tokSrc.input_tokens === 'number' && Number.isFinite(tokSrc.input_tokens) && tokSrc.input_tokens >= 0 ? tokSrc.input_tokens : 0;
+    const cacheTok = typeof tokSrc.cache_read_tokens === 'number' && Number.isFinite(tokSrc.cache_read_tokens) && tokSrc.cache_read_tokens >= 0 ? tokSrc.cache_read_tokens : 0;
+    const preTokens = inTok + cacheTok > 0 ? Math.floor(inTok + cacheTok) : undefined;
+    const postTokens = typeof tokSrc.output_tokens === 'number' && Number.isFinite(tokSrc.output_tokens) && tokSrc.output_tokens > 0 ? Math.floor(tokSrc.output_tokens) : undefined;
+    const alreadyTruncated = Array.isArray(v.truncated_fields) && v.truncated_fields.includes('content');
+    const clipped = clipCompactionSummary(typeof v.content === 'string' ? v.content : undefined, alreadyTruncated);
+    this.emit({
+      t: 'session.compacted',
+      scope: 'context',
+      status: 'completed',
+      compactionId: itemId,
+      ...(preTokens !== undefined ? { preTokens } : {}),
+      ...(postTokens !== undefined ? { postTokens } : {}),
+      ...(clipped ?? {}),
+    });
     this.emit({ t: 'item.completed', item: { itemId, type: 'compaction', title: 'compacted the conversation', status: 'completed' } }, itemId);
-    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' });
+    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' }, itemId);
+    if (clipped) {
+      this.emitNotice(`compaction summary (${clipped.summaryChars} chars)`, `summary:${this.o.fileKey}:s${stepIdx}`);
+    }
   }
 
   private recordUsage(turn: AgyTurn, stepIdx: number, v: Line): void {
@@ -782,11 +847,12 @@ export class AgyTranscriptParser {
     this.turn = undefined;
   }
 
-  private emitNotice(message: string): void {
+  private emitNotice(message: string, itemId?: string): void {
     const turnId = this.turn?.turnId;
     this.out.push({
       ts: this.ts,
       ...(turnId !== undefined ? { turnId } : {}),
+      ...(itemId !== undefined ? { itemId } : {}),
       level: 'detail',
       audience: 'status',
       durability: 'durable',

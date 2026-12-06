@@ -753,12 +753,18 @@ export class CodexSession implements HarnessSession {
       t.openItems.set(item.id, m.summary);
       t.itemAudience.set(item.id, m.audience);
       this.emit({ t: 'item.started', item: asStarted(m.summary) }, extra);
-      if (item.type === 'contextCompaction') this.memo.reset();
-      if (item.type === 'contextCompaction') this.emit({ t: 'notice', code: 'compacting', message: 'compacting context' }, { turnId: t.turnId, level: 'detail' });
+      if (item.type === 'contextCompaction') {
+        this.memo.reset();
+        this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: `compaction:${item.id}` }, { turnId: t.turnId });
+        this.emit({ t: 'notice', code: 'compacting', message: 'compacting context' }, { turnId: t.turnId, level: 'detail' });
+      }
       return;
     }
     t.openItems.delete(item.id);
     this.emit({ t: 'item.completed', item: asCompleted(m.summary) }, extra);
+    if (item.type === 'contextCompaction') {
+      this.emit({ t: 'session.compacted', scope: 'context', status: 'completed', compactionId: `compaction:${item.id}` }, { turnId: t.turnId });
+    }
     if (item.type === 'agentMessage') {
       this.emit({ t: 'text.snapshot', text: item.text, final: false }, extra);
       if (m.audience === 'commentary') {
@@ -782,6 +788,9 @@ export class CodexSession implements HarnessSession {
         { t: 'item.completed', item: { ...item, status: 'skipped', result: { preview: unseen, truncated: null, isError: false } } },
         { turnId: t.turnId, itemId, level: 'detail' },
       );
+      if (item.type === 'compaction') {
+        this.emit({ t: 'session.compacted', scope: 'context', status: 'failed', compactionId: `compaction:${itemId}`, error: unseen }, { turnId: t.turnId });
+      }
     }
     t.openItems.clear();
     const missing = t.startInputs.filter((id) => !t.consumed.has(id));
