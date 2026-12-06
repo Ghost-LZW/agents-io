@@ -18,8 +18,8 @@ import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
-import { AGY_PLAN_HINT, AgyTranscriptParser, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
-import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
+import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
+import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
 
@@ -228,7 +228,7 @@ export class ObserveHarness implements HarnessAdapter {
       ...(this.o.historyTurns !== undefined ? { historyTurns: this.o.historyTurns } : {}),
       alive: this.o.alive ?? alive,
       ...(this.o.log ? { log: this.o.log } : {}),
-      ...(this.o.herdr && kind === 'claude-code' ? { herdr: this.o.herdr } : {}),
+      ...(this.o.herdr && (kind === 'claude-code' || kind === 'agy') ? { herdr: this.o.herdr } : {}),
       ...(this.o.inputPace ? { inputPace: this.o.inputPace } : {}),
       ...(this.o.cardsPace ? { cardsPace: this.o.cardsPace } : {}),
     };
@@ -404,9 +404,12 @@ export class ObserveSession implements HarnessSession {
     }
     // With the journal port there is input state even where nothing is typed (herdr off, `observe.input: "none"`): a
     // delivery an earlier process journaled is still looked for in the transcript and ends (never typed again).
-    const port = o.kind === 'claude-code' ? o.input : undefined;
-    if (port)
+    const interactiveKind = o.kind === 'claude-code' || o.kind === 'agy' ? o.kind : undefined;
+    const port = interactiveKind ? o.input : undefined;
+    if (port && interactiveKind)
       this.input = new PaneInput({
+        kind: interactiveKind,
+        inputLine: interactiveKind === 'agy' ? agyInputLine : claudeInputLine,
         pane: () => this.inputPane(),
         step: (s) => port.step(s),
         emit: (events) => this.signal(events),
@@ -414,8 +417,9 @@ export class ObserveSession implements HarnessSession {
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.inputPace ? { pace: o.inputPace } : {}),
       });
-    if (port)
+    if (port && interactiveKind)
       this.cards = new PaneCards({
+        kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
         key: port.key ? (cid, key) => port.key!(cid, key) : undefined,
         emit: (events) => this.signal(events),
@@ -814,8 +818,14 @@ export class ObserveSession implements HarnessSession {
         this.herdrState(now);
       }
       if (this.input) await this.input.poll();
-      // Menus as cards (increment 5): read while herdr says it is blocked, or while a card is open.
-      if (this.cards) await this.cards.poll(this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked');
+      // Menus as cards (increment 5): read while herdr says it is blocked, while a card is open, or
+      // for agy while a turn is open (agy permission prompts do not always flip herdr to `blocked`).
+      if (this.cards) {
+        const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
+        const watch = herdrBlocked || (this.o.kind === 'agy' && this.target?.herdr?.detected === true && (this.parser.turnOpen || this.input?.busy === true || this.blocked !== undefined));
+        await this.cards.poll(watch);
+        if (this.target && this.o.kind === 'agy' && (this.cards.hasUnrecognizedDialog || this.cards.feedbackVisible || this.blocked !== undefined)) this.herdrState(this.target);
+      }
       await this.pause();
     }
     if (!this.closing) this.finish();
@@ -847,7 +857,13 @@ export class ObserveSession implements HarnessSession {
   // ---- herdr's state: a choiceless request while it says `blocked` (§6) ----
 
   private herdrState(now: ObservedLocal): void {
-    const blocked = now.herdr?.detected === true && now.herdr.status === 'blocked';
+    // Non-request feedback lines (e.g. agy's CLI experience survey) are never surfaced, even if herdr reports blocked.
+    if (this.cards?.feedbackVisible) {
+      this.blockedDone = undefined;
+      this.blockedSince = undefined;
+      return this.resolveBlocked();
+    }
+    const blocked = (now.herdr?.detected === true && now.herdr.status === 'blocked') || (this.o.kind === 'agy' && this.cards?.hasUnrecognizedDialog === true);
     if (!blocked) {
       this.blockedDone = undefined;
       this.blockedSince = undefined;
@@ -875,6 +891,8 @@ export class ObserveSession implements HarnessSession {
     this.blockedBase = base;
     this.blocked = { requestId, turnId };
     const where = whereLine(now.entry.where);
+    const screenText = this.cards?.unrecognizedText;
+    const text = screenText ? `${screenText}\n\nWaiting for an answer in its terminal (${where}).` : `Waiting for an answer in its terminal (${where}).`;
     this.signal([
       {
         ts: Date.now(),
@@ -888,7 +906,7 @@ export class ObserveSession implements HarnessSession {
           kind: 'question',
           title: `${this.o.kind === 'codex' ? 'Codex' : this.o.kind === 'agy' ? 'Antigravity' : 'Claude Code'} is waiting for an answer in its terminal`,
           risk: {},
-          questions: [{ id: 'blocked', text: `Waiting for an answer in its terminal (${where}).` }],
+          questions: [{ id: 'blocked', text }],
           allowedDecisions: [],
           allowAlways: false,
           defaultDeny: false,

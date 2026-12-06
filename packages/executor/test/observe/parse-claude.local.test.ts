@@ -76,8 +76,12 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       'item.completed user:u-0101:0 user_message completed Refactor the config loader',
       'item.completed user:u-0103:0 user_message completed also keep the old names working',
       'item.completed user:u-0105:0 user_message completed and update the docs',
-      'item.completed user:u-0106:0 user_message completed a background task finished',
-      'item.completed user:u-0107:0 user_message completed a message from another agent',
+    ]);
+    // Background task and peer wakes are not user prompts: they emit quiet detail notices on their harness turns.
+    const wakeNotices = events.filter((e) => e.body.t === 'notice' && e.level === 'detail').map((e) => `${e.turnId} ${(e.body as { message: string }).message}`);
+    expect(wakeNotices).toEqual([
+      'o:p-0103 a background task finished',
+      'o:p-0104 a message from another agent',
     ]);
     expect(events.find((e) => e.itemId === 'user:u-0103:0')!.turnId).toBe('o:p-0101');
     expect(lines.filter((l) => l.startsWith('turn.'))).toEqual([
@@ -313,5 +317,10 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     ]);
     // Equal-length interim messages in the same turn must have distinct onceKeys.
     expect(onceKey(snaps[0]!)).not.toBe(onceKey(snaps[1]!));
+    // A system-reminder-only user line emits nothing, and an inline system-reminder is stripped from a real prompt.
+    const p2 = new ClaudeTranscriptParser({ fileKey: 'k1' });
+    expect(p2.line({ type: 'user', uuid: 'u-rem-1', message: { role: 'user', content: '<system-reminder>internal note</system-reminder>' } })).toEqual([]);
+    const mixed = p2.line({ type: 'user', uuid: 'u-rem-2', message: { role: 'user', content: '<system-reminder>internal note</system-reminder>\nCheck build status' } });
+    expect(mixed.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message')?.body).toMatchObject({ item: { title: 'Check build status' } });
   });
 });

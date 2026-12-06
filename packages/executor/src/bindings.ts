@@ -55,7 +55,7 @@ import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, type InputOption } fr
 import { claudeSlug, defaultClaudeConfigDirs, harnessOf, procStartOf, procStat, procState } from './observe/discover.js';
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
-import { readClaudeScreen } from './observe/screen.js';
+import { readScreen } from './observe/screen.js';
 
 /*
  * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
@@ -924,7 +924,8 @@ export class HostRuntime {
     const inst = this.cfg.instances.get(b.harness);
     if (inst && HostRuntime.registryOf(this.paneDirs(inst), t.pid)?.status === 'busy') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
     const text = await this.paneDeps!.herdr.read(own.server, own.pane);
-    const sc = text === undefined ? undefined : readClaudeScreen(text);
+    const screenKind = inst?.kind === 'agy' ? 'agy' : 'claude-code';
+    const sc = text === undefined ? undefined : readScreen(screenKind, text);
     if (sc?.kind === 'idle' && sc.box === '') return undefined;
     if (sc?.kind === 'working') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
     return { code: 'input_pending', message: `someone may be typing in ${where} (${sc?.kind === 'idle' ? 'there is text in its input box' : sc?.kind === 'dialog' ? 'a dialog is open there' : 'its screen could not be read'}); close with --force to discard it` };
@@ -1083,7 +1084,7 @@ export class HostRuntime {
         if (this.stopped) throw Object.assign(new Error('the executor is stopping; nothing was pressed'), { code: 'stale_request' });
         this.journal.append({ k: 'key', bid, cid, key }, true);
       },
-      keyed: (cid) => this.journal.bindings.get(bid)?.keyed.has(cid) === true,
+      keyed: (cid) => this.journal.isKeyed(bid, cid),
       cards: () => this.hostFeatures.has(EXEC_HOST_FEATURES.respond),
       ...(resume?.length ? { resume } : {}),
     };

@@ -76,4 +76,20 @@ describe('the executor journal (host-executor §6.5)', () => {
     expect(b.lastX).toBe(3);
     j.close();
   });
+
+  it('a key record journaled before bind (launch folder trust) is retained in isKeyed() and merged on bind and replay #OV-5', () => {
+    const dir = join(tmp(), 'journal-prebind');
+    const j = Journal.open(dir);
+    j.append({ k: 'key', bid: B, cid: 't:u1:fp1', key: 'enter' }, true);
+    expect(j.isKeyed(B, 't:u1:fp1')).toBe(true);
+    j.append(bind);
+    expect(j.isKeyed(B, 't:u1:fp1')).toBe(true);
+    expect(j.bindings.get(B)!.keyed.has('t:u1:fp1')).toBe(true);
+    j.close();
+
+    const reopened = Journal.open(dir);
+    expect(reopened.isKeyed(B, 't:u1:fp1')).toBe(true);
+    expect(reopened.bindings.get(B)!.keyed.has('t:u1:fp1')).toBe(true);
+    reopened.close();
+  });
 });

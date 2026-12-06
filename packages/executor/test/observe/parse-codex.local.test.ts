@@ -141,4 +141,23 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
       { t: 'text.snapshot', text: 'Finished.', final: true },
     ]);
   });
+
+  it('classifies harness-injected UserMessage lines as quiet notices and drops pure context/reminder wrappers', () => {
+    const events = parseLines([
+      { timestamp: '2026-12-05T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-env' } },
+      { timestamp: '2026-12-05T10:00:00.100Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-env', item: { type: 'UserMessage', id: 'u1', content: [{ type: 'Text', text: '<environment_context>\n<cwd>/app</cwd>\n</environment_context>' }] } } },
+      { timestamp: '2026-12-05T10:00:00.200Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-env', item: { type: 'UserMessage', id: 'u2', content: [{ type: 'Text', text: '<system-reminder>remember rules</system-reminder>\nFix the test' }] } } },
+      { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-env' } },
+      { timestamp: '2026-12-05T10:00:02.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-wake', turn_attribution: { turn_trigger: 'system' } } },
+      { timestamp: '2026-12-05T10:00:02.100Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-wake', item: { type: 'UserMessage', id: 'u3', content: [{ type: 'Text', text: '<task-notification>done</task-notification>' }] } } },
+      { timestamp: '2026-12-05T10:00:03.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-wake' } },
+    ]);
+    const users = events.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message');
+    expect(users).toHaveLength(1);
+    expect((users[0]!.body as { item: { title: string } }).item.title).toBe('Fix the test');
+    const wakes = events.filter((e) => e.body.t === 'notice' && e.level === 'detail');
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.turnId).toBe('o:t-wake');
+    expect((wakes[0]!.body as { message: string }).message).toBe('a background task finished');
+  });
 });

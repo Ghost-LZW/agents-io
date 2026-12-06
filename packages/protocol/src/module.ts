@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionHistoryPage, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -864,6 +864,14 @@ export interface KernelContext {
    * the kernel's fold of the whole log, not gated, so never a reader's to see. Close it when done.
    */
   subscribeExternal(sessionKey: string, o?: { fromSeq?: number }): KernelExternalSubscription;
+  /**
+   * Page backwards through a session's durable event log as someone outside the daemon may read it
+   * (feature `session.history`, U20, INVARIANTS DL-7): durable events with `seq < before` (default:
+   * from the head), ascending, at most `limit` (default 200, max 500), never `internal` and gated by
+   * the same exit-check withholding as `subscribeExternal`. `from` is the highest eligible `seq` not
+   * sent (next page: `before = from + 1`); absent when `more` is false.
+   */
+  historyExternal(sessionKey: string, o?: { before?: number; limit?: number }): SessionHistoryPage;
   /**
    * The host's blob store, to put media a module's client sends (an image in a prompt) where
    * inputs point at it (`ContentBlock.ref`): content-addressed, at most the store's limit (a larger

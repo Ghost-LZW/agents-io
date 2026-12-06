@@ -286,4 +286,21 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
       .map((e) => (e.body.t === 'text.snapshot' ? `text:${e.body.text}` : `tool:${e.body.item.title}`));
     expect(order).toEqual(['text:First step.', 'tool:Bash: ls', 'text:Second step.', 'tool:Bash: pwd', 'text:All done.']);
   });
+
+  it('classifies harness-injected USER_INPUT lines as quiet detail notices and drops pure reminder/metadata wrappers', () => {
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<EPHEMERAL_MESSAGE>reminder</EPHEMERAL_MESSAGE><USER_SETTINGS_CHANGE>changed</USER_SETTINGS_CHANGE>' },
+      { step_index: 1, source: 'SYSTEM', type: 'USER_INPUT', status: 'DONE', content: 'Task finished with exit code 0' },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Noted.' },
+      { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nReal user prompt\n</USER_REQUEST>' },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done.' },
+    ]);
+    const users = events.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message');
+    expect(users).toHaveLength(1);
+    expect((users[0]!.body as { item: { title: string } }).item.title).toBe('Real user prompt');
+    const wakes = events.filter((e) => e.body.t === 'notice' && e.level === 'detail');
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.turnId).toBe('o:ag123456:s1');
+    expect((wakes[0]!.body as { message: string }).message).toBe('Task finished with exit code 0');
+  });
 });

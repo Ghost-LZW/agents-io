@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
-import { PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
+import { answerTrustPrompt, PaneCards, type PaneCardsOptions } from '../../src/observe/cards.js';
 import type { InputPane, PaneKey } from '../../src/observe/pane.js';
 import { MENU_OPTIONS, idleScreen, menuScreen, workingScreen, type MenuName } from './menus.js';
 
@@ -247,5 +247,144 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
     const fresh = await k.until(() => k.opened()[0]);
     expect(k.resolved()).toEqual([first.requestId]);
     expect(fresh.requestId).not.toBe(first.requestId);
+  });
+
+  it('Antigravity (agy) cards, stop, feedback suppression, and launch trust helper #OV-5', async () => {
+    const rule = '─'.repeat(70);
+    const agyFileAccess = (cursor: 1 | 2 = 1) =>
+      [
+        'File access',
+        rule,
+        '',
+        'Read: /work/sample/notes.md',
+        '',
+        'Allow access to this file?',
+        `${cursor === 1 ? '> ' : '  '}1. Yes, allow access`,
+        `${cursor === 2 ? '> ' : '  '}2. No, deny access`,
+        '',
+        '  ↑/↓ Navigate · enter Confirm',
+        'esc to cancel                                              sample-model · high',
+      ].join('\n');
+    const agyQuestion = (cursor: 1 | 2 | 3 = 1) =>
+      [
+        'Question',
+        rule,
+        '',
+        'Question 1/1: Pick a color',
+        '',
+        `${cursor === 1 ? '> ' : '  '}1. Red`,
+        `${cursor === 2 ? '> ' : '  '}2. Blue`,
+        `${cursor === 3 ? '> ' : '  '}3. Write-in...`,
+        '',
+        '  ↑/↓ Navigate · enter Select · esc Skip',
+        'esc to cancel                                              sample-model · high',
+      ].join('\n');
+    const agyWorking = ['⣷  Running command...', rule, '> ', rule, 'esc to cancel                                              sample-model · high'].join('\n');
+    const agyFeedback = [" How's the CLI experience so far? Help us improve:", ' [1] Good  [2] Fine  [3] Bad  [0] Skip', '', '? for shortcuts'].join('\n');
+    const agyTrust = (cursor: 1 | 2 = 1) =>
+      [
+        'Accessing workspace:',
+        '',
+        '/work/sample-project',
+        '',
+        'Do you trust the contents of this project?',
+        '',
+        `${cursor === 1 ? '> ' : '  '}Yes, I trust this folder`,
+        `${cursor === 2 ? '> ' : '  '}No, exit`,
+        '',
+        '  ↑/↓ Navigate · enter Confirm',
+      ].join('\n');
+
+    // 1. File access deny navigates to option 2 + Enter (NOT Escape).
+    let mode: 'fa' | 'q' | 'working' | 'feedback' | 'trust' | 'idle' = 'fa';
+    let cur: 1 | 2 | 3 = 1;
+    const pressed: PaneKey[] = [];
+    const journaled: [string, PaneKey][] = [];
+    const events: HarnessEvent[] = [];
+    const pane: InputPane = {
+      where: () => 'herdr w1:p2',
+      read: async () =>
+        mode === 'fa' ? agyFileAccess(cur as 1 | 2) : mode === 'q' ? agyQuestion(cur) : mode === 'working' ? agyWorking : mode === 'feedback' ? agyFeedback : mode === 'trust' ? agyTrust(cur as 1 | 2) : `${rule}\n> \n${rule}\n? for shortcuts`,
+      status: async () => (mode === 'working' ? 'working' : mode === 'idle' ? 'idle' : 'blocked'),
+      paste: async () => true,
+      enter: async () => true,
+      holds: async () => true,
+      key: async (k) => {
+        pressed.push(k);
+        if (k === 'down') cur = Math.min(3, cur + 1) as 1 | 2 | 3;
+        else if (k === 'up') cur = Math.max(1, cur - 1) as 1 | 2 | 3;
+        else if (k === 'enter' || k === 'escape') mode = 'idle';
+        return true;
+      },
+    };
+    const cards = new PaneCards({
+      kind: 'agy',
+      pane: () => pane,
+      key: (cid, k) => journaled.push([cid, k]),
+      emit: (e) => events.push(...e),
+      base: () => 'm:ag1',
+      turn: () => 'o:t1',
+      pace: { readEveryMs: 5, stableMs: 10, quietMs: 25 },
+    });
+    const waitOpened = async () => {
+      for (let i = 0; i < 40; i += 1) {
+        await cards.poll(true);
+        const found = events.filter((e) => e.body.t === 'request.opened');
+        if (found.length) return found.at(-1)!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+        await sleep(5);
+      }
+      throw new Error('card did not open');
+    };
+    const faReq = await waitOpened();
+    expect(faReq).toMatchObject({ kind: 'tool_approval', title: 'Antigravity asks in herdr w1:p2: Allow access to this file?', allowedDecisions: ['allow_once', 'deny'] });
+    await cards.respond(faReq.requestId, { kind: 'deny' });
+    expect(pressed).toEqual(['down', 'enter']);
+    expect(journaled.map(([, k]) => k)).toEqual(['down', 'enter']);
+
+    // 2. Question deny uses Escape (`esc Skip`).
+    await sleep(30);
+    events.length = 0;
+    pressed.length = 0;
+    mode = 'q';
+    cur = 1;
+    const qReq = await waitOpened();
+    expect(qReq).toMatchObject({ kind: 'question', allowedDecisions: ['answer', 'deny'] });
+    await cards.respond(qReq.requestId, { kind: 'deny' });
+    expect(pressed).toEqual(['escape']);
+
+    // 3. Feedback survey sets feedbackVisible and never opens a card.
+    await sleep(30);
+    events.length = 0;
+    mode = 'feedback';
+    for (let i = 0; i < 6; i += 1) (await cards.poll(true), await sleep(6));
+    expect(cards.feedbackVisible).toBe(true);
+    expect(events.filter((e) => e.body.t === 'request.opened')).toEqual([]);
+
+    // 4. Stop presses Escape on `esc to cancel` working screen and refuses when idle or on feedback.
+    pressed.length = 0;
+    expect(await cards.interrupt('i:t1')).toBe(false);
+    mode = 'working';
+    expect(await cards.interrupt('i:t1')).toBe(true);
+    expect(pressed).toEqual(['escape']);
+
+    // 5. Launch trust auto-answer walks cursor to Yes and presses Enter, journaled first.
+    pressed.length = 0;
+    journaled.length = 0;
+    mode = 'trust';
+    cur = 2;
+    const trustRes = await answerTrustPrompt({
+      pane,
+      kind: 'agy',
+      key: (cid, k) => journaled.push([cid, k]),
+      cid: 't:l1:fp',
+      expectedFp: cards.card?.fp ?? (await import('../../src/observe/screen.js')).readTrustMenu('agy', agyTrust(2))!.menu.fp,
+      acceptOption: 1,
+    });
+    expect(trustRes).toBe('answered');
+    expect(pressed).toEqual(['up', 'enter']);
+    expect(journaled).toEqual([
+      ['t:l1:fp', 'up'],
+      ['t:l1:fp', 'enter'],
+    ]);
   });
 });

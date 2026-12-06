@@ -6,8 +6,8 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, TenantView } from '@agents-io/protocol';
-import { READ_PAGE_LIMIT_DEFAULT } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionHistoryAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, TenantView } from '@agents-io/protocol';
+import { READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -1396,7 +1396,53 @@ function wholeOption(a: CliArgs, k: string, max?: number): number | undefined {
  */
 async function sessionCmd(a: CliArgs): Promise<number> {
   const [sub, arg, ...extra] = a.rest;
-  if (sub !== 'read' || arg === undefined || extra.length) throw new ConfigError('usage: aio session read <session key | rf_… | local/<kind>/<native id>> [--before n] [--limit n] [--turn n] [--json]');
+  if (sub === 'history' && arg !== undefined && !extra.length) {
+    const beforeStr = str(a, 'before');
+    const before = beforeStr !== undefined ? Number(beforeStr) : undefined;
+    if (before !== undefined && (!Number.isInteger(before) || before < 0)) throw new ConfigError('--before: a whole number (0 or more)');
+    const limit = wholeOption(a, 'limit', SESSION_HISTORY_LIMIT_MAX);
+    const client = await LocalClient.connect(socketOf(a));
+    try {
+      let r: SessionHistoryAnswer;
+      try {
+        r = await client.sessionHistory(arg, { ...(before !== undefined ? { before } : {}), ...(limit !== undefined ? { limit } : {}) });
+      } catch (e) {
+        if (!(e instanceof CommandError)) throw e;
+        if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+          console.error('aio session history: this daemon is older: it does not support session.history (upgrade it)');
+          return 69;
+        }
+        console.error(`${e.code}: ${e.message}`);
+        return e.code === 'not_found' ? 65 : 1;
+      }
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      for (const e of r.events) {
+        const ts = new Date(e.ts).toISOString();
+        const b = e.body as Record<string, unknown>;
+        const summary =
+          b.t === 'text.snapshot'
+            ? String(b.text ?? '').replace(/\s+/g, ' ').slice(0, 120)
+            : b.t === 'notice'
+              ? String(b.message ?? '')
+              : b.t === 'item.completed' || b.t === 'item.started'
+                ? `${String((b.item as { type?: unknown })?.type ?? '')} ${String((b.item as { title?: unknown })?.title ?? '')}`.trim()
+                : b.t === 'request.opened'
+                  ? String(b.title ?? '')
+                  : '';
+        console.log(`#${e.seq} ${ts} ${e.body.t}${summary ? `  ${summary}` : ''}`);
+      }
+      if (r.more && r.from !== undefined) {
+        console.error(`older events remain: aio session history ${r.sessionKey} --before ${r.from + 1}`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (sub !== 'read' || arg === undefined || extra.length) throw new ConfigError('usage: aio session read <session key | rf_… | local/<kind>/<native id>> [--before n] [--limit n] [--turn n] [--json]\n       aio session history <session key> [--before seq] [--limit n] [--json]');
   const turn = wholeOption(a, 'turn');
   const before = wholeOption(a, 'before');
   const limit = wholeOption(a, 'limit', 20);

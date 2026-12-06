@@ -114,6 +114,10 @@
               {
                 "const": "launch",
                 "type": "string"
+              },
+              {
+                "const": "settings",
+                "type": "string"
               }
             ]
           }

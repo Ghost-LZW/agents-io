@@ -1410,4 +1410,57 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(kills).toEqual(['SIGTERM', 'SIGTERM', 'SIGKILL']);
     expect(sigs).toEqual(['SIGTERM', 'SIGTERM', 'SIGKILL']);
   }, 20_000);
+
+  it('at launch (origin: pane): folder-trust question is answered yes without asking again; other startup prompts are surfaced #OV-5 #PL-9', async () => {
+    const trustScreen = [
+      'Accessing workspace:',
+      '/work/project',
+      '',
+      'Quick safety check: Is this a project you created or one you trust?',
+      '',
+      '❯ 1. Yes, I trust this folder',
+      '  2. No, exit',
+      '',
+      'Enter to confirm · Esc to cancel',
+    ].join('\n');
+    let launchedUuid = '';
+    let launchedCwd = '';
+    let trusted = false;
+    const t = await start({
+      stub: (st, h) => {
+        launchedUuid = flag(st.argv, '--session-id')!;
+        launchedCwd = st.cwd;
+        h.blocked.add('w1:p2');
+        h.screen = () => (trusted ? undefined : trustScreen);
+        h.onKey = (_pane, key) => {
+          if (key === 'enter' && !trusted) {
+            trusted = true;
+            h.blocked.delete('w1:p2');
+            writeRegistry(st.env.CLAUDE_CONFIG_DIR!, h.shellPid, launchedUuid, launchedCwd);
+          }
+        };
+      },
+    });
+    const r = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app, pane: { start: 'now' } });
+    expect(r).toMatchObject({ ok: true, value: { paneStart: { state: 'started' } } });
+    expect(trusted).toBe(true);
+    expect(t.herdr.keys).toEqual([{ pane: 'w1:p2', keys: ['enter'] }]);
+    // No folder-trust request was surfaced to the user.
+    expect(bodies(t.host).filter((b) => b.t === 'request.opened')).toEqual([]);
+
+    // Non-trust startup prompt (e.g. a sign-in / unrecognised screen) is NOT auto-answered: surfaced with its screen lines.
+    const t2 = await start({
+      stub: (_st, h) => {
+        h.blocked.add('w1:p2');
+        h.screen = () => ['Sign in required', '─'.repeat(50), 'Visit https://example.test/auth to continue'].join('\n');
+      },
+    });
+    const r2 = await t2.host.cmd({ ...paneOpen(1, 1), cwd: t2.app, pane: { start: 'now' } });
+    expect(r2).toMatchObject({ ok: true, value: { paneStart: { state: 'waiting' } } });
+    expect(t2.herdr.keys).toEqual([]);
+    const req = bodies(t2.host).find((b) => b.t === 'request.opened') as { questions?: { text: string }[]; allowedDecisions: string[] } | undefined;
+    expect(req).toBeDefined();
+    expect(req!.allowedDecisions).toEqual([]);
+    expect(req!.questions![0]!.text).toContain('Visit https://example.test/auth to continue');
+  }, 20_000);
 });

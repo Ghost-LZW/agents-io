@@ -378,4 +378,30 @@ describe('observed sessions across daemon restarts', () => {
       expect.objectContaining({ turnId: 'turn_pane_1', status: 'ambiguous', error: expect.objectContaining({ code: 'host_restarted' }) }),
     ]);
   });
+
+  it('SessionInfo exposes firstLine and title from the session index for hand-opened sessions #SI-1 #PL-6', async () => {
+    const dir = tmp();
+    const key = 'observe:m_machine001/native-firstline-1';
+    const nativeId = 'm_machine001/native-firstline-1';
+    const decl: ObserveDeclaration = { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript', where: 'herdr default w1:p1', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } };
+    const obs = controllableObserve('observe');
+    const mod = observeModule(obs, []);
+    const w = await daemon({
+      dir,
+      raw: baseRaw(),
+      moduleRegistry: new ModuleRegistry([...builtinModules.modules, mod.manifest]),
+    });
+    await mod.kernel().lanes.open(key, 'observe', { eager: true, resume: nativeId });
+    obs.push({ body: { t: 'session.bound', nativeId, observe: decl } });
+    obs.push({ turnId: 'o:t1', body: { t: 'turn.started', turnId: 'o:t1', inputIds: [], replyRoute: null, initiator: 'foreign' } });
+    obs.push({
+      turnId: 'o:t1',
+      itemId: 'user:1',
+      level: 'detail',
+      audience: 'commentary',
+      body: { t: 'item.completed', item: { itemId: 'user:1', type: 'user_message', title: 'Investigate startup prompt', status: 'completed' } },
+    });
+    await until(() => w.gw.sessions().find((s) => s.sessionKey === key)?.firstLine === 'Investigate startup prompt');
+    expect(w.gw.sessions().find((s) => s.sessionKey === key)).toMatchObject({ sessionKey: key, firstLine: 'Investigate startup prompt' });
+  });
 });

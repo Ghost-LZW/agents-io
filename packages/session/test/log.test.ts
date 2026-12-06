@@ -136,4 +136,33 @@ describe('sqlite log persistence', () => {
     expect(b.snapshot('s')).toMatchObject({ headline: 'h5', plan: [{ text: 'x' }] });
     b.close();
   });
+
+  it('readBefore pages backwards in ascending seq order on both SqliteSessionLog and MemorySessionLog, and detects U20 checked turns #LN-1 #DL-7', () => {
+    const path = join(dir, 'before.db');
+    for (const log of [new MemorySessionLog(), new SqliteSessionLog({ path })]) {
+      for (let i = 1; i <= 7; i += 1) log.append('s', draft({ t: 'headline', text: `h${i}` }));
+      expect(log.hasChecked('s')).toBe(false);
+      expect(log.readBefore('s', 8, 3)).toEqual({
+        events: expect.arrayContaining([expect.objectContaining({ seq: 5 }), expect.objectContaining({ seq: 6 }), expect.objectContaining({ seq: 7 })]),
+        more: true,
+      });
+      const p1 = log.readBefore('s', 8, 3);
+      expect(p1.events.map((e) => e.seq)).toEqual([5, 6, 7]);
+      expect(p1.more).toBe(true);
+      const p2 = log.readBefore('s', 5, 3);
+      expect(p2.events.map((e) => e.seq)).toEqual([2, 3, 4]);
+      expect(p2.more).toBe(true);
+      const p3 = log.readBefore('s', 2, 3);
+      expect(p3.events.map((e) => e.seq)).toEqual([1]);
+      expect(p3.more).toBe(false);
+      expect(log.readBefore('s', 1, 3)).toEqual({ events: [], more: false });
+      log.append('s', draft({ t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, checked: true }));
+      expect(log.hasChecked('s')).toBe(true);
+      log.close?.();
+    }
+    // Reopening SQLite detects checked turns persisted before restart.
+    const reopened = new SqliteSessionLog({ path });
+    expect(reopened.hasChecked('s')).toBe(true);
+    reopened.close();
+  });
 });

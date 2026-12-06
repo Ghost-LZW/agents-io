@@ -363,6 +363,7 @@ describe('session index', () => {
 
     const decl = { input: 'pane' as const, answers: 'screen' as const, interrupt: 'keys' as const, fidelity: 'transcript' as const };
     add('observe:m1/s1', 100, { t: 'session.bound', nativeId: 'm1/s1', observe: decl });
+    add('observe:m1/s1', 105, { t: 'item.completed', item: { itemId: 'u-wake', type: 'user_message', title: 'a background task finished', status: 'completed' } });
     add('observe:m1/s1', 110, { t: 'item.completed', item: { itemId: 'u0', type: 'user_message', title: '(empty)', status: 'completed' } });
     add('observe:m1/s1', 120, { t: 'item.completed', item: { itemId: 'u1', type: 'user_message', title: 'Fix restart bug', inputSummary: '\n  Fix   restart bug\nwith full details', status: 'completed' } });
     add('observe:m1/s1', 130, { t: 'item.completed', item: { itemId: 'u2', type: 'user_message', title: 'Second prompt', status: 'completed' } });

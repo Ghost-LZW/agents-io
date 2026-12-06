@@ -19,9 +19,9 @@ import {
 import type { Instance, PaneSettings } from '../config.js';
 import { randomId } from '../ids.js';
 import { claudeSlug, defaultClaudeConfigDirs, fileKeyOf, procStat } from '../observe/discover.js';
-import { PaneCards, type CardsPace } from '../observe/cards.js';
+import { answerTrustPrompt, PaneCards, type CardsPace } from '../observe/cards.js';
 import { fingerprint, PaneInput, type InputPace, type InputState } from '../observe/input.js';
-import { readClaudeScreen } from '../observe/screen.js';
+import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, readTrustMenu, SCREEN_LINES, type ScreenKind } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
 import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
 import { OBSERVE_CAPS, primeClaude, type InputOption, type ObsCursor } from '../observe/session.js';
@@ -382,6 +382,10 @@ export class PaneSession implements HarnessSession {
   /** Resolves when the start settles: up, at a startup screen, or gone before it was ready. */
   private readonly settledP: Promise<'started' | 'waiting' | 'failed'>;
   private settle!: (s: 'started' | 'waiting' | 'failed') => void;
+  /** Which terminal UI screen grammar this session reads (`claude-code` or `agy`). */
+  private readonly kind: ScreenKind;
+  /** Folder-trust fingerprint already answered at launch (`origin: "pane"`), so the same screen is never answered twice. */
+  private trustedFp: string | undefined;
   /** Typed input (step 2) and the receipts that make a native turn the host's (the first message's too). */
   private readonly input: PaneInput;
   /** Menus as cards and stop (step 3). */
@@ -426,11 +430,15 @@ export class PaneSession implements HarnessSession {
     } catch {}
     this.realCwd = real;
     this.configDirs = [];
+    this.kind = o.opt.instance.kind === 'agy' ? 'agy' : 'claude-code';
     const port = o.opt.input;
-    // Only once it is up (ready), and only where step 2's journal is there to record each step first.
     // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
-    const paneNow = (): InputPane | undefined => (this.phase === 'ready' && port && this.tab ? herdrPane(o.deps.herdr, this.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => this.terminal, pid: () => this.pid, lost: () => void (this.recheck = true) }) : undefined);
+    const paneHandle = (): InputPane | undefined =>
+      port && this.tab ? herdrPane(o.deps.herdr, this.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => this.terminal, pid: () => this.pid, lost: () => void (this.recheck = true) }) : undefined;
+    // Typed input only once it is up (ready); cards also work on a non-trust startup screen.
+    const paneNow = (): InputPane | undefined => (this.phase === 'ready' ? paneHandle() : undefined);
     this.input = new PaneInput({
+      kind: this.kind,
       pane: paneNow,
       step: (st) => port!.step(st),
       emit: (events) => this.signal(events),
@@ -439,7 +447,8 @@ export class PaneSession implements HarnessSession {
       ...(o.deps.inputPace ? { pace: o.deps.inputPace } : {}),
     });
     this.cards = new PaneCards({
-      pane: () => (this.takesCards() ? paneNow() : undefined),
+      kind: this.kind,
+      pane: () => (this.takesCards() ? paneHandle() : undefined),
       key: port?.key ? (cid, key) => port.key!(cid, key) : undefined,
       emit: (events) => this.signal(events),
       base: () => `m:${this.uuid ?? 'pane'}`,
@@ -484,7 +493,7 @@ export class PaneSession implements HarnessSession {
     }
     if (force) return undefined;
     const text = await this.o.deps.herdr.read(this.server, this.paneId);
-    const sc = text === undefined ? ({ kind: 'unknown' } as const) : readClaudeScreen(text);
+    const sc = text === undefined ? ({ kind: 'unknown' } as const) : readScreen(this.kind, text);
     if (sc.kind === 'idle' && sc.box === '') return undefined;
     if (sc.kind === 'working') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
     const what = sc.kind === 'idle' ? 'there is text in its input box' : sc.kind === 'dialog' ? 'a dialog is open there' : 'its screen could not be read';
@@ -571,9 +580,9 @@ export class PaneSession implements HarnessSession {
     if (!(await this.cards.interrupt(`i:${turnId}`))) this.signal([notice(`Stop was not pressed: ${this.where} shows neither a running turn nor its card's menu; stop it in its terminal`)]);
   }
 
-  /** Cards and stop here: once up, keys journaled, and a host that takes them (`InputOption.cards`: its `welcome` lists `respond`). */
+  /** Cards and stop here: once up (or at a startup screen), keys journaled, and a host that takes them (`InputOption.cards`: its `welcome` lists `respond`). */
   private takesCards(): boolean {
-    return this.phase === 'ready' && this.o.opt.input?.key !== undefined && this.o.opt.input.cards?.() === true;
+    return (this.phase === 'ready' || (this.phase === 'starting' && this.waiting)) && this.o.opt.input?.key !== undefined && this.o.opt.input.cards?.() === true;
   }
 
   /** A card's answer as the menu's keys (step 3, OV-5); a choiceless request has nothing to press. */
@@ -813,7 +822,7 @@ export class PaneSession implements HarnessSession {
 
   private declaration(): ObserveDeclaration {
     const input = this.phase === 'ready' && this.o.opt.input !== undefined;
-    const keys = input && this.takesCards();
+    const keys = this.takesCards();
     const extra = this.command?.note ? ` (${this.command.note})` : '';
     const hand = this.followed?.hand === true;
     const why = hand ? ` (running without agents-io's settings: model, environment)` : extra;
@@ -821,7 +830,7 @@ export class PaneSession implements HarnessSession {
     return {
       input: input ? 'pane' : 'none',
       answers: keys ? 'screen' : 'none',
-      interrupt: keys ? 'keys' : 'none',
+      interrupt: input && keys ? 'keys' : 'none',
       fidelity: 'transcript',
       where: this.where,
       ...(pane ? { pane } : {}),
@@ -961,6 +970,9 @@ export class PaneSession implements HarnessSession {
       await this.followMove();
     }
     // Step 6: ready when the registry names the uuid; a startup screen waits while the process lives.
+    // For sessions agents-io itself launched (`origin: "pane"`, not hand-followed), answer the
+    // folder-trust prompt automatically without asking again; surface every other startup prompt.
+    let waitingSince = 0;
     while (!this.closing && !this.done && this.phase !== 'ready') {
       if (!this.isAlive()) {
         this.exitedBeforeReady();
@@ -969,15 +981,62 @@ export class PaneSession implements HarnessSession {
       }
       if (this.registry()?.ours) break;
       let blocked = false;
+      let startupScreen: string | undefined;
       if (Date.now() - lastHerdr >= pace.herdrMs) {
         lastHerdr = Date.now();
         blocked = (await deps.herdr.agentStatus(this.server, this.paneId)) === 'blocked';
+        const port = this.o.opt.input;
+        if (!this.followed && !this.waiting && !this.cards.busy && port?.key && this.tab) {
+          startupScreen = await deps.herdr.read(this.server, this.paneId, SCREEN_LINES);
+          const trust = startupScreen !== undefined ? readTrustMenu(this.kind, startupScreen) : undefined;
+          if (trust && this.trustedFp !== trust.menu.fp) {
+            const cid = `t:${this.uuid ?? 'pane'}:${trust.menu.fp}`;
+            this.trustedFp = trust.menu.fp;
+            if (!port.keyed?.(cid)) {
+              const startupPane = herdrPane(deps.herdr, this.server, () => this.paneId, { alive: () => this.isAlive(), terminal: () => this.terminal, pid: () => this.pid, lost: () => void (this.recheck = true) });
+              const res = await answerTrustPrompt({
+                pane: startupPane,
+                kind: this.kind,
+                key: (c, k) => port.key!(c, k),
+                cid,
+                expectedFp: trust.menu.fp,
+                acceptOption: trust.acceptOption,
+                closed: () => this.closing || this.done,
+              });
+              if (res === 'answered') {
+                deps.log?.('info', `pane ${this.where}: trusted the folder chosen at launch`);
+                lastHerdr = 0;
+                await this.pause(pace.pollMs);
+                continue;
+              }
+            }
+          }
+        }
       }
       if (!this.waiting && (blocked || Date.now() - startedAt >= deps.settings.startTimeoutMs)) {
-        this.waiting = true;
-        this.bound();
-        this.openBlocked('Claude Code is waiting at a startup screen in its terminal', `Answer it in its terminal, ${this.where}.`);
-        this.settle('waiting');
+        const isFeedback = startupScreen !== undefined && isFeedbackPrompt(this.kind, startupScreen);
+        if (!isFeedback) {
+          this.waiting = true;
+          waitingSince = Date.now();
+          this.bound();
+          const hasCardMenu = startupScreen !== undefined && readMenu(this.kind, startupScreen) !== undefined && this.takesCards();
+          if (!hasCardMenu) {
+            const lines = startupScreen !== undefined ? extractUnrecognizedPrompt(this.kind, startupScreen) : undefined;
+            const text = lines ? `${lines}\n\nAnswer it in its terminal, ${this.where}.` : `Answer it in its terminal, ${this.where}.`;
+            const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+            this.openBlocked(`${name} is waiting at a startup screen in its terminal`, text);
+          }
+          this.settle('waiting');
+        }
+      }
+      if (this.waiting) {
+        await this.cards.poll(true);
+        if (!this.blocked && !this.cards.busy && !this.cards.feedbackVisible && this.takesCards() && Date.now() - waitingSince >= this.cards.graceMs) {
+          const lines = this.cards.unrecognizedText;
+          const text = lines ? `${lines}\n\nAnswer it in its terminal, ${this.where}.` : `Answer it in its terminal, ${this.where}.`;
+          const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+          this.openBlocked(`${name} is waiting at a startup screen in its terminal`, text);
+        }
       }
       await this.pause(pace.pollMs);
     }
@@ -1020,12 +1079,17 @@ export class PaneSession implements HarnessSession {
         lastHerdr = Date.now();
         const status = await deps.herdr.agentStatus(this.server, this.paneId);
         this.herdrBlocked = status === 'blocked';
-        if (status === 'blocked') {
+        if (status === 'blocked' && !this.cards.feedbackVisible) {
           this.blockedSince ??= Date.now();
           // A card shows what it waits for: no choiceless request beside it, nor one a card would replace at once (a card that closed: it opens again, a new id).
           const grace = this.takesCards() && Date.now() - this.blockedSince < this.cards.graceMs;
-          if (!this.blocked && !this.cards.busy && !grace) this.openBlocked('Claude Code is waiting for an answer in its terminal', `Waiting for an answer in its terminal (${this.where}).`);
-        } else if (status !== undefined) {
+          if (!this.blocked && !this.cards.busy && !grace) {
+            const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+            const lines = this.cards.unrecognizedText;
+            const text = lines ? `${lines}\n\nWaiting for an answer in its terminal (${this.where}).` : `Waiting for an answer in its terminal (${this.where}).`;
+            this.openBlocked(`${name} is waiting for an answer in its terminal`, text);
+          }
+        } else if (status !== undefined || this.cards.feedbackVisible) {
           this.blockedSince = undefined;
           this.resolveBlocked();
         }
@@ -1131,6 +1195,7 @@ export class PaneSession implements HarnessSession {
 
   /** Gone before it was ready: `pane_start_failed exited`, on the host's turn when there is one. */
   private exitedBeforeReady(): void {
+    this.cards.drop();
     this.resolveBlocked();
     const message = `the agent in ${this.where} exited before it was ready; the tab ended with it`;
     const h = this.hostTurn;

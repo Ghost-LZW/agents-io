@@ -517,6 +517,8 @@ export function firstLine(text: string): string | undefined {
   return t.length > FIRST_LINE_MAX ? `${t.slice(0, FIRST_LINE_MAX - 1)}…` : t;
 }
 
+const SYNTHETIC_USER_TITLES = new Set(['a background task finished', 'a message from another agent', 'a system prompt']);
+
 /** First-line summary from either a host-admitted input or an observed transcript `user_message` item. */
 function promptFirstLine(e: SessionEvent): string | undefined {
   const b = e.body;
@@ -525,7 +527,9 @@ function promptFirstLine(e: SessionEvent): string | undefined {
     return firstLine(text);
   }
   if (b.t === 'item.completed' && b.item.type === 'user_message') {
-    const raw = typeof b.item.inputSummary === 'string' && b.item.inputSummary.length > 0 ? b.item.inputSummary : b.item.title;
+    const hasFull = typeof b.item.inputSummary === 'string' && b.item.inputSummary.length > 0;
+    if (!hasFull && SYNTHETIC_USER_TITLES.has(b.item.title)) return undefined;
+    const raw = hasFull ? b.item.inputSummary! : b.item.title;
     const line = firstLine(raw);
     return line !== undefined && line !== '(empty)' ? line : undefined;
   }

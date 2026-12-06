@@ -18,12 +18,16 @@ export class SqliteSessionLog extends BaseSessionLog {
   private q: {
     insert: StatementSync;
     range: StatementSync;
+    before: StatementSync;
+    anyChecked: StatementSync;
     upTo: StatementSync;
     snapGet: StatementSync;
     snapPut: StatementSync;
     del: StatementSync;
     sessions: StatementSync;
   };
+  /** Sessions verified to have no U20 checked events in SQLite (invalidated if a checked event is appended). */
+  private readonly cleanSessions = new Set<string>();
   /** Depth of `transaction` calls in progress (names their savepoints). */
   private savepoints = 0;
 
@@ -48,6 +52,8 @@ export class SqliteSessionLog extends BaseSessionLog {
     this.q = {
       insert: this.db.prepare('INSERT INTO events (session_key, seq, json) VALUES (?, ?, ?)'),
       range: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? ORDER BY seq LIMIT ?'),
+      before: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
+      anyChecked: this.db.prepare('SELECT 1 FROM events WHERE session_key = ? AND (json LIKE ? OR json LIKE ?) LIMIT 1'),
       upTo: this.db.prepare('SELECT json FROM events WHERE session_key = ? AND seq > ? AND seq <= ? ORDER BY seq'),
       snapGet: this.db.prepare('SELECT seq, json FROM snapshots WHERE session_key = ?'),
       snapPut: this.db.prepare(
@@ -69,6 +75,29 @@ export class SqliteSessionLog extends BaseSessionLog {
   protected load(sessionKey: string, fromSeq: number, limit: number): SessionEvent[] {
     const rows = this.q.range.all(sessionKey, fromSeq, Math.min(limit, 2 ** 31 - 1)) as { json: string }[];
     return rows.map((r) => JSON.parse(r.json) as SessionEvent);
+  }
+
+  protected override loadBefore(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean } {
+    const cap = Math.min(limit, 2 ** 31 - 2);
+    const rows = this.q.before.all(sessionKey, beforeSeq, cap + 1) as { json: string }[];
+    const more = rows.length > cap;
+    const slice = more ? rows.slice(0, cap) : rows;
+    slice.reverse();
+    return { events: slice.map((r) => JSON.parse(r.json) as SessionEvent), more };
+  }
+
+  protected override markChecked(sessionKey: string): void {
+    super.markChecked(sessionKey);
+    this.cleanSessions.delete(sessionKey);
+  }
+
+  override hasChecked(sessionKey: string): boolean {
+    if (super.hasChecked(sessionKey)) return true;
+    if (this.cleanSessions.has(sessionKey)) return false;
+    const hit = this.q.anyChecked.get(sessionKey, '%"checked":true%', '%"check":"%') !== undefined;
+    if (hit) this.markChecked(sessionKey);
+    else this.cleanSessions.add(sessionKey);
+    return hit;
   }
 
   private storedSnapshot(sessionKey: string): SessionSnapshot | undefined {

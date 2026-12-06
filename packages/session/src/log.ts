@@ -197,6 +197,13 @@ export interface SessionLog {
   append(sessionKey: string, draft: EventDraft): SessionEvent;
   /** Durable events with `seq > fromSeq`, oldest first. */
   read(sessionKey: string, fromSeq: number, limit?: number): SessionEvent[];
+  /**
+   * Durable events with `seq < beforeSeq`, oldest first, bounded to the newest `limit`.
+   * `more` is true when retained durable events exist before the returned slice.
+   */
+  readBefore?(sessionKey: string, beforeSeq: number, limit?: number): { events: SessionEvent[]; more: boolean };
+  /** Whether any durable event in `sessionKey` carried a U20 exit-check marker (`checked: true` or `topic.changed.check`). */
+  hasChecked?(sessionKey: string): boolean;
   /** Last durable seq (0 when empty). */
   head(sessionKey: string): number;
   /** Events with `seq <= floor` are no longer retained; a reader behind it needs a snapshot. */
@@ -233,9 +240,18 @@ interface SessionMeta {
   ring: SessionEvent[];
 }
 
+/** Whether an event carries a U20 exit-check marker (`withholding` reads these). */
+export function isCheckedEvent(e: SessionEvent): boolean {
+  const b = e.body;
+  if (b.t === 'turn.started' || b.t === 'turn.adopted' || b.t === 'turn.delivery_added') return b.checked === true;
+  return b.t === 'topic.changed' && b.check !== undefined;
+}
+
 /** Shared seq/ring/fold logic; subclasses only store durable events. */
 export abstract class BaseSessionLog implements SessionLog {
   private meta = new Map<string, SessionMeta>();
+  /** Sessions known to hold at least one checked event (conservative hint for U20 backward paging). */
+  protected readonly checkedSessions = new Set<string>();
   /**
    * Open undo frames, innermost last: each session's in-memory state as it was when the frame
    * opened (undefined: not loaded then), taken before its first append in the frame.
@@ -275,6 +291,15 @@ export abstract class BaseSessionLog implements SessionLog {
 
   protected abstract persist(e: SessionEvent): void;
   protected abstract load(sessionKey: string, fromSeq: number, limit: number): SessionEvent[];
+  /** Default backward slice over `load`; subclasses with indexed storage override in O(limit). */
+  protected loadBefore(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean } {
+    const all = this.load(sessionKey, this.floor(sessionKey), Number.MAX_SAFE_INTEGER).filter((e) => e.seq < beforeSeq);
+    if (all.length <= limit) return { events: all, more: false };
+    return { events: all.slice(-limit), more: true };
+  }
+  protected markChecked(sessionKey: string): void {
+    this.checkedSessions.add(sessionKey);
+  }
   /** Restore head and fold for a session not seen in this process. */
   protected abstract restore(sessionKey: string): { head: number; fold: SessionSnapshot };
   abstract floor(sessionKey: string): number;
@@ -315,6 +340,7 @@ export abstract class BaseSessionLog implements SessionLog {
     } else {
       this.persist(e);
       m.head = e.seq;
+      if (isCheckedEvent(e)) this.markChecked(sessionKey);
     }
     foldSnapshot(m.fold, e);
     return e;
@@ -322,6 +348,15 @@ export abstract class BaseSessionLog implements SessionLog {
 
   read(sessionKey: string, fromSeq: number, limit = Number.MAX_SAFE_INTEGER): SessionEvent[] {
     return this.load(sessionKey, Math.max(fromSeq, this.floor(sessionKey)), limit);
+  }
+
+  readBefore(sessionKey: string, beforeSeq: number, limit = Number.MAX_SAFE_INTEGER): { events: SessionEvent[]; more: boolean } {
+    if (beforeSeq <= this.floor(sessionKey) || limit <= 0) return { events: [], more: false };
+    return this.loadBefore(sessionKey, beforeSeq, limit);
+  }
+
+  hasChecked(sessionKey: string): boolean {
+    return this.checkedSessions.has(sessionKey);
   }
 
   head(sessionKey: string): number {
@@ -376,6 +411,23 @@ export class MemorySessionLog extends BaseSessionLog {
       if (out.length >= limit) break;
     }
     return out;
+  }
+
+  protected override loadBefore(sessionKey: string, beforeSeq: number, limit: number): { events: SessionEvent[]; more: boolean } {
+    const list = this.events.get(sessionKey) ?? [];
+    const out: SessionEvent[] = [];
+    let more = false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const e = list[i]!;
+      if (e.seq >= beforeSeq) continue;
+      if (out.length >= limit) {
+        more = true;
+        break;
+      }
+      out.push(e);
+    }
+    out.reverse();
+    return { events: out, more };
   }
 
   protected restore(sessionKey: string) {
