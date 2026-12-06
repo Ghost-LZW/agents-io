@@ -896,8 +896,8 @@ export interface KernelContext {
   readonly dispatches: KernelDispatches;
   /** The daemon's sessions. */
   readonly sessions: {
-    /** As `GET /api/sessions` lists them. */
-    list(): AdminSession[];
+    /** As `GET /api/sessions` lists them (omits subagents by default; pass `{ includeChildren: true }` to include them). */
+    list(opts?: { includeChildren?: boolean }): AdminSession[];
     /** One this daemon has run or registered: its log, a lane, a pinned agent or launch. */
     known(sessionKey: string): boolean;
     /** The agent a session runs: its lane's, else the one recorded for it. */

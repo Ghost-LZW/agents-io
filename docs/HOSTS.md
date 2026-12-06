@@ -1330,25 +1330,26 @@ Any session can subscribe to wakes (`listen.add` / `listen.list` / `listen.stop`
 - **Module API**: `KernelContext.sessions.files(sessionKey, origin)`.
 - **CLI**: `aio files <sessionKey> [--json]` (exit codes 0, 2 usage, 65 `not_found`, 69 older daemon without `session.files`, 77 not allowed).
 
-### 4.37 Durable dispatch records (feature `dispatches`; INVARIANTS EX-9)
+### 4.37 Durable dispatch records & harness-spawned subagents (feature `dispatches`; INVARIANTS EX-9)
 
-Every dispatch through agents-io — a task run (`run.start`), a session created for another (`session.create` with `dispatchedBy` or from an `agent` origin), or a `request` dispatch — writes a durable `DispatchRecord` in the daemon's shared SQLite database (`dispatches` table), recording who dispatched whom, who waits on it, and how it ended.
+Every dispatch through agents-io — a task run (`run.start`), a session created for another (`session.create` with `dispatchedBy` or from an `agent` origin), or a `request` dispatch — writes a durable `DispatchRecord` in the daemon's shared SQLite database (`dispatches` table), recording who dispatched whom, who waits on it, and how it ended. Harness-spawned subagents (`agy` subagents & workflow workers, `claude-code` Task/Agent subagent transcripts, `codex` subagent/forked rollouts) are children of their parent session — never standalone observed agents, never auto-adopted, and never taking a binding — and are queryable through the same `dispatched.list` frame.
 
 - **Dispatcher attribution**: `RunStart` and `SessionCreateArgs` (`session.create`) accept optional `dispatchedBy` (the dispatching session key). `aio run` and `aio new` accept `--by <session>` (defaulting to `$AIO_SESSION_KEY` when set).
-- **Client frame `dispatched.list`**: queryable with optional filters `{ by?, of?, orphaned?, active?, limit? }` (`limit` 1–500, default 100), newest-first. Answers `DispatchedAnswer` (`{ dispatches: DispatchRecord[] }`):
+- **Client frame `dispatched.list`**: queryable with optional filters `{ by?, of?, orphaned?, active?, limit? }` (`limit` 1–500, default 100), newest-first. Merges durable dispatch records with live harness-spawned subagents (`kind: "subagent"`) from observed parent entries' `children` and open `subagent` items on parent sessions. Answers `DispatchedAnswer` (`{ dispatches: DispatchRecord[] }`):
 
 ```jsonc
 {
   "id": "dp_0123456789ab",
-  "kind": "run",                              // "run" | "session" | "request"
+  "kind": "run",                              // "run" | "session" | "request" | "subagent"
+  "parent": "s:coder:parent",                 // optional: parent session/native id (set for kind === "subagent")
   "by": {
     "sessionKey": "s:coder:parent",           // optional dispatching session key
     "principal": "host:cli"                   // optional principal id
   },
   "target": {
-    "sessionKey": "run:r1",                   // dispatched child session key
+    "sessionKey": "run:r1",                   // dispatched child session key or subagent id
     "runId": "r1",                            // for kind === "run"
-    "label": "fix tests"                      // optional short label (<= 200 chars)
+    "label": "fix tests"                      // optional short label / role (<= 200 chars)
   },
   "waitId": "wt_run_r1",                      // optional associated wait id
   "waiter": { "person": "me", "route": "none" }, // { session } | { person, route? } | null (nobody)
@@ -1360,10 +1361,14 @@ Every dispatch through agents-io — a task run (`run.start`), a session created
 }
 ```
 
-- **Orphan detection**: An active (non-settled) dispatch is computed as `orphaned: true`, `state: "orphaned"`, `waiter: null` whenever it has no waiter (`waiter === null`), its linked wait (`waitId`) is stopped/gone, its `{ session }` waiter ended (`notice { code: "session_ended" }`), or its dispatching session ended with no live waiter remaining. Stopping a wait (`wait.remove`) or ending a dispatcher session updates active dispatches accordingly; resuming or adding a wait on an orphaned target re-attaches a live waiter.
+- **Harness-spawned subagents (`parent`, `sessionKind: "subagent"`, `runningChildren`)**:
+  - **Observed discovery & adoption**: Executor discovery walks full process ancestry (`ancestry()`) and inspects harness metadata (`agy` line-0 `SYSTEM_MESSAGE` `sender=<parent>` / parent fields, `claude-code` `/subagents/agent-*.jsonl` & `isSidechain: true`, `codex` `source.subagent.thread_spawn` / `forked_from_id` / `thread_source: "subagent"`). Subagents are never emitted as standalone `ExecObserved` / `PlacementObserved` entries, never auto-adopted, and `session.adopt` refuses them (`refused`, `detail.reason: "subagent"`).
+  - **Parent metadata (OV-8)**: Observed parent entries (`ExecObserved`, `PlacementObserved`) carry `runningChildren?: number` and `children?: ExecObservedChild[]` (`{ id, kind: "subagent", parent, state, role?, startedAt? }` — metadata only, never prompts or content). `SessionInfo` and `PastSession` carry `runningChildren?: number` on parents and `parent?: string`, `sessionKind?: "subagent"` on children.
+  - **Listings omit children by default**: `sessions` and `sessions.past` (and CLI `aio sessions` / `aio sessions --past`) omit subagents unless `includeChildren: true` (`--include-children`) is passed.
+- **Orphan detection**: An active (non-settled) dispatch is computed as `orphaned: true`, `state: "orphaned"`, `waiter: null` whenever it has no waiter (`waiter === null`), its linked wait (`waitId`) is stopped/gone, its `{ session }` waiter ended (`notice { code: "session_ended" }`), or its dispatching session ended with no live waiter remaining. A harness-spawned subagent is waited on by its parent harness (`waiter: { session: parent }`), so it is not orphaned while its parent is alive. Stopping a wait (`wait.remove`) or ending a dispatcher session updates active dispatches accordingly; resuming or adding a wait on an orphaned target re-attaches a live waiter.
 - **Outcome settlement**: Task runs settle their dispatch on completion, failure, cancel, timeout, or startup dangling-run recovery (`ambiguous`). Dispatched sessions settle to `completed` when they emit `notice { code: "session_ended" }`.
 - **Visibility & plugin seam**: `KernelContext.dispatches.list(query, origin)` exposes the same query to in-process feature modules. Owner and host connections see all dispatches; non-owner callers see only dispatches involving sessions they hold or dispatched; backend keys receive `forbidden`.
-- **CLI**: `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]` prints a table (or `{ dispatches }` with `--json`; exits 69 on an older daemon, 77 on `forbidden`).
+- **CLI**: `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]` prints a table (or `{ dispatches }` with `--json`; exits 69 on an older daemon, 77 on `forbidden`). `aio sessions [--include-children]` and `aio sessions --past [--include-children]` show `runningChildren` on parents and include subagents on request.
 
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 

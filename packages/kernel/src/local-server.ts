@@ -53,8 +53,8 @@ export interface LocalHost {
   readonly hub: Hub;
   localOrigin(sessionKey: string): Origin;
   command(cmd: ClientCommand, origin: Origin): Promise<Outcome>;
-  /** `archived` (feature `session.archive`): which sessions by whether they are put away; the `sessions` frame asks `exclude` when it does not say. */
-  sessions(archived?: ArchivedFilter): SessionInfo[];
+  /** `archived` (feature `session.archive`): which sessions by whether they are put away; `includeChildren` (EX-9): default false omits subagents. */
+  sessions(archived?: ArchivedFilter, includeChildren?: boolean): SessionInfo[];
   /** Feature `session.caps` (CL-1): what a session can do, for `subscribe`'s answer; undefined while unknown. */
   sessionCaps?(sessionKey: string): SessionCaps | undefined;
   /** `client.features`: what this daemon speaks (as `host.hello` lists it); without it the answer lists none. */
@@ -415,7 +415,7 @@ export class FrameConn implements Peer {
       return;
     }
     const f: ClientFrame = p.frame;
-    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude') });
+    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude', f.includeChildren === true) });
     if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
     if (f.type === 'machines') {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });

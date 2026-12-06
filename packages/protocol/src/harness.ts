@@ -174,6 +174,8 @@ export interface PastQuery {
   under?: boolean;
   before?: PastCursor;
   limit: number;
+  /** Feature `dispatches` (EX-9): include harness-spawned subagent children (default false — omitted). */
+  includeChildren?: boolean;
 }
 
 /**
@@ -199,6 +201,12 @@ export interface NativePast {
   client?: string;
   gitBranch?: string;
   transcriptPath?: string;
+  /** Feature `dispatches` (EX-9): parent native/session id for a harness-spawned subagent. */
+  parent?: string;
+  /** Feature `dispatches` (EX-9): `"subagent"` for a harness-spawned child transcript. */
+  sessionKind?: 'subagent';
+  /** Feature `dispatches` (EX-9): count of currently running children on a parent session. */
+  runningChildren?: number;
 }
 
 /**

@@ -86,6 +86,8 @@ interface Candidate {
   id: string;
   lastAt: number;
   bytes: number;
+  parentHint?: string;
+  isSubagent?: boolean;
 }
 
 /** Complete JSON lines of a chunk (`partialStart`: its first line may be cut; the last one is when the chunk stops short of the file's end). */
@@ -107,8 +109,8 @@ function lines(buf: Buffer, partialStart: boolean, whole: boolean): Record<strin
 }
 
 /** The text a person typed on a user line, or undefined for tool results, meta, command records and other noise. */
-function typedText(v: Record<string, unknown>): string | undefined {
-  if (v.type !== 'user' || v.isMeta === true || v.isSidechain === true || v.isCompactSummary === true) return undefined;
+function typedText(v: Record<string, unknown>, allowSidechain = false): string | undefined {
+  if (v.type !== 'user' || v.isMeta === true || (!allowSidechain && v.isSidechain === true) || v.isCompactSummary === true) return undefined;
   const msg = v.message as { content?: unknown } | undefined;
   const content = msg?.content;
   let text: string | undefined;
@@ -133,14 +135,16 @@ export function nativeTitle(v: Record<string, unknown>): { rank: number; title: 
   return undefined;
 }
 
-/** What a listed file says: from its start and its end only. Undefined: not a session to list (a side chain, or nothing said in it). */
-export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePast, 'kind'> | undefined {
+/** What a listed file says: from its start and its end only. Undefined: not a session to list (a side chain when `!includeChildren`, or nothing said in it). */
+export function readClaudePast(c: Candidate, io: PastIo = fileIo, includeChildren = false): Omit<NativePast, 'kind'> | undefined {
   const headLen = Math.min(c.bytes, PAST_HEAD_BYTES);
   const head = lines(io.readRange(c.path, 0, headLen), false, headLen >= c.bytes);
   let cwd: string | undefined;
   let createdAt: number | undefined;
   let first: string | undefined;
   let said = false;
+  let isSubagent = c.isSubagent === true || c.id.startsWith('agent-');
+  let parent: string | undefined = c.parentHint;
   let version: string | undefined;
   let client: string | undefined;
   let model: string | undefined;
@@ -153,14 +157,22 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
   };
   for (const v of head) {
     if (v.type === 'user' || v.type === 'assistant') {
-      // A side chain's file (an older Claude Code's subagent transcript next to the sessions) is not a session of its own.
-      if (!said && v.isSidechain === true) return undefined;
+      // A side chain's file (an older Claude Code's subagent transcript next to the sessions) starts with `isSidechain: true`;
+      // an inline sidechain message later in a parent transcript does not make the parent a subagent.
+      if (!said && v.isSidechain === true) {
+        isSubagent = true;
+      }
+      if (!said && (v.isSidechain === true || isSubagent) && !includeChildren) return undefined;
       said = true;
+    }
+    if (isSubagent && parent === undefined) {
+      const sid = typeof v.parentSessionId === 'string' && v.parentSessionId ? v.parentSessionId : typeof v.sessionId === 'string' && v.sessionId && v.sessionId !== c.id ? v.sessionId : undefined;
+      if (sid) parent = sid;
     }
     if (cwd === undefined && typeof v.cwd === 'string' && v.cwd) cwd = v.cwd;
     if (version === undefined && typeof v.version === 'string' && v.version) version = v.version;
     if (client === undefined && typeof v.entrypoint === 'string' && v.entrypoint) client = v.entrypoint;
-    if (model === undefined && v.type === 'assistant' && v.isSidechain !== true) {
+    if (model === undefined && v.type === 'assistant' && (isSubagent || v.isSidechain !== true)) {
       const m = (v.message as { model?: unknown } | undefined)?.model;
       if (typeof m === 'string' && m && m !== '<synthetic>') model = m;
     }
@@ -169,12 +181,13 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
       if (Number.isFinite(t)) createdAt = t;
     }
     if (first === undefined) {
-      const typed = typedText(v);
+      const typed = typedText(v, includeChildren && isSubagent);
       if (typed !== undefined) first = titleLine(typed);
     }
     titled(v);
   }
   if (!said) return undefined;
+  if (isSubagent && !includeChildren) return undefined;
   if (c.bytes > headLen) {
     // Its first line is cut (by this read, or it is the head's last, unfinished one): skipped.
     const from = Math.max(headLen, c.bytes - PAST_TAIL_BYTES);
@@ -193,11 +206,12 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
     ...(client !== undefined ? { client } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(gitBranch !== undefined ? { gitBranch } : {}),
+    ...(isSubagent ? { sessionKind: 'subagent' as const, ...(parent !== undefined ? { parent } : {}) } : {}),
   };
 }
 
-/** The transcripts of a project folder (its top level only: a session's own folder holds its subagents and tool results). */
-function filesOf(folder: string): Candidate[] {
+/** The transcripts of a project folder (top level only by default; with `includeChildren`, also `<parentId>/subagents/agent-*.jsonl` and legacy `agent-*.jsonl`). */
+function filesOf(folder: string, includeChildren: boolean): Candidate[] {
   let names: string[];
   try {
     names = readdirSync(folder);
@@ -206,15 +220,38 @@ function filesOf(folder: string): Candidate[] {
   }
   const out: Candidate[] = [];
   for (const name of names) {
-    const m = SESSION_FILE.exec(name);
-    if (!m || name.startsWith('agent-')) continue;
     const path = join(folder, name);
-    try {
-      const st = statSync(path);
-      if (!st.isFile()) continue;
-      out.push({ path, id: m[1]!, lastAt: Math.floor(st.mtimeMs), bytes: st.size });
-    } catch {
-      // gone meanwhile
+    const m = SESSION_FILE.exec(name);
+    if (m) {
+      const isAgentFile = name.startsWith('agent-');
+      if (isAgentFile && !includeChildren) continue;
+      try {
+        const st = statSync(path);
+        if (!st.isFile()) continue;
+        out.push({ path, id: m[1]!, lastAt: Math.floor(st.mtimeMs), bytes: st.size, ...(isAgentFile ? { isSubagent: true } : {}) });
+      } catch {
+        // gone meanwhile
+      }
+      continue;
+    }
+    if (includeChildren && /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(name)) {
+      const subDir = join(folder, name, 'subagents');
+      let subNames: string[];
+      try {
+        subNames = readdirSync(subDir);
+      } catch {
+        continue;
+      }
+      for (const sn of subNames) {
+        const sm = SESSION_FILE.exec(sn);
+        if (!sm || !sn.startsWith('agent-')) continue;
+        const sp = join(subDir, sn);
+        try {
+          const st = statSync(sp);
+          if (!st.isFile()) continue;
+          out.push({ path: sp, id: sm[1]!, lastAt: Math.floor(st.mtimeMs), bytes: st.size, parentHint: name, isSubagent: true });
+        } catch {}
+      }
     }
   }
   return out;
@@ -222,7 +259,7 @@ function filesOf(folder: string): Candidate[] {
 
 /** Pages' continuations: the rest of the sorted files, by config dir, query and the `next` given. */
 const continued = new Map<string, { at: number; files: Candidate[] }>();
-const continueKey = (dir: string, q: PastQuery, c: PastCursor) => JSON.stringify([dir, q.cwd ?? null, q.under === true, c.lastAt, c.id]);
+const continueKey = (dir: string, q: PastQuery, c: PastCursor) => JSON.stringify([dir, q.cwd ?? null, q.under === true, q.includeChildren === true, c.lastAt, c.id]);
 
 const turn = () => new Promise<void>((r) => setImmediate(r));
 
@@ -263,7 +300,8 @@ export async function claudePastSessions(configDir: string, q: PastQuery, io: Pa
       const slugs = dirs.map(claudeProjectSlug);
       folders = folders.filter((f) => slugs.some((s) => f === s || (under && f.startsWith(s === '-' ? '-' : `${s}-`))));
     }
-    files = folders.flatMap((f) => filesOf(join(projects, f)));
+    const includeChildren = q.includeChildren === true;
+    files = folders.flatMap((f) => filesOf(join(projects, f), includeChildren));
     files.sort((a, b) => b.lastAt - a.lastAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     if (q.cwd === undefined) files = files.slice(0, PAST_SCAN_MAX);
   }
@@ -278,7 +316,7 @@ export async function claudePastSessions(configDir: string, q: PastQuery, io: Pa
     if (++opened % YIELD_EVERY === 0) await turn();
     let e: Omit<NativePast, 'kind'> | undefined;
     try {
-      e = readClaudePast(f, io);
+      e = readClaudePast(f, io, q.includeChildren === true);
     } catch {
       // gone meanwhile, or not readable: passed over
       continue;

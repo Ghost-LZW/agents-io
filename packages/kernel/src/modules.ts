@@ -1065,7 +1065,7 @@ export interface KernelBackend {
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
   /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
   dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
-  sessions(): AdminSession[];
+  sessions(includeChildren?: boolean): AdminSession[];
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
   /** `KernelContext.placement.of`: a session's `Placement` (undefined for one the daemon does not know). */
@@ -1282,7 +1282,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     sessions: {
-      list: () => live().sessions(),
+      list: (opts?: { includeChildren?: boolean }) => live().sessions(opts?.includeChildren === true),
       known: (sessionKey) => live().knownSession(sessionKey),
       agentOf: (sessionKey) => live().agentOf(sessionKey),
       create: (args, origin) => {

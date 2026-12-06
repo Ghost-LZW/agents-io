@@ -19,6 +19,7 @@ import {
 } from './reach.js';
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
+import { ExecObservedChild } from './exec-wire.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
@@ -292,6 +293,8 @@ const SessionsPastFields = {
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
   /** Session key of the dispatcher creating this session (feature `dispatches`, EX-9). */
   dispatchedBy: Type.Optional(Type.String()),
+  /** Feature `dispatches` (EX-9): include harness-spawned subagent children (default false — omitted). */
+  includeChildren: Type.Optional(Type.Boolean()),
 };
 export const SessionsPastQuery = Type.Object(SessionsPastFields);
 export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
@@ -304,8 +307,9 @@ export const ClientFrame = Type.Union([
    * Value: `SessionInfo[]`. `archived` (feature `session.archive`, `ArchivedFilter`): absent or
    * `exclude` leaves out the sessions put away (`session.archive`), `only` lists only them,
    * `include` all; an archived one has `archivedAt`. A daemon without the feature ignores it and lists all.
+   * `includeChildren` (feature `dispatches`, EX-9): absent or `false` leaves out harness-spawned subagents.
    */
-  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String(), archived: Type.Optional(ArchivedFilter) }),
+  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String(), archived: Type.Optional(ArchivedFilter), includeChildren: Type.Optional(Type.Boolean()) }),
   /**
    * What this daemon speaks (docs/HOSTS.md §4.18). Value: `ClientFeatures`, the kernel's features
    * and the running modules' as `host.hello` lists them; a client checks a feature here before using
@@ -831,6 +835,10 @@ export const PlacementObserved = Type.Object(
     /** Feature `session.info` (SI-3, OV-8): registry metadata only, never titles or content. */
     version: Type.Optional(Type.String()),
     client: Type.Optional(Type.String()),
+    /** Feature `dispatches` (EX-9, OV-8): count of currently running harness-spawned subagent children. */
+    runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
+    children: Type.Optional(Type.Array(ExecObservedChild)),
   },
   { additionalProperties: true },
 );
@@ -1026,6 +1034,12 @@ export const PastSession = Type.Object(
     effort: Type.Optional(Type.String()),
     /** Feature `session.archive`: a hosted session put away (`session.archive`); absent otherwise. */
     archived: Type.Optional(Type.Literal(true)),
+    /** Feature `dispatches` (EX-9): parent session/native id for a harness-spawned subagent. */
+    parent: Type.Optional(Type.String()),
+    /** Feature `dispatches` (EX-9): `"subagent"` for a harness-spawned child session. */
+    sessionKind: Type.Optional(Type.Literal('subagent')),
+    /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
+    runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: true },
 );
@@ -1401,6 +1415,12 @@ export const SessionInfo = Type.Object({
   context: Type.Optional(ContextUsage),
   /** Feature `session.state`: authoritative resolved state with reason and last confirmation timestamp. */
   resolvedState: Type.Optional(SessionResolvedState),
+  /** Feature `dispatches` (EX-9): parent session/native id for a harness-spawned subagent. */
+  parent: Type.Optional(Type.String()),
+  /** Feature `dispatches` (EX-9): `"subagent"` for a harness-spawned child session. */
+  sessionKind: Type.Optional(Type.Literal('subagent')),
+  /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
+  runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 

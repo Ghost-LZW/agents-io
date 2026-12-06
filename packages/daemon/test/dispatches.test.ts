@@ -5,12 +5,17 @@ import {
   DispatchRecord,
   DispatchedAnswer,
   DispatchedQuery,
+  ExecObservedChild,
+  PastSession,
+  PlacementObserved,
   RunStart,
   SessionCreateArgs,
+  SessionInfo,
   errors,
   type KernelContext,
   type ModuleManifest,
   type Origin,
+  type PlacementMachine,
 } from '@agents-io/protocol';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { FEATURES, ModuleRegistry } from '@agents-io/kernel';
@@ -496,5 +501,224 @@ describe('durable dispatch records (EX-9)', () => {
     expect(activeCli.code).toBe(0);
     const activeJson = JSON.parse(activeCli.out) as { dispatches: Array<{ target: { sessionKey: string } }> };
     expect(activeJson.dispatches.map((d) => d.target.sessionKey)).toEqual([created.sessionKey]);
+  });
+
+  it('harness-spawned subagents: omitted from sessions and sessions.past by default, returned on includeChildren, counted on parent runningChildren, unified in dispatched.list (kind=subagent), and refused standalone adoption #EX-9', async () => {
+    const parentNativeId = 'parent-agy-1001';
+    const childRunningId = 'child-agy-2001';
+    const childDoneId = 'child-agy-2002';
+    const adoptedParentKey = `observe:m_test/${parentNativeId}`;
+    const now = Date.now();
+
+    // Fake placement provider exposing a live observed parent with 1 running and 1 completed child.
+    let adoptCalls = 0;
+    const fakePlacementModule: ModuleManifest = {
+      id: 'fake-placement',
+      kind: 'feature',
+      setup: () => ({
+        placement: {
+          machines: (): PlacementMachine[] => [
+            {
+              name: 'box-demo',
+              self: false,
+              state: 'ready',
+              kinds: ['claude-code', 'agy'],
+              features: ['past'],
+              observed: [
+                {
+                  ref: 'd_parentref1',
+                  kind: 'agy',
+                  cwd: '~/demo',
+                  startedAt: now - 30_000,
+                  where: { mux: 'herdr', server: 'default', pane: 'p1' },
+                  hosting: 'terminal',
+                  nativeId: parentNativeId,
+                  state: 'running',
+                  input: 'none',
+                  bound: true,
+                  sessionKey: adoptedParentKey,
+                  runningChildren: 1,
+                  children: [
+                    { id: childRunningId, kind: 'subagent', parent: parentNativeId, state: 'running', role: 'Code Reviewer', startedAt: now - 5_000 },
+                    { id: childDoneId, kind: 'subagent', parent: parentNativeId, state: 'completed', role: 'Test Runner', startedAt: now - 10_000 },
+                  ],
+                },
+              ],
+            },
+          ],
+          query: async (_machine, op, args) => {
+            if (op === 'past.list') {
+              const inc = args.includeChildren === true;
+              const all = [
+                { nativeId: 'remote-parent-1', kind: 'codex', cwd: '~/demo', title: 'Remote parent', lastAt: now - 2_000 },
+                { nativeId: 'remote-sub-1', kind: 'codex', cwd: '~/demo', title: 'Remote subagent', lastAt: now - 1_000, parent: 'remote-parent-1', sessionKind: 'subagent' },
+              ];
+              return { sessions: inc ? all : all.filter((x) => !('sessionKind' in x)) };
+            }
+            return {};
+          },
+          adopt: async () => {
+            adoptCalls++;
+            return { ok: false, code: 'not_found', message: 'not found' };
+          },
+        },
+      }),
+    };
+
+    const registry = builtinModules.with([{ manifest: fakePlacementModule, origin: 'module' }]);
+    const w = await world({ moduleRegistry: registry });
+    const c = await w.client();
+
+    // Seed the adopted parent session + a hosted parent with an explicit dispatch + an open subagent item + a persisted subagent session.
+    w.gw.hub.append(adoptedParentKey, {
+      ts: now - 25_000,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      harness: 'observe',
+      generation: 1,
+      body: { t: 'session.placed', machine: 'box-demo', kind: 'agy', cwd: '~/demo' },
+    });
+
+    const hostedParent = await c.createSession({ agent: 'coder', title: 'Hosted Lead' });
+    const explicitChild = await c.createSession({ agent: 'coder', title: 'Explicit Worker', dispatchedBy: hostedParent.sessionKey });
+    // Emit an open subagent item on hostedParent
+    w.gw.hub.append(hostedParent.sessionKey, {
+      ts: now - 3_000,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      harness: 'claude-code',
+      generation: 1,
+      turnId: 't_lead_1',
+      body: { t: 'item.started', item: { itemId: 'sub_item_99', type: 'subagent', title: 'Explore codebase', status: 'running' } },
+    });
+
+    // Record a persisted subagent session (simulating legacy/tracked subagent row)
+    const persistedSubKey = 's:coder:persistedsub';
+    w.gw.hub.append(persistedSubKey, {
+      ts: now - 4_000,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      harness: 'claude-code',
+      generation: 1,
+      body: { t: 'session.placed', machine: 'local', kind: 'claude-code', cwd: '~/demo' },
+    });
+    w.gw.dispatches.record({
+      kind: 'subagent',
+      parent: hostedParent.sessionKey,
+      by: { sessionKey: hostedParent.sessionKey },
+      target: { sessionKey: persistedSubKey, label: 'Persisted Sub' },
+      waiter: { session: hostedParent.sessionKey },
+      createdAt: now - 4_000,
+    });
+
+    // 1. Protocol schemas validate PlacementObserved, ExecObservedChild, SessionInfo, PastSession, DispatchRecord
+    const machines = await c.machines();
+    const boxDemo = machines.find((m) => m.name === 'box-demo')!;
+    expect(boxDemo.observed).toHaveLength(1);
+    expect(errors(PlacementObserved, boxDemo.observed![0])).toEqual([]);
+    expect(errors(ExecObservedChild, boxDemo.observed![0]!.children![0])).toEqual([]);
+    expect(boxDemo.observed![0]!.runningChildren).toBe(1);
+
+    // 2. sessions() omits subagents by default and reports accurate runningChildren on parents
+    const defaultSessions = await c.sessions();
+    for (const sInfo of defaultSessions) expect(errors(SessionInfo, sInfo)).toEqual([]);
+    expect(defaultSessions.map((x) => x.sessionKey)).not.toContain(persistedSubKey);
+    expect(defaultSessions.map((x) => x.sessionKey)).not.toContain(childRunningId);
+    expect(defaultSessions.map((x) => x.sessionKey)).not.toContain('sub_item_99');
+
+    const obsParentInfo = defaultSessions.find((x) => x.sessionKey === adoptedParentKey)!;
+    expect(obsParentInfo.runningChildren).toBe(1);
+    const hostedParentInfo = defaultSessions.find((x) => x.sessionKey === hostedParent.sessionKey)!;
+    // 1 explicit active dispatch (explicitChild) + max(0 observed, 1 active item, 1 durable subagent) = 2
+    expect(hostedParentInfo.runningChildren).toBe(2);
+
+    // 3. sessions({ includeChildren: true }) includes persisted + live observed + open-item subagents with parent & sessionKind
+    const withChildren = await c.sessions({ includeChildren: true });
+    for (const sInfo of withChildren) expect(errors(SessionInfo, sInfo)).toEqual([]);
+    expect(withChildren.find((x) => x.sessionKey === persistedSubKey)).toMatchObject({ parent: hostedParent.sessionKey, sessionKind: 'subagent' });
+    expect(withChildren.find((x) => x.sessionKey === childRunningId)).toMatchObject({ parent: adoptedParentKey, sessionKind: 'subagent', state: 'running', live: true });
+    expect(withChildren.find((x) => x.sessionKey === childDoneId)).toMatchObject({ parent: adoptedParentKey, sessionKind: 'subagent', state: 'completed', live: false });
+    expect(withChildren.find((x) => x.sessionKey === 'sub_item_99')).toMatchObject({ parent: hostedParent.sessionKey, sessionKind: 'subagent', state: 'running', live: true });
+
+    // 4. sessions.past omits subagents by default (hosted + remote) and includes them on includeChildren: true
+    const pastDefault = await c.sessionsPast({ limit: 50 });
+    for (const ps of pastDefault.sessions) expect(errors(PastSession, ps)).toEqual([]);
+    expect(pastDefault.sessions.some((x) => x.hosted?.sessionKey === persistedSubKey)).toBe(false);
+    expect(pastDefault.sessions.some((x) => x.nativeId === 'remote-sub-1')).toBe(false);
+    expect(pastDefault.sessions.find((x) => x.hosted?.sessionKey === adoptedParentKey)?.runningChildren).toBe(1);
+
+    const pastInc = await c.sessionsPast({ limit: 50, includeChildren: true });
+    for (const ps of pastInc.sessions) expect(errors(PastSession, ps)).toEqual([]);
+    expect(pastInc.sessions.find((x) => x.hosted?.sessionKey === persistedSubKey)).toMatchObject({ parent: hostedParent.sessionKey, sessionKind: 'subagent' });
+    expect(pastInc.sessions.find((x) => x.nativeId === 'remote-sub-1')).toMatchObject({ parent: 'remote-parent-1', sessionKind: 'subagent' });
+
+    // 5. dispatched.list unifies explicit dispatches + live observed subagents + open subagent items
+    const allDispatched = await c.dispatched({});
+    expect(errors(DispatchedAnswer, allDispatched)).toEqual([]);
+    expect(allDispatched.dispatches.find((d) => d.target.sessionKey === explicitChild.sessionKey)).toMatchObject({
+      kind: 'session',
+      by: { sessionKey: hostedParent.sessionKey },
+      state: 'active',
+      orphaned: false,
+    });
+    expect(allDispatched.dispatches.find((d) => d.target.sessionKey === childRunningId)).toMatchObject({
+      kind: 'subagent',
+      parent: adoptedParentKey,
+      by: { sessionKey: adoptedParentKey },
+      target: { sessionKey: childRunningId, label: 'Code Reviewer' },
+      waiter: { session: adoptedParentKey },
+      state: 'active',
+      orphaned: false,
+    });
+    expect(allDispatched.dispatches.find((d) => d.target.sessionKey === childDoneId)).toMatchObject({
+      kind: 'subagent',
+      parent: adoptedParentKey,
+      state: 'completed',
+      orphaned: false,
+      outcome: { status: 'completed' },
+    });
+    expect(allDispatched.dispatches.find((d) => d.target.sessionKey === 'sub_item_99')).toMatchObject({
+      kind: 'subagent',
+      parent: hostedParent.sessionKey,
+      target: { sessionKey: 'sub_item_99', label: 'Explore codebase' },
+      state: 'active',
+      orphaned: false,
+    });
+
+    // Query by parent nativeId OR parent sessionKey, and by active / of / orphaned filters
+    const byNative = await c.dispatched({ by: parentNativeId, active: true });
+    expect(byNative.dispatches.map((d) => d.target.sessionKey)).toEqual([childRunningId]);
+    const ofChild = await c.dispatched({ of: childRunningId });
+    expect(ofChild.dispatches).toHaveLength(1);
+    expect(ofChild.dispatches[0]!.parent).toBe(adoptedParentKey);
+    // Live subagent waited on by parent harness is NOT orphaned
+    expect((await c.dispatched({ orphaned: true })).dispatches.some((d) => d.target.sessionKey === childRunningId)).toBe(false);
+
+    // 6. Refusal of standalone adoption for subagent child (never reaches provider.adopt)
+    await expect(c.adoptSession({ machine: 'box-demo', nativeId: childRunningId })).rejects.toMatchObject({
+      code: 'refused',
+      detail: { reason: 'subagent', parent: parentNativeId },
+    });
+    expect(adoptCalls).toBe(0);
+
+    // 7. CLI aio sessions (--include-children) and aio dispatched table render cleanly
+    const sArgs = ['--socket', w.config.socketPath];
+    const cliSessDefault = await cli(['sessions', ...sArgs]);
+    expect(cliSessDefault.code).toBe(0);
+    expect(cliSessDefault.out).toContain('children 1');
+    expect(cliSessDefault.out).not.toContain(childRunningId);
+
+    const cliSessInc = await cli(['sessions', ...sArgs, '--include-children']);
+    expect(cliSessInc.code).toBe(0);
+    expect(cliSessInc.out).toContain(childRunningId);
+    expect(cliSessInc.out).toContain(`subagent of ${adoptedParentKey}`);
+
+    const cliDisp = await cli(['dispatched', ...sArgs, '--by', adoptedParentKey]);
+    expect(cliDisp.code).toBe(0);
+    expect(cliDisp.out).toContain('subagent');
+    expect(cliDisp.out).toContain(childRunningId);
   });
 });

@@ -159,7 +159,7 @@ local ends (as the local principal)
                                                                        --new-context: a model of another harness, in a new conversation;
                                                                        65 refused (its code first: model_unknown, model_other_harness,
                                                                        effort_unknown, unsupported, …), 69 no daemon or an older one)
-  aio sessions  [--archived | --all] [--json]                         (one line each: what it can do (can steer,stop,queue | read only),
+  aio sessions  [--archived | --all] [--include-children] [--json]   (one line each: what it can do (can steer,stop,queue | read only),
                                                                        then attention, what is pending now; --json: SessionInfo[] as is;
                                                                        archived ones are left out: --archived lists only them, --all every one)
   aio archive   <session key>… [--keep-open] [--force] [--dry-run]    (put sessions away: out of aio sessions and a display's list, never deleted;
@@ -183,7 +183,7 @@ local ends (as the local principal)
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
                                                                        unsupported, …), 69 away or too old, 70 close_failed, 77 not allowed)
-  aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--archived] [--limit n] [--before <cursor>] [--json]
+  aio sessions  --past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] [--archived] [--include-children] [--limit n] [--before <cursor>] [--json]
                                                                       (earlier sessions, newest first: the ones this daemon ran and the
                                                                        harnesses' own on this machine, with titles and times; --under: the
                                                                        directory's subdirectories too; the last line says how to page on;
@@ -462,6 +462,7 @@ export function parseCli(argv: string[]): CliArgs {
         pane: { type: 'boolean' },
         past: { type: 'boolean' },
         archived: { type: 'boolean' },
+        'include-children': { type: 'boolean' },
         native: { type: 'boolean' },
         'keep-open': { type: 'boolean' },
         force: { type: 'boolean' },
@@ -1270,7 +1271,8 @@ async function sessions(a: CliArgs): Promise<number> {
     client.close();
     return 69;
   }
-  const list = await client.sessions(archived ? { archived } : {});
+  const includeChildren = a.values['include-children'] === true;
+  const list = await client.sessions({ ...(archived ? { archived } : {}), ...(includeChildren ? { includeChildren: true } : {}) });
   client.close();
   if (a.values.json) {
     console.log(JSON.stringify(list, null, 2));
@@ -1822,6 +1824,8 @@ async function pastSessions(a: CliArgs): Promise<number> {
     ...(limit !== undefined ? { limit } : {}),
     // Feature `session.archive`: --archived lists only the hosted sessions put away (else every one, an archived one marked).
     ...(a.values.archived ? { archived: 'only' as const } : {}),
+    // Feature `dispatches` (EX-9): include harness-spawned subagents only on request.
+    ...(a.values['include-children'] === true ? { includeChildren: true } : {}),
     // Feature `session.rename`: this client handles `titleSource: "explicit"`.
     declares: ['session.rename'],
   };
@@ -1845,7 +1849,7 @@ async function pastSessions(a: CliArgs): Promise<number> {
     for (const l of pastLines(r)) console.log(l);
     if (r.next) {
       const arg = (x: string) => (/^[\w@%+=:,./~-]+$/.test(x) ? x : `'${x.replace(/'/g, `'\\''`)}'`);
-      const again = ['sessions', '--past', ...(on !== undefined ? ['--on', on] : []), ...(cwd !== undefined ? ['--cwd', cwd] : []), ...(a.values.under ? ['--under'] : []), ...(q.agent !== undefined ? ['--agent', q.agent] : []), ...(q.kind !== undefined ? ['--kind', q.kind] : []), ...(a.values.archived ? ['--archived'] : []), ...(limit !== undefined ? ['--limit', String(limit)] : [])];
+      const again = ['sessions', '--past', ...(on !== undefined ? ['--on', on] : []), ...(cwd !== undefined ? ['--cwd', cwd] : []), ...(a.values.under ? ['--under'] : []), ...(q.agent !== undefined ? ['--agent', q.agent] : []), ...(q.kind !== undefined ? ['--kind', q.kind] : []), ...(a.values.archived ? ['--archived'] : []), ...(a.values['include-children'] ? ['--include-children'] : []), ...(limit !== undefined ? ['--limit', String(limit)] : [])];
       console.log(`  (more: aio ${again.map(arg).join(' ')} --before ${r.next})`);
     }
     return 0;
@@ -1862,7 +1866,14 @@ async function pastSessions(a: CliArgs): Promise<number> {
  */
 export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): string[] {
   if (!r.sessions.length) return [];
-  const rows = r.sessions.map((e, i) => [String(i + 1), pastWhen(e.lastAt, now), e.hosted?.agent ?? '–', e.kind ?? '–', `${e.machine}:${e.cwd ?? '?'}`, e.title ?? '–', pastState(e)]);
+  const stateCell = (e: SessionsPastAnswer['sessions'][number]): string => {
+    const base = pastState(e);
+    const extra: string[] = [];
+    if (e.sessionKind === 'subagent') extra.push(e.parent ? `subagent of ${e.parent}` : 'subagent');
+    if (e.runningChildren !== undefined && e.runningChildren > 0) extra.push(`${e.runningChildren} running`);
+    return extra.length ? `${base} (${extra.join(', ')})` : base;
+  };
+  const rows = r.sessions.map((e, i) => [String(i + 1), pastWhen(e.lastAt, now), e.hosted?.agent ?? '–', e.kind ?? '–', `${e.machine}:${e.cwd ?? '?'}`, e.title ?? '–', stateCell(e)]);
   const head = ['#', 'when', 'agent', 'kind', 'where', 'title', 'state'];
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((x) => x[c]!.length)));
   const line = (cells: string[]) => `  ${cells.map((x, c) => (c === cells.length - 1 ? x : c === 0 ? x.padStart(widths[c]!) : x.padEnd(widths[c]!))).join('  ')}`;
@@ -1876,7 +1887,7 @@ export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): stri
  * attention (feature `attention`) and `archived` for one put away (feature `session.archive`).
  */
 export function sessionLine(s: SessionInfo): string {
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.sessionKind === 'subagent' ? `\tsubagent${s.parent ? ` of ${s.parent}` : ''}` : ''}${s.runningChildren !== undefined && s.runningChildren > 0 ? `\tchildren ${s.runningChildren}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
 }
 
 /**
@@ -2462,7 +2473,7 @@ function formatDispatchesTable(rows: DispatchRecord[]): string[] {
     d.id,
     d.kind,
     d.state,
-    d.by.sessionKey ?? d.by.principal ?? '-',
+    d.by.sessionKey ?? d.parent ?? d.by.principal ?? '-',
     d.target.sessionKey,
     formatDispatchWaiter(d.waiter),
     d.outcome

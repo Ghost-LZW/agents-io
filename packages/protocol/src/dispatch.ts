@@ -10,6 +10,7 @@ export const DispatchKind = Type.Union([
   Type.Literal('run'),
   Type.Literal('session'),
   Type.Literal('request'),
+  Type.Literal('subagent'),
 ]);
 export type DispatchKind = Static<typeof DispatchKind>;
 
@@ -39,6 +40,8 @@ export type DispatchOutcome = Static<typeof DispatchOutcome>;
 export const DispatchRecord = Type.Object({
   id: Type.String(),
   kind: DispatchKind,
+  /** Parent session/native id for harness-spawned subagents (equals `by.sessionKey` when set). */
+  parent: Type.Optional(Type.String()),
   by: Type.Object({
     sessionKey: Type.Optional(Type.String()),
     principal: Type.Optional(Type.String()),

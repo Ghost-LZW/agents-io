@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import type { ChatAvailability, KernelContext, ModuleCliArgs, SessionAdoptAnswer, SessionAdoptArgs } from '@agents-io/protocol';
 import { EnrollError } from './enroll.js';
-import { observeSessionKey, type ExecutorHost, type ObservedView } from './host.js';
+import { isObservedSubagent, observeSessionKey, type ExecutorHost, type ObservedView } from './host.js';
 import { RemoteHarness } from './session.js';
 
 /*
@@ -141,6 +141,19 @@ export async function adoptObservedSession(
     return { ok: false, code: 'invalid', message: 'session.adopt needs ref, pane, or nativeId' };
   }
   const list = host.observedLists(args.machine);
+  // Defense-in-depth (EX-9): explicitly refuse adopting a harness-spawned subagent as a standalone session.
+  for (const parent of list) {
+    for (const child of parent.children ?? []) {
+      if ((hasNative && child.id === args.nativeId) || (hasRef && child.id === args.ref)) {
+        return {
+          ok: false,
+          code: 'refused',
+          message: `${child.id} is a subagent of ${child.parent}, not a standalone terminal agent`,
+          detail: { reason: 'subagent', parent: child.parent },
+        };
+      }
+    }
+  }
   const hits = list.filter((e) => {
     if (hasRef && e.ref !== args.ref && e.nativeId !== args.ref) return false;
     if (hasPane && !paneMatches(e, args.pane!)) return false;
@@ -158,6 +171,14 @@ export async function adoptObservedSession(
   const e = hits[0];
   if (!e) {
     return { ok: false, code: 'not_found', message: 'no matching terminal agent is listed now' };
+  }
+  if (isObservedSubagent(e)) {
+    return {
+      ok: false,
+      code: 'refused',
+      message: `${e.ref} is a subagent, not a standalone terminal agent`,
+      detail: { reason: 'subagent' },
+    };
   }
   if (!e.machineLive) {
     return { ok: false, code: 'away', message: `machine ${e.machine} is away; its list is from ${new Date(e.at).toISOString()}`, detail: { machine: e.machine, reason: 'machine_away' } };

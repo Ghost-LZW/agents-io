@@ -37,8 +37,15 @@
               {
                 "const": "request",
                 "type": "string"
+              },
+              {
+                "const": "subagent",
+                "type": "string"
               }
             ]
+          },
+          "parent": {
+            "type": "string"
           },
           "by": {
             "type": "object",

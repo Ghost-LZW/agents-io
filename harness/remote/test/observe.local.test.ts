@@ -3,7 +3,7 @@ import type { ExecEv, ExecObserved, HarnessEvent, KernelContext } from '@agents-
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey } from '../src/host.js';
 import { adoptObservedSession, chatAvailabilityOf, observeCommand, renderObserved } from '../src/observe.js';
-import { executorsModule } from '../src/feature.js';
+import { executorsModule, placementMachines } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
 /*
@@ -255,5 +255,76 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(h.host.observedLists()[0]?.session).toBe(observeSessionKey(machineId, A));
     expect(h.host.observedLists()[0]?.adoptError).toBeUndefined();
     expect(chatAvailabilityOf(h.host.observedLists()[0]!)).toEqual({ status: 'adopted' });
+  });
+
+  it('defense-in-depth: filters subagent entries from observed lists, forwards parent runningChildren + OV-8 children, and refuses standalone adoption of a subagent #EX-9', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    const parentId = 'parent-conv-1';
+    const childId = 'child-conv-1';
+    const parentEntry: ExecObserved = {
+      ref: 'd_parent1111',
+      harness: 'observe-agy',
+      kind: 'agy',
+      nativeId: parentId,
+      bound: true,
+      live: true,
+      startedAt: 1_796_000_000_000,
+      cwd: '~/demo',
+      where: { mux: 'herdr', server: 'default', pane: 'p1' },
+      state: 'running',
+      input: 'none',
+      runningChildren: 1,
+      children: [{ id: childId, kind: 'subagent', parent: parentId, state: 'running', role: 'Reviewer', startedAt: 1_796_000_005_000 }],
+    };
+    const rogueSubagentEntry = {
+      ref: 'd_child22222',
+      harness: 'observe-agy',
+      kind: 'agy',
+      nativeId: childId,
+      bound: true,
+      live: true,
+      startedAt: 1_796_000_005_000,
+      cwd: '~/demo',
+      where: { mux: 'none' },
+      state: 'running',
+      input: 'none',
+      sessionKind: 'subagent',
+      parent: parentId,
+    } as unknown as ExecObserved;
+    link.connect(hello({ observed: [parentEntry, rogueSubagentEntry], observedRev: 1 }));
+
+    // Rogue standalone subagent entry is stripped; parent entry keeps runningChildren + children.
+    const listed = h.host.observedLists('box-a');
+    expect(listed.map((e) => e.ref)).toEqual(['d_parent1111']);
+    const pm = placementMachines(h.host).find((m) => m.name === 'box-a')!;
+    expect(pm.observed).toHaveLength(1);
+    expect(pm.observed![0]!.runningChildren).toBe(1);
+    expect(pm.observed![0]!.children).toEqual([
+      { id: childId, kind: 'subagent', parent: parentId, state: 'running', role: 'Reviewer', startedAt: 1_796_000_005_000 },
+    ]);
+
+    // Explicitly adopting the subagent by nativeId or ref is refused.
+    let opened = 0;
+    const kernel = {
+      lanes: {
+        has: () => false,
+        open: async () => {
+          opened++;
+        },
+      },
+      head: () => 0,
+      events: () => [],
+      stopping: () => false,
+    } as unknown as KernelContext;
+    const r = await adoptObservedSession(kernel, h.host, { machine: 'box-a', nativeId: childId, waitForBound: false });
+    expect(r).toEqual({
+      ok: false,
+      code: 'refused',
+      message: `${childId} is a subagent of ${parentId}, not a standalone terminal agent`,
+      detail: { reason: 'subagent', parent: parentId },
+    });
+    expect(opened).toBe(0);
   });
 });

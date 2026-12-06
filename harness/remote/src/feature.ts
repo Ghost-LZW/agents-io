@@ -11,6 +11,7 @@ import {
   PROTOCOL_VERSION,
   type AdminContext,
   type AdminRoute,
+  type ExecObservedChild,
   type ExecPaneTab,
   type ExecQueryOp,
   type KernelContext,
@@ -26,7 +27,7 @@ import {
   type ReplyRoute,
 } from '@agents-io/protocol';
 import { EnrollError, type MachineView, type WaitingJoin } from './enroll.js';
-import { EXECUTORS_MODULE_ID, ExecutorHost, type ObservedView } from './host.js';
+import { EXECUTORS_MODULE_ID, ExecutorHost, isObservedSubagent, type ObservedView } from './host.js';
 import { ExecutorListener, type ListenerOptions } from './listener.js';
 import { OBSERVE_AGENT, adoptObservedSession, chatAvailabilityOf, observeAdapter, observeCli, observeCommand, reopenAdopted, type ObserveCommand } from './observe.js';
 import { LocalChild, type LocalChildConfig, type LocalChildOptions } from './local.js';
@@ -423,6 +424,7 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         const mode = cfg.observeAdopt.perMachine[machineName] ?? cfg.observeAdopt.default;
         if (mode === 'ask' || kernel.stopping()) return;
         for (const e of list) {
+          if (isObservedSubagent(e)) continue;
           if (!e.bound || !e.nativeId || !e.machineLive || e.session !== undefined) continue;
           if (mode === 'mux' && e.where.mux === 'none') continue;
           if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
@@ -807,6 +809,51 @@ function observedEntry(e: ObservedView): PlacementObserved {
     ...(e.note !== undefined ? { note: e.note } : e.session === undefined && e.adoptError ? { note: `not followed: ${e.adoptError.message}` } : {}),
     ...(typeof (e as { version?: unknown }).version === 'string' ? { version: (e as { version: string }).version } : {}),
     ...(typeof (e as { client?: unknown }).client === 'string' ? { client: (e as { client: string }).client } : {}),
+    ...observedChildrenMeta(e),
+  };
+}
+
+const VALID_CHILD_STATES = new Set<ExecObservedChild['state']>(['running', 'completed', 'failed', 'ended']);
+
+/** Sanitize OV-8 subagent child metadata on an observed parent entry (never forwarding prompts/content). */
+function observedChildrenMeta(e: ObservedView): Pick<PlacementObserved, 'runningChildren' | 'children'> {
+  const rawChildren = Array.isArray(e.children) ? e.children : undefined;
+  const children: ExecObservedChild[] | undefined = rawChildren
+    ? rawChildren
+        .filter((c): c is ExecObservedChild => {
+          if (!c || typeof c !== 'object') return false;
+          const r = c as Record<string, unknown>;
+          return (
+            typeof r.id === 'string' &&
+            r.id.length > 0 &&
+            r.id.length <= 256 &&
+            r.kind === 'subagent' &&
+            typeof r.parent === 'string' &&
+            r.parent.length > 0 &&
+            r.parent.length <= 256 &&
+            typeof r.state === 'string' &&
+            VALID_CHILD_STATES.has(r.state as ExecObservedChild['state'])
+          );
+        })
+        .slice(0, 64)
+        .map((c) => ({
+          id: c.id,
+          kind: 'subagent' as const,
+          parent: c.parent,
+          state: c.state,
+          ...(typeof c.role === 'string' && c.role.trim() ? { role: c.role.trim().slice(0, 128) } : {}),
+          ...(typeof c.startedAt === 'number' && Number.isFinite(c.startedAt) && c.startedAt >= 0 ? { startedAt: Math.floor(c.startedAt) } : {}),
+        }))
+    : undefined;
+  const rc =
+    typeof e.runningChildren === 'number' && Number.isInteger(e.runningChildren) && e.runningChildren >= 0
+      ? e.runningChildren
+      : children !== undefined
+        ? children.filter((c) => c.state === 'running').length
+        : undefined;
+  return {
+    ...(rc !== undefined ? { runningChildren: rc } : {}),
+    ...(children !== undefined && children.length > 0 ? { children } : {}),
   };
 }
 

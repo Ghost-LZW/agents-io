@@ -25,6 +25,8 @@ export type SettledDispatchState = 'completed' | 'failed' | 'cancelled' | 'timeo
 export interface RecordDispatchInput {
   id?: string;
   kind: DispatchKind;
+  /** Parent session/native id for harness-spawned subagents (defaults to `by.sessionKey` when `kind === 'subagent'`). */
+  parent?: string;
   by: {
     sessionKey?: string;
     principal?: string;
@@ -42,6 +44,7 @@ export interface RecordDispatchInput {
 interface DispatchRow {
   id: string;
   kind: DispatchKind;
+  parent: string | null;
   by_session: string | null;
   by_principal: string | null;
   target_session: string;
@@ -116,6 +119,7 @@ export class DispatchStore {
       CREATE TABLE IF NOT EXISTS dispatches (
         id TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
+        parent TEXT,
         by_session TEXT,
         by_principal TEXT,
         target_session TEXT NOT NULL,
@@ -132,10 +136,12 @@ export class DispatchStore {
       CREATE INDEX IF NOT EXISTS dispatches_target ON dispatches (target_session, created_at);
       CREATE INDEX IF NOT EXISTS dispatches_wait ON dispatches (wait_id);
     `);
+    const cols = (this.db.prepare('PRAGMA table_info(dispatches)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes('parent')) this.db.exec('ALTER TABLE dispatches ADD COLUMN parent TEXT');
     this.q = {
       insert: this.db.prepare(
-        `INSERT INTO dispatches (id, kind, by_session, by_principal, target_session, run_id, label, wait_id, waiter_json, state, outcome_json, created_at, ended_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+        `INSERT INTO dispatches (id, kind, parent, by_session, by_principal, target_session, run_id, label, wait_id, waiter_json, state, outcome_json, created_at, ended_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
       ),
       get: this.db.prepare('SELECT * FROM dispatches WHERE id = ?'),
       settle: this.db.prepare(
@@ -175,6 +181,7 @@ export class DispatchStore {
   record(input: RecordDispatchInput): DispatchRecord {
     const id = input.id ?? `dp_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const bySession = cleanOptional(input.by.sessionKey);
+    const parent = cleanOptional(input.parent) ?? (input.kind === 'subagent' ? bySession : undefined);
     const byPrincipal = cleanOptional(input.by.principal);
     const runId = cleanOptional(input.target.runId);
     const label = cleanLabel(input.target.label);
@@ -185,6 +192,7 @@ export class DispatchStore {
     this.q.insert.run(
       id,
       input.kind,
+      parent ?? null,
       bySession ?? null,
       byPrincipal ?? null,
       input.target.sessionKey,
@@ -198,6 +206,7 @@ export class DispatchStore {
     return {
       id,
       kind: input.kind,
+      ...(parent !== undefined ? { parent } : {}),
       by: {
         ...(bySession !== undefined ? { sessionKey: bySession } : {}),
         ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
@@ -299,8 +308,8 @@ export class DispatchStore {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (query.by !== undefined) {
-      clauses.push('(by_session = ? OR by_principal = ?)');
-      params.push(query.by, query.by);
+      clauses.push('(by_session = ? OR by_principal = ? OR parent = ?)');
+      params.push(query.by, query.by, query.by);
     }
     if (query.of !== undefined) {
       clauses.push('target_session = ?');
@@ -322,6 +331,34 @@ export class DispatchStore {
       if (visible && !visible(rec)) continue;
       out.push(rec);
       if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** Map of `target_session -> parent` for durable `kind = 'subagent'` dispatch rows. */
+  subagentParents(): Map<string, string> {
+    const rows = this.db
+      .prepare("SELECT target_session, COALESCE(parent, by_session) AS parent FROM dispatches WHERE kind = 'subagent' ORDER BY created_at DESC, rowid DESC")
+      .all() as Array<{ target_session: string; parent: string | null }>;
+    const out = new Map<string, string>();
+    for (const r of rows) {
+      if (r.parent && !out.has(r.target_session)) out.set(r.target_session, r.parent);
+    }
+    return out;
+  }
+
+  /** Count active/orphaned dispatches per parent session (split into explicit dispatches vs harness subagents). */
+  activeCountsByParent(): Map<string, { explicit: number; subagent: number }> {
+    const rows = this.db
+      .prepare("SELECT kind, COALESCE(parent, by_session) AS parent FROM dispatches WHERE state IN ('active', 'orphaned')")
+      .all() as Array<{ kind: DispatchKind; parent: string | null }>;
+    const out = new Map<string, { explicit: number; subagent: number }>();
+    for (const r of rows) {
+      if (!r.parent) continue;
+      const cur = out.get(r.parent) ?? { explicit: 0, subagent: 0 };
+      if (r.kind === 'subagent') cur.subagent++;
+      else cur.explicit++;
+      out.set(r.parent, cur);
     }
     return out;
   }
@@ -375,9 +412,12 @@ function toRecord(
     }
   }
 
+  const parent = row.parent ?? (row.kind === 'subagent' ? (row.by_session ?? undefined) : undefined);
+
   return {
     id: row.id,
     kind: row.kind,
+    ...(parent !== undefined ? { parent } : {}),
     by: {
       ...(row.by_session !== null ? { sessionKey: row.by_session } : {}),
       ...(row.by_principal !== null ? { principal: row.by_principal } : {}),

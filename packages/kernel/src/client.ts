@@ -490,11 +490,15 @@ export class LocalClient {
 
   /**
    * The daemon's sessions. `archived` (feature `session.archive`): left out, the daemon's default
-   * (`exclude`: not the archived ones); `include` for every one, `only` for those. A daemon without
-   * the feature lists all whatever is asked.
+   * (`exclude`: not the archived ones); `include` for every one, `only` for those. `includeChildren`
+   * (feature `dispatches`, EX-9): default false omits harness-spawned subagents.
    */
-  async sessions(q: { archived?: ArchivedFilter } = {}): Promise<SessionInfo[]> {
-    const r = await this.request({ type: 'sessions', ...(q.archived !== undefined ? { archived: q.archived } : {}) });
+  async sessions(q: { archived?: ArchivedFilter; includeChildren?: boolean } = {}): Promise<SessionInfo[]> {
+    const r = await this.request({
+      type: 'sessions',
+      ...(q.archived !== undefined ? { archived: q.archived } : {}),
+      ...(q.includeChildren === true ? { includeChildren: true } : {}),
+    });
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
     return r.value as SessionInfo[];
   }

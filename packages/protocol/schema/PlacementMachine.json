@@ -254,6 +254,67 @@
           },
           "client": {
             "type": "string"
+          },
+          "runningChildren": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "id",
+                "kind",
+                "parent",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "subagent",
+                  "type": "string"
+                },
+                "parent": {
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "state": {
+                  "anyOf": [
+                    {
+                      "const": "running",
+                      "type": "string"
+                    },
+                    {
+                      "const": "completed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "ended",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "role": {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                "startedAt": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       }
