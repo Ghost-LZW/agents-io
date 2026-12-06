@@ -1894,6 +1894,13 @@
 - **测试**：标签 `#SI-7`；`packages/daemon/test/sessions-where.test.ts`（lane 拿着 harness 时为真、lane 关掉以后为假（`aio sessions` 的那一列也说），机器 away 时整个字段不给；收进来的终端 agent：清单里有就在跑（`idle` 也算）、从清单里消失以后为假、机器不发清单时不给；算它不问那台机器；exited observed sessions across `claude-code`, `codex`, `agy` report `placement.running: false`, `state: 'ended'`, `endedAt`, `live: false`, and remain in `sessions.past`）；`packages/daemon/test/session-pane.test.ts`（窗格里的 agent 自己退出以后为假）。
 - **状态**：部分覆盖（第 1 增量）。远端绑定的状态来自宿主这边的 lane；执行端自己说进程还在不在（以后的增量）时按这条收紧。
 
+### SI-8 Context fullness reports latest-message occupancy only and never guesses a window limit
+
+- **承诺**：`ContextUsage { used, limit?, updatedAt? }` on `usage.context`, `SessionInfo.context`, and `SessionInfoAnswer.context` (feature `session.context`) reports only the latest single model call's context window occupancy (never a turn-level or session-level cumulative token sum). `limit` is included only when explicitly reported by the harness, transcript (`context_window` / `model_context_window`), or an explicit `[1m]` model suffix (e.g., Claude Code SDK `modelUsage[model].contextWindow`, Codex `modelContextWindow` / `model_context_window`, `agy` step/usage `context_window`), and is omitted whenever unavailable, never guessed from model names. Folded in `SessionIndex` (`context_json` / `context_seq`), preserved across restarts and trims, and never injected into agent context (SI-6). Alongside it, feature `session.state` supplies one daemon-resolved `resolvedState { phase, reason, confirmedAt? }` on `SessionInfo` and `SessionInfoAnswer`, and `SessionCounts` tracks `compactions` and `outputTokens`.
+- **实现**：`packages/protocol/src/events.ts`（`ContextUsage`、`usage.context`）；`packages/protocol/src/client.ts`（`SessionInfo.context`、`SessionInfoAnswer.context`）；`harness/claude-code/src/session.ts`、`harness/codex/src/session.ts`；`packages/executor/src/observe/parse-claude.ts`、`parse-codex.ts`、`parse-agy.ts`；`harness/remote/src/filter.ts`；`packages/kernel/src/session-index.ts`（`foldContext`）；`packages/kernel/src/gateway.ts`；`packages/kernel/src/placement.ts`（`formatContextUsage`）；`packages/daemon/src/cli.ts`（`formatInfoLines`）。
+- **测试**：标签 `#SI-8`；`packages/daemon/test/session-context.test.ts`；`packages/executor/test/observe/parse-claude.local.test.ts`、`parse-codex.local.test.ts`、`parse-agy.local.test.ts`；`harness/remote/test/filter.local.test.ts`。
+- **状态**：已覆盖。
+
 ---
 
 ## 15. 缺口

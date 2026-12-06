@@ -456,6 +456,8 @@ interface AgyTurn {
   completedGeneric: Set<number>;
   /** Per-step usage (`stepIdx` → token counts), summed at turn completion. */
   usageByStep: Map<number, Record<string, number>>;
+  /** Latest step's single-call context occupancy paired atomically with that step's reported window (never carried across steps or guessed) and timestamp. */
+  lastContext?: { used: number; limit?: number; updatedAt: number };
 }
 
 export class AgyTranscriptParser {
@@ -823,11 +825,38 @@ export class AgyTranscriptParser {
 
   private recordUsage(turn: AgyTurn, stepIdx: number, v: Line): void {
     const src = (v.usage && typeof v.usage === 'object' ? (v.usage as Line) : v) as Line;
+    const pickNum = (...keys: string[]): number | undefined => {
+      for (const k of keys) {
+        const val = src[k] ?? v[k];
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+      }
+      return undefined;
+    };
     const u: Record<string, number> = {};
-    for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const) {
-      if (typeof src[k] === 'number' && Number.isFinite(src[k])) u[k] = src[k];
+    const input = pickNum('input_tokens');
+    const output = pickNum('output_tokens');
+    const cacheRead = pickNum('cache_read_tokens', 'cache_read_input_tokens');
+    const cacheWrite = pickNum('cache_write_tokens', 'cache_creation_input_tokens');
+    const cacheWrite1h = pickNum('cache_write_1h_tokens');
+    if (input !== undefined) u.input_tokens = input;
+    if (output !== undefined) u.output_tokens = output;
+    if (cacheRead !== undefined) u.cache_read_tokens = cacheRead;
+    if (cacheWrite !== undefined) u.cache_write_tokens = cacheWrite;
+    if (cacheWrite1h !== undefined) u.cache_write_1h_tokens = cacheWrite1h;
+    const win = pickNum('context_window', 'model_context_window');
+    const stepLimit = win !== undefined && win >= 1 ? Math.round(win) : undefined;
+    if (Object.keys(u).length) {
+      turn.usageByStep.set(stepIdx, u);
+      let found = false;
+      let total = 0;
+      for (const val of [input, cacheRead, cacheWrite, cacheWrite1h]) {
+        if (val !== undefined) {
+          total += val;
+          found = true;
+        }
+      }
+      if (found) turn.lastContext = { used: Math.round(total), ...(stepLimit !== undefined ? { limit: stepLimit } : {}), updatedAt: this.ts };
     }
-    if (Object.keys(u).length) turn.usageByStep.set(stepIdx, u);
   }
 
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }): void {
@@ -842,7 +871,8 @@ export class AgyTranscriptParser {
       t.finalEmitted = true;
     }
     const usage = sumUsage(t.usageByStep);
-    if (usage) this.emit({ t: 'usage', usage });
+    const context = t.lastContext;
+    if (usage || context) this.emit({ t: 'usage', usage: usage ?? {}, ...(context ? { context } : {}) });
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}) });
     this.turn = undefined;
   }

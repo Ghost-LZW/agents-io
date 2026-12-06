@@ -25,6 +25,7 @@ import {
   pastWhen,
   placementColumn,
   tabPlaceText,
+  formatContextUsage,
   consoleUrlPath,
   harnessModuleCommands,
   readConfigFile,
@@ -1376,9 +1377,25 @@ export function formatInfoLines(r: SessionInfoAnswer): string[] {
     if (r.now.permissionMode !== undefined) diffs.push(`permissions ${r.now.permissionMode}`);
     if (diffs.length) lines.push(`now        ${diffs.join(' · ')}`);
   }
+  if (r.resolvedState) {
+    lines.push(`state      ${r.resolvedState.phase} (${r.resolvedState.reason})`);
+  }
+  if (r.context) {
+    lines.push(`context    ${formatContextUsage(r.context)}`);
+  }
+  if (r.transcriptPath) {
+    lines.push(`transcript ${r.transcriptPath}`);
+  }
+  if (r.resumeCommand) {
+    lines.push(`resume     ${r.resumeCommand}`);
+  }
   if (r.counts !== 'unknown') {
+    const extras = [
+      ...(r.counts.compactions !== undefined && r.counts.compactions > 0 ? [`${r.counts.compactions} compactions`] : []),
+      ...(r.counts.outputTokens !== undefined && r.counts.outputTokens > 0 ? [`${r.counts.outputTokens} output tokens`] : []),
+    ];
     lines.push(
-      `counts     ${r.counts.messages} messages · ${r.counts.turns} turns · ${r.counts.steps} steps · ${r.counts.requests} requests · ${r.counts.subagents} subagents`,
+      `counts     ${r.counts.messages} messages · ${r.counts.turns} turns · ${r.counts.steps} steps · ${r.counts.requests} requests · ${r.counts.subagents} subagents${extras.length ? ` · ${extras.join(' · ')}` : ''}`,
     );
   } else {
     lines.push(`counts     unknown`);

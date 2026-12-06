@@ -1,5 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { routeKey, type BodyOf, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent } from '@agents-io/protocol';
+import { routeKey, type BodyOf, type ContextUsage, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -85,6 +85,8 @@ export interface IndexRow {
   start?: IndexedStart;
   permissionMode?: string;
   counts?: SessionCounts;
+  /** Feature `session.context`: latest single-message context window occupancy from `usage.context`. */
+  context?: ContextUsage;
   /** The last durable seq folded in. */
   seq: number;
   /** `session.placed` was written (or the row was built from a log that had run): none is written again. */
@@ -131,6 +133,9 @@ const INFO_COLUMNS = ['origin_json TEXT', 'start_json TEXT', 'perm_mode TEXT', '
 /** Columns added for session end tracking (`ended_at` from `notice { code: 'session_ended' }`, cleared on `session.bound`, and catch-up seq). */
 const ENDED_COLUMNS = ['ended_at INTEGER', 'ended_seq INTEGER'] as const;
 
+/** Columns added for `session.context` and extended counts (`compactions`, `outputTokens`, cumulative output watermark, dedup compaction id, catch-up seqs). */
+const CONTEXT_COLUMNS = ['context_json TEXT', 'context_seq INTEGER', 'counts_ext_seq INTEGER', 'output_cum INTEGER', 'last_compaction_id TEXT'] as const;
+
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
   lastAt: number;
@@ -142,13 +147,54 @@ const FIRST_LINE_MAX = 80;
 type Raw = Record<string, string | number | null>;
 
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
-const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json']] as const;
+const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json'], ['context_json']] as const;
 
 /** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself). */
 const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
 
+/** Fold output token counts from a durable `usage` payload into `counts.outputTokens`, keeping cumulative snapshots separate from per-turn deltas. */
+function applyOutputTokens(counts: SessionCounts, raw: unknown, prevCum: number): { changed: boolean; nextCum: number } {
+  if (!raw || typeof raw !== 'object') return { changed: false, nextCum: prevCum };
+  const u = raw as Record<string, unknown>;
+  // Cumulative snapshot (Codex app-server `total.outputTokens` or rollout fallback `total.output_tokens`).
+  const total = u.total as Record<string, unknown> | undefined;
+  if (total && typeof total === 'object') {
+    const cumRaw =
+      typeof total.outputTokens === 'number' && Number.isFinite(total.outputTokens) && total.outputTokens >= 0
+        ? total.outputTokens
+        : typeof total.output_tokens === 'number' && Number.isFinite(total.output_tokens) && total.output_tokens >= 0
+          ? total.output_tokens
+          : undefined;
+    if (cumRaw !== undefined) {
+      const cur = Math.round(cumRaw);
+      const delta = cur >= prevCum ? cur - prevCum : cur;
+      if (delta > 0) {
+        counts.outputTokens = (counts.outputTokens ?? 0) + delta;
+        return { changed: true, nextCum: cur };
+      }
+      return { changed: cur !== prevCum, nextCum: cur };
+    }
+    return { changed: false, nextCum: prevCum };
+  }
+  // Incremental per-turn or per-request delta (`output_tokens`, `usage.output_tokens`, `outputTokens`).
+  const inner = u.usage && typeof u.usage === 'object' ? (u.usage as Record<string, unknown>) : undefined;
+  const delta =
+    typeof u.output_tokens === 'number' && Number.isFinite(u.output_tokens) && u.output_tokens > 0
+      ? u.output_tokens
+      : inner && typeof inner.output_tokens === 'number' && Number.isFinite(inner.output_tokens) && inner.output_tokens > 0
+        ? inner.output_tokens
+        : typeof u.outputTokens === 'number' && Number.isFinite(u.outputTokens) && u.outputTokens > 0
+          ? u.outputTokens
+          : undefined;
+  if (delta !== undefined) {
+    counts.outputTokens = (counts.outputTokens ?? 0) + Math.round(delta);
+    return { changed: true, nextCum: prevCum };
+  }
+  return { changed: false, nextCum: prevCum };
+}
+
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed' | 'ended', StatementSync>;
+  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed' | 'ended' | 'contexted' | 'countsExted', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -170,16 +216,17 @@ export class SessionIndex {
     for (const c of ROUTE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ENDED_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    for (const c of CONTEXT_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
-      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, and end are folded: `foldOne` folds them too).
+      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, and context are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -195,6 +242,8 @@ export class SessionIndex {
       routed: this.db.prepare('UPDATE session_index SET route_seq = MAX(COALESCE(route_seq, 0), ?1) WHERE session_key = ?2'),
       infoed: this.db.prepare('UPDATE session_index SET info_seq = MAX(COALESCE(info_seq, 0), ?1) WHERE session_key = ?2'),
       ended: this.db.prepare('UPDATE session_index SET ended_seq = MAX(COALESCE(ended_seq, 0), ?1) WHERE session_key = ?2'),
+      contexted: this.db.prepare('UPDATE session_index SET context_seq = MAX(COALESCE(context_seq, 0), ?1) WHERE session_key = ?2'),
+      countsExted: this.db.prepare('UPDATE session_index SET counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), ?1) WHERE session_key = ?2'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -214,7 +263,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -245,6 +294,16 @@ export class SessionIndex {
             const endedTo = row.ended_seq ?? 0;
             if (endedTo < row.seq) {
               for (const e of this.src.read(key, endedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldEnded(e, true);
+            }
+            // Context fullness (`context_seq`): latest `usage.context` for older tables.
+            const contextTo = row.context_seq ?? 0;
+            if (contextTo < row.seq) {
+              for (const e of this.src.read(key, contextTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldContext(e, true);
+            }
+            // Extended counters (`counts_ext_seq`): `compactions` and `outputTokens` backfilled without double-counting the original five counters.
+            const countsExtTo = row.counts_ext_seq ?? 0;
+            if (countsExtTo < row.seq) {
+              for (const e of this.src.read(key, countsExtTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldCountsExt(e, true);
             }
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             // Backfill `first_line` for observed rows folded before `user_message` items populated it.
@@ -344,6 +403,8 @@ export class SessionIndex {
       if (oldCounts) {
         const oldSeq = typeof old.seq === 'number' ? old.seq : 0;
         const merged: SessionCounts = { ...oldCounts };
+        let cum = typeof old.output_cum === 'number' ? old.output_cum : 0;
+        let lastCmp = typeof old.last_compaction_id === 'string' ? old.last_compaction_id : undefined;
         for (const e of retained) {
           if (e.seq <= oldSeq) continue;
           const b = e.body;
@@ -352,9 +413,18 @@ export class SessionIndex {
           else if (b.t === 'item.completed') {
             merged.steps++;
             if (b.item.type === 'subagent') merged.subagents++;
+          } else if (b.t === 'session.compacted' && b.status === 'completed') {
+            if (!b.compactionId || b.compactionId !== lastCmp) {
+              merged.compactions = (merged.compactions ?? 0) + 1;
+              if (b.compactionId) lastCmp = b.compactionId;
+            }
           } else if (b.t === 'request.opened') merged.requests++;
+          else if (b.t === 'session.bound') cum = 0;
+          else if (b.t === 'usage') cum = applyOutputTokens(merged, b.usage, cum).nextCum;
         }
         sets.counts_json = JSON.stringify(merged);
+        sets.output_cum = cum;
+        if (lastCmp !== undefined) sets.last_compaction_id = lastCmp;
       }
     }
     // When it began: the earlier of the two (a trimmed log's first event is later than the session's).
@@ -401,6 +471,8 @@ export class SessionIndex {
     this.foldRoute(e, false);
     this.foldInfo(e, false);
     this.foldEnded(e, false);
+    this.foldContext(e, false);
+    this.foldCountsExt(e, false);
     const b = e.body;
     switch (b.t) {
       case 'session.placed':
@@ -584,7 +656,8 @@ export class SessionIndex {
       }
     }
 
-    // Five counters (SI-3): input.admitted (non-observe_only), turn.started, item.completed, request.opened, subagent items.
+    // Original five counters (SI-3): input.admitted (non-observe_only), turn.started, item.completed, request.opened, subagent items.
+    // Extended counters (`compactions`, `outputTokens`) are folded separately under `counts_ext_seq` (`foldCountsExt`) so upgraded indexes backfill them without double-counting.
     const counts = parse<SessionCounts>(raw?.counts_json) ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 };
     let countChanged = raw?.counts_json == null;
     if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
@@ -607,6 +680,33 @@ export class SessionIndex {
     this.update(key, sets);
   }
 
+  /** Fold extended counters (`compactions` and `outputTokens`) under their own checkpoint (`counts_ext_seq`) for PL-6 upgrade safety. */
+  private foldCountsExt(e: SessionEvent, catchUp: boolean): void {
+    const key = e.sessionKey;
+    const b = e.body;
+    const raw = this.raw(key);
+    const sets: Record<string, string | number | null> = {};
+    if (b.t === 'session.bound') {
+      if (raw?.output_cum !== 0) sets.output_cum = 0;
+    } else if (b.t === 'session.compacted' && b.status === 'completed') {
+      const prevId = typeof raw?.last_compaction_id === 'string' ? raw.last_compaction_id : undefined;
+      if (!b.compactionId || b.compactionId !== prevId) {
+        const counts = parse<SessionCounts>(raw?.counts_json) ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 };
+        counts.compactions = (counts.compactions ?? 0) + 1;
+        sets.counts_json = JSON.stringify(counts);
+        if (b.compactionId) sets.last_compaction_id = b.compactionId;
+      }
+    } else if (b.t === 'usage') {
+      const counts = parse<SessionCounts>(raw?.counts_json) ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 };
+      const prevCum = typeof raw?.output_cum === 'number' ? raw.output_cum : 0;
+      const r = applyOutputTokens(counts, b.usage, prevCum);
+      if (r.changed) sets.counts_json = JSON.stringify(counts);
+      if (r.nextCum !== prevCum) sets.output_cum = r.nextCum;
+    }
+    if (catchUp) this.q.countsExted.run(e.seq, key);
+    this.update(key, sets);
+  }
+
   /** Fold session end state: `notice { code: 'session_ended' }` records `ended_at`; a new `session.bound` clears it. */
   private foldEnded(e: SessionEvent, catchUp: boolean): void {
     const b = e.body;
@@ -617,6 +717,23 @@ export class SessionIndex {
       this.update(e.sessionKey, { ended_at: null });
     }
     if (catchUp) this.q.ended.run(e.seq, e.sessionKey);
+  }
+
+  /** Fold latest single-message context window occupancy (`usage.context`, feature `session.context`). */
+  private foldContext(e: SessionEvent, catchUp: boolean): void {
+    const b = e.body;
+    if (b.t === 'usage' && b.context && typeof b.context.used === 'number' && Number.isInteger(b.context.used) && b.context.used >= 0) {
+      const limit = typeof b.context.limit === 'number' && Number.isInteger(b.context.limit) && b.context.limit >= 1 ? b.context.limit : undefined;
+      const updatedAt =
+        typeof b.context.updatedAt === 'number' && Number.isFinite(b.context.updatedAt)
+          ? Math.floor(b.context.updatedAt)
+          : typeof e.ts === 'number' && Number.isFinite(e.ts)
+            ? Math.floor(e.ts)
+            : Date.now();
+      const ctx: ContextUsage = { used: b.context.used, ...(limit !== undefined ? { limit } : {}), updatedAt };
+      this.update(e.sessionKey, { context_json: JSON.stringify(ctx) });
+    }
+    if (catchUp) this.q.contexted.run(e.seq, e.sessionKey);
   }
 
   /**
@@ -676,6 +793,7 @@ export class SessionIndex {
     put('start', parse<IndexedStart>(r.start_json));
     put('permissionMode', s('perm_mode'));
     put('counts', parse<SessionCounts>(r.counts_json));
+    put('context', parse<ContextUsage>(r.context_json));
     return out;
   }
 

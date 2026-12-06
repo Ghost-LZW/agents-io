@@ -3086,7 +3086,27 @@
               "const": "usage",
               "type": "string"
             },
-            "usage": {}
+            "usage": {},
+            "context": {
+              "additionalProperties": true,
+              "type": "object",
+              "required": [
+                "used"
+              ],
+              "properties": {
+                "used": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "limit": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "updatedAt": {
+                  "type": "number"
+                }
+              }
+            }
           }
         },
         {

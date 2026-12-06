@@ -109,6 +109,22 @@ export const ObserveDeclaration = Type.Object(
 );
 export type ObserveDeclaration = Static<typeof ObserveDeclaration>;
 
+/**
+ * Latest single-message context window occupancy (feature `session.context`):
+ * - `used`: tokens occupying the context window in the latest model call (never a turn or session cumulative sum).
+ * - `limit`: context window size in tokens when explicitly reported by the harness or transcript; omitted when unknown (never guessed).
+ * - `updatedAt`: epoch ms when this occupancy reading was recorded.
+ */
+export const ContextUsage = Type.Object(
+  {
+    used: Type.Integer({ minimum: 0 }),
+    limit: Type.Optional(Type.Integer({ minimum: 1 })),
+    updatedAt: Type.Optional(Type.Number()),
+  },
+  { additionalProperties: true },
+);
+export type ContextUsage = Static<typeof ContextUsage>;
+
 /** Event bodies. Unknown harness events go through `native` (full tier only). */
 export const Body = Type.Union([
   T('session.state', {
@@ -486,7 +502,7 @@ export const Body = Type.Union([
     resolver: Type.Optional(Resolver),
   }),
   T('request.resolved', { requestId: Type.String(), decision: Type.Union([Decision, Type.Null()]), by: ResolvedBy }),
-  T('usage', { usage: Type.Unknown() }),
+  T('usage', { usage: Type.Unknown(), context: Type.Optional(ContextUsage) }),
   T('notice', {
     code: Type.Union([
       Type.Literal('compacting'),

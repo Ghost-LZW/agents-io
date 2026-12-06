@@ -70,6 +70,7 @@ export const CLAUDE_CODE_LAUNCH_MATERIAL: LaunchMaterialSupport = {
 export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
   kind: 'claude-code',
   schema: Instance,
+  resumeCommand: (nativeId) => `claude --resume ${nativeId}`,
   defaults: { model: 'haiku', modelEnv: 'AGENTS_IO_LIVE_CLAUDE_MODEL', configDirEnv: ['CLAUDE_CONFIG_DIR'] },
   declares: CLAUDE_CODE_DECLARATIONS,
   launchMaterial: CLAUDE_CODE_LAUNCH_MATERIAL,

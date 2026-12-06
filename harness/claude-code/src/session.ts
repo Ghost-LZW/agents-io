@@ -106,6 +106,9 @@ interface ActiveTurn {
   echo?: boolean;
   /** Set when a CLI result arrived but inputs of this turn are still pending (a follow-up CLI turn will run them). */
   between?: { status: Status; error?: TurnError };
+  /** Last main-thread non-synthetic assistant message's context window occupancy (`input + cache_creation + cache_read`). */
+  lastContextUsed?: number;
+  lastContextModel?: string;
   usage?: unknown;
   finalText?: string;
   /**
@@ -263,6 +266,9 @@ export class ClaudeCodeSession implements HarnessSession {
   private declined = new Set<string>();
   /** The main thread's text of its current message: what it said so far (HC-8's answer). */
   private msgText: { id: string; text: string } | undefined;
+  /** Session-level fallback for latest main-thread context occupancy (used when an unsolicited result arrives). */
+  private lastContextUsed: number | undefined;
+  private lastContextModel: string | undefined;
   /**
    * What the main thread said after its last tool call: the turn's answer when the CLI's result has
    * none (a turn that ended on a tool call, e.g. `send_message`, has none). Text before a tool call
@@ -1120,6 +1126,18 @@ export class ClaudeCodeSession implements HarnessSession {
       else if (!notice) this.native('assistant', m);
       return;
     }
+    if (!parentItemId && m.message?.model !== '<synthetic>') {
+      const ctxUsed = claudeContextUsed((m.message as { usage?: unknown } | undefined)?.usage);
+      if (ctxUsed !== undefined) {
+        const model = typeof m.message?.model === 'string' && m.message.model ? m.message.model : undefined;
+        this.lastContextUsed = ctxUsed;
+        if (model) this.lastContextModel = model;
+        if (this.turn) {
+          this.turn.lastContextUsed = ctxUsed;
+          if (model) this.turn.lastContextModel = model;
+        }
+      }
+    }
     for (const block of content) {
       if (block.type === 'text' && typeof block.text === 'string') {
         if (parentItemId) continue; // subagent text arrives as deltas; it is not this turn's answer
@@ -1286,7 +1304,8 @@ export class ClaudeCodeSession implements HarnessSession {
       for (const u of uuids) this.stray.delete(u);
       if (late.length)
         this.emit({ t: 'notice', code: 'other', message: `inputs ${late.join(', ')} ran after their turn ended` }, { native: m });
-      this.emit({ t: 'usage', usage });
+      const ctx = buildClaudeContext(this.lastContextUsed, this.lastContextModel, m.modelUsage);
+      this.emit({ t: 'usage', usage, ...(ctx ? { context: ctx } : {}) });
       return this.native('result', m);
     }
 
@@ -1308,7 +1327,8 @@ export class ClaudeCodeSession implements HarnessSession {
       t.pending.clear();
     }
     if (consumed.length) this.emit({ t: 'input.consumed', inputIds: consumed, turnId: t.turnId });
-    this.emit({ t: 'usage', usage }, { native: m });
+    const ctx = buildClaudeContext(t.lastContextUsed, t.lastContextModel ?? this.model, m.modelUsage);
+    this.emit({ t: 'usage', usage, ...(ctx ? { context: ctx } : {}) }, { native: m });
     t.usage = usage;
 
     let status: Status = 'completed';
@@ -1937,4 +1957,46 @@ export function mapAnswers(
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms).unref?.());
+}
+
+/** Single-message context occupancy from a Claude assistant `message.usage`: `input + cache_creation + cache_read`. */
+function claudeContextUsed(raw: unknown): number | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const u = raw as Record<string, unknown>;
+  let found = false;
+  let total = 0;
+  for (const k of ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'] as const) {
+    const v = u[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      total += v;
+      found = true;
+    }
+  }
+  return found ? Math.round(total) : undefined;
+}
+
+/** Combine latest assistant occupancy with SDK-reported `modelUsage[model].contextWindow` (never guessed or mismatched). */
+function buildClaudeContext(
+  used: number | undefined,
+  model: string | undefined,
+  modelUsage: Record<string, { contextWindow?: number }> | undefined,
+): { used: number; limit?: number; updatedAt: number } | undefined {
+  if (used === undefined) return undefined;
+  let limit: number | undefined;
+  if (model && modelUsage && typeof modelUsage === 'object') {
+    const pick = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.round(v) : undefined);
+    if (modelUsage[model]) {
+      limit = pick(modelUsage[model]!.contextWindow);
+    } else {
+      // Match only entries naming the same model (e.g. route-prefixed or case-folded), never an unrelated model.
+      const norm = (s: string) => s.trim().toLowerCase().replace(/^.*\//, '');
+      const want = norm(model);
+      const matched = Object.entries(modelUsage)
+        .filter(([k]) => norm(k) === want)
+        .map(([, v]) => pick(v?.contextWindow))
+        .filter((w): w is number => w !== undefined);
+      if (matched.length === 1) limit = matched[0];
+    }
+  }
+  return { used, ...(limit !== undefined ? { limit } : {}), updatedAt: Date.now() };
 }

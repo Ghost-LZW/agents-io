@@ -128,6 +128,8 @@ export interface HarnessModule<L = unknown> {
   readonly tenantSafe?: boolean;
   /** The entry's own keys, beside the common ones; the host closes the object (an unknown key is a config error). */
   readonly schema: TObject;
+  /** Per-harness CLI command to resume a session by its native id (feature `session.info`). */
+  readonly resumeCommand?: (nativeId: string) => string | undefined;
   /**
    * The instance's launch settings from its entry (valid against `schema` and the common keys):
    * paths resolved with `ctx.path`, `"env:NAME"` values bound for argv routed through `ctx.secrets`,

@@ -198,6 +198,7 @@ export interface NativePast {
   effort?: string;
   client?: string;
   gitBranch?: string;
+  transcriptPath?: string;
 }
 
 /**

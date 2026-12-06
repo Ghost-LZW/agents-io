@@ -238,7 +238,7 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
-import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
+import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
@@ -314,6 +314,8 @@ export interface GatewayOptions {
   buildHarness?: (instance: HarnessInstance) => HarnessAdapter;
   /** The harness kinds instances are built from (default none; `@agents-io/daemon`'s: the built-in ones): the registry the config was resolved with. */
   harnessRegistry?: HarnessRegistry;
+  /** Optional fallback for per-harness CLI resume commands when a kind is observe-only (not registered in `harnessRegistry`). */
+  resumeCommand?: (kind: string, nativeId: string) => string | undefined;
   /**
    * The channel types configured channels are built from (`ChannelModule.create`; default none;
    * `@agents-io/daemon`'s: the built-in ones): the registry the config was resolved with. It also says who owns
@@ -5426,6 +5428,7 @@ ${a.summary}` }],
             const lines = where ? [whereLine(where)] : [`cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`];
             const row = this.index.get(key);
             if (row?.origin) lines.push(formatStartedLine(row, where));
+            if (row?.context) lines.push(`Context: ${formatContextUsage(row.context)}`);
             return lines;
           })(info ? info.placement : this.placement(key)),
           `state ${info?.state ?? 'not open'}${info?.turnId ? ` · turn ${info.turnId}` : ''}${info?.queued ? ` · ${info.queued} queued` : ''}${info?.pendingRequests.length ? ` · waiting on ${info.pendingRequests.length} approval(s)` : ''}`,
@@ -6509,6 +6512,25 @@ ${a.summary}` }],
       const curPerm = row?.permissionMode;
       if (curPerm && curPerm !== launchRecord.permissionMode) now.permissionMode = curPerm;
 
+      const localCwd = full && machine === LOCAL_MACHINE ? (this.laneInfo.get(key)?.cwd ?? placement?.cwd ?? row?.cwd) : undefined;
+      const gitBranch = nativeMeta?.gitBranch ?? (localCwd ? readGitBranchSync(localCwd) : undefined) ?? 'unknown';
+      const resumeCommand = resumeCommandFor(
+        launchRecord.harness.kind,
+        strippedNativeId,
+        (k, id) => this.o.harnessRegistry?.get(k)?.resumeCommand?.(id) ?? this.o.resumeCommand?.(k, id),
+      );
+      const transcriptPath = nativeMeta?.transcriptPath ? shortenHome(nativeMeta.transcriptPath) : undefined;
+      const snap = this.hub.snapshot(key);
+      const curState = placement?.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : snap.state;
+      const resolvedState = resolveSessionState({
+        state: curState,
+        placement,
+        pendingRequests: snap.pendingRequests.length,
+        attention: snap.attention,
+        endedAt: row?.endedAt,
+        lastAt: row?.lastAt,
+      });
+
       const value: SessionInfoAnswer = {
         sessionKey: key,
         ...(strippedNativeId !== undefined ? { nativeId: strippedNativeId } : {}),
@@ -6518,9 +6540,13 @@ ${a.summary}` }],
         launch: launchRecord,
         ...(Object.keys(now).length ? { now } : {}),
         counts: row?.counts ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 },
-        gitBranch: nativeMeta?.gitBranch ?? 'unknown',
+        gitBranch,
         ...(placement?.running !== undefined ? { running: placement.running } : {}),
         ...(placement ? { placement } : {}),
+        ...(row?.context ? { context: row.context } : {}),
+        resolvedState,
+        ...(resumeCommand ? { resumeCommand } : {}),
+        ...(transcriptPath ? { transcriptPath } : {}),
       };
       return { ok: true, value };
     }
@@ -6543,6 +6569,23 @@ ${a.summary}` }],
     const obsHit = obsList?.find((o) => o.kind === q.kind && o.nativeId === q.nativeId);
     const running = obsHit ? true : obsList !== undefined ? false : undefined;
     const launchRecord = buildNativeLaunchRecord(machine, meta, obsHit !== undefined, obsHit?.tab);
+    const resumeCommand = resumeCommandFor(
+      meta.kind,
+      meta.nativeId,
+      (k, id) => this.o.harnessRegistry?.get(k)?.resumeCommand?.(id) ?? this.o.resumeCommand?.(k, id),
+    );
+    const transcriptPath = meta.transcriptPath ? shortenHome(meta.transcriptPath) : undefined;
+    const nativeResolvedState =
+      obsHit !== undefined
+        ? resolveSessionState({
+            state: obsHit.state === 'running' ? 'running' : obsHit.state === 'requires_action' ? 'requires_action' : 'idle',
+            placement: { machine, self: machine === LOCAL_MACHINE, hosting: 'terminal', observed: true, running: true },
+            pendingRequests: obsHit.state === 'requires_action' ? 1 : 0,
+            lastAt: meta.lastAt,
+          })
+        : running === false
+          ? { phase: 'ended' as const, reason: 'not_running', confirmedAt: meta.lastAt }
+          : { phase: 'unknown' as const, reason: 'unconfirmed', confirmedAt: meta.lastAt };
     const value: SessionInfoAnswer = {
       nativeId: meta.nativeId,
       machine,
@@ -6550,8 +6593,11 @@ ${a.summary}` }],
       lastAt: meta.lastAt,
       launch: launchRecord,
       counts: 'unknown',
-      gitBranch: meta.gitBranch ?? 'unknown',
+      gitBranch: meta.gitBranch ?? (machine === LOCAL_MACHINE && meta.cwd ? readGitBranchSync(meta.cwd) : undefined) ?? 'unknown',
       ...(running !== undefined ? { running } : {}),
+      resolvedState: nativeResolvedState,
+      ...(resumeCommand ? { resumeCommand } : {}),
+      ...(transcriptPath ? { transcriptPath } : {}),
     };
     return { ok: true, value };
   }
@@ -7313,6 +7359,14 @@ ${a.summary}` }],
     // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
     const observed = bound?.observe.origin === 'pane' ? undefined : bound;
     const state = placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
+    const resolvedState = resolveSessionState({
+      state,
+      placement,
+      pendingRequests: s.pendingRequests.length,
+      attention: s.attention,
+      endedAt: row?.endedAt,
+      lastAt: row?.lastAt,
+    });
     return {
       sessionKey,
       harness: s.harness,
@@ -7336,6 +7390,8 @@ ${a.summary}` }],
       // Feature `session.rename` (SI-2): the session's title and where it came from.
       ...(titled ? { title: titled.title, titleSource: titled.titleSource } : {}),
       ...(row?.firstLine !== undefined ? { firstLine: row.firstLine } : {}),
+      ...(row?.context ? { context: row.context } : {}),
+      resolvedState,
     };
   }
 

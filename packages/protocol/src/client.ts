@@ -2,7 +2,7 @@ import { Type, type Static } from '@sinclair/typebox';
 import { Attention } from './attention.js';
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
-import { Level, ObservePane, SessionEvent, Tier } from './events.js';
+import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
 import { SessionReadFields } from './refs.js';
 import { ResultFrame } from './wire.js';
@@ -1163,6 +1163,8 @@ export const SessionCounts = Type.Object({
   steps: Type.Number(),
   requests: Type.Number(),
   subagents: Type.Number(),
+  compactions: Type.Optional(Type.Number()),
+  outputTokens: Type.Optional(Type.Number()),
 });
 export type SessionCounts = Static<typeof SessionCounts>;
 
@@ -1183,6 +1185,25 @@ export type SessionInfoQuery =
   | { sessionKey: string }
   | { machine: string; kind: string; nativeId: string };
 
+/** Feature `session.state`: one authoritative session phase resolved by the daemon so displays never infer it ad hoc. */
+export const SessionPhase = Type.Union([
+  Type.Literal('running'),
+  Type.Literal('waiting'),
+  Type.Literal('idle'),
+  Type.Literal('ended'),
+  Type.Literal('failed'),
+  Type.Literal('away'),
+  Type.Literal('unknown'),
+]);
+export type SessionPhase = Static<typeof SessionPhase>;
+
+export const SessionResolvedState = Type.Object({
+  phase: SessionPhase,
+  reason: Type.String(),
+  confirmedAt: Type.Optional(Type.Number()),
+});
+export type SessionResolvedState = Static<typeof SessionResolvedState>;
+
 /** Answer to `session.info` (feature `session.info`, SI-3). */
 export const SessionInfoAnswer = Type.Object(
   {
@@ -1197,6 +1218,14 @@ export const SessionInfoAnswer = Type.Object(
     gitBranch: Type.String(),
     running: Type.Optional(Type.Boolean()),
     placement: Type.Optional(Placement),
+    /** Feature `session.context`: latest single-message context window occupancy; omitted when unavailable. */
+    context: Type.Optional(ContextUsage),
+    /** Feature `session.state`: authoritative resolved state with reason and last confirmation timestamp. */
+    resolvedState: Type.Optional(SessionResolvedState),
+    /** Per-harness CLI command to resume this session when `kind` and `nativeId` are known. */
+    resumeCommand: Type.Optional(Type.String()),
+    /** Home-shortened path to the harness transcript file when known. */
+    transcriptPath: Type.Optional(Type.String()),
   },
   { additionalProperties: true },
 );
@@ -1286,6 +1315,10 @@ export const SessionInfo = Type.Object({
   titleSource: Type.Optional(SessionTitleSource),
   /** First non-empty line of the first user prompt (admitted input or observed `user_message`), from the session index. */
   firstLine: Type.Optional(Type.String()),
+  /** Feature `session.context`: latest single-message context window occupancy; omitted when unavailable. */
+  context: Type.Optional(ContextUsage),
+  /** Feature `session.state`: authoritative resolved state with reason and last confirmation timestamp. */
+  resolvedState: Type.Optional(SessionResolvedState),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
