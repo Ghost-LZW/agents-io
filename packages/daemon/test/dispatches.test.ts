@@ -721,4 +721,70 @@ describe('durable dispatch records (EX-9)', () => {
     expect(cliDisp.out).toContain('subagent');
     expect(cliDisp.out).toContain(childRunningId);
   });
+
+  it('session.ask writes a durable kind: "request" dispatch that settles on turn completion and orphans on wait removal #EX-9', async () => {
+    const w = await world();
+    const c = await w.client();
+    const asker = await c.createSession({ agent: 'coder', title: 'Asker' });
+    const worker = await c.createSession({ agent: 'coder', title: 'Worker' });
+
+    // 1. session.ask with an explicit waiter records a durable request dispatch
+    const asked = await c.ask({
+      target: worker.sessionKey,
+      line: 'check build output',
+      from: asker.sessionKey,
+      waiter: { session: asker.sessionKey },
+    });
+    expect(asked.waitId).toBeDefined();
+
+    const active = await c.dispatched({ by: asker.sessionKey, active: true });
+    expect(active.dispatches).toHaveLength(1);
+    expect(active.dispatches[0]).toMatchObject({
+      kind: 'request',
+      by: { sessionKey: asker.sessionKey },
+      target: { sessionKey: worker.sessionKey, label: 'check build output' },
+      waitId: asked.waitId,
+      waiter: { session: asker.sessionKey },
+      state: 'active',
+      orphaned: false,
+    });
+
+    // 2. Removing the wait marks the request dispatch orphaned
+    await c.waitRemove(asked.waitId!);
+    const orphaned = await c.dispatched({ by: asker.sessionKey, orphaned: true });
+    expect(orphaned.dispatches).toHaveLength(1);
+    expect(orphaned.dispatches[0]).toMatchObject({
+      kind: 'request',
+      state: 'orphaned',
+      orphaned: true,
+      waiter: null,
+    });
+
+    // 3. A second ask settles to completed when the worker completes a turn
+    const asked2 = await c.ask({
+      target: worker.sessionKey,
+      line: 'confirm tests',
+      from: asker.sessionKey,
+      waiter: { person: 'me', route: 'none' },
+    });
+    expect(asked2.waitId).toBeDefined();
+    w.gw.hub.append(worker.sessionKey, {
+      ts: Date.now(),
+      level: 'summary',
+      audience: 'user',
+      durability: 'durable',
+      visibility: 'all',
+      body: { t: 'turn.completed', turnId: 't_ask_1', status: 'completed' },
+    });
+    w.gw.waits.dispatcher.pumpChild(worker.sessionKey);
+
+    const all = await c.dispatched({ by: asker.sessionKey });
+    const settled = all.dispatches.find((d) => d.target.label === 'confirm tests');
+    expect(settled).toMatchObject({
+      kind: 'request',
+      state: 'completed',
+      orphaned: false,
+      outcome: { status: 'completed' },
+    });
+  });
 });

@@ -106,7 +106,8 @@ export class DispatchStore {
     | 'attachWait'
     | 'settleTargetOnEnd'
     | 'findActiveForEnded'
-    | 'markOrphanedById',
+    | 'markOrphanedById'
+    | 'findActiveRequests',
     StatementSync
   >;
 
@@ -173,6 +174,10 @@ export class DispatchStore {
         `UPDATE dispatches
          SET wait_id = NULL, waiter_json = NULL, state = 'orphaned'
          WHERE id = ? AND state IN ('active', 'orphaned')`,
+      ),
+      findActiveRequests: this.db.prepare(
+        `SELECT id, wait_id FROM dispatches
+         WHERE kind = 'request' AND wait_id IS NOT NULL AND state IN ('active', 'orphaned')`,
       ),
     };
   }
@@ -260,6 +265,18 @@ export class DispatchStore {
   attachWait(targetSession: string, waitId: string, waiter: DispatchWaiter): number {
     const r = this.q.attachWait.run(waitId, JSON.stringify(waiter), targetSession) as { changes?: number };
     return Number(r.changes ?? 0);
+  }
+
+  /** Settle active `request` dispatches whose linked `until: "turn"` wait finished (`state === "done"`). */
+  settleDoneRequests(isWaitDone: (waitId: string) => boolean, endedAt: number = this.now()): number {
+    const rows = this.q.findActiveRequests.all() as Array<{ id: string; wait_id: string | null }>;
+    let count = 0;
+    for (const row of rows) {
+      if (row.wait_id !== null && isWaitDone(row.wait_id)) {
+        count += this.settle(row.id, 'completed', { status: 'completed' }, endedAt);
+      }
+    }
+    return count;
   }
 
   /**

@@ -1220,6 +1220,21 @@ export class Gateway {
       deliverPaneLine: (target, line, items) => (rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items) : this.deliverListenPaneLine(target, line)),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
+      onAskDispatched: (info) => {
+        this.dispatches.record({
+          kind: 'request',
+          by: {
+            ...(info.bySession !== undefined ? { sessionKey: info.bySession } : {}),
+            ...(info.byPrincipal !== undefined ? { principal: info.byPrincipal } : {}),
+          },
+          target: {
+            sessionKey: info.target,
+            label: info.line,
+          },
+          ...(info.waitId !== undefined ? { waitId: info.waitId } : {}),
+          waiter: info.waiter !== undefined ? toDispatchWaiter(info.waiter) : null,
+        });
+      },
       ...(rl?.limits ? { limits: rl.limits } : {}),
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
@@ -1231,6 +1246,9 @@ export class Gateway {
         this.listen.markTargetDead(e.sessionKey);
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
+      }
+      if (b.t === 'turn.completed') {
+        this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done', e.ts);
       }
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -7465,6 +7483,7 @@ ${a.summary}` }],
           return false;
         };
     const limit = Math.max(1, Math.min(q.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
+    this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
     const durable = this.dispatches.list(
       { ...q, limit: DISPATCH_LIMIT_MAX },
       (id) => this.isWaitAlive(id),
