@@ -505,6 +505,12 @@ const KernelFile = Type.Object(
           ),
           /** Optional cap on active waits per waiter (absent = unlimited). */
           maxChildren: Type.Optional(Type.Integer({ minimum: 1 })),
+          /**
+           * Feature `feed.turns`: write a wait-free owner feed notice (`code: "turn.completed"` / `"turn.failed"`)
+           * for live non-subagent turns that fail or run at least this long (ms) when no active owner wait covers
+           * the session. Default `30000` (30 s); `0` disables automatic turn feed notices.
+           */
+          turnNoticeAfterMs: Type.Optional(Type.Integer({ minimum: 0 })),
         },
         Closed,
       ),
@@ -915,7 +921,7 @@ export interface Config {
   /** How long a parked topic's lane stays open while idle (0: until the daemon stops). */
   topics: { parkedIdleMs: number };
   /** The `waits` section with its defaults (docs/design/waited-on §11.2). */
-  waits?: { personRoute: 'owner' | 'none'; rate: { perChild: { count: number; windowMs: number } } };
+  waits?: { personRoute: 'owner' | 'none'; rate: { perChild: { count: number; windowMs: number } }; maxChildren?: number; turnNoticeAfterMs?: number };
   /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
   hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number; frontTimeoutMs: number };
   local: { principal: Principal; session: string };
@@ -1416,6 +1422,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       personRoute: c.waits?.person?.route ?? 'owner',
       rate: { perChild: c.waits?.rate?.perChild ?? { count: 10, windowMs: 900_000 } },
       ...(c.waits?.maxChildren !== undefined ? { maxChildren: c.waits.maxChildren } : {}),
+      turnNoticeAfterMs: c.waits?.turnNoticeAfterMs ?? 30_000,
     },
     hostCallouts: {
       resolveTimeoutMs: c.hostCallouts?.resolve?.timeoutMs ?? 3000,
