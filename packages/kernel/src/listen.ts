@@ -21,6 +21,7 @@ import {
   type SessionTellRequest,
   type SessionTellResult,
   type Wait,
+  type Waiter,
 } from '@agents-io/protocol';
 import {
   ListenManager,
@@ -66,6 +67,18 @@ export interface KernelListenDeps {
   /** Read-only check whether `code` was echoed on `target`'s terminal pane screen (`pane.screen.check`). */
   checkPaneEcho(target: string, code: string): Promise<boolean>;
   mayOperate?(target: string, origin: Origin): Promise<boolean>;
+  /** Feature `dispatches` (EX-9): called when a new `session.ask` request is enqueued. */
+  onAskDispatched?(info: {
+    requestId: string;
+    bySession?: string;
+    byPrincipal?: string;
+    target: string;
+    line: string;
+    waitId?: string;
+    waiter?: Waiter;
+  }): void;
+  /** Feature `dispatches` (EX-9): called when a session no longer has any active `answer` listener. */
+  onAnswerListenerGone?(sessionKey: string): void;
   limits?: Partial<ListenLimits>;
   now?: () => number;
   log: LogFn;
@@ -213,12 +226,16 @@ export class KernelListen {
 
     let waitId: string | undefined;
     if (f.waiter) {
-      const wr = await this.d.waits.add(origin, {
-        child: { sessionKey: f.target },
-        waiter: f.waiter,
-        events: ['needs_you', 'turn', 'finished'],
-        until: 'turn',
-      });
+      const wr = await this.d.waits.add(
+        origin,
+        {
+          child: { sessionKey: f.target },
+          waiter: f.waiter,
+          events: ['needs_you', 'turn', 'finished'],
+          until: 'turn',
+        },
+        { internal: true },
+      );
       if (!wr.ok) return wr;
       waitId = (wr.value as Wait).id;
     }
@@ -238,6 +255,17 @@ export class KernelListen {
       if (waitId) this.d.waits.drop(waitId);
       return fail(enq.code, enq.message);
     }
+
+    const effectiveWaiter: Waiter | undefined = f.waiter ?? (f.from !== undefined && hasFromListener ? { session: f.from } : undefined);
+    this.d.onAskDispatched?.({
+      requestId,
+      ...(f.from !== undefined ? { bySession: f.from } : {}),
+      ...(origin.principal?.id !== undefined ? { byPrincipal: origin.principal.id } : isHost(origin) ? { byPrincipal: origin.via } : {}),
+      target: f.target,
+      line: f.line,
+      ...(waitId !== undefined ? { waitId } : {}),
+      ...(effectiveWaiter !== undefined ? { waiter: effectiveWaiter } : {}),
+    });
 
     const status = await this.observeDelivery(f.target, enq.item.id, 'ask');
     const res: SessionAskResult = {
@@ -520,6 +548,9 @@ export class KernelListen {
 
   private handleListenerEnded(listener: Listener): void {
     if (listener.waitIds?.length) this.stopWaitIds(listener.waitIds);
+    if (listener.kinds.includes('answer') && this.manager.activeListeners(listener.target, 'answer').length === 0) {
+      this.d.onAnswerListenerGone?.(listener.target);
+    }
   }
 
   private stopWaitIds(waitIds: readonly string[]): void {

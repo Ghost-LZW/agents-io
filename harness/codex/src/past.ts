@@ -162,11 +162,12 @@ function typedText(v: Record<string, unknown>): string | undefined {
   return plain && !plain.startsWith('<') && !plain.startsWith('# AGENTS.md') ? plain : undefined;
 }
 
-/** A `session_meta` line's `source` is a subagent's (in a line cut by the read: as far as it goes). */
-const SUBAGENT_SOURCE = /"source"\s*:\s*\{[^}]*"subagent"\s*:/;
+/** A `session_meta` line's `source` or `thread_source` is a subagent's (in a line cut by the read: as far as it goes). */
+const SUBAGENT_SOURCE = /"source"\s*:\s*(?:"subagent"|\{[^}]*"sub[Aa]gent"\s*:)/;
+const THREAD_SOURCE_SUBAGENT = /"thread_source"\s*:\s*"subagent"/;
 
-/** What a listed rollout says, from its start only (and the index's name). Undefined: not a session to list (a subagent's thread, not a rollout). `start`: its first bytes, already read. */
-export function readCodexPast(c: Candidate, names: Map<string, string>, io: CodexPastIo = codexFileIo, start?: Buffer): Omit<NativePast, 'kind'> | undefined {
+/** What a listed rollout says, from its start only (and the index's name). Undefined: not a session to list (a subagent/forked thread when `!includeChildren`, or not a rollout). `start`: its first bytes, already read. */
+export function readCodexPast(c: Candidate, names: Map<string, string>, io: CodexPastIo = codexFileIo, start?: Buffer, includeChildren = false): Omit<NativePast, 'kind'> | undefined {
   const len = Math.min(c.bytes, CODEX_PAST_HEAD_BYTES);
   const have = start ? start.subarray(0, len) : Buffer.alloc(0);
   const text = (have.length < len ? Buffer.concat([have, io.readRange(c.path, have.length, len - have.length)]) : have).toString('utf8');
@@ -181,6 +182,8 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
   let model: string | undefined;
   let effort: string | undefined;
   let gitBranch: string | undefined;
+  let isSubagent = false;
+  let parent: string | undefined;
   for (let i = 0; i < parts.length; i++) {
     const l = parts[i]!;
     if (!l.trim()) continue;
@@ -188,7 +191,14 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
     if (i === parts.length - 1 && !whole) {
       if (i === 0) {
         // A first line longer than the read: its leading fields are enough.
-        if (fieldIn(l, 'type') !== 'session_meta' || SUBAGENT_SOURCE.test(l)) return undefined;
+        if (fieldIn(l, 'type') !== 'session_meta') return undefined;
+        const explicitParent = fieldIn(l, 'parent_thread_id') ?? fieldIn(l, 'parentThreadId');
+        const forkedFrom = fieldIn(l, 'forked_from_id');
+        if (SUBAGENT_SOURCE.test(l) || THREAD_SOURCE_SUBAGENT.test(l) || (explicitParent !== undefined && explicitParent.length > 0)) {
+          isSubagent = true;
+          parent = explicitParent ?? (forkedFrom && forkedFrom.length > 0 ? forkedFrom : undefined);
+          if (!includeChildren) return undefined;
+        }
         cwd = fieldIn(l, 'cwd');
         const ts = fieldIn(l, 'timestamp');
         if (ts !== undefined && Number.isFinite(Date.parse(ts))) createdAt = Date.parse(ts);
@@ -210,9 +220,32 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
     if (!meta) {
       if (v.type !== 'session_meta' || !v.payload || typeof v.payload !== 'object') return undefined;
       meta = v.payload as Record<string, unknown>;
-      // A subagent's thread is part of the session that spawned it.
-      const source = meta.source;
-      if (source && typeof source === 'object' && 'subagent' in (source as object)) return undefined;
+      // A subagent thread belongs to the session that spawned it; user-initiated forks (`forked_from_id` alone) remain standalone.
+      const source = meta.source as Record<string, unknown> | string | undefined;
+      const hasSourceSub =
+        source === 'subagent' ||
+        (source !== undefined && source !== null && typeof source === 'object' && ('subagent' in source || 'subAgent' in source));
+      const subObj =
+        source !== undefined && source !== null && typeof source === 'object'
+          ? (((source as Record<string, unknown>).subagent ?? (source as Record<string, unknown>).subAgent) as Record<string, unknown> | undefined)
+          : undefined;
+      const threadSpawn =
+        subObj && typeof subObj === 'object'
+          ? ((subObj.thread_spawn ?? subObj.threadSpawn) as Record<string, unknown> | undefined)
+          : undefined;
+      const explicitParent =
+        (typeof threadSpawn?.parent_thread_id === 'string' ? threadSpawn.parent_thread_id : undefined) ??
+        (typeof threadSpawn?.parentThreadId === 'string' ? threadSpawn.parentThreadId : undefined) ??
+        (typeof subObj?.parent_thread_id === 'string' ? subObj.parent_thread_id : undefined) ??
+        (typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id : undefined) ??
+        (typeof meta.parentThreadId === 'string' ? meta.parentThreadId : undefined);
+      const forkedFrom = typeof meta.forked_from_id === 'string' && meta.forked_from_id.length > 0 ? meta.forked_from_id : undefined;
+      if (hasSourceSub || meta.thread_source === 'subagent' || (explicitParent !== undefined && explicitParent.length > 0)) {
+        isSubagent = true;
+        const rawParent = explicitParent ?? forkedFrom;
+        if (rawParent) parent = rawParent;
+        if (!includeChildren) return undefined;
+      }
       if (typeof meta.cwd === 'string' && meta.cwd) cwd = meta.cwd;
       const ts = typeof meta.timestamp === 'string' ? meta.timestamp : typeof v.timestamp === 'string' ? v.timestamp : undefined;
       if (ts !== undefined && Number.isFinite(Date.parse(ts))) createdAt = Date.parse(ts);
@@ -250,6 +283,7 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(gitBranch !== undefined ? { gitBranch } : {}),
+    ...(isSubagent ? { sessionKind: 'subagent' as const, ...(parent !== undefined ? { parent } : {}) } : {}),
   };
 }
 
@@ -272,7 +306,7 @@ const probed = new Map<string, { lastAt: number; bytes: number; cwd: string | nu
 
 /** Pages' continuations: the rest of the sorted rollouts and the names, by home, query and the `next` given. */
 const continued = new Map<string, { at: number; files: Candidate[]; names: Map<string, string> }>();
-const continueKey = (home: string, q: PastQuery, c: PastCursor) => JSON.stringify([home, q.cwd ?? null, q.under === true, c.lastAt, c.id]);
+const continueKey = (home: string, q: PastQuery, c: PastCursor) => JSON.stringify([home, q.cwd ?? null, q.under === true, q.includeChildren === true, c.lastAt, c.id]);
 
 const turn = () => new Promise<void>((r) => setImmediate(r));
 
@@ -331,7 +365,7 @@ export async function codexPastSessions(home: string, q: PastQuery, io: CodexPas
         }
         if (cwd !== null && !inDirs(cwd)) continue;
       }
-      e = readCodexPast(f, names, io, start);
+      e = readCodexPast(f, names, io, start, q.includeChildren === true);
     } catch {
       // gone meanwhile, or not readable: passed over
       continue;

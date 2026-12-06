@@ -397,6 +397,29 @@ export const ExecObservedWhere = Type.Object(
 export type ExecObservedWhere = Static<typeof ExecObservedWhere>;
 
 /**
+ * One harness-spawned subagent child of an observed terminal agent (EX-9, OV-8):
+ * metadata only (id, kind, parent, state, optional role and startedAt), never prompts, titles, or content.
+ * Subagents are never offered as standalone observed agents, never auto-adopted, and never take a binding.
+ */
+export const ExecObservedChild = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 256 }),
+    kind: Type.Literal('subagent'),
+    parent: Type.String({ minLength: 1, maxLength: 256 }),
+    state: Type.Union([
+      Type.Literal('running'),
+      Type.Literal('completed'),
+      Type.Literal('failed'),
+      Type.Literal('ended'),
+    ]),
+    role: Type.Optional(Type.String({ maxLength: 128 })),
+    startedAt: Type.Optional(Count),
+  },
+  { additionalProperties: true },
+);
+export type ExecObservedChild = Static<typeof ExecObservedChild>;
+
+/**
  * One terminal agent the executor sees (`hello.observed`, the `observed` frame): metadata only, never
  * a title or anything else from the conversation (OV-8). `ref` is stable while the process lives;
  * `harness` is the observe instance an `open` names to adopt it (with `resume: nativeId`), possible
@@ -419,6 +442,10 @@ export const ExecObserved = Type.Object(
     /** Feature `origin` (SI-3, OV-8): registry metadata only (never titles or content). */
     version: Type.Optional(Type.String({ maxLength: 64 })),
     client: Type.Optional(Type.String({ maxLength: 64 })),
+    /** Feature `dispatches` (EX-9, OV-8): count of currently running harness-spawned subagent children. */
+    runningChildren: Type.Optional(Count),
+    /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
+    children: Type.Optional(Type.Array(ExecObservedChild, { maxItems: 64 })),
   },
   { additionalProperties: true },
 );

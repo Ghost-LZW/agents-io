@@ -10,6 +10,8 @@ import type {
   BodyOf,
   ChannelAdapter,
   ClientCommand,
+  DispatchedAnswer,
+  DispatchedQuery,
   ExternalCalloutAnswer,
   ExternalCalloutArgs,
   ExternalSender,
@@ -201,7 +203,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models',
+  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1061,7 +1063,9 @@ export interface KernelBackend {
   /** Put a blob in the host's store (`KernelContext.blobs.put`). */
   putBlob(bytes: Uint8Array, meta: { mime: string; name?: string }): Promise<string>;
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
-  sessions(): AdminSession[];
+  /** `KernelContext.dispatches.list` (feature `dispatches`, EX-9): list durable dispatch records visible to `origin`. */
+  dispatchedList(q: DispatchedQuery, origin: Origin): DispatchedAnswer;
+  sessions(includeChildren?: boolean): AdminSession[];
   knownSession(sessionKey: string): boolean;
   agentOf(sessionKey: string): string | undefined;
   /** `KernelContext.placement.of`: a session's `Placement` (undefined for one the daemon does not know). */
@@ -1270,8 +1274,15 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
     },
     appendNative: (logKey, e) => live().appendNative(logKey, e),
+    dispatches: {
+      list: (query, origin) => {
+        if (query !== undefined && !isObject(query)) throw new Error(`module ${id}: dispatches.list takes { by?, of?, orphaned?, active?, limit? }`);
+        if (!isObject(origin)) throw new Error(`module ${id}: dispatches.list takes the caller's origin`);
+        return live().dispatchedList(query ?? {}, origin);
+      },
+    },
     sessions: {
-      list: () => live().sessions(),
+      list: (opts?: { includeChildren?: boolean }) => live().sessions(opts?.includeChildren === true),
       known: (sessionKey) => live().knownSession(sessionKey),
       agentOf: (sessionKey) => live().agentOf(sessionKey),
       create: (args, origin) => {

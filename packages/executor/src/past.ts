@@ -76,6 +76,7 @@ export async function pastList(
   const cwd = typeof args.cwd === 'string' ? expandHome(args.cwd) : undefined;
   if (cwd !== undefined && !cwd.startsWith('/')) return { ok: false, error: no('cwd_refused', `${args.cwd} is not an absolute directory (or ~/…)`, { reason: 'not_absolute', path: args.cwd }) };
   const under = args.under === true;
+  const includeChildren = args.includeChildren === true;
 
   const failed: { harness: string; message: string }[] = [];
   const all: { pos: PastListPos; n: NativePast }[] = [];
@@ -92,7 +93,7 @@ export async function pastList(
     if (typeof a.pastSessions !== 'function') continue;
     let r: Awaited<ReturnType<NonNullable<HarnessAdapter['pastSessions']>>>;
     try {
-      r = await a.pastSessions({ ...(cwd !== undefined ? { cwd } : {}), under, ...(before ? { before: kindBefore(inst.kind, before) } : {}), limit });
+      r = await a.pastSessions({ ...(cwd !== undefined ? { cwd } : {}), under, ...(before ? { before: kindBefore(inst.kind, before) } : {}), limit, ...(includeChildren ? { includeChildren: true } : {}) });
     } catch (e) {
       failed.push(failure(inst.name, e));
       continue;
@@ -116,6 +117,7 @@ export async function pastList(
     if (seen.has(pos.id)) continue;
     seen.add(pos.id);
     if (bound.has(n.nativeId) || n.nativeId.length > EXEC_PAST_LIMITS.idChars) continue;
+    if (!includeChildren && (n.sessionKind === 'subagent' || n.parent !== undefined)) continue;
     const v = view(n);
     const size = Buffer.byteLength(JSON.stringify(v)) + 1;
     if (sessions.length >= limit || (sessions.length > 0 && bytes + size > EXEC_PAST_LIMITS.answerBytes)) {
@@ -153,6 +155,9 @@ function view(n: NativePast): NativePast {
     ...(n.client !== undefined ? { client: cut(n.client, EXEC_PAST_LIMITS.clientChars) } : {}),
     ...(n.gitBranch !== undefined ? { gitBranch: cut(n.gitBranch, 256) } : {}),
     ...(transcriptPath !== undefined && transcriptPath.length <= EXEC_PAST_LIMITS.cwdChars ? { transcriptPath } : {}),
+    ...(n.parent !== undefined && n.parent.length <= EXEC_PAST_LIMITS.idChars ? { parent: n.parent } : {}),
+    ...(n.sessionKind === 'subagent' ? { sessionKind: 'subagent' as const } : {}),
+    ...(typeof n.runningChildren === 'number' && Number.isInteger(n.runningChildren) && n.runningChildren >= 0 ? { runningChildren: n.runningChildren } : {}),
   };
 }
 

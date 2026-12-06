@@ -109,7 +109,11 @@ export class Observer {
     let byteTrimmed = false;
     for (const l of sorted) {
       if (out.length >= maxEntries) break;
-      const item: ExecObserved = { ...l.entry, where: { ...l.entry.where } };
+      const item: ExecObserved = {
+        ...l.entry,
+        where: { ...l.entry.where },
+        ...(l.entry.children ? { children: l.entry.children.map((c) => ({ ...c })) } : {}),
+      };
       if (maxBytes !== undefined) {
         const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + (out.length > 0 ? 1 : 0);
         if (bytes + itemBytes > maxBytes) {

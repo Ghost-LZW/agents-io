@@ -391,6 +391,8 @@ export interface WaitDispatcherOptions {
   channel?: WaitChannel;
   /** Delivered once per claimed event for a session waiter (`{ session: string }`). */
   onSessionWait?(w: Wait, d: WaitDelivery): void;
+  /** Called once when a wait finishes (`state` transitions to `"done"` on a final delivery). */
+  onWaitDone?(w: Wait, d: WaitDelivery): void;
   /** `waits.rate.perChild` (default 10 per 15 min): channel notices per (waiter, child) before they fold into a digest line. */
   rate?: WaitRate;
   onError?(err: unknown, waitId: string): void;
@@ -671,6 +673,13 @@ export class WaitDispatcher {
           } catch (err) {
             this.o.onError?.(err, w.id);
           }
+        }
+      }
+      if (d.final) {
+        try {
+          this.o.onWaitDone?.(w, delivery);
+        } catch (err) {
+          this.o.onError?.(err, w.id);
         }
       }
       return d.final;

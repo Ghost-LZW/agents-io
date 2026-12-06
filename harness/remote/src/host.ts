@@ -62,6 +62,13 @@ export interface ObservedView extends ExecObserved {
 /** The host session key of an observed terminal agent (waited-on §3.2's key). */
 export const observeSessionKey = (machineId: string, nativeId: string): string => `observe:${machineId}/${nativeId}`;
 
+/** Defense-in-depth (EX-9): subagents are never standalone observed agents, never auto-adopted, and never take a binding. */
+export function isObservedSubagent(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const r = e as Record<string, unknown>;
+  return r.sessionKind === 'subagent' || (typeof r.parent === 'string' && r.parent.length > 0);
+}
+
 export type HostLog = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void;
 
 /** What the host needs of one live link (`HostLink`). */
@@ -949,10 +956,12 @@ export class ExecutorHost {
   }
 
   private storeObserved(machineId: string, rev: number, list: ExecObserved[]): void {
+    // Defense-in-depth (EX-9): subagents are never stored as standalone observed agents.
+    const filtered = list.filter((e) => !isObservedSubagent(e));
     this.db
       .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
-      .run(TENANT, machineId, rev, JSON.stringify(list), Date.now());
-    const present = new Set(list.flatMap((e) => (e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
+      .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now());
+    const present = new Set(filtered.flatMap((e) => (e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
     for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
     const m = this.enroll.machineById(machineId);
     if (m && m.state === 'approved') {
@@ -982,6 +991,7 @@ export class ExecutorHost {
         list = JSON.parse(r.list_json) as ExecObserved[];
       } catch {}
       for (const e of list) {
+        if (isObservedSubagent(e)) continue;
         const key = e.nativeId !== undefined ? `${m.machine_id}/${e.nativeId}` : undefined;
         const session = key !== undefined ? adopted.get(key) : undefined;
         const err = session === undefined && key !== undefined ? this.adoptErrors.get(key) : undefined;

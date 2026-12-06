@@ -59,6 +59,8 @@ import {
   type TopicSwitchResult,
   type TuiAttach,
   type NoticesReadResult,
+  type DispatchedAnswer,
+  type DispatchedQuery,
   type Wait,
   type WaitAddRequest,
   type Watch,
@@ -488,11 +490,15 @@ export class LocalClient {
 
   /**
    * The daemon's sessions. `archived` (feature `session.archive`): left out, the daemon's default
-   * (`exclude`: not the archived ones); `include` for every one, `only` for those. A daemon without
-   * the feature lists all whatever is asked.
+   * (`exclude`: not the archived ones); `include` for every one, `only` for those. `includeChildren`
+   * (feature `dispatches`, EX-9): default false omits harness-spawned subagents.
    */
-  async sessions(q: { archived?: ArchivedFilter } = {}): Promise<SessionInfo[]> {
-    const r = await this.request({ type: 'sessions', ...(q.archived !== undefined ? { archived: q.archived } : {}) });
+  async sessions(q: { archived?: ArchivedFilter; includeChildren?: boolean } = {}): Promise<SessionInfo[]> {
+    const r = await this.request({
+      type: 'sessions',
+      ...(q.archived !== undefined ? { archived: q.archived } : {}),
+      ...(q.includeChildren === true ? { includeChildren: true } : {}),
+    });
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
     return r.value as SessionInfo[];
   }
@@ -538,6 +544,11 @@ export class LocalClient {
 
   waitList(f: { child?: string; waiter?: string } = {}): Promise<Wait[]> {
     return this.value({ type: 'wait.list', ...f });
+  }
+
+  /** Feature `dispatches` (EX-9): durable dispatch records (who dispatched whom, who waits, and outcome). */
+  dispatched(q: DispatchedQuery = {}): Promise<DispatchedAnswer> {
+    return this.value({ type: 'dispatched.list', ...q });
   }
 
   /** This connection's person's feed (`waitMs`: wait that long for a row when there is none). */

@@ -4,6 +4,8 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
   InboundEnvelope,
+  DISPATCH_LIMIT_DEFAULT,
+  DISPATCH_LIMIT_MAX,
   PROTOCOL_VERSION,
   errors,
   filterLaunchFlags,
@@ -11,6 +13,13 @@ import {
   routeKey,
   type AdminQueue,
   type BackendAccess,
+  type DispatchRecord,
+  type DispatchState,
+  type DispatchWaiter,
+  type DispatchedAnswer,
+  type DispatchedQuery,
+  type ExecObservedChild,
+  type Waiter,
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
@@ -23,6 +32,7 @@ import {
   type SessionHistoryPage,
   type Placement,
   type PlacementMachine,
+  type PlacementObserved,
   type AdminSession,
   type AdminSessions,
   type AdminChannelsApplied,
@@ -236,6 +246,7 @@ import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
+import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
@@ -777,6 +788,8 @@ export class Gateway {
   private readonly index: SessionIndex;
   /** Handles of reads of other sessions (docs/design/session-references §3.4, RF-9): one per reader and target, in the host's database. */
   private readonly refs: RefHandles;
+  /** Feature `dispatches` (EX-9): durable dispatch records in the daemon's shared SQLite database. */
+  readonly dispatches: DispatchStore;
   /** Lanes opened for a session not placed yet: `session.placed` is written once one records an event (PL-6). */
   private readonly unplaced = new Map<string, AgentConfig>();
   /** Feature `session.archive`: per session, the seq of the admitted input whose put-back `session.archived` is still to be written (`unarchivedByInput`). */
@@ -893,6 +906,7 @@ export class Gateway {
       warn: (key, message) => this.log('warn', `session index: ${key}: ${message} (built again at the next start)`),
     });
     this.refs = new RefHandles(this.records.db);
+    this.dispatches = new DispatchStore(this.records.db);
     this.hub.onAppend((e) => {
       // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
       const b = e.body;
@@ -1065,6 +1079,8 @@ export class Gateway {
       registerWait: (o) => this.waits.registerRun(o),
       waitOf: (runId) => this.waits.waitOf(runId),
       dropWait: (id) => this.waits.drop(id),
+      recordDispatch: (d) => this.recordRunDispatch(d),
+      settleDispatch: (frame) => this.settleRunDispatch(frame),
       log: (level, msg, data) => this.log(level, msg, data),
     });
     this.host = new HostService({
@@ -1130,8 +1146,16 @@ export class Gateway {
         this.emitAgentEvent({ event: 'agent.needs_you', sessionKey: key, ...(agent !== undefined ? { agent } : {}), data, id: `needs_you:${key}:${attention.seq}` });
       }
     });
-    // Emit local turn.completed events into agentEvent watches.
+    // Emit local turn.completed events into agentEvent watches, and track session_ended for dispatches (EX-9).
     this.hub.onEvent((e) => {
+      if (e.body.t === 'notice' && e.body.code === 'session_ended') {
+        try {
+          this.dispatches.markSessionEnded(e.sessionKey, e.ts, (id) => this.isWaitAlive(id));
+        } catch (err) {
+          this.log('warn', `dispatches: markSessionEnded(${e.sessionKey}) failed: ${(err as Error).message}`);
+        }
+        return;
+      }
       if (e.body.t !== 'turn.completed') return;
       const agent = this.agentOfSession(e.sessionKey);
       this.emitAgentEvent({
@@ -1166,6 +1190,43 @@ export class Gateway {
       mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
       send: (route, l) => this.sendWaitLine(route, l),
       mayOperate: async (child, origin) => (await this.policy.control({ sessionKey: child, op: 'interrupt', origin })) === 'allow',
+      onWaitStopped: (waitId, deleted) => {
+        try {
+          if (deleted) this.dispatches.markWaitDeleted(waitId);
+          else this.dispatches.markWaitStopped(waitId);
+        } catch (err) {
+          this.log('warn', `dispatches: markWaitStopped(${waitId}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitAdded: (wait) => {
+        try {
+          this.dispatches.attachWaitToOrphaned(
+            wait.child.sessionKey,
+            wait.id,
+            toDispatchWaiter(wait.waiter),
+            (id) => this.isWaitAlive(id),
+            (key) => this.isSessionEnded(key),
+          );
+        } catch (err) {
+          this.log('warn', `dispatches: attachWaitToOrphaned(${wait.child.sessionKey}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitResumed: (wait) => {
+        try {
+          this.dispatches.resumeWait(wait.id, toDispatchWaiter(wait.waiter));
+        } catch (err) {
+          this.log('warn', `dispatches: resumeWait(${wait.id}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitDone: (wait, delivery) => {
+        try {
+          const status = delivery.block.status ?? 'completed';
+          const state = status === 'failed' ? 'failed' : status === 'cancelled' || status === 'interrupted' ? 'cancelled' : status === 'timeout' ? 'timeout' : 'completed';
+          this.dispatches.settleWaitRequest(wait.id, state, { status });
+        } catch (err) {
+          this.log('warn', `dispatches: settleWaitRequest(${wait.id}) failed: ${(err as Error).message}`);
+        }
+      },
       settings: c.waits ?? DEFAULT_WAITS,
       log: (level, msg, data) => this.log(level, msg, data),
     });
@@ -1182,6 +1243,28 @@ export class Gateway {
       deliverPaneLine: (target, line, items) => (rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items) : this.deliverListenPaneLine(target, line)),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
+      onAskDispatched: (info) => {
+        this.dispatches.record({
+          kind: 'request',
+          by: {
+            ...(info.bySession !== undefined ? { sessionKey: info.bySession } : {}),
+            ...(info.byPrincipal !== undefined ? { principal: info.byPrincipal } : {}),
+          },
+          target: {
+            sessionKey: info.target,
+            label: info.line,
+          },
+          ...(info.waitId !== undefined ? { waitId: info.waitId } : {}),
+          waiter: info.waiter !== undefined ? toDispatchWaiter(info.waiter) : null,
+        });
+      },
+      onAnswerListenerGone: (sessionKey) => {
+        try {
+          this.dispatches.markAnswerListenerGone(sessionKey);
+        } catch (err) {
+          this.log('warn', `dispatches: markAnswerListenerGone(${sessionKey}) failed: ${(err as Error).message}`);
+        }
+      },
       ...(rl?.limits ? { limits: rl.limits } : {}),
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
@@ -1193,6 +1276,9 @@ export class Gateway {
         this.listen.markTargetDead(e.sessionKey);
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
+      }
+      if (b.t === 'turn.completed') {
+        this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done', e.ts);
       }
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -1349,7 +1435,12 @@ export class Gateway {
       appendNative: (key, e) => {
         gw().hub.append(key, { ts: Date.now(), level: e.level, audience: e.audience, durability: 'durable', visibility: e.visibility, body: { t: 'native', name: e.name }, native: e.native });
       },
-      sessions: () => gw().adminSessions().sessions,
+      dispatchedList: (q, origin) => {
+        const r = gw().dispatchedList(q, origin);
+        if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+        return r.value as DispatchedAnswer;
+      },
+      sessions: (includeChildren?: boolean) => gw().adminSessions(includeChildren).sessions,
       knownSession: (key) => gw().isOurSession(key),
       agentOf: (key) => gw().agentOfSession(key),
       placementOf: (key) => (gw().isOurSession(key) ? gw().placement(key) : undefined),
@@ -1588,6 +1679,8 @@ export class Gateway {
       }
       gw.watches.start();
       gw.runs.settleAllDangling();
+      // Settle any pre-turn.started dangling run dispatches left active by a crashed daemon.
+      gw.dispatches.settleDanglingRuns();
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
       // Start durable timers and kick any pending wake deliveries after waits are online.
@@ -2001,17 +2094,19 @@ export class Gateway {
   }
 
   /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), topic, run id, last event time — all from the index and in-memory tables (SI-1: no whole-log read). */
-  adminSessions(): AdminSessions {
+  adminSessions(includeChildren = false): AdminSessions {
     const c = this.o.config;
     return {
-      sessions: this.sessions().map((info): AdminSession => {
+      sessions: this.sessions('include', includeChildren).map((info): AdminSession => {
         const row = this.index.get(info.sessionKey);
         const topic = this.topics.bySession(info.sessionKey);
         const agent =
-          this.laneInfo.get(info.sessionKey)?.agent.name ??
-          (this.isObservedSession(info.sessionKey, row)
-            ? this.providedOf(info.sessionKey)?.agent.name
-            : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
+          info.sessionKind === 'subagent'
+            ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
+            : (this.laneInfo.get(info.sessionKey)?.agent.name ??
+              (this.isObservedSession(info.sessionKey, row)
+                ? this.providedOf(info.sessionKey)?.agent.name
+                : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent)));
         return {
           ...info,
           ...(agent !== undefined ? { agent } : {}),
@@ -6766,6 +6861,21 @@ ${a.summary}` }],
     if (!provider?.adopt) {
       return refusal('unsupported', 'this daemon has no executor module that can adopt terminal agents');
     }
+    // Defense-in-depth (EX-9): never adopt a harness-spawned subagent as a standalone observed session.
+    const wantRef = typeof args.ref === 'string' && args.ref.length > 0 ? args.ref : undefined;
+    const wantNative = typeof args.nativeId === 'string' && args.nativeId.length > 0 ? args.nativeId : undefined;
+    if (wantRef || wantNative) {
+      for (const m of this.machines()) {
+        if (args.machine !== undefined && m.name !== args.machine) continue;
+        for (const obs of m.observed ?? []) {
+          for (const child of obs.children ?? []) {
+            if ((wantNative && child.id === wantNative) || (wantRef && child.id === wantRef)) {
+              return refusal('refused', `${child.id} is a subagent of ${child.parent}, not a standalone terminal agent`, { reason: 'subagent', parent: child.parent });
+            }
+          }
+        }
+      }
+    }
     const by = origin.principal?.id ? `owner (${origin.principal.id})` : 'owner';
     return provider.adopt({ ...args, by });
   }
@@ -7341,6 +7451,188 @@ ${a.summary}` }],
     return removed;
   }
 
+  private recordRunDispatch(d: { runId: string; sessionKey: string; dispatchedBy?: string; upstream?: Waiter; waitId?: string; origin: Origin }): void {
+    const explicitBy = typeof d.dispatchedBy === 'string' && d.dispatchedBy.trim() ? d.dispatchedBy.trim() : undefined;
+    const upstreamSession = d.upstream && 'session' in d.upstream ? d.upstream.session : undefined;
+    const bySession = explicitBy ?? upstreamSession;
+    const byPrincipal = d.origin.principal?.id;
+    const waiter: DispatchWaiter | null = d.upstream ? toDispatchWaiter(d.upstream) : bySession !== undefined ? { session: bySession } : null;
+    this.dispatches.record({
+      kind: 'run',
+      by: {
+        ...(bySession !== undefined ? { sessionKey: bySession } : {}),
+        ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
+      },
+      target: {
+        sessionKey: d.sessionKey,
+        runId: d.runId,
+      },
+      ...(d.waitId !== undefined ? { waitId: d.waitId } : {}),
+      waiter,
+    });
+  }
+
+  private settleRunDispatch(frame: RunEnded): void {
+    const error = frame.error ? (frame.error.message ?? frame.error.code) : undefined;
+    this.dispatches.settleByTarget(frame.sessionKey, dispatchStateOfRun(frame.status), {
+      status: frame.status,
+      exitCode: frame.exitCode,
+      ...(error !== undefined ? { error } : {}),
+    });
+    this.dispatches.orphanForEndedSession(frame.sessionKey, (id) => this.isWaitAlive(id));
+  }
+
+  private isWaitAlive(waitId: string): boolean {
+    const w = this.waits.dispatcher.registry.get(waitId);
+    return w !== undefined && w.state === 'active';
+  }
+
+  private isSessionEnded(sessionKey: string): boolean {
+    if (sessionKey.startsWith('run:')) return this.runs.settled(sessionKey.slice(4)) !== undefined;
+    return this.index.get(sessionKey)?.endedAt !== undefined;
+  }
+
+  /**
+   * Feature `dispatches` (EX-9; docs/HOSTS.md §4.37): list durable dispatch records merged with
+   * live harness-spawned subagent records (from observed parents' `children` and open `subagent`
+   * items on parent sessions), visible to `origin`.
+   * Owner and host see all; non-owner sees only dispatches involving sessions they hold, dispatched,
+   * or wait on; backend keys receive `forbidden`.
+   */
+  dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
+    if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
+    if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > DISPATCH_LIMIT_MAX)) {
+      return refusal('invalid_frame', `limit is 1 to ${DISPATCH_LIMIT_MAX}`, { limit: q.limit });
+    }
+    const owners = this.ownerPrincipals();
+    const full = this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    const visible = full
+      ? undefined
+      : (d: DispatchRecord): boolean => {
+          if (principal === undefined) return false;
+          if (d.by.principal === principal) return true;
+          if (d.waiter !== null && 'person' in d.waiter && d.waiter.person === principal) return true;
+          if (d.waiter !== null && 'session' in d.waiter && this.sessionHolder(d.waiter.session, owners) === principal) return true;
+          if (this.sessionHolder(d.target.sessionKey, owners) === principal) return true;
+          if (d.by.sessionKey !== undefined && this.sessionHolder(d.by.sessionKey, owners) === principal) return true;
+          if (d.parent !== undefined && this.sessionHolder(d.parent, owners) === principal) return true;
+          return false;
+        };
+    const limit = Math.max(1, Math.min(q.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
+    this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
+    const durable = this.dispatches.list(
+      { ...q, limit: DISPATCH_LIMIT_MAX },
+      (id) => this.isWaitAlive(id),
+      (key) => this.isSessionEnded(key),
+      visible,
+    );
+    const durableKeys = new Set(durable.map((d) => `${d.by.sessionKey ?? d.parent ?? ''}\n${d.target.sessionKey}`));
+    const liveSubagents = this.liveSubagentDispatches(q, full, principal, owners, durableKeys);
+    // Stable sort preserves durable SQLite `rowid DESC` order when timestamps tie.
+    const merged = [...durable, ...liveSubagents]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+    return { ok: true, value: { dispatches: merged } satisfies DispatchedAnswer };
+  }
+
+  /**
+   * Collect live harness-spawned subagent records (`kind: 'subagent'`) from live observed parent
+   * entries' `children` and open `subagent` items on parent sessions so `dispatched.list` answers
+   * both explicit dispatches and harness-spawned subagents in one query (EX-9).
+   */
+  private liveSubagentDispatches(
+    q: DispatchedQuery,
+    full: boolean,
+    principal: string | undefined,
+    owners: string[],
+    seenKeys: Set<string>,
+  ): DispatchRecord[] {
+    const out: DispatchRecord[] = [];
+    const accept = (rec: DispatchRecord, parentAliases: readonly string[], hostedParentKey?: string): void => {
+      const dedupKey = `${rec.by.sessionKey ?? rec.parent ?? ''}\n${rec.target.sessionKey}`;
+      if (seenKeys.has(dedupKey)) return;
+      if (q.by !== undefined && !parentAliases.includes(q.by) && rec.by.sessionKey !== q.by && rec.parent !== q.by && rec.by.principal !== q.by) return;
+      if (q.of !== undefined && rec.target.sessionKey !== q.of) return;
+      const isActive = rec.state === 'active' || rec.state === 'orphaned';
+      if (q.active === true && !isActive) return;
+      if (q.active === false && isActive) return;
+      if (q.orphaned !== undefined && rec.orphaned !== q.orphaned) return;
+      if (!full) {
+        if (principal === undefined || hostedParentKey === undefined) return;
+        if (this.sessionHolder(hostedParentKey, owners) !== principal) return;
+      }
+      seenKeys.add(dedupKey);
+      out.push(rec);
+    };
+
+    // 1. Live observed parent entries' `children` across ready machines.
+    for (const m of this.machines()) {
+      if (m.state === 'away') continue;
+      for (const obs of m.observed ?? []) {
+        if (!obs.children?.length) continue;
+        const parentKey = obs.sessionKey ?? obs.nativeId ?? obs.ref;
+        const aliases = [parentKey, ...(obs.nativeId ? [obs.nativeId] : []), obs.ref];
+        const parentEnded = obs.sessionKey !== undefined && this.isSessionEnded(obs.sessionKey);
+        for (const child of obs.children) {
+          const isRunning = child.state === 'running';
+          const orphaned = isRunning && parentEnded;
+          const state: DispatchState = orphaned ? 'orphaned' : isRunning ? 'active' : child.state === 'failed' ? 'failed' : 'completed';
+          const rec: DispatchRecord = {
+            id: `sub_${child.id}`,
+            kind: 'subagent',
+            parent: parentKey,
+            by: { sessionKey: parentKey },
+            target: {
+              sessionKey: child.id,
+              ...(child.role ? { label: child.role } : {}),
+            },
+            waiter: isRunning && !orphaned ? { session: parentKey } : null,
+            state,
+            orphaned,
+            ...(!isRunning ? { outcome: { status: child.state } } : {}),
+            createdAt: child.startedAt ?? obs.startedAt,
+          };
+          accept(rec, aliases, obs.sessionKey);
+        }
+      }
+    }
+
+    // 2. Open `subagent` items on hosted/driven sessions (deduplicated per child id by `seenKeys`).
+    const sessionKeys = new Set([...this.lanes.keys(), ...this.hub.log.sessions()]);
+    for (const sessionKey of sessionKeys) {
+      const snap = this.hub.snapshot(sessionKey);
+      const subItems = snap.activeItems.filter((i) => i.type === 'subagent');
+      if (!subItems.length) continue;
+      const parentEnded = this.isSessionEnded(sessionKey);
+      const rowAt = this.index.get(sessionKey)?.lastAt ?? Date.now();
+      for (const item of subItems) {
+        const isRunning = item.status === 'running';
+        const orphaned = isRunning && parentEnded;
+        const state: DispatchState = orphaned ? 'orphaned' : isRunning ? 'active' : item.status === 'failed' ? 'failed' : 'completed';
+        const label = item.title.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 200);
+        const rec: DispatchRecord = {
+          id: `sub_${item.itemId}`,
+          kind: 'subagent',
+          parent: sessionKey,
+          by: { sessionKey },
+          target: {
+            sessionKey: item.itemId,
+            ...(label ? { label } : {}),
+          },
+          waiter: isRunning && !orphaned ? { session: sessionKey } : null,
+          state,
+          orphaned,
+          ...(!isRunning ? { outcome: { status: item.status } } : {}),
+          createdAt: rowAt,
+        };
+        accept(rec, [sessionKey], sessionKey);
+      }
+    }
+
+    return out;
+  }
+
   private onRunEnded(frame: RunEnded, info: { agent: string }): void {
     // Before any cleanup: the run's waits hear `finished` (a person's row is in the feed before run.ended goes out).
     this.waits.runEnded(frame.sessionKey, `run ${frame.runId} ${frame.status} (exit ${frame.exitCode})`);
@@ -7539,13 +7831,117 @@ ${a.summary}` }],
 
   /**
    * Every session this daemon has (`archived`, feature `session.archive`: `include` by default here;
-   * the `sessions` frame's default is `exclude`, LocalServer).
+   * the `sessions` frame's default is `exclude`, LocalServer). `includeChildren` (feature `dispatches`,
+   * EX-9): default `false` omits harness-spawned subagents; parents carry `runningChildren` when > 0.
    */
-  sessions(archived: ArchivedFilter = 'include'): SessionInfo[] {
+  sessions(archived: ArchivedFilter = 'include', includeChildren = false): SessionInfo[] {
+    const ctx = this.childrenContext();
     // Prepared sessions (session.prepare) are listed before their first input.
     const keys = new Set([...this.hub.log.sessions(), ...this.lanes.keys(), ...this.records.launchedSessions()]);
-    const all = [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey));
-    return archived === 'include' ? all : all.filter((s) => (s.archivedAt !== undefined) === (archived === 'only'));
+    const all = [...keys].sort().map((sessionKey) => this.sessionInfo(sessionKey, ctx));
+    const filtered = archived === 'include' ? all : all.filter((s) => (s.archivedAt !== undefined) === (archived === 'only'));
+    if (!includeChildren) {
+      return filtered.filter((s) => s.sessionKind !== 'subagent' && s.parent === undefined);
+    }
+    if (archived === 'only') return filtered;
+    const present = new Set(filtered.map((s) => s.sessionKey));
+    const out: SessionInfo[] = [...filtered];
+    for (const parent of filtered) {
+      if (parent.sessionKind === 'subagent') continue;
+      const obs = this.observedForSession(parent.sessionKey, parent.placement, ctx);
+      if (obs?.children?.length) {
+        for (const child of obs.children) {
+          if (present.has(child.id)) continue;
+          present.add(child.id);
+          out.push(this.subagentSessionInfo(parent, child));
+        }
+      }
+      const snap = this.hub.snapshot(parent.sessionKey);
+      for (const item of snap.activeItems) {
+        if (item.type !== 'subagent' || present.has(item.itemId)) continue;
+        present.add(item.itemId);
+        out.push({
+          sessionKey: item.itemId,
+          harness: parent.harness,
+          state: item.status === 'running' ? 'running' : item.status === 'failed' ? 'failed' : 'completed',
+          head: 0,
+          queued: 0,
+          pendingRequests: [],
+          live: item.status === 'running',
+          parent: parent.sessionKey,
+          sessionKind: 'subagent',
+          ...(item.title ? { title: item.title.slice(0, 200) } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Precomputed maps shared across `sessions()` / `sessionsPast()` for O(1) child metadata lookup. */
+  private childrenContext(): {
+    subagentParents: Map<string, string>;
+    activeCounts: Map<string, { explicit: number; subagent: number }>;
+    obsBySession: Map<string, PlacementObserved>;
+    obsByMachineNative: Map<string, PlacementObserved>;
+  } {
+    this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
+    const obsBySession = new Map<string, PlacementObserved>();
+    const obsByMachineNative = new Map<string, PlacementObserved>();
+    for (const m of this.machines()) {
+      if (m.state === 'away') continue;
+      for (const obs of m.observed ?? []) {
+        if (obs.sessionKey) obsBySession.set(obs.sessionKey, obs);
+        if (obs.nativeId) obsByMachineNative.set(`${m.name}\n${obs.nativeId}`, obs);
+      }
+    }
+    return {
+      subagentParents: this.dispatches.subagentParents(),
+      activeCounts: this.dispatches.activeCountsByParent(),
+      obsBySession,
+      obsByMachineNative,
+    };
+  }
+
+  private observedForSession(
+    sessionKey: string,
+    placement: Placement | undefined,
+    ctx: ReturnType<Gateway['childrenContext']>,
+  ): PlacementObserved | undefined {
+    const direct = ctx.obsBySession.get(sessionKey);
+    if (direct) return direct;
+    if (placement?.nativeId) return ctx.obsByMachineNative.get(`${placement.machine}\n${placement.nativeId}`);
+    return undefined;
+  }
+
+  private runningChildrenCount(
+    sessionKey: string,
+    placement: Placement | undefined,
+    activeItems: readonly { type: string; status: string }[],
+    ctx: ReturnType<Gateway['childrenContext']>,
+  ): number {
+    const counts = ctx.activeCounts.get(sessionKey);
+    const explicit = counts?.explicit ?? 0;
+    const durableSub = counts?.subagent ?? 0;
+    const obs = this.observedForSession(sessionKey, placement, ctx);
+    const obsRunning = obs?.runningChildren ?? (obs?.children ? obs.children.filter((c) => c.state === 'running').length : 0);
+    const itemRunning = activeItems.filter((i) => i.type === 'subagent' && i.status === 'running').length;
+    return explicit + Math.max(obsRunning, itemRunning, durableSub);
+  }
+
+  private subagentSessionInfo(parent: SessionInfo, child: ExecObservedChild): SessionInfo {
+    return {
+      sessionKey: child.id,
+      harness: parent.harness,
+      state: child.state,
+      head: 0,
+      queued: 0,
+      pendingRequests: [],
+      live: child.state === 'running',
+      parent: parent.sessionKey,
+      sessionKind: 'subagent',
+      ...(child.startedAt !== undefined ? { createdAt: child.startedAt } : {}),
+      ...(child.role ? { title: child.role } : {}),
+    };
   }
 
   /** `sessions()` lists the session (the keys it reads). */
@@ -7554,7 +7950,7 @@ ${a.summary}` }],
   }
 
   /** One `SessionInfo` of `sessions()`: from the snapshot, the tables and the index, never a read of the whole log. */
-  private sessionInfo(sessionKey: string): SessionInfo {
+  private sessionInfo(sessionKey: string, ctx: ReturnType<Gateway['childrenContext']> = this.childrenContext()): SessionInfo {
     const s = this.hub.snapshot(sessionKey);
     const launch = this.records.launchOf(sessionKey);
     const row = this.index.get(sessionKey);
@@ -7573,6 +7969,8 @@ ${a.summary}` }],
       endedAt: row?.endedAt,
       lastAt: row?.lastAt,
     });
+    const parent = ctx.subagentParents.get(sessionKey);
+    const runningChildren = parent === undefined ? this.runningChildrenCount(sessionKey, placement, s.activeItems, ctx) : 0;
     return {
       sessionKey,
       harness: s.harness,
@@ -7598,6 +7996,8 @@ ${a.summary}` }],
       ...(row?.firstLine !== undefined ? { firstLine: row.firstLine } : {}),
       ...(row?.context ? { context: row.context } : {}),
       resolvedState,
+      ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
+      ...(runningChildren > 0 ? { runningChildren } : {}),
     };
   }
 
@@ -7947,10 +8347,47 @@ ${a.summary}` }],
       // Someone else's (a named key, or the key this create mints opened by another caller): never placed over, never sent into.
       if (this.isOurSession(sessionKey)) return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
     }
+    // Authorize `dispatchedBy` before creating or placing any session (EX-9: prevent spoofing another session).
+    const explicitBy = typeof args.dispatchedBy === 'string' && args.dispatchedBy.trim() ? args.dispatchedBy.trim() : undefined;
+    const agentBy = origin.kind === 'agent' ? agentSessionKeyOf(origin) : undefined;
+    if (explicitBy !== undefined) {
+      if (origin.kind === 'agent') {
+        if (agentBy !== undefined && explicitBy !== agentBy) {
+          return fail('forbidden', `agent session ${agentBy} cannot attribute session.create to ${explicitBy}`);
+        }
+      } else {
+        const owners = this.ownerPrincipals();
+        if (!this.ownerOrHost(origin, owners)) {
+          const caller = origin.principal?.id;
+          if (caller === undefined || this.sessionHolder(explicitBy, owners) !== caller) {
+            return fail('forbidden', `cannot attribute session.create to ${explicitBy}: caller does not hold that session`);
+          }
+        }
+      }
+    }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
     // Who created it is kept with its place (`PlaceRecord.creator`): it holds the session (`ControlArgs.holder`) while every turn there is its own.
     const creator = origin.principal?.id;
-    if (created) this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
+    if (created) {
+      this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
+      const bySession = explicitBy ?? agentBy;
+      if (bySession !== undefined || origin.kind === 'agent') {
+        const byPrincipal = origin.principal?.id;
+        const waiter: DispatchWaiter | null = bySession !== undefined ? { session: bySession } : null;
+        this.dispatches.record({
+          kind: 'session',
+          by: {
+            ...(bySession !== undefined ? { sessionKey: bySession } : {}),
+            ...(byPrincipal !== undefined ? { principal: byPrincipal } : {}),
+          },
+          target: {
+            sessionKey,
+            ...(args.title !== undefined ? { label: args.title } : {}),
+          },
+          waiter,
+        });
+      }
+    }
     const checked = plan ? plan.checked : prior?.unchecked !== true;
     let input: SessionCreateAnswer['input'];
     if (args.input) {
@@ -8518,7 +8955,9 @@ ${a.summary}` }],
     if (nativeHere && !full) say(LOCAL_MACHINE, 'not_allowed', 'the harnesses\' own sessions are listed for an owner or a host only');
     const elsewhere = onlyArchived ? [] : machines.filter((m) => m.name !== LOCAL_MACHINE && (nativeMachine === undefined || m.name === nativeMachine) && (q.machine === undefined || m.name === q.machine));
 
-    const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners })];
+    const includeChildren = q.includeChildren === true;
+    const childCtx = this.childrenContext();
+    const sources: PastSource[] = [this.pastHostedSource(q, before, full ? undefined : { principal: principal!, owners }, childCtx)];
     // What each native source is, for a failure's `partial`: this machine's instance, or another machine.
     const names: ({ local: string } | { machine: string })[] = [];
     // A native session a hosted one was bound to (on any machine) is listed as hosted only.
@@ -8534,7 +8973,7 @@ ${a.summary}` }],
         const inner = a ? innerAdapter(a) : undefined;
         if (!inner || typeof inner.pastSessions !== 'function') continue;
         names.push({ local: inst.name });
-        sources.push(this.pastNativeSource(inner, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, before, kind: q.kind, ...(inst.kind !== 'module' ? { kindHint: inst.kind } : {}), hosted, seen }));
+        sources.push(this.pastNativeSource(inner, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, includeChildren, before, kind: q.kind, ...(inst.kind !== 'module' ? { kindHint: inst.kind } : {}), hosted, seen }));
       }
     }
     // Another machine's own sessions (step 2): its executor's `past.list`, for an owner or a host; else said, never guessed.
@@ -8563,7 +9002,7 @@ ${a.summary}` }],
       }
       const kind = q.kind ?? (agent && m.name === agentMachine ? agentPlace?.kind : undefined);
       names.push({ machine: m.name });
-      sources.push(this.pastRemoteSource(provider, m.name, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, before, ...(kind !== undefined ? { kind } : {}), hosted, until, failed: (msg) => say(m.name, 'failed', msg) }));
+      sources.push(this.pastRemoteSource(provider, m.name, { ...(cwd !== undefined ? { cwd } : {}), under: q.under === true, includeChildren, before, ...(kind !== undefined ? { kind } : {}), hosted, until, failed: (msg) => say(m.name, 'failed', msg) }));
     }
     const { items, more } = await mergePast(sources, limit, (i, e) => {
       if (i === 0) return this.log('warn', `sessions.past: the session index could not be read: ${e.message}`);
@@ -8741,7 +9180,7 @@ ${a.summary}` }],
    * observe child's under `local`): its `ref`, and its pane when it runs in one.
    */
   private pastLive(machines: PlacementMachine[]): (e: PastSession) => PastSession {
-    const held = new Map<string, { ref: string; pane?: ObservePane; adopted: boolean }>();
+    const held = new Map<string, { ref: string; pane?: ObservePane; adopted: boolean; runningChildren?: number }>();
     // Features `sessions.where` and `session.running` (SI-1, SI-7): only a machine that sent an
     // `observed` list can say that nothing holds a native session there. One that sent none (no
     // observe, or away) leaves `running` out rather than guessing `false`.
@@ -8749,15 +9188,32 @@ ${a.summary}` }],
     for (const m of machines) {
       if (m.state === 'away') continue;
       if (m.observed !== undefined) readable.add(m.name);
-      for (const o of m.observed ?? []) if (o.nativeId !== undefined) held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, { ref: o.ref, ...(o.pane ? { pane: o.pane } : {}), adopted: o.sessionKey !== undefined });
+      for (const o of m.observed ?? []) {
+        if (o.nativeId !== undefined) {
+          const rc = o.runningChildren ?? (o.children ? o.children.filter((c) => c.state === 'running').length : undefined);
+          held.set(`${m.name}\n${o.kind}\n${o.nativeId}`, {
+            ref: o.ref,
+            ...(o.pane ? { pane: o.pane } : {}),
+            adopted: o.sessionKey !== undefined,
+            ...(rc !== undefined && rc > 0 ? { runningChildren: rc } : {}),
+          });
+        }
+      }
     }
     return (e) => {
       if (!e.native) return e;
       const hit = e.nativeId !== undefined ? held.get(`${e.machine}\n${e.kind ?? ''}\n${e.nativeId}`) : undefined;
       // A native entry is never badged `headless`: nothing read what started it (that is `session.info`'s).
       if (hit) {
-        const { adopted, ...live } = hit;
-        return { ...e, native: { ...e.native, live }, hosting: 'terminal', running: true, chat: { status: adopted ? 'adopted' : 'adoptable' } };
+        const { adopted, runningChildren, ...live } = hit;
+        return {
+          ...e,
+          native: { ...e.native, live },
+          hosting: 'terminal',
+          running: true,
+          chat: { status: adopted ? 'adopted' : 'adoptable' },
+          ...(runningChildren !== undefined ? { runningChildren } : {}),
+        };
       }
       const chat = { status: 'not_readable' as const, reason: 'not_running', message: 'earlier native session (not running; resume to open)' };
       return readable.has(e.machine) ? { ...e, hosting: 'unknown', running: false, chat } : { ...e, hosting: 'unknown', chat };
@@ -8774,7 +9230,7 @@ ${a.summary}` }],
   private pastRemoteSource(
     provider: ModulePlacement,
     machine: string,
-    o: { cwd?: string; under: boolean; before: PastPos | undefined; kind?: string; hosted: Set<string>; until: number; failed: (message: string) => void },
+    o: { cwd?: string; under: boolean; includeChildren: boolean; before: PastPos | undefined; kind?: string; hosted: Set<string>; until: number; failed: (message: string) => void },
   ): PastSource {
     let cursor: PastCursor | undefined;
     let started = false;
@@ -8789,6 +9245,7 @@ ${a.summary}` }],
         const v = await provider.query!(machine, 'past.list', {
           ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
           under: o.under,
+          ...(o.includeChildren ? { includeChildren: true } : {}),
           ...(o.kind !== undefined ? { kind: o.kind } : {}),
           ...(before ? { before } : {}),
           limit: Math.min(Math.max(1, want), PAST_LIMIT_MAX),
@@ -8806,6 +9263,9 @@ ${a.summary}` }],
           const kind = str(raw.kind, 64);
           const lastAt = num(raw.lastAt);
           if (!nativeId || !kind || lastAt === undefined) continue;
+          const parent = str(raw.parent, 256);
+          const sessionKind = raw.sessionKind === 'subagent' ? ('subagent' as const) : undefined;
+          if (!o.includeChildren && (sessionKind === 'subagent' || parent !== undefined)) continue;
           const pos = { lastAt, id: nativePastId(kind, nativeId) };
           if (o.before && !pastAfter(pos, o.before)) continue;
           if (o.kind !== undefined && kind !== o.kind) continue;
@@ -8818,6 +9278,7 @@ ${a.summary}` }],
           const version = str(raw.version, 64);
           const model = str(raw.model, 128);
           const effort = str(raw.effort, 64);
+          const runningChildren = typeof raw.runningChildren === 'number' && Number.isInteger(raw.runningChildren) && raw.runningChildren > 0 ? raw.runningChildren : undefined;
           items.push({
             pos,
             entry: {
@@ -8833,6 +9294,9 @@ ${a.summary}` }],
               ...(version !== undefined ? { version } : {}),
               ...(model !== undefined ? { model } : {}),
               ...(effort !== undefined ? { effort } : {}),
+              ...(parent !== undefined ? { parent } : {}),
+              ...(sessionKind !== undefined ? { sessionKind } : {}),
+              ...(runningChildren !== undefined ? { runningChildren } : {}),
             },
           });
         }
@@ -8846,10 +9310,16 @@ ${a.summary}` }],
   }
 
   /** The hosted part of `sessions.past`: the index newest first, filtered; for a caller that is not the owner, only the sessions it holds. */
-  private pastHostedSource(q: SessionsPastQuery, before: PastPos | undefined, holder: { principal: string; owners: string[] } | undefined): PastSource {
+  private pastHostedSource(
+    q: SessionsPastQuery,
+    before: PastPos | undefined,
+    holder: { principal: string; owners: string[] } | undefined,
+    childCtx: ReturnType<Gateway['childrenContext']>,
+  ): PastSource {
     // At the cursor's time, a hosted cursor's key and the keys after it; a native cursor's time has no hosted one after it (`h:` < `n:`).
     let at: IndexPosition | undefined = before ? (before.id.startsWith('h:') ? { lastAt: before.lastAt, sessionKey: before.id.slice(2) } : { lastAt: before.lastAt - 1, sessionKey: '' }) : undefined;
     let ended = false;
+    const includeChildren = q.includeChildren === true;
     const wanted = (m: string, cwd: string) => (m === LOCAL_MACHINE ? shortenHome(expandHome(cwd)) : cwd);
     return {
       fill: async (want) => {
@@ -8863,7 +9333,8 @@ ${a.summary}` }],
           if (row?.lastAt !== undefined) at = { lastAt: row.lastAt, sessionKey: key };
           // A task run's, and a key with only topic bookkeeping (a topic whose session never opened), are not earlier sessions.
           if (key.startsWith('run:') || !row || row.lastAt === undefined || !row.placed) continue;
-          const e = this.pastHosted(key, row, q.declares?.includes('session.rename') === true);
+          const e = this.pastHosted(key, row, q.declares?.includes('session.rename') === true, childCtx);
+          if (!includeChildren && (e.sessionKind === 'subagent' || e.parent !== undefined)) continue;
           if (q.machine !== undefined && e.machine !== q.machine) continue;
           // Its kind and directory as listed (where it would open now) or as `session.placed` said
           // (where it ran): its native session is left out as hosted, so it must be found by either.
@@ -8884,7 +9355,7 @@ ${a.summary}` }],
   }
 
   /** One hosted session as `sessions.past` lists it: its place as `SessionInfo.placement` says it (SI-1: the same function, so an entry and a live one never disagree), else as `session.placed` said. */
-  private pastHosted(key: string, row: IndexRow, explicitOk = false): PastSession {
+  private pastHosted(key: string, row: IndexRow, explicitOk = false, childCtx: ReturnType<Gateway['childrenContext']> = this.childrenContext()): PastSession {
     let p: Placement | undefined;
     try {
       p = this.placement(key);
@@ -8905,6 +9376,8 @@ ${a.summary}` }],
     const kind = p?.harness?.kind ?? row.kind;
     const snap = this.hub.snapshot(key);
     const state = p?.observed === true && row.endedAt !== undefined && p.running !== true ? 'ended' : snap.state;
+    const parent = childCtx.subagentParents.get(key);
+    const runningChildren = parent === undefined ? this.runningChildrenCount(key, p, snap.activeItems, childCtx) : 0;
     return {
       hosted: { sessionKey: key, ...(agent !== undefined ? { agent } : {}), state },
       machine: p?.machine ?? row.machine ?? LOCAL_MACHINE,
@@ -8923,22 +9396,34 @@ ${a.summary}` }],
       ...(p?.harness?.version !== undefined ? { version: p.harness.version } : {}),
       ...(p?.modelId !== undefined ? { model: p.modelId } : {}),
       ...(p?.effort !== undefined ? { effort: p.effort } : {}),
+      ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
+      ...(runningChildren > 0 ? { runningChildren } : {}),
     };
   }
 
   /** The native part of `sessions.past` from one harness adapter on this machine: its own sessions, less those a hosted session was bound to and those another instance listed. */
-  private pastNativeSource(a: HarnessAdapter, o: { cwd?: string; under: boolean; before: PastPos | undefined; kind: string | undefined; kindHint?: string; hosted: Set<string>; seen: Set<string> }): PastSource {
+  private pastNativeSource(
+    a: HarnessAdapter,
+    o: { cwd?: string; under: boolean; includeChildren: boolean; before: PastPos | undefined; kind: string | undefined; kindHint?: string; hosted: Set<string>; seen: Set<string> },
+  ): PastSource {
     let cursor: PastCursor | undefined;
     let started = false;
     return {
       fill: async (want) => {
         // The adapter's own position for the listing's cursor (a module's kind is not known before it answers: every one at that time, sorted out below).
         const before = started ? cursor : o.kindHint !== undefined ? nativeBefore(o.kindHint, o.before) : o.before ? { lastAt: o.before.lastAt, id: '' } : undefined;
-        const r = await a.pastSessions!({ ...(o.cwd !== undefined ? { cwd: o.cwd } : {}), under: o.under, ...(before ? { before } : {}), limit: want });
+        const r = await a.pastSessions!({
+          ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
+          under: o.under,
+          ...(o.includeChildren ? { includeChildren: true } : {}),
+          ...(before ? { before } : {}),
+          limit: want,
+        });
         started = true;
         const items: PastItem[] = [];
         for (const n of r.sessions) {
           cursor = { lastAt: n.lastAt, id: n.nativeId };
+          if (!o.includeChildren && (n.sessionKind === 'subagent' || n.parent !== undefined)) continue;
           const pos = { lastAt: n.lastAt, id: nativePastId(n.kind, n.nativeId) };
           // At the cursor's own time, only what comes after it.
           if (o.before && !pastAfter(pos, o.before)) continue;
@@ -8961,6 +9446,9 @@ ${a.summary}` }],
               ...(n.version !== undefined ? { version: n.version } : {}),
               ...(n.model !== undefined ? { model: n.model } : {}),
               ...(n.effort !== undefined ? { effort: n.effort } : {}),
+              ...(n.parent !== undefined ? { parent: n.parent } : {}),
+              ...(n.sessionKind !== undefined ? { sessionKind: n.sessionKind } : {}),
+              ...(n.runningChildren !== undefined && n.runningChildren > 0 ? { runningChildren: n.runningChildren } : {}),
             },
           });
         }
@@ -10078,4 +10566,22 @@ function formatStartedLine(row: IndexRow, placement: Placement | undefined): str
   const lm = o.launchMaterial ?? (row.launch?.state === 'applied' && row.launch.rev ? { v: 1, rev: row.launch.rev } : undefined);
   if (lm) parts.push(`launch material ${lm.rev}`);
   return `Started: ${parts.join(' · ')}`;
+}
+
+function isBackendOrigin(origin: Origin): boolean {
+  if ((origin.principal?.labels ?? []).includes('backend')) return true;
+  if (typeof origin.principal?.id === 'string' && origin.principal.id.startsWith('backend:')) return true;
+  if (typeof origin.via === 'string' && origin.via.startsWith('backend:')) return true;
+  return false;
+}
+
+function agentSessionKeyOf(origin: Origin): string | undefined {
+  const pid = origin.principal?.id;
+  if (typeof pid === 'string' && pid.startsWith('session:') && pid.length > 'session:'.length) {
+    return pid.slice('session:'.length);
+  }
+  if (typeof origin.via === 'string' && origin.via.startsWith('session:') && origin.via.length > 'session:'.length) {
+    return origin.via.slice('session:'.length);
+  }
+  return undefined;
 }

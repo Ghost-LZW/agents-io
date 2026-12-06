@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionInfoQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionInfoQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -53,8 +53,8 @@ export interface LocalHost {
   readonly hub: Hub;
   localOrigin(sessionKey: string): Origin;
   command(cmd: ClientCommand, origin: Origin): Promise<Outcome>;
-  /** `archived` (feature `session.archive`): which sessions by whether they are put away; the `sessions` frame asks `exclude` when it does not say. */
-  sessions(archived?: ArchivedFilter): SessionInfo[];
+  /** `archived` (feature `session.archive`): which sessions by whether they are put away; `includeChildren` (EX-9): default false omits subagents. */
+  sessions(archived?: ArchivedFilter, includeChildren?: boolean): SessionInfo[];
   /** Feature `session.caps` (CL-1): what a session can do, for `subscribe`'s answer; undefined while unknown. */
   sessionCaps?(sessionKey: string): SessionCaps | undefined;
   /** `client.features`: what this daemon speaks (as `host.hello` lists it); without it the answer lists none. */
@@ -100,6 +100,8 @@ export interface LocalHost {
   readonly waitFrames?: Pick<KernelWaits, 'add' | 'remove' | 'resume' | 'list' | 'read' | 'ack'>;
   /** `session.tell`, `session.ask`, and `listen.*` frames (features `reach.tell`, `reach.listen`, `reach.listen.line`). */
   readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'>;
+  /** Feature `dispatches` (EX-9): the `dispatched.list` frame; without it answered `unsupported`. */
+  dispatchedList?(q: DispatchedQuery, origin: Origin): Outcome;
   /** Topic frames; without it they are answered `unsupported`. */
   readonly topicFrames?: {
     topicList(f: { conversation?: string; sessionKey?: string }): Topic[];
@@ -413,7 +415,7 @@ export class FrameConn implements Peer {
       return;
     }
     const f: ClientFrame = p.frame;
-    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude') });
+    if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude', f.includeChildren === true) });
     if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
     if (f.type === 'machines') {
       if (!this.host.machines) return this.result(f.id, { ok: false, code: 'unsupported', message: 'machines is not supported by this server' });
@@ -621,6 +623,16 @@ export class FrameConn implements Peer {
       if (!this.host.tuiAttach) return this.result(f.id, { ok: false, code: 'unsupported', message: 'tui.attach is not supported by this server' });
       try {
         return this.result(f.id, await this.host.tuiAttach(f.sessionKey));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    // Durable dispatch records (feature `dispatches`, EX-9): as the connection's origin.
+    if (f.type === 'dispatched.list') {
+      if (!this.host.dispatchedList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'dispatched.list is not supported by this server' });
+      const { v: _v, type: _t, id: _i, ...q } = f;
+      try {
+        return this.result(f.id, this.host.dispatchedList(q, this.origin(q.of ?? q.by ?? '')));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

@@ -468,6 +468,8 @@ export const RunStart = Type.Object({
   waitFor: Type.Optional(Type.Array(WaitEvent, { minItems: 1 })),
   /** With `upstream`: who may answer the run's questions (default `person`). */
   answerBy: Type.Optional(Type.Union([Type.Literal('person'), Type.Literal('upstream')])),
+  /** Session key of the dispatcher starting this run (feature `dispatches`, EX-9). */
+  dispatchedBy: Type.Optional(Type.String()),
 });
 export type RunStart = Static<typeof RunStart>;
 

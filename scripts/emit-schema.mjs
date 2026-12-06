@@ -20,6 +20,8 @@ const names = [
   'Wait', 'WaitAddRequest', 'WaitNotice', 'NoticesReadResult',
   // Agent wake, listen, timers, tell & ask (docs/design/agent-reach §13–§14; HOSTS §4.35)
   'Listener', 'ListenItem', 'ListenTimer', 'ListenConsent', 'SessionTellResult', 'SessionAskResult', 'ListenListResult', 'ListenNextResult',
+  // Dispatches (HOSTS §4.37; EX-9)
+  'DispatchRecord', 'DispatchedQuery', 'DispatchedAnswer',
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',

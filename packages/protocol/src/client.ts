@@ -18,6 +18,8 @@ import {
   SessionTellFields,
 } from './reach.js';
 import { ResultFrame } from './wire.js';
+import { DispatchedQueryFields } from './dispatch.js';
+import { ExecObservedChild } from './exec-wire.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
 
@@ -221,6 +223,8 @@ const SessionCreateFields = {
    * of the new fields. A default never fails a create.
    */
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
+  /** Session key of the dispatcher creating this session (feature `dispatches`, EX-9). */
+  dispatchedBy: Type.Optional(Type.String()),
 };
 
 /** `session.create`'s arguments (`KernelContext.sessions.create`). */
@@ -287,6 +291,8 @@ const SessionsPastFields = {
    * `session.rename`; without it, an explicit rename carries its `title` with `titleSource: "session"`.
    */
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
+  /** Feature `dispatches` (EX-9): include harness-spawned subagent children (default false — omitted). */
+  includeChildren: Type.Optional(Type.Boolean()),
 };
 export const SessionsPastQuery = Type.Object(SessionsPastFields);
 export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
@@ -299,8 +305,9 @@ export const ClientFrame = Type.Union([
    * Value: `SessionInfo[]`. `archived` (feature `session.archive`, `ArchivedFilter`): absent or
    * `exclude` leaves out the sessions put away (`session.archive`), `only` lists only them,
    * `include` all; an archived one has `archivedAt`. A daemon without the feature ignores it and lists all.
+   * `includeChildren` (feature `dispatches`, EX-9): absent or `false` leaves out harness-spawned subagents.
    */
-  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String(), archived: Type.Optional(ArchivedFilter) }),
+  Type.Object({ v: V, type: Type.Literal('sessions'), id: Type.String(), archived: Type.Optional(ArchivedFilter), includeChildren: Type.Optional(Type.Boolean()) }),
   /**
    * What this daemon speaks (docs/HOSTS.md §4.18). Value: `ClientFeatures`, the kernel's features
    * and the running modules' as `host.hello` lists them; a client checks a feature here before using
@@ -537,6 +544,13 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('wait.resume'), id: Type.String(), waitId: Type.String() }),
   /** Value: `Wait[]` (done ones too, for 7 days), oldest first; `waiter`: a person id or a session key. */
   Type.Object({ v: V, type: Type.Literal('wait.list'), id: Type.String(), child: Type.Optional(Type.String()), waiter: Type.Optional(Type.String()) }),
+  /**
+   * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9):
+   * query who dispatched whom, who waits, and the outcome, newest first. Value: `DispatchedAnswer`.
+   * Owner and host see all; other callers see only dispatches involving sessions they may see;
+   * a backend key gets `forbidden`.
+   */
+  Type.Object({ v: V, type: Type.Literal('dispatched.list'), id: Type.String(), ...DispatchedQueryFields }),
   /**
    * The connection's person's feed of notices. Value: `NoticesReadResult`: unread rows (every row
    * with `all`) with `seq > after`, oldest first, at most `limit` (default 100); only those of
@@ -819,6 +833,10 @@ export const PlacementObserved = Type.Object(
     /** Feature `session.info` (SI-3, OV-8): registry metadata only, never titles or content. */
     version: Type.Optional(Type.String()),
     client: Type.Optional(Type.String()),
+    /** Feature `dispatches` (EX-9, OV-8): count of currently running harness-spawned subagent children. */
+    runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
+    children: Type.Optional(Type.Array(ExecObservedChild)),
   },
   { additionalProperties: true },
 );
@@ -1014,6 +1032,12 @@ export const PastSession = Type.Object(
     effort: Type.Optional(Type.String()),
     /** Feature `session.archive`: a hosted session put away (`session.archive`); absent otherwise. */
     archived: Type.Optional(Type.Literal(true)),
+    /** Feature `dispatches` (EX-9): parent session/native id for a harness-spawned subagent. */
+    parent: Type.Optional(Type.String()),
+    /** Feature `dispatches` (EX-9): `"subagent"` for a harness-spawned child session. */
+    sessionKind: Type.Optional(Type.Literal('subagent')),
+    /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
+    runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
   },
   { additionalProperties: true },
 );
@@ -1389,6 +1413,12 @@ export const SessionInfo = Type.Object({
   context: Type.Optional(ContextUsage),
   /** Feature `session.state`: authoritative resolved state with reason and last confirmation timestamp. */
   resolvedState: Type.Optional(SessionResolvedState),
+  /** Feature `dispatches` (EX-9): parent session/native id for a harness-spawned subagent. */
+  parent: Type.Optional(Type.String()),
+  /** Feature `dispatches` (EX-9): `"subagent"` for a harness-spawned child session. */
+  sessionKind: Type.Optional(Type.Literal('subagent')),
+  /** Feature `dispatches` (EX-9): count of currently running child dispatches/subagents on a parent session. */
+  runningChildren: Type.Optional(Type.Integer({ minimum: 0 })),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
@@ -1427,7 +1457,7 @@ export const ServerFrame = Type.Union([
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
    * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.rename → `SessionRenameAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
-   * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
+   * `Wait`; wait.list → `Wait[]`; dispatched.list → `DispatchedAnswer`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
    */
   ClientResultFrame,
@@ -1438,5 +1468,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

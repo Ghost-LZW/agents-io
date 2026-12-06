@@ -1,8 +1,9 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
+import type { ExecObservedChild } from '@agents-io/protocol';
 import { base32 } from '../ids.js';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding, type LaunchedPane, type ObservedKind } from './bind.js';
 import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
@@ -209,24 +210,29 @@ export interface Where {
   tabLabel?: string;
 }
 
-/** Walk up at most 30 parents: an agents-io ancestor, the first multiplexer, the first terminal. */
-export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agentsIo: boolean; where: Where; parentSame: boolean } {
+/** Walk up at most 30 parents: an agents-io ancestor, the first multiplexer, the first terminal, and any same-kind harness ancestor. */
+export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agentsIo: boolean; where: Where; parentSame: boolean; parentHarnessPid?: number } {
   const kind = harnessOf(row.command);
   let mux: string | undefined;
   let terminal: string | undefined;
   let agentsIo = false;
-  const parent = byPid.get(row.ppid);
-  const parentSame = !!parent && kind !== undefined && harnessOf(parent.command) === kind;
-  let p = parent;
+  let parentSame = false;
+  let parentHarnessPid: number | undefined;
+  let p = byPid.get(row.ppid);
   for (let i = 0; p && i < 30; i++) {
     if (isAgentsIo(p.command)) agentsIo = true;
+    const pKind = harnessOf(p.command);
+    if (kind !== undefined && pKind === kind) {
+      parentSame = true;
+      if (parentHarnessPid === undefined) parentHarnessPid = p.pid;
+    }
     const prog = programOf(p.command);
     if (!mux && MUX[prog]) mux = MUX[prog];
-    else if (!terminal && !SHELLS.has(prog) && !MUX[prog] && !ROOTS.has(prog) && harnessOf(p.command) === undefined) terminal = TERMINALS[prog] ?? prog;
+    else if (!terminal && !SHELLS.has(prog) && !MUX[prog] && !ROOTS.has(prog) && pKind === undefined) terminal = TERMINALS[prog] ?? prog;
     if (p.ppid === p.pid) break;
     p = byPid.get(p.ppid);
   }
-  return { agentsIo, where: { mux: mux ?? 'none', ...(terminal ? { terminal } : {}) }, parentSame };
+  return { agentsIo, where: { mux: mux ?? 'none', ...(terminal ? { terminal } : {}) }, parentSame, ...(parentHarnessPid !== undefined ? { parentHarnessPid } : {}) };
 }
 
 const SESSION_FLAGS = new Set(['--resume', '-r', '--session-id']);
@@ -386,6 +392,10 @@ export interface ObservedEntry {
   /** Feature `origin` (SI-3, OV-8): registry metadata only, never titles or content. */
   version?: string;
   client?: string;
+  /** Feature `dispatches` (EX-9, OV-8): count of currently running harness-spawned subagent children. */
+  runningChildren?: number;
+  /** Feature `dispatches` (EX-9, OV-8): harness-spawned subagent children (metadata only, never content/prompts). */
+  children?: ExecObservedChild[];
 }
 
 /** What `--follow` needs beside the entry; never sent anywhere. */
@@ -459,6 +469,10 @@ export const fileKeyOf = (nativeId: string, path: string): string =>
 
 const HEADER_BYTES = 64 * 1024;
 const HEADER_LINES = 24;
+const TAIL_BYTES = 8 * 1024;
+/** A subagent transcript without an explicit completion line is treated as running while modified within this window. */
+const CHILD_ACTIVE_WINDOW_MS = 120_000;
+const MAX_OBSERVED_CHILDREN = 64;
 
 /** herdr's `agent_status` as an `observed` state (§3.1): `idle` and `done` are both ready for input. */
 export function herdrState(status: string | undefined): ObservedEntry['state'] | undefined {
@@ -522,19 +536,21 @@ export class Discovery {
 
   /**
    * The transcript of a conversation by its id alone (a session whose terminal agent exited
-   * while the executor was down: its rest is drained, §3.4).
+   * while the executor was down: its rest is drained, §3.4). Subagent transcripts are never returned.
    */
   findTranscript(nativeId: string, kind?: ObservedKind): string | undefined {
     if (!SESSION_ID.test(nativeId)) return undefined;
     if (!kind || kind === 'claude-code') {
-      for (const dir of this.dirs) {
-        let names: string[] = [];
-        try {
-          names = readdirSync(join(dir, 'projects'));
-        } catch {}
-        for (const s of names) {
-          const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
-          if (f) return f;
+      if (!nativeId.startsWith('agent-')) {
+        for (const dir of this.dirs) {
+          let names: string[] = [];
+          try {
+            names = readdirSync(join(dir, 'projects'));
+          } catch {}
+          for (const s of names) {
+            const f = realFile(join(dir, 'projects', s, `${nativeId}.jsonl`));
+            if (f && !isClaudeSubagentPath(f, nativeId) && !safeClaudeHeader(f)?.sidechain) return f;
+          }
         }
       }
     }
@@ -584,19 +600,19 @@ export class Discovery {
     const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
     const herdr = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
-    // Batch open-file / cwd lookup once per scan for Codex processes that still need an explicit id or cwd (async, non-blocking).
+    // Batch open-file / cwd lookup once per scan for Codex processes (id, cwd, and open subagent rollouts; async, non-blocking).
     const codexLookupPids: number[] = [];
     for (const { row, anc } of agents) {
       if (anc.parentSame || anc.agentsIo || harnessOf(row.command) !== 'codex') continue;
-      const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
-      const herdrId = pane?.session ? this.herdrSessionId(pane.session, 'codex') : undefined;
-      const hint = argvSessionId(row.command, 'codex');
-      if ((!herdrId && !hint) || !pane?.cwd) codexLookupPids.push(row.pid);
+      codexLookupPids.push(row.pid);
     }
     const codexOpenMap = codexLookupPids.length ? await this.readCodexOpenFilesBatch(codexLookupPids) : undefined;
+    // Live subagent children discovered from process inspection / open FDs during this scan (attributed to parents below).
+    const detectedChildren: Array<{ kind: ObservedKind; child: ExecObservedChild }> = [];
+    const openCodexSubagentPaths = new Set<string>();
     for (const { row, anc } of agents) {
       const kind = harnessOf(row.command)!;
-      if (anc.parentSame) continue; // the outermost one only
+      if (anc.parentSame) continue; // the outermost one only (walks full ancestor chain)
       const owner = `pid:${row.pid}:${row.startSec}`;
       const found = kind === 'claude-code' ? this.registry(row.pid, row.startSec) : undefined;
       const live = found?.live === true;
@@ -610,7 +626,23 @@ export class Discovery {
       const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
       let openPath: string | undefined;
       if (kind === 'claude-code') {
-        if (reg) {
+        const subInfo = this.detectClaudeSubagent(reg?.sessionId, pane?.session, hint, found?.dir);
+        if (subInfo) {
+          p.notOurs = 'subagent';
+          if (subInfo.parentId) {
+            detectedChildren.push({
+              kind: 'claude-code',
+              child: {
+                id: subInfo.id,
+                kind: 'subagent',
+                parent: subInfo.parentId,
+                state: 'running',
+                ...(subInfo.role ? { role: subInfo.role } : {}),
+                startedAt: subInfo.startedAt ?? row.startSec * 1000,
+              },
+            });
+          }
+        } else if (reg) {
           if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
           else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
           if (reg.cwd) {
@@ -630,71 +662,137 @@ export class Discovery {
             : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
         }
       } else if (kind === 'agy') {
-        // agy: bound strictly by herdr `agent_session` id (never guessed, OV-2); outside herdr or without an id stays unbound.
-        if (pane?.cwd) {
-          p.cwd = pane.cwd;
-          try {
-            p.cwdReal = realpathSync(pane.cwd);
-          } catch {}
-        }
-        if (herdrId) {
-          p.explicitId = herdrId;
-        } else if (anc.where.mux !== 'herdr') {
-          p.blocked = 'agy outside herdr has no session id: run agy inside a herdr pane so agents-io can bind its transcript';
-        } else if (!pane) {
-          p.blocked = herdr?.answered
-            ? 'herdr does not show this agy pane: wait for herdr to detect it or check the pane'
-            : 'herdr did not answer: start herdr so agents-io can read this agy session id';
+        // agy: bound strictly by herdr `agent_session` id (never guessed, OV-2); subagents are never listed or bound.
+        const agySub = pane?.session ? this.detectAgySubagent(pane.session, now) : undefined;
+        if (agySub) {
+          p.notOurs = 'subagent';
+          if (agySub.parentId) {
+            detectedChildren.push({
+              kind: 'agy',
+              child: {
+                id: agySub.id,
+                kind: 'subagent',
+                parent: agySub.parentId,
+                state: agySub.state ?? 'running',
+                ...(agySub.role ? { role: agySub.role } : {}),
+                startedAt: agySub.startedAt ?? row.startSec * 1000,
+              },
+            });
+          }
         } else {
-          p.blocked = 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration';
+          if (pane?.cwd) {
+            p.cwd = pane.cwd;
+            try {
+              p.cwdReal = realpathSync(pane.cwd);
+            } catch {}
+          }
+          if (herdrId) {
+            p.explicitId = herdrId;
+          } else if (anc.where.mux !== 'herdr') {
+            p.blocked = 'agy outside herdr has no session id: run agy inside a herdr pane so agents-io can bind its transcript';
+          } else if (!pane) {
+            p.blocked = herdr?.answered
+              ? 'herdr does not show this agy pane: wait for herdr to detect it or check the pane'
+              : 'herdr did not answer: start herdr so agents-io can read this agy session id';
+          } else {
+            p.blocked = 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration';
+          }
         }
       } else {
         // Codex: explicit id from herdr `agent_session`, argv `resume <id>`, or a sole open rollout held
         // by this process (never reading env or credentials, OV-1); cwd from herdr pane, process cwd, or
-        // the open rollout's `session_meta`.
-        if (herdrId) p.explicitId = herdrId;
-        else if (hint) p.explicitId = hint;
-        if (pane?.cwd) {
-          p.cwd = pane.cwd;
-          try {
-            p.cwdReal = realpathSync(pane.cwd);
-          } catch {}
-        }
-        if (!anc.agentsIo && (!p.explicitId || !p.cwd)) {
-          const open = codexOpenMap?.get(row.pid);
-          if (open) {
-            if (!p.cwd && open.cwd) {
-              p.cwd = open.cwd;
-              try {
-                p.cwdReal = realpathSync(open.cwd);
-              } catch {}
-            }
-            if (!p.explicitId && open.files.length) {
-              const held = new Map<string, { path: string; cwd?: string }>();
-              for (const f of open.files) {
-                const real = realFile(f);
-                if (!real || !this.isCodexRolloutPath(real)) continue;
-                const m = codexRolloutMeta(real);
-                if (!m?.id || m.subagent || m.notOurs || !SESSION_ID.test(m.id)) continue;
-                if (!held.has(m.id)) held.set(m.id, { path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
+        // the open rollout's `session_meta`. Subagent/forked rollouts are never bound as standalone agents.
+        const codexSub = this.detectCodexSubagent(pane?.session, hint, now);
+        if (codexSub) {
+          p.notOurs = 'subagent';
+          if (codexSub.parentId) {
+            detectedChildren.push({
+              kind: 'codex',
+              child: {
+                id: codexSub.id,
+                kind: 'subagent',
+                parent: codexSub.parentId,
+                state: codexSub.state ?? 'running',
+                ...(codexSub.role ? { role: codexSub.role } : {}),
+                startedAt: codexSub.startedAt ?? row.startSec * 1000,
+              },
+            });
+          }
+        } else {
+          if (herdrId) p.explicitId = herdrId;
+          else if (hint) p.explicitId = hint;
+          if (pane?.cwd) {
+            p.cwd = pane.cwd;
+            try {
+              p.cwdReal = realpathSync(pane.cwd);
+            } catch {}
+          }
+          if (!anc.agentsIo) {
+            const open = codexOpenMap?.get(row.pid);
+            if (open) {
+              if (!p.cwd && open.cwd) {
+                p.cwd = open.cwd;
+                try {
+                  p.cwdReal = realpathSync(open.cwd);
+                } catch {}
               }
-              if (held.size === 1) {
-                const [id, info] = [...held.entries()][0]!;
-                p.explicitId = id;
-                openPath = info.path;
-                if (!p.cwd && info.cwd) {
-                  p.cwd = info.cwd;
-                  try {
-                    p.cwdReal = realpathSync(info.cwd);
-                  } catch {}
+              if (open.files.length) {
+                const held = new Map<string, { path: string; cwd?: string }>();
+                const openSubagents: Array<{ path: string; meta: CodexRolloutMeta }> = [];
+                for (const f of open.files) {
+                  const real = realFile(f);
+                  if (!real || !this.isCodexRolloutPath(real)) continue;
+                  const m = codexRolloutMeta(real);
+                  if (!m?.id || m.notOurs || !SESSION_ID.test(m.id)) continue;
+                  if (m.subagent) {
+                    openSubagents.push({ path: real, meta: m });
+                    openCodexSubagentPaths.add(real);
+                    continue;
+                  }
+                  if (!held.has(m.id)) held.set(m.id, { path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
                 }
-              } else if (held.size > 1) {
-                p.blocked = `this codex process has ${held.size} rollouts open at once: can't tell which conversation is active; reopen with \`codex resume <id>\``;
+                for (const sub of openSubagents) {
+                  if (sub.meta.parentId && sub.meta.id) {
+                    let stMtime = now;
+                    try {
+                      stMtime = statSync(sub.path).mtimeMs;
+                    } catch {}
+                    detectedChildren.push({
+                      kind: 'codex',
+                      child: {
+                        id: sub.meta.id,
+                        kind: 'subagent',
+                        parent: sub.meta.parentId,
+                        state: codexSubagentState(sub.path, stMtime, now, true),
+                        ...(sub.meta.role ? { role: sub.meta.role } : {}),
+                        ...(sub.meta.metaSec !== undefined ? { startedAt: Math.floor(sub.meta.metaSec * 1000) } : {}),
+                      },
+                    });
+                  }
+                }
+                if (!p.explicitId) {
+                  if (held.size === 1) {
+                    const [id, info] = [...held.entries()][0]!;
+                    p.explicitId = id;
+                    openPath = info.path;
+                    if (!p.cwd && info.cwd) {
+                      p.cwd = info.cwd;
+                      try {
+                        p.cwdReal = realpathSync(info.cwd);
+                      } catch {}
+                    }
+                  } else if (held.size > 1) {
+                    p.blocked = `this codex process has ${held.size} rollouts open at once: can't tell which conversation is active; reopen with \`codex resume <id>\``;
+                  } else if (openSubagents.length > 0) {
+                    // Process holds only subagent rollout(s): it is a child harness process, never a standalone agent.
+                    p.notOurs = 'subagent';
+                  }
+                }
               }
             }
           }
+          if (!p.notOurs && !p.explicitId && !p.cwd && !p.blocked) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its; start in a herdr pane or with `codex resume <id>`';
         }
-        if (!p.explicitId && !p.cwd && !p.blocked) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its; start in a herdr pane or with `codex resume <id>`';
       }
       // An unknown cwd (no live registry file) is listed: it can't bind or be followed, and its note says why.
       if (p.cwd && !this.inRoots(p.cwd, p.cwdReal)) {
@@ -767,10 +865,199 @@ export class Discovery {
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }
+    this.attachChildren(list, detectedChildren, openCodexSubagentPaths, now);
     list.sort((a, b) => a.startSec - b.startSec || a.pid - b.pid);
     this.outside = outside;
     this.last = { at: now, list };
     return list;
+  }
+
+  /**
+   * Collect live/recent harness-spawned subagent children for every bound parent in `list`
+   * (agy brain transcripts with `sender=<parent>`, Claude `<parent>/subagents/agent-*.jsonl` &
+   * legacy sidechain files, Codex open/recent subagent & forked rollouts) and attach OV-8
+   * metadata (`runningChildren` + `children`) onto each parent entry.
+   */
+  private attachChildren(
+    list: ObservedLocal[],
+    detected: ReadonlyArray<{ kind: ObservedKind; child: ExecObservedChild }>,
+    openCodexSubagentPaths: ReadonlySet<string>,
+    now: number,
+  ): void {
+    const byParent = new Map<string, Map<string, ExecObservedChild>>();
+    const addChild = (kind: ObservedKind, child: ExecObservedChild) => {
+      const key = `${kind}:${child.parent}`;
+      let map = byParent.get(key);
+      if (!map) {
+        map = new Map();
+        byParent.set(key, map);
+      }
+      const prev = map.get(child.id);
+      // Prefer 'running' over terminal states when seen from both an open FD / process and disk.
+      if (!prev || (prev.state !== 'running' && child.state === 'running')) map.set(child.id, child);
+    };
+    for (const d of detected) addChild(d.kind, d.child);
+
+    const agyParents = new Map<string, ObservedLocal>();
+    const claudeParents = new Map<string, ObservedLocal>();
+    const codexParents = new Map<string, ObservedLocal>();
+    for (const item of list) {
+      if (!item.entry.bound || !item.entry.nativeId) continue;
+      if (item.entry.kind === 'agy') agyParents.set(item.entry.nativeId, item);
+      else if (item.entry.kind === 'claude-code') claudeParents.set(item.entry.nativeId, item);
+      else if (item.entry.kind === 'codex') codexParents.set(item.entry.nativeId, item);
+    }
+
+    // 1. agy: scan `<agyHome>/brain/<childId>/.system_generated/logs/transcript.jsonl` modified since earliest parent start.
+    if (agyParents.size > 0) {
+      const minStartMs = Math.min(...[...agyParents.values()].map((x) => x.startSec * 1000)) - 5000;
+      for (const dir of this.getAgyDirs()) {
+        const brain = join(dir, 'brain');
+        let ids: string[] = [];
+        try {
+          ids = readdirSync(brain);
+        } catch {
+          continue;
+        }
+        for (const childId of ids) {
+          if (!SESSION_ID.test(childId) || agyParents.has(childId)) continue;
+          const logs = join(brain, childId, '.system_generated', 'logs');
+          let logNames: string[] = [];
+          try {
+            logNames = readdirSync(logs);
+          } catch {
+            continue;
+          }
+          const pick = logNames.includes('transcript.jsonl')
+            ? join(logs, 'transcript.jsonl')
+            : logNames.includes('transcript_full.jsonl')
+              ? join(logs, 'transcript_full.jsonl')
+              : undefined;
+          const f = pick ? realFile(pick) : undefined;
+          if (!f) continue;
+          let st;
+          try {
+            st = statSync(f);
+          } catch {
+            continue;
+          }
+          if (st.mtimeMs < minStartMs) continue;
+          const m = agyTranscriptMeta(f, st.mtimeMs, now);
+          if (!m?.subagent || !m.parentId || !agyParents.has(m.parentId)) continue;
+          addChild('agy', {
+            id: childId,
+            kind: 'subagent',
+            parent: m.parentId,
+            state: m.state ?? 'ended',
+            ...(m.role ? { role: m.role } : {}),
+            startedAt: m.startedAt ?? Math.floor(st.birthtimeMs || st.mtimeMs),
+          });
+        }
+      }
+    }
+
+    // 2. claude-code: `<project>/<parentId>/subagents/agent-*.jsonl` and legacy `<project>/agent-*.jsonl` sidechains.
+    for (const [parentId, parent] of claudeParents) {
+      if (!parent.path) continue;
+      const projectDir = dirname(parent.path);
+      const minStartMs = parent.startSec * 1000 - 5000;
+      let projNames: string[] = [];
+      try {
+        projNames = readdirSync(projectDir);
+      } catch {
+        continue;
+      }
+      if (projNames.includes(parentId)) {
+        const parentDir = join(projectDir, parentId);
+        let parentEntries: string[] = [];
+        try {
+          parentEntries = readdirSync(parentDir);
+        } catch {}
+        if (parentEntries.includes('subagents')) {
+          const subDir = join(parentDir, 'subagents');
+          let subNames: string[] = [];
+          try {
+            subNames = readdirSync(subDir);
+          } catch {}
+          for (const name of subNames) {
+            if (!name.endsWith('.jsonl') || !name.startsWith('agent-')) continue;
+            const f = realFile(join(subDir, name));
+            if (!f) continue;
+            let st;
+            try {
+              st = statSync(f);
+            } catch {
+              continue;
+            }
+            if (st.mtimeMs < minStartMs) continue;
+            const childId = name.slice(0, -'.jsonl'.length);
+            const h = safeClaudeHeader(f);
+            addChild('claude-code', {
+              id: childId,
+              kind: 'subagent',
+              parent: parentId,
+              state: claudeSubagentState(f, st.mtimeMs, now),
+              ...(h?.role ? { role: h.role } : {}),
+              startedAt: h?.startedAt ?? Math.floor(st.birthtimeMs || st.mtimeMs),
+            });
+          }
+        }
+      }
+      // Legacy top-level `agent-*.jsonl` sidechain transcripts in the same project directory.
+      for (const name of projNames) {
+        if (!name.endsWith('.jsonl') || !name.startsWith('agent-')) continue;
+        const f = realFile(join(projectDir, name));
+        if (!f) continue;
+        let st;
+        try {
+          st = statSync(f);
+        } catch {
+          continue;
+        }
+        if (st.mtimeMs < minStartMs) continue;
+        const h = safeClaudeHeader(f);
+        if (!h?.sidechain || h.parentId !== parentId) continue;
+        const childId = name.slice(0, -'.jsonl'.length);
+        addChild('claude-code', {
+          id: childId,
+          kind: 'subagent',
+          parent: parentId,
+          state: claudeSubagentState(f, st.mtimeMs, now),
+          ...(h.role ? { role: h.role } : {}),
+          startedAt: h.startedAt ?? Math.floor(st.birthtimeMs || st.mtimeMs),
+        });
+      }
+    }
+
+    // 3. codex: recent subagent / forked rollouts whose parentId matches a bound Codex parent.
+    if (codexParents.size > 0) {
+      const minStartMs = Math.min(...[...codexParents.values()].map((x) => x.startSec * 1000)) - 5000;
+      for (const f of this.walkCodexRollouts(true)) {
+        if (f.mtimeMs < minStartMs) continue;
+        const m = codexRolloutMeta(f.path);
+        if (!m?.subagent || !m.id || !m.parentId || !codexParents.has(m.parentId)) continue;
+        const openFd = openCodexSubagentPaths.has(f.path);
+        addChild('codex', {
+          id: m.id,
+          kind: 'subagent',
+          parent: m.parentId,
+          state: codexSubagentState(f.path, f.mtimeMs, now, openFd),
+          ...(m.role ? { role: m.role } : {}),
+          startedAt: m.metaSec !== undefined ? Math.floor(m.metaSec * 1000) : Math.floor(f.birthMs),
+        });
+      }
+    }
+
+    for (const item of list) {
+      if (!item.entry.bound || !item.entry.nativeId) continue;
+      const map = byParent.get(`${item.entry.kind}:${item.entry.nativeId}`);
+      if (!map || map.size === 0) continue;
+      const children = [...map.values()]
+        .sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || (b.startedAt ?? 0) - (a.startedAt ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .slice(0, MAX_OBSERVED_CHILDREN);
+      item.entry.children = children;
+      item.entry.runningChildren = children.filter((c) => c.state === 'running').length;
+    }
   }
 
   /** Resolve current tab id, workspace & tab labels for a pane-hosted herdr tab via the local `HerdrClient` (OV-9). */
@@ -782,11 +1069,25 @@ export class Discovery {
     return this.herdr ? this.herdr.resolveTabPlace(serverName, tabId, paneId) : Promise.resolve(undefined);
   }
 
-  /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */
+  /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). Rejects subagents. */
   private herdrSessionId(s: { kind: 'id' | 'path'; value: string; agent?: string }, kind: ObservedKind = 'claude-code'): string | undefined {
     if (kind === 'agy' && s.agent && s.agent !== 'agy') return undefined;
     if (kind === 'codex' && s.agent && s.agent !== 'codex') return undefined;
-    if (s.kind === 'id') return SESSION_ID.test(s.value) ? s.value : undefined;
+    if (s.kind === 'id') {
+      if (!SESSION_ID.test(s.value)) return undefined;
+      if (kind === 'agy') {
+        const f = this.findAgyTranscriptRaw(s.value);
+        if (f && agyTranscriptMeta(f)?.subagent) return undefined;
+      } else if (kind === 'codex') {
+        const f = this.findCodexRolloutRaw(s.value);
+        if (f && codexRolloutMeta(f)?.subagent) return undefined;
+      } else {
+        if (s.value.startsWith('agent-')) return undefined;
+        const f = this.findClaudeTranscriptRaw(s.value);
+        if (f && (isClaudeSubagentPath(f, s.value) || safeClaudeHeader(f)?.sidechain)) return undefined;
+      }
+      return s.value;
+    }
     let real: string;
     try {
       real = realpathSync(s.value);
@@ -801,7 +1102,10 @@ export class Discovery {
         const rest = real.slice(brain.length);
         const parts = rest.split(sep);
         const id = parts[0];
-        if (id && SESSION_ID.test(id) && parts[1] === '.system_generated' && parts[2] === 'logs') return id;
+        if (id && SESSION_ID.test(id) && parts[1] === '.system_generated' && parts[2] === 'logs') {
+          if (agyTranscriptMeta(real)?.subagent) return undefined;
+          return id;
+        }
       }
       return undefined;
     }
@@ -812,11 +1116,179 @@ export class Discovery {
     }
     if (!this.dirs.some((d) => real.startsWith(join(d, 'projects') + sep))) return undefined;
     const id = basename(real).slice(0, -'.jsonl'.length);
-    return SESSION_ID.test(id) ? id : undefined;
+    if (!SESSION_ID.test(id) || isClaudeSubagentPath(real, id) || safeClaudeHeader(real)?.sidechain) return undefined;
+    return id;
   }
 
-  /** Locate `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). */
-  private findAgyTranscript(id: string): string | undefined {
+  /** Detect whether a Claude process's registry/herdr/argv session refers to a subagent transcript. */
+  private detectClaudeSubagent(
+    regId: string | undefined,
+    session: { kind: 'id' | 'path'; value: string; agent?: string } | undefined,
+    argvId?: string,
+    regDir?: string,
+  ): { id: string; parentId?: string; role?: string; startedAt?: number } | undefined {
+    const checkPath = (p: string, fallbackId?: string) => {
+      const real = realFile(p);
+      if (!real) return undefined;
+      const id = fallbackId ?? basename(real, '.jsonl');
+      const h = safeClaudeHeader(real);
+      if (isClaudeSubagentPath(real, id) || h?.sidechain) {
+        const parentFromDir = extractClaudeSubagentParent(real);
+        return {
+          id,
+          ...((h?.parentId ?? parentFromDir) ? { parentId: h?.parentId ?? parentFromDir } : {}),
+          ...(h?.role ? { role: h.role } : {}),
+          ...(h?.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+        };
+      }
+      return undefined;
+    };
+    if (regId) {
+      if (regId.startsWith('agent-')) {
+        const f = this.findClaudeTranscriptRaw(regId, regDir);
+        const h = f ? safeClaudeHeader(f) : undefined;
+        return {
+          id: regId,
+          ...(h?.parentId ? { parentId: h.parentId } : {}),
+          ...(h?.role ? { role: h.role } : {}),
+          ...(h?.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+        };
+      }
+      const f = this.findClaudeTranscriptRaw(regId, regDir);
+      if (f) {
+        const sub = checkPath(f, regId);
+        if (sub) return sub;
+      }
+    }
+    if (session) {
+      if (session.kind === 'path') {
+        const sub = checkPath(session.value);
+        if (sub) return sub;
+      } else if (session.value.startsWith('agent-')) {
+        const f = this.findClaudeTranscriptRaw(session.value, regDir);
+        const h = f ? safeClaudeHeader(f) : undefined;
+        return {
+          id: session.value,
+          ...(h?.parentId ? { parentId: h.parentId } : {}),
+          ...(h?.role ? { role: h.role } : {}),
+          ...(h?.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+        };
+      } else {
+        const f = this.findClaudeTranscriptRaw(session.value, regDir);
+        if (f) {
+          const sub = checkPath(f, session.value);
+          if (sub) return sub;
+        }
+      }
+    }
+    if (argvId) {
+      if (argvId.startsWith('agent-')) {
+        const f = this.findClaudeTranscriptRaw(argvId, regDir);
+        const h = f ? safeClaudeHeader(f) : undefined;
+        return {
+          id: argvId,
+          ...(h?.parentId ? { parentId: h.parentId } : {}),
+          ...(h?.role ? { role: h.role } : {}),
+          ...(h?.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+        };
+      }
+      const f = this.findClaudeTranscriptRaw(argvId, regDir);
+      if (f) {
+        const sub = checkPath(f, argvId);
+        if (sub) return sub;
+      }
+    }
+    return undefined;
+  }
+
+  /** Detect whether an agy herdr session refers to a subagent transcript. */
+  private detectAgySubagent(
+    session: { kind: 'id' | 'path'; value: string; agent?: string },
+    now: number,
+  ): { id: string; parentId?: string; role?: string; startedAt?: number; state?: ExecObservedChild['state'] } | undefined {
+    if (session.agent && session.agent !== 'agy') return undefined;
+    let id: string | undefined;
+    let path: string | undefined;
+    if (session.kind === 'id') {
+      if (!SESSION_ID.test(session.value)) return undefined;
+      id = session.value;
+      path = this.findAgyTranscriptRaw(id);
+    } else {
+      const real = realFile(session.value);
+      if (!real) return undefined;
+      for (const dir of this.getAgyDirs()) {
+        const brain = join(dir, 'brain') + sep;
+        if (!real.startsWith(brain)) continue;
+        const parts = real.slice(brain.length).split(sep);
+        if (parts[0] && SESSION_ID.test(parts[0]) && parts[1] === '.system_generated' && parts[2] === 'logs') {
+          id = parts[0];
+          path = real;
+          break;
+        }
+      }
+    }
+    if (!id || !path) return undefined;
+    let mtimeMs = now;
+    try {
+      mtimeMs = statSync(path).mtimeMs;
+    } catch {}
+    const meta = agyTranscriptMeta(path, mtimeMs, now);
+    if (!meta?.subagent) return undefined;
+    return { id, ...(meta.parentId ? { parentId: meta.parentId } : {}), ...(meta.role ? { role: meta.role } : {}), ...(meta.startedAt !== undefined ? { startedAt: meta.startedAt } : {}), ...(meta.state ? { state: meta.state } : {}) };
+  }
+
+  /** Detect whether a Codex herdr session or argv hint refers to a subagent / forked rollout. */
+  private detectCodexSubagent(
+    session: { kind: 'id' | 'path'; value: string; agent?: string } | undefined,
+    hint: string | undefined,
+    now: number,
+  ): { id: string; parentId?: string; role?: string; startedAt?: number; state?: ExecObservedChild['state'] } | undefined {
+    const check = (path: string | undefined) => {
+      if (!path) return undefined;
+      const meta = codexRolloutMeta(path);
+      if (!meta?.subagent || !meta.id) return undefined;
+      let mtimeMs = now;
+      try {
+        mtimeMs = statSync(path).mtimeMs;
+      } catch {}
+      return {
+        id: meta.id,
+        ...(meta.parentId ? { parentId: meta.parentId } : {}),
+        ...(meta.role ? { role: meta.role } : {}),
+        ...(meta.metaSec !== undefined ? { startedAt: Math.floor(meta.metaSec * 1000) } : {}),
+        state: codexSubagentState(path, mtimeMs, now, true),
+      };
+    };
+    if (session && (!session.agent || session.agent === 'codex')) {
+      const p = session.kind === 'path' ? realFile(session.value) : SESSION_ID.test(session.value) ? this.findCodexRolloutRaw(session.value) : undefined;
+      const hit = check(p);
+      if (hit) return hit;
+    }
+    if (hint) {
+      const hit = check(this.findCodexRolloutRaw(hint));
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  /** Locate `<claudeDir>/projects/<slug>/<id>.jsonl` without filtering subagents (for subagent detection). */
+  private findClaudeTranscriptRaw(id: string, preferDir?: string): string | undefined {
+    const dirs = preferDir ? [preferDir, ...this.dirs.filter((d) => d !== preferDir)] : this.dirs;
+    for (const dir of dirs) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(join(dir, 'projects'));
+      } catch {}
+      for (const s of names) {
+        const f = realFile(join(dir, 'projects', s, `${id}.jsonl`));
+        if (f) return f;
+      }
+    }
+    return undefined;
+  }
+
+  /** Locate `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` without filtering subagents. */
+  private findAgyTranscriptRaw(id: string): string | undefined {
     for (const dir of this.getAgyDirs()) {
       const logs = join(dir, 'brain', id, '.system_generated', 'logs');
       const primary = realFile(join(logs, 'transcript.jsonl'));
@@ -825,6 +1297,26 @@ export class Discovery {
       if (full) return full;
     }
     return undefined;
+  }
+
+  /** Locate a non-subagent `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). */
+  private findAgyTranscript(id: string): string | undefined {
+    const f = this.findAgyTranscriptRaw(id);
+    if (!f || agyTranscriptMeta(f)?.subagent) return undefined;
+    return f;
+  }
+
+  /** Locate the newest Codex rollout (including subagents, for subagent detection) whose id equals `id`. */
+  private findCodexRolloutRaw(id: string): string | undefined {
+    let best: { path: string; mtimeMs: number } | undefined;
+    for (const f of this.walkCodexRollouts(false)) {
+      if (!basename(f.path).includes(id)) continue;
+      const meta = codexRolloutMeta(f.path);
+      if (meta?.id === id) {
+        if (!best || f.mtimeMs > best.mtimeMs) best = { path: f.path, mtimeMs: f.mtimeMs };
+      }
+    }
+    return best?.path;
   }
 
   /** Whether `real` is a Codex rollout JSONL file under one of the configured Codex homes. */
@@ -992,12 +1484,13 @@ export class Discovery {
           return this.findCodexRollout(id);
         }
         if (p.kind === 'agy') return this.findAgyTranscript(id);
+        if (id.startsWith('agent-')) return undefined;
         for (const dir of dirsFor(p)) {
           const projects = join(dir, 'projects');
           const slugs = [...new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c).map(claudeSlug))];
           for (const s of slugs) {
             const f = realFile(join(projects, s, `${id}.jsonl`));
-            if (f) return f;
+            if (f && !isClaudeSubagentPath(f, id) && !safeClaudeHeader(f)?.sidechain) return f;
           }
           let names: string[] = [];
           try {
@@ -1005,7 +1498,7 @@ export class Discovery {
           } catch {}
           for (const s of names) {
             const f = realFile(join(projects, s, `${id}.jsonl`));
-            if (f) return f;
+            if (f && !isClaudeSubagentPath(f, id) && !safeClaudeHeader(f)?.sidechain) return f;
           }
         }
         return undefined;
@@ -1048,7 +1541,7 @@ export class Discovery {
               names = readdirSync(folder);
             } catch {}
             for (const n of names) {
-              if (!n.endsWith('.jsonl') || !SESSION_ID.test(n.slice(0, -6))) continue;
+              if (!n.endsWith('.jsonl') || n.startsWith('agent-') || !SESSION_ID.test(n.slice(0, -6))) continue;
               const f = join(folder, n);
               try {
                 const st = statSync(f);
@@ -1086,8 +1579,211 @@ function realFile(p: string): string | undefined {
   }
 }
 
-/** A candidate's first lines: empty (no user or assistant line), a side chain, written by an SDK run. */
-function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?: boolean } {
+/** Whether a Claude transcript path or id belongs to a subagent (`<parentId>/subagents/*.jsonl` or `agent-*.jsonl`). */
+export function isClaudeSubagentPath(path: string, id?: string): boolean {
+  if (id !== undefined && id.startsWith('agent-')) return true;
+  if (basename(path).startsWith('agent-')) return true;
+  return basename(dirname(path)) === 'subagents';
+}
+
+/** Extract parent session id from `<project>/<parentId>/subagents/agent-*.jsonl`. */
+function extractClaudeSubagentParent(path: string): string | undefined {
+  const parts = path.split(sep);
+  const idx = parts.lastIndexOf('subagents');
+  if (idx > 0) {
+    const candidate = parts[idx - 1];
+    if (candidate && SESSION_ID.test(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** Read at most `TAIL_BYTES` from the end of a file as UTF-8 text (best-effort, bounded). */
+function readTailText(path: string): string {
+  try {
+    const st = statSync(path);
+    const len = Math.min(st.size, TAIL_BYTES);
+    if (len <= 0) return '';
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(len);
+      const n = readSync(fd, buf, 0, len, Math.max(0, st.size - len));
+      return buf.subarray(0, n).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+/** Parse the last complete JSON object line from a text slice. */
+function lastJsonLine(text: string): Record<string, unknown> | undefined {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i]!.trim();
+    if (!l) continue;
+    try {
+      const v = JSON.parse(l) as unknown;
+      if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>;
+    } catch {}
+  }
+  return undefined;
+}
+
+const AGY_SENDER = /\[Message\][^\n]*\bsender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b/;
+const SUBAGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export interface AgyTranscriptMeta {
+  subagent?: boolean;
+  parentId?: string;
+  role?: string;
+  startedAt?: number;
+  state?: ExecObservedChild['state'];
+}
+
+function jsonStringField(raw: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const m = re.exec(raw);
+  if (!m) return undefined;
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return m[1];
+  }
+}
+
+const CODEX_SUBAGENT_SOURCE = /"source"\s*:\s*(?:"subagent"|\{\s*"sub[Aa]gent"\s*:)/;
+const CODEX_THREAD_SOURCE_SUBAGENT = /"thread_source"\s*:\s*"subagent"/;
+
+/**
+ * Inspect an `agy` transcript's line 0 (and tail for state): detects subagents / workflow workers
+ * spawned from another session via `SYSTEM_MESSAGE` carrying `[Message] ... sender=<parentId>` or
+ * explicit `parentConversationId` / `isSubagent` metadata (OV-8: returns metadata only, never content).
+ */
+export function agyTranscriptMeta(path: string, mtimeMs?: number, now = Date.now()): AgyTranscriptMeta | undefined {
+  let text: string;
+  let truncated = false;
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(HEADER_BYTES);
+      const n = readSync(fd, buf, 0, HEADER_BYTES, 0);
+      truncated = n === HEADER_BYTES;
+      text = buf.subarray(0, n).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  const firstLine = text.split('\n').find((l) => l.trim().length > 0);
+  if (!firstLine) return undefined;
+  let subagent = false;
+  let parentId: string | undefined;
+  let role: string | undefined;
+  let startedAt: number | undefined;
+  const pickId = (x: unknown) => (typeof x === 'string' && SUBAGENT_ID.test(x) ? x : undefined);
+
+  let parsedOk = false;
+  let v: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(firstLine) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      v = parsed as Record<string, unknown>;
+      parsedOk = true;
+    }
+  } catch {
+    // Line 0 may exceed HEADER_BYTES (e.g. a subagent invoked with a large prompt/diff): fall back to prefix scan.
+  }
+
+  if (parsedOk && v) {
+    const explicitParent = pickId(v.parentConversationId) ?? pickId(v.parent_conversation_id) ?? pickId(v.parentId) ?? pickId(v.parent_id);
+    if (explicitParent) {
+      subagent = true;
+      parentId = explicitParent;
+    }
+    if (v.isSubagent === true || v.is_subagent === true || v.source === 'SUBAGENT') {
+      subagent = true;
+    }
+    if (v.type === 'SYSTEM_MESSAGE' && typeof v.content === 'string') {
+      const m = AGY_SENDER.exec(v.content);
+      if (m) {
+        subagent = true;
+        parentId ??= m[1];
+      }
+    }
+    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+      const r = v[k];
+      if (typeof r === 'string' && r.trim()) {
+        role = r.trim().slice(0, 128);
+        break;
+      }
+    }
+    const rawTs = typeof v.created_at === 'string' ? v.created_at : typeof v.timestamp === 'string' ? v.timestamp : undefined;
+    if (rawTs !== undefined) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) startedAt = ms;
+    }
+  } else if (truncated) {
+    const explicitParent =
+      pickId(jsonStringField(firstLine, 'parentConversationId')) ??
+      pickId(jsonStringField(firstLine, 'parent_conversation_id')) ??
+      pickId(jsonStringField(firstLine, 'parentId')) ??
+      pickId(jsonStringField(firstLine, 'parent_id'));
+    if (explicitParent) {
+      subagent = true;
+      parentId = explicitParent;
+    }
+    if (/"isSubagent"\s*:\s*true/.test(firstLine) || /"is_subagent"\s*:\s*true/.test(firstLine) || /"source"\s*:\s*"SUBAGENT"/.test(firstLine)) {
+      subagent = true;
+    }
+    if (jsonStringField(firstLine, 'type') === 'SYSTEM_MESSAGE') {
+      const m = AGY_SENDER.exec(firstLine);
+      if (m) {
+        subagent = true;
+        parentId ??= m[1];
+      }
+    }
+    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+      const r = jsonStringField(firstLine, k);
+      if (r && r.trim()) {
+        role = r.trim().slice(0, 128);
+        break;
+      }
+    }
+    const rawTs = jsonStringField(firstLine, 'created_at') ?? jsonStringField(firstLine, 'timestamp');
+    if (rawTs !== undefined) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) startedAt = ms;
+    }
+  } else {
+    return undefined;
+  }
+  let state: ExecObservedChild['state'] | undefined;
+  if (subagent) {
+    const tail = lastJsonLine(readTailText(path)) ?? v;
+    const status = typeof tail?.status === 'string' ? tail.status : undefined;
+    const type = typeof tail?.type === 'string' ? tail.type : undefined;
+    const hasTools = Array.isArray(tail?.tool_calls) && tail.tool_calls.length > 0;
+    if (status === 'RUNNING') state = 'running';
+    else if (type === 'ERROR_MESSAGE') state = status === 'CANCELLED' ? 'ended' : 'failed';
+    else if (type === 'PLANNER_RESPONSE' && status === 'DONE' && !hasTools) state = 'completed';
+    else {
+      const mtime = mtimeMs ?? (() => { try { return statSync(path).mtimeMs; } catch { return 0; } })();
+      state = now - mtime <= CHILD_ACTIVE_WINDOW_MS ? 'running' : 'ended';
+    }
+  }
+  return {
+    ...(subagent ? { subagent } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(role ? { role } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(state ? { state } : {}),
+  };
+}
+
+/** A candidate's first lines: empty (no user or assistant line), a side chain (with parentId), written by an SDK run. */
+function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?: boolean; parentId?: string; role?: string; startedAt?: number } {
   const fd = openSync(path, 'r');
   let text: string;
   try {
@@ -1100,6 +1796,9 @@ function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?:
   let empty = true;
   let sidechain = false;
   let notOurs = false;
+  let parentId: string | undefined;
+  let role: string | undefined;
+  let startedAt: number | undefined;
   for (const line of text.split('\n').slice(0, HEADER_LINES)) {
     if (line.startsWith('{"type":"api-request')) continue;
     let v: Record<string, unknown>;
@@ -1108,11 +1807,63 @@ function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?:
     } catch {
       continue;
     }
-    if (v.isSidechain === true) sidechain = true;
+    if (v.type === 'user' || v.type === 'assistant') {
+      // A sidechain/subagent transcript starts with `isSidechain: true`; an inline sidechain line later in a parent transcript does not make the parent a subagent.
+      if (empty && v.isSidechain === true) {
+        sidechain = true;
+        if (parentId === undefined) {
+          const sid = typeof v.parentSessionId === 'string' && v.parentSessionId ? v.parentSessionId : typeof v.sessionId === 'string' && v.sessionId ? v.sessionId : undefined;
+          if (sid && SUBAGENT_ID.test(sid)) parentId = sid;
+        }
+      }
+      empty = false;
+    }
+    if (role === undefined) {
+      for (const k of ['subagent_type', 'agentType', 'agent_role', 'role'] as const) {
+        const r = v[k];
+        if (typeof r === 'string' && r.trim() && r !== 'user' && r !== 'assistant') {
+          role = r.trim().slice(0, 128);
+          break;
+        }
+      }
+    }
+    if (startedAt === undefined && typeof v.timestamp === 'string') {
+      const ms = Date.parse(v.timestamp);
+      if (Number.isFinite(ms)) startedAt = ms;
+    }
     if (typeof v.entrypoint === 'string' && v.entrypoint !== 'cli') notOurs = true;
-    if (v.type === 'user' || v.type === 'assistant') empty = false;
   }
-  return { ...(empty ? { empty } : {}), ...(sidechain ? { sidechain } : {}), ...(notOurs ? { notOurs } : {}) };
+  return {
+    ...(empty ? { empty } : {}),
+    ...(sidechain ? { sidechain } : {}),
+    ...(notOurs ? { notOurs } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(role ? { role } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+  };
+}
+
+function safeClaudeHeader(path: string): ReturnType<typeof header> | undefined {
+  try {
+    return header(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Determine state of a Claude Code subagent transcript from its tail (OV-8: metadata only). */
+function claudeSubagentState(path: string, mtimeMs: number, now: number): ExecObservedChild['state'] {
+  const tail = lastJsonLine(readTailText(path));
+  if (tail) {
+    if (tail.isError === true || tail.subtype === 'error') return 'failed';
+    if (tail.type === 'result') return tail.is_error === true ? 'failed' : 'completed';
+    if (tail.type === 'assistant') {
+      const msg = tail.message as { stop_reason?: unknown; content?: unknown } | undefined;
+      const hasToolUse = Array.isArray(msg?.content) && msg!.content.some((b) => (b as { type?: unknown })?.type === 'tool_use');
+      if (msg?.stop_reason === 'end_turn' || (!hasToolUse && msg?.stop_reason !== 'tool_use')) return 'completed';
+    }
+  }
+  return now - mtimeMs <= CHILD_ACTIVE_WINDOW_MS ? 'running' : 'ended';
 }
 
 /** All canonical `<codexHome>/sessions/` prefixes (including resolved symlink targets of `sessions/` itself). */
@@ -1225,14 +1976,27 @@ export async function readProcOpenCodexFilesBatch(pids: readonly number[], codex
   return out;
 }
 
-/** First lines of a Codex rollout: `session_meta` id, cwd, session creation time, subagent flag, originator, and whether any event exists. */
-function codexRolloutMeta(path: string): { id?: string; cwd?: string; metaSec?: number; subagent?: boolean; notOurs?: boolean; empty?: boolean } | undefined {
+export interface CodexRolloutMeta {
+  id?: string;
+  cwd?: string;
+  metaSec?: number;
+  subagent?: boolean;
+  parentId?: string;
+  role?: string;
+  notOurs?: boolean;
+  empty?: boolean;
+}
+
+/** First lines of a Codex rollout: `session_meta` id, cwd, session creation time, subagent flags + parentId + role, originator, and whether any event exists. */
+export function codexRolloutMeta(path: string): CodexRolloutMeta | undefined {
   let text: string;
+  let truncated = false;
   try {
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.allocUnsafe(HEADER_BYTES);
       const n = readSync(fd, buf, 0, HEADER_BYTES, 0);
+      truncated = n === HEADER_BYTES;
       text = buf.subarray(0, n).toString('utf8');
     } finally {
       closeSync(fd);
@@ -1242,20 +2006,70 @@ function codexRolloutMeta(path: string): { id?: string; cwd?: string; metaSec?: 
   }
   const lines = text.split('\n').filter(Boolean);
   if (!lines.length) return undefined;
-  let first: Record<string, any>;
+  let first: Record<string, any> | undefined;
   try {
-    first = JSON.parse(lines[0]!);
+    const parsed = JSON.parse(lines[0]!) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) first = parsed as Record<string, any>;
   } catch {
+    // Line 0 may exceed HEADER_BYTES (e.g. large base_instructions): fall back to prefix scan when truncated.
+  }
+
+  let id: string | undefined;
+  let cwd: string | undefined;
+  let metaSec: number | undefined;
+  let subagent = false;
+  let parentId: string | undefined;
+  let role: string | undefined;
+  let notOurs = false;
+
+  if (first) {
+    if (first.type !== 'session_meta' || !first.payload || typeof first.payload !== 'object') return undefined;
+    const p = first.payload as Record<string, any>;
+    id = typeof p.id === 'string' ? p.id : undefined;
+    cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
+    const parsedMetaMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
+    metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
+    const hasSourceSubagent =
+      p.source === 'subagent' ||
+      (typeof p.source === 'object' && p.source !== null && ('subagent' in p.source || 'subAgent' in p.source));
+    const subObj = typeof p.source === 'object' && p.source !== null ? (p.source.subagent ?? p.source.subAgent) : undefined;
+    const explicitParent =
+      subObj?.thread_spawn?.parent_thread_id ??
+      subObj?.threadSpawn?.parentThreadId ??
+      subObj?.parent_thread_id ??
+      p.parent_thread_id ??
+      p.parentThreadId;
+    const hasExplicitParent = typeof explicitParent === 'string' && explicitParent.length > 0;
+    // User-initiated `codex fork` sets `forked_from_id` with `source: "cli"` — never classify a user fork as a subagent.
+    subagent = p.thread_source === 'subagent' || hasSourceSubagent || hasExplicitParent;
+    const forkedFrom = typeof p.forked_from_id === 'string' && p.forked_from_id.length > 0 ? p.forked_from_id : undefined;
+    const rawParent = subagent ? (explicitParent ?? forkedFrom) : undefined;
+    parentId = typeof rawParent === 'string' && SUBAGENT_ID.test(rawParent) ? rawParent : undefined;
+    const rawRole = p.agent_role ?? subObj?.thread_spawn?.agent_role ?? subObj?.threadSpawn?.agentRole ?? subObj?.agent_role;
+    role = typeof rawRole === 'string' && rawRole.trim() ? rawRole.trim().slice(0, 128) : undefined;
+    notOurs = p.originator === 'agents_io';
+  } else if (truncated) {
+    const l0 = lines[0]!;
+    if (jsonStringField(l0, 'type') !== 'session_meta') return undefined;
+    id = jsonStringField(l0, 'id');
+    cwd = jsonStringField(l0, 'cwd');
+    const ts = jsonStringField(l0, 'timestamp');
+    const parsedMetaMs = ts !== undefined ? Date.parse(ts) : NaN;
+    metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
+    const explicitParent = jsonStringField(l0, 'parent_thread_id') ?? jsonStringField(l0, 'parentThreadId');
+    subagent =
+      CODEX_SUBAGENT_SOURCE.test(l0) ||
+      CODEX_THREAD_SOURCE_SUBAGENT.test(l0) ||
+      (explicitParent !== undefined && explicitParent.length > 0);
+    const forkedFrom = jsonStringField(l0, 'forked_from_id');
+    const rawParent = subagent ? (explicitParent ?? (forkedFrom && forkedFrom.length > 0 ? forkedFrom : undefined)) : undefined;
+    parentId = rawParent !== undefined && SUBAGENT_ID.test(rawParent) ? rawParent : undefined;
+    const rawRole = jsonStringField(l0, 'agent_role') ?? jsonStringField(l0, 'agentRole');
+    role = rawRole && rawRole.trim() ? rawRole.trim().slice(0, 128) : undefined;
+    notOurs = jsonStringField(l0, 'originator') === 'agents_io';
+  } else {
     return undefined;
   }
-  if (first.type !== 'session_meta' || !first.payload || typeof first.payload !== 'object') return undefined;
-  const p = first.payload as Record<string, any>;
-  const id = typeof p.id === 'string' ? p.id : undefined;
-  const cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
-  const parsedMetaMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
-  const metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
-  const subagent = p.thread_source === 'subagent' || (typeof p.source === 'object' && p.source !== null && 'subagent' in p.source);
-  const notOurs = p.originator === 'agents_io';
   // A header-only rollout with no turns/messages yet is empty (not claimed by guessing).
   let empty = true;
   for (const raw of lines.slice(1, HEADER_LINES)) {
@@ -1267,7 +2081,28 @@ function codexRolloutMeta(path: string): { id?: string; cwd?: string; metaSec?: 
       }
     } catch {}
   }
-  return { ...(id ? { id } : {}), ...(cwd ? { cwd } : {}), ...(metaSec !== undefined ? { metaSec } : {}), ...(subagent ? { subagent } : {}), ...(notOurs ? { notOurs } : {}), ...(empty ? { empty } : {}) };
+  return {
+    ...(id ? { id } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(metaSec !== undefined ? { metaSec } : {}),
+    ...(subagent ? { subagent } : {}),
+    ...(parentId ? { parentId } : {}),
+    ...(role ? { role } : {}),
+    ...(notOurs ? { notOurs } : {}),
+    ...(empty ? { empty } : {}),
+  };
+}
+
+/** Determine state of a Codex subagent rollout from its tail and open-FD status (OV-8: metadata only). */
+function codexSubagentState(path: string, mtimeMs: number, now: number, openFd: boolean): ExecObservedChild['state'] {
+  const tail = lastJsonLine(readTailText(path));
+  if (tail && tail.type === 'event_msg' && tail.payload && typeof tail.payload === 'object') {
+    const pt = (tail.payload as { type?: unknown }).type;
+    if (pt === 'task_complete' || pt === 'turn_complete') return 'completed';
+    if (pt === 'turn_aborted' || pt === 'error') return 'failed';
+    if (pt === 'task_started' || pt === 'user_message') return openFd || now - mtimeMs <= CHILD_ACTIVE_WINDOW_MS ? 'running' : 'ended';
+  }
+  return openFd || now - mtimeMs <= CHILD_ACTIVE_WINDOW_MS ? 'running' : 'ended';
 }
 
 export type { Binding };

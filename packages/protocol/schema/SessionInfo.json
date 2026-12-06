@@ -684,6 +684,17 @@
           "type": "number"
         }
       }
+    },
+    "parent": {
+      "type": "string"
+    },
+    "sessionKind": {
+      "const": "subagent",
+      "type": "string"
+    },
+    "runningChildren": {
+      "minimum": 0,
+      "type": "integer"
     }
   }
 }

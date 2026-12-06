@@ -61,6 +61,14 @@ export interface KernelWaitsDeps {
   send?(route: ReplyRoute, line: { operationId: string; sessionKey: string; text: string; actions?: { id: string; label: string }[] }): Promise<unknown>;
   /** Delivered once per claimed event for a session waiter (`{ session: string }`). */
   onSessionWait?(w: Wait, d: WaitDelivery): void;
+  /** Feature `dispatches` (EX-9): called when a wait is stopped (`deleted: false`) or deleted (`deleted: true`). */
+  onWaitStopped?(waitId: string, deleted: boolean): void;
+  /** Feature `dispatches` (EX-9): called when a user-facing `wait.add` creates an active wait. */
+  onWaitAdded?(wait: Wait): void;
+  /** Feature `dispatches` (EX-9): called when `wait.resume` reactivates a stopped wait. */
+  onWaitResumed?(wait: Wait): void;
+  /** Feature `dispatches` (EX-9): called when a wait finishes (`state` becomes `"done"`). */
+  onWaitDone?(wait: Wait, delivery: WaitDelivery): void;
   settings?: WaitsSettings;
   log: LogFn;
   now?: () => number;
@@ -92,6 +100,7 @@ export class KernelWaits {
       ended: (k) => this.childEnd(k),
       settle: (k) => this.settle(k),
       onSessionWait: (w, del) => this.sessionWaitHandler?.(w, del),
+      onWaitDone: (w, del) => d.onWaitDone?.(w, del),
       rate: this.settings.rate.perChild,
       ...(this.settings.maxChildren !== undefined ? { maxChildren: this.settings.maxChildren } : {}),
       ...(send
@@ -281,9 +290,11 @@ export class KernelWaits {
       const next = this.dispatcher.stopWait(waitId)!;
       // A stale button (an old digest line, an old /waits): a finished wait is left as it is.
       if (next.state !== 'stopped') return { ok: false, text: `Wait ${waitId} already ended.` };
+      this.d.onWaitStopped?.(waitId, false);
       return { ok: true, text: `Stopped notices from ${next.child.sessionKey} (${waitId}); /waits resume ${waitId} tells them again.` };
     }
     const r = this.dispatcher.resume(waitId);
+    if (r.ok) this.d.onWaitResumed?.(r.wait);
     return r.ok ? { ok: true, text: `Notices from ${r.wait.child.sessionKey} resumed (${waitId}).` } : { ok: false, text: `Not resumed: ${r.message}` };
   }
 
@@ -293,13 +304,14 @@ export class KernelWaits {
 
   drop(id: string): void {
     this.dispatcher.delete(id);
+    this.d.onWaitStopped?.(id, true);
   }
 
   /**
    * `wait.add`. Someone who is neither an owner nor a host waits only on a session they may operate
    * (`Policy.control`): a person waiter is asked the child's questions (WN-6).
    */
-  async add(origin: Origin, f: WaitAddRequest): Promise<Outcome> {
+  async add(origin: Origin, f: WaitAddRequest, opts?: { internal?: boolean }): Promise<Outcome> {
     const child = f.child.sessionKey;
     if (child.startsWith('run:') && this.d.hub.log.head(child) === 0) return fail('not_found', `no run ${child.slice(4)} (it never started)`);
     let waiter = f.waiter;
@@ -331,7 +343,9 @@ export class KernelWaits {
     });
     if (!r.ok) return fail(r.code, r.message);
     this.dispatcher.kick(r.wait.id);
-    return ok(this.dispatcher.registry.get(r.wait.id) ?? r.wait);
+    const stored = this.dispatcher.registry.get(r.wait.id) ?? r.wait;
+    if (stored.state === 'active' && !opts?.internal) this.d.onWaitAdded?.(stored);
+    return ok(stored);
   }
 
   /** `wait.remove`: stop telling (resumable). */
@@ -339,7 +353,9 @@ export class KernelWaits {
     const w = this.dispatcher.registry.get(id);
     if (!w) return fail('not_found', `no wait ${id}`);
     if (!this.mayManage(origin, w)) return fail('forbidden', `wait ${id} is not yours to stop`);
-    return ok(this.dispatcher.stopWait(id));
+    const stopped = this.dispatcher.stopWait(id);
+    if (stopped?.state === 'stopped') this.d.onWaitStopped?.(id, false);
+    return ok(stopped);
   }
 
   /** `wait.resume`. */
@@ -348,6 +364,7 @@ export class KernelWaits {
     if (!w) return fail('not_found', `no wait ${id}`);
     if (!this.mayManage(origin, w)) return fail('forbidden', `wait ${id} is not yours to resume`);
     const r = this.dispatcher.resume(id);
+    if (r.ok) this.d.onWaitResumed?.(r.wait);
     return r.ok ? ok(r.wait) : fail(r.code, r.message);
   }
 

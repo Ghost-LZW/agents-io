@@ -86,6 +86,10 @@ export interface RunDeps {
   waitOf?(runId: string): string | undefined;
   /** Forget the wait this request registered: the run's lane did not open. */
   dropWait?(id: string): void;
+  /** Feature `dispatches` (EX-9): record a durable dispatch when a run starts. */
+  recordDispatch?(d: { runId: string; sessionKey: string; dispatchedBy?: string; upstream?: Waiter; waitId?: string; origin: Origin }): void;
+  /** Feature `dispatches` (EX-9): settle the run's dispatch record on end/cancel/timeout/recovery. */
+  settleDispatch?(frame: RunEnded): void;
   /** Called once a task run ends (for session cleanup and agent lifecycle watches). */
   onRunEnded?(frame: RunEnded, info: { agent: string }): void;
   log: LogFn;
@@ -229,6 +233,18 @@ export class Runs {
     // Before the first await: a concurrent run.start with the same inputId finds this record.
     const recorded = { input, runId: f.runId, agent: agent.name, sessionKey };
     this.d.recordRunInput(recorded);
+    try {
+      this.d.recordDispatch?.({
+        runId: f.runId,
+        sessionKey,
+        ...(f.dispatchedBy !== undefined ? { dispatchedBy: f.dispatchedBy } : {}),
+        ...(f.upstream !== undefined ? { upstream: f.upstream } : {}),
+        ...(wait?.id !== undefined ? { waitId: wait.id } : {}),
+        origin,
+      });
+    } catch (e) {
+      this.d.log('warn', `run ${f.runId}: recordDispatch failed: ${(e as Error).message}`);
+    }
     const sub = this.d.hub.subscribe({ sessionKey, tier: 'full', fromSeq: this.d.hub.log.head(sessionKey), visibility: ['participants', 'operators', 'internal'] });
     const run: ActiveRun = {
       runId: f.runId,
@@ -337,7 +353,13 @@ export class Runs {
     }
     // Still no end: the previous daemon stopped between admitting the input and starting the turn.
     const log = this.read(runId);
-    return this.frame(runId, log) ?? ended(runId, sessionKey, 'ambiguous', { code: 'host_restarted' }, log.facts);
+    const frame = this.frame(runId, log) ?? ended(runId, sessionKey, 'ambiguous', { code: 'host_restarted' }, log.facts);
+    try {
+      this.d.settleDispatch?.(frame);
+    } catch (e) {
+      this.d.log('warn', `run ${runId}: settleDispatch failed: ${(e as Error).message}`);
+    }
+    return frame;
   }
 
   /**
@@ -487,6 +509,11 @@ export class Runs {
     }
     this.d.log('info', `run ${run.runId}: ${frame.status} (exit ${frame.exitCode})${frame.error ? ` ${frame.error.code}` : ''}`);
     this.active.delete(run.runId);
+    try {
+      this.d.settleDispatch?.(frame);
+    } catch (e) {
+      this.d.log('warn', `run ${run.runId}: settleDispatch failed: ${(e as Error).message}`);
+    }
     try {
       this.d.onRunEnded?.(frame, { agent: run.agentName });
     } catch (e) {
