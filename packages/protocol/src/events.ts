@@ -181,15 +181,47 @@ export const ObserveDeclaration = Type.Object(
 export type ObserveDeclaration = Static<typeof ObserveDeclaration>;
 
 /**
- * Latest single-message context window occupancy (feature `session.context`):
+ * Where `ContextUsage.limit` came from (feature `session.context.limit`, INVARIANTS SI-8):
+ * - `"harness"`: explicitly reported by the harness / SDK / transcript (e.g. Claude SDK `modelUsage.contextWindow`, Codex `model_context_window`, agy `context_window`).
+ * - `"model"`: declared on the model itself (an explicit `[1m]` / `[200k]` window suffix on the model id, or `contextWindow` from the machine's model resolver catalog/resolve contract).
+ * - `"config"`: explicitly declared by the operator in agents-io config (`contextWindows` or `harnesses.<name>.contextWindow`).
+ */
+export const ContextLimitSource = Type.Union([
+  Type.Literal('harness'),
+  Type.Literal('model'),
+  Type.Literal('config'),
+]);
+export type ContextLimitSource = Static<typeof ContextLimitSource>;
+
+const MODEL_WINDOW_MARKER = /\[\s*(\d+(?:\.\d+)?)\s*([km])\s*\]/i;
+
+/**
+ * Parse an explicit bracketed context-window marker from a model id (e.g. `[1m]` -> `1_000_000`,
+ * `[200k]` -> `200_000`). Parses explicit size syntax only — never a model-name lookup table (SI-8).
+ */
+export function parseModelContextWindow(model: string | undefined): number | undefined {
+  if (typeof model !== 'string' || !model) return undefined;
+  const m = MODEL_WINDOW_MARKER.exec(model);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const mult = m[2]!.toLowerCase() === 'm' ? 1_000_000 : 1_000;
+  const tokens = Math.round(n * mult);
+  return tokens >= 1_000 && tokens <= 100_000_000 ? tokens : undefined;
+}
+
+/**
+ * Latest single-message context window occupancy (feature `session.context`, `session.context.limit`):
  * - `used`: tokens occupying the context window in the latest model call (never a turn or session cumulative sum).
- * - `limit`: context window size in tokens when explicitly reported by the harness or transcript; omitted when unknown (never guessed).
+ * - `limit`: context window size in tokens when known from an entitled source; omitted when unknown (never guessed).
+ * - `limitSource`: where `limit` came from (`"harness"` | `"model"` | `"config"`); present whenever `limit` is set, omitted when `limit` is absent.
  * - `updatedAt`: epoch ms when this occupancy reading was recorded.
  */
 export const ContextUsage = Type.Object(
   {
     used: Type.Integer({ minimum: 0 }),
     limit: Type.Optional(Type.Integer({ minimum: 1 })),
+    limitSource: Type.Optional(ContextLimitSource),
     updatedAt: Type.Optional(Type.Number()),
   },
   { additionalProperties: true },

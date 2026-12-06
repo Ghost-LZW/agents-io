@@ -4082,6 +4082,22 @@
                           "minimum": 1,
                           "type": "integer"
                         },
+                        "limitSource": {
+                          "anyOf": [
+                            {
+                              "const": "harness",
+                              "type": "string"
+                            },
+                            {
+                              "const": "model",
+                              "type": "string"
+                            },
+                            {
+                              "const": "config",
+                              "type": "string"
+                            }
+                          ]
+                        },
                         "updatedAt": {
                           "type": "number"
                         }

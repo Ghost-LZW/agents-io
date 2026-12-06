@@ -66,6 +66,8 @@ export const CatalogEntry = Type.Object(
     /** The model id, for display. */
     model: Type.Optional(Type.String()),
     effort: Type.Optional(Type.String()),
+    /** Feature `session.context.limit` (SI-8): model context window size in tokens when the host's catalog knows it. */
+    contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
   },
   { additionalProperties: true },
 );
@@ -84,6 +86,8 @@ export const ResolvedModel = Type.Object(
     model: Type.Optional(Type.String()),
     effort: Type.Optional(Type.String()),
     profile: Type.Optional(Type.String()),
+    /** Feature `session.context.limit` (SI-8): model context window size in tokens when the host's resolver knows it. */
+    contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
   },
   { additionalProperties: true },
 );
@@ -136,15 +140,17 @@ export function checkResolved(raw: unknown, source = 'catalog'): ModelSourceResu
 }
 
 /** The display fields of a resolution and its env **keys** (PL-2: what may leave the machine). */
-export function resolvedView(name: string, r: ResolvedModel, extra: { model?: string; effort?: string } = {}): Record<string, unknown> {
+export function resolvedView(name: string, r: ResolvedModel, extra: { model?: string; effort?: string; contextWindow?: number } = {}): Record<string, unknown> {
   const model = extra.model ?? r.model;
   const effort = extra.effort ?? r.effort;
+  const contextWindow = extra.contextWindow ?? r.contextWindow;
   return {
     name,
     harness: r.harness,
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(r.profile !== undefined ? { profile: r.profile } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
     ready: true,
     envKeys: Object.keys(r.env ?? {}).sort(),
   };

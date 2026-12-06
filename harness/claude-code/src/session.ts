@@ -12,7 +12,7 @@ import type {
   RunSpec,
   SteerResult,
 } from '@agents-io/protocol';
-import { clipCompactionSummary, PrefaceMemo } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
 import { AsyncQueue } from './queue.js';
@@ -2005,14 +2005,15 @@ function claudeContextUsed(raw: unknown): number | undefined {
   return found ? Math.round(total) : undefined;
 }
 
-/** Combine latest assistant occupancy with SDK-reported `modelUsage[model].contextWindow` (never guessed or mismatched). */
+/** Combine latest assistant occupancy with SDK-reported `modelUsage[model].contextWindow` or explicit model-id window marker (never guessed). */
 function buildClaudeContext(
   used: number | undefined,
   model: string | undefined,
   modelUsage: Record<string, { contextWindow?: number }> | undefined,
-): { used: number; limit?: number; updatedAt: number } | undefined {
+): ContextUsage | undefined {
   if (used === undefined) return undefined;
   let limit: number | undefined;
+  let limitSource: ContextUsage['limitSource'];
   if (model && modelUsage && typeof modelUsage === 'object') {
     const pick = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.round(v) : undefined);
     if (modelUsage[model]) {
@@ -2027,6 +2028,14 @@ function buildClaudeContext(
         .filter((w): w is number => w !== undefined);
       if (matched.length === 1) limit = matched[0];
     }
+    if (limit !== undefined) limitSource = 'harness';
   }
-  return { used, ...(limit !== undefined ? { limit } : {}), updatedAt: Date.now() };
+  if (limit === undefined) {
+    const fromModel = parseModelContextWindow(model);
+    if (fromModel !== undefined) {
+      limit = fromModel;
+      limitSource = 'model';
+    }
+  }
+  return { used, ...(limit !== undefined ? { limit, limitSource } : {}), updatedAt: Date.now() };
 }

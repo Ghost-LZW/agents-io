@@ -1243,18 +1243,25 @@ export class SessionIndex {
     if (catchUp) this.q.ended.run(e.seq, e.sessionKey);
   }
 
-  /** Fold latest single-message context window occupancy (`usage.context`, feature `session.context`). */
+  /** Fold latest single-message context window occupancy (`usage.context`, feature `session.context`, `session.context.limit`). */
   private foldContext(e: SessionEvent, catchUp: boolean): void {
     const b = e.body;
     if (b.t === 'usage' && b.context && typeof b.context.used === 'number' && Number.isInteger(b.context.used) && b.context.used >= 0) {
       const limit = typeof b.context.limit === 'number' && Number.isInteger(b.context.limit) && b.context.limit >= 1 ? b.context.limit : undefined;
+      const rawSrc = b.context.limitSource;
+      const limitSource =
+        limit !== undefined
+          ? rawSrc === 'harness' || rawSrc === 'model' || rawSrc === 'config'
+            ? rawSrc
+            : ('harness' as const)
+          : undefined;
       const updatedAt =
         typeof b.context.updatedAt === 'number' && Number.isFinite(b.context.updatedAt)
           ? Math.floor(b.context.updatedAt)
           : typeof e.ts === 'number' && Number.isFinite(e.ts)
             ? Math.floor(e.ts)
             : Date.now();
-      const ctx: ContextUsage = { used: b.context.used, ...(limit !== undefined ? { limit } : {}), updatedAt };
+      const ctx: ContextUsage = { used: b.context.used, ...(limit !== undefined ? { limit, limitSource } : {}), updatedAt };
       this.update(e.sessionKey, { context_json: JSON.stringify(ctx) });
     }
     if (catchUp) this.q.contexted.run(e.seq, e.sessionKey);

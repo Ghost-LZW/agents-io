@@ -90,6 +90,8 @@ const LegacySection = {
   profiles: Type.Optional(Profiles),
   /** Passed through as HarnessOpenArgs.options (ClaudeCodeOptions / CodexOpenOptions). */
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  /** Feature `session.context.limit` (SI-8): operator-declared context window size in tokens for sessions on this harness instance. */
+  contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
 };
 
 const InstanceCommon = {
@@ -106,6 +108,8 @@ const InstanceCommon = {
   profiles: Type.Optional(Profiles),
   /** Passed through as HarnessOpenArgs.options (ClaudeCodeOptions / CodexOpenOptions). */
   options: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  /** Feature `session.context.limit` (SI-8): operator-declared context window size in tokens for sessions on this harness instance. */
+  contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
 };
 
 /**
@@ -431,6 +435,12 @@ const KernelFile = Type.Object(
      * Absent: agents-io's own config is the whole model source, as before.
      */
     models: Type.Optional(ModelSourceSection),
+    /**
+     * Feature `session.context.limit` (SI-8): operator-declared context window sizes (positive
+     * integer tokens) keyed by exact `modelId` or `<harnessKind>:<modelId>`. Used only when neither
+     * the harness nor the model/resolver reports a window (`limitSource: "config"`).
+     */
+    contextWindows: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 256 }), Type.Integer({ minimum: 1 }))),
     /**
      * This machine's launch material (docs/design/launch-material; INVARIANTS PL-12) for the Claude
      * Code and Codex sessions this daemon runs in its own process, as an executor's `launchMaterial`
@@ -768,6 +778,8 @@ interface InstanceBase {
   profiles: Record<string, Record<string, unknown>>;
   /** HarnessOpenArgs.options passthrough. */
   options: Record<string, unknown>;
+  /** Feature `session.context.limit` (SI-8): operator-declared context window in tokens for this harness instance. */
+  contextWindow?: number;
   /** Sessions of this instance run here (default: Config.cwd). */
   cwd?: string;
   /** Over the gateway's environment; `undefined` removes a variable. SECRET: never log values. */
@@ -933,6 +945,8 @@ export interface Config {
   tenants?: TenantsSettings;
   /** `models`: this machine's model resolver's commands (feature `models`), when configured. */
   models?: ModelSourceSection;
+  /** `contextWindows` (feature `session.context.limit`, SI-8): operator-declared model context windows (`modelId` or `<kind>:<modelId>` -> tokens). */
+  contextWindows?: Record<string, number>;
   /** `launchMaterial` (PL-12), checked, `~/` expanded, when configured. */
   launchMaterial?: LaunchMaterialSection;
 }
@@ -1437,6 +1451,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     host: c.host?.tokenFile !== undefined ? { tokenFile: path(c.host.tokenFile) } : {},
     backends,
     ...(c.models ? { models: modelsSection(c.models) } : {}),
+    ...(c.contextWindows && Object.keys(c.contextWindows).length ? { contextWindows: { ...c.contextWindows } } : {}),
     ...(c.launchMaterial ? { launchMaterial: launchSection(c.launchMaterial) } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
     ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
@@ -1919,7 +1934,7 @@ export function withDefaultInstance(c: Config, i: HarnessInstance): Config {
   return { ...c, harnesses: { ...c.harnesses, [c.defaultHarness]: i } };
 }
 
-type Section = { run?: { model?: string; effort?: string }; profiles?: Record<string, Record<string, unknown>>; options?: Record<string, unknown> };
+type Section = { run?: { model?: string; effort?: string }; profiles?: Record<string, Record<string, unknown>>; options?: Record<string, unknown>; contextWindow?: number };
 
 /**
  * The name and kind of the one instance of a config resolved with no harness kind registered that
@@ -2013,6 +2028,7 @@ function base(name: string, kind: HarnessModule | undefined, sec: Section) {
     run: { harness: name, model: sec.run?.model ?? kind?.defaults?.model ?? '', ...(sec.run?.effort ? { effort: sec.run.effort } : {}) },
     profiles: sec.profiles ?? {},
     options: sec.options ?? {},
+    ...(sec.contextWindow !== undefined ? { contextWindow: sec.contextWindow } : {}),
   };
 }
 

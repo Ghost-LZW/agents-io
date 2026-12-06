@@ -236,7 +236,7 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     });
     expect(withLast[0]!.body).toMatchObject({
       t: 'usage',
-      context: { used: 14200, limit: 272000, updatedAt: Date.parse('2026-12-06T10:00:01.000Z') },
+      context: { used: 14200, limit: 272000, limitSource: 'harness', updatedAt: Date.parse('2026-12-06T10:00:01.000Z') },
     });
 
     // When only cumulative total_token_usage is present (no last_token_usage), context is omitted.

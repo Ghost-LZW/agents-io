@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, type Body, type BodyOf, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, type Body, type BodyOf, type ContextUsage, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 type PlanStep = BodyOf<'plan.updated'>['steps'][number];
 
@@ -567,7 +567,7 @@ interface AgyTurn {
   /** Per-step usage (`stepIdx` → token counts), summed at turn completion. */
   usageByStep: Map<number, Record<string, number>>;
   /** Latest step's single-call context occupancy paired atomically with that step's reported window (never carried across steps or guessed) and timestamp. */
-  lastContext?: { used: number; limit?: number; updatedAt: number };
+  lastContext?: ContextUsage;
   /** Cumulative per-turn file counts (`diff.updated`). */
   diff?: Map<string, { added: number; removed: number }>;
 }
@@ -985,8 +985,21 @@ export class AgyTranscriptParser {
     if (cacheRead !== undefined) u.cache_read_tokens = cacheRead;
     if (cacheWrite !== undefined) u.cache_write_tokens = cacheWrite;
     if (cacheWrite1h !== undefined) u.cache_write_1h_tokens = cacheWrite1h;
-    const win = pickNum('context_window', 'model_context_window');
-    const stepLimit = win !== undefined && win >= 1 ? Math.round(win) : undefined;
+    const win = pickNum(
+      'context_window',
+      'model_context_window',
+      'contextWindow',
+      'modelContextWindow',
+      'max_context_tokens',
+      'maxContextTokens',
+      'context_limit',
+      'contextLimit',
+    );
+    const harnessLimit = win !== undefined && win >= 1 ? Math.round(win) : undefined;
+    const stepModel = typeof v.model === 'string' && v.model ? v.model : this.model;
+    const modelLimit = harnessLimit === undefined ? parseModelContextWindow(stepModel) : undefined;
+    const stepLimit = harnessLimit ?? modelLimit;
+    const limitSource = harnessLimit !== undefined ? ('harness' as const) : modelLimit !== undefined ? ('model' as const) : undefined;
     if (Object.keys(u).length) {
       turn.usageByStep.set(stepIdx, u);
       let found = false;
@@ -997,7 +1010,7 @@ export class AgyTranscriptParser {
           found = true;
         }
       }
-      if (found) turn.lastContext = { used: Math.round(total), ...(stepLimit !== undefined ? { limit: stepLimit } : {}), updatedAt: this.ts };
+      if (found) turn.lastContext = { used: Math.round(total), ...(stepLimit !== undefined ? { limit: stepLimit, limitSource } : {}), updatedAt: this.ts };
     }
   }
 

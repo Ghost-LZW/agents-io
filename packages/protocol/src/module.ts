@@ -787,6 +787,8 @@ export interface KernelNamedModel {
   profile?: string;
   /** `catalog`: the harness kind the machine's resolver listed it for (feature `models`); the session runs on an instance of that kind. */
   kind?: string;
+  /** Feature `session.context.limit` (SI-8): context window size in tokens declared by the catalog or config. */
+  contextWindow?: number;
 }
 
 /**

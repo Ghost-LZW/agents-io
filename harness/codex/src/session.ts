@@ -592,7 +592,7 @@ export class CodexSession implements HarnessSession {
               : undefined;
         const win = p.tokenUsage?.modelContextWindow;
         const limit = typeof win === 'number' && Number.isFinite(win) && win >= 1 ? Math.round(win) : undefined;
-        const context = usedRaw !== undefined ? { used: Math.round(usedRaw), ...(limit !== undefined ? { limit } : {}), updatedAt: Date.now() } : undefined;
+        const context = usedRaw !== undefined ? { used: Math.round(usedRaw), ...(limit !== undefined ? { limit, limitSource: 'harness' as const } : {}), updatedAt: Date.now() } : undefined;
         this.emit({ t: 'usage', usage: p.tokenUsage, ...(context ? { context } : {}) }, { turnId: t?.turnId, level: 'debug', audience: 'internal' });
         return;
       }

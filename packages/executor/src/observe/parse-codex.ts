@@ -544,7 +544,7 @@ export class CodexTranscriptParser {
         // Keep incremental per-request usage (`last_token_usage`) distinct from session-cumulative snapshots (`total_token_usage`).
         const usage: Record<string, unknown> = Object.keys(lastNums).length ? lastNums : Object.keys(totalNums).length ? { total: totalNums } : {};
         // Single-call context occupancy comes ONLY from `last_token_usage` (never session-cumulative `total_token_usage`).
-        let context: { used: number; limit?: number; updatedAt: number } | undefined;
+        let context: { used: number; limit?: number; limitSource?: 'harness'; updatedAt: number } | undefined;
         if (last && typeof last === 'object') {
           const l = last as Record<string, unknown>;
           const usedRaw =
@@ -555,7 +555,7 @@ export class CodexTranscriptParser {
                 : undefined;
           const win = p.info?.model_context_window;
           const limit = typeof win === 'number' && Number.isFinite(win) && win >= 1 ? Math.round(win) : undefined;
-          if (usedRaw !== undefined) context = { used: Math.round(usedRaw), ...(limit !== undefined ? { limit } : {}), updatedAt: this.ts };
+          if (usedRaw !== undefined) context = { used: Math.round(usedRaw), ...(limit !== undefined ? { limit, limitSource: 'harness' } : {}), updatedAt: this.ts };
         }
         if (Object.keys(usage).length || context) this.emit({ t: 'usage', usage, ...(context ? { context } : {}) });
         return;
