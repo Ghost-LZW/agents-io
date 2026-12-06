@@ -3,6 +3,7 @@ import type { HarnessEvent } from '@agents-io/protocol';
 import { readConfigFile } from '../config.js';
 import { expandHome } from '../paths.js';
 import { Discovery, fileKeyOf, type DiscoverOptions, type ObservedLocal } from './discover.js';
+import { AGY_PLAN_HINT, AgyTranscriptParser, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
 import { whereLine } from './session.js';
@@ -67,6 +68,7 @@ function configured(configPath: string | undefined, err: (s: string) => void): D
       ...(f.cwdRoots ? { cwdRoots: f.cwdRoots.map(expandHome) } : {}),
       ...(o.claudeConfigDirs ? { claudeConfigDirs: o.claudeConfigDirs.map(expandHome) } : {}),
       ...(o.codexHomes ? { codexHomes: o.codexHomes.map(expandHome) } : {}),
+      ...(o.agyHomes ? { agyHomes: o.agyHomes.map(expandHome) } : {}),
       ...(o.herdr ? { herdr: o.herdr } : {}),
       ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
     };
@@ -133,14 +135,26 @@ async function follow(d: Discovery, target: ObservedLocal, o: ObserveCliOptions,
   let cur = target;
   let nativeId = cur.entry.nativeId!;
   let path = cur.path!;
-  const isCodex = cur.entry.kind === 'codex';
-  const newParser = () => (isCodex ? new CodexTranscriptParser({ fileKey: fileKeyOf(nativeId, path) }) : new ClaudeTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) }));
+  const kind = cur.entry.kind;
+  const newParser = () =>
+    kind === 'codex'
+      ? new CodexTranscriptParser({ fileKey: fileKeyOf(nativeId, path) })
+      : kind === 'agy'
+        ? new AgyTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) })
+        : new ClaudeTranscriptParser({ fileKey: fileKeyOf(nativeId, path), ...(cur.cwd ? { cwd: cur.cwd } : {}) });
   let parser = newParser();
   const opening = (withPlan: boolean) =>
-    isCodex
+    kind === 'codex'
       ? findOpening(path, { opensTurn: codexOpensTurn })
-      : findOpening(path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, ...(withPlan ? { isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT } : {}) });
-  const tailFrom = (start: number) => (isCodex ? new JsonlTail(path, { keyOf: codexKey }, start) : new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey }, start));
+      : kind === 'agy'
+        ? findOpening(path, { opensTurn: agyOpensTurn, ...(withPlan ? { isPlan: agyIsPlan, planHint: AGY_PLAN_HINT } : {}) })
+        : findOpening(path, { opensTurn: claudeOpensTurn, skipPrefixes: CLAUDE_SKIP_PREFIXES, ...(withPlan ? { isPlan: claudeIsPlan, planHint: CLAUDE_PLAN_HINT } : {}) });
+  const tailFrom = (start: number) =>
+    kind === 'codex'
+      ? new JsonlTail(path, { keyOf: codexKey }, start)
+      : kind === 'agy'
+        ? new JsonlTail(path, { keyOf: agyKey, verifyTail: true }, start)
+        : new JsonlTail(path, { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey }, start);
   // A first look imports the last turn and the latest plan (§4.2); a conversation that starts under us is read whole.
   let first: ReturnType<typeof opening>;
   try {

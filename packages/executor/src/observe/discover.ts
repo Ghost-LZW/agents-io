@@ -116,6 +116,8 @@ export function programOf(command: string): string {
 const WRAPPERS = /^(node|nodejs|bun|deno|tsx)(\d+)?$/;
 const CLAUDE_SCRIPT = /(^|\/)(claude|@anthropic-ai\/claude-code\/cli\.m?js)$/;
 const CODEX_SCRIPT = /(^|\/)(codex|@openai\/codex\/bin\/codex\.m?js)$/;
+const AGY_SCRIPT = /(^|\/)(agy|antigravity-cli)(\.m?js)?$/;
+const AGY_NON_INTERACTIVE = new Set(['acp', 'serve', 'mcp']);
 /** Runtime options whose value is the next argument (`node -r x script`, `node --import tsx script`). */
 const VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--preload', '--config', '--title']);
 /** Runtime options after which there is no script (`node -e '…'`). */
@@ -133,16 +135,21 @@ function scriptOf(argv: string[]): string | undefined {
   return undefined;
 }
 
-/** `'claude-code'` or `'codex'` when the process is a terminal harness (never `codex app-server`). */
+/** `'claude-code'`, `'codex'`, or `'agy'` when the process is a terminal harness (never `codex app-server` or `agy acp`). */
 export function harnessOf(command: string): ObservedKind | undefined {
   const argv = command.split(/\s+/);
   const prog = programOf(command);
   if (prog === 'claude') return 'claude-code';
   if (prog === 'codex') return argv.includes('app-server') ? undefined : 'codex';
+  if (prog === 'agy' || prog === 'antigravity-cli') return AGY_NON_INTERACTIVE.has(argv[1] ?? '') ? undefined : 'agy';
   if (WRAPPERS.test(prog)) {
     const s = scriptOf(argv);
     if (s && CLAUDE_SCRIPT.test(s)) return 'claude-code';
     if (s && CODEX_SCRIPT.test(s)) return argv.includes('app-server') ? undefined : 'codex';
+    if (s && AGY_SCRIPT.test(s)) {
+      const idx = argv.indexOf(s);
+      return AGY_NON_INTERACTIVE.has(argv[idx + 1] ?? '') ? undefined : 'agy';
+    }
   }
   return undefined;
 }
@@ -220,6 +227,7 @@ const BAD_VALUE = /^-|[/*?[]/;
 
 /** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; or Codex `resume <id>`). */
 export function argvSessionId(command: string, kind: ObservedKind = 'claude-code'): string | undefined {
+  if (kind === 'agy') return undefined;
   const argv = command.split(/\s+/);
   if (kind === 'codex') {
     for (let i = 1; i < argv.length - 1; i++) {
@@ -275,6 +283,11 @@ export function defaultCodexHomes(env: Readonly<Record<string, string | undefine
   return existingDirs([env.CODEX_HOME, join(home, '.codex'), join(home, '.config', 'codex')]);
 }
 
+/** `$ANTIGRAVITY_CLI_CONFIG_DIR`, `~/.gemini/antigravity-cli`, `~/.config/antigravity-cli`: those that exist, once each. */
+export function defaultAgyHomes(env: Readonly<Record<string, string | undefined>> = process.env, home = homedir()): string[] {
+  return existingDirs([env.ANTIGRAVITY_CLI_CONFIG_DIR, join(home, '.gemini', 'antigravity-cli'), join(home, '.config', 'antigravity-cli')]);
+}
+
 function existingDirs(candidates: (string | undefined)[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -296,7 +309,7 @@ export interface ObservedEntry {
   /** Stable while the process lives: `d_` + base32 of a hash of its owner key. */
   ref: string;
   /** The observe instance that adopts it (`open.harness`). */
-  harness: 'observe-claude' | 'observe-codex';
+  harness: 'observe-claude' | 'observe-codex' | 'observe-agy';
   kind: ObservedKind;
   nativeId?: string;
   bound: boolean;
@@ -329,6 +342,7 @@ export interface ObservedLocal {
 export interface DiscoverOptions {
   claudeConfigDirs?: readonly string[];
   codexHomes?: readonly string[];
+  agyHomes?: readonly string[];
   /** The `ps` output (tests); default: run it. */
   ps?: () => string;
   uid?: number;
@@ -397,6 +411,7 @@ export class Discovery {
   readonly herdr: HerdrClient | undefined;
   private readonly dirs: string[];
   private resolvedCodexDirs: string[] | undefined;
+  private resolvedAgyDirs: string[] | undefined;
   private readonly home: string;
   private readonly roots: string[];
   private readonly registryCache = new Map<string, { mtimeMs: number; size: number; reg: ClaudeRegistry | undefined }>();
@@ -415,6 +430,7 @@ export class Discovery {
     this.home = o.home ?? homedir();
     this.dirs = [...(o.claudeConfigDirs ?? defaultClaudeConfigDirs(process.env, this.home))];
     if (o.codexHomes) this.resolvedCodexDirs = [...o.codexHomes];
+    if (o.agyHomes) this.resolvedAgyDirs = [...o.agyHomes];
     this.roots = (o.cwdRoots ?? ['/']).map((r) => resolve(r));
     this.herdr = o.herdr === 'off' ? undefined : new HerdrClient({ ...(o.herdrPath ? { path: o.herdrPath } : {}), ...(o.herdrExec ? { exec: o.herdrExec } : {}) });
   }
@@ -422,6 +438,11 @@ export class Discovery {
   private getCodexDirs(): string[] {
     if (!this.resolvedCodexDirs) this.resolvedCodexDirs = [...defaultCodexHomes(process.env, this.home)];
     return this.resolvedCodexDirs;
+  }
+
+  private getAgyDirs(): string[] {
+    if (!this.resolvedAgyDirs) this.resolvedAgyDirs = [...defaultAgyHomes(process.env, this.home)];
+    return this.resolvedAgyDirs;
   }
 
   /** The config dirs it reads (for a transcript found by id alone). */
@@ -449,6 +470,10 @@ export class Discovery {
     }
     if (!kind || kind === 'codex') {
       const f = this.findCodexRollout(nativeId);
+      if (f) return f;
+    }
+    if (!kind || kind === 'agy') {
+      const f = this.findAgyTranscript(nativeId);
       if (f) return f;
     }
     return undefined;
@@ -523,6 +548,25 @@ export class Discovery {
             ? "its registry file is from another process (stale): can't tell which conversation is its"
             : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
         }
+      } else if (kind === 'agy') {
+        // agy: bound strictly by herdr `agent_session` id (never guessed, OV-2); outside herdr or without an id stays unbound.
+        if (pane?.cwd) {
+          p.cwd = pane.cwd;
+          try {
+            p.cwdReal = realpathSync(pane.cwd);
+          } catch {}
+        }
+        if (herdrId) {
+          p.explicitId = herdrId;
+        } else if (anc.where.mux !== 'herdr') {
+          p.blocked = 'agy outside herdr has no session id: run agy inside a herdr pane so agents-io can bind its transcript';
+        } else if (!pane) {
+          p.blocked = herdr?.answered
+            ? 'herdr does not show this agy pane: wait for herdr to detect it or check the pane'
+            : 'herdr did not answer: start herdr so agents-io can read this agy session id';
+        } else {
+          p.blocked = 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration';
+        }
       } else {
         // Codex: explicit id from herdr `agent_session` or argv `resume <id>`; cwd from herdr pane or matched rollout.
         if (herdrId) p.explicitId = herdrId;
@@ -576,10 +620,10 @@ export class Discovery {
       // herdr's state first (§3.1); a pane herdr has not detected an agent in has none.
       const state = (m.herdr?.detected ? herdrState(m.herdr.status) : undefined) ?? registryState;
       const silent = m.herdrSilent ? (herdr?.answered ? 'herdr does not show its pane' : 'herdr did not answer') : undefined;
-      const note = b.bound ? silent : [b.note, silent].filter(Boolean).join('; ');
+      const note = b.bound ? silent : [b.note, silent && !b.note.toLowerCase().includes('herdr') ? silent : undefined].filter(Boolean).join('; ');
       const entry: ObservedEntry = {
         ref: refOf(p.owner),
-        harness: p.kind === 'codex' ? 'observe-codex' : 'observe-claude',
+        harness: p.kind === 'codex' ? 'observe-codex' : p.kind === 'agy' ? 'observe-agy' : 'observe-claude',
         kind: p.kind,
         ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
         bound: b.bound,
@@ -600,7 +644,8 @@ export class Discovery {
   }
 
   /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */
-  private herdrSessionId(s: { kind: 'id' | 'path'; value: string }, kind: ObservedKind = 'claude-code'): string | undefined {
+  private herdrSessionId(s: { kind: 'id' | 'path'; value: string; agent?: string }, kind: ObservedKind = 'claude-code'): string | undefined {
+    if (kind === 'agy' && s.agent && s.agent !== 'agy') return undefined;
     if (s.kind === 'id') return SESSION_ID.test(s.value) ? s.value : undefined;
     let real: string;
     try {
@@ -609,6 +654,17 @@ export class Discovery {
       return undefined;
     }
     if (!real.endsWith('.jsonl')) return undefined;
+    if (kind === 'agy') {
+      for (const dir of this.getAgyDirs()) {
+        const brain = join(dir, 'brain') + sep;
+        if (!real.startsWith(brain)) continue;
+        const rest = real.slice(brain.length);
+        const parts = rest.split(sep);
+        const id = parts[0];
+        if (id && SESSION_ID.test(id) && parts[1] === '.system_generated' && parts[2] === 'logs') return id;
+      }
+      return undefined;
+    }
     if (kind === 'codex') {
       if (!this.getCodexDirs().some((d) => real.startsWith(join(d, 'sessions') + sep))) return undefined;
       const meta = codexRolloutMeta(real);
@@ -617,6 +673,18 @@ export class Discovery {
     if (!this.dirs.some((d) => real.startsWith(join(d, 'projects') + sep))) return undefined;
     const id = basename(real).slice(0, -'.jsonl'.length);
     return SESSION_ID.test(id) ? id : undefined;
+  }
+
+  /** Locate `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). */
+  private findAgyTranscript(id: string): string | undefined {
+    for (const dir of this.getAgyDirs()) {
+      const logs = join(dir, 'brain', id, '.system_generated', 'logs');
+      const primary = realFile(join(logs, 'transcript.jsonl'));
+      if (primary) return primary;
+      const full = realFile(join(logs, 'transcript_full.jsonl'));
+      if (full) return full;
+    }
+    return undefined;
   }
 
   /** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
@@ -757,6 +825,7 @@ export class Discovery {
       find: (p, id) => {
         if (!SESSION_ID.test(id)) return undefined;
         if (p.kind === 'codex') return this.findCodexRollout(id);
+        if (p.kind === 'agy') return this.findAgyTranscript(id);
         for (const dir of dirsFor(p)) {
           const projects = join(dir, 'projects');
           const slugs = [...new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c).map(claudeSlug))];
@@ -778,6 +847,7 @@ export class Discovery {
       exists: (path) => existsSync(path),
       candidates: (p) => {
         const out: BindCandidate[] = [];
+        if (p.kind === 'agy') return out;
         if (p.kind === 'codex') {
           const cwds = new Set([p.cwd, p.cwdReal].filter((c): c is string => !!c));
           if (!cwds.size) return out;

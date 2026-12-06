@@ -16,7 +16,7 @@ import { ObserveHarness, type ObservePace } from './session.js';
  * a kind a config names: a configured instance named `observe-…` is skipped at load.
  */
 
-export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude', codex: 'observe-codex' };
+export const OBSERVE_INSTANCE: Record<ObserveSettings['kinds'][number], string> = { 'claude-code': 'observe-claude', codex: 'observe-codex', agy: 'observe-agy' };
 
 /** Never built from a config entry: its adapter comes from `observeInstance`. */
 const observeModule: HarnessModule<undefined> = {
@@ -86,6 +86,7 @@ export function addObserveInstances(
   const observer = new Observer({
     ...(s.claudeConfigDirs ? { claudeConfigDirs: s.claudeConfigDirs } : {}),
     ...(s.codexHomes ? { codexHomes: s.codexHomes } : {}),
+    ...(s.agyHomes ? { agyHomes: s.agyHomes } : {}),
     cwdRoots: cfg.cwdRoots,
     herdr: s.herdr,
     ...(s.herdrPath ? { herdrPath: s.herdrPath } : {}),

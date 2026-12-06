@@ -159,4 +159,18 @@ describe('transcript tail (observe-only §4.1)', () => {
     const ids = events.filter((e) => e.body.t === 'item.completed').map((e) => e.itemId);
     expect(new Set(ids).size).toBe(ids.length);
   });
+
+  it('verifyTail detects an in-place rewrite of the exact same byte length on the same inode', () => {
+    const path = join(tmp(), 'agy.jsonl');
+    const a = JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'RUNNING', content: 'wait' }) + '\n';
+    const b = JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: 'wait123' }) + '\n';
+    expect(Buffer.byteLength(a)).toBe(Buffer.byteLength(b));
+    writeFileSync(path, a);
+    const t = new JsonlTail(path, { keyOf: (v) => `${(v as { step_index?: number }).step_index}:${(v as { status?: string }).status}`, verifyTail: true });
+    expect(t.poll().lines).toHaveLength(1);
+    // Overwrite in place with exact same length and inode: first poll scans for old key, second reports lost.
+    writeFileSync(path, b);
+    expect(t.poll()).toEqual({ lines: [] });
+    expect(t.poll()).toEqual({ lines: [], rewritten: 'lost' });
+  });
 });

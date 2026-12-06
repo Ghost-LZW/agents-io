@@ -65,11 +65,13 @@ export const ExecutorConfigSchema = Type.Object(
           /** Default true: observe instances appear in the inventory and the observed list is sent. */
           enabled: Type.Optional(Type.Boolean()),
           /** Default: every observable kind that is installed (on PATH) or has a config dir here. */
-          harnesses: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex')]))),
+          harnesses: Type.Optional(Type.Array(Type.Union([Type.Literal('claude-code'), Type.Literal('codex'), Type.Literal('agy')]))),
           /** Default: `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`, those that exist. */
           claudeConfigDirs: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           /** Default: `$CODEX_HOME`, `~/.codex`, `~/.config/codex`, those that exist. */
           codexHomes: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+          /** Default: `$ANTIGRAVITY_CLI_CONFIG_DIR`, `~/.gemini/antigravity-cli`, `~/.config/antigravity-cli`, those that exist. */
+          agyHomes: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           /** `auto` (default: ask the machine's herdr when a terminal agent runs in it) or `off`. */
           herdr: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('off')])),
           /** Default `herdr` on PATH. */
@@ -239,11 +241,13 @@ export interface PaneSettings {
 
 /** The `observe` section resolved (observe-only §2.2). */
 export interface ObserveSettings {
-  kinds: ('claude-code' | 'codex')[];
+  kinds: ('claude-code' | 'codex' | 'agy')[];
   /** Absent: the defaults (`defaultClaudeConfigDirs`). */
   claudeConfigDirs?: string[];
   /** Absent: the defaults (`defaultCodexHomes`). */
   codexHomes?: string[];
+  /** Absent: the defaults (`defaultAgyHomes`). */
+  agyHomes?: string[];
   herdr: 'auto' | 'off';
   herdrPath?: string;
   /** `observe.input` (default `pane`). */
@@ -429,16 +433,20 @@ export function observeSettings(file: ExecutorConfigFile, env: Readonly<Record<s
   if (o.enabled === false) return undefined;
   const dirs = o.claudeConfigDirs?.map(path);
   const codexDirs = o.codexHomes?.map(path);
-  const installed = (kind: 'claude-code' | 'codex') =>
+  const agyDirs = o.agyHomes?.map(path);
+  const installed = (kind: 'claude-code' | 'codex' | 'agy') =>
     kind === 'claude-code'
       ? findOnPath('claude', env.PATH) !== undefined || (dirs ?? [env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude'), join(homedir(), '.config', 'claude')]).some((d) => !!d && existsSync(d))
-      : findOnPath('codex', env.PATH) !== undefined || (codexDirs ?? [env.CODEX_HOME, join(homedir(), '.codex'), join(homedir(), '.config', 'codex')]).some((d) => !!d && existsSync(d));
-  const kinds = o.harnesses ?? (['claude-code', 'codex'] as const).filter(installed);
+      : kind === 'codex'
+        ? findOnPath('codex', env.PATH) !== undefined || (codexDirs ?? [env.CODEX_HOME, join(homedir(), '.codex'), join(homedir(), '.config', 'codex')]).some((d) => !!d && existsSync(d))
+        : findOnPath('agy', env.PATH) !== undefined || (agyDirs ?? [env.ANTIGRAVITY_CLI_CONFIG_DIR, join(homedir(), '.gemini', 'antigravity-cli'), join(homedir(), '.config', 'antigravity-cli')]).some((d) => !!d && existsSync(d));
+  const kinds = o.harnesses ?? (['claude-code', 'codex', 'agy'] as const).filter(installed);
   if (!kinds.length) return undefined;
   return {
     kinds: [...kinds],
     ...(dirs ? { claudeConfigDirs: dirs } : {}),
     ...(codexDirs ? { codexHomes: codexDirs } : {}),
+    ...(agyDirs ? { agyHomes: agyDirs } : {}),
     herdr: o.herdr ?? 'auto',
     ...(o.herdrPath ? { herdrPath: o.herdrPath } : {}),
     input: o.input ?? 'pane',

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 
 /*
@@ -23,6 +24,11 @@ export interface TailOptions {
   maxLine?: number;
   /** The key a rewrite resumes after (Claude `uuid`). */
   keyOf?: (value: unknown) => string | undefined;
+  /**
+   * Verify a bounded tail digest before `offset` whenever size or mtime/ctime changes, catching
+   * in-place step rewrites that keep the same inode and size or land a newline at `offset - 1`.
+   */
+  verifyTail?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -33,6 +39,7 @@ export interface TailPoll {
 }
 
 const CHUNK = 1024 * 1024;
+const VERIFY_TAIL_BYTES = 4096;
 export const MAX_LINE = 16 * 1024 * 1024;
 const NL = 0x0a;
 
@@ -56,6 +63,8 @@ export class JsonlTail {
   private skipping = false;
   /** After a rewrite: the key being looked for in the new file (lines before it are not handed on). */
   private seek: string | undefined;
+  /** Tail witness before `offset` when `opts.verifyTail` is enabled. */
+  private tailDigest: string | undefined;
   private readonly skip: Buffer[];
   private readonly maxLine: number;
 
@@ -77,6 +86,7 @@ export class JsonlTail {
     this.seek = undefined;
     this.lastKey = undefined;
     this.fileId = undefined;
+    this.tailDigest = undefined;
   }
 
   poll(): TailPoll {
@@ -87,13 +97,15 @@ export class JsonlTail {
       return { lines: [] };
     }
     const id = `${st.dev}:${st.ino}`;
+    const checkContinues = st.size !== this.readTo || (this.opts.verifyTail === true && this.tailDigest !== undefined);
     if (this.fileId === undefined) this.fileId = id;
-    else if (id !== this.fileId || st.size < this.offset || (st.size !== this.readTo && !this.continuesAt(st.size))) {
+    else if (id !== this.fileId || st.size < this.offset || (checkContinues && !this.continuesAt(st.size))) {
       const nothingRead = this.offset === 0 && this.seek === undefined;
       this.fileId = id;
       this.offset = 0;
       this.readTo = -1;
       this.skipping = false;
+      this.tailDigest = undefined;
       this.seek ??= this.lastKey;
       // Nothing read yet: the new file is read from its start. Read but no key to find again: lost.
       if (this.seek === undefined && !nothingRead) return { lines: [], rewritten: 'lost' };
@@ -121,12 +133,32 @@ export class JsonlTail {
       const k = this.opts.keyOf?.(line.value);
       if (k !== undefined) this.lastKey = k;
     });
+    if (this.opts.verifyTail && this.offset > 0 && !this.skipping && this.seek === undefined) this.tailDigest = this.digestAt(this.offset);
     return { lines, ...(rewritten ? { rewritten } : {}) };
+  }
+
+  /** SHA-256 of the last `VERIFY_TAIL_BYTES` bytes ending at `end`. */
+  private digestAt(end: number): string | undefined {
+    const start = Math.max(0, end - VERIFY_TAIL_BYTES);
+    const len = end - start;
+    if (len <= 0) return undefined;
+    const fd = openSync(this.path, 'r');
+    try {
+      const b = Buffer.allocUnsafe(len);
+      const n = readSync(fd, b, 0, len, start);
+      if (n !== len) return undefined;
+      return createHash('sha256').update(b).digest('hex');
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** The byte before `offset` is still a line end (a file rewritten in place, as long as before, is not). */
   private continuesAt(size: number): boolean {
     if (this.offset === 0 || this.skipping || size < this.offset) return true;
+    if (this.opts.verifyTail && this.tailDigest !== undefined) {
+      return this.digestAt(this.offset) === this.tailDigest;
+    }
     const fd = openSync(this.path, 'r');
     try {
       const b = Buffer.alloc(1);
