@@ -48,7 +48,12 @@ async function deployment(raw: Record<string, unknown>, o: { dir?: string; modul
   cleanups.push(stop);
   const text = (i: number) => {
     const s = chat.sent[i]!;
-    return (s.edits.at(-1)?.text ?? s.msg.text ?? '').split(dir).join('<dir>').replace(/\btp_[0-9a-f]+\b/g, 'tp_<id>');
+    return (s.edits.at(-1)?.text ?? s.msg.text ?? '')
+      .split(dir)
+      .join('<dir>')
+      .replace(/\btp_[0-9a-f]+\b/g, 'tp_<id>')
+      .replace(/\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{2}:\d{2}\b/g, '<date>')
+      .replace(/\bactive \d{2}:\d{2}\b/g, 'active <time>');
   };
   const transcript: string[] = [];
   /** The owner says `said`; the first new message (or the first that `reply` picks) is its answer, kept in the transcript. */
@@ -146,9 +151,10 @@ describe('run-config chat commands', () => {
     expect(status[1]).toBe('agent helper · claude-code (claude-code) · model opus (set here)');
     // Where it runs (feature session.placement): the directory with the machine, harness and what the harness runs (the turn's planned model, none reported since).
     expect(status[2]).toBe('Where: local <dir> · claude-code (claude-code) · running opus');
+    expect(status[3]).toBe('Started: claude-code 0.0.0 · model haiku · effort unknown · headless · <date> · active <time>');
     expect(status.join('\n')).not.toContain('Plan mode');
     // What the session can do names no /compact the chat does not have (CL-1).
-    expect(status[4]).toBe('can: stop, approvals, questions; cannot: steer (queued instead)');
+    expect(status[5]).toBe('can: stop, approvals, questions; cannot: steer (queued instead)');
 
     // A registry without the module: the same.
     const without = new ModuleRegistry(

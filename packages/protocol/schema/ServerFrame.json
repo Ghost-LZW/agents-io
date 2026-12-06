@@ -2004,6 +2004,206 @@
                   "type": "object",
                   "required": [
                     "t",
+                    "machine",
+                    "hosting"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.started",
+                      "type": "string"
+                    },
+                    "machine": {
+                      "type": "string"
+                    },
+                    "machineId": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "instance": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "versionFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "probe",
+                          "type": "string"
+                        },
+                        {
+                          "const": "transcript",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "client": {
+                      "type": "string"
+                    },
+                    "hosting": {
+                      "anyOf": [
+                        {
+                          "const": "headless",
+                          "type": "string"
+                        },
+                        {
+                          "const": "pane",
+                          "type": "string"
+                        },
+                        {
+                          "const": "terminal",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "adopted": {
+                      "type": "boolean"
+                    },
+                    "tab": {
+                      "type": "object",
+                      "required": [
+                        "mux",
+                        "server",
+                        "id"
+                      ],
+                      "properties": {
+                        "mux": {
+                          "const": "herdr",
+                          "type": "string"
+                        },
+                        "server": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "pane": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "modelName": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "modelFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "asked",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "effort": {
+                      "type": "string"
+                    },
+                    "effortFrom": {
+                      "anyOf": [
+                        {
+                          "const": "reported",
+                          "type": "string"
+                        },
+                        {
+                          "const": "asked",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "nativeStartedAt": {
+                      "type": "number"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "agent": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "modelSource": {
+                      "type": "string"
+                    },
+                    "profile": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "permissionMode": {
+                      "type": "string"
+                    },
+                    "flags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "envKeys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "catalog": {
+                      "type": "object",
+                      "required": [
+                        "model"
+                      ],
+                      "properties": {
+                        "model": {
+                          "type": "string"
+                        },
+                        "rev": {
+                          "type": "string"
+                        },
+                        "profile": {
+                          "type": "string"
+                        },
+                        "profileRev": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "launchMaterial": {
+                      "type": "object",
+                      "required": [
+                        "v",
+                        "rev"
+                      ],
+                      "properties": {
+                        "v": {
+                          "type": "number"
+                        },
+                        "rev": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "restart": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
                     "why",
                     "transcript"
                   ],
@@ -2146,6 +2346,9 @@
                       "type": "string"
                     },
                     "model": {
+                      "type": "string"
+                    },
+                    "version": {
                       "type": "string"
                     }
                   }

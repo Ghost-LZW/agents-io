@@ -258,6 +258,7 @@ class HarnessBridge implements BridgedHarness {
         if (!check(OpenResult, v)) throw new HarnessBridgeError('bad_result', `open answered ${preview(v)}: ${errors(OpenResult, v).slice(0, 3).join('; ')}`, false);
         if (v.nativeId !== undefined) s.native = v.nativeId;
         if (v.nativeId !== undefined && v.client) this.clients.set(v.nativeId, v.client);
+        if (v.started) s.started = v.started;
       }
     } catch (err) {
       s.end();
@@ -504,6 +505,7 @@ class BridgedSession implements HarnessSession {
   readonly queue = new AsyncQueue<HarnessEvent>();
   readonly events: AsyncIterable<HarnessEvent> = this.queue;
   native: string | undefined;
+  started: HarnessSession['started'];
   // Present when the program's caps say it has them.
   readonly cancelQueued?: (inputIds: string[]) => Promise<void>;
   readonly inject?: (inputs: InputRecord[]) => Promise<void>;

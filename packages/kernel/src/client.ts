@@ -25,6 +25,8 @@ import {
   type SessionCreateAnswer,
   type SessionCreateArgs,
   type SessionRenameAnswer,
+  type SessionInfoAnswer,
+  type SessionInfoQuery,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
   type SessionHistoryAnswer,
@@ -343,6 +345,13 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.rename', sessionKey, title, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionRenameAnswer;
+  }
+
+  /** What a session was started with and how it stands now (`session.info`, feature `session.info`, SI-3). */
+  async sessionInfo(q: SessionInfoQuery): Promise<SessionInfoAnswer> {
+    const r = (await this.request({ type: 'session.info', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionInfoAnswer;
   }
 
   /**

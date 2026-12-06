@@ -297,6 +297,44 @@ export const Body = Type.Union([
     by: Type.String(),
   }),
   /**
+   * What a harness start ran with (feature `session.info`, INVARIANTS SI-3): written by the daemon
+   * only (the lane drops one an adapter sends) when a start differs from the session's last recorded
+   * one (first open, adoption, pane restart in a new tab, version/model/effort change); an idle
+   * reopen with identical fields writes nothing. Moves no time (`lastAt`), does not place or
+   * unarchive the session. Durable, card tier, never withheld, never pushed into agent context (SI-6).
+   */
+  T('session.started', {
+    machine: Type.String(),
+    machineId: Type.Optional(Type.String()),
+    kind: Type.Optional(Type.String()),
+    instance: Type.Optional(Type.String()),
+    version: Type.Optional(Type.String()),
+    versionFrom: Type.Optional(Type.Union([Type.Literal('reported'), Type.Literal('probe'), Type.Literal('transcript')])),
+    client: Type.Optional(Type.String()),
+    hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')]),
+    adopted: Type.Optional(Type.Boolean()),
+    tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String(), pane: Type.Optional(Type.String()) })),
+    cwd: Type.Optional(Type.String()),
+    modelName: Type.Optional(Type.String()),
+    model: Type.Optional(Type.String()),
+    modelFrom: Type.Optional(Type.Union([Type.Literal('reported'), Type.Literal('asked')])),
+    effort: Type.Optional(Type.String()),
+    effortFrom: Type.Optional(Type.Union([Type.Literal('reported'), Type.Literal('asked')])),
+    nativeStartedAt: Type.Optional(Type.Number()),
+    by: Type.Optional(Type.String()),
+    agent: Type.Optional(Type.String()),
+    target: Type.Optional(Type.String()),
+    modelSource: Type.Optional(Type.String()),
+    profile: Type.Optional(Type.String()),
+    mode: Type.Optional(Type.String()),
+    permissionMode: Type.Optional(Type.String()),
+    flags: Type.Optional(Type.Array(Type.String())),
+    envKeys: Type.Optional(Type.Array(Type.String())),
+    catalog: Type.Optional(Type.Object({ model: Type.String(), rev: Type.Optional(Type.String()), profile: Type.Optional(Type.String()), profileRev: Type.Optional(Type.String()) })),
+    launchMaterial: Type.Optional(Type.Object({ v: Type.Number(), rev: Type.String() })),
+    restart: Type.Optional(Type.Boolean()),
+  }),
+  /**
    * The hook point before a pane-hosted session's agent is ended and its herdr tab closed (feature
    * `pane.close`, docs/design/session-placement §5.7): written by the executor that runs it, once
    * the close passed every refusal and right before its first signal (`archive`, `close`, `clean`),
@@ -338,7 +376,7 @@ export const Body = Type.Union([
    * CLI run; a session opened for the turn has booted by then). With the turn's id when one runs.
    * Hosts time a turn's start by it; the native event stays for operators (HC-6).
    */
-  T('session.ready', { nativeId: Type.Optional(Type.String()), model: Type.Optional(Type.String()) }),
+  T('session.ready', { nativeId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), version: Type.Optional(Type.String()) }),
   /**
    * The turn's model was switched within the turn: by the harness itself (Claude Code's
    * `model_fallback`, a refusal fallback) or by agents-io's own deadlines (`first_byte_timeout`,

@@ -407,6 +407,9 @@ export const ExecObserved = Type.Object(
     state: Type.String(),
     input: Type.String(),
     note: Type.Optional(Type.String()),
+    /** Feature `origin` (SI-3, OV-8): registry metadata only (never titles or content). */
+    version: Type.Optional(Type.String({ maxLength: 64 })),
+    client: Type.Optional(Type.String({ maxLength: 64 })),
   },
   { additionalProperties: true },
 );
@@ -812,6 +815,30 @@ export const ExecPaneStart = Type.Object({
 export type ExecPaneStart = Static<typeof ExecPaneStart>;
 
 /** `open` answers this. No absolute path is returned. */
+/** Feature `origin` (SI-3): what an executor open learned about the harness start. */
+export const ExecStarted = Type.Object(
+  {
+    version: Type.Optional(Type.String({ maxLength: 64 })),
+    createdBy: Type.Optional(Type.String({ maxLength: 64 })),
+    model: Type.Optional(Type.String({ maxLength: 128 })),
+    effort: Type.Optional(Type.String({ maxLength: 64 })),
+    client: Type.Optional(Type.String({ maxLength: 64 })),
+    startedAt: Type.Optional(Type.Number()),
+    flags: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 32 })),
+    permissionMode: Type.Optional(Type.String({ maxLength: 64 })),
+  },
+  { additionalProperties: true },
+);
+export type ExecStarted = Static<typeof ExecStarted>;
+
+/** Feature `pane.tab` (SI-3): the herdr tab agents-io opened for a pane-hosted session. */
+export const ExecTab = Type.Object({
+  server: Type.String({ minLength: 1, maxLength: 128 }),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  pane: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+});
+export type ExecTab = Static<typeof ExecTab>;
+
 export const ExecOpenValue = Type.Object({
   esid: ExecEsid,
   mode: Type.Union([Type.Literal('rebound'), Type.Literal('opened'), Type.Literal('rebuilt')]),
@@ -821,6 +848,10 @@ export const ExecOpenValue = Type.Object({
   hosting: Type.Optional(Type.Union([Type.Literal('headless'), Type.Literal('pane')])),
   /** Feature `pane`: the tab's root pane, in herdr's names (`ObservePane`). */
   pane: Type.Optional(ObservePane),
+  /** Feature `pane.tab`: the herdr tab opened by agents-io. */
+  tab: Type.Optional(ExecTab),
+  /** Feature `origin`: what the open learned about the harness start. */
+  started: Type.Optional(ExecStarted),
   /** The directory it runs in, this machine's home shortened to `~` (PL-1). */
   cwd: Type.Optional(Type.String()),
   paneStart: Type.Optional(ExecPaneStart),
@@ -905,7 +936,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -926,7 +957,7 @@ export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
  * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'pane.tabs': EXEC_FEATURES.paneClose } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**
@@ -937,7 +968,7 @@ export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
  * `answerBytes`, the most one answer's JSON takes (a page ends early there, its `next` after the
  * last entry given), so one answer stays far below `EXEC_LIMITS.maxFrame`.
  */
-export const EXEC_PAST_LIMITS = { maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024 } as const;
+export const EXEC_PAST_LIMITS = { maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, versionChars: 64, modelChars: 128, clientChars: 64, answerBytes: 512 * 1024 } as const;
 
 /** A query's deadline on the host (it is unbound and read only: nothing waits on it but the asker). */
 export const EXEC_QUERY_DEADLINE_MS = 10_000;

@@ -1,4 +1,4 @@
-import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type Decision, type HarnessEvent, type HarnessSession, type InputRecord, type ItemSummary, type RunSpec, type SteerResult } from '@agents-io/protocol';
+import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -63,6 +63,7 @@ export interface AcpLink {
   readonly flavor: Required<Omit<AcpFlavor, 'matches' | 'displayName'>>;
   readonly blobs?: BlobAccess;
   readonly support: PromptSupport;
+  readonly agentVersion?: string;
   /** The agent takes `session/close`. */
   readonly closes: boolean;
   /** The agent takes `session/load`. */
@@ -188,6 +189,7 @@ export class AcpSession implements HarnessSession {
   private mode: { current?: string; base?: string; available: string[]; offered: AcpMode[] } = { available: [], offered: [] };
   private configOptions: SessionConfigOption[] = [];
   private modelNoticed = false;
+  started?: HarnessSessionStarted;
 
   constructor(
     private readonly link: AcpLink,
@@ -220,6 +222,17 @@ export class AcpSession implements HarnessSession {
       };
     if (o.configOptions) this.configOptions = o.configOptions;
     if (this.mode.available.length) this.link.learned({ modes: this.mode.available });
+    const modelOpt = this.configOptions.find((x) => x.category === 'model' && x.type === 'select') as (SessionConfigOption & { currentValue?: unknown }) | undefined;
+    const model = typeof modelOpt?.currentValue === 'string' && modelOpt.currentValue ? modelOpt.currentValue : undefined;
+    const version = this.link.agentVersion;
+    if (version || model || this.mode.current) {
+      this.started = {
+        ...(version ? { version } : {}),
+        ...(model ? { model } : {}),
+        ...(this.mode.current ? { permissionMode: this.mode.current } : {}),
+        client: 'acp',
+      };
+    }
   }
 
   /** Emit `session.bound` (the host persists the native id for `resume`). */

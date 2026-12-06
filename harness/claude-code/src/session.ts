@@ -215,6 +215,7 @@ export interface SessionInit {
 export class ClaudeCodeSession implements HarnessSession {
   private readonly out = new AsyncQueue<HarnessEvent>();
   readonly events: AsyncIterable<HarnessEvent> = this.out;
+  readonly started: NonNullable<HarnessSession['started']>;
 
   private q!: QueryLike;
   private sessionId: string;
@@ -280,6 +281,17 @@ export class ClaudeCodeSession implements HarnessSession {
     this.effort = init.args.run.effort;
     this.profile = init.profile;
     this.mode = init.permissionMode ?? permissionModeFor(init.profile, init.args.run.model);
+    // Allowlisted flag names only (SI-3, PL-8): never resolver arguments, paths, or values.
+    const flags: string[] = [];
+    if (this.mode) flags.push(`--permission-mode ${this.mode}`);
+    if (this.effort) flags.push(`--effort ${this.effort}`);
+    if (init.args.resume) flags.push('--resume');
+    if (this.model) flags.push('--model');
+    this.started = {
+      client: 'sdk-ts',
+      ...(this.mode ? { permissionMode: this.mode } : {}),
+      flags,
+    };
   }
 
   private readonly endHooks: (() => void)[] = [];
@@ -951,6 +963,7 @@ export class ClaudeCodeSession implements HarnessSession {
           t: 'session.ready',
           ...(m.session_id ? { nativeId: m.session_id } : {}),
           ...(typeof m.model === 'string' && m.model ? { model: m.model } : {}),
+          ...(typeof m.claude_code_version === 'string' && m.claude_code_version ? { version: m.claude_code_version } : {}),
         });
       case 'api_retry':
         return this.emit(

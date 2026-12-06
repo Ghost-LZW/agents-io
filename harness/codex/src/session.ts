@@ -7,6 +7,7 @@ import type {
   HarnessLive,
   HarnessOpenArgs,
   HarnessSession,
+  HarnessSessionStarted,
   InputRecord,
   ItemSummary,
   Level,
@@ -194,6 +195,7 @@ export class CodexSession implements HarnessSession {
   /** A `thread/settings/update` in flight: turn/start waits for it, so its overrides are computed against what the thread has. */
   private settling: Promise<void> = Promise.resolve();
   readonly live?: HarnessLive;
+  readonly started?: HarnessSessionStarted;
 
   constructor(
     private readonly host: SessionHost,
@@ -202,7 +204,9 @@ export class CodexSession implements HarnessSession {
     private readonly opts: CodexOpenOptions,
     private applied: Applied,
     adopt?: TurnSnapshot,
+    started?: HarnessSessionStarted,
   ) {
+    if (started) this.started = started;
     this.emit({ t: 'session.bound', nativeId: threadId }, { level: 'detail' });
     if (opts.live) {
       this.live = {

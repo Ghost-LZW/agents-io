@@ -32,6 +32,39 @@
           }
         }
       }
+    },
+    "started": {
+      "additionalProperties": true,
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "createdBy": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "number"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "permissionMode": {
+          "type": "string"
+        }
+      }
     }
   }
 }

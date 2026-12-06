@@ -16,7 +16,7 @@ import type {
   OwnProcessArgs,
   SessionEnvSupport,
 } from '@agents-io/protocol';
-import { codexHomeOf, codexPastSessions } from './past.js';
+import { codexHomeOf, codexPastInfo, codexPastSessions } from './past.js';
 import type { ClientInfo } from './generated/ClientInfo.js';
 import type { InitializeParams } from './generated/InitializeParams.js';
 import type { InitializeResponse } from './generated/InitializeResponse.js';
@@ -620,6 +620,10 @@ export class CodexHarness implements HarnessAdapter {
     return codexPastSessions(codexHomeOf(this.opts), q);
   }
 
+  pastInfo(nativeId: string): Promise<NativePast | undefined> {
+    return codexPastInfo(codexHomeOf(this.opts), nativeId);
+  }
+
   async probe(): Promise<{ version: string; caps: HarnessCaps }> {
     const s = await this.connect();
     const out = { version: s.version, caps: { ...CODEX_CAPS } };
@@ -719,6 +723,17 @@ export class CodexHarness implements HarnessAdapter {
       throw e;
     }
     const adopt = args.resume ? server.loadTurn(res.thread.id) : undefined;
+    const threadCreatedSec = typeof res.thread.createdAt === 'number' && Number.isFinite(res.thread.createdAt) ? res.thread.createdAt : undefined;
+    const threadCliVersion = typeof res.thread.cliVersion === 'string' && res.thread.cliVersion ? res.thread.cliVersion : undefined;
+    const started = {
+      ...(server.version ? { version: server.version } : {}),
+      ...(threadCliVersion ? { createdBy: threadCliVersion } : {}),
+      ...(typeof res.model === 'string' && res.model ? { model: res.model } : {}),
+      ...(typeof res.reasoningEffort === 'string' && res.reasoningEffort ? { effort: res.reasoningEffort } : {}),
+      ...(threadCreatedSec !== undefined ? { startedAt: Math.floor(threadCreatedSec * 1000) } : {}),
+      ...(typeof profile.approvalPolicy === 'string' ? { permissionMode: profile.approvalPolicy } : {}),
+      client: 'app-server',
+    };
     const session = new CodexSession(
       server,
       res.thread.id,
@@ -726,6 +741,7 @@ export class CodexHarness implements HarnessAdapter {
       opts,
       { model: res.model, effort: res.reasoningEffort ?? undefined, profile: args.run.profile },
       adopt,
+      started,
     );
     server.register(session);
     // Decision 17: an unverified codex version is said once, in the first session's stream too.

@@ -25,7 +25,13 @@
 > and `titleSource` with zero whole-log reads; `session.rename`, `session.titled`, `titleOf`,
 > `PastSession.titleSource: "explicit"` behind `declares: ["session.rename"]`,
 > `KernelContext.sessions.rename`, `aio rename`, `/rename`, U20 title checks, and `setAutoTitle`
-> skipping are implemented. Steps 3 onward are not built yet. The rest of this page is design. Written
+> skipping are implemented.
+> **Increment 3 built (2026-12-06: §3 `session.info`, `LaunchRecord`, `session.started`, feature
+> `session.info`, INVARIANTS SI-3 & SI-6, docs/HOSTS.md §4.33)**: `session.started` durable event,
+> `session.ready.version`, `LaunchRecord` with per-field `basis`, `SessionCounts`, `now` diffs,
+> allowlisted `flags`, names-only `envKeys`, `claudePastInfo` / `codexPastInfo` (64 KiB bounds,
+> never stored), executor `past.info` / `origin` / `pane.tab`, `KernelContext.sessions.info`,
+> `aio info`, and `/status` `"Started:"` line are implemented. Steps 4 onward are not built yet. The rest of this page is design. Written
 > against `main` at `6850d4e`; every `file:line` below was read then.
 > Builds on docs/design/session-placement (§1 `placement`, §1.2.2 the session index and
 > `session.placed`, §4 `sessions.past`, §5 pane-hosted agents, §5.7 `session.close`, PL-1 to PL-11)

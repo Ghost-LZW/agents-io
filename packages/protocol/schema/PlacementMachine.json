@@ -215,6 +215,12 @@
           },
           "note": {
             "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
           }
         }
       }

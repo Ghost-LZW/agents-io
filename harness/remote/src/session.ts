@@ -304,6 +304,10 @@ export class RemoteHarness implements HarnessAdapter {
       const e = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
       throw new RemoteError(e.code, `${name}: ${e.message}`, e.retryable);
     }
+    const openVal = res.value as { started?: HarnessSession['started']; tab?: { server: string; id: string; pane?: string } } | undefined;
+    if (openVal?.started || openVal?.tab) {
+      session.started = { ...(openVal.started ?? {}), ...(openVal.tab ? { tab: openVal.tab } : {}) };
+    }
     return session;
   }
 }
@@ -317,6 +321,7 @@ function runOf(run: RunSpec): RunSpec {
 
 export class RemoteSession implements HarnessSession, BindingSession {
   readonly events: AsyncIterable<HarnessEvent>;
+  started: HarnessSession['started'];
   private readonly route: Route;
   private readonly turns: LogTurns;
   private readonly fenced = new Set<string>();

@@ -38,12 +38,17 @@ const qerr = (e: ModelSourceError): ExecQueryError => ({ code: e.code, message: 
  */
 export type QueryPast = (args: Record<string, unknown>) => Promise<{ ok: true; value: unknown } | { ok: false; error: ExecQueryError }>;
 
-/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`); `past`: it lists its sessions (feature `past`). */
-export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels, past?: QueryPast): Promise<ExecQueryResult> {
-  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past)) return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
+/** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`); `past`: it lists its sessions (feature `past`); `pastInfo`: one session's metadata (`past.info.get`). */
+export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels, past?: QueryPast, pastInfo?: QueryPast): Promise<ExecQueryResult> {
+  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past) || (q.op === 'past.info.get' && !pastInfo))
+    return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
   if (q.op === 'models.list') return { t: 'qr', qid: q.qid, ok: true, value: await models!.list() };
   if (q.op === 'past.list') {
     const r = await past!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
+  if (q.op === 'past.info.get') {
+    const r = await pastInfo!(q.args);
     return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
   }
   const name = typeof q.args.namedModel === 'string' && q.args.namedModel !== '' ? q.args.namedModel : undefined;

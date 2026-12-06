@@ -1,5 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { routeKey, type ObserveDeclaration, type ObservePane, type SessionEvent } from '@agents-io/protocol';
+import { routeKey, type BodyOf, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -33,6 +33,14 @@ import { routeKey, type ObserveDeclaration, type ObservePane, type SessionEvent 
  *   column gets it added at open, empty: only a daemon with the column writes the event (an executor
  *   sends it only to a host that lists the feature), so no older log has one.
  */
+
+/** Folded start record from `session.started` (or synthesized from pre-feature logs), kept in `origin_json` / `start_json`. */
+export type IndexedStart = Omit<BodyOf<'session.started'>, 't'> & {
+  /** Event timestamp (epoch ms) when recorded. */
+  at?: number;
+  /** True when synthesized from pre-feature events (without a `session.started` event). */
+  synthesized?: true;
+};
 
 /** One row of the index. */
 export interface IndexRow {
@@ -70,6 +78,11 @@ export interface IndexRow {
   lastRoute?: string;
   /** Launch material (PL-12): what the latest `launch.material` said (never the text); `at` its time. */
   launch?: { state: 'applied' | 'skipped'; rev?: string; ignored?: string[]; reason?: string; at: number };
+  /** Feature `session.info` (SI-3): first start record (origin), latest start record, latest permission mode, and event counts. */
+  origin?: IndexedStart;
+  start?: IndexedStart;
+  permissionMode?: string;
+  counts?: SessionCounts;
   /** The last durable seq folded in. */
   seq: number;
   /** `session.placed` was written (or the row was built from a log that had run): none is written again. */
@@ -110,6 +123,9 @@ const RENAME_COLUMNS = ['renamed_title TEXT', 'renamed_seq INTEGER'] as const;
 /** Columns added for `AdminSession.conversation` (SI-1): folded from `turn.started.replyRoute`, caught up on older tables at open. */
 const ROUTE_COLUMNS = ['last_route TEXT', 'route_seq INTEGER'] as const;
 
+/** Columns added for `session.info` (SI-3): first start (`origin_json`), latest start (`start_json`), permission mode, counts, and catch-up seq. */
+const INFO_COLUMNS = ['origin_json TEXT', 'start_json TEXT', 'perm_mode TEXT', 'counts_json TEXT', 'info_seq INTEGER'] as const;
+
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
   lastAt: number;
@@ -121,13 +137,13 @@ const FIRST_LINE_MAX = 80;
 type Raw = Record<string, string | number | null>;
 
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
-const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route']] as const;
+const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json'], ['last_route'], ['origin_json'], ['start_json'], ['perm_mode'], ['counts_json']] as const;
 
 /** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself). */
 const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
 
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed', StatementSync>;
+  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -147,16 +163,17 @@ export class SessionIndex {
     for (const c of LAUNCH_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of RENAME_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ROUTE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
-      // Every durable event: the row exists and its seq moves on (so does how far archiving and routes are folded: `foldOne` folds them too).
+      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, and info are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq) VALUES (?1, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq) VALUES (?1, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -170,6 +187,7 @@ export class SessionIndex {
       archived: this.db.prepare('UPDATE session_index SET archived_seq = MAX(COALESCE(archived_seq, 0), ?1) WHERE session_key = ?2'),
       archivedAt: this.db.prepare('SELECT archived_at FROM session_index WHERE session_key = ?'),
       routed: this.db.prepare('UPDATE session_index SET route_seq = MAX(COALESCE(route_seq, 0), ?1) WHERE session_key = ?2'),
+      infoed: this.db.prepare('UPDATE session_index SET info_seq = MAX(COALESCE(info_seq, 0), ?1) WHERE session_key = ?2'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -189,7 +207,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -211,6 +229,11 @@ export class SessionIndex {
             // Latest reply route (`route_seq`): for older tables before `last_route` existed.
             const routeTo = row.route_seq ?? 0;
             if (routeTo < row.seq) for (const e of this.src.read(key, routeTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldRoute(e, true);
+            // Session info (`info_seq`): counts and `session.started` for older tables.
+            const infoTo = row.info_seq ?? 0;
+            if (infoTo < row.seq) {
+              for (const e of this.src.read(key, infoTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldInfo(e, true);
+            }
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             // Backfill `first_line` for observed rows folded before `user_message` items populated it.
             if (observedRow && this.raw(key)?.first_line == null) {
@@ -257,9 +280,10 @@ export class SessionIndex {
    */
   private buildRow(key: string): void {
     let ran = false;
-    for (const e of this.src.read(key, 0)) {
+    const events = this.src.read(key, 0);
+    for (const e of events) {
       this.fold(e);
-      if (e.body.t !== 'topic.changed' && e.body.t !== 'session.titled') ran = true;
+      if (e.body.t !== 'topic.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.started') ran = true;
     }
     this.fill(key, ran);
   }
@@ -289,12 +313,35 @@ export class SessionIndex {
     const bound = [...new Set([...(parse<string[]>(old.bound_json) ?? []), ...(parse<string[]>(now.bound_json) ?? [])])];
     if (bound.length) sets.bound_json = JSON.stringify(bound);
     if (old.placed === 1) sets.placed = 1;
+    const retained = this.src.read(key, 0).filter((e) => e.durability !== 'ephemeral');
+    const trimmed = retained.length === 0 || retained[0]!.seq > 1;
     // Archived: the old row's when the log it still has says nothing of it (its `session.archived` trimmed away, no input since).
-    if (typeof old.archived_at === 'number' && now.archived_at === null && !this.src.read(key, 0).some((e) => e.durability !== 'ephemeral' && archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
+    if (typeof old.archived_at === 'number' && now.archived_at === null && !retained.some((e) => archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
     // Renamed title (SI-2): the old row's when the log it still has holds no `session.titled` (its rename was trimmed away).
-    if (typeof old.renamed_title === 'string' && now.renamed_title === null && !this.src.read(key, 0).some((e) => e.durability !== 'ephemeral' && e.body.t === 'session.titled')) {
+    if (typeof old.renamed_title === 'string' && now.renamed_title === null && !retained.some((e) => e.body.t === 'session.titled')) {
       sets.renamed_title = old.renamed_title;
       if (typeof old.renamed_seq === 'number') sets.renamed_seq = old.renamed_seq;
+    }
+    // Original launch & cumulative counts (SI-3): when the log was trimmed before seq 1, never let the retained
+    // suffix overwrite an earlier `origin_json` or undercount `counts_json`.
+    if (trimmed) {
+      if (typeof old.origin_json === 'string') sets.origin_json = old.origin_json;
+      const oldCounts = parse<SessionCounts>(old.counts_json);
+      if (oldCounts) {
+        const oldSeq = typeof old.seq === 'number' ? old.seq : 0;
+        const merged: SessionCounts = { ...oldCounts };
+        for (const e of retained) {
+          if (e.seq <= oldSeq) continue;
+          const b = e.body;
+          if (b.t === 'input.admitted' && b.disposition !== 'observe_only') merged.messages++;
+          else if (b.t === 'turn.started') merged.turns++;
+          else if (b.t === 'item.completed') {
+            merged.steps++;
+            if (b.item.type === 'subagent') merged.subagents++;
+          } else if (b.t === 'request.opened') merged.requests++;
+        }
+        sets.counts_json = JSON.stringify(merged);
+      }
     }
     // When it began: the earlier of the two (a trimmed log's first event is later than the session's).
     if (typeof old.created_at === 'number' && (typeof now.created_at !== 'number' || old.created_at < now.created_at)) sets.created_at = old.created_at;
@@ -338,6 +385,7 @@ export class SessionIndex {
     this.foldListing(e);
     this.foldArchive(e, false);
     this.foldRoute(e, false);
+    this.foldInfo(e, false);
     const b = e.body;
     switch (b.t) {
       case 'session.placed':
@@ -412,8 +460,8 @@ export class SessionIndex {
    */
   private foldListing(e: SessionEvent): void {
     const key = e.sessionKey;
-    // Putting a session away/back or renaming it is not activity: its times stay (it keeps its place in the listing; a rebuild gives the same, the rule is the event's type).
-    const ts = e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
+    // Putting a session away/back, renaming it, or recording a start is not activity: its times stay (it keeps its place in the listing; a rebuild gives the same, the rule is the event's type).
+    const ts = e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.started' && typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : null;
     this.q.times.run(ts, key, e.seq);
     const b = e.body;
     if (b.t === 'session.placed') {
@@ -459,6 +507,89 @@ export class SessionIndex {
       this.update(e.sessionKey, { last_route: b.replyRoute.channel === 'local' ? null : routeKey(b.replyRoute) });
     }
     if (catchUp) this.q.routed.run(e.seq, e.sessionKey);
+  }
+
+  /**
+   * Feature `session.info` (SI-3): fold `session.started` into `origin_json` (first) and `start_json`
+   * (latest), backfill reported `model`/`version` onto `origin_json` from `session.ready` and
+   * `permission.mode`, track latest `perm_mode`, and increment the five session counters.
+   */
+  private foldInfo(e: SessionEvent, catchUp: boolean): void {
+    const key = e.sessionKey;
+    const b = e.body;
+    const sets: Record<string, string | number | null> = {};
+    const raw = this.raw(key);
+
+    if (b.t === 'session.started') {
+      const { t: _t, ...rest } = b;
+      const rec: IndexedStart = { ...rest, at: typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : Date.now() };
+      sets.start_json = JSON.stringify(rec);
+      const curOrigin = parse<IndexedStart>(raw?.origin_json);
+      if ((!curOrigin || curOrigin.synthesized) && !b.restart) sets.origin_json = JSON.stringify(rec);
+      if (b.permissionMode) sets.perm_mode = b.permissionMode;
+    } else if (b.t === 'session.ready') {
+      const origin = parse<IndexedStart>(raw?.origin_json);
+      if (origin) {
+        let changed = false;
+        const next = { ...origin };
+        if (b.model && (!next.model || next.modelFrom === 'asked')) {
+          next.model = b.model;
+          next.modelFrom = 'reported';
+          changed = true;
+        }
+        if (b.version && (!next.version || next.versionFrom === 'probe')) {
+          next.version = b.version;
+          next.versionFrom = 'reported';
+          changed = true;
+        }
+        if (changed) sets.origin_json = JSON.stringify(next);
+      }
+      if (b.version) {
+        const start = parse<IndexedStart>(raw?.start_json);
+        if (start && start.version !== b.version) {
+          sets.start_json = JSON.stringify({ ...start, version: b.version, versionFrom: 'reported' });
+        }
+      }
+    } else if (b.t === 'permission.mode') {
+      sets.perm_mode = b.mode;
+      const origin = parse<IndexedStart>(raw?.origin_json);
+      if (origin) {
+        let changed = false;
+        const next = { ...origin };
+        if (b.model && (!next.model || next.modelFrom === 'asked')) {
+          next.model = b.model;
+          next.modelFrom = 'reported';
+          changed = true;
+        }
+        if (!next.permissionMode && b.mode) {
+          next.permissionMode = b.mode;
+          changed = true;
+        }
+        if (changed) sets.origin_json = JSON.stringify(next);
+      }
+    }
+
+    // Five counters (SI-3): input.admitted (non-observe_only), turn.started, item.completed, request.opened, subagent items.
+    const counts = parse<SessionCounts>(raw?.counts_json) ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 };
+    let countChanged = raw?.counts_json == null;
+    if (b.t === 'input.admitted' && b.disposition !== 'observe_only') {
+      counts.messages++;
+      countChanged = true;
+    } else if (b.t === 'turn.started') {
+      counts.turns++;
+      countChanged = true;
+    } else if (b.t === 'item.completed') {
+      counts.steps++;
+      if (b.item.type === 'subagent') counts.subagents++;
+      countChanged = true;
+    } else if (b.t === 'request.opened') {
+      counts.requests++;
+      countChanged = true;
+    }
+    if (countChanged) sets.counts_json = JSON.stringify(counts);
+
+    if (catchUp) this.q.infoed.run(e.seq, key);
+    this.update(key, sets);
   }
 
   /**
@@ -513,6 +644,10 @@ export class SessionIndex {
     put('renamedSeq', typeof r.renamed_seq === 'number' ? r.renamed_seq : undefined);
     put('lastRoute', s('last_route'));
     put('launch', parse<NonNullable<IndexRow['launch']>>(r.launch_json));
+    put('origin', parse<IndexedStart>(r.origin_json));
+    put('start', parse<IndexedStart>(r.start_json));
+    put('permissionMode', s('perm_mode'));
+    put('counts', parse<SessionCounts>(r.counts_json));
     return out;
   }
 

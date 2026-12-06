@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionHistoryAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, TenantView } from '@agents-io/protocol';
 import { READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -148,6 +148,11 @@ local ends (as the local principal)
                                                                        (set a session's title, or --clear to fall back to its topic / first message;
                                                                         kept in its log, shown in aio sessions, --past, /status and cards;
                                                                         65 not_found, unsupported, invalid_frame; 69 older daemon; 77 not allowed)
+  aio info      (<session key> | --native <machine> <kind> <native id>) [--json]
+                                                                       (what a session was started with (launch record, basis per field,
+                                                                        changes since start, counts, git branch); --json: SessionInfoAnswer;
+                                                                        65 not_found, machine_unknown, invalid_frame; 69 older daemon;
+                                                                        75 machine away; 77 not allowed)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
@@ -265,6 +270,7 @@ const EXAMPLES: Record<string, string[]> = {
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
+  info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
@@ -424,6 +430,7 @@ export function parseCli(argv: string[]): CliArgs {
         pane: { type: 'boolean' },
         past: { type: 'boolean' },
         archived: { type: 'boolean' },
+        native: { type: 'boolean' },
         'keep-open': { type: 'boolean' },
         force: { type: 'boolean' },
         under: { type: 'boolean' },
@@ -1289,6 +1296,118 @@ async function renameCmd(a: CliArgs): Promise<number> {
       console.error(e.message);
       if (e.code === 'forbidden' || e.code === 'unauthorized') return 77;
       if (e.code === 'not_found') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** The daemon has feature `session.info`; else says so (`aio info`: upgrade it) and false. */
+async function infoSupported(client: LocalClient): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.info')) return true;
+  console.error('aio info: this daemon is older: it has no session.info (upgrade it)');
+  return false;
+}
+
+/** Human-readable lines for `aio info` (feature `session.info`, SI-3). */
+export function formatInfoLines(r: SessionInfoAnswer): string[] {
+  const l = r.launch;
+  const lines: string[] = [];
+  const head = r.sessionKey ? `session    ${r.sessionKey}` : `native     ${r.machine}/${l.harness.kind}/${r.nativeId ?? 'unknown'}`;
+  lines.push(head);
+  const running = r.running === true ? 'running' : r.running === false ? 'not running' : 'unknown';
+  lines.push(`machine    ${r.machine} · ${l.hosting}${l.adopted === true ? ' (adopted)' : ''} · ${running}`);
+  if (l.tab !== 'none' && l.tab !== 'unknown') {
+    lines.push(`tab        herdr ${l.tab.server} ${l.tab.id}${l.tab.pane ? ` (${l.tab.pane})` : ''}`);
+  }
+  lines.push(`cwd        ${l.cwd}${r.gitBranch !== 'unknown' ? ` · branch ${r.gitBranch}` : ''}`);
+  lines.push(
+    `harness    ${l.harness.kind}${l.harness.instance ? ` (${l.harness.instance})` : ''} · version ${l.harness.version} · client ${l.harness.client}`,
+  );
+  const modelBits = [l.modelId];
+  if (l.model && l.model !== l.modelId) modelBits.push(`chosen ${l.model}${l.modelSource ? ` (${l.modelSource})` : ''}`);
+  if (l.profile) modelBits.push(`profile ${l.profile}`);
+  lines.push(`model      ${modelBits.join(' · ')} · effort ${l.effort}`);
+  lines.push(`mode       ${l.mode} · permissions ${l.permissionMode}`);
+  if (l.agent) lines.push(`agent      ${l.agent} · by ${l.by}`);
+  else lines.push(`by         ${l.by}`);
+  const fmtTs = (v: number | 'unknown') => (typeof v === 'number' ? new Date(v).toISOString() : v);
+  lines.push(`started    ${fmtTs(l.startedAt)} · active ${fmtTs(l.lastActiveAt)}`);
+  if (l.flags !== 'unknown') lines.push(`flags      ${l.flags.length ? l.flags.join(', ') : '(none)'}`);
+  else lines.push(`flags      unknown`);
+  if (l.envKeys !== 'unknown') lines.push(`env keys   ${l.envKeys.length ? l.envKeys.join(', ') : '(none)'}`);
+  else lines.push(`env keys   unknown`);
+  if (l.catalog !== 'none' && l.catalog !== 'unknown') {
+    lines.push(
+      `catalog    ${l.catalog.model}${l.catalog.rev ? ` (${l.catalog.rev})` : ''}${l.catalog.profile ? ` · profile ${l.catalog.profile}${l.catalog.profileRev ? ` (${l.catalog.profileRev})` : ''}` : ''}`,
+    );
+  } else {
+    lines.push(`catalog    ${l.catalog}`);
+  }
+  if (l.launchMaterial !== 'none' && l.launchMaterial !== 'unknown') {
+    lines.push(`material   v${l.launchMaterial.v} · ${l.launchMaterial.rev}`);
+  } else {
+    lines.push(`material   ${l.launchMaterial}`);
+  }
+  if (r.now) {
+    const diffs: string[] = [];
+    if (r.now.harness?.version !== undefined) diffs.push(`version ${r.now.harness.version}`);
+    if (r.now.modelId !== undefined) diffs.push(`model ${r.now.modelId}`);
+    else if (r.now.model !== undefined) diffs.push(`model ${r.now.model}`);
+    if (r.now.effort !== undefined) diffs.push(`effort ${r.now.effort}`);
+    if (r.now.mode !== undefined) diffs.push(`mode ${r.now.mode}`);
+    if (r.now.permissionMode !== undefined) diffs.push(`permissions ${r.now.permissionMode}`);
+    if (diffs.length) lines.push(`now        ${diffs.join(' · ')}`);
+  }
+  if (r.counts !== 'unknown') {
+    lines.push(
+      `counts     ${r.counts.messages} messages · ${r.counts.turns} turns · ${r.counts.steps} steps · ${r.counts.requests} requests · ${r.counts.subagents} subagents`,
+    );
+  } else {
+    lines.push(`counts     unknown`);
+  }
+  return lines;
+}
+
+/**
+ * `aio info (<session key> | --native <machine> <kind> <native id>) [--json]` (feature `session.info`, SI-3).
+ * Exit codes: 0; 2 usage; 65 refused (`not_found`, `machine_unknown`, `invalid_frame`);
+ * 69 no daemon or older daemon; 75 machine away; 77 not allowed.
+ */
+async function infoCmd(a: CliArgs): Promise<number> {
+  const native = a.values.native === true;
+  let query: { sessionKey: string } | { machine: string; kind: string; nativeId: string };
+  if (native) {
+    if (a.rest.length !== 3) throw new ConfigError('usage: aio info --native <machine> <kind> <native id> [--json]');
+    const [machine, kind, nativeId] = a.rest as [string, string, string];
+    query = { machine, kind, nativeId };
+  } else {
+    if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio info (<session key> | --native <machine> <kind> <native id>) [--json]');
+    query = { sessionKey: a.rest[0]! };
+  }
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.sessionInfo(query);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatInfoLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await infoSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      if (e.code === 'machine_away' || e.code === 'away') return 75;
+      if (e.code === 'not_found' || e.code === 'machine_unknown') return 65;
       return 1;
     }
   } finally {
@@ -3066,7 +3185,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

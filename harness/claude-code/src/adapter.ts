@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
-import { claudeConfigDirOf, claudePastSessions } from './past.js';
+import { claudeConfigDirOf, claudePastInfo, claudePastSessions } from './past.js';
 import { readClaudeTurns } from './read-turns.js';
 import { blobResolvers } from './media.js';
 import { settingsOverlay, settingsOverlayRefused } from './overlay.js';
@@ -225,6 +225,10 @@ export class ClaudeCodeHarness implements HarnessAdapter {
    */
   pastSessions(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }> {
     return claudePastSessions(claudeConfigDirOf(this.config), q);
+  }
+
+  pastInfo(nativeId: string): Promise<NativePast | undefined> {
+    return claudePastInfo(claudeConfigDirOf(this.config), nativeId);
   }
 
   /**

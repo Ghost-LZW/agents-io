@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionHistoryPage, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -563,7 +563,7 @@ export interface ModulePlacement {
    * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
    * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'pane.tabs', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
    * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
@@ -932,6 +932,12 @@ export interface KernelContext {
      * time (`lastAt`), does not unarchive or place the session. Who may: as `archive`.
      */
     rename(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
+    /**
+     * `session.info` (feature `session.info`, docs/HOSTS.md §4.33; INVARIANTS SI-3, SI-6): what a
+     * hosted or native session was started with (`launch`), what differs now (`now`), counts, git
+     * branch, running state, and placement. Never injected into an agent's context.
+     */
+    info(q: SessionInfoQuery, origin: Origin): Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
      * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for

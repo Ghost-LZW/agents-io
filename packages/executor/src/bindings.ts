@@ -8,6 +8,7 @@ import {
   EXEC_LIMITS,
   EXEC_OBSERVED_LIMITS,
   execError,
+  filterLaunchFlags,
   type ExecAck,
   type ExecBye,
   type ExecCmd,
@@ -47,7 +48,7 @@ import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
-import { pastList, shortenMessage } from './past.js';
+import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
@@ -1303,7 +1304,14 @@ export class HostRuntime {
       );
       return;
     }
-    void answerQuery(q, this.cfg, this.paneDeps?.herdr, this.queryModels(), (args) => pastList(args, this.cfg, this.boundNatives(), this.log))
+    void answerQuery(
+      q,
+      this.cfg,
+      this.paneDeps?.herdr,
+      this.queryModels(),
+      (args) => pastList(args, this.cfg, this.boundNatives(), this.log),
+      (args) => pastInfoGet(args, this.cfg, this.log),
+    )
       // The message may name a file: this machine's home shown as `~` (PL-1).
       .catch((err: unknown) => ({ t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: shortenMessage(err), retryable: true } }))
       .then((answer) => {
@@ -1370,7 +1378,21 @@ export class HostRuntime {
       // `respond`: it takes a card's answer (observe-only §6, increment 5).
       // `past`: it answers `past.list`, its own earlier harness sessions (session-placement §4.5 step 2).
       // `pane.close`: it closes the tabs it opened itself (`paneClose`, `pane.tabs`, §5.7).
-      exec: { impl: 'aio-exec', version: EXEC_IMPL_VERSION, features: [EXEC_FEATURES.query, ...(this.paneDeps ? [EXEC_FEATURES.pane] : []), EXEC_FEATURES.models, EXEC_FEATURES.respond, EXEC_FEATURES.past, ...(this.paneDeps ? [EXEC_FEATURES.paneClose] : [])] },
+      exec: {
+        impl: 'aio-exec',
+        version: EXEC_IMPL_VERSION,
+        features: [
+          EXEC_FEATURES.query,
+          ...(this.paneDeps ? [EXEC_FEATURES.pane] : []),
+          EXEC_FEATURES.models,
+          EXEC_FEATURES.respond,
+          EXEC_FEATURES.past,
+          ...(this.paneDeps ? [EXEC_FEATURES.paneClose] : []),
+          EXEC_FEATURES.origin,
+          ...(this.paneDeps ? [EXEC_FEATURES.paneTab] : []),
+          EXEC_FEATURES.pastInfo,
+        ],
+      },
       inventory: await this.inventory(),
       defaults: { cwd: this.cfg.defaultCwd },
       buffer: { state: 'ok', unackedBytes: this.journal.unackedBytes() },
@@ -1561,7 +1583,18 @@ export class HostRuntime {
     this.opened(nb);
     if (resolution) this.warnModel(nb, resolution);
     this.launchOutcome(nb, lm.outcome);
-    return this.result(nb, c, { ok: true, value: { esid, mode: b ? 'rebuilt' : 'opened', ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) } });
+    const safeStarted = opened.started
+      ? { ...opened.started, ...(Array.isArray(opened.started.flags) ? { flags: filterLaunchFlags(opened.started.flags as string[]) } : {}) }
+      : undefined;
+    return this.result(nb, c, {
+      ok: true,
+      value: {
+        esid,
+        mode: b ? 'rebuilt' : 'opened',
+        ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
+        ...(safeStarted ? { started: safeStarted } : {}),
+      },
+    });
   }
 
   /**
@@ -1589,6 +1622,7 @@ export class HostRuntime {
       const r = await this.reopenPane(c.bid, c.gen, c.he, openBodyOf(c), b, { inst, args, ...(resolution ? { resolution } : {}), defer: true });
       if (!r.ok) return fail(r.error);
       const nb = this.journal.bindings.get(c.bid)!;
+      const p = this.journal.panes.get(c.bid);
       return this.result(nb, c, {
         ok: true,
         value: {
@@ -1597,6 +1631,7 @@ export class HostRuntime {
           ...(nb.nativeId !== undefined ? { nativeId: nb.nativeId } : {}),
           hosting: 'pane',
           ...(r.pane ? { pane: { mux: 'herdr', server: r.pane.server, id: r.pane.pane } } : {}),
+          ...(r.how !== 'again' && p?.tab ? { tab: { server: p.server ?? 'default', id: p.tab, ...(p.pane ? { pane: p.pane } : {}) } } : {}),
           cwd: shortenHome(args.cwd),
           paneStart: { state: r.how === 'again' ? 'pending' : 'started' },
         },
@@ -1644,6 +1679,8 @@ export class HostRuntime {
         ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
         hosting: 'pane',
         ...(p?.pane ? { pane: { mux: 'herdr', ...(p.server ? { server: p.server } : {}), id: p.pane } } : {}),
+        ...(p?.tab ? { tab: { server: p.server ?? 'default', id: p.tab, ...(p.pane ? { pane: p.pane } : {}) } } : {}),
+        ...(opened.started ? { started: opened.started } : {}),
         cwd: shortenHome(args.cwd),
         paneStart: { state },
       },
@@ -1657,16 +1694,16 @@ export class HostRuntime {
     instance: Instance,
     args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
     deadlineMs = this.deadlines.open,
-  ): Promise<{ ok: true; nativeId?: string } | { ok: false; error: ExecError }> {
+  ): Promise<{ ok: true; nativeId?: string; started?: Record<string, unknown> } | { ok: false; error: ExecError }> {
     const old = this.live.get(bid);
     if (old && old.instance !== instance.name) await this.closeLive(bid, 'reopened on another harness');
     this.live.delete(bid);
     const request = { type: 'open', sessionKey: bid, generation: gen, ...args } as HarnessServerRequest;
     this.opening.set(bid, []);
     try {
-      const value = (await bounded(this.dispatch(instance.name, request, instance), deadlineMs)) as { nativeId?: string };
+      const value = (await bounded(this.dispatch(instance.name, request, instance), deadlineMs)) as { nativeId?: string; started?: Record<string, unknown> };
       this.live.set(bid, { instance: instance.name, interrupting: new Set() });
-      return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}) };
+      return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}), ...(value?.started ? { started: value.started } : {}) };
     } catch (err) {
       this.opening.delete(bid);
       this.endedWhileOpening.delete(bid);

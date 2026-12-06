@@ -146,7 +146,42 @@ function view(n: NativePast): NativePast {
     ...(n.createdAt !== undefined ? { createdAt: n.createdAt } : {}),
     lastAt: n.lastAt,
     ...(n.bytes !== undefined ? { bytes: n.bytes } : {}),
+    ...(n.version !== undefined ? { version: cut(n.version, EXEC_PAST_LIMITS.versionChars) } : {}),
+    ...(n.model !== undefined ? { model: cut(n.model, EXEC_PAST_LIMITS.modelChars) } : {}),
+    ...(n.effort !== undefined ? { effort: cut(n.effort, 64) } : {}),
+    ...(n.client !== undefined ? { client: cut(n.client, EXEC_PAST_LIMITS.clientChars) } : {}),
+    ...(n.gitBranch !== undefined ? { gitBranch: cut(n.gitBranch, 256) } : {}),
   };
+}
+
+/**
+ * Feature `past.info` (SI-3, PL-10, OV-8): `past.info.get` `{ kind, nativeId }`, metadata of one
+ * native session on this machine read within the 64 KiB head/tail listing bounds, never stored.
+ */
+export async function pastInfoGet(
+  args: Record<string, unknown>,
+  cfg: ExecutorConfig,
+  log: (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', msg: string, data?: unknown) => void,
+): Promise<{ ok: true; value: NativePast } | { ok: false; error: ExecQueryError }> {
+  const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
+  const nativeId = typeof args.nativeId === 'string' && args.nativeId && args.nativeId.length <= EXEC_PAST_LIMITS.idChars ? args.nativeId : undefined;
+  if (!kind || !nativeId) return { ok: false, error: no('invalid_args', 'kind and nativeId are required') };
+  for (const inst of listing(cfg, kind)) {
+    let a: HarnessAdapter;
+    try {
+      a = inst.adapter(log);
+    } catch {
+      continue;
+    }
+    if (typeof a.pastInfo !== 'function') continue;
+    try {
+      const hit = await a.pastInfo(nativeId);
+      if (hit) return { ok: true, value: view(hit) };
+    } catch (e) {
+      return { ok: false, error: no('failed', cut(shortenMessage(e), EXEC_PAST_LIMITS.messageChars)) };
+    }
+  }
+  return { ok: false, error: no('not_found', `no ${kind} session ${nativeId} on this machine`) };
 }
 
 /** An instance that could not list, as the answer says it: its message home-shortened and cut. */
