@@ -36,6 +36,7 @@ function randomEvent(r: () => number, ts: number): { harness: string; e: Harness
     { t: 'topic.changed', conversation: 'c', to: 'tp_1', reason: 'new' },
     { t: 'notice', code: 'other', message: 'y' },
     { t: 'session.archived', archived: r() < 0.6, by: 'x' },
+    { t: 'session.titled', title: r() < 0.6 ? pick(['Alpha', 'Beta']) : null, ...(r() < 0.6 ? { titleSource: 'explicit' } : {}), by: 'x' },
     { t: 'launch.material', state: pick(['applied', 'skipped'] as const), source: 'file', ...(r() < 0.5 ? { rev: pick(['r1', 'r2']), ignored: ['plugins'] } : { reason: 'file' }) },
     { t: 'input.admitted', inputId: `i${ts}`, disposition: pick(['new_turn', 'queued', 'observe_only']), ...(r() < 0.7 ? { input: { inputId: `i${ts}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } } : {}) },
   ] as HarnessEvent['body'][]);

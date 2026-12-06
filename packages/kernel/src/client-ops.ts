@@ -26,7 +26,7 @@ import type { Outcome } from './gateway.js';
  */
 
 /** What the receipt names: the command type for a `command` frame, else the frame type. */
-export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add' | 'session.create' | 'session.config.set' | 'session.archive';
+export type OpFrameType = 'input' | 'interrupt' | 'topic.switch' | 'watch.add' | 'session.create' | 'session.config.set' | 'session.archive' | 'session.rename';
 
 /** A client frame whose `opId` the daemon honours; on any other frame or command it is an unknown field. */
 export type OpFrame = (

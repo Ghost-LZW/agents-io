@@ -408,8 +408,8 @@ export interface CompositorOptions {
    * another turn); `failed` when the turn did not complete or the message was rejected.
    */
   ack?: { doneAfterMs: number };
-  /** The session's topic title, read at every render (a topic can be renamed). */
-  title?: () => string | undefined;
+  /** The session's title, read at every render (a topic or session can be renamed); `route` is the destination route. */
+  title?: (route?: ReplyRoute) => string | undefined;
   onError?: (err: unknown) => void;
 }
 
@@ -495,10 +495,9 @@ export class Compositor {
     await Promise.all([...this.routes.values()].map((r) => r.chain).concat(this.notices));
   }
 
-  /** Refresh the latest completed card after a background topic title change. */
-  async refreshLatestTitle(): Promise<void> {
-    const title = this.o.title?.();
-    if (!title || !this.o.adapter.edit) return;
+  /** Refresh the latest completed card after a topic or session title change. */
+  async refreshLatestTitle(opts?: { skipExitCheck?: boolean; allowEmpty?: boolean }): Promise<void> {
+    if (!this.o.adapter.edit) return;
     await this.flush();
     const events = this.o.hub.log.read(this.o.sessionKey, 0);
     const completed = [...events].reverse().find((e) => e.body.t === 'turn.completed');
@@ -507,6 +506,8 @@ export class Compositor {
     const start = events.find((e) => e.body.t === 'turn.started' && e.body.turnId === turnId);
     if (start?.body.t !== 'turn.started' || !start.body.replyRoute || !this.owns(start.body.replyRoute)) return;
     const route = start.body.replyRoute;
+    const title = this.o.title?.(route);
+    if (!title && !opts?.allowEmpty) return;
     const base = `${this.o.sessionKey}:${turnId}:${routeKey(route)}`;
     const anchor = [...events].reverse().find((e) => e.body.t === 'render.anchor' && e.body.turnId === turnId && routeKey(e.body.route) === routeKey(route));
     const id = anchor?.body.t === 'render.anchor' ? anchor.body.providerMessageId : this.o.outbox.get(`${base}:final`)?.providerMessageId;
@@ -515,9 +516,9 @@ export class Compositor {
     for (const e of events) if (e.turnId === turnId || (e.body.t === 'turn.completed' && e.body.turnId === turnId)) foldTurn(view, e);
     const caps = this.o.adapter.caps(route.account);
     const checked = start.body.checked === true;
-    const msg = renderTurn(view, checked ? 'final' : (this.o.tier ?? caps.defaultTier), { route, caps, title });
-    if (!msg.channelData) return;
-    if (checked || this.o.inScope?.(route)) {
+    const msg = renderTurn(view, checked ? 'final' : (this.o.tier ?? caps.defaultTier), { route, caps, ...(title ? { title } : {}) });
+    if (!msg.channelData && !opts?.allowEmpty) return;
+    if (!opts?.skipExitCheck && (checked || this.o.inScope?.(route))) {
       // U20: a title where an outbound.scoped host checks is asked of it first (`kind: title`); held: the card keeps its title.
       const edit = this.o.adapter.edit.bind(this.o.adapter);
       const operationId = `${base}:title:${Date.now()}`;
@@ -527,7 +528,7 @@ export class Compositor {
       });
       return;
     }
-    await this.o.adapter.edit(route, id, msg, { operationId: `${base}:title`, sequence: Date.now() });
+    await this.o.adapter.edit(route, id, msg, { operationId: `${base}:title:${Date.now()}`, sequence: Date.now() });
   }
 
   /**
@@ -811,7 +812,7 @@ export class Compositor {
   }
 
   private render(r: RouteState): RenderedMessage {
-    const title = this.o.title?.();
+    const title = this.o.title?.(r.route);
     return renderTurn(r.view, r.tier, { route: r.route, caps: r.caps, ...(this.o.interruptButton ? { interrupt: true } : {}), ...(title ? { title } : {}) });
   }
 

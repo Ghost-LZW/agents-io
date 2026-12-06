@@ -90,7 +90,7 @@ export const FIXED_SESSION = 'This chat goes to one fixed session (policy.ownerS
 export interface CommandHost {
   /** May this origin operate the session (Policy.control, as for topic commands)? */
   allowed(sessionKey: string, origin: Origin): Promise<boolean>;
-  status(sessionKey: string, delivery: RouteDelivery): string;
+  status(sessionKey: string, delivery: RouteDelivery, route?: ReplyRoute | null): string | Promise<string>;
   /** `turnGoesOn`: done, but the running turn's harness cannot be stopped (CL-1): only the queue was cleared. */
   interrupt(sessionKey: string, origin: Origin, clear: boolean): Promise<CommandResult & { turnGoesOn?: boolean }>;
   /** Sessions of this flat conversation (its topics) with a turn running, the most recent first. */
@@ -180,7 +180,7 @@ export async function runCommand(
     case 'help':
       return ok(table.help);
     case 'status':
-      return ok(h.status(key, delivery));
+      return ok(await h.status(key, delivery, a.env.replyRoute ?? null));
     case 'stop': {
       // Lark's thinking bubble has a Stop that sends a plain `/stop`: it may belong to a topic left
       // running behind the current one, so with nothing running here the chat's running turn stops.

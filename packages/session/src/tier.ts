@@ -33,6 +33,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'config.changed',
   // Feature `session.archive`: the session was put away or back (no content), so every client's list follows.
   'session.archived',
+  // Feature `session.rename`: the session's title set or cleared by a person (SI-2), so every client's list follows.
+  'session.titled',
   // Feature `pane.close`: a pane-hosted session's agent is about to end and its tab to close (the hook point; no content).
   'session.closing',
   // Launch material (PL-12): what a launch got (a rev, names; no content), so a card client re-reads the placement.

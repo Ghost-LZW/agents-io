@@ -59,6 +59,7 @@ import type {
   SessionCreateArgs,
   SessionsPastAnswer,
   SessionArchiveAnswer,
+  SessionRenameAnswer,
   SessionCloseAnswer,
   SessionAdoptArgs,
   SessionAdoptAnswer,
@@ -1074,6 +1075,8 @@ export interface KernelBackend {
   sessionsPast(q: SessionsPastQuery, origin: Origin): Promise<{ ok: true; value: SessionsPastAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.archive`: the `session.archive` frame, as `origin`. */
   archiveSession(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.sessions.rename`: the `session.rename` frame, as `origin`. */
+  renameSession(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
@@ -1278,6 +1281,12 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.archive takes the caller's origin`);
         const o = isObject(opts) ? opts : {};
         return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin, { ...(typeof o.close === 'boolean' ? { close: o.close } : {}), ...(o.force === true ? { force: true } : {}) });
+      },
+      rename: (sessionKey, title, origin, opts) => {
+        if (title !== null && typeof title !== 'string') throw new Error(`module ${id}: sessions.rename takes (sessionKey, title: string | null, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.rename takes the caller's origin`);
+        const o = isObject(opts) ? opts : {};
+        return live().renameSession(text(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);

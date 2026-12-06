@@ -24,6 +24,7 @@ import {
   type Placement,
   type SessionCreateAnswer,
   type SessionCreateArgs,
+  type SessionRenameAnswer,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
   type SessionHistoryAnswer,
@@ -331,6 +332,17 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.archive', sessionKey, archived, ...(opId !== undefined ? { opId } : {}), ...(o.close !== undefined ? { close: o.close } : {}), ...(o.force ? { force: true } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionArchiveAnswer;
+  }
+
+  /**
+   * Set or clear a person's title on a session (`session.rename`, feature `session.rename`, SI-2):
+   * `title` (1–200 chars after cleaning) or `null` to clear; `opId` (default: none) makes a retry
+   * answer the first. A refusal throws a `CommandError` with its code and `detail`.
+   */
+  async renameSession(sessionKey: string, title: string | null, opId?: string): Promise<SessionRenameAnswer> {
+    const r = (await this.request({ type: 'session.rename', sessionKey, title, ...(opId !== undefined ? { opId } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionRenameAnswer;
   }
 
   /**

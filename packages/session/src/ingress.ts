@@ -227,6 +227,11 @@ export interface IngressOptions {
   echoPending?: (env: InboundEnvelope) => readonly { backend: string; settled: Promise<void> }[];
   /** A queue entry set aside for `echoPending` was dropped as its backend's own echo, or queued after all (logging). */
   onEchoSettled?: (a: { inputId: string; channel: string; messageId: string; to: string; outcome: 'own_echo' | 'queued' }) => void;
+  /**
+   * Effective title of a topic session when shown in `conversation` (`/topics`, `/switch`, SI-2),
+   * honouring explicit session renames (and U20 for checked conversations). Falls back to `topic.title`.
+   */
+  titleOf?: (sessionKey: string, conversation: string) => Promise<string | undefined> | string | undefined;
   /** Settling a set-aside queue entry failed (the queue is closed): it stays set aside for `resolveDeferred`. */
   onEchoError?: (err: unknown) => void;
 }
@@ -918,18 +923,28 @@ export class Ingress {
       }
     } else {
       const list = topics.list({ conversation, agent });
-      if (cmd.name === 'topics') reply = formatTopics(list);
-      else {
+      if (cmd.name === 'topics') {
+        const display = this.o.titleOf
+          ? await Promise.all(list.map(async (t) => {
+              const title = await this.o.titleOf!(t.sessionKey, conversation);
+              return title !== undefined ? { ...t, title } : t;
+            }))
+          : list;
+        reply = formatTopics(display);
+      } else {
         const arg = cmd.arg ?? '';
         const n = /^#?\d+$/.test(arg) ? Number(arg.replace('#', '')) : undefined;
         const target = n !== undefined ? list[n - 1] : list.find((t) => t.id === arg);
         if (!target) {
           ok = false;
           reply = arg ? `No topic ${arg}. /topics lists them.` : 'Usage: /switch <number or id> (see /topics).';
-        } else if (target.state === 'current') reply = `Already in topic ${list.indexOf(target) + 1}${target.title ? `: ${target.title}` : ''}.`;
-        else {
-          now = topics.switchTo(target.id, 'user').topic;
-          reply = `Switched to topic ${list.indexOf(target) + 1}${target.title ? `: ${target.title}` : ''}. It continues where it left off.`;
+        } else {
+          const title = (this.o.titleOf ? await this.o.titleOf(target.sessionKey, conversation) : undefined) ?? target.title;
+          if (target.state === 'current') reply = `Already in topic ${list.indexOf(target) + 1}${title ? `: ${title}` : ''}.`;
+          else {
+            now = topics.switchTo(target.id, 'user').topic;
+            reply = `Switched to topic ${list.indexOf(target) + 1}${title ? `: ${title}` : ''}. It continues where it left off.`;
+          }
         }
       }
     }

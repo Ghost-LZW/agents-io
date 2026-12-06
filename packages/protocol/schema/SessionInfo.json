@@ -580,6 +580,26 @@
     "title": {
       "type": "string"
     },
+    "titleSource": {
+      "anyOf": [
+        {
+          "const": "explicit",
+          "type": "string"
+        },
+        {
+          "const": "topic",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "type": "string"
+        },
+        {
+          "const": "first_message",
+          "type": "string"
+        }
+      ]
+    },
     "firstLine": {
       "type": "string"
     }

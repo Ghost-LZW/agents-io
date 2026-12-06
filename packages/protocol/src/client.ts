@@ -269,6 +269,12 @@ const SessionsPastFields = {
    * (only a hosted one is archived).
    */
   archived: Type.Optional(ArchivedFilter),
+  /**
+   * What this client reads in the answer (feature `session.rename`, INVARIANTS SI-2): naming
+   * `session.rename` lets `PastSession.titleSource` report `"explicit"` for a session renamed via
+   * `session.rename`; without it, an explicit rename carries its `title` with `titleSource: "session"`.
+   */
+  declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
 };
 export const SessionsPastQuery = Type.Object(SessionsPastFields);
 export type SessionsPastQuery = Static<typeof SessionsPastQuery>;
@@ -375,6 +381,24 @@ export const ClientFrame = Type.Union([
     close: Type.Optional(Type.Boolean()),
     /** With `close`: stop a running turn first and close over text left in the tab's input box. */
     force: Type.Optional(Type.Boolean()),
+  }),
+  /**
+   * Set or clear a person's title on a session (feature `session.rename`, docs/HOSTS.md §4.30;
+   * INVARIANTS SI-2): `title` is 1–200 characters after trimming, collapsing newlines to spaces and
+   * stripping control and bidi-override characters, or `null` to clear (falling back to topic,
+   * create title, or first line). Writes `session.titled` once per change; moves no time (`lastAt`),
+   * does not unarchive or place the session. Who may: as `session.archive` (owner, host, or the
+   * session's holder; backend key `forbidden`). Value: `SessionRenameAnswer`. Errors:
+   * `invalid_frame` (empty or > 200 after cleaning), `not_found`, `forbidden`, `unsupported` (`run:`
+   * keys). `opId` (optional, `OpId`): a retry answers the kept answer.
+   */
+  Type.Object({
+    v: V,
+    type: Type.Literal('session.rename'),
+    id: Type.String(),
+    sessionKey: Type.String({ minLength: 1 }),
+    title: Type.Union([Type.String(), Type.Null()]),
+    opId: Type.Optional(OpId),
   }),
   /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
@@ -871,7 +895,7 @@ export const PastSession = Type.Object(
     kind: Type.Optional(Type.String()),
     nativeId: Type.Optional(Type.String()),
     title: Type.Optional(Type.String()),
-    titleSource: Type.Optional(Type.Union([Type.Literal('topic'), Type.Literal('session'), Type.Literal('native'), Type.Literal('first_message')])),
+    titleSource: Type.Optional(Type.Union([Type.Literal('explicit'), Type.Literal('topic'), Type.Literal('session'), Type.Literal('native'), Type.Literal('first_message')])),
     createdAt: Type.Optional(Type.Number()),
     lastAt: Type.Number(),
     bytes: Type.Optional(Type.Number()),
@@ -969,6 +993,24 @@ export const SessionArchiveAnswer = Type.Object(
 );
 export type SessionArchiveAnswer = Static<typeof SessionArchiveAnswer>;
 
+/** Where a hosted session's title came from (`SessionInfo.titleSource`, `SessionRenameAnswer.titleSource`, feature `session.rename`). */
+export const SessionTitleSource = Type.Union([Type.Literal('explicit'), Type.Literal('topic'), Type.Literal('session'), Type.Literal('first_message')]);
+export type SessionTitleSource = Static<typeof SessionTitleSource>;
+
+/**
+ * `session.rename`'s answer (feature `session.rename`, INVARIANTS SI-2): the session and the title
+ * it has now (`title`, `titleSource`), or neither after a clear when no fallback title exists.
+ */
+export const SessionRenameAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    title: Type.Optional(Type.String()),
+    titleSource: Type.Optional(SessionTitleSource),
+  },
+  { additionalProperties: true },
+);
+export type SessionRenameAnswer = Static<typeof SessionRenameAnswer>;
+
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
 export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
 export type RunConfigApplies = Static<typeof RunConfigApplies>;
@@ -1045,8 +1087,10 @@ export const SessionInfo = Type.Object({
    */
   createdAt: Type.Optional(Type.Number()),
   lastAt: Type.Optional(Type.Number()),
-  /** Explicit session title from `session.placed.title`, from the session index. */
+  /** Feature `session.rename` (SI-2): the session's title (`explicit` > `topic` > `session` > `first_message`); absent when none is known. */
   title: Type.Optional(Type.String()),
+  /** Feature `session.rename` (SI-2): where `title` came from; always present when `title` is. */
+  titleSource: Type.Optional(SessionTitleSource),
   /** First non-empty line of the first user prompt (admitted input or observed `user_message`), from the session index. */
   firstLine: Type.Optional(Type.String()),
 });
@@ -1085,7 +1129,7 @@ export const ServerFrame = Type.Union([
    * Answer to a request (`ClientResultFrame`). Values: input → `{ inputId, disposition }`; subscribe →
    * `{ head, caps?, placement? }` (`caps`: the session's `SessionCaps`, feature `session.caps`, when known;
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
-   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
+   * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.rename → `SessionRenameAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
    * `Wait`; wait.list → `Wait[]`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
@@ -1098,5 +1142,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

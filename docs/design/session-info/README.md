@@ -18,7 +18,14 @@
 > `.model` / `.effort` carry what a listing already holds (the probe's version, the model the harness
 > last reported, the effort set for the session) and say nothing when they do not know it, while
 > "what it was started with", with a basis per field and an explicit `"unknown"`, stays §3's
-> (`session.info`). Steps 1c and 2 onward are not built. The rest of this page is design. Written
+> (`session.info`).
+> **Increment 1c + 2 built (2026-12-06: §1.2 `AdminSession` zero-log-read + §2 `session.rename`,
+> feature `session.rename`, INVARIANTS SI-1 updated & SI-2, docs/HOSTS.md §4.32)**: `AdminSession`
+> now populates `topic`, `conversation` (from `session_index.last_route`), `lastEventAt`, `title`,
+> and `titleSource` with zero whole-log reads; `session.rename`, `session.titled`, `titleOf`,
+> `PastSession.titleSource: "explicit"` behind `declares: ["session.rename"]`,
+> `KernelContext.sessions.rename`, `aio rename`, `/rename`, U20 title checks, and `setAutoTitle`
+> skipping are implemented. Steps 3 onward are not built yet. The rest of this page is design. Written
 > against `main` at `6850d4e`; every `file:line` below was read then.
 > Builds on docs/design/session-placement (§1 `placement`, §1.2.2 the session index and
 > `session.placed`, §4 `sessions.past`, §5 pane-hosted agents, §5.7 `session.close`, PL-1 to PL-11)

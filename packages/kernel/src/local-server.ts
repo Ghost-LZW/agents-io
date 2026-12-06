@@ -72,6 +72,8 @@ export interface LocalHost {
   sessionsPast?(q: SessionsPastQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.archive`: the `session.archive` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
   sessionArchive?(args: { sessionKey: string; archived?: boolean; opId?: string; close?: boolean; force?: boolean }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
+  /** Feature `session.rename` (SI-2): the `session.rename` frame, as the connection's origin (once per principal and `opId` when it has one); without it the frame is `unsupported`. */
+  sessionRename?(args: { sessionKey: string; title: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -394,7 +396,7 @@ export class FrameConn implements Peer {
       // PB-1: a backend's key opens no client frame (input, subscribe, sessions, watches, topics, tui.attach).
       // Before hello too: a `/ws` connection admitted with a key would otherwise speak as the console's owner.
       const id = (raw as { id?: unknown }).id;
-      if (typeof id === 'string') this.result(id, { ok: false, code: 'forbidden', message: 'a backend key cannot send client frames' });
+      if (typeof id === 'string') this.result(id, { ok: false, code: 'forbidden', message: 'a backend key cannot send client frames', detail: { reason: 'backend_key' } });
       return;
     }
     const p = parseClientFrame(raw);
@@ -457,6 +459,17 @@ export class FrameConn implements Peer {
       try {
         const r = await this.host.sessionArchive(args, this.origin(f.sessionKey));
         // `seq` and `replayed` only with an honoured `opId` (client.opId), as for every frame.
+        const { seq: _seq, replayed: _replayed, ...plain } = r;
+        return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, ...(f.opId !== undefined ? { opId: f.opId } : {}) });
+      }
+    }
+    if (f.type === 'session.rename') {
+      if (!this.host.sessionRename) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.rename is not supported by this server' });
+      const args = { sessionKey: f.sessionKey, title: f.title, ...(f.opId !== undefined ? { opId: f.opId } : {}) };
+      try {
+        const r = await this.host.sessionRename(args, this.origin(f.sessionKey));
         const { seq: _seq, replayed: _replayed, ...plain } = r;
         return this.result(f.id, f.opId !== undefined ? { ...r, opId: f.opId } : plain);
       } catch (e) {

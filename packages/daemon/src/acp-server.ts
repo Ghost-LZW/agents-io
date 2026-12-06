@@ -356,7 +356,7 @@ class AcpLink {
         sessionId: s.sessionKey,
         // agents-io sessions do not belong to an editor's directory: their own, else the one asked about.
         cwd: s.launch?.cwd ?? cwd ?? '/',
-        ...(s.topic?.title ? { title: s.topic.title } : {}),
+        ...(s.title ?? s.topic?.title ? { title: s.title ?? s.topic?.title } : {}),
         ...(s.lastEventAt !== undefined ? { updatedAt: new Date(s.lastEventAt).toISOString() } : {}),
       }));
     return { sessions };

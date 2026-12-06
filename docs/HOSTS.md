@@ -300,6 +300,7 @@
 - **2026-12-05（往期会话第 2 步：另一台机器自己的会话，§4.23「另一台机器」、§4.14；INVARIANTS PL-10、OV-8 的修订）对严格校验的宿主可见的变化**：都是追加的。`SessionsPastAnswer` 的 `native` 多可选的 `live { ref, pane? }`（JSON Schema `SessionsPastAnswer.json` 随之变）；`partial.reason` 多 `away`，另一台机器的原生会话不再一律是 `not_yet`：执行端列了 feature `past` 时直接列出来，没列（旧版 `aio-exec`）时照旧 `not_yet`；不是主人、不是宿主连接的调用者在每台机器上都是 `not_allowed`（原先另一台机器说 `not_yet`）。`aio sessions --past` 与聊天 `/past` 的那一列多 `, live in herdr w1:p1`。执行端链路（`exec-wire.ts`）：feature `past`（`EXEC_FEATURES.past`），查询 op `past.list`（`EXEC_QUERY_OPS`，`EXEC_PAST_LIMITS`），错误码 `invalid_args`；帧的 JSON Schema 不变（`op` 本来就是字符串、`qr.value` 本来就不限）。进程内的接缝：`ModulePlacement.query` 的 op 多 `past.list`。回滚：撤回这次改动；旧的守护进程不问 `past.list`，旧的执行端不列 `past`，两边各自照第 1 步工作，什么都没存。
 - **2026-12-05（关掉 agents-io 自己开的标签页，§4.26、§4.21、§4.25；INVARIANTS PL-9 修订、PL-11）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `session.close { sessionKey, force? }`（答 `SessionCloseAnswer`，JSON Schema `SessionCloseAnswer.json`）；`session.archive` 多可选的 `close`、`force`，`SessionArchiveAnswer` 多可选的 `close`（`SessionArchiveClose`，只在会话是在标签页里建的时候出现）；新的持久事件 `session.closing`（卡片层，不含内容；`SessionEvent.json`、`HarnessEvent.json`、`ServerFrame.json`、`HarnessAdapterFrame.json`、`ExecExecutorFrame.json` 随之变）；feature `session.close`；`KernelContext.sessions.close`、`sessions.archive` 的第四个参数 `{ close, force }`、`ModulePlacement.paneClose`、`query` 的 op `pane.tabs`；嵌入方的 `KernelBackend` 多 `closeSession`，`archiveSession` 多第四个参数。执行端链路：feature `pane.close`、命令 `paneClose`（cid `c:<id>`，答 `ExecPaneCloseValue`）、查询 op `pane.tabs`（`ExecPaneTab`）、错误码 `session_busy`、`input_pending`、`close_failed`，`pane_unsupported` 的 `detail.reason` 多 `headless`、`not_ours`、`unproven`（`ExecHostFrame.json` 随之变）。执行端日志多 `close`、`close.sig`、`close.done`、`tab.moved`、`tab.gone` 几种记录。执行端配置多 `pane.closeExitedMs`、`pane.closeWaitMs`（最多 60 秒；本机执行端的 `executors.local.pane` 也收）。CLI：`aio close`、`aio archive --keep-open --force`、`aio panes clean [--unknown] [--force]`、`aio exec panes clean`；聊天：`/close`、`/archive --keep-open`。
 - **2026-12-05（启动材料第一刀，§4.27；INVARIANTS PL-12）对严格校验的宿主可见的协议变化**：都是追加的。新的持久事件 `launch.material`（卡片层，不含正文）与通知码 `launch_material`（`SessionEvent.json`、`HarnessEvent.json`、`ServerFrame.json`、`HarnessAdapterFrame.json`、`ExecExecutorFrame.json` 随之变）；`Placement` 多可选的 `launchMaterial`（`Placement.json`、`SessionInfo.json`、`AdminSessions.json`、`SessionCreateAnswer.json`）；执行端链路多宿主 feature `launch.material`（宿主的 `welcome.features` 多这一项）与错误码 `launch_material_failed`；`HarnessModule` 多可选的 `launchMaterial`（Claude Code 与 Codex 的模块填了它）。会话索引的表多一列 `launch_json`（启动时加上，旧版本的守护进程不读它）。守护进程与执行端的配置多可选的 `launchMaterial` 段。回滚：去掉 `launchMaterial` 段并重启即回到今天的行为；回退合并即去掉代码。守护进程与执行端回退的先后不限：执行端每次发送时才按宿主的 feature 决定发什么，回退了的宿主只收到它认识的；新加的索引列旧版本不读。
+- **2026-12-06 (Explicit session titles, §4.32; INVARIANTS SI-2) additive protocol changes**: new client frame `session.rename` (`SessionRenameAnswer`), new durable card-tier event `session.titled`, optional `title` and `titleSource` (`explicit | topic | session | first_message`) on `SessionInfo`, optional `declares` on `sessions.past` (`PastSession.titleSource` reports `"explicit"` only when `declares` includes `"session.rename"`, otherwise `"session"`), and `session.rename` added to `host.hello` / `client.features`.
 - **2026-12-05（每个条目的机器、`hosting` 与 `running`，§4.29；INVARIANTS SI-1、SI-7）对严格校验的宿主可见的协议变化**：都是追加的。`Placement` 多可选的 `running`（布尔，说不准时不给）、`tab`（窗格的 herdr 标签页，要等执行端发）与 `harness.version`；`SessionInfo` 多可选的 `createdAt`、`lastAt`；`PastSession` 多可选的 `hosting`（多一个值 `unknown`，只在它这里）、`running`、`version`、`model`、`effort`（`SessionInfo.json`、`Placement.json`、`SessionsPastAnswer.json` 随之变）；`host.hello` 的 feature 多 `sessions.where` 与 `session.running`。原来整段可能没有的 `SessionInfo.placement` 现在每个列出来的会话都有（机器与 `hosting` 一定在，只有没有实例指着它时 `harness` 不给）：把「没有 placement」当成「不知道在哪」的宿主改读字段。
 - **2026-12-05（读另一个会话：简报，§4.28；INVARIANTS RF-1、RF-9）对严格校验的宿主可见的协议变化**：都是追加的。客户端帧多一种 `session.read { ref? | target?, before?, limit?, turn? }`（答 `SessionReadAnswer`；JSON Schema `ClientFrame.json` 随之变，新增 `SessionReadAnswer.json`、`RefTarget.json`、`RefReason.json`），还不在 `client.features` 里（它随 `agents.directory` 一起列出）；`HarnessAdapter.readTurns`（可选）与 `TranscriptTurn`、`TranscriptPrompt`、`TranscriptBlock`、`TranscriptRead`；`@agents-io/protocol` 多 `redactWords`。宿主的数据库多一张表 `refs`（句柄，不含内容）。CLI：`aio session read`。回滚：撤回这次改动；旧的守护进程对这个帧答 `invalid_frame`（`aio session read` 退出 69），`refs` 表留着没人用。
 
@@ -1200,6 +1201,23 @@ $ aio exec models clear      # 去掉
 - **模块接口（`KernelContext.historyExternal`）**：北向与显示插件经 `KernelContext.historyExternal(sessionKey, { before?, limit? })` 分页，自动跳过 `internal` 事件；有受检轮次的会话走与 `subscribeExternal` 相同的 U20 出口检查闸门（DL-7），被扣下的事件永不返回。
 - **命令行**：`aio session history <sessionKey> [--before <seq>] [--limit <n>] [--json]`；还有更早事件时 stderr 提示下一页命令。
 
+### 4.32 Explicit session titles (feature `session.rename`; INVARIANTS SI-2)
+
+`docs/design/session-info/` §2. Sets or clears an explicit user-defined title on a hosted session without mutating topic records or harness files.
+
+```jsonc
+// Request (title: string 1..200 chars after cleaning, or null to clear)
+{ "v": 1, "type": "session.rename", "id": "r1", "sessionKey": "s:coder:abc", "title": "Release prep", "opId": "op-1" }
+// Answer (SessionRenameAnswer; after clear, returns the fallback title & titleSource if any)
+{ "v": 1, "type": "result", "id": "r1", "ok": true, "value": { "sessionKey": "s:coder:abc", "title": "Release prep", "titleSource": "explicit" } }
+```
+
+- **Durability & fallback**: Writes one daemon-only `session.titled` event (card tier) per change, folded into `session_index.renamed_title` (preserved across log trims, never updates `lastAt`, never places or unarchives the session). `null` clears the explicit title and falls back in order: topic title (`topic`) → create title (`session`) → first user line (`first_message`) → none.
+- **Backward compatibility**: `SessionInfo.title` and `SessionInfo.titleSource` carry the effective title on `sessions`, `AdminSession`, and ACP `session/list`. On `sessions.past`, `PastSession.titleSource` emits `"explicit"` only when the request includes `declares: ["session.rename"]`; otherwise it emits `"session"` for the same `title`.
+- **Authorization & errors**: Owner, host, or the sole principal holding the session (same rule as `session.archive`, PL-11). Errors: `invalid_frame` (`detail.reason: "empty" | "too_long"`, `max: 200`), `forbidden` (`detail.reason: "not_holder" | "backend_key"`), `not_found`, `unsupported` (`run:` keys). `opId` replays return the kept answer with `replayed: true`.
+- **U20 (`outbound.scoped`)**: An explicit title set outside a scoped conversation is checked once per `(conversation, title)` per process (`kind: "title"`) before appearing on cards, `/status`, or `/topics`; `/rename` typed in that conversation bypasses the check.
+- **CLI & chat**: `aio rename <sessionKey> (<title…> | --clear) [--op-id <id>] [--json]` (exit codes 0, 2 usage, 65 refused, 69 older daemon without `session.rename`, 77 not allowed); chat `/rename <title> | --clear`.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1213,6 +1231,7 @@ $ aio exec models clear      # 去掉
 | `aio plan [on \| off \| default]` | `session.config.set { mode }`（§4.22） |
 | `aio topic list [--conversation <c> \| --session <键>]` / `aio topic switch <c> (<topicId> \| --new [--title <t>]) [--op-id <id>]` | `topic.list` / `topic.switch` |
 | `aio events [--session <键>] [--tier …] [--from <seq>] [--follow]` | `subscribe`：事件逐行打成 JSON（`SessionEvent`），不带 `--follow` 到日志头为止 |
+| `aio rename <sessionKey> (<title…> \| --clear) [--op-id <id>] [--json]` | `session.rename` (§4.32); exits 65 refused, 69 older daemon, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |
