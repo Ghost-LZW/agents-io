@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { Attention } from './attention.js';
+import { SessionDiffFileAnswer, SessionItemDiffAnswer, WORKSPACE_LIMITS } from './workspace-files.js';
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
@@ -446,7 +447,56 @@ export const ClientFrame = Type.Union([
    * counted in `outside`. At most 500 entries, newest first. Value: `SessionFilesAnswer`. Readers
    * gated as `full` tier (owner, host, console, holder plugin; backend key `forbidden`).
    */
-  Type.Object({ v: V, type: Type.Literal('session.files'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.files'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      /** Optional turn id filter (feature `session.item.diff`, SI-9): fold files for that turn only. */
+      turnId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read structured hunks of one completed `file_change` item (feature `session.item.diff`,
+   * docs/HOSTS.md §4.37; INVARIANTS SI-9). Never pushed in the event stream; bounded with
+   * `truncated` and `nextCursor`; `full`-tier gated. Value: `SessionItemDiffAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.item.diff'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      itemId: Type.String({ minLength: 1, maxLength: 256 }),
+      path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxDiffLines })),
+      maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxDiffBytes })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read a session's recorded changes to one file, across the whole session or a single turn
+   * (feature `session.item.diff`, docs/HOSTS.md §4.37; INVARIANTS SI-9). Source is the session
+   * record, not the live working tree (use `session.git.diff` for uncommitted disk diffs).
+   * Value: `SessionDiffFileAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.diff.file'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
+      turnId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxDiffLines })),
+      maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxDiffBytes })),
+    },
+    { additionalProperties: false },
+  ),
   /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
    * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
@@ -1468,5 +1518,6 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export { SessionDiffFileAnswer, SessionItemDiffAnswer };
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

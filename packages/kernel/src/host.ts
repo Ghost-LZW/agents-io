@@ -1046,6 +1046,7 @@ export const FEATURES = [
   'session.diff',
   'session.files',
   'dispatches',
+  'session.item.diff',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

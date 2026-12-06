@@ -1,4 +1,4 @@
-import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult } from '@agents-io/protocol';
+import { PrefaceMemo, type BlobAccess, type Body, type BodyOf, type CapturedItemDiff, type Decision, type HarnessEvent, type HarnessSession, type HarnessSessionStarted, type InputRecord, type ItemSummary, type RunSpec, type SteerResult } from '@agents-io/protocol';
 import type {
   CreateElicitationResponse,
   LoadSessionResponse,
@@ -16,6 +16,7 @@ import {
   detailOf,
   diffFiles,
   elicitationContent,
+  extractAcpFilePatches,
   inputSummary,
   isNativeCommand,
   itemStatus,
@@ -182,7 +183,13 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
 export class AcpSession implements HarnessSession {
   private readonly queue = new AsyncQueue<HarnessEvent>();
   readonly events: AsyncIterable<HarnessEvent> = this.queue;
+  private readonly itemDiffListeners = new Set<(diff: CapturedItemDiff) => void>();
   private turn: Turn | undefined;
+
+  onItemDiff(cb: (diff: CapturedItemDiff) => void): () => void {
+    this.itemDiffListeners.add(cb);
+    return () => this.itemDiffListeners.delete(cb);
+  }
   /** A turn that ended at its cancel timeout while the agent goes on with its prompt: until the prompt answers, no other is sent. */
   private stale: Turn | undefined;
   /** Ends the next turn's wait for the stale prompt (the session closed, or the agent is gone). */
@@ -737,6 +744,23 @@ export class AcpSession implements HarnessSession {
     const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];
     t.items.delete(id);
     this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) } }, at);
+    if (status === 'completed' && s.item.type === 'file_change' && this.itemDiffListeners.size > 0) {
+      const patches = extractAcpFilePatches(v.kind, diffContent);
+      const captured: CapturedItemDiff = {
+        itemId: id,
+        turnId: t.turnId,
+        ts: Date.now(),
+        files: patches,
+        ...(patches.length === 0 ? { reason: 'no_content' } : {}),
+      };
+      for (const cb of this.itemDiffListeners) {
+        try {
+          cb(captured);
+        } catch {
+          // listener errors never disrupt the session stream
+        }
+      }
+    }
     if (doneFiles.length) {
       const turnDiff = (t.diff ??= new Map<string, { added: number; removed: number }>());
       let moved = false;

@@ -2,6 +2,7 @@ import type {
   Audience,
   Body,
   BodyOf,
+  CapturedItemDiff,
   Decision,
   HarnessEvent,
   HarnessLive,
@@ -53,6 +54,7 @@ import {
   asCompleted,
   displayCommand,
   asStarted,
+  extractCodexFilePatches,
   decodeClientId,
   diffStats,
   encodeClientId,
@@ -196,6 +198,12 @@ export class CodexSession implements HarnessSession {
   private settling: Promise<void> = Promise.resolve();
   readonly live?: HarnessLive;
   readonly started?: HarnessSessionStarted;
+  private readonly itemDiffListeners = new Set<(diff: CapturedItemDiff) => void>();
+
+  onItemDiff(cb: (diff: CapturedItemDiff) => void): () => void {
+    this.itemDiffListeners.add(cb);
+    return () => this.itemDiffListeners.delete(cb);
+  }
 
   constructor(
     private readonly host: SessionHost,
@@ -772,6 +780,23 @@ export class CodexSession implements HarnessSession {
     }
     t.openItems.delete(item.id);
     this.emit({ t: 'item.completed', item: asCompleted(m.summary) }, extra);
+    if (item.type === 'fileChange' && m.summary.status === 'completed' && this.itemDiffListeners.size > 0) {
+      const files = extractCodexFilePatches(item.changes);
+      const captured: CapturedItemDiff = {
+        itemId: item.id,
+        turnId: t.turnId,
+        ts: Date.now(),
+        files,
+        ...(files.every((f) => f.hunks.length === 0) ? { reason: 'no_content' } : {}),
+      };
+      for (const cb of this.itemDiffListeners) {
+        try {
+          cb(captured);
+        } catch {
+          // listener errors never disrupt the session stream
+        }
+      }
+    }
     if (item.type === 'contextCompaction') {
       this.emit({ t: 'session.compacted', scope: 'context', status: 'completed', compactionId: `compaction:${item.id}` }, { turnId: t.turnId });
     }

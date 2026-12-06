@@ -1,5 +1,14 @@
 import { isAbsolute, relative } from 'node:path';
-import type { BodyOf, ItemDetail, ItemSummary } from '@agents-io/protocol';
+import {
+  contentToCreateHunks,
+  diffLinesToHunks,
+  structuredPatchToHunks,
+  type BodyOf,
+  type DiffFilePatch,
+  type DiffHunk,
+  type ItemDetail,
+  type ItemSummary,
+} from '@agents-io/protocol';
 
 type ItemType = ItemSummary['type'];
 
@@ -391,6 +400,61 @@ export function fileChange(input: unknown, structured: unknown): { path: string;
     }
   }
   return { path, created: false, added, removed };
+}
+
+/**
+ * Extract structured `DiffFilePatch` hunks for a completed Claude Code file-change tool call
+ * (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), preferring `tool_use_result.structuredPatch`
+ * / `type: 'create'` `content`, and falling back to tool input strings (`old_string`/`new_string`,
+ * `edits[]`, `content`, `new_source`). Returns `undefined` when the harness kept no content.
+ */
+export function extractClaudeFilePatch(tool: string, input: unknown, structured: unknown): DiffFilePatch | undefined {
+  if (!FILE_TOOLS.has(tool)) return undefined;
+  const r = structured && typeof structured === 'object' ? (structured as Record<string, unknown>) : undefined;
+  const i = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+  const path = str(r?.filePath) ?? str(i?.file_path) ?? str(i?.notebook_path);
+  if (!path) return undefined;
+
+  if (r && r.type === 'create' && typeof r.content === 'string') {
+    const { hunks, added, removed } = contentToCreateHunks(r.content, 'create');
+    return { path, op: 'create', added, removed, hunks };
+  }
+  if (r && Array.isArray(r.structuredPatch) && r.structuredPatch.length > 0) {
+    const { hunks, added, removed } = structuredPatchToHunks(
+      r.structuredPatch as Array<{ oldStart?: number; oldLines?: number; newStart?: number; newLines?: number; lines?: string[] }>,
+    );
+    if (hunks.length > 0) {
+      return { path, op: r.type === 'create' ? 'create' : 'edit', added, removed, hunks };
+    }
+  }
+  if (tool === 'Edit' && typeof i?.old_string === 'string' && typeof i?.new_string === 'string') {
+    const { hunks, added, removed } = diffLinesToHunks(i.old_string, i.new_string);
+    return { path, op: 'edit', added, removed, hunks };
+  }
+  if (tool === 'MultiEdit' && Array.isArray(i?.edits)) {
+    const allHunks: DiffHunk[] = [];
+    let added = 0;
+    let removed = 0;
+    for (const e of i.edits as Array<Record<string, unknown>>) {
+      if (typeof e?.old_string === 'string' && typeof e?.new_string === 'string') {
+        const d = diffLinesToHunks(e.old_string, e.new_string);
+        allHunks.push(...d.hunks);
+        added += d.added;
+        removed += d.removed;
+      }
+    }
+    if (allHunks.length > 0) return { path, op: 'edit', added, removed, hunks: allHunks };
+  }
+  if (tool === 'Write' && typeof i?.content === 'string') {
+    const { hunks, added, removed } = contentToCreateHunks(i.content, 'create');
+    return { path, op: r?.type === 'create' ? 'create' : 'edit', added, removed, hunks };
+  }
+  if (tool === 'NotebookEdit' && typeof i?.new_source === 'string') {
+    const mode = str(i.edit_mode) ?? 'replace';
+    const { hunks, added, removed } = contentToCreateHunks(i.new_source, mode === 'delete' ? 'delete' : 'create');
+    return { path, op: 'edit', added, removed, hunks };
+  }
+  return undefined;
 }
 
 const TOOLS_USED = /^\s*<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>\s*/;

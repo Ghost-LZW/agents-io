@@ -1327,8 +1327,36 @@ Any session can subscribe to wakes (`listen.add` / `listen.list` / `listen.stop`
 - **Item detail & card tier (SI-4)**: `ItemSummary.detail` carries `{ kind: "file", files: [{ path?, op, to?, added?, removed? }], cut? }` or `{ kind: "read", files: [{ path?, op }], cut? }` (at most 100 entries). At `card` tier, `project()` strips every `path`, `to`, and text field while preserving `kind`, `op`, `added`, `removed`, and `cut`.
 - **Folding & normalization (PL-6)**: Folded into `session_files` / `session_files_outside` in `session_index` from completed `item.detail` and reconciled with per-turn `diff.updated` without double-counting, rebuilt identically from the durable log. Paths inside the session's `cwd` are stored relative to `cwd`; paths under home are shortened to `~/…`; anything outside is counted only in `outside` (hashed, never stored as plaintext). Returns at most 500 entries ordered newest first (`lastAt DESC`), setting `truncated: true` when more exist.
 - **Authorization & errors**: Readers gated as `full` tier (owner, host, console, or the session's sole holder plugin); outsiders receive `forbidden` (`reason: "not_holder"`), backend keys receive `forbidden` (`reason: "backend_key"`), unknown sessions receive `not_found`.
-- **Module API**: `KernelContext.sessions.files(sessionKey, origin)`.
-- **CLI**: `aio files <sessionKey> [--json]` (exit codes 0, 2 usage, 65 `not_found`, 69 older daemon without `session.files`, 77 not allowed).
+- **Module API**: `KernelContext.sessions.files(sessionKey, origin, opts?)`.
+- **CLI**: `aio files <sessionKey> [--turn <turnId>] [--json]` (exit codes 0, 2 usage, 65 `not_found`, 69 older daemon without `session.files`, 77 not allowed).
+
+### 4.37 On-demand item and session file diffs (feature `session.item.diff`; INVARIANTS SI-9)
+
+`docs/design/session-files-content/` §2–§4. Structured hunks (old/new lines with line numbers where the harness supplies them) fetched on demand, never pushed in the event stream (SI-4 stays intact).
+
+```jsonc
+// One completed file-change item
+{ "v": 1, "type": "session.item.diff", "id": "d1", "sessionKey": "s:coder:abc", "itemId": "call_1", "maxLines": 400, "maxBytes": 131072 }
+// Answer (SessionItemDiffAnswer)
+{
+  "v": 1, "type": "result", "id": "d1", "ok": true,
+  "value": {
+    "sessionKey": "s:coder:abc", "itemId": "call_1", "turnId": "t_1",
+    "source": "store", "available": true,
+    "files": [{ "path": "src/app.ts", "op": "edit", "added": 2, "removed": 1, "hunks": [{ "oldStart": 10, "oldLines": 3, "newStart": 10, "newLines": 4, "lines": [/* ... */] }] }],
+    "outside": 0, "truncated": false
+  }
+}
+
+// Recorded session changes to one file (whole session or one turn)
+{ "v": 1, "type": "session.diff.file", "id": "d2", "sessionKey": "s:coder:abc", "path": "src/app.ts", "turnId": "t_1" }
+```
+
+- **Source of truth**: reads from the session record — bounded non-streamed side-store (`session_item_diffs`, max 256 KiB/item, 500 items & 8 MiB/session FIFO), legacy `item.completed.native`, or the harness transcript on the session's machine (executor feature `item.diff`, ops `session.item.diff` / `session.diff.file`). Never synthesizes from current disk; reports `available: false` with an explicit `reason` (`no_content`, `truncated_in_transcript`, `compacted`, `rewritten`, `log_trimmed`, `evicted`, `machine_away`, `unsupported`, `not_found`, `outside_scope`) when unavailable.
+- **Bounds, scope & secrets**: caps lines (default 400 / max 2000) and bytes (default 128 KiB / max 512 KiB) with `truncated` and `nextCursor`. Paths outside session `cwd` + declared extra directories are omitted and counted in `outside` (`session.diff.file` refuses `outside_scope`). Secret-shaped files (`.env`, private keys, credentials) are tagged `secret: true` for a local owner at `full` tier, and redacted (`redacted: "secret"`, empty hunks) for non-owner holders and across executor links by default. Remote answers are strictly sanitized on the host.
+- **Authorization**: gated as `full` tier like `session.files` (`forbidden` with `backend_key` / `not_holder`; U20 withholding respected).
+- **Module API**: `KernelContext.sessions.itemDiff(q, origin)`, `KernelContext.sessions.diffFile(q, origin)`.
+- **CLI**: `aio diff <sessionKey> --item <itemId> [--path <p>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]` and `aio diff <sessionKey> <path> [--turn <turnId>] […] [--json]` (exit codes 0, 2 usage, 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 forbidden).
 
 ### 4.37 Durable dispatch records & harness-spawned subagents (feature `dispatches`; INVARIANTS EX-9)
 
@@ -1388,7 +1416,8 @@ Every dispatch through agents-io — a task run (`run.start`), a session created
 | `aio events [--session <键>] [--tier …] [--from <seq>] [--follow]` | `subscribe`：事件逐行打成 JSON（`SessionEvent`），不带 `--follow` 到日志头为止 |
 | `aio rename <sessionKey> (<title…> \| --clear) [--op-id <id>] [--json]` | `session.rename` (§4.32); exits 65 refused, 69 older daemon, 77 not allowed |
 | `aio info (<sessionKey> \| --native <machine> <kind> <nativeId>) [--json]` | `session.info` (§4.33); exits 65 refused, 69 older daemon, 75 machine away, 77 not allowed |
-| `aio files <sessionKey> [--json]` | `session.files` (§4.36); exits 65 `not_found`, 69 older daemon, 77 not allowed |
+| `aio files <sessionKey> [--turn <turnId>] [--json]` | `session.files` (§4.36, §4.37); exits 65 `not_found`, 69 older daemon, 77 not allowed |
+| `aio diff <sessionKey> (--item <itemId> \| <path> [--turn <turnId>]) […] [--json]` | `session.item.diff` / `session.diff.file` (§4.37); exits 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |

@@ -14,6 +14,7 @@ import type { Resolver } from './requests.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
 import type { Topic } from './topic.js';
+import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
 import type { Watch } from './watch.js';
 
 /*
@@ -564,7 +565,7 @@ export interface ModulePlacement {
    * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
    * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check' | 'session.item.diff' | 'session.diff.file', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
    * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
@@ -951,7 +952,17 @@ export interface KernelContext {
      * file changes and reads for a hosted session (at most 500 entries, newest first, paths relative
      * to cwd else `~/…`, outside count only). Readers gated as `full` tier (owner, host, or holder).
      */
-    files(sessionKey: string, origin: Origin): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    files(sessionKey: string, origin: Origin, opts?: { turnId?: string }): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.item.diff` (feature `session.item.diff`, docs/HOSTS.md §4.37; INVARIANTS SI-9):
+     * structured hunks for one completed `file_change` item, on demand and bounded.
+     */
+    itemDiff?(q: SessionItemDiffQuery, origin: Origin): Promise<{ ok: true; value: SessionItemDiffAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.diff.file` (feature `session.item.diff`, docs/HOSTS.md §4.37; INVARIANTS SI-9):
+     * recorded changes to one file across the session or a single turn, on demand and bounded.
+     */
+    diffFile?(q: SessionDiffFileQuery, origin: Origin): Promise<{ ok: true; value: SessionDiffFileAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
      * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for

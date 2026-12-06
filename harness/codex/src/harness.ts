@@ -10,6 +10,7 @@ import type {
   HarnessOpenArgs,
   HarnessSession,
   NativeClient,
+  NativeItemDiffResult,
   NativePast,
   PastCursor,
   PastQuery,
@@ -17,6 +18,7 @@ import type {
   SessionEnvSupport,
 } from '@agents-io/protocol';
 import { codexHomeOf, codexPastInfo, codexPastSessions } from './past.js';
+import { readCodexItemDiff } from './item-diff.js';
 import type { ClientInfo } from './generated/ClientInfo.js';
 import type { InitializeParams } from './generated/InitializeParams.js';
 import type { InitializeResponse } from './generated/InitializeResponse.js';
@@ -622,6 +624,10 @@ export class CodexHarness implements HarnessAdapter {
 
   pastInfo(nativeId: string): Promise<NativePast | undefined> {
     return codexPastInfo(codexHomeOf(this.opts), nativeId);
+  }
+
+  readItemDiff(nativeId: string, q: { itemId?: string; path?: string; cwd?: string }): Promise<NativeItemDiffResult | undefined> {
+    return readCodexItemDiff(codexHomeOf(this.opts), nativeId, q);
   }
 
   async probe(): Promise<{ version: string; caps: HarnessCaps }> {

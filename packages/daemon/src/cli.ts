@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 import { DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -176,9 +176,13 @@ local ends (as the local principal)
                                                                         changes since start, counts, git branch); --json: SessionInfoAnswer;
                                                                         65 not_found, machine_unknown, invalid_frame; 69 older daemon;
                                                                         75 machine away; 77 not allowed)
-  aio files     <session key> [--json]                                 (files changed (+added −removed) and read in a session, newest first,
-                                                                        paths relative to cwd else ~/…; --json: SessionFilesAnswer;
+  aio files     <session key> [--turn <turn id>] [--json]                (files changed (+added −removed) and read in a session or one turn,
+                                                                        newest first, paths relative to cwd else ~/…; --json: SessionFilesAnswer;
                                                                         65 not_found; 69 older daemon; 77 not allowed)
+  aio diff      <session key> (--item <item id> [--path <p>] | <path> [--turn <turn id>]) [--cursor <c>] [--max-lines n] [--max-bytes n] [--json]
+                                                                       (structured hunks of one file-change item or one file's recorded changes;
+                                                                        never in the event stream; 65 not_found/outside_scope; 69 older daemon;
+                                                                        75 machine away; 77 not allowed)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
@@ -298,7 +302,8 @@ const EXAMPLES: Record<string, string[]> = {
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
-  files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --json'],
+  files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
+  diff: ['aio diff s:coder:abc123 --item call_1', 'aio diff s:coder:abc123 src/app.ts --turn t_1 --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
@@ -501,6 +506,11 @@ export function parseCli(argv: string[]): CliArgs {
         note: { type: 'string' },
         max: { type: 'string' },
         hop: { type: 'string' },
+        item: { type: 'string' },
+        path: { type: 'string' },
+        cursor: { type: 'string' },
+        'max-lines': { type: 'string' },
+        'max-bytes': { type: 'string' },
       },
     });
   } catch (e) {
@@ -1528,17 +1538,82 @@ export function formatFilesLines(r: SessionFilesAnswer): string[] {
   return lines;
 }
 
+/** The daemon has feature `session.item.diff`; else says so (`aio diff`: upgrade it) and false. */
+async function itemDiffSupported(client: LocalClient): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.item.diff')) return true;
+  console.error('aio diff: this daemon is older: it has no session.item.diff (upgrade it)');
+  return false;
+}
+
+function formatPatchLines(p: DiffFilePatch): string[] {
+  const out: string[] = [];
+  const label = p.op === 'move' && p.fromPath ? `${escapeTerminalPath(p.fromPath)} -> ${escapeTerminalPath(p.path)}` : escapeTerminalPath(p.path);
+  const tags: string[] = [p.op];
+  if (p.added !== undefined || p.removed !== undefined) tags.push(`+${p.added ?? 0} -${p.removed ?? 0}`);
+  if (p.binary) tags.push('binary');
+  if (p.oversized) tags.push(`oversized (${p.size ?? 0} bytes)`);
+  if (p.redacted === 'secret') tags.push('secret redacted');
+  else if (p.secret) tags.push('secret');
+  out.push(`=== ${label} [${tags.join(', ')}] ===`);
+  for (const h of p.hunks) {
+    out.push(`@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@${h.header ? ` ${escapeTerminalPath(h.header)}` : ''}`);
+    for (const l of h.lines) {
+      const prefix = l.kind === 'add' ? '+' : l.kind === 'remove' ? '-' : ' ';
+      out.push(`${prefix}${escapeTerminalPath(l.text)}`);
+    }
+  }
+  return out;
+}
+
+/** Human-readable lines for `aio diff --item` (feature `session.item.diff`, SI-9). */
+export function formatItemDiffLines(r: SessionItemDiffAnswer): string[] {
+  if (!r.available && r.files.length === 0) {
+    return [`(no diff available: ${r.reason ?? 'no_content'}; source=${r.source})`];
+  }
+  const lines: string[] = [];
+  for (const f of r.files) lines.push(...formatPatchLines(f));
+  const notes: string[] = [];
+  if (!r.available && r.reason) notes.push(`unavailable: ${r.reason}`);
+  if (r.outside > 0) notes.push(`${r.outside} outside scope`);
+  if (r.truncated) notes.push(`truncated${r.nextCursor ? ` (next cursor: ${r.nextCursor})` : ''}`);
+  if (notes.length) lines.push(`(${notes.join('; ')})`);
+  return lines;
+}
+
+/** Human-readable lines for `aio diff <sessionKey> <path>` (feature `session.item.diff`, SI-9). */
+export function formatDiffFileLines(r: SessionDiffFileAnswer): string[] {
+  if (r.entries.length === 0) return [`(no recorded changes for ${escapeTerminalPath(r.path)})`];
+  const lines: string[] = [];
+  for (const e of r.entries) {
+    const hdr = [e.itemId ? `item=${e.itemId}` : undefined, e.turnId ? `turn=${e.turnId}` : undefined, `source=${e.source}`].filter(Boolean).join(' ');
+    lines.push(`--- ${hdr} ---`);
+    if (e.patch) lines.push(...formatPatchLines(e.patch));
+    else lines.push(`(no content: ${e.reason ?? 'no_content'})`);
+  }
+  if (r.truncated) lines.push(`(truncated${r.nextCursor ? `; next cursor: ${r.nextCursor}` : ''})`);
+  return lines;
+}
+
+function posIntOpt(a: CliArgs, name: string): number | undefined {
+  const raw = str(a, name);
+  if (raw === undefined) return undefined;
+  if (!/^[1-9]\d*$/.test(raw)) throw new ConfigError(`--${name} must be a positive integer`);
+  return Number.parseInt(raw, 10);
+}
+
 /**
- * `aio files <session key> [--json]` (feature `session.files`, SI-4).
+ * `aio files <session key> [--turn <turnId>] [--json]` (feature `session.files`, SI-4; `--turn` SI-9).
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
  */
 async function filesCmd(a: CliArgs): Promise<number> {
-  if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--json]');
+  if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--turn <turnId>] [--json]');
   const sessionKey = a.rest[0]!;
+  const turnId = str(a, 'turn');
   const client = await LocalClient.connect(socketOf(a));
   try {
     try {
-      const r = await client.sessionFiles(sessionKey);
+      const r = await client.sessionFiles(sessionKey, turnId ? { turnId } : undefined);
       if (a.values.json) {
         console.log(JSON.stringify(r, null, 2));
       } else {
@@ -1548,13 +1623,90 @@ async function filesCmd(a: CliArgs): Promise<number> {
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
       if (e.code === 'invalid_frame' || e.code === 'unsupported') {
-        if (!(await filesSupported(client))) return 69;
+        if (turnId ? !(await itemDiffSupported(client)) : !(await filesSupported(client))) return 69;
         console.error(e.message);
         return 65;
       }
       console.error(e.message);
       if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
       if (e.code === 'not_found') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio diff <session key> --item <itemId> [--path <p>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]`
+ * `aio diff <session key> <path> [--turn <turnId>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]`
+ * Exit codes: 0; 2 usage; 65 refused (`not_found`, `outside_scope`, `invalid_frame`); 69 older/no daemon; 75 away; 77 forbidden.
+ */
+async function diffCmd(a: CliArgs): Promise<number> {
+  const sessionKey = a.rest[0]?.trim();
+  const itemId = str(a, 'item');
+  const posPath = a.rest[1]?.trim();
+  const optPath = str(a, 'path');
+  const turnId = str(a, 'turn');
+  const cursor = str(a, 'cursor');
+  const maxLines = posIntOpt(a, 'max-lines');
+  const maxBytes = posIntOpt(a, 'max-bytes');
+  if (!sessionKey) {
+    throw new ConfigError('usage: aio diff <session key> (--item <itemId> [--path <p>] | <path> [--turn <turnId>]) [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+  }
+  if (!itemId && !posPath) {
+    throw new ConfigError('aio diff: specify --item <itemId> or a <path>');
+  }
+  if (itemId && posPath) {
+    throw new ConfigError('aio diff: use --path <p> to filter --item <itemId>, not a second positional');
+  }
+  if (itemId && turnId) {
+    throw new ConfigError('aio diff: --turn cannot be combined with --item');
+  }
+  if (posPath && optPath) {
+    throw new ConfigError('aio diff: pass a file path positionally, not with --path');
+  }
+  if (a.rest.length > 2) {
+    throw new ConfigError('aio diff: unexpected extra arguments');
+  }
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      if (itemId) {
+        const r = await client.sessionItemDiff({
+          sessionKey,
+          itemId,
+          ...(optPath ? { path: optPath } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(maxLines !== undefined ? { maxLines } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+        });
+        if (a.values.json) console.log(JSON.stringify(r, null, 2));
+        else for (const line of formatItemDiffLines(r)) console.log(line);
+        return 0;
+      }
+      const r = await client.sessionDiffFile({
+        sessionKey,
+        path: posPath!,
+        ...(turnId ? { turnId } : {}),
+        ...(cursor ? { cursor } : {}),
+        ...(maxLines !== undefined ? { maxLines } : {}),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+      });
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else for (const line of formatDiffFileLines(r)) console.log(line);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await itemDiffSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      if (e.code === 'away' || e.code === 'machine_away' || e.code === 'unreachable') return 75;
+      if (e.code === 'not_found' || e.code === 'outside_scope' || e.code === 'invalid_path') return 65;
       return 1;
     }
   } finally {
@@ -3690,7 +3842,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   Body,
   BodyType,
+  CapturedItemDiff,
   Decision,
   HarnessEvent,
   HarnessOpenArgs,
@@ -19,6 +20,7 @@ import {
   QUESTION_TOOLS,
   approvalPreview,
   displayPath,
+  extractClaudeFilePatch,
   fileChange,
   inputSummary,
   itemDetail,
@@ -287,6 +289,12 @@ export class ClaudeCodeSession implements HarnessSession {
   private exited = false;
   private pumpDone: Promise<void> = Promise.resolve();
   private idleWaiters: (() => void)[] = [];
+  private readonly itemDiffListeners = new Set<(diff: CapturedItemDiff) => void>();
+
+  onItemDiff(cb: (diff: CapturedItemDiff) => void): () => void {
+    this.itemDiffListeners.add(cb);
+    return () => this.itemDiffListeners.delete(cb);
+  }
 
   constructor(private readonly init: SessionInit) {
     this.sessionId = init.sessionId;
@@ -1259,6 +1267,23 @@ export class ClaudeCodeSession implements HarnessSession {
       },
     );
     // The turn's files and their +/- lines, as Codex reports them (counts only: never the file).
+    if (!isError && item.type === 'file_change' && this.itemDiffListeners.size > 0) {
+      const patch = extractClaudeFilePatch(name, known?.input, structured);
+      const captured: CapturedItemDiff = {
+        itemId: id,
+        ...(turnId ? { turnId } : {}),
+        ts: Date.now(),
+        files: patch ? [patch] : [],
+        ...(!patch ? { reason: 'no_content' } : {}),
+      };
+      for (const cb of this.itemDiffListeners) {
+        try {
+          cb(captured);
+        } catch {
+          // listener errors never disrupt the session stream
+        }
+      }
+    }
     const change = !isError && sameTurn && item.type === 'file_change' ? fileChange(known?.input, structured) : undefined;
     if (change && this.turn) {
       const diff = (this.turn.diff ??= new Map<string, { added: number; removed: number }>());

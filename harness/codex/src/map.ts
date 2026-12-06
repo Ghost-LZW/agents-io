@@ -1,4 +1,5 @@
-import { prefaceContext, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
+import { parseApplyPatch, prefaceContext, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
+import type { FileUpdateChange } from './generated/v2/FileUpdateChange.js';
 import type { ThreadItem } from './generated/v2/ThreadItem.js';
 import type { UserInput } from './generated/v2/UserInput.js';
 import type { TurnError } from './generated/v2/TurnError.js';
@@ -457,4 +458,33 @@ export function sandboxPolicyOf(p: CodexProfile): SandboxPolicy | undefined {
     default:
       return undefined;
   }
+}
+
+/**
+ * Extract structured `DiffFilePatch[]` from Codex `fileChange` `FileUpdateChange[]`
+ * (feature `session.item.diff`, SI-9). Handles both unified diff and apply_patch formats.
+ */
+export function extractCodexFilePatches(changes: ReadonlyArray<FileUpdateChange>): DiffFilePatch[] {
+  const out: DiffFilePatch[] = [];
+  for (const c of changes) {
+    if (!c?.path) continue;
+    const isMove = c.kind.type === 'update' && Boolean(c.kind.move_path);
+    const op: DiffPatchOp =
+      c.kind.type === 'add' ? 'create' : c.kind.type === 'delete' ? 'delete' : isMove ? 'move' : 'edit';
+    const targetPath = isMove && c.kind.type === 'update' && c.kind.move_path ? c.kind.move_path : c.path;
+    const parsed = c.diff ? parseApplyPatch(c.diff, targetPath, op) : [];
+    if (parsed.length > 0) {
+      for (const p of parsed) {
+        out.push({
+          ...p,
+          path: p.path || targetPath,
+          op: isMove ? 'move' : p.op || op,
+          ...(isMove ? { fromPath: p.fromPath || c.path } : {}),
+        });
+      }
+    } else if (isMove) {
+      out.push({ path: targetPath, op: 'move', fromPath: c.path, hunks: [] });
+    }
+  }
+  return out;
 }

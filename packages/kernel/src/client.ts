@@ -28,6 +28,10 @@ import {
   type SessionInfoAnswer,
   type SessionInfoQuery,
   type SessionFilesAnswer,
+  type SessionItemDiffAnswer,
+  type SessionItemDiffQuery,
+  type SessionDiffFileAnswer,
+  type SessionDiffFileQuery,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
   type SessionHistoryAnswer,
@@ -445,10 +449,28 @@ export class LocalClient {
   }
 
   /** Folded file changes and reads for a session (`session.files`, feature `session.files`, SI-4). */
-  async sessionFiles(sessionKey: string): Promise<SessionFilesAnswer> {
-    const r = (await this.request({ type: 'session.files', sessionKey })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async sessionFiles(sessionKey: string, opts?: { turnId?: string }): Promise<SessionFilesAnswer> {
+    const r = (await this.request({
+      type: 'session.files',
+      sessionKey,
+      ...(opts?.turnId ? { turnId: opts.turnId } : {}),
+    })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionFilesAnswer;
+  }
+
+  /** Structured hunks of one completed `file_change` item (`session.item.diff`, feature `session.item.diff`, SI-9). */
+  async sessionItemDiff(q: SessionItemDiffQuery): Promise<SessionItemDiffAnswer> {
+    const r = (await this.request({ type: 'session.item.diff', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionItemDiffAnswer;
+  }
+
+  /** Recorded session changes to one file across the session or a turn (`session.diff.file`, feature `session.item.diff`, SI-9). */
+  async sessionDiffFile(q: SessionDiffFileQuery): Promise<SessionDiffFileAnswer> {
+    const r = (await this.request({ type: 'session.diff.file', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionDiffFileAnswer;
   }
 
   /**

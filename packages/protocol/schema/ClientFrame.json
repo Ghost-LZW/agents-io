@@ -1241,6 +1241,117 @@
         "sessionKey": {
           "minLength": 1,
           "type": "string"
+        },
+        "turnId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "itemId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.item.diff",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "itemId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxLines": {
+          "minimum": 1,
+          "maximum": 2000,
+          "type": "integer"
+        },
+        "maxBytes": {
+          "minimum": 1024,
+          "maximum": 524288,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "path"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.diff.file",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "turnId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxLines": {
+          "minimum": 1,
+          "maximum": 2000,
+          "type": "integer"
+        },
+        "maxBytes": {
+          "minimum": 1024,
+          "maximum": 524288,
+          "type": "integer"
         }
       }
     },

@@ -1,9 +1,13 @@
 import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
+  SessionDiffFileAnswer,
+  SessionDiffFileQuery,
   SessionFilesAnswer,
   SessionHistoryPage,
   SessionInfoAnswer,
   SessionInfoQuery,
+  SessionItemDiffAnswer,
+  SessionItemDiffQuery,
   AdminModule,
   AdminSession,
   AdminStatus,
@@ -1087,7 +1091,9 @@ export interface KernelBackend {
   /** `KernelContext.sessions.info`: the `session.info` frame, as `origin`. */
   sessionInfoQuery(q: SessionInfoQuery, origin: Origin): Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.files`: the `session.files` frame, as `origin`. */
-  sessionFiles(sessionKey: string, origin: Origin): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionFiles(sessionKey: string, origin: Origin, opts?: { turnId?: string }): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionItemDiff(q: SessionItemDiffQuery, origin: Origin): Promise<{ ok: true; value: SessionItemDiffAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionDiffFile(q: SessionDiffFileQuery, origin: Origin): Promise<{ ok: true; value: SessionDiffFileAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
@@ -1319,13 +1325,32 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         }
         return live().sessionInfoQuery(q as SessionInfoQuery, origin);
       },
-      files: async (sessionKey, origin) => {
+      files: async (sessionKey, origin, opts) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.files takes (sessionKey, origin)`);
         if (!builtin) {
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
           if (refused) throw new Error(`module ${id}: sessions.files refused origin (${refused})`);
         }
-        return live().sessionFiles(text(sessionKey, 'sessions.files: sessionKey'), origin);
+        const o = isObject(opts) && typeof opts.turnId === 'string' && opts.turnId ? { turnId: opts.turnId } : undefined;
+        return live().sessionFiles(text(sessionKey, 'sessions.files: sessionKey'), origin, o);
+      },
+      itemDiff: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.itemDiff takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.itemDiff takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.itemDiff refused origin (${refused})`);
+        }
+        return live().sessionItemDiff(q as SessionItemDiffQuery, origin);
+      },
+      diffFile: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.diffFile takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.diffFile takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.diffFile refused origin (${refused})`);
+        }
+        return live().sessionDiffFile(q as SessionDiffFileQuery, origin);
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);
