@@ -326,8 +326,9 @@ New, `docs/INVARIANTS.md` group **OV** (written with increment 1a):
    increment 5 `interrupt:true`, `questions:true`. The per-session declaration
    (`session.bound.observe`) narrows them.
 2. `ExecHello.observed?: ExecObserved[]` and a new executor → host frame, sent when the list changes
-   (at most every 2 s, at most 64 entries, full list each time; bound and adopted entries always
-   fit before unbound ones):
+   (at most every 2 s, at most 512 entries — 64 for an older host without `observed.512` — and
+   bounded to fit the link's `maxFrame`, full list each time; bound and adopted entries always fit
+   before unbound ones):
 
    ```json
    {"t":"observed","rev":12,"list":[

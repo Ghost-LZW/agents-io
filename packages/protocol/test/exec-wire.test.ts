@@ -162,12 +162,15 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(errors(ExecHostFrame, { t: 'q', qid: 'q_2', op: 'models.list', args: {} })).toEqual([]);
   });
 
-  it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 64; the new error codes #PR-1', () => {
+  it('observe-only additions (docs/design/observe-only §2.5): the observed frame and hello.observed carry metadata entries, at most 512 (64 for older hosts); the new error codes #PR-1', () => {
     const entry = { ref: 'd_abc', harness: 'observe-claude', kind: 'claude-code', nativeId: '5b1e', bound: true, live: true, startedAt: 1, cwd: '~/src/app', where: { mux: 'herdr', server: 'default', pane: 'w1:p1' }, state: 'requires_action', input: 'none' };
     expect(errors(ExecExecutorFrame, { t: 'observed', rev: 3, list: [entry, { ...entry, bound: false, nativeId: undefined, note: 'two claude in ~/x' }] })).toEqual([]);
-    expect(check(ExecExecutorFrame, { t: 'observed', rev: 3, list: Array.from({ length: 65 }, () => entry) })).toBe(false);
+    expect(check(ExecExecutorFrame, { t: 'observed', rev: 3, list: Array.from({ length: 512 }, () => entry) })).toBe(true);
+    expect(check(ExecExecutorFrame, { t: 'observed', rev: 3, list: Array.from({ length: 513 }, () => entry) })).toBe(false);
     expect(check(wire.ExecHello, { t: 'hello' })).toBe(false);
-    expect(wire.EXEC_OBSERVED_LIMITS).toEqual({ maxEntries: 64, minMs: 2000 });
+    expect(wire.EXEC_OBSERVED_LIMITS).toEqual({ maxEntries: 512, minMs: 2000 });
+    expect(wire.EXEC_OBSERVED_LEGACY_MAX_ENTRIES).toBe(64);
+    expect(wire.EXEC_HOST_FEATURES.observed512).toBe('observed.512');
     expect(wire.OBSERVED_STATES).toEqual(['running', 'idle', 'requires_action', 'unknown']);
     expect(wire.EXEC_ERRORS.observe_gone.retryable).toBe(false);
     expect(wire.EXEC_ERRORS.input_unavailable.retryable).toBe(false);
@@ -212,7 +215,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', launchMaterial: 'launch.material' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);

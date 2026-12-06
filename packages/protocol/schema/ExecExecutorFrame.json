@@ -434,7 +434,7 @@
           }
         },
         "observed": {
-          "maxItems": 64,
+          "maxItems": 512,
           "type": "array",
           "items": {
             "additionalProperties": true,
@@ -4222,7 +4222,7 @@
           "type": "integer"
         },
         "list": {
-          "maxItems": 64,
+          "maxItems": 512,
           "type": "array",
           "items": {
             "additionalProperties": true,

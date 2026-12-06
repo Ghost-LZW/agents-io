@@ -376,10 +376,11 @@ waiter of sessions it did not open.
 - **Removal.** `aio wait remove <id>`, `/waits stop <id>`, a **Stop notices** button, `wait.remove`,
   or the module that registered it. Allowed to the waiter (the person, or the waiter session's owner),
   an owner, and the registrar.
-- **Limits.** Waits do not count against `policy.watchLimit` (`packages/session/src/policy.ts:27`,
-  20). `waits.maxChildren` (100) active waits per waiter; past it `run.start` / `wait.add` answer
-  `limit`. Because only runs end, an `until:"end"` wait on a persistent session stays active until
-  removed; only modules that remove their own (§10) should make one.
+- **Limits.** Waits do not count against `policy.watchLimit` (`packages/session/src/policy.ts`,
+  unlimited by default; opt-in via config). `waits.maxChildren` is also unlimited by default; when
+  configured, past it `run.start`, `wait.add`, and `wait.resume` answer `limit`. Because only runs
+  end, an `until:"end"` wait on a persistent session stays active until removed; only modules that
+  remove their own (§10) should make one.
 
 ---
 

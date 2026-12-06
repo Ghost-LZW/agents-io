@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  EXEC_HOST_FEATURES,
   EXEC_LIMITS,
+  EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
   execCid,
   type ExecCmd,
   type ExecEv,
   type ExecExecutorFrame,
+  type ExecHello,
   type ExecRes,
   type HarnessAdapter,
   type HarnessEvent,
@@ -14,6 +17,7 @@ import {
 import { HostRuntime, type LinkPort } from '../src/bindings.js';
 import type { ExecutorConfig, Instance } from '../src/config.js';
 import { Journal } from '../src/journal.js';
+import { Observer } from '../src/observe/observer.js';
 import { HOST_ID, bid, quietLog, run, tmp } from './helpers.js';
 
 /** Minimal in-process harness session whose exit can be triggered synchronously by a test. */
@@ -116,7 +120,7 @@ function makeInstance(name: string, kind: string, adapter: ControllableAdapter, 
   };
 }
 
-function makeConfig(instances: Instance[], maxBindings: number): ExecutorConfig {
+function makeConfig(instances: Instance[], maxBindings?: number, maxConcurrentHarnesses?: number): ExecutorConfig {
   const work = tmp('aio-bind-work-');
   return {
     path: `${work}/config.json`,
@@ -124,8 +128,8 @@ function makeConfig(instances: Instance[], maxBindings: number): ExecutorConfig 
     instances: new Map(instances.map((i) => [i.name, i])),
     cwdRoots: [work],
     defaultCwd: work,
-    maxBindings,
-    maxConcurrentHarnesses: 32,
+    ...(maxBindings !== undefined ? { maxBindings } : {}),
+    ...(maxConcurrentHarnesses !== undefined ? { maxConcurrentHarnesses } : {}),
     observe: { enabled: true, input: 'none' },
   };
 }
@@ -194,7 +198,7 @@ afterEach(async () => {
   runtimes.length = 0;
 });
 
-function makeRuntime(opts: { journalDir?: string; maxBindings?: number } = {}) {
+function makeRuntime(opts: { journalDir?: string; maxBindings?: number; maxConcurrentHarnesses?: number } = {}) {
   const obsClaude = new ControllableAdapter('observe-claude');
   const obsCodex = new ControllableAdapter('observe-codex');
   const obsAgy = new ControllableAdapter('observe-agy');
@@ -206,7 +210,8 @@ function makeRuntime(opts: { journalDir?: string; maxBindings?: number } = {}) {
       makeInstance('observe-agy', 'agy', obsAgy, 'observe'),
       makeInstance('drive-claude', 'claude-code', drive, 'drive'),
     ],
-    opts.maxBindings ?? 2,
+    opts.maxBindings,
+    opts.maxConcurrentHarnesses,
   );
   const dir = opts.journalDir ?? tmp('aio-bind-journal-');
   const journal = Journal.open(dir);
@@ -273,46 +278,74 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     }
   });
 
-  it('counts only live bindings against maxBindings; ended bindings never block new opens, but reviving at the live cap is refused', async () => {
-    const { rt, obsClaude, drive } = makeRuntime({ maxBindings: 2 });
+  it('has no default binding or harness cap: opens 40+ live bindings without limit_reached', async () => {
+    const { rt } = makeRuntime(); // both maxBindings and maxConcurrentHarnesses default to unlimited
+    const link = await connect(rt);
+    for (let i = 0; i < 40; i++) {
+      const b = `b_unlim${String(i).padStart(21, '0')}`;
+      const harness = i % 2 === 0 ? 'observe-claude' : 'drive-claude';
+      const cmd = openCmd(b, 1, harness, harness.startsWith('observe-') ? { resume: `nat-u-${i}` } : {});
+      rt.command(cmd);
+      expect((await waitFor(() => link.res(cmd.cid))).ok).toBe(true);
+    }
+    expect(rt.journal.bindings.size).toBe(40);
+  });
+
+  it('never refuses observe bindings even when an opt-in maxBindings or maxConcurrentHarnesses is set; enforces opt-in cap for live non-observe bindings with actionable message', async () => {
+    const { rt, drive } = makeRuntime({ maxBindings: 2, maxConcurrentHarnesses: 2 });
     const link = await connect(rt);
 
-    // Open two bindings (reaching maxBindings = 2).
+    // Open 4 observe bindings: observe bindings never consume or hit maxBindings / maxConcurrentHarnesses.
+    for (let i = 0; i < 4; i++) {
+      const ob = `b_obsx${String(i).padStart(22, '0')}`;
+      const oc = openCmd(ob, 1, 'observe-claude', { resume: `nat-obs-${i}` });
+      rt.command(oc);
+      expect((await waitFor(() => link.res(oc.cid))).ok).toBe(true);
+    }
+
+    // Open two live non-observe bindings (reaching opt-in maxBindings = 2).
     const b1 = bid('1');
     const b2 = bid('2');
     const b3 = bid('3');
     const b4 = bid('4');
     const b5 = bid('5');
 
-    const c1 = openCmd(b1, 1, 'observe-claude', { resume: 'nat-1' });
+    const c1 = openCmd(b1, 1, 'drive-claude');
     const c2 = openCmd(b2, 1, 'drive-claude');
     rt.command(c1);
     rt.command(c2);
     expect((await waitFor(() => link.res(c1.cid))).ok).toBe(true);
     expect((await waitFor(() => link.res(c2.cid))).ok).toBe(true);
 
-    // While both are live, a third binding is refused limit_reached.
-    const c3Refused = openCmd(b3, 1, 'observe-claude', { resume: 'nat-3' });
+    // While both non-observe bindings are live, a third non-observe binding is refused with an actionable message; an observe binding still succeeds.
+    const c3Refused = openCmd(b3, 1, 'drive-claude');
     rt.command(c3Refused);
-    expect(await waitFor(() => link.res(c3Refused.cid))).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
+    const res3 = await waitFor(() => link.res(c3Refused.cid));
+    expect(res3).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
+    expect(res3.error?.message).toContain('limits.maxBindings');
 
-    // Both b1 (observe) and b2 (drive) exit — even BEFORE host acks them, they are ended and stop counting.
-    obsClaude.opened.get(b1)!.exit();
+    const obsExtra = bid('o');
+    const cObsExtra = openCmd(obsExtra, 1, 'observe-agy', { resume: 'nat-obs-extra' });
+    rt.command(cObsExtra);
+    expect((await waitFor(() => link.res(cObsExtra.cid))).ok).toBe(true);
+
+    // Both b1 and b2 exit — even BEFORE host acks them, they are ended and stop counting.
+    drive.opened.get(b1)!.exit();
     drive.opened.get(b2)!.exit();
     await waitFor(() => link.evs(b1).find((e) => e.closed));
     await waitFor(() => link.evs(b2).find((e) => e.closed));
     expect(rt.journal.bindings.get(b1)?.ended).toBe(true);
     expect(rt.journal.bindings.get(b2)?.ended).toBe(true);
 
-    // Two new live bindings open without limit_reached (even though b1 & b2 are still in journal awaiting ack).
-    const c4 = openCmd(b4, 1, 'observe-claude', { resume: 'nat-4' });
+    // Two new live non-observe bindings open without limit_reached.
+    const c4 = openCmd(b4, 1, 'drive-claude');
     const c5 = openCmd(b5, 1, 'drive-claude');
     rt.command(c4);
     rt.command(c5);
     expect((await waitFor(() => link.res(c4.cid))).ok).toBe(true);
     expect((await waitFor(() => link.res(c5.cid))).ok).toBe(true);
 
-    // Reviving ended b2 while 2 live bindings are already held is refused with limit_reached.
+    // Reviving ended b2 while 2 live non-observe bindings are already held is refused with limit_reached.
     const c2Revive: ExecCmd = { t: 'cmd', cid: execCid.open(b2, 1, 2), n: 2, op: 'open', bid: b2, gen: 2, he: 1, harness: 'drive-claude', run };
     rt.command(c2Revive);
     expect(await waitFor(() => link.res(c2Revive.cid))).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
@@ -389,11 +422,11 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     expect(rt.journal.bindings.size).toBe(0);
   });
 
-  it('never discards unacked offline ended observe bindings, and bounds settled ended non-observe bindings to max(maxBindings * 2, 64)', async () => {
+  it('never discards unacked offline ended observe bindings, and bounds settled ended non-observe bindings to max((maxBindings ?? 64) * 2, 128)', async () => {
     const dir = tmp('aio-bind-cap-');
     const j0 = Journal.open(dir);
-    // 70 settled ended non-observe bindings + 3 unacked offline ended observe bindings.
-    for (let i = 0; i < 70; i++) {
+    // 135 settled ended non-observe bindings + 3 unacked offline ended observe bindings.
+    for (let i = 0; i < 135; i++) {
       const id = `b_${String(i).padStart(26, '0')}`;
       j0.append({ k: 'bind', bid: id, esid: `e_${String(i).padStart(26, '0')}`, gen: 1, he: 1, harness: 'drive-claude', open: { harness: 'drive-claude', run }, nativeId: `nat-d-${i}` });
       j0.append({ k: 'res', bid: id, cid: execCid.open(id, 1, 1), n: 1, ok: true });
@@ -416,14 +449,60 @@ describe('exited bindings release and live-only maxBindings limit', () => {
     }
     j0.close();
 
-    const { rt } = makeRuntime({ journalDir: dir, maxBindings: 8 });
-    expect(rt.journal.bindings.size).toBe(73);
+    const { rt } = makeRuntime({ journalDir: dir });
+    expect(rt.journal.bindings.size).toBe(138);
     await rt.hello();
-    // Settled non-observe cap is max(8 * 2, 64) = 64 (6 oldest evicted); all 3 unacked observe bindings are preserved intact.
-    expect(rt.journal.bindings.size).toBe(67);
+    // Settled non-observe cap is 128 (7 oldest evicted); all 3 unacked observe bindings are preserved intact.
+    expect(rt.journal.bindings.size).toBe(131);
     expect(rt.journal.bindings.has(`b_${'0'.repeat(26)}`)).toBe(false);
-    expect(rt.journal.bindings.has(`b_${'69'.padStart(26, '0')}`)).toBe(true);
+    expect(rt.journal.bindings.has(`b_${'134'.padStart(26, '0')}`)).toBe(true);
     expect(rt.journal.bindings.has(`b_obs${'0'.padStart(23, '0')}`)).toBe(true);
     expect(rt.journal.bindings.has(`b_obs${'2'.padStart(23, '0')}`)).toBe(true);
+  });
+
+  it('caps hello.observed at 64 for older hosts without observed.512, sends up to 512 with observed.512, and enforces frame byte budget', async () => {
+    const fakeEntries = Array.from({ length: 80 }, (_, i) => ({
+      ownerKey: `claude:p${i}`,
+      pid: 1000 + i,
+      entry: {
+        ref: `d_${String(i).padStart(8, '0')}`,
+        harness: 'observe-claude',
+        kind: 'claude-code',
+        nativeId: `nat-${i}`,
+        bound: true,
+        live: true,
+        startedAt: 1000 + i,
+        cwd: `~/work/project-${i}`,
+        where: { mux: 'herdr', server: 'default', pane: `w1:p${i}` },
+        state: 'idle',
+        input: 'none',
+      },
+    }));
+    const observer = new Observer();
+    observer.discovery.scan = async () => fakeEntries;
+    await observer.scan();
+
+    // Byte budget trims cleanly when serialized entries exceed maxBytes.
+    const small = observer.entries({ maxEntries: 512, maxBytes: 1500 });
+    expect(small.length).toBeGreaterThan(0);
+    expect(small.length).toBeLessThan(80);
+    expect(Buffer.byteLength(JSON.stringify(small), 'utf8')).toBeLessThanOrEqual(1500);
+
+    const dir = tmp('aio-obs512-');
+    const j = Journal.open(dir);
+    const rt = new HostRuntime({ hostId: HOST_ID, journal: j, config: makeConfig([]), log: quietLog(), observer });
+    runtimes.push(rt);
+
+    // Older host (no observed.512): hello.observed capped at 64.
+    const oldLink = new MockLink();
+    await rt.welcome(oldLink, { t: 'welcome', v: 1, hostId: HOST_ID, hostEpoch: 1, linkEpoch: 1, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [] });
+    const oldHello = oldLink.frames.find((f): f is ExecHello => f.t === 'hello');
+    expect(oldHello?.observed).toHaveLength(EXEC_OBSERVED_LEGACY_MAX_ENTRIES);
+
+    // Modern host advertising observed.512: hello.observed carries all 80 entries.
+    const newLink = new MockLink();
+    await rt.welcome(newLink, { t: 'welcome', v: 1, hostId: HOST_ID, hostEpoch: 1, linkEpoch: 2, limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window }, features: [EXEC_HOST_FEATURES.observed512] });
+    const newHello = newLink.frames.find((f): f is ExecHello => f.t === 'hello');
+    expect(newHello?.observed).toHaveLength(80);
   });
 });

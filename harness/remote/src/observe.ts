@@ -79,6 +79,7 @@ export function classifyUnboundReason(note: string | undefined): string {
 export function chatAvailabilityOf(e: ObservedView): ChatAvailability {
   if (e.session !== undefined) return { status: 'adopted' };
   if (!e.machineLive) return { status: 'not_readable', reason: 'machine_away', message: 'machine is away' };
+  if (e.adoptError !== undefined) return { status: 'not_readable', reason: e.adoptError.code, message: `not followed: ${e.adoptError.message}` };
   if (e.bound && e.nativeId !== undefined) return { status: 'adoptable' };
   const reason = classifyUnboundReason(e.note);
   return { status: 'not_readable', reason, ...(e.note ? { message: e.note } : { message: 'not bound to a transcript' }) };
@@ -170,7 +171,7 @@ export async function adoptObservedSession(
       detail: { machine: e.machine, ref: e.ref, reason: avail.reason ?? 'unbound' },
     };
   }
-  const sessionKey = e.session ?? observeSessionKey(e.machineId, e.nativeId);
+  const sessionKey = e.session ?? host.observeSessionForNative(e.machineId, e.nativeId) ?? observeSessionKey(e.machineId, e.nativeId);
   const alreadyLive = e.session !== undefined && kernel.lanes?.has?.(sessionKey) === true;
   if (alreadyLive) {
     const placement = kernel.placement?.of?.(sessionKey);
@@ -190,12 +191,14 @@ export async function adoptObservedSession(
   }
 
   const work = (async (): Promise<SessionAdoptAnswer> => {
+    const priorRow = host.observeRow(sessionKey);
     const alreadyAdopted = e.session !== undefined;
     host.adoptObserved({ sessionKey, machineId: e.machineId, harness: e.harness, nativeId: e.nativeId!, by: args.by ?? 'owner (adopt)' });
     try {
       await kernel.lanes.open(sessionKey, OBSERVE_AGENT, { eager: true, resume: `${e.machineId}/${e.nativeId}` });
     } catch (err) {
-      if (!alreadyAdopted) host.observeEnded(sessionKey, 'ended');
+      if (!priorRow) host.unadoptObserved(sessionKey);
+      else if (!alreadyAdopted) host.observeEnded(sessionKey, 'ended');
       throw err;
     }
     if (args.waitForBound !== false) await waitBoundAndHistory(kernel, sessionKey);
@@ -286,7 +289,7 @@ export function renderObserved(list: ObservedView[]): string {
     time(e.startedAt),
     e.state,
     e.input,
-    e.session ? `yes  → ${e.session}` : e.bound ? 'yes' : `no  (${e.note ?? 'unknown'})`,
+    e.session ? `yes  → ${e.session}` : e.adoptError ? `no  (not followed: ${e.adoptError.message})` : e.bound ? 'yes' : `no  (${e.note ?? 'unknown'})`,
   ]);
   const widths = head.map((h, c) => Math.max(h.length, ...rows.map((r) => (c === head.length - 1 ? 0 : r[c]!.length))));
   const fmt = (r: string[]) => '  ' + r.map((s, c) => (c === r.length - 1 ? s : s.padEnd(widths[c]!))).join('  ');

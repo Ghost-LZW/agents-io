@@ -206,8 +206,10 @@ export interface ExecutorConfig {
   cwdRoots: string[];
   /** As written (`~` is expanded when used). */
   defaultCwd: string;
-  maxBindings: number;
-  maxConcurrentHarnesses: number;
+  /** Optional per-host cap on live non-observe bindings (`limits.maxBindings`; absent = unlimited). Observe bindings are never capped. */
+  maxBindings?: number;
+  /** Optional cap on concurrent headless harness sessions (`limits.maxConcurrentHarnesses`; absent = unlimited). Observe and pane sessions are never capped. */
+  maxConcurrentHarnesses?: number;
   /** Config entries that were skipped, said once at start. */
   warnings?: string[];
   /** Observe settings resolved; `undefined` when observing is off. */
@@ -302,8 +304,8 @@ export async function loadConfig(path: string, env: Readonly<Record<string, stri
     instances,
     cwdRoots: (file.cwdRoots ?? ['/']).map((r) => resolve(expandHome(r))),
     defaultCwd: file.defaultCwd ?? '~',
-    maxBindings: file.limits?.maxBindings ?? 32,
-    maxConcurrentHarnesses: file.limits?.maxConcurrentHarnesses ?? 4,
+    ...(file.limits?.maxBindings !== undefined ? { maxBindings: file.limits.maxBindings } : {}),
+    ...(file.limits?.maxConcurrentHarnesses !== undefined ? { maxConcurrentHarnesses: file.limits.maxConcurrentHarnesses } : {}),
     ...(observe ? { observe } : {}),
     pane,
     ...(file.models ? { models: file.models } : {}),

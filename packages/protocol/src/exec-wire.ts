@@ -425,7 +425,9 @@ export const ExecObserved = Type.Object(
 export type ExecObserved = Static<typeof ExecObserved>;
 
 /** At most this many entries in one list, bound (and adopted) entries first; at most one list per `minMs`. */
-export const EXEC_OBSERVED_LIMITS = { maxEntries: 64, minMs: 2_000 } as const;
+export const EXEC_OBSERVED_LIMITS = { maxEntries: 512, minMs: 2_000 } as const;
+/** Entry cap used when talking to an older host whose `welcome.features` does not list `observed.512`. */
+export const EXEC_OBSERVED_LEGACY_MAX_ENTRIES = 64 as const;
 
 /**
  * Executor → host, whenever its list of terminal agents changed (at most every 2 s): the whole list
@@ -961,8 +963,11 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * journals them as they are and, at each send, gives a host that does not list it (its link would
  * close on a body it does not know) a `notice` coded `other` in their place (the event at
  * `debug`/`internal`), so a host rolled back while they wait unacknowledged is safe too.
+ * `observed.512`: the host accepts up to `EXEC_OBSERVED_LIMITS.maxEntries` (512) entries in
+ * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
+ * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

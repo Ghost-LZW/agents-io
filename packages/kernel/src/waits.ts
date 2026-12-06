@@ -33,6 +33,8 @@ export interface WaitsSettings {
   /** A person waiter with no route of its own: `owner` (an owner is told in their DM; anyone else the feed only) or `none`. */
   personRoute: 'owner' | 'none';
   rate: { perChild: WaitRate };
+  /** Optional cap on active waits per waiter (default: unlimited). */
+  maxChildren?: number;
 }
 
 export const DEFAULT_WAITS: WaitsSettings = { personRoute: 'owner', rate: { perChild: { count: 10, windowMs: 900_000 } } };
@@ -85,6 +87,7 @@ export class KernelWaits {
       ended: (k) => this.childEnd(k),
       settle: (k) => this.settle(k),
       rate: this.settings.rate.perChild,
+      ...(this.settings.maxChildren !== undefined ? { maxChildren: this.settings.maxChildren } : {}),
       ...(send
         ? {
             channel: {
