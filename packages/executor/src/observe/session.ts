@@ -757,8 +757,8 @@ export class ObserveSession implements HarnessSession {
   // ---- reading ----
 
   private newParser(): TranscriptParser {
-    if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey });
     const cwd = this.target?.cwd;
+    if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
     if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
     return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
   }

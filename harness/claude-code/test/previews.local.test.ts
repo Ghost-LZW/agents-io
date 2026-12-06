@@ -448,3 +448,67 @@ describe('the terminal UI (hooks) shows the same previews', () => {
     expect(done).toMatchObject({ item: { status: 'completed', result: { preview: 'created a.md (+1)', isError: false } } });
   });
 });
+
+describe('item.detail (file and read) on Claude Code headless (#SI-4)', () => {
+  it('attaches file detail (+added/-removed from structuredPatch or input fallback) and read detail on READ_TOOLS #SI-4', async () => {
+    const { q, it, conform } = await inTurn();
+    q.push(
+      sdk.init(),
+      // Write with structuredPatch / type create
+      sdk.toolUse('w1', 'Write', { file_path: '/tmp/x/src/a.ts', content: 'line1\nline2\nline3\n' }),
+      resultWith('w1', 'created', { type: 'create', filePath: '/tmp/x/src/a.ts', content: 'line1\nline2\nline3\n', structuredPatch: [] }),
+      // Edit with structuredPatch
+      sdk.toolUse('e1', 'Edit', { file_path: '/tmp/x/src/a.ts', old_string: 'line2', new_string: 'line2a\nline2b' }),
+      resultWith('e1', 'updated', {
+        filePath: '/tmp/x/src/a.ts',
+        structuredPatch: [{ lines: [' line1', '-line2', '+line2a', '+line2b', ' line3'] }],
+      }),
+      // MultiEdit without structuredPatch (fallback to edits[] old_string/new_string)
+      sdk.toolUse('m1', 'MultiEdit', {
+        file_path: '/tmp/x/src/b.ts',
+        edits: [
+          { old_string: 'a\nb', new_string: 'a\nc\nd' },
+          { old_string: 'x', new_string: 'y' },
+        ],
+      }),
+      sdk.toolResult('m1', 'updated'),
+      // Read, NotebookRead, Glob, Grep, LS (plus pattern-only Grep without path and Write without structured result)
+      sdk.toolUse('r1', 'Read', { file_path: '/tmp/x/src/a.ts' }),
+      sdk.toolResult('r1', 'line1'),
+      sdk.toolUse('r2', 'NotebookRead', { notebook_path: '/tmp/x/nb.ipynb' }),
+      sdk.toolResult('r2', 'cells'),
+      sdk.toolUse('r3', 'Glob', { pattern: '**/*.ts', path: '/tmp/x/src' }),
+      sdk.toolResult('r3', 'src/a.ts'),
+      sdk.toolUse('r4', 'Grep', { pattern: 'line2', path: '/tmp/x/src' }),
+      sdk.toolResult('r4', 'src/a.ts:2'),
+      sdk.toolUse('r5', 'LS', { path: '/tmp/x/src' }),
+      sdk.toolResult('r5', 'a.ts'),
+      sdk.toolUse('r6', 'Grep', { pattern: 'foo.*bar' }),
+      sdk.toolResult('r6', 'no matches'),
+      sdk.toolUse('w2', 'Write', { file_path: '/tmp/x/src/overwrite.ts', content: 'x\ny\n' }),
+      sdk.toolResult('w2', 'updated'),
+      sdk.text('msg1', 'Done.'),
+      sdk.result({ uuids: [uuidOf(q, 0)], result: 'Done.' }),
+    );
+    const evs = await collectUntil(it, isTurnCompleted);
+    conform(evs);
+    // item.started has file path & op without counts yet
+    const w1Started = bodies(evs, 'item.started').find((b) => b.item.itemId === 'w1')!.item;
+    expect(w1Started.detail).toEqual({ kind: 'file', files: [{ path: 'src/a.ts', op: 'edit' }] });
+    // item.completed carries accurate counts
+    expect(completed(evs, 'w1').detail).toEqual({ kind: 'file', files: [{ path: 'src/a.ts', op: 'create', added: 3, removed: 0 }] });
+    expect(completed(evs, 'e1').detail).toEqual({ kind: 'file', files: [{ path: 'src/a.ts', op: 'edit', added: 2, removed: 1 }] });
+    expect(completed(evs, 'm1').detail).toEqual({ kind: 'file', files: [{ path: 'src/b.ts', op: 'edit', added: 3, removed: 2 }] });
+    // Write without structured result omits line counts (overwrite line delta is unknown).
+    expect(completed(evs, 'w2').detail).toEqual({ kind: 'file', files: [{ path: 'src/overwrite.ts', op: 'edit' }] });
+    // READ_TOOLS carry kind 'read' with appropriate ops; pattern-only Grep omits detail (no fake filename).
+    expect(completed(evs, 'r1').detail).toEqual({ kind: 'read', files: [{ path: 'src/a.ts', op: 'read' }] });
+    expect(completed(evs, 'r2').detail).toEqual({ kind: 'read', files: [{ path: 'nb.ipynb', op: 'read' }] });
+    expect(completed(evs, 'r3').detail).toEqual({ kind: 'read', files: [{ path: 'src', op: 'search' }] });
+    expect(completed(evs, 'r4').detail).toEqual({ kind: 'read', files: [{ path: 'src', op: 'search' }] });
+    expect(completed(evs, 'r5').detail).toEqual({ kind: 'read', files: [{ path: 'src', op: 'list' }] });
+    expect(completed(evs, 'r6').detail).toBeUndefined();
+    // diff.updated carries cumulative turn totals
+    expect(bodies(evs, 'diff.updated').at(-1)).toEqual({ t: 'diff.updated', files: [{ path: 'src/a.ts', added: 5, removed: 1 }] });
+  });
+});

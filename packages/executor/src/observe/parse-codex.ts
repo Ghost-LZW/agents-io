@@ -1,4 +1,5 @@
-import { clipCompactionSummary, type Body, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import { isAbsolute, relative } from 'node:path';
+import { clipCompactionSummary, type Body, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
 
 /*
@@ -14,6 +15,8 @@ type Line = Record<string, any>;
 export interface CodexParserOptions {
   /** 8 base32 characters of a hash of the native id and the rollout's file name. */
   fileKey: string;
+  /** Optional working directory for shortening paths inside cwd. */
+  cwd?: string;
   previewChars?: number;
   now?: () => number;
 }
@@ -130,6 +133,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
     case 'usage':
       return 'detail';
     default:
@@ -144,10 +148,163 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
       return 'commentary';
     default:
       return 'status';
   }
+}
+
+const PATH_MAX = 1024;
+const DETAIL_MAX_FILES = 100;
+const clipPath = (p: string): string => (p.length > PATH_MAX ? p.slice(0, PATH_MAX) : p);
+
+function relPath(p: string, cwd?: string): string {
+  if (!cwd || !isAbsolute(p)) return clipPath(p);
+  const r = relative(cwd, p);
+  return clipPath(r && r !== '..' && !r.startsWith('../') && !isAbsolute(r) ? r : p);
+}
+
+/** Count added / removed lines in one file's diff or hunk body. */
+function countDiffLines(diff: string): { added: number; removed: number } | undefined {
+  if (!diff || !diff.trim()) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split('\n')) {
+    if (
+      line.startsWith('+++ ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('@@') ||
+      line.startsWith('diff --git ') ||
+      line.startsWith('*** ')
+    ) {
+      continue;
+    }
+    if (line.startsWith('+')) added++;
+    else if (line.startsWith('-')) removed++;
+  }
+  return { added, removed };
+}
+
+/** Parse Codex `apply_patch` format (`*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:`) or unified diff. */
+export function parseCodexPatch(patch: string, cwd?: string): ItemFileChange[] {
+  if (!patch || !patch.trim()) return [];
+  const files: ItemFileChange[] = [];
+  const lines = patch.split('\n');
+  const hasApplyPatch = lines.some(
+    (l) => l.startsWith('*** Add File: ') || l.startsWith('*** Update File: ') || l.startsWith('*** Delete File: '),
+  );
+  if (hasApplyPatch) {
+    let cur: (ItemFileChange & { added: number; removed: number }) | undefined;
+    for (const line of lines) {
+      if (line.startsWith('*** Add File: ')) {
+        cur = { path: relPath(line.slice(14).trim(), cwd), op: 'create', added: 0, removed: 0 };
+        files.push(cur);
+      } else if (line.startsWith('*** Update File: ')) {
+        cur = { path: relPath(line.slice(17).trim(), cwd), op: 'edit', added: 0, removed: 0 };
+        files.push(cur);
+      } else if (line.startsWith('*** Delete File: ')) {
+        cur = { path: relPath(line.slice(17).trim(), cwd), op: 'delete', added: 0, removed: 0 };
+        files.push(cur);
+      } else if (line.startsWith('*** Move to: ') && cur) {
+        cur.op = 'move';
+        cur.to = relPath(line.slice(13).trim(), cwd);
+      } else if (line.startsWith('*** ') || line.startsWith('@@')) {
+        continue;
+      } else if (cur) {
+        if (line.startsWith('+')) cur.added++;
+        else if (line.startsWith('-')) cur.removed++;
+      }
+    }
+    return files;
+  }
+  // Unified diff fallback.
+  let cur: (ItemFileChange & { added: number; removed: number }) | undefined;
+  let pendingFrom: string | undefined;
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/^diff --git a\/(.*) b\/(.*)$/);
+      cur = { path: relPath(m?.[2] ?? line.slice(11).trim(), cwd), op: 'edit', added: 0, removed: 0 };
+      pendingFrom = undefined;
+      files.push(cur);
+      continue;
+    }
+    if (line.startsWith('--- ')) {
+      pendingFrom = line.slice(4).trim();
+      if (cur && pendingFrom === '/dev/null') cur.op = 'create';
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const to = line.slice(4).trim();
+      if (!cur) {
+        const raw = to === '/dev/null' ? (pendingFrom ?? '').replace(/^a\//, '') : to.replace(/^b\//, '');
+        if (raw) {
+          cur = {
+            path: relPath(raw, cwd),
+            op: to === '/dev/null' ? 'delete' : pendingFrom === '/dev/null' ? 'create' : 'edit',
+            added: 0,
+            removed: 0,
+          };
+          files.push(cur);
+        }
+      } else if (to === '/dev/null') {
+        cur.op = 'delete';
+      } else {
+        cur.path = relPath(to.replace(/^b\//, ''), cwd);
+      }
+      continue;
+    }
+    if (!cur || line.startsWith('@@')) continue;
+    if (line.startsWith('+')) cur.added++;
+    else if (line.startsWith('-')) cur.removed++;
+  }
+  return files;
+}
+
+function fileOpOfKind(kind: unknown): { op: ItemFileChange['op']; to?: string } {
+  if (typeof kind === 'string') {
+    const k = kind.toLowerCase();
+    if (k === 'add' || k === 'create') return { op: 'create' };
+    if (k === 'delete' || k === 'remove') return { op: 'delete' };
+    if (k === 'move' || k === 'rename') return { op: 'move' };
+    return { op: 'edit' };
+  }
+  if (kind && typeof kind === 'object') {
+    const o = kind as Line;
+    const t = typeof o.type === 'string' ? o.type.toLowerCase() : '';
+    const movePath = typeof o.move_path === 'string' && o.move_path ? o.move_path : typeof o.movePath === 'string' && o.movePath ? o.movePath : undefined;
+    if (t === 'add' || t === 'create') return { op: 'create' };
+    if (t === 'delete' || t === 'remove') return { op: 'delete' };
+    if (movePath) return { op: 'move', to: movePath };
+    return { op: 'edit' };
+  }
+  return { op: 'edit' };
+}
+
+function commandActionsDetail(raw: unknown, cwd?: string): ItemDetail | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const files: ItemFileRead[] = [];
+  let cut = false;
+  for (const a of raw as Line[]) {
+    if (!a || typeof a !== 'object') continue;
+    const t = typeof a.type === 'string' ? a.type : '';
+    let entry: ItemFileRead | undefined;
+    if (t === 'read' && typeof a.path === 'string' && a.path) {
+      entry = { path: relPath(a.path, cwd), op: 'read' };
+    } else if ((t === 'listFiles' || t === 'list_files') && typeof a.path === 'string' && a.path) {
+      entry = { path: relPath(a.path, cwd), op: 'list' };
+    } else if (t === 'search') {
+      const p = typeof a.path === 'string' && a.path ? a.path : undefined;
+      if (p) entry = { path: relPath(p, cwd), op: 'search' };
+    }
+    if (!entry) continue;
+    if (files.length >= DETAIL_MAX_FILES) {
+      cut = true;
+      break;
+    }
+    files.push(entry);
+  }
+  return files.length > 0 ? { kind: 'read', files, ...(cut ? { cut: true } : {}) } : undefined;
 }
 
 interface CodexTurn {
@@ -163,6 +320,8 @@ interface CodexTurn {
   /** First user prompt text emitted on this turn (deduplicates rollouts that emit both `user_message` and `item_completed(UserMessage)`). */
   emittedUserText?: string;
   itemSeq: number;
+  /** Cumulative per-turn file counts (`diff.updated`). */
+  diff?: Map<string, { added: number; removed: number }>;
 }
 
 function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[] } {
@@ -512,6 +671,7 @@ export class CodexTranscriptParser {
         const isError = item.status === 'failed' || (exitCode !== undefined && exitCode !== 0);
         const out = typeof item.aggregated_output === 'string' ? item.aggregated_output : typeof item.formatted_output === 'string' ? item.formatted_output : '';
         const p = clipPreview(out, maxPreview);
+        const detail = commandActionsDetail(item.command_actions ?? item.commandActions, this.o.cwd);
         const summary: ItemSummary = {
           itemId,
           type: 'command',
@@ -519,28 +679,89 @@ export class CodexTranscriptParser {
           status: isError ? 'failed' : 'completed',
           ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError },
+          ...(detail ? { detail } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;
       }
       case 'FileChange': {
-        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
+        const turn = this.ensureTurn(ord, 'harness', rawTurnId);
+        turn.interim = undefined;
         this.results += 1;
         const changes = Array.isArray(item.changes) ? (item.changes as Line[]) : [];
-        const paths = changes.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
-        const label = paths.length ? oneLine(paths.join(', '), 80) : typeof item.path === 'string' ? oneLine(item.path, 80) : 'files';
+        const rawPatch = typeof item.patch === 'string' ? item.patch : typeof item.diff === 'string' ? item.diff : '';
+        const allFiles: ItemFileChange[] = [];
         const isError = item.status === 'failed';
-        const diff = changes.map((c) => (typeof c?.diff === 'string' ? c.diff : '')).filter(Boolean).join('\n');
-        const p = clipPreview(diff || `${changes.length || 1} file change(s)`, maxPreview);
+        if (changes.length > 0) {
+          for (const c of changes) {
+            if (!c || typeof c !== 'object') continue;
+            const cPath = typeof c.path === 'string' ? c.path : '';
+            const cDiff = typeof c.diff === 'string' ? c.diff : typeof c.patch === 'string' ? c.patch : '';
+            if (!cPath && cDiff) {
+              for (const parsed of parseCodexPatch(cDiff, this.o.cwd)) {
+                allFiles.push(isError ? { path: parsed.path, op: parsed.op, ...(parsed.to ? { to: parsed.to } : {}) } : parsed);
+              }
+              continue;
+            }
+            if (!cPath) continue;
+            const { op, to } = fileOpOfKind(c.kind);
+            const counts = !isError ? countDiffLines(cDiff) : undefined;
+            allFiles.push({
+              path: relPath(cPath, this.o.cwd),
+              op,
+              ...(to ? { to: relPath(to, this.o.cwd) } : {}),
+              ...(counts ? { added: counts.added, removed: counts.removed } : {}),
+            });
+          }
+        } else if (rawPatch) {
+          for (const entry of parseCodexPatch(rawPatch, this.o.cwd)) {
+            allFiles.push(isError ? { path: entry.path, op: entry.op, ...(entry.to ? { to: entry.to } : {}) } : entry);
+          }
+        } else if (typeof item.path === 'string' && item.path) {
+          const { op, to } = fileOpOfKind(item.kind);
+          allFiles.push({ path: relPath(item.path, this.o.cwd), op, ...(to ? { to: relPath(to, this.o.cwd) } : {}) });
+        }
+        const cut = allFiles.length > DETAIL_MAX_FILES;
+        const detailFiles = allFiles.slice(0, DETAIL_MAX_FILES);
+        const paths = changes.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
+        const allPaths = paths.length ? paths : allFiles.map((f) => f.path ?? '').filter(Boolean);
+        // Patch-only items must not embed extracted file paths in `title`, which survives card-tier projection (SI-4).
+        const label = paths.length
+          ? oneLine(paths.join(', '), 80)
+          : typeof item.path === 'string' && item.path
+            ? oneLine(item.path, 80)
+            : allFiles.length
+              ? `${allFiles.length} file${allFiles.length === 1 ? '' : 's'}`
+              : 'files';
+        const diff = changes.map((c) => (typeof c?.diff === 'string' ? c.diff : '')).filter(Boolean).join('\n') || rawPatch;
+        const p = clipPreview(diff || `${changes.length || allFiles.length || 1} file change(s)`, maxPreview);
         const summary: ItemSummary = {
           itemId,
           type: 'file_change',
           title: `Edit: ${label}`,
           status: isError ? 'failed' : 'completed',
-          ...(paths.length ? { inputSummary: oneLine(paths.join(', '), 120) } : {}),
+          ...(allPaths.length ? { inputSummary: oneLine(allPaths.join(', '), 120) } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError },
+          ...(detailFiles.length ? { detail: { kind: 'file', files: detailFiles, ...(cut ? { cut: true } : {}) } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
+        if (!isError) {
+          const counted = allFiles.filter((f) => (f.op === 'move' && f.to ? f.to : f.path) && (f.added !== undefined || f.removed !== undefined));
+          if (counted.length > 0) {
+            const turnDiff = (turn.diff ??= new Map<string, { added: number; removed: number }>());
+            let moved = false;
+            for (const f of counted) {
+              // Use canonical destination path on renames to match SessionIndex and avoid double-counting under old & new paths.
+              const fp = f.op === 'move' && f.to ? f.to : f.path!;
+              const added = f.added ?? 0;
+              const removed = f.removed ?? 0;
+              const was = turnDiff.get(fp);
+              turnDiff.set(fp, { added: (was?.added ?? 0) + added, removed: (was?.removed ?? 0) + removed });
+              if (!was || added || removed) moved = true;
+            }
+            if (moved) this.emit({ t: 'diff.updated', files: [...turnDiff].slice(0, 500).map(([fp, c]) => ({ path: fp, ...c })) });
+          }
+        }
         return;
       }
       case 'McpToolCall': {
@@ -571,7 +792,7 @@ export class CodexTranscriptParser {
           type: 'tool',
           title: path ? `Read: ${oneLine(path, 80)}` : 'Read image',
           status: 'completed',
-          ...(path ? { inputSummary: oneLine(path, 120), media: [{ kind: 'image', path, source: 'read' }] } : {}),
+          ...(path ? { inputSummary: oneLine(path, 120), media: [{ kind: 'image', path, source: 'read' }], detail: { kind: 'read', files: [{ path: relPath(path, this.o.cwd), op: 'read' }] } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
         return;

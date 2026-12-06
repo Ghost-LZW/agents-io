@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { routeKey, type BodyOf, type ContextUsage, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent } from '@agents-io/protocol';
+import { routeKey, type BodyOf, type ContextUsage, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent, type SessionFileEntry, type SessionFilesAnswer } from '@agents-io/protocol';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -103,6 +106,8 @@ export interface IndexSources {
   tableSessions(): string[];
   /** What the launch and pin tables say of a session (for a row the log does not fill). */
   tables(sessionKey: string): { cwd?: string };
+  /** Home directory for normalizing paths to `~/…` in `session.files` (default `os.homedir()`). */
+  home?: string;
   /** A session whose row could not be built (left dirty: tried again at the next open; the others are built). */
   warn?(sessionKey: string, message: string): void;
 }
@@ -135,6 +140,372 @@ const ENDED_COLUMNS = ['ended_at INTEGER', 'ended_seq INTEGER'] as const;
 
 /** Columns added for `session.context` and extended counts (`compactions`, `outputTokens`, cumulative output watermark, dedup compaction id, catch-up seqs). */
 const CONTEXT_COLUMNS = ['context_json TEXT', 'context_seq INTEGER', 'counts_ext_seq INTEGER', 'output_cum INTEGER', 'last_compaction_id TEXT'] as const;
+
+/** Columns added for `session.files` (SI-4): per-turn diff/detail reconciliation state, producer truncation flag, and catch-up seq. */
+const FILES_COLUMNS = ['files_seq INTEGER', 'files_turn_json TEXT', 'files_truncated INTEGER NOT NULL DEFAULT 0'] as const;
+
+const FILES_DDL = `CREATE TABLE IF NOT EXISTS session_files (
+  session_key TEXT NOT NULL,
+  path TEXT NOT NULL,
+  changed INTEGER NOT NULL DEFAULT 0,
+  added INTEGER NOT NULL DEFAULT 0,
+  removed INTEGER NOT NULL DEFAULT 0,
+  read INTEGER NOT NULL DEFAULT 0,
+  last_at INTEGER NOT NULL DEFAULT 0,
+  last_item_id TEXT,
+  PRIMARY KEY (session_key, path)
+) WITHOUT ROWID`;
+
+const FILES_OUTSIDE_DDL = `CREATE TABLE IF NOT EXISTS session_files_outside (
+  session_key TEXT NOT NULL,
+  path_hash TEXT NOT NULL,
+  PRIMARY KEY (session_key, path_hash)
+) WITHOUT ROWID`;
+
+const FILES_LIMIT = 500;
+const MAX_LINE_DELTA = 10_000_000;
+const MAX_ACTIVE_TURN_ACCS = 16;
+
+interface LineCounts {
+  added: number;
+  removed: number;
+}
+
+interface TurnFileAcc {
+  item: Map<string, LineCounts>;
+  diff: Map<string, LineCounts>;
+  applied: Map<string, LineCounts>;
+}
+
+interface SerializedTurnEntry {
+  key: string;
+  item: Array<[string, LineCounts]>;
+  diff: Array<[string, LineCounts]>;
+  applied: Array<[string, LineCounts]>;
+}
+
+function clampDelta(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(MAX_LINE_DELTA, Math.floor(v)) : 0;
+}
+
+function clampSafe(n: number): number {
+  return Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(n)));
+}
+
+function parseTurnAccs(raw: string | number | null | undefined): Map<string, TurnFileAcc> {
+  const out = new Map<string, TurnFileAcc>();
+  if (typeof raw !== 'string' || !raw) return out;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return out;
+    for (const entry of parsed as SerializedTurnEntry[]) {
+      if (!entry || typeof entry.key !== 'string') continue;
+      const toMap = (xs: unknown): Map<string, LineCounts> => {
+        const m = new Map<string, LineCounts>();
+        if (!Array.isArray(xs)) return m;
+        for (const pair of xs) {
+          if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1] && typeof pair[1] === 'object') {
+            const c = pair[1] as { added?: unknown; removed?: unknown };
+            m.set(pair[0], {
+              added: typeof c.added === 'number' && Number.isFinite(c.added) ? clampSafe(c.added) : 0,
+              removed: typeof c.removed === 'number' && Number.isFinite(c.removed) ? clampSafe(c.removed) : 0,
+            });
+          }
+        }
+        return m;
+      };
+      out.set(entry.key, { item: toMap(entry.item), diff: toMap(entry.diff), applied: toMap(entry.applied) });
+    }
+  } catch {
+    // ignore malformed legacy state
+  }
+  return out;
+}
+
+function serializeTurnAccs(accs: Map<string, TurnFileAcc>): string | null {
+  if (!accs.size) return null;
+  const list: SerializedTurnEntry[] = [];
+  for (const [key, acc] of accs) {
+    list.push({
+      key,
+      item: [...acc.item.entries()],
+      diff: [...acc.diff.entries()],
+      applied: [...acc.applied.entries()],
+    });
+  }
+  return JSON.stringify(list);
+}
+
+function touchTurnAcc(accs: Map<string, TurnFileAcc>, key: string): TurnFileAcc {
+  let acc = accs.get(key);
+  if (acc) {
+    // Move to MRU position.
+    accs.delete(key);
+    accs.set(key, acc);
+    return acc;
+  }
+  acc = { item: new Map(), diff: new Map(), applied: new Map() };
+  accs.set(key, acc);
+  while (accs.size > MAX_ACTIVE_TURN_ACCS) {
+    const oldest = accs.keys().next().value;
+    if (oldest !== undefined) accs.delete(oldest);
+    else break;
+  }
+  return acc;
+}
+
+function cwdOfEvent(e: SessionEvent): string | undefined {
+  const b = e.body;
+  if (b.t === 'session.placed' && typeof b.cwd === 'string' && b.cwd) return b.cwd;
+  if (b.t === 'session.bound' && b.observe) {
+    const cwd = (b.observe as { cwd?: unknown }).cwd;
+    if (typeof cwd === 'string' && cwd) return cwd;
+  }
+  return undefined;
+}
+
+/**
+ * Normalize a file path for `session.files` (docs/design/session-info §4.5, INVARIANTS SI-4):
+ * - relative to the session's `cwd` when inside it (segment-aware, so `..env` is never misclassified);
+ * - else `~/…` when under `home` (or compared in `~/` space when both `cwd` and path are tilde-prefixed);
+ * - else `{ kind: 'outside', hash }` (only counted in `outside`, never storing outside paths).
+ */
+export function normalizeSessionPath(
+  rawPath: string,
+  cwd: string | undefined,
+  home: string = homedir(),
+): { kind: 'inside'; path: string } | { kind: 'outside'; hash: string } | undefined {
+  if (!rawPath || rawPath.trim() === '') return undefined;
+  const normHome = home && home !== '/' ? posix.normalize(home).replace(/\/+$/, '') : '';
+  const hashOf = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32);
+  const insideRel = (rel: string): boolean => rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('/'));
+
+  const normTildeTail = (p: string): { ok: true; tail: string } | { ok: false } => {
+    if (p === '~') return { ok: true, tail: '' };
+    const tail = posix.normalize(p.slice(2));
+    if (tail === '..' || tail.startsWith('../')) return { ok: false };
+    return { ok: true, tail: tail === '.' ? '' : tail.replace(/^\/+/, '') };
+  };
+
+  const rawCwd = cwd && cwd.trim() !== '' ? cwd : undefined;
+  const cwdIsTilde = rawCwd !== undefined && (rawCwd === '~' || rawCwd.startsWith('~/'));
+  const pathIsTilde = rawPath === '~' || rawPath.startsWith('~/');
+
+  // Compare tilde-prefixed paths against a tilde-prefixed cwd directly in `~/` space so remote
+  // executors' `~/` paths are never mis-expanded against the daemon's local homedir.
+  if (pathIsTilde && cwdIsTilde) {
+    const ct = normTildeTail(rawCwd);
+    const pt = normTildeTail(rawPath);
+    if (!pt.ok) return { kind: 'outside', hash: hashOf(rawPath) };
+    if (ct.ok) {
+      const rel = posix.relative(`/${ct.tail}`, `/${pt.tail}`);
+      if (insideRel(rel)) return { kind: 'inside', path: rel || '.' };
+    }
+    return { kind: 'inside', path: pt.tail ? `~/${pt.tail}` : '~' };
+  }
+
+  const expandTilde = (p: string): string => {
+    if (!normHome) return p;
+    if (p === '~') return normHome;
+    if (p.startsWith('~/')) return normHome + p.slice(1);
+    return p;
+  };
+  const absCwd = rawCwd
+    ? (() => {
+        const e = expandTilde(rawCwd);
+        return e.startsWith('/') ? posix.normalize(e).replace(/\/+$/, '') || '/' : undefined;
+      })()
+    : undefined;
+
+  const classifyAbs = (abs: string): { kind: 'inside'; path: string } | { kind: 'outside'; hash: string } => {
+    const clean = posix.normalize(abs);
+    if (absCwd) {
+      const rel = posix.relative(absCwd, clean);
+      if (insideRel(rel)) return { kind: 'inside', path: rel || '.' };
+    }
+    if (normHome) {
+      if (clean === normHome) return { kind: 'inside', path: '~' };
+      if (clean.startsWith(`${normHome}/`)) return { kind: 'inside', path: `~${clean.slice(normHome.length)}` };
+    }
+    return { kind: 'outside', hash: hashOf(clean) };
+  };
+
+  if (pathIsTilde) {
+    if (normHome) return classifyAbs(normHome + rawPath.slice(1));
+    const pt = normTildeTail(rawPath);
+    if (!pt.ok) return { kind: 'outside', hash: hashOf(rawPath) };
+    return { kind: 'inside', path: pt.tail ? `~/${pt.tail}` : '~' };
+  }
+  if (rawPath.startsWith('/')) return classifyAbs(rawPath);
+
+  // Relative path (already relative to cwd unless a segment traverses out via `..`).
+  const norm = posix.normalize(rawPath);
+  if (norm === '..' || norm.startsWith('../')) {
+    if (cwdIsTilde) {
+      const ct = normTildeTail(rawCwd);
+      if (ct.ok) {
+        const combined = posix.normalize(`${ct.tail ? `${ct.tail}/` : ''}${norm}`);
+        if (combined !== '..' && !combined.startsWith('../')) {
+          return { kind: 'inside', path: combined === '.' || !combined ? '~' : `~/${combined}` };
+        }
+      }
+      return { kind: 'outside', hash: hashOf(norm) };
+    }
+    if (absCwd) return classifyAbs(`${absCwd}/${norm}`);
+    return { kind: 'outside', hash: hashOf(norm) };
+  }
+  return { kind: 'inside', path: norm };
+}
+
+/**
+ * Pure fold of durable events into `SessionFilesAnswer` (shared for U20-filtered external reads
+ * when a session has checked turns; matches `SessionIndex.foldFiles` / `files` semantics).
+ */
+export function foldEventsToSessionFiles(
+  events: readonly SessionEvent[],
+  opts: { initialCwd?: string; home?: string; limit?: number; allow?: (e: SessionEvent) => boolean } = {},
+): SessionFilesAnswer {
+  const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(opts.limit ?? FILES_LIMIT)));
+  const home = opts.home ?? homedir();
+  let cwd = opts.initialCwd;
+  const filesMap = new Map<string, { changed: boolean; added: number; removed: number; read: boolean; lastAt: number; lastItemId?: string }>();
+  const outside = new Set<string>();
+  const turnAccs = new Map<string, TurnFileAcc>();
+  let producerTruncated = false;
+
+  const upsertChange = (p: string, deltaA: number, deltaR: number, ts: number, itemId: string | undefined) => {
+    const cur = filesMap.get(p);
+    if (!cur) {
+      filesMap.set(p, {
+        changed: true,
+        added: clampSafe(deltaA),
+        removed: clampSafe(deltaR),
+        read: false,
+        lastAt: ts,
+        ...(itemId ? { lastItemId: itemId } : {}),
+      });
+    } else {
+      cur.changed = true;
+      cur.added = clampSafe(cur.added + deltaA);
+      cur.removed = clampSafe(cur.removed + deltaR);
+      if (ts >= cur.lastAt) {
+        cur.lastAt = ts;
+        if (itemId) cur.lastItemId = itemId;
+      }
+    }
+  };
+
+  const upsertRead = (p: string, ts: number, itemId: string | undefined) => {
+    const cur = filesMap.get(p);
+    if (!cur) {
+      filesMap.set(p, {
+        changed: false,
+        added: 0,
+        removed: 0,
+        read: true,
+        lastAt: ts,
+        ...(itemId ? { lastItemId: itemId } : {}),
+      });
+    } else {
+      cur.read = true;
+      if (ts >= cur.lastAt) {
+        cur.lastAt = ts;
+        if (itemId) cur.lastItemId = itemId;
+      }
+    }
+  };
+
+  for (const e of events) {
+    if (e.durability === 'ephemeral') continue;
+    const nextCwd = cwdOfEvent(e);
+    if (nextCwd !== undefined) cwd = nextCwd;
+    const b = e.body;
+    if (b.t === 'turn.completed') {
+      turnAccs.delete(`${e.generation}:${b.turnId}`);
+      continue;
+    }
+    if (opts.allow && !opts.allow(e)) continue;
+    if (b.t === 'item.completed' && b.item.status === 'completed' && b.item.detail) {
+      const d = b.item.detail;
+      if (d.cut === true) producerTruncated = true;
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
+      const itemId = b.item.itemId || undefined;
+      if (d.kind === 'file') {
+        const acc = touchTurnAcc(turnAccs, `${e.generation}:${e.turnId ?? '__none__'}`);
+        for (const f of d.files) {
+          const targetPath = f.op === 'move' && f.to ? f.to : f.path;
+          if (!targetPath) continue;
+          const norm = normalizeSessionPath(targetPath, cwd, home);
+          if (!norm) continue;
+          if (norm.kind === 'outside') {
+            outside.add(norm.hash);
+            continue;
+          }
+          const p = norm.path;
+          const add = clampDelta(f.added);
+          const rem = clampDelta(f.removed);
+          const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
+          const nextItem = { added: clampSafe(prevItem.added + add), removed: clampSafe(prevItem.removed + rem) };
+          acc.item.set(p, nextItem);
+          const prevDiff = acc.diff.get(p) ?? { added: 0, removed: 0 };
+          const want = { added: Math.max(nextItem.added, prevDiff.added), removed: Math.max(nextItem.removed, prevDiff.removed) };
+          const prevApplied = acc.applied.get(p) ?? { added: 0, removed: 0 };
+          const deltaA = want.added - prevApplied.added;
+          const deltaR = want.removed - prevApplied.removed;
+          acc.applied.set(p, want);
+          upsertChange(p, deltaA, deltaR, ts, itemId);
+        }
+      } else if (d.kind === 'read') {
+        for (const f of d.files) {
+          if (!f.path) continue;
+          const norm = normalizeSessionPath(f.path, cwd, home);
+          if (!norm) continue;
+          if (norm.kind === 'outside') {
+            outside.add(norm.hash);
+            continue;
+          }
+          upsertRead(norm.path, ts, itemId);
+        }
+      }
+    } else if (b.t === 'diff.updated' && b.files.length > 0) {
+      if (b.files.length >= FILES_LIMIT) producerTruncated = true;
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
+      const itemId = e.itemId ?? undefined;
+      const acc = touchTurnAcc(turnAccs, `${e.generation}:${e.turnId ?? '__none__'}`);
+      for (const f of b.files) {
+        if (!f.path) continue;
+        const norm = normalizeSessionPath(f.path, cwd, home);
+        if (!norm) continue;
+        if (norm.kind === 'outside') {
+          outside.add(norm.hash);
+          continue;
+        }
+        const p = norm.path;
+        const a = clampDelta(f.added);
+        const r = clampDelta(f.removed);
+        acc.diff.set(p, { added: a, removed: r });
+        const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
+        const want = { added: Math.max(prevItem.added, a), removed: Math.max(prevItem.removed, r) };
+        const prevApplied = acc.applied.get(p) ?? { added: 0, removed: 0 };
+        const deltaA = want.added - prevApplied.added;
+        const deltaR = want.removed - prevApplied.removed;
+        acc.applied.set(p, want);
+        upsertChange(p, deltaA, deltaR, ts, itemId);
+      }
+    }
+  }
+
+  const sorted = [...filesMap.entries()].sort((a, b) => (b[1].lastAt !== a[1].lastAt ? b[1].lastAt - a[1].lastAt : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const truncated = sorted.length > cap || producerTruncated;
+  const files: SessionFileEntry[] = sorted.slice(0, cap).map(([path, r]) => ({
+    path,
+    ...(r.changed ? { changed: { added: r.added, removed: r.removed } } : {}),
+    ...(r.read ? { read: true as const } : {}),
+    lastAt: r.lastAt,
+    ...(r.lastItemId ? { lastItemId: r.lastItemId } : {}),
+  }));
+  return { files, outside: outside.size, truncated };
+}
 
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
@@ -194,7 +565,33 @@ function applyOutputTokens(counts: SessionCounts, raw: unknown, prevCum: number)
 }
 
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed' | 'ended' | 'contexted' | 'countsExted', StatementSync>;
+  private readonly q: Record<
+    | 'get'
+    | 'touch'
+    | 'ensure'
+    | 'all'
+    | 'dirty'
+    | 'drop'
+    | 'times'
+    | 'page'
+    | 'natives'
+    | 'archived'
+    | 'archivedAt'
+    | 'routed'
+    | 'infoed'
+    | 'ended'
+    | 'contexted'
+    | 'countsExted'
+    | 'filesSeq'
+    | 'upsertFileChange'
+    | 'upsertFileRead'
+    | 'addOutside'
+    | 'listFiles'
+    | 'countOutside'
+    | 'dropFiles'
+    | 'dropOutside',
+    StatementSync
+  >;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -203,6 +600,9 @@ export class SessionIndex {
   ) {
     const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index'").get() !== undefined;
     this.db.exec(DDL);
+    this.db.exec(FILES_DDL);
+    this.db.exec(FILES_OUTSIDE_DDL);
+    this.db.exec('CREATE INDEX IF NOT EXISTS session_files_recent ON session_files (session_key, last_at DESC, path ASC)');
     // A table from before the listing columns: they are added, and filled from the logs below.
     const have = new Set((this.db.prepare('PRAGMA table_info(session_index)').all() as { name: string }[]).map((c) => c.name));
     const missing = LISTING_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
@@ -217,16 +617,17 @@ export class SessionIndex {
     for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ENDED_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of CONTEXT_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    for (const c of FILES_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
-      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, and context are folded: `foldOne` folds them too).
+      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -244,6 +645,30 @@ export class SessionIndex {
       ended: this.db.prepare('UPDATE session_index SET ended_seq = MAX(COALESCE(ended_seq, 0), ?1) WHERE session_key = ?2'),
       contexted: this.db.prepare('UPDATE session_index SET context_seq = MAX(COALESCE(context_seq, 0), ?1) WHERE session_key = ?2'),
       countsExted: this.db.prepare('UPDATE session_index SET counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), ?1) WHERE session_key = ?2'),
+      filesSeq: this.db.prepare('UPDATE session_index SET files_seq = MAX(COALESCE(files_seq, 0), ?1) WHERE session_key = ?2'),
+      upsertFileChange: this.db.prepare(
+        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id)
+         VALUES (?1, ?2, 1, MIN(9007199254740991, MAX(0, ?3)), MIN(9007199254740991, MAX(0, ?4)), 0, ?5, ?6)
+         ON CONFLICT(session_key, path) DO UPDATE SET
+           changed = 1,
+           added = MIN(9007199254740991, MAX(0, added + ?3)),
+           removed = MIN(9007199254740991, MAX(0, removed + ?4)),
+           last_at = MAX(last_at, ?5),
+           last_item_id = CASE WHEN ?6 IS NOT NULL AND ?5 >= last_at THEN ?6 ELSE last_item_id END`,
+      ),
+      upsertFileRead: this.db.prepare(
+        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id)
+         VALUES (?1, ?2, 0, 0, 0, 1, ?3, ?4)
+         ON CONFLICT(session_key, path) DO UPDATE SET
+           read = 1,
+           last_at = MAX(last_at, ?3),
+           last_item_id = CASE WHEN ?4 IS NOT NULL AND ?3 >= last_at THEN ?4 ELSE last_item_id END`,
+      ),
+      addOutside: this.db.prepare('INSERT OR IGNORE INTO session_files_outside (session_key, path_hash) VALUES (?1, ?2)'),
+      listFiles: this.db.prepare('SELECT path, changed, added, removed, read, last_at, last_item_id FROM session_files WHERE session_key = ?1 ORDER BY last_at DESC, path ASC LIMIT ?2'),
+      countOutside: this.db.prepare('SELECT COUNT(*) AS n FROM session_files_outside WHERE session_key = ?1'),
+      dropFiles: this.db.prepare('DELETE FROM session_files WHERE session_key = ?1'),
+      dropOutside: this.db.prepare('DELETE FROM session_files_outside WHERE session_key = ?1'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -263,7 +688,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -304,6 +729,18 @@ export class SessionIndex {
             const countsExtTo = row.counts_ext_seq ?? 0;
             if (countsExtTo < row.seq) {
               for (const e of this.src.read(key, countsExtTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldCountsExt(e, true);
+            }
+            // File activity (`files_seq`): replay with historical cwd so upgrades across cwd changes match live folding.
+            const filesTo = row.files_seq ?? 0;
+            if (filesTo < row.seq) {
+              let histCwd: string | undefined = this.src.tables(key).cwd;
+              for (const e of this.src.read(key, 0)) {
+                if (e.seq > row.seq) break;
+                if (e.durability === 'ephemeral') continue;
+                const nextCwd = cwdOfEvent(e);
+                if (nextCwd !== undefined) histCwd = nextCwd;
+                if (e.seq > filesTo) this.foldFiles(e, true, histCwd);
+              }
             }
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             // Backfill `first_line` for observed rows folded before `user_message` items populated it.
@@ -349,11 +786,15 @@ export class SessionIndex {
    * A row from its log: a session that has run (a `session.placed` in it or not) is past its first
    * open; one with only topic bookkeeping (a new topic's key before its lane opened) is not.
    */
-  private buildRow(key: string): void {
+  private buildRow(key: string, skipFiles = false): void {
     let ran = false;
     const events = this.src.read(key, 0);
     for (const e of events) {
-      this.fold(e);
+      if (skipFiles) {
+        if (e.durability !== 'ephemeral') this.foldOne(e, true);
+      } else {
+        this.fold(e);
+      }
       if (e.body.t !== 'topic.changed' && e.body.t !== 'session.titled' && e.body.t !== 'session.started') ran = true;
     }
     this.fill(key, ran);
@@ -362,8 +803,16 @@ export class SessionIndex {
   /** A row a fold failed on (or a stale observed row being healed), built again from its log; what the log no longer has (trimmed) is kept from the old row. */
   private rebuild(key: string, dropPlannedModel = false): void {
     const old = this.raw(key)!;
+    const retained = this.src.read(key, 0).filter((e) => e.durability !== 'ephemeral');
+    const trimmed = retained.length === 0 || retained[0]!.seq > 1;
     this.q.drop.run(key);
-    this.buildRow(key);
+    if (!trimmed) {
+      this.q.dropFiles.run(key);
+      this.q.dropOutside.run(key);
+      this.buildRow(key, false);
+    } else {
+      this.buildRow(key, true);
+    }
     const now = this.raw(key)!;
     const sets: Record<string, string | number | null> = {};
     for (const group of KEPT_GROUPS) {
@@ -384,8 +833,6 @@ export class SessionIndex {
     const bound = [...new Set([...(parse<string[]>(old.bound_json) ?? []), ...(parse<string[]>(now.bound_json) ?? [])])];
     if (bound.length) sets.bound_json = JSON.stringify(bound);
     if (old.placed === 1) sets.placed = 1;
-    const retained = this.src.read(key, 0).filter((e) => e.durability !== 'ephemeral');
-    const trimmed = retained.length === 0 || retained[0]!.seq > 1;
     // Archived: the old row's when the log it still has says nothing of it (its `session.archived` trimmed away, no input since).
     if (typeof old.archived_at === 'number' && now.archived_at === null && !retained.some((e) => archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
     // Ended: the old row's when the log it still has holds neither `session_ended` nor a later `session.bound`.
@@ -399,6 +846,8 @@ export class SessionIndex {
     // suffix overwrite an earlier `origin_json` or undercount `counts_json`.
     if (trimmed) {
       if (typeof old.origin_json === 'string') sets.origin_json = old.origin_json;
+      if (typeof old.files_turn_json === 'string') sets.files_turn_json = old.files_turn_json;
+      if (old.files_truncated === 1) sets.files_truncated = 1;
       const oldCounts = parse<SessionCounts>(old.counts_json);
       if (oldCounts) {
         const oldSeq = typeof old.seq === 'number' ? old.seq : 0;
@@ -431,6 +880,10 @@ export class SessionIndex {
     if (typeof old.created_at === 'number' && (typeof now.created_at !== 'number' || old.created_at < now.created_at)) sets.created_at = old.created_at;
     if (typeof old.last_at === 'number' && (typeof now.last_at !== 'number' || old.last_at > now.last_at)) sets.last_at = old.last_at;
     this.update(key, sets);
+    if (trimmed) {
+      const oldSeq = typeof old.files_seq === 'number' ? old.files_seq : typeof old.seq === 'number' ? old.seq : 0;
+      for (const e of retained) if (e.seq > oldSeq) this.foldFiles(e, true);
+    }
   }
 
   /** What the tables say, where the log said nothing. */
@@ -463,7 +916,7 @@ export class SessionIndex {
     }
   }
 
-  private foldOne(e: SessionEvent): void {
+  private foldOne(e: SessionEvent, skipFiles = false): void {
     const key = e.sessionKey;
     this.q.touch.run(key, e.seq);
     this.foldListing(e);
@@ -538,6 +991,7 @@ export class SessionIndex {
         break;
       }
     }
+    if (!skipFiles) this.foldFiles(e, false);
   }
 
   /**
@@ -734,6 +1188,146 @@ export class SessionIndex {
       this.update(e.sessionKey, { context_json: JSON.stringify(ctx) });
     }
     if (catchUp) this.q.contexted.run(e.seq, e.sessionKey);
+  }
+
+  /**
+   * Feature `session.files` (SI-4, PL-6): fold completed `item.detail` (`file` and `read`) and
+   * `diff.updated` into `session_files` / `session_files_outside`.
+   *
+   * Deduplication / reconciliation rule:
+   * - `item.started` is ignored; only `item.completed` with `status === 'completed'` is folded.
+   * - `files_turn_json` holds a bounded LRU map (max 16) keyed by `generation:turnId` (serialized
+   *   as `[path, counts]` tuples so filenames like `__proto__` never collide with Object.prototype),
+   *   retired on `turn.completed`. Within each turn, `max(item, diff)` reconciles item-level and
+   *   cumulative turn-level counts without double-counting even across interleaved turns.
+   * - Producer truncation (`detail.cut === true` or `diff.updated` hitting 500) sets `files_truncated = 1`.
+   */
+  private foldFiles(e: SessionEvent, catchUp: boolean, cwdOverride?: string): void {
+    const key = e.sessionKey;
+    const b = e.body;
+    if (b.t === 'turn.completed') {
+      const raw = this.raw(key);
+      if (typeof raw?.files_turn_json === 'string' && raw.files_turn_json) {
+        const accs = parseTurnAccs(raw.files_turn_json);
+        if (accs.delete(`${e.generation}:${b.turnId}`)) {
+          this.update(key, { files_turn_json: serializeTurnAccs(accs) });
+        }
+      }
+      if (catchUp) this.q.filesSeq.run(e.seq, key);
+      return;
+    }
+    if (b.t === 'item.completed' && b.item.status === 'completed' && b.item.detail) {
+      const d = b.item.detail;
+      const raw = this.raw(key);
+      const cwd = cwdOverride ?? (typeof raw?.cwd === 'string' && raw.cwd ? raw.cwd : undefined) ?? this.src.tables(key).cwd;
+      const home = this.src.home ?? homedir();
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
+      const itemId = b.item.itemId || null;
+      const sets: Record<string, string | number | null> = {};
+      if (d.cut === true && raw?.files_truncated !== 1) sets.files_truncated = 1;
+      if (d.kind === 'file') {
+        const accs = parseTurnAccs(raw?.files_turn_json);
+        const acc = touchTurnAcc(accs, `${e.generation}:${e.turnId ?? '__none__'}`);
+        let touched = false;
+        for (const f of d.files) {
+          const targetPath = f.op === 'move' && f.to ? f.to : f.path;
+          if (!targetPath) continue;
+          const norm = normalizeSessionPath(targetPath, cwd, home);
+          if (!norm) continue;
+          if (norm.kind === 'outside') {
+            this.q.addOutside.run(key, norm.hash);
+            continue;
+          }
+          const p = norm.path;
+          const add = clampDelta(f.added);
+          const rem = clampDelta(f.removed);
+          const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
+          const nextItem = { added: clampSafe(prevItem.added + add), removed: clampSafe(prevItem.removed + rem) };
+          acc.item.set(p, nextItem);
+          const prevDiff = acc.diff.get(p) ?? { added: 0, removed: 0 };
+          const want = { added: Math.max(nextItem.added, prevDiff.added), removed: Math.max(nextItem.removed, prevDiff.removed) };
+          const prevApplied = acc.applied.get(p) ?? { added: 0, removed: 0 };
+          const deltaA = want.added - prevApplied.added;
+          const deltaR = want.removed - prevApplied.removed;
+          acc.applied.set(p, want);
+          this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId);
+          touched = true;
+        }
+        if (touched) sets.files_turn_json = serializeTurnAccs(accs);
+      } else if (d.kind === 'read') {
+        for (const f of d.files) {
+          if (!f.path) continue;
+          const norm = normalizeSessionPath(f.path, cwd, home);
+          if (!norm) continue;
+          if (norm.kind === 'outside') {
+            this.q.addOutside.run(key, norm.hash);
+            continue;
+          }
+          this.q.upsertFileRead.run(key, norm.path, ts, itemId);
+        }
+      }
+      this.update(key, sets);
+    } else if (b.t === 'diff.updated' && b.files.length > 0) {
+      const raw = this.raw(key);
+      const cwd = cwdOverride ?? (typeof raw?.cwd === 'string' && raw.cwd ? raw.cwd : undefined) ?? this.src.tables(key).cwd;
+      const home = this.src.home ?? homedir();
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
+      const itemId = e.itemId ?? null;
+      const sets: Record<string, string | number | null> = {};
+      if (b.files.length >= FILES_LIMIT && raw?.files_truncated !== 1) sets.files_truncated = 1;
+      const accs = parseTurnAccs(raw?.files_turn_json);
+      const acc = touchTurnAcc(accs, `${e.generation}:${e.turnId ?? '__none__'}`);
+      let touched = false;
+      for (const f of b.files) {
+        if (!f.path) continue;
+        const norm = normalizeSessionPath(f.path, cwd, home);
+        if (!norm) continue;
+        if (norm.kind === 'outside') {
+          this.q.addOutside.run(key, norm.hash);
+          continue;
+        }
+        const p = norm.path;
+        const a = clampDelta(f.added);
+        const r = clampDelta(f.removed);
+        acc.diff.set(p, { added: a, removed: r });
+        const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
+        const want = { added: Math.max(prevItem.added, a), removed: Math.max(prevItem.removed, r) };
+        const prevApplied = acc.applied.get(p) ?? { added: 0, removed: 0 };
+        const deltaA = want.added - prevApplied.added;
+        const deltaR = want.removed - prevApplied.removed;
+        acc.applied.set(p, want);
+        this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId);
+        touched = true;
+      }
+      if (touched) sets.files_turn_json = serializeTurnAccs(accs);
+      this.update(key, sets);
+    }
+    if (catchUp) this.q.filesSeq.run(e.seq, key);
+  }
+
+  /** Feature `session.files` (SI-4): folded file changes and reads for `key`, newest first, capped at `limit` (default 500). */
+  files(key: string, limit = FILES_LIMIT): SessionFilesAnswer {
+    const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(limit)));
+    const rows = this.q.listFiles.all(key, cap + 1) as Array<{
+      path: string;
+      changed: number;
+      added: number;
+      removed: number;
+      read: number;
+      last_at: number;
+      last_item_id: string | null;
+    }>;
+    const raw = this.raw(key);
+    const truncated = rows.length > cap || raw?.files_truncated === 1;
+    const files: SessionFileEntry[] = rows.slice(0, cap).map((r) => ({
+      path: r.path,
+      ...(r.changed ? { changed: { added: r.added, removed: r.removed } } : {}),
+      ...(r.read ? { read: true as const } : {}),
+      lastAt: r.last_at,
+      ...(r.last_item_id ? { lastItemId: r.last_item_id } : {}),
+    }));
+    const outside = Number((this.q.countOutside.get(key) as { n?: number } | undefined)?.n ?? 0);
+    return { files, outside, truncated };
   }
 
   /**

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { extname } from 'node:path';
-import { clipCompactionSummary, type Body, type BodyOf, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import { extname, isAbsolute, relative } from 'node:path';
+import { countLineDiff } from '@agents-io/harness-claude-code';
+import { clipCompactionSummary, type Body, type BodyOf, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 type PlanStep = BodyOf<'plan.updated'>['steps'][number];
 
@@ -283,6 +284,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
     case 'usage':
       return 'detail';
     default:
@@ -297,13 +299,99 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
       return 'commentary';
     default:
       return 'status';
   }
 }
 
-function classifyTool(name: string, args: Record<string, unknown>): { type: ItemSummary['type']; title: string; inputSummary?: string; tool?: { server: string; name: string }; readPath?: string } {
+const PATH_MAX = 1024;
+const clipPath = (p: string): string => (p.length > PATH_MAX ? p.slice(0, PATH_MAX) : p);
+const lineCount = (s: string): number => (s ? s.replace(/\n$/, '').split('\n').length : 0);
+
+function relPath(p: string, cwd?: string): string {
+  if (!cwd || !isAbsolute(p)) return clipPath(p);
+  const r = relative(cwd, p);
+  return clipPath(r && r !== '..' && !r.startsWith('../') && !isAbsolute(r) ? r : p);
+}
+
+function isRawTruncated(rawArgs: unknown, ...keys: string[]): boolean {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return false;
+  const r = rawArgs as Record<string, unknown>;
+  for (const k of keys) {
+    const v = r[k];
+    if (typeof v === 'string' && TRUNCATION_RE.test(v)) return true;
+  }
+  return false;
+}
+
+function countUnifiedDiffOutput(text: string): { added: number; removed: number } | undefined {
+  if (!text || (!text.includes('@@') && !text.includes('+++ '))) return undefined;
+  let hasHeader = false;
+  let added = 0;
+  let removed = 0;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('+++ ') || line.startsWith('--- ') || line.startsWith('@@')) {
+      hasHeader = true;
+      continue;
+    }
+    if (!hasHeader) continue;
+    if (line.startsWith('+')) added++;
+    else if (line.startsWith('-')) removed++;
+  }
+  return hasHeader ? { added, removed } : undefined;
+}
+
+function editCountsFromArgs(args: Record<string, unknown>, rawArgs: unknown): { added: number; removed: number } | undefined {
+  // Single edit pairs: Target/Replacement, TargetContent/ReplacementContent, old_string/new_string.
+  const pairs: Array<[string, string]> = [
+    ['Target', 'Replacement'],
+    ['TargetContent', 'ReplacementContent'],
+    ['old_string', 'new_string'],
+  ];
+  for (const [ok, nk] of pairs) {
+    if (typeof args[ok] === 'string' && typeof args[nk] === 'string') {
+      if (isRawTruncated(rawArgs, ok, nk)) return undefined;
+      return countLineDiff(args[ok] as string, args[nk] as string);
+    }
+  }
+  // Multi-edit arrays: Edits, ReplacementChunks, edits.
+  for (const arrKey of ['Edits', 'ReplacementChunks', 'edits']) {
+    const rawArr = args[arrKey];
+    if (!Array.isArray(rawArr) || rawArr.length === 0) continue;
+    if (isRawTruncated(rawArgs, arrKey)) return undefined;
+    let added = 0;
+    let removed = 0;
+    let any = false;
+    for (const chunk of rawArr as Array<Record<string, unknown>>) {
+      if (!chunk || typeof chunk !== 'object') continue;
+      for (const [ok, nk] of pairs) {
+        if (typeof chunk[ok] === 'string' && typeof chunk[nk] === 'string') {
+          const d = countLineDiff(chunk[ok] as string, chunk[nk] as string);
+          added += d.added;
+          removed += d.removed;
+          any = true;
+          break;
+        }
+      }
+    }
+    if (any) return { added, removed };
+  }
+  return undefined;
+}
+
+interface ToolClassification {
+  type: ItemSummary['type'];
+  title: string;
+  inputSummary?: string;
+  tool?: { server: string; name: string };
+  readPath?: string;
+  startDetail?: ItemDetail;
+  completeDetail?: ItemDetail;
+}
+
+function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unknown, cwd?: string): ToolClassification {
   const low = name.toLowerCase();
   const mcp = MCP_TOOL_RE.exec(name);
   if (mcp) {
@@ -327,10 +415,20 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
     case 'write_to_file':
     case 'write': {
       const p = strArg(args, 'Path', 'TargetFile', 'file_path', 'path');
+      const op: ItemFileChange['op'] = args.Overwrite === true || args.Append === true ? 'edit' : 'create';
+      let counts: { added: number; removed: number } | undefined;
+      for (const k of ['Content', 'CodeContent', 'content']) {
+        if (typeof args[k] === 'string') {
+          if (!isRawTruncated(rawArgs, k)) counts = { added: lineCount(args[k] as string), removed: 0 };
+          break;
+        }
+      }
+      const rp = p ? relPath(p, cwd) : undefined;
       return {
         type: 'file_change',
         title: p ? `Write: ${oneLine(p, 80)}` : 'Write',
         ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+        ...(rp ? { startDetail: { kind: 'file', files: [{ path: rp, op }] }, completeDetail: { kind: 'file', files: [{ path: rp, op, ...(counts ?? {}) }] } } : {}),
       };
     }
     case 'edit_file':
@@ -339,10 +437,13 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
     case 'multi_edit':
     case 'edit': {
       const p = strArg(args, 'Path', 'TargetFile', 'file_path', 'path');
+      const counts = editCountsFromArgs(args, rawArgs);
+      const rp = p ? relPath(p, cwd) : undefined;
       return {
         type: 'file_change',
         title: p ? `Edit: ${oneLine(p, 80)}` : 'Edit',
         ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+        ...(rp ? { startDetail: { kind: 'file', files: [{ path: rp, op: 'edit' }] }, completeDetail: { kind: 'file', files: [{ path: rp, op: 'edit', ...(counts ?? {}) }] } } : {}),
       };
     }
     case 'read_file':
@@ -351,19 +452,23 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
     case 'view_code_item':
     case 'read': {
       const p = strArg(args, 'Path', 'AbsolutePath', 'file_path', 'path');
+      const detail: ItemDetail | undefined = p ? { kind: 'read', files: [{ path: relPath(p, cwd), op: 'read' }] } : undefined;
       return {
         type: 'tool',
         title: p ? `Read: ${oneLine(p, 80)}` : 'Read',
         ...(p ? { inputSummary: oneLine(p, 120), readPath: p } : {}),
+        ...(detail ? { startDetail: detail, completeDetail: detail } : {}),
       };
     }
     case 'list_dir':
     case 'ls': {
       const p = strArg(args, 'DirectoryPath', 'Path', 'path');
+      const detail: ItemDetail | undefined = p ? { kind: 'read', files: [{ path: relPath(p, cwd), op: 'list' }] } : undefined;
       return {
         type: 'tool',
         title: p ? `List: ${oneLine(p, 80)}` : 'List',
         ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+        ...(detail ? { startDetail: detail, completeDetail: detail } : {}),
       };
     }
     case 'grep_search':
@@ -371,10 +476,12 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
       const q = strArg(args, 'Query', 'Pattern', 'pattern');
       const p = strArg(args, 'SearchPath', 'Path', 'path');
       const summary = [q, p ? `in ${p}` : undefined].filter(Boolean).join(' ');
+      const detail: ItemDetail | undefined = p ? { kind: 'read', files: [{ path: relPath(p, cwd), op: 'search' }] } : undefined;
       return {
         type: 'tool',
         title: q ? `Grep: ${oneLine(q, 80)}` : 'Grep',
         ...(summary ? { inputSummary: oneLine(summary, 120) } : {}),
+        ...(detail ? { startDetail: detail, completeDetail: detail } : {}),
       };
     }
     case 'find_by_name':
@@ -382,10 +489,12 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
       const q = strArg(args, 'Pattern', 'pattern');
       const p = strArg(args, 'SearchDirectory', 'Path', 'path');
       const summary = [q, p ? `in ${p}` : undefined].filter(Boolean).join(' ');
+      const detail: ItemDetail | undefined = p ? { kind: 'read', files: [{ path: relPath(p, cwd), op: 'search' }] } : undefined;
       return {
         type: 'tool',
         title: q ? `Glob: ${oneLine(q, 80)}` : 'Glob',
         ...(summary ? { inputSummary: oneLine(summary, 120) } : {}),
+        ...(detail ? { startDetail: detail, completeDetail: detail } : {}),
       };
     }
     case 'search_web':
@@ -441,6 +550,7 @@ function classifyTool(name: string, args: Record<string, unknown>): { type: Item
 interface OpenTool {
   item: ItemSummary;
   readPath?: string;
+  completeDetail?: ItemDetail;
 }
 
 interface AgyTurn {
@@ -458,6 +568,8 @@ interface AgyTurn {
   usageByStep: Map<number, Record<string, number>>;
   /** Latest step's single-call context occupancy paired atomically with that step's reported window (never carried across steps or guessed) and timestamp. */
   lastContext?: { used: number; limit?: number; updatedAt: number };
+  /** Cumulative per-turn file counts (`diff.updated`). */
+  diff?: Map<string, { added: number; removed: number }>;
 }
 
 export class AgyTranscriptParser {
@@ -667,7 +779,7 @@ export class AgyTranscriptParser {
           const call = calls[k]!;
           const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
           const args = decodeAgyArgs(call.args);
-          const info = classifyTool(name, args);
+          const info = classifyTool(name, args, call.args, this.o.cwd);
           const itemId = `ag:${this.o.fileKey}:s${stepIdx}:t${k}`;
           const item: ItemSummary = {
             itemId,
@@ -676,8 +788,13 @@ export class AgyTranscriptParser {
             status: 'running',
             ...(info.inputSummary ? { inputSummary: info.inputSummary } : {}),
             ...(info.tool ? { tool: info.tool } : {}),
+            ...(info.startDetail ? { detail: info.startDetail } : {}),
           };
-          this.tools.set(itemId, { item, ...(info.readPath ? { readPath: info.readPath } : {}) });
+          this.tools.set(itemId, {
+            item,
+            ...(info.readPath ? { readPath: info.readPath } : {}),
+            ...(info.completeDetail ? { completeDetail: info.completeDetail } : {}),
+          });
           this.expectedTools.set(stepIdx + 1 + k, itemId);
           this.pendingQueue.push(itemId);
           this.emit({ t: 'item.started', item }, itemId);
@@ -755,13 +872,38 @@ export class AgyTranscriptParser {
 
     const finalId = itemId ?? `ag:${this.o.fileKey}:s${stepIdx}:res`;
     const baseItem: ItemSummary = open?.item ?? { itemId: finalId, type: 'tool', title: 'tool', status: 'running' };
+    let detail: ItemDetail | undefined = isError ? baseItem.detail : (open?.completeDetail ?? baseItem.detail);
+    if (!isError && detail?.kind === 'file' && detail.files.length === 1) {
+      const f = detail.files[0]!;
+      if (f.added === undefined && f.removed === undefined && !TRUNCATION_RE.test(rawContent)) {
+        const fromOut = countUnifiedDiffOutput(rawContent);
+        if (fromOut) detail = { kind: 'file', files: [{ ...f, added: fromOut.added, removed: fromOut.removed }] };
+      }
+    }
     const completedItem: ItemSummary = {
       ...baseItem,
       status: isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(media.length ? { media } : {}),
+      ...(detail ? { detail } : {}),
     };
     this.emit({ t: 'item.completed', item: completedItem }, finalId);
+    if (!isError && detail?.kind === 'file') {
+      const counted = detail.files.filter((f) => f.path && (f.added !== undefined || f.removed !== undefined));
+      if (counted.length > 0) {
+        const turnDiff = (turn.diff ??= new Map<string, { added: number; removed: number }>());
+        let moved = false;
+        for (const f of counted) {
+          const fp = f.path!;
+          const added = f.added ?? 0;
+          const removed = f.removed ?? 0;
+          const was = turnDiff.get(fp);
+          turnDiff.set(fp, { added: (was?.added ?? 0) + added, removed: (was?.removed ?? 0) + removed });
+          if (!was || added || removed) moved = true;
+        }
+        if (moved) this.emit({ t: 'diff.updated', files: [...turnDiff].slice(0, 500).map(([fp, c]) => ({ path: fp, ...c })) });
+      }
+    }
   }
 
   private onErrorMessage(v: Line): void {

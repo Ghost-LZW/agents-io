@@ -241,7 +241,7 @@ import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.j
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, archiveChange, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
+import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
@@ -1364,6 +1364,7 @@ export class Gateway {
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
       sessionInfoQuery: (q, origin) => gw().sessionInfoQuery(q, origin) as ReturnType<KernelBackend['sessionInfoQuery']>,
+      sessionFiles: async (key, origin) => gw().sessionFilesQuery(key, origin) as Awaited<ReturnType<KernelBackend['sessionFiles']>>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       models: async (q) => {
@@ -6789,6 +6790,42 @@ ${a.summary}` }],
     });
     const value: SessionHistoryAnswer = { sessionKey: args.sessionKey, events: page.events, ...(page.from !== undefined ? { from: page.from } : {}), more: page.more };
     return { ok: true, value };
+  }
+
+  /**
+   * Feature `session.files` (SI-4, PL-6): folded file changes and reads for a hosted session.
+   * Readers gated like `full` tier: owner, host, console, or the session's sole holder plugin;
+   * backend keys receive `forbidden`.
+   */
+  sessionFilesQuery(sessionKey: string, origin: Origin): Outcome {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return refusal('forbidden', 'backend keys cannot call session.files', { reason: 'backend_key' });
+    }
+    if (!this.isOurSession(sessionKey) || !this.sessionExists(sessionKey)) {
+      return refusal('not_found', `no session ${sessionKey}`, { sessionKey });
+    }
+    const owners = this.ownerPrincipals();
+    const full = this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) {
+      return refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' });
+    }
+    // U20 (DL-7): external callers must not see file activity from checked turns while pending or denied.
+    if (!full && this.hub.log.hasChecked?.(sessionKey)) {
+      const all = this.hub.log.read(sessionKey, 0);
+      const w = withholding(all);
+      if (!w.none) {
+        return {
+          ok: true,
+          value: foldEventsToSessionFiles(all, {
+            initialCwd: this.indexTables(sessionKey).cwd,
+            allow: (e) => w.of(e) === undefined,
+          }),
+        };
+      }
+    }
+    return { ok: true, value: this.index.files(sessionKey) };
   }
 
   /** Backward durable event paging for external readers (`KernelContext.historyExternal`, U20 / DL-7). */

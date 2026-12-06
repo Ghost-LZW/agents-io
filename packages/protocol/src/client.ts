@@ -434,6 +434,13 @@ export const ClientFrame = Type.Union([
     ),
   ]),
   /**
+   * Folded file activity (changes and reads) for a session (feature `session.files`, docs/HOSTS.md
+   * §4.35; INVARIANTS SI-4, PL-6). Paths relative to session cwd, else `~/…`; anything else is only
+   * counted in `outside`. At most 500 entries, newest first. Value: `SessionFilesAnswer`. Readers
+   * gated as `full` tier (owner, host, console, holder plugin; backend key `forbidden`).
+   */
+  Type.Object({ v: V, type: Type.Literal('session.files'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
    * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
    * opened itself, proven by its machine's executor journal; never a terminal it adopted or a process
@@ -1270,6 +1277,30 @@ export const SessionInfoAnswer = Type.Object(
 );
 export type SessionInfoAnswer = Static<typeof SessionInfoAnswer>;
 
+/** One folded file entry in `SessionFilesAnswer` (feature `session.files`, docs/design/session-info §4.5). */
+export const SessionFileEntry = Type.Object(
+  {
+    path: Type.String(),
+    changed: Type.Optional(Type.Object({ added: Type.Integer({ minimum: 0 }), removed: Type.Integer({ minimum: 0 }) })),
+    read: Type.Optional(Type.Literal(true)),
+    lastAt: Type.Number(),
+    lastItemId: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type SessionFileEntry = Static<typeof SessionFileEntry>;
+
+/** Answer to `session.files` (feature `session.files`, SI-4, PL-6). */
+export const SessionFilesAnswer = Type.Object(
+  {
+    files: Type.Array(SessionFileEntry, { maxItems: 500 }),
+    outside: Type.Integer({ minimum: 0 }),
+    truncated: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type SessionFilesAnswer = Static<typeof SessionFilesAnswer>;
+
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
 export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
 export type RunConfigApplies = Static<typeof RunConfigApplies>;
@@ -1407,5 +1438,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

@@ -1,5 +1,6 @@
 import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
+  SessionFilesAnswer,
   SessionHistoryPage,
   SessionInfoAnswer,
   SessionInfoQuery,
@@ -1081,6 +1082,8 @@ export interface KernelBackend {
   renameSession(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
   /** `KernelContext.sessions.info`: the `session.info` frame, as `origin`. */
   sessionInfoQuery(q: SessionInfoQuery, origin: Origin): Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.sessions.files`: the `session.files` frame, as `origin`. */
+  sessionFiles(sessionKey: string, origin: Origin): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
@@ -1296,6 +1299,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.info takes ({ sessionKey } | { machine, kind, nativeId }, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.info takes the caller's origin`);
         return live().sessionInfoQuery(q as SessionInfoQuery, origin);
+      },
+      files: (sessionKey, origin) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.files takes (sessionKey, origin)`);
+        return live().sessionFiles(text(sessionKey, 'sessions.files: sessionKey'), origin);
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);

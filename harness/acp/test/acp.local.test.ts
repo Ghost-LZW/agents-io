@@ -251,4 +251,75 @@ describe('the acp harness kind', () => {
     await s.close('done');
     await ev.done;
   });
+
+  it('emits cumulative per-turn diff.updated only on completed tool calls (never running or failed) #SI-4', async () => {
+    let sessionRef!: AcpSession;
+    const link: AcpLink = {
+      request: async () => ({}) as never,
+      prompt: async () => {
+        // Tool 1: running update carries diff -> must NOT emit diff.updated yet; completes -> emits cumulative diff.
+        sessionRef.update({
+          sessionId: 'sess-diff',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc1',
+            title: 'Edit a.ts',
+            kind: 'edit',
+            status: 'in_progress',
+            locations: [{ path: 'src/a.ts' }],
+            content: [{ type: 'diff', path: 'src/a.ts', oldText: 'old\n', newText: 'new1\nnew2\n' }],
+          },
+        });
+        sessionRef.update({ sessionId: 'sess-diff', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed' } });
+        // Tool 2: fails -> must NOT emit diff.updated.
+        sessionRef.update({
+          sessionId: 'sess-diff',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc2',
+            title: 'Edit fail.ts',
+            kind: 'edit',
+            status: 'failed',
+            content: [{ type: 'diff', path: 'src/fail.ts', oldText: '', newText: 'bad\n' }],
+          },
+        });
+        // Tool 3: edits a.ts again -> diff.updated is cumulative for the turn.
+        sessionRef.update({
+          sessionId: 'sess-diff',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc3',
+            title: 'Edit a.ts again',
+            kind: 'edit',
+            status: 'completed',
+            content: [{ type: 'diff', path: 'src/a.ts', oldText: 'new2\n', newText: 'new2\nnew3\n' }],
+          },
+        });
+        return { stopReason: 'end_turn' } as never;
+      },
+      notify: async () => undefined,
+      gone: false,
+      flavor: withDefaults(genericFlavor),
+      support: {},
+      closes: false,
+      loads: false,
+      cancelTimeoutMs: 1_000,
+      profiles: {},
+      planMode: undefined,
+      learned: () => undefined,
+      forget: () => undefined,
+      log: () => undefined,
+    };
+    const s = new AcpSession(link, 'sess-diff');
+    sessionRef = s;
+    const ev = events(s);
+    await s.startTurn('t1', [input('in-1', 'edit files')]);
+    await ev.until(completed('t1'));
+    expect(ev.of('diff.updated')).toEqual([
+      { t: 'diff.updated', files: [{ path: 'src/a.ts', added: 2, removed: 1 }] },
+      { t: 'diff.updated', files: [{ path: 'src/a.ts', added: 3, removed: 1 }] },
+    ]);
+    await s.close('done');
+    await ev.done;
+  });
 });

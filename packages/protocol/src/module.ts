@@ -2,7 +2,7 @@ import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
-import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
+import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
@@ -938,6 +938,12 @@ export interface KernelContext {
      * branch, running state, and placement. Never injected into an agent's context.
      */
     info(q: SessionInfoQuery, origin: Origin): Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /**
+     * `session.files` (feature `session.files`, docs/HOSTS.md §4.35; INVARIANTS SI-4, PL-6): folded
+     * file changes and reads for a hosted session (at most 500 entries, newest first, paths relative
+     * to cwd else `~/…`, outside count only). Readers gated as `full` tier (owner, host, or holder).
+     */
+    files(sessionKey: string, origin: Origin): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
      * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for

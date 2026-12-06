@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
 import { MemorySessionLog, type SessionLog } from '@agents-io/session';
-import { SessionIndex, type IndexSources } from '../src/session-index.js';
+import { SessionIndex, normalizeSessionPath, type IndexSources } from '../src/session-index.js';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6): folded from each durable event
@@ -51,16 +51,41 @@ function randomEvent(r: () => number, ts: number): { harness: string; e: Harness
     },
     { t: 'launch.material', state: pick(['applied', 'skipped'] as const), source: 'file', ...(r() < 0.5 ? { rev: pick(['r1', 'r2']), ignored: ['plugins'] } : { reason: 'file' }) },
     { t: 'input.admitted', inputId: `i${ts}`, disposition: pick(['new_turn', 'queued', 'observe_only']), ...(r() < 0.7 ? { input: { inputId: `i${ts}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } } : {}) },
+    {
+      t: 'item.completed',
+      item: {
+        itemId: `fc_${ts}`,
+        type: 'file_change',
+        title: 'Edit',
+        status: pick(['completed', 'completed', 'failed'] as const),
+        detail: { kind: 'file', files: [{ path: pick(['src/a.ts', 'src/b.ts', '/etc/outside.conf']), op: 'edit', added: Math.floor(r() * 5), removed: Math.floor(r() * 3) }] },
+      },
+    },
+    {
+      t: 'item.completed',
+      item: {
+        itemId: `rd_${ts}`,
+        type: 'tool',
+        title: 'Read',
+        status: 'completed',
+        detail: { kind: 'read', files: [{ path: pick(['src/a.ts', '~/notes.md', '/var/other.log']), op: 'read' }] },
+      },
+    },
+    {
+      t: 'diff.updated',
+      files: [{ path: pick(['src/a.ts', 'src/b.ts']), added: Math.floor(r() * 8), removed: Math.floor(r() * 4) }],
+    },
   ] as HarnessEvent['body'][]);
-  return { harness, e: ev(ts, body) };
+  return { harness, e: { ...ev(ts, body), ...(r() < 0.8 ? { turnId: pick(['t1', 't2']) } : {}) } };
 }
 
-function sources(log: SessionLog, tables: IndexSources['tables'] = () => ({})): IndexSources {
+function sources(log: SessionLog, tables: IndexSources['tables'] = () => ({}), home = '/home/dev'): IndexSources {
   return {
     heads: () => new Map(log.sessions().map((k) => [k, log.head(k)])),
     read: (k, from) => log.read(k, from),
     tableSessions: () => [],
     tables,
+    home,
   };
 }
 
@@ -83,6 +108,7 @@ describe('session index', () => {
         // A build marks a session that ran as placed (its first open is past); otherwise the same row.
         expect({ ...a, placed: true }).toEqual({ ...b, placed: true });
         expect(b.seq).toBe(log.head(key));
+        expect(live.files(key)).toEqual(built.files(key));
       }
     }
   });
@@ -406,5 +432,167 @@ describe('session index', () => {
     expect(idx.get('observe:m1/s1')!.firstLine).toBeUndefined();
     const healed = new SessionIndex(db, sources(log));
     expect(healed.get('observe:m1/s1')!.firstLine).toBe('Fix restart bug');
+  });
+
+  it('folds item.detail (file/read) and diff.updated without double-counting, normalizes paths (cwd-relative, ~/…, outside), caps at 500, and rebuilds identically #SI-4 #PL-6', () => {
+    // Path normalization rules.
+    expect(normalizeSessionPath('/home/dev/repo/src/app.ts', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: 'src/app.ts' });
+    expect(normalizeSessionPath('~/repo/src/app.ts', '~/repo', '/home/dev')).toEqual({ kind: 'inside', path: 'src/app.ts' });
+    expect(normalizeSessionPath('/home/dev/notes/todo.md', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: '~/notes/todo.md' });
+    expect(normalizeSessionPath('/etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
+    expect(normalizeSessionPath('~/../etc/passwd', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
+    expect(normalizeSessionPath('../../etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
+
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (ts: number, body: HarnessEvent['body'], turnId?: string, itemId?: string) =>
+      idx.fold(log.append('s', { ...ev(ts, body), harness: 'cc', ...(turnId ? { turnId } : {}), ...(itemId ? { itemId } : {}) }));
+
+    add(1000, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo', kind: 'claude-code', instance: 'cc' });
+
+    // Turn 1 (Claude order): item.started (ignored) -> item.completed (+4 -0) -> diff.updated (+4 -0) -> item.completed (+1 -1) -> diff.updated (+5 -1).
+    add(1010, { t: 'item.started', item: { itemId: 'c1', type: 'file_change', title: 'Write', status: 'running', detail: { kind: 'file', files: [{ path: '/home/dev/repo/src/app.ts', op: 'create' }] } } }, 't1', 'c1');
+    add(1020, { t: 'item.completed', item: { itemId: 'c1', type: 'file_change', title: 'Write', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo/src/app.ts', op: 'create', added: 4, removed: 0 }] } } }, 't1', 'c1');
+    add(1021, { t: 'diff.updated', files: [{ path: 'src/app.ts', added: 4, removed: 0 }] }, 't1');
+    add(1030, { t: 'item.completed', item: { itemId: 'c2', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 1, removed: 1 }] } } }, 't1', 'c2');
+    add(1031, { t: 'diff.updated', files: [{ path: 'src/app.ts', added: 5, removed: 1 }] }, 't1');
+
+    // Failed edit is ignored.
+    add(1035, { t: 'item.completed', item: { itemId: 'c_fail', type: 'file_change', title: 'Edit', status: 'failed', detail: { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 99, removed: 99 }] } } }, 't1', 'c_fail');
+
+    // Read on same file + a ~/ file + two distinct outside files (one accessed twice).
+    add(1040, { t: 'item.completed', item: { itemId: 'r1', type: 'tool', title: 'Read', status: 'completed', detail: { kind: 'read', files: [{ path: '/home/dev/repo/src/app.ts', op: 'read' }] } } }, 't1', 'r1');
+    add(1050, { t: 'item.completed', item: { itemId: 'r2', type: 'tool', title: 'Read', status: 'completed', detail: { kind: 'read', files: [{ path: '/home/dev/notes.md', op: 'read' }, { path: '/etc/hosts', op: 'read' }, { path: '/etc/hosts', op: 'read' }, { path: '/var/log/sys.log', op: 'read' }] } } }, 't1', 'r2');
+
+    // Turn 2 (Codex diff-only order): item.completed with no counts -> cumulative diff.updated (+10 -2) -> cumulative diff.updated (+15 -4).
+    add(2000, { t: 'item.completed', item: { itemId: 'cx1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit' }] } } }, 't2', 'cx1');
+    add(2001, { t: 'diff.updated', files: [{ path: 'src/app.ts', added: 10, removed: 2 }] }, 't2');
+    add(2002, { t: 'diff.updated', files: [{ path: 'src/app.ts', added: 15, removed: 4 }] }, 't2');
+
+    // Turn 3 (ACP order): diff.updated arrives before item.completed for the same tool call.
+    add(3000, { t: 'diff.updated', files: [{ path: 'src/acp.ts', added: 3, removed: 1 }] }, 't3', 'acp1');
+    add(3001, { t: 'item.completed', item: { itemId: 'acp1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: 'src/acp.ts', op: 'edit', added: 3, removed: 1 }] } } }, 't3', 'acp1');
+
+    const ans = idx.files('s');
+    expect(ans).toEqual({
+      files: [
+        { path: 'src/acp.ts', changed: { added: 3, removed: 1 }, lastAt: 3001, lastItemId: 'acp1' },
+        { path: 'src/app.ts', changed: { added: 20, removed: 5 }, read: true, lastAt: 2002, lastItemId: 'cx1' },
+        { path: '~/notes.md', read: true, lastAt: 1050, lastItemId: 'r2' },
+      ],
+      outside: 2,
+      truncated: false,
+    });
+    // Outside paths never appear in the DB or answer.
+    expect(JSON.stringify(ans)).not.toContain('/etc/hosts');
+    expect(JSON.stringify(ans)).not.toContain('sys.log');
+
+    // Full rebuild from log gives identical answer (#PL-6).
+    const rebuilt = new SessionIndex(new DatabaseSync(':memory:'), sources(log));
+    expect(rebuilt.files('s')).toEqual(ans);
+
+    // Existing DB upgrade (missing files_seq / session_files) catches up cleanly.
+    db.exec('DELETE FROM session_files; DELETE FROM session_files_outside; UPDATE session_index SET files_seq = NULL, files_turn_json = NULL');
+    const upgraded = new SessionIndex(db, sources(log));
+    expect(upgraded.files('s')).toEqual(ans);
+
+    // 500-file cap and `truncated: true`, sorted newest first.
+    const bigLog = new MemorySessionLog();
+    const bigIdx = new SessionIndex(new DatabaseSync(':memory:'), sources(bigLog));
+    bigIdx.fold(bigLog.append('big', { ...ev(1, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo' }), harness: 'cc' }));
+    for (let i = 0; i < 510; i++) {
+      bigIdx.fold(
+        bigLog.append('big', {
+          ...ev(1000 + i, {
+            t: 'item.completed',
+            item: { itemId: `it_${i}`, type: 'tool', title: 'Read', status: 'completed', detail: { kind: 'read', files: [{ path: `f${String(i).padStart(3, '0')}.ts`, op: 'read' }] } },
+          }),
+          harness: 'cc',
+          turnId: 't1',
+        }),
+      );
+    }
+    const bigAns = bigIdx.files('big');
+    expect(bigAns.truncated).toBe(true);
+    expect(bigAns.files.length).toBe(500);
+    expect(bigAns.files[0]!.path).toBe('f509.ts');
+    expect(bigAns.files[499]!.path).toBe('f010.ts');
+  });
+
+  it('handles interleaved turns, renames, historical cwd upgrade backfill, path edge cases (..env, whitespace, remote ~/), __proto__ & overflow, and producer truncation #SI-4 #PL-6', () => {
+    // Path normalization edge cases (#P2-7): ..env inside cwd, whitespace preserved, remote ~/ cwd vs ~/ path.
+    expect(normalizeSessionPath('/home/dev/repo/..env', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: '..env' });
+    expect(normalizeSessionPath('..env', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: '..env' });
+    expect(normalizeSessionPath(' leading-space.txt ', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: ' leading-space.txt ' });
+    expect(normalizeSessionPath('~/remote-repo/src/a.ts', '~/remote-repo', '/home/local-daemon')).toEqual({ kind: 'inside', path: 'src/a.ts' });
+    expect(normalizeSessionPath('~/other.md', '~/remote-repo', '/home/local-daemon')).toEqual({ kind: 'inside', path: '~/other.md' });
+
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (ts: number, body: HarnessEvent['body'], turnId?: string) =>
+      idx.fold(log.append('s', { ...ev(ts, body), harness: 'cc', ...(turnId ? { turnId } : {}) }));
+
+    // Historical cwd #1: /home/dev/repo-a
+    add(1000, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo-a', kind: 'claude-code', instance: 'cc' });
+
+    // Interleaved turns t1 and t2 must not double-count each other (#P2-3).
+    add(1010, { t: 'item.completed', item: { itemId: 'i1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo-a/a.ts', op: 'edit', added: 5, removed: 1 }] } } }, 't1');
+    add(1015, { t: 'item.completed', item: { itemId: 'i2', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo-a/a.ts', op: 'edit', added: 3, removed: 0 }] } } }, 't2');
+    add(1020, { t: 'diff.updated', files: [{ path: '/home/dev/repo-a/a.ts', added: 5, removed: 1 }] }, 't1');
+    add(1025, { t: 'diff.updated', files: [{ path: '/home/dev/repo-a/a.ts', added: 3, removed: 0 }] }, 't2');
+    add(1030, { t: 'turn.completed', turnId: 't1', status: 'completed' }, 't1');
+    add(1035, { t: 'turn.completed', turnId: 't2', status: 'completed' }, 't2');
+
+    // Rename + matching diff.updated under canonical destination path must not double-count (#P2-4).
+    add(1040, { t: 'item.completed', item: { itemId: 'mv1', type: 'file_change', title: 'Edit: 1 file', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo-a/old.ts', op: 'move', to: '/home/dev/repo-a/new.ts', added: 2, removed: 1 }] } } }, 't3');
+    add(1041, { t: 'diff.updated', files: [{ path: '/home/dev/repo-a/new.ts', added: 2, removed: 1 }] }, 't3');
+    add(1042, { t: 'turn.completed', turnId: 't3', status: 'completed' }, 't3');
+
+    // __proto__ / constructor filenames & huge count clamping (#P2-8) + producer cut flag (#P2-9).
+    add(1050, {
+      t: 'item.completed',
+      item: {
+        itemId: 'proto1',
+        type: 'file_change',
+        title: 'Edit',
+        status: 'completed',
+        detail: {
+          kind: 'file',
+          files: [
+            { path: '__proto__', op: 'edit', added: 1e30, removed: 2 },
+            { path: 'constructor', op: 'edit', added: 1, removed: 0 },
+          ],
+          cut: true,
+        },
+      },
+    }, 't4');
+    add(1055, { t: 'turn.completed', turnId: 't4', status: 'completed' }, 't4');
+
+    // Historical cwd #2: session re-bound to /home/dev/repo-b (#P2-6).
+    const obsDecl = { input: 'none' as const, answers: 'none' as const, interrupt: 'none' as const, fidelity: 'transcript' as const, cwd: '/home/dev/repo-b' };
+    add(2000, { t: 'session.bound', nativeId: 'm/s1', observe: obsDecl });
+    add(2010, { t: 'item.completed', item: { itemId: 'b1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo-b/b.ts', op: 'edit', added: 4, removed: 0 }] } } }, 't5');
+
+    const expected = idx.files('s');
+    expect(expected.truncated).toBe(true); // producer `cut: true` even though only 5 files exist
+    const byPath = new Map(expected.files.map((f) => [f.path, f]));
+    expect(byPath.get('a.ts')?.changed).toEqual({ added: 8, removed: 1 });
+    expect(byPath.get('new.ts')?.changed).toEqual({ added: 2, removed: 1 });
+    expect(byPath.has('old.ts')).toBe(false);
+    expect(byPath.get('__proto__')?.changed).toEqual({ added: 10_000_000, removed: 2 });
+    expect(byPath.get('constructor')?.changed).toEqual({ added: 1, removed: 0 });
+    expect(byPath.get('b.ts')?.changed).toEqual({ added: 4, removed: 0 });
+    expect(JSON.parse(JSON.stringify(expected))).toEqual(expected);
+
+    // Upgrade backfill across historical cwd change must match live folding identically (#P2-6, #PL-6).
+    db.exec('DELETE FROM session_files; DELETE FROM session_files_outside; UPDATE session_index SET files_seq = NULL, files_turn_json = NULL, files_truncated = 0');
+    const upgraded = new SessionIndex(db, sources(log));
+    expect(upgraded.files('s')).toEqual(expected);
+
+    // Fresh full rebuild must match identically (#PL-6).
+    const rebuilt = new SessionIndex(new DatabaseSync(':memory:'), sources(log));
+    expect(rebuilt.files('s')).toEqual(expected);
   });
 });

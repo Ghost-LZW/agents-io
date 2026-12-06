@@ -154,4 +154,91 @@ describe('proxy filter (host-executor §6.7)', () => {
     expect(end.event).toMatchObject({ body: completed('t1') });
     expect(end.effects).toEqual({ turnDone: 't1' });
   });
+
+  it('sanitizes and bounds item.detail (file/read, max 100, valid ops, finite non-negative counts) and diff.updated (max 500) #SI-4 #HX-4', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });
+    const c = ctx(log, ['t1']);
+
+    // item.completed with >100 file detail entries, invalid ops, negative counts, overly long path.
+    const manyFiles = Array.from({ length: 105 }, (_, i) => ({
+      path: i === 0 ? 'a'.repeat(1200) : `src/f${i}.ts`,
+      op: i === 1 ? 'bogus' : 'edit',
+      added: i === 2 ? -5 : 3.9,
+      removed: i === 2 ? Number.NaN : 1,
+    }));
+    const itemRes = filterExecutorEvent(
+      ev(3, {
+        turnId: 't1',
+        body: {
+          t: 'item.completed',
+          item: {
+            itemId: 'i1',
+            type: 'file_change',
+            title: 'Edit',
+            status: 'completed',
+            detail: { kind: 'file', files: manyFiles } as never,
+          },
+        },
+      }),
+      JID,
+      c,
+    );
+    const detail = (itemRes.event!.body as { item: { detail?: { kind: string; files: Array<Record<string, unknown>>; cut?: boolean } } }).item.detail!;
+    expect(detail.kind).toBe('file');
+    expect(detail.files.length).toBe(100);
+    expect(detail.cut).toBe(true);
+    expect((detail.files[0]!.path as string).length).toBe(1024);
+    expect(detail.files[0]!.added).toBe(3);
+    // Entry 1 had bogus op and was dropped; entry 2 had negative/NaN counts which were omitted.
+    expect(detail.files.some((f) => f.path === 'src/f1.ts')).toBe(false);
+    const f2 = detail.files.find((f) => f.path === 'src/f2.ts')!;
+    expect(f2.added).toBeUndefined();
+    expect(f2.removed).toBeUndefined();
+
+    // Unknown detail kind is removed cleanly.
+    const unknownDetail = filterExecutorEvent(
+      ev(4, {
+        turnId: 't1',
+        body: {
+          t: 'item.started',
+          item: { itemId: 'i2', type: 'tool', title: 'X', status: 'running', detail: { kind: 'evil', secret: 'abc' } as never },
+        },
+      }),
+      JID,
+      c,
+    );
+    expect((unknownDetail.event!.body as { item: Record<string, unknown> }).item.detail).toBeUndefined();
+
+    // Valid read detail passes cleanly.
+    const readDetail = filterExecutorEvent(
+      ev(5, {
+        turnId: 't1',
+        body: {
+          t: 'item.completed',
+          item: {
+            itemId: 'i3',
+            type: 'tool',
+            title: 'Read',
+            status: 'completed',
+            detail: { kind: 'read', files: [{ path: 'README.md', op: 'read' }, { path: 'x', op: 'bad' as never }] },
+          },
+        },
+      }),
+      JID,
+      c,
+    );
+    expect((readDetail.event!.body as { item: { detail?: unknown } }).item.detail).toEqual({
+      kind: 'read',
+      files: [{ path: 'README.md', op: 'read' }],
+    });
+
+    // diff.updated is bounded to 500 entries, huge counts clamped to 10_000_000, and non-array drops the whole event.
+    const bigDiff = Array.from({ length: 505 }, (_, i) => ({ path: `f${i}.ts`, added: i === 0 ? 1e20 : i, removed: 1 }));
+    const diffRes = filterExecutorEvent(ev(6, { turnId: 't1', body: { t: 'diff.updated', files: bigDiff } }), JID, c);
+    const diffFiles = (diffRes.event!.body as { files: Array<{ added: number }> }).files;
+    expect(diffFiles.length).toBe(500);
+    expect(diffFiles[0]!.added).toBe(10_000_000);
+    expect(filterExecutorEvent(ev(7, { turnId: 't1', body: { t: 'diff.updated', files: 'nope' as never } }), JID, c).event).toBeUndefined();
+  });
 });

@@ -77,6 +77,8 @@ export interface LocalHost {
   sessionRename?(args: { sessionKey: string; title: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   /** Feature `session.info` (SI-3): the `session.info` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionInfoQuery?(q: SessionInfoQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.files` (SI-4): the `session.files` frame, as the connection's origin; without it the frame is `unsupported`. */
+  sessionFilesQuery?(sessionKey: string, origin: Origin): Outcome;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -488,6 +490,14 @@ export class FrameConn implements Peer {
         : { machine: (f as { machine: string }).machine, kind: (f as { kind: string }).kind, nativeId: (f as { nativeId: string }).nativeId };
       try {
         return this.result(f.id, await this.host.sessionInfoQuery(q, this.origin('sessionKey' in q ? q.sessionKey : '')));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.files') {
+      if (!this.host.sessionFilesQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.files is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.sessionFilesQuery(f.sessionKey, this.origin(f.sessionKey)));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

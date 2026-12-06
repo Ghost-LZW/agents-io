@@ -269,11 +269,19 @@ export function withholdingFold(): WithholdingFold {
           out = { ...body, text: '' };
           break;
         case 'item.started':
-        case 'item.completed':
+        case 'item.completed': {
+          const rawItem = body.item as Record<string, unknown> & { result?: Record<string, unknown>; detail?: unknown };
           if (content) {
-            const { inputSummary: _i, result, ...it } = body.item as Record<string, unknown> & { result?: Record<string, unknown> };
+            const { inputSummary: _i, result, detail: _d, ...it } = rawItem;
             out = { ...body, item: { ...it, title: '', ...(result ? { result: { ...result, preview: '' } } : {}) } };
+          } else if (rawItem.detail !== undefined) {
+            const { detail: _d, ...it } = rawItem;
+            out = { ...body, item: it };
           }
+          break;
+        }
+        case 'diff.updated':
+          out = { ...body, files: [] };
           break;
         case 'item.progress':
           if (content && body.text !== undefined) {

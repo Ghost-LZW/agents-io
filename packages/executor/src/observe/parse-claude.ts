@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { inputSummary, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
+import { displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
 import { clipCompactionSummary, type Body, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 /*
@@ -176,6 +176,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
     case 'usage':
       return 'detail';
     default:
@@ -190,6 +191,7 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
     case 'item.started':
     case 'item.completed':
     case 'plan.updated':
+    case 'diff.updated':
       return 'commentary';
     default:
       return 'status';
@@ -206,6 +208,8 @@ interface Turn {
   lastContext?: { used: number; limit?: number; updatedAt: number };
   apiError?: string;
   lastStop?: string | null;
+  /** Files this turn changed so far, path → +/- lines (`diff.updated` sends the whole set each time). */
+  diff?: Map<string, { added: number; removed: number }>;
 }
 
 interface Pending {
@@ -530,6 +534,7 @@ export class ClaudeTranscriptParser {
     const name = String(b.name);
     const tool = mcpTool(name);
     const summary = inputSummary(name, b.input);
+    const detail = itemDetail(name, b.input, undefined, this.o.cwd, false);
     const item: ItemSummary = {
       itemId: id,
       type: itemType(name),
@@ -537,6 +542,7 @@ export class ClaudeTranscriptParser {
       status: 'running',
       ...(summary ? { inputSummary: summary } : {}),
       ...(tool ? { tool } : {}),
+      ...(detail ? { detail } : {}),
     };
     this.tools.set(id, { item, name, input: b.input });
     this.emit({ t: 'item.started', item }, id);
@@ -568,13 +574,29 @@ export class ClaudeTranscriptParser {
       }
     }
     const p = preview(text, this.o.previewChars ?? 400);
+    const detail = itemDetail(known?.name ?? '', known?.input, v.toolUseResult, this.o.cwd, !isError);
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status: isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(resultMedia.length ? { media: resultMedia } : {}),
+      ...(detail ? { detail } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
+    if (!isError && known && item.type === 'file_change') {
+      const change = fileChangeCounts(known.name, known.input, v.toolUseResult);
+      if (change && (change.added !== undefined || change.removed !== undefined)) {
+        const diff = (this.turn.diff ??= new Map<string, { added: number; removed: number }>());
+        const path = displayPath(change.path, this.o.cwd);
+        const added = change.added ?? 0;
+        const removed = change.removed ?? 0;
+        const was = diff.get(path);
+        diff.set(path, { added: (was?.added ?? 0) + added, removed: (was?.removed ?? 0) + removed });
+        if (!was || added || removed) {
+          this.emit({ t: 'diff.updated', files: [...diff].slice(0, 500).map(([fp, c]) => ({ path: fp, ...c })) });
+        }
+      }
+    }
   }
 
   private emitDetailNotice(message: string, itemId?: string): void {
@@ -756,6 +778,8 @@ export function onceKey(e: HarnessEvent): string | undefined {
         .slice(0, 12);
       return `${b.t}:${b.compactionId ?? `${turn}:${e.ts}`}:${b.status}:${sig}`;
     }
+    case 'diff.updated':
+      return `${b.t}:${turn}:${JSON.stringify(b.files)}`;
     case 'notice':
       return `${b.t}:${turn}:${b.code}:${e.itemId ?? e.ts}:${b.message}`;
     default:

@@ -13,6 +13,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type { AcpCommand, AcpElicitationForm, AcpFlavor, AcpMode, AcpToolCallView } from './flavors.js';
 import {
+  detailOf,
   diffFiles,
   elicitationContent,
   inputSummary,
@@ -109,6 +110,9 @@ interface OpenRequest {
 interface ItemState {
   view: AcpToolCallView;
   item: ItemSummary;
+  /** Latest diff content seen on this tool call before completion. */
+  pendingDiff?: BodyOf<'diff.updated'>['files'];
+  pendingContent?: readonly ToolCallContent[] | null;
 }
 
 interface Turn {
@@ -121,6 +125,8 @@ interface Turn {
   /** What it wrote since its last tool call: the answer when the turn completes. */
   lastWords: string;
   items: Map<string, ItemState>;
+  /** Cumulative per-turn file counts emitted via `diff.updated` on successful tool completions. */
+  diff?: Map<string, { added: number; removed: number }>;
   usage?: unknown;
   cancelTimer?: NodeJS.Timeout;
   interrupted: boolean;
@@ -700,12 +706,14 @@ export class AcpSession implements HarnessSession {
     const label = tool ? `${tool.server}.${tool.name}` : undefined;
     const title = label ? (v.title && v.title !== v.name && !v.title.startsWith('mcp__') ? `${label}: ${v.title}` : label) : (v.title ?? id);
     const summary = inputSummary(v.rawInput, u.locations ?? null);
+    const startDetail = detailOf(v, u.locations ?? null, undefined, undefined, false);
     s.item = {
       ...s.item,
       type: itemTypeOf(v, tool, sub),
       title,
       ...(summary ? { inputSummary: summary } : {}),
       ...(tool ? { tool } : {}),
+      ...(startDetail ? { detail: startDetail } : {}),
     };
     const isCompaction = this.link.flavor.compaction(v);
     if (first) {
@@ -713,7 +721,10 @@ export class AcpSession implements HarnessSession {
       if (isCompaction) this.emit({ t: 'session.compacted', scope: 'context', status: 'running', compactionId: `compaction:${id}` }, { turnId: t.turnId });
     }
     const files = diffFiles(u.content);
-    if (files.length) this.emit({ t: 'diff.updated', files }, at);
+    if (files.length) {
+      s.pendingDiff = files;
+      s.pendingContent = u.content;
+    }
     const status = itemStatus(u.status ?? undefined);
     if (status === 'running') {
       const r = resultOf(u.content, undefined, false);
@@ -721,8 +732,21 @@ export class AcpSession implements HarnessSession {
       return;
     }
     const result = resultOf(u.content, u.rawOutput, status === 'failed');
+    const diffContent = files.length ? u.content : s.pendingContent;
+    const completeDetail = detailOf(v, u.locations ?? null, diffContent, undefined, status !== 'failed') ?? s.item.detail;
+    const doneFiles = status === 'completed' ? (files.length ? files : (s.pendingDiff ?? [])) : [];
     t.items.delete(id);
-    this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}) } }, at);
+    this.emit({ t: 'item.completed', item: { ...s.item, status, ...(result ? { result } : {}), ...(completeDetail ? { detail: completeDetail } : {}) } }, at);
+    if (doneFiles.length) {
+      const turnDiff = (t.diff ??= new Map<string, { added: number; removed: number }>());
+      let moved = false;
+      for (const f of doneFiles) {
+        const was = turnDiff.get(f.path);
+        turnDiff.set(f.path, { added: (was?.added ?? 0) + f.added, removed: (was?.removed ?? 0) + f.removed });
+        if (!was || f.added || f.removed) moved = true;
+      }
+      if (moved) this.emit({ t: 'diff.updated', files: [...turnDiff].slice(0, 500).map(([path, c]) => ({ path, ...c })) }, { turnId: t.turnId });
+    }
     if (isCompaction) {
       this.emit(
         {

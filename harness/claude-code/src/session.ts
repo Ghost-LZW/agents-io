@@ -21,6 +21,7 @@ import {
   displayPath,
   fileChange,
   inputSummary,
+  itemDetail,
   itemTitle,
   mcpTool,
   itemType,
@@ -1152,6 +1153,7 @@ export class ClaudeCodeSession implements HarnessSession {
         const id = String(block.id);
         const name = String(block.name);
         const tool = mcpTool(name);
+        const detail = itemDetail(name, block.input, undefined, this.init.args.cwd, false);
         const item: ItemSummary = {
           itemId: id,
           type: itemType(name),
@@ -1159,6 +1161,7 @@ export class ClaudeCodeSession implements HarnessSession {
           status: 'running',
           ...(inputSummary(name, block.input) ? { inputSummary: inputSummary(name, block.input) } : {}),
           ...(tool ? { tool } : {}),
+          ...(detail ? { detail } : {}),
         };
         this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
         this.emit({ t: 'item.started', item }, { itemId: id, ...(parentItemId ? { parentItemId } : {}) });
@@ -1237,10 +1240,12 @@ export class ClaudeCodeSession implements HarnessSession {
     const p = preview(text, max);
     const status: ItemSummary['status'] = isError ? (this.declined.has(id) ? 'declined' : 'failed') : 'completed';
     this.declined.delete(id);
+    const detail = itemDetail(name, known?.input, structured, cwd, !isError);
     const item: ItemSummary = {
       ...(known?.item ?? { itemId: id, type: 'tool', title: 'tool' }),
       status,
       result: { preview: p.preview, truncated: p.truncated, isError },
+      ...(detail ? { detail } : {}),
     };
     const turnId = known?.turnId;
     const sameTurn = turnId !== undefined && this.turn?.turnId === turnId;
@@ -1261,7 +1266,7 @@ export class ClaudeCodeSession implements HarnessSession {
       const was = diff.get(path);
       diff.set(path, { added: (was?.added ?? 0) + change.added, removed: (was?.removed ?? 0) + change.removed });
       // The whole set each time (as Codex sends it), so not again when it reads as the last one did.
-      if (!was || change.added || change.removed) this.emit({ t: 'diff.updated', files: [...diff].map(([p, c]) => ({ path: p, ...c })) });
+      if (!was || change.added || change.removed) this.emit({ t: 'diff.updated', files: [...diff].slice(0, 500).map(([p, c]) => ({ path: p, ...c })) });
     }
   }
 

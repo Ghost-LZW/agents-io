@@ -1448,6 +1448,127 @@
                               "type": "string"
                             }
                           }
+                        },
+                        "detail": {
+                          "additionalProperties": true,
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "file",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "create",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "edit",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "delete",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "move",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      },
+                                      "to": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "added": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      },
+                                      "removed": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "read",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "read",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "list",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "search",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            }
+                          ]
                         }
                       }
                     }
@@ -1636,6 +1757,127 @@
                               "type": "string"
                             }
                           }
+                        },
+                        "detail": {
+                          "additionalProperties": true,
+                          "anyOf": [
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "file",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "create",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "edit",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "delete",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "move",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      },
+                                      "to": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "added": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      },
+                                      "removed": {
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "files"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "read",
+                                  "type": "string"
+                                },
+                                "files": {
+                                  "maxItems": 100,
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "op"
+                                    ],
+                                    "properties": {
+                                      "path": {
+                                        "maxLength": 1024,
+                                        "type": "string"
+                                      },
+                                      "op": {
+                                        "anyOf": [
+                                          {
+                                            "const": "read",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "list",
+                                            "type": "string"
+                                          },
+                                          {
+                                            "const": "search",
+                                            "type": "string"
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                },
+                                "cut": {
+                                  "const": true,
+                                  "type": "boolean"
+                                }
+                              }
+                            }
+                          ]
                         }
                       }
                     },
@@ -1736,10 +1978,12 @@
                             "type": "string"
                           },
                           "added": {
-                            "type": "number"
+                            "minimum": 0,
+                            "type": "integer"
                           },
                           "removed": {
-                            "type": "number"
+                            "minimum": 0,
+                            "type": "integer"
                           }
                         }
                       }

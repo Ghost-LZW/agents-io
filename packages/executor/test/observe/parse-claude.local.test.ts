@@ -444,4 +444,39 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(uSw.context).toEqual({ used: 500, updatedAt: 1764830000000 });
     expect(uSw.context).not.toHaveProperty('limit');
   });
+
+  it('extracts file/read item.detail (structuredPatch + input fallback) and emits per-turn diff.updated #SI-4', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'filetest', cwd: '/home/dev/repo', now: () => 1000 });
+    const events = [
+      { type: 'user', uuid: 'u1', promptId: 'p-files', message: { role: 'user', content: 'Update files' } },
+      { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'rd1', name: 'Read', input: { file_path: '/home/dev/repo/src/app.ts' } }] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'rd1', content: 'const x = 1;' }] } },
+      { type: 'assistant', uuid: 'a2', message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 'wr1', name: 'Write', input: { file_path: '/home/dev/repo/src/new.ts', content: 'a\nb\n' } }] } },
+      { type: 'user', uuid: 'u3', toolUseResult: { type: 'create', filePath: '/home/dev/repo/src/new.ts', content: 'a\nb\n', structuredPatch: [] }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'wr1', content: 'ok' }] } },
+      { type: 'assistant', uuid: 'a3', message: { id: 'm3', role: 'assistant', content: [{ type: 'tool_use', id: 'ed1', name: 'Edit', input: { file_path: '/home/dev/repo/src/app.ts', old_string: 'const x = 1;', new_string: 'const x = 2;\nconst y = 3;' } }] } },
+      { type: 'user', uuid: 'u4', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ed1', content: 'ok' }] } },
+      { type: 'assistant', uuid: 'a4', message: { id: 'm4', role: 'assistant', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', durationMs: 500, uuid: 's1' },
+    ].flatMap((l) => p.line(l));
+
+    const doneById = (id: string) =>
+      events.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === id)?.body as { item: { detail?: unknown } };
+    expect(doneById('rd1').item.detail).toEqual({ kind: 'read', files: [{ path: 'src/app.ts', op: 'read' }] });
+    expect(doneById('wr1').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/new.ts', op: 'create', added: 2, removed: 0 }] });
+    expect(doneById('ed1').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 2, removed: 1 }] });
+
+    const diffs = events.filter((e) => e.body.t === 'diff.updated');
+    expect(diffs.map((e) => e.body)).toEqual([
+      { t: 'diff.updated', files: [{ path: 'src/new.ts', added: 2, removed: 0 }] },
+      {
+        t: 'diff.updated',
+        files: [
+          { path: 'src/new.ts', added: 2, removed: 0 },
+          { path: 'src/app.ts', added: 2, removed: 1 },
+        ],
+      },
+    ]);
+    expect(onceKey(diffs[0]!)).toBeDefined();
+    expect(onceKey(diffs[0]!)).not.toBe(onceKey(diffs[1]!));
+  });
 });

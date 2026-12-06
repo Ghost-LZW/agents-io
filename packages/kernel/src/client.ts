@@ -27,6 +27,7 @@ import {
   type SessionRenameAnswer,
   type SessionInfoAnswer,
   type SessionInfoQuery,
+  type SessionFilesAnswer,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
   type SessionHistoryAnswer,
@@ -439,6 +440,13 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.info', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionInfoAnswer;
+  }
+
+  /** Folded file changes and reads for a session (`session.files`, feature `session.files`, SI-4). */
+  async sessionFiles(sessionKey: string): Promise<SessionFilesAnswer> {
+    const r = (await this.request({ type: 'session.files', sessionKey })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionFilesAnswer;
   }
 
   /**
