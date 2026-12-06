@@ -211,4 +211,60 @@ describe('host protocol', () => {
     expect(errors(HostEventFrame, ended)).toEqual([]);
     expect(check(HostEventFrame, { ...ended, status: 'killed' })).toBe(false);
   });
+
+  it('validates ItemDetail (file and read, full and card-stripped), session.files frame, and SessionFilesAnswer #SI-4 #PR-1', async () => {
+    const { CLIENT_FRAME_TYPES, ClientFrame, ItemDetail, SessionEvent, SessionFilesAnswer } = await import('../src/index.js');
+    expect(CLIENT_FRAME_TYPES).toContain('session.files');
+    expect(errors(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: 'main' })).toEqual([]);
+    expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: '' })).toBe(false);
+    expect(check(ClientFrame, { v: 1, type: 'session.files', id: 'f1', sessionKey: 'main', extra: true })).toBe(false);
+
+    expect(
+      errors(SessionFilesAnswer, {
+        files: [
+          { path: 'src/app.ts', changed: { added: 12, removed: 3 }, read: true, lastAt: 1700000000000, lastItemId: 'call_a1' },
+          { path: '~/notes.md', read: true, lastAt: 1699999990000 },
+        ],
+        outside: 2,
+        truncated: false,
+      }),
+    ).toEqual([]);
+    expect(check(SessionFilesAnswer, { files: [{ path: 'a.ts', read: false, lastAt: 1 }], outside: 0, truncated: false })).toBe(false);
+    expect(check(SessionFilesAnswer, { files: [{ path: 'a.ts', changed: { added: -1, removed: 0 }, lastAt: 1 }], outside: 0, truncated: false })).toBe(false);
+    expect(check(SessionFilesAnswer, { files: [{ path: 'a.ts', changed: { added: 1.5, removed: 0 }, lastAt: 1 }], outside: 0, truncated: false })).toBe(false);
+    expect(check(SessionFilesAnswer, { files: [], outside: -1, truncated: false })).toBe(false);
+    expect(check(SessionFilesAnswer, { files: Array.from({ length: 501 }, (_, i) => ({ path: `f${i}.ts`, lastAt: i })), outside: 0, truncated: true })).toBe(false);
+
+    expect(errors(ItemDetail, { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 4, removed: 1 }] })).toEqual([]);
+    expect(check(ItemDetail, { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: -2, removed: 0 }] })).toBe(false);
+    expect(errors(ItemDetail, { kind: 'file', files: [{ op: 'create', added: 10, removed: 0 }], cut: true })).toEqual([]);
+    expect(errors(ItemDetail, { kind: 'read', files: [{ path: 'src/app.ts', op: 'read' }, { op: 'search' }] })).toEqual([]);
+    expect(check(ItemDetail, { kind: 'file', files: [{ path: 'a.ts', op: 'rename' }] })).toBe(false);
+    expect(check(ItemDetail, { kind: 'read', files: [{ path: 'a.ts', op: 'edit' }] })).toBe(false);
+    expect(check(ItemDetail, { kind: 'file', files: Array.from({ length: 101 }, (_, i) => ({ path: `f${i}.ts`, op: 'edit' })) })).toBe(false);
+
+    const itemEv = {
+      v: 1,
+      sessionKey: 'main',
+      seq: 5,
+      ts: 1700000000000,
+      generation: 1,
+      harness: 'cc',
+      level: 'detail',
+      audience: 'commentary',
+      durability: 'durable',
+      visibility: 'participants',
+      body: {
+        t: 'item.completed',
+        item: {
+          itemId: 'c1',
+          type: 'file_change',
+          title: 'Edit: src/app.ts',
+          status: 'completed',
+          detail: { kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 5, removed: 2 }] },
+        },
+      },
+    };
+    expect(errors(SessionEvent, itemEv)).toEqual([]);
+  });
 });

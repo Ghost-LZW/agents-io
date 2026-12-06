@@ -1,4 +1,5 @@
-import { prefaceContext, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type InputRecord, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
+import { isAbsolute, relative } from 'node:path';
+import { prefaceContext, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
 import type { ContentBlock, PermissionOption, StopReason, ToolCallContent } from '@agentclientprotocol/sdk';
 import type { AcpToolCallView } from './flavors.js';
 
@@ -300,6 +301,79 @@ export function diffFiles(content: readonly ToolCallContent[] | null | undefined
     for (const [l, n] of b) removed += Math.max(0, n - (a.get(l) ?? 0));
     return [{ path: c.path, added, removed }];
   });
+}
+
+const DETAIL_MAX_FILES = 100;
+const PATH_MAX = 1024;
+const relAcpPath = (p: string, cwd?: string): string => {
+  const s = cwd && isAbsolute(p) ? (() => { const r = relative(cwd, p); return r && r !== '..' && !r.startsWith('../') && !isAbsolute(r) ? r : p; })() : p;
+  return s.length > PATH_MAX ? s.slice(0, PATH_MAX) : s;
+};
+
+/** Structured `ItemDetail` (`file` or `read`) for an ACP tool call from `kind`, `locations`, and `diff` content. */
+export function detailOf(
+  call: AcpToolCallView,
+  locations?: readonly { path: string }[] | null,
+  content?: readonly ToolCallContent[] | null,
+  cwd?: string,
+  includeCounts = true,
+): ItemDetail | undefined {
+  if (call.kind === 'edit' || call.kind === 'delete' || call.kind === 'move') {
+    const op: ItemFileChange['op'] = call.kind;
+    const diffs = includeCounts ? diffFiles(content) : [];
+    const byPath = new Map<string, ItemFileChange>();
+    for (const d of diffs) {
+      if (!d.path) continue;
+      const p = relAcpPath(d.path, cwd);
+      const prev = byPath.get(p);
+      byPath.set(p, {
+        path: p,
+        op,
+        added: (prev?.added ?? 0) + d.added,
+        removed: (prev?.removed ?? 0) + d.removed,
+      });
+    }
+    for (const loc of locations ?? []) {
+      if (!loc?.path) continue;
+      const p = relAcpPath(loc.path, cwd);
+      if (!byPath.has(p)) byPath.set(p, { path: p, op });
+    }
+    const all = [...byPath.values()];
+    if (!all.length) return undefined;
+    return {
+      kind: 'file',
+      files: all.slice(0, DETAIL_MAX_FILES),
+      ...(all.length > DETAIL_MAX_FILES ? { cut: true as const } : {}),
+    };
+  }
+  if (call.kind === 'read' || call.kind === 'search') {
+    const op: ItemFileRead['op'] = call.kind;
+    const seen = new Set<string>();
+    const files: ItemFileRead[] = [];
+    let cut = false;
+    const push = (raw: string | undefined) => {
+      if (!raw) return;
+      const p = relAcpPath(raw, cwd);
+      if (seen.has(p)) return;
+      seen.add(p);
+      if (files.length >= DETAIL_MAX_FILES) {
+        cut = true;
+        return;
+      }
+      files.push({ path: p, op });
+    };
+    for (const loc of locations ?? []) push(loc?.path);
+    if (!files.length && call.rawInput && typeof call.rawInput === 'object') {
+      const r = call.rawInput as Record<string, unknown>;
+      const raw =
+        (typeof r.file_path === 'string' && r.file_path) ||
+        (typeof r.path === 'string' && r.path) ||
+        undefined;
+      push(raw);
+    }
+    return files.length ? { kind: 'read', files, ...(cut ? { cut: true as const } : {}) } : undefined;
+  }
+  return undefined;
 }
 
 /** A tool call's status as an item's (`pending` and `in_progress` are running). */

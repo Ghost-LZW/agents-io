@@ -254,4 +254,87 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     expect(totalOnly[0]!.body).toMatchObject({ t: 'usage' });
     expect(totalOnly[0]!.body).not.toHaveProperty('context');
   });
+
+  it('parses apply_patch and unified diffs on FileChange into item.detail and diff.updated, and omits counts when absent #SI-4', () => {
+    const p = new CodexTranscriptParser({ fileKey: 'cxfiles1', cwd: '/home/dev/repo', now: () => 1000 });
+    const applyPatch = [
+      '*** Begin Patch',
+      '*** Add File: /home/dev/repo/src/added.ts',
+      '+export const a = 1;',
+      '+export const b = 2;',
+      '*** Update File: /home/dev/repo/src/old.ts',
+      '*** Move to: /home/dev/repo/src/moved.ts',
+      '@@ -1 +1,2 @@',
+      '-old',
+      '+new1',
+      '+new2',
+      '*** Delete File: /home/dev/repo/src/gone.ts',
+      '-bye',
+      '*** End Patch',
+    ].join('\n');
+
+    const evs = [
+      { timestamp: '2026-12-06T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      { timestamp: '2026-12-06T10:00:01.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'FileChange', id: 'fc1', status: 'completed', patch: applyPatch } } },
+      { timestamp: '2026-12-06T10:00:02.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'FileChange', id: 'fc2', status: 'completed', changes: [{ path: '/home/dev/repo/src/nodiff.ts', kind: { type: 'update' } }] } } },
+      { timestamp: '2026-12-06T10:00:03.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'CommandExecution', id: 'cmd1', command: 'cat src/added.ts', status: 'completed', exit_code: 0, command_actions: [{ type: 'read', path: '/home/dev/repo/src/added.ts' }] } } },
+      { timestamp: '2026-12-06T10:00:04.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: 'Done.' } },
+    ].flatMap((l) => p.line(l));
+
+    const byId = (id: string) => evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === id)?.body as { item: ItemSummary };
+    expect(byId('fc1').item.title).toBe('Edit: 3 files');
+    // Card-surviving fields (everything except inputSummary, result, detail) must contain no file paths.
+    expect(JSON.stringify({ ...byId('fc1').item, inputSummary: undefined, result: undefined, detail: undefined })).not.toMatch(/added\.ts|old\.ts|moved\.ts|gone\.ts/);
+    expect(byId('fc1').item.detail).toEqual({
+      kind: 'file',
+      files: [
+        { path: 'src/added.ts', op: 'create', added: 2, removed: 0 },
+        { path: 'src/old.ts', op: 'move', to: 'src/moved.ts', added: 2, removed: 1 },
+        { path: 'src/gone.ts', op: 'delete', added: 0, removed: 1 },
+      ],
+    });
+    // Absent patch text -> no invented counts.
+    expect(byId('fc2').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/nodiff.ts', op: 'edit' }] });
+    expect(byId('cmd1').item.detail).toEqual({ kind: 'read', files: [{ path: 'src/added.ts', op: 'read' }] });
+
+    const diffs = evs.filter((e) => e.body.t === 'diff.updated').map((e) => e.body);
+    expect(diffs).toEqual([
+      {
+        t: 'diff.updated',
+        files: [
+          { path: 'src/added.ts', added: 2, removed: 0 },
+          // Rename credits canonical destination path so SessionIndex reconciliation doesn't double-count.
+          { path: 'src/moved.ts', added: 2, removed: 1 },
+          { path: 'src/gone.ts', added: 0, removed: 1 },
+        ],
+      },
+    ]);
+  });
+
+  it('sets cut: true when patch touches >100 files while keeping all files in diff.updated, and omits pathless search queries', () => {
+    const p = new CodexTranscriptParser({ fileKey: 'cxfiles2', cwd: '/home/dev/repo', now: () => 2000 });
+    const bigPatch = [
+      '*** Begin Patch',
+      ...Array.from({ length: 105 }, (_, i) => `*** Add File: /home/dev/repo/src/f${i}.ts\n+const x = ${i};`),
+      '*** End Patch',
+    ].join('\n');
+
+    const evs = [
+      { timestamp: '2026-12-06T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      { timestamp: '2026-12-06T10:00:01.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'FileChange', id: 'fcBig', status: 'completed', patch: bigPatch } } },
+      { timestamp: '2026-12-06T10:00:02.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'CommandExecution', id: 'cmdSearch', command: 'rg needle', status: 'completed', exit_code: 0, command_actions: [{ type: 'search', query: 'needle' }] } } },
+      { timestamp: '2026-12-06T10:00:03.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: 'Done.' } },
+    ].flatMap((l) => p.line(l));
+
+    const fcBig = evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'fcBig')!.body as { item: ItemSummary };
+    expect(fcBig.item.title).toBe('Edit: 105 files');
+    expect(fcBig.item.detail).toMatchObject({ kind: 'file', cut: true });
+    expect(fcBig.item.detail!.files).toHaveLength(100);
+
+    const cmdSearch = evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'cmdSearch')!.body as { item: ItemSummary };
+    expect(cmdSearch.item.detail).toBeUndefined();
+
+    const diff = evs.find((e) => e.body.t === 'diff.updated')!.body as { t: 'diff.updated'; files: unknown[] };
+    expect(diff.files).toHaveLength(105);
+  });
 });

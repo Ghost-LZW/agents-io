@@ -562,7 +562,7 @@ export class CodexSession implements HarnessSession {
         const p = params as TurnDiffUpdatedNotification;
         const t = this.turnFor(p.turnId);
         if (!t) return this.native(method, params);
-        const files = diffStats(p.diff);
+        const files = diffStats(p.diff).slice(0, 500);
         const key = JSON.stringify(files);
         if (key === t.lastDiff) return; // Codex re-sends the aggregate diff after each file item
         t.lastDiff = key;

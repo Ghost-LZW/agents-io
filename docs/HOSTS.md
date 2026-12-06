@@ -1304,6 +1304,32 @@ Any session can subscribe to wakes (`listen.add` / `listen.list` / `listen.stop`
 - **Echo-proved pane consent (`listen.consent`)**: `op: "request"` mints a 60 s single-use code (`aio-consent-…`) bound to the pane; `op: "verify"` validates the pending challenge first, then confirms it on screen via read-only executor query `pane.screen.check` (feature `listen.line`, returning `{ matched: boolean }` only) and writes a wait-free owner feed audit row (`WN-9`, `wait: null`, `source: "notice"`); `op: "revoke"` revokes immediately and stops active pane-typing listeners. Every typed wake logs a durable `observe.typed` event (`reason: "listen.line"`, char count, pane, item ids).
 - **Loop & shared-conversation guards**: Refuses `self`, `hop > 8` (`loop_guard`), same-pair > 10 / 15 min (`loop_guard`), sender > 6 / min or 60 / hr (`rate_limited`), and shared conversations (`shared_session`, checked at attach/send and re-checked at delivery).
 
+### 4.36 Session file stats and file list (features `session.diff`, `session.files`; INVARIANTS SI-4, PL-6)
+
+`docs/design/session-info/` §4.2, §4.5. Structured file change and read details on items (`ItemSummary.detail` kinds `'file'` and `'read'`), per-turn cumulative diffs (`diff.updated`, capped at 500 files), and the folded per-session file summary (`session.files`).
+
+```jsonc
+// Request
+{ "v": 1, "type": "session.files", "id": "f1", "sessionKey": "s:coder:abc" }
+// Answer (SessionFilesAnswer)
+{
+  "v": 1, "type": "result", "id": "f1", "ok": true,
+  "value": {
+    "files": [
+      { "path": "src/app.ts", "changed": { "added": 12, "removed": 3 }, "read": true, "lastAt": 1700000010000, "lastItemId": "call_a1" }
+    ],
+    "outside": 2,
+    "truncated": false
+  }
+}
+```
+
+- **Item detail & card tier (SI-4)**: `ItemSummary.detail` carries `{ kind: "file", files: [{ path?, op, to?, added?, removed? }], cut? }` or `{ kind: "read", files: [{ path?, op }], cut? }` (at most 100 entries). At `card` tier, `project()` strips every `path`, `to`, and text field while preserving `kind`, `op`, `added`, `removed`, and `cut`.
+- **Folding & normalization (PL-6)**: Folded into `session_files` / `session_files_outside` in `session_index` from completed `item.detail` and reconciled with per-turn `diff.updated` without double-counting, rebuilt identically from the durable log. Paths inside the session's `cwd` are stored relative to `cwd`; paths under home are shortened to `~/…`; anything outside is counted only in `outside` (hashed, never stored as plaintext). Returns at most 500 entries ordered newest first (`lastAt DESC`), setting `truncated: true` when more exist.
+- **Authorization & errors**: Readers gated as `full` tier (owner, host, console, or the session's sole holder plugin); outsiders receive `forbidden` (`reason: "not_holder"`), backend keys receive `forbidden` (`reason: "backend_key"`), unknown sessions receive `not_found`.
+- **Module API**: `KernelContext.sessions.files(sessionKey, origin)`.
+- **CLI**: `aio files <sessionKey> [--json]` (exit codes 0, 2 usage, 65 `not_found`, 69 older daemon without `session.files`, 77 not allowed).
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1321,6 +1347,7 @@ Any session can subscribe to wakes (`listen.add` / `listen.list` / `listen.stop`
 | `aio events [--session <键>] [--tier …] [--from <seq>] [--follow]` | `subscribe`：事件逐行打成 JSON（`SessionEvent`），不带 `--follow` 到日志头为止 |
 | `aio rename <sessionKey> (<title…> \| --clear) [--op-id <id>] [--json]` | `session.rename` (§4.32); exits 65 refused, 69 older daemon, 77 not allowed |
 | `aio info (<sessionKey> \| --native <machine> <kind> <nativeId>) [--json]` | `session.info` (§4.33); exits 65 refused, 69 older daemon, 75 machine away, 77 not allowed |
+| `aio files <sessionKey> [--json]` | `session.files` (§4.36); exits 65 `not_found`, 69 older daemon, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |

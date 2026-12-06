@@ -1,4 +1,4 @@
-import { prefaceContext, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type InputRecord, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
+import { prefaceContext, type Audience, type BlobAccess, type BodyOf, type ContentBlock, type InputRecord, type ItemFileChange, type ItemFileRead, type ItemSummary, type Level, type PrefaceMemo } from '@agents-io/protocol';
 import type { ThreadItem } from './generated/v2/ThreadItem.js';
 import type { UserInput } from './generated/v2/UserInput.js';
 import type { TurnError } from './generated/v2/TurnError.js';
@@ -171,6 +171,31 @@ export interface MappedItem {
   level: Level;
 }
 
+const PATH_MAX = 1024;
+const DETAIL_MAX_FILES = 100;
+const clipPath = (p: string) => (p.length > PATH_MAX ? p.slice(0, PATH_MAX) : p);
+
+/** Count added / removed lines in a single file's unified or apply_patch diff text. */
+function countSingleDiff(diff: string): { added: number; removed: number } | undefined {
+  if (!diff || !diff.trim()) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split('\n')) {
+    if (
+      line.startsWith('+++ ') ||
+      line.startsWith('--- ') ||
+      line.startsWith('@@') ||
+      line.startsWith('diff --git ') ||
+      line.startsWith('*** ')
+    ) {
+      continue;
+    }
+    if (line.startsWith('+')) added++;
+    else if (line.startsWith('-')) removed++;
+  }
+  return { added, removed };
+}
+
 /** Maps a Codex ThreadItem to an ItemSummary. Returns undefined for items that only go out as `native`. */
 export function summarizeItem(item: ThreadItem, cwd?: string): MappedItem | undefined {
   const rel = (p: string) => (cwd && p.startsWith(cwd.endsWith('/') ? cwd : cwd + '/') ? p.slice(cwd.length).replace(/^\//, '') : p);
@@ -201,6 +226,28 @@ export function summarizeItem(item: ThreadItem, cwd?: string): MappedItem | unde
       const failed = status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
       const r = preview(item.aggregatedOutput ?? (item.exitCode != null ? `exit ${item.exitCode}` : null), failed);
       if (r && status !== 'running') s.result = r;
+      if (Array.isArray(item.commandActions) && item.commandActions.length > 0) {
+        const readFiles: ItemFileRead[] = [];
+        let cut = false;
+        for (const a of item.commandActions) {
+          let entry: ItemFileRead | undefined;
+          if (a.type === 'read' && typeof a.path === 'string' && a.path) {
+            entry = { path: clipPath(rel(a.path)), op: 'read' };
+          } else if (a.type === 'listFiles' && typeof a.path === 'string' && a.path) {
+            entry = { path: clipPath(rel(a.path)), op: 'list' };
+          } else if (a.type === 'search') {
+            const p = typeof a.path === 'string' && a.path ? a.path : undefined;
+            if (p) entry = { path: clipPath(rel(p)), op: 'search' };
+          }
+          if (!entry) continue;
+          if (readFiles.length >= DETAIL_MAX_FILES) {
+            cut = true;
+            break;
+          }
+          readFiles.push(entry);
+        }
+        if (readFiles.length > 0) s.detail = { kind: 'read', files: readFiles, ...(cut ? { cut: true } : {}) };
+      }
       return { summary: s, audience: 'status', level: 'primary' };
     }
     case 'fileChange': {
@@ -211,6 +258,21 @@ export function summarizeItem(item: ThreadItem, cwd?: string): MappedItem | unde
           item.changes.map((c) => `${c.kind.type} ${rel(c.path)}`).join('\n'),
           s.status === 'failed',
         );
+      }
+      if (item.changes.length > 0) {
+        const cut = item.changes.length > DETAIL_MAX_FILES;
+        const files: ItemFileChange[] = item.changes.slice(0, DETAIL_MAX_FILES).map((c) => {
+          const isMove = c.kind.type === 'update' && typeof c.kind.move_path === 'string' && c.kind.move_path.length > 0;
+          const op: ItemFileChange['op'] = c.kind.type === 'add' ? 'create' : c.kind.type === 'delete' ? 'delete' : isMove ? 'move' : 'edit';
+          const counts = s.status !== 'failed' ? countSingleDiff(c.diff) : undefined;
+          return {
+            path: clipPath(rel(c.path)),
+            op,
+            ...(isMove && c.kind.type === 'update' && c.kind.move_path ? { to: clipPath(rel(c.kind.move_path)) } : {}),
+            ...(counts ? { added: counts.added, removed: counts.removed } : {}),
+          };
+        });
+        s.detail = { kind: 'file', files, ...(cut ? { cut: true } : {}) };
       }
       return { summary: s, audience: 'status', level: 'primary' };
     }

@@ -1319,3 +1319,61 @@ describe('live (realtime voice, decision 11)', () => {
     await s.close('done');
   });
 });
+
+describe('Codex item.detail (fileChange and commandActions) (#SI-4)', () => {
+  it('maps fileChange items (with and without diff) and commandActions (read/listFiles/search) into ItemSummary.detail #SI-4', async () => {
+    const { summarizeItem } = await import('../src/map.js');
+    const fc = summarizeItem(
+      {
+        type: 'fileChange',
+        id: 'fc1',
+        status: 'completed',
+        changes: [
+          { path: '/repo/src/a.ts', kind: { type: 'add' }, diff: '@@ -0,0 +1,2 @@\n+one\n+two\n' },
+          { path: '/repo/src/old.ts', kind: { type: 'update', move_path: '/repo/src/new.ts' }, diff: '@@ -1 +1 @@\n-old\n+new\n' },
+          { path: '/repo/src/empty.ts', kind: { type: 'delete' }, diff: '' },
+        ],
+      },
+      '/repo',
+    );
+    expect(fc?.summary.detail).toEqual({
+      kind: 'file',
+      files: [
+        { path: 'src/a.ts', op: 'create', added: 2, removed: 0 },
+        { path: 'src/old.ts', op: 'move', to: 'src/new.ts', added: 1, removed: 1 },
+        { path: 'src/empty.ts', op: 'delete' },
+      ],
+    });
+
+    const cmd = summarizeItem(
+      {
+        type: 'commandExecution',
+        id: 'cmd1',
+        command: 'cat src/a.ts && ls src',
+        cwd: '/repo',
+        processId: null,
+        source: 'agent',
+        status: 'completed',
+        commandActions: [
+          { type: 'read', command: 'cat src/a.ts', name: 'a.ts', path: '/repo/src/a.ts' },
+          { type: 'listFiles', command: 'ls src', path: '/repo/src' },
+          { type: 'search', command: 'rg foo src', query: 'foo', path: '/repo/src' },
+          { type: 'search', command: 'rg bar', query: 'bar', path: null },
+          { type: 'unknown', command: 'echo hi' },
+        ],
+        aggregatedOutput: 'ok',
+        exitCode: 0,
+        durationMs: 12,
+      },
+      '/repo',
+    );
+    expect(cmd?.summary.detail).toEqual({
+      kind: 'read',
+      files: [
+        { path: 'src/a.ts', op: 'read' },
+        { path: 'src', op: 'list' },
+        { path: 'src', op: 'search' },
+      ],
+    });
+  });
+});

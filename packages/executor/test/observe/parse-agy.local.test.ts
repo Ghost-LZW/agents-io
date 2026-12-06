@@ -349,4 +349,52 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     const winUsage = withWindow.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
     expect(winUsage.context).toMatchObject({ used: 10600, limit: 1048576 });
   });
+
+  it('extracts file/read item.detail and diff.updated from untruncated args or unified diff output, omitting counts when truncated #SI-4', () => {
+    const p = new AgyTranscriptParser({ fileKey: 'agfiles1', cwd: '/home/dev/repo', now: () => 1000 });
+    const evs = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nEdit files\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'write_file', args: { Path: '"/home/dev/repo/src/new.ts"', Content: '"a\\nb\\nc\\n"' } },
+          { name: 'edit_file', args: { Path: '"/home/dev/repo/src/app.ts"', Target: '"old1\\nold2"', Replacement: '"old1\\nnew2\\nnew3"' } },
+          { name: 'edit_file', args: { Path: '"/home/dev/repo/src/clipped.ts"', Target: '"foo<truncated 500 bytes>', Replacement: '"bar"' } },
+          { name: 'read_file', args: { Path: '"/home/dev/repo/src/app.ts"' } },
+          { name: 'grep_search', args: { Query: '"secret_pattern"' } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created file.' },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Edited file.' },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: '--- a/src/clipped.ts\n+++ b/src/clipped.ts\n@@ -1 +1 @@\n-foo\n+bar\n<truncated 120 bytes>' },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'file contents' },
+      { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'no matches' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All done.' },
+    ].flatMap((l) => p.line(l));
+
+    const completed = evs.filter((e) => e.body.t === 'item.completed' && e.body.item.type !== 'user_message');
+    const byId = (id: string) => completed.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === id)?.body as { item: { detail?: unknown } };
+    expect(byId('ag:agfiles1:s1:t0').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/new.ts', op: 'create', added: 3, removed: 0 }] });
+    expect(byId('ag:agfiles1:s1:t1').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/app.ts', op: 'edit', added: 2, removed: 1 }] });
+    // Truncated args AND truncated unified diff output must NOT invent line counts.
+    expect(byId('ag:agfiles1:s1:t2').item.detail).toEqual({ kind: 'file', files: [{ path: 'src/clipped.ts', op: 'edit' }] });
+    expect(byId('ag:agfiles1:s1:t3').item.detail).toEqual({ kind: 'read', files: [{ path: 'src/app.ts', op: 'read' }] });
+    // Pattern-only grep_search without SearchPath omits detail (never treats regex as filename).
+    expect(byId('ag:agfiles1:s1:t4').item.detail).toBeUndefined();
+
+    const diffs = evs.filter((e) => e.body.t === 'diff.updated').map((e) => e.body);
+    expect(diffs).toEqual([
+      { t: 'diff.updated', files: [{ path: 'src/new.ts', added: 3, removed: 0 }] },
+      {
+        t: 'diff.updated',
+        files: [
+          { path: 'src/new.ts', added: 3, removed: 0 },
+          { path: 'src/app.ts', added: 2, removed: 1 },
+        ],
+      },
+    ]);
+  });
 });

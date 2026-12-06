@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionFilesAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "files",
+    "outside",
+    "truncated"
+  ],
+  "properties": {
+    "files": {
+      "maxItems": 500,
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "path",
+          "lastAt"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "changed": {
+            "type": "object",
+            "required": [
+              "added",
+              "removed"
+            ],
+            "properties": {
+              "added": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            }
+          },
+          "read": {
+            "const": true,
+            "type": "boolean"
+          },
+          "lastAt": {
+            "type": "number"
+          },
+          "lastItemId": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "outside": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

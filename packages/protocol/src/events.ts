@@ -20,6 +20,71 @@ export const ItemMedia = Type.Object({
 });
 export type ItemMedia = Static<typeof ItemMedia>;
 
+export const ItemFileOp = Type.Union([
+  Type.Literal('create'),
+  Type.Literal('edit'),
+  Type.Literal('delete'),
+  Type.Literal('move'),
+]);
+export type ItemFileOp = Static<typeof ItemFileOp>;
+
+export const ItemReadOp = Type.Union([
+  Type.Literal('read'),
+  Type.Literal('list'),
+  Type.Literal('search'),
+]);
+export type ItemReadOp = Static<typeof ItemReadOp>;
+
+/**
+ * One changed file entry inside `ItemDetail` (`kind: 'file'`). `path` and `to` are present at `full`
+ * tier (and in the durable log), and stripped by `project()` at `card` tier (INVARIANTS SI-4).
+ */
+export const ItemFileChange = Type.Object({
+  path: Type.Optional(Type.String({ maxLength: 1024 })),
+  op: ItemFileOp,
+  to: Type.Optional(Type.String({ maxLength: 1024 })),
+  added: Type.Optional(Type.Integer({ minimum: 0 })),
+  removed: Type.Optional(Type.Integer({ minimum: 0 })),
+});
+export type ItemFileChange = Static<typeof ItemFileChange>;
+
+/**
+ * One read/list/search entry inside `ItemDetail` (`kind: 'read'`). `path` is present at `full` tier
+ * (and in the durable log), and stripped by `project()` at `card` tier (INVARIANTS SI-4).
+ */
+export const ItemFileRead = Type.Object({
+  path: Type.Optional(Type.String({ maxLength: 1024 })),
+  op: ItemReadOp,
+});
+export type ItemFileRead = Static<typeof ItemFileRead>;
+
+/**
+ * Typed structured detail on `ItemSummary` (docs/design/session-info §4.2, INVARIANTS SI-4).
+ * Additional kinds (`subagent`, `command`, …) and fields are additive (`additionalProperties: true`).
+ */
+export const ItemDetail = Type.Union(
+  [
+    Type.Object(
+      {
+        kind: Type.Literal('file'),
+        files: Type.Array(ItemFileChange, { maxItems: 100 }),
+        cut: Type.Optional(Type.Literal(true)),
+      },
+      { additionalProperties: true },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal('read'),
+        files: Type.Array(ItemFileRead, { maxItems: 100 }),
+        cut: Type.Optional(Type.Literal(true)),
+      },
+      { additionalProperties: true },
+    ),
+  ],
+  { additionalProperties: true },
+);
+export type ItemDetail = Static<typeof ItemDetail>;
+
 export const ItemSummary = Type.Object({
   itemId: Type.String(),
   type: Type.Union([
@@ -59,6 +124,12 @@ export const ItemSummary = Type.Object({
    * (feature `item.tool`), so the events of other hosts read as before.
    */
   tool: Type.Optional(Type.Object({ server: Type.String(), name: Type.String() })),
+  /**
+   * Structured item detail (docs/design/session-info §4.2, INVARIANTS SI-4): file changes (`kind: 'file'`)
+   * and reads (`kind: 'read'`). At `card` tier `project()` strips every path and text field, keeping
+   * only kinds, operations, and numeric counts.
+   */
+  detail: Type.Optional(ItemDetail),
 });
 export type ItemSummary = Static<typeof ItemSummary>;
 
@@ -235,7 +306,7 @@ export const Body = Type.Union([
    * ACP: the files of one tool call (`itemId`).
    */
   T('diff.updated', {
-    files: Type.Array(Type.Object({ path: Type.String(), added: Type.Number(), removed: Type.Number() })),
+    files: Type.Array(Type.Object({ path: Type.String(), added: Type.Integer({ minimum: 0 }), removed: Type.Integer({ minimum: 0 }) })),
   }),
   /** The harness's own session/thread id became known (persist it for resume). */
   /**

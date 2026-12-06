@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 import { LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -170,6 +170,9 @@ local ends (as the local principal)
                                                                         changes since start, counts, git branch); --json: SessionInfoAnswer;
                                                                         65 not_found, machine_unknown, invalid_frame; 69 older daemon;
                                                                         75 machine away; 77 not allowed)
+  aio files     <session key> [--json]                                 (files changed (+added −removed) and read in a session, newest first,
+                                                                        paths relative to cwd else ~/…; --json: SessionFilesAnswer;
+                                                                        65 not_found; 69 older daemon; 77 not allowed)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
@@ -288,6 +291,7 @@ const EXAMPLES: Record<string, string[]> = {
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
+  files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
@@ -1462,6 +1466,80 @@ async function infoCmd(a: CliArgs): Promise<number> {
       if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
       if (e.code === 'machine_away' || e.code === 'away') return 75;
       if (e.code === 'not_found' || e.code === 'machine_unknown') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/** The daemon has feature `session.files`; else says so (`aio files`: upgrade it) and false. */
+async function filesSupported(client: LocalClient): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.files')) return true;
+  console.error('aio files: this daemon is older: it has no session.files (upgrade it)');
+  return false;
+}
+
+const TERMINAL_UNSAFE = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function escapeTerminalPath(s: string): string {
+  return s.replace(TERMINAL_UNSAFE, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code === 0x0a) return '\\n';
+    if (code === 0x0d) return '\\r';
+    if (code === 0x09) return '\\t';
+    return code <= 0xff ? `\\x${code.toString(16).padStart(2, '0')}` : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
+}
+
+/** Human-readable lines for `aio files` (feature `session.files`, SI-4). */
+export function formatFilesLines(r: SessionFilesAnswer): string[] {
+  if (r.files.length === 0 && r.outside === 0) return ['(no files)'];
+  const rows = r.files.map((f) => {
+    const stat = f.changed
+      ? `+${f.changed.added} −${f.changed.removed}${f.read ? ' (read)' : ''}`
+      : f.read
+        ? 'read'
+        : '';
+    return { stat, path: escapeTerminalPath(f.path) };
+  });
+  const width = rows.reduce((m, row) => Math.max(m, row.stat.length), 0);
+  const lines = rows.map((row) => `${row.stat.padEnd(width)}  ${row.path}`);
+  const notes: string[] = [];
+  if (r.outside > 0) notes.push(`${r.outside} outside cwd/home`);
+  if (r.truncated) notes.push(`truncated at ${r.files.length} files`);
+  if (notes.length) lines.push(`(${notes.join('; ')})`);
+  return lines;
+}
+
+/**
+ * `aio files <session key> [--json]` (feature `session.files`, SI-4).
+ * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
+ */
+async function filesCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length !== 1 || !a.rest[0]?.trim()) throw new ConfigError('usage: aio files <session key> [--json]');
+  const sessionKey = a.rest[0]!;
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.sessionFiles(sessionKey);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatFilesLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await filesSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      if (e.code === 'not_found') return 65;
       return 1;
     }
   } finally {
@@ -3510,7 +3588,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

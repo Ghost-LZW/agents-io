@@ -90,6 +90,78 @@ const HARNESS_BODIES = new Set([
   'session.compacted',
 ]);
 
+const FILE_OPS = new Set(['create', 'edit', 'delete', 'move']);
+const READ_OPS = new Set(['read', 'list', 'search']);
+const DETAIL_MAX_FILES = 100;
+const DIFF_MAX_FILES = 500;
+const PATH_MAX_CHARS = 1024;
+const MAX_LINE_DELTA = 10_000_000;
+
+function clipPath(s: string): string {
+  return s.length > PATH_MAX_CHARS ? s.slice(0, PATH_MAX_CHARS) : s;
+}
+
+function nonNegInt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(MAX_LINE_DELTA, Math.floor(v)) : undefined;
+}
+
+function sanitizeItemDetail(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const d = raw as Record<string, unknown>;
+  if (d.kind === 'file' && Array.isArray(d.files)) {
+    const files: Record<string, unknown>[] = [];
+    for (const entry of d.files) {
+      if (files.length >= DETAIL_MAX_FILES) break;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const f = entry as Record<string, unknown>;
+      if (typeof f.path !== 'string' || !f.path || typeof f.op !== 'string' || !FILE_OPS.has(f.op)) continue;
+      const added = nonNegInt(f.added);
+      const removed = nonNegInt(f.removed);
+      const to = typeof f.to === 'string' && f.to ? clipPath(f.to) : undefined;
+      files.push({
+        path: clipPath(f.path),
+        op: f.op,
+        ...(to !== undefined ? { to } : {}),
+        ...(added !== undefined ? { added } : {}),
+        ...(removed !== undefined ? { removed } : {}),
+      });
+    }
+    if (!files.length) return undefined;
+    const cut = d.cut === true || d.files.length > DETAIL_MAX_FILES;
+    return { kind: 'file', files, ...(cut ? { cut: true } : {}) };
+  }
+  if (d.kind === 'read' && Array.isArray(d.files)) {
+    const files: Record<string, unknown>[] = [];
+    for (const entry of d.files) {
+      if (files.length >= DETAIL_MAX_FILES) break;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const f = entry as Record<string, unknown>;
+      if (typeof f.path !== 'string' || !f.path || typeof f.op !== 'string' || !READ_OPS.has(f.op)) continue;
+      files.push({ path: clipPath(f.path), op: f.op });
+    }
+    if (!files.length) return undefined;
+    const cut = d.cut === true || d.files.length > DETAIL_MAX_FILES;
+    return { kind: 'read', files, ...(cut ? { cut: true } : {}) };
+  }
+  return undefined;
+}
+
+function sanitizeDiffFiles(raw: unknown): Array<{ path: string; added: number; removed: number }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ path: string; added: number; removed: number }> = [];
+  for (const entry of raw) {
+    if (out.length >= DIFF_MAX_FILES) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const f = entry as Record<string, unknown>;
+    if (typeof f.path !== 'string' || !f.path) continue;
+    const added = nonNegInt(f.added);
+    const removed = nonNegInt(f.removed);
+    if (added === undefined || removed === undefined) continue;
+    out.push({ path: clipPath(f.path), added, removed });
+  }
+  return out;
+}
+
 /** Notice codes only the host writes about executors (and, observe-only §2.5, about an observed session's end); an executor's are rewritten to `other` (§6.7). */
 const RESERVED_NOTICE = /^(continuity|session_ended|executor_away|machine_.*)$/;
 
@@ -168,6 +240,24 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       // The hook point before a close (session-placement §5.7): the machine as this host names it, beside the executor's instance and native id (names only).
       const t = b.transcript !== null && typeof b.transcript === 'object' && !Array.isArray(b.transcript) ? (b.transcript as Record<string, unknown>) : {};
       b.transcript = { ...(typeof t.instance === 'string' ? { instance: t.instance } : {}), ...(typeof t.nativeId === 'string' ? { nativeId: t.nativeId } : {}), machine: ctx.machineName };
+      break;
+    }
+    case 'item.started':
+    case 'item.completed': {
+      if (b.item && typeof b.item === 'object' && !Array.isArray(b.item)) {
+        const item = b.item as Record<string, unknown>;
+        if ('detail' in item) {
+          const clean = sanitizeItemDetail(item.detail);
+          if (clean) item.detail = clean;
+          else delete item.detail;
+        }
+      }
+      break;
+    }
+    case 'diff.updated': {
+      const files = sanitizeDiffFiles(b.files);
+      if (!files) return { effects };
+      b.files = files;
       break;
     }
   }

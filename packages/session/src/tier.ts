@@ -1,4 +1,4 @@
-import type { BodyType, Level, SessionEvent, Tier } from '@agents-io/protocol';
+import type { BodyType, ItemDetail, Level, SessionEvent, Tier } from '@agents-io/protocol';
 import type { Visibility } from './log.js';
 
 export interface TierFilter {
@@ -86,14 +86,50 @@ export function passes(e: SessionEvent, tier: Tier, filter: TierFilter = {}, vis
   }
 }
 
-/** Strip what a tier does not render: `native` outside `full`, item details on card. */
+/**
+ * Strip all text and paths from `ItemSummary.detail` at non-`full` tiers (INVARIANTS SI-4):
+ * drops `path`, `to`, `prompt`, `report`, `description`, `command`, `cwd`; keeps `kind`, `op`,
+ * `added`, `removed`, `cut`, and structured non-text metadata.
+ */
+function stripDetail(detail: ItemDetail): ItemDetail {
+  if (detail.kind === 'file') {
+    return {
+      kind: 'file',
+      files: detail.files.map((f) => ({
+        op: f.op,
+        ...(f.added !== undefined ? { added: f.added } : {}),
+        ...(f.removed !== undefined ? { removed: f.removed } : {}),
+      })),
+      ...(detail.cut ? { cut: true as const } : {}),
+    };
+  }
+  if (detail.kind === 'read') {
+    return {
+      kind: 'read',
+      files: detail.files.map((f) => ({ op: f.op })),
+      ...(detail.cut ? { cut: true as const } : {}),
+    };
+  }
+  // Forward-compatible defensive strip for additive detail kinds (subagent, command, …).
+  const out: Record<string, unknown> = {};
+  const STRIP_KEYS = new Set(['prompt', 'report', 'description', 'command', 'cwd', 'path', 'to']);
+  for (const [k, v] of Object.entries(detail as Record<string, unknown>)) {
+    if (!STRIP_KEYS.has(k)) out[k] = v;
+  }
+  return out as ItemDetail;
+}
+
+/** Strip what a tier does not render: `native` outside `full`, item text/paths on card (SI-4). */
 export function project(e: SessionEvent, tier: Tier): SessionEvent {
   if (tier === 'full') return e;
   const { native: _native, ...rest } = e;
   const b = rest.body;
-  if ((b.t === 'item.started' || b.t === 'item.completed') && (b.item.inputSummary !== undefined || b.item.result !== undefined)) {
-    const { inputSummary: _i, result: _r, ...item } = b.item;
-    return { ...rest, body: { ...b, item } };
+  if (
+    (b.t === 'item.started' || b.t === 'item.completed') &&
+    (b.item.inputSummary !== undefined || b.item.result !== undefined || b.item.detail !== undefined)
+  ) {
+    const { inputSummary: _i, result: _r, detail, ...item } = b.item;
+    return { ...rest, body: { ...b, item: { ...item, ...(detail !== undefined ? { detail: stripDetail(detail) } : {}) } } };
   }
   return rest;
 }

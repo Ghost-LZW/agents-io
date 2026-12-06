@@ -1,5 +1,5 @@
 import { isAbsolute, relative } from 'node:path';
-import type { BodyOf, ItemSummary } from '@agents-io/protocol';
+import type { BodyOf, ItemDetail, ItemSummary } from '@agents-io/protocol';
 
 type ItemType = ItemSummary['type'];
 
@@ -210,10 +210,163 @@ export function resultText(content: unknown): string {
 export function displayPath(path: string, cwd?: string): string {
   if (!cwd || !isAbsolute(path)) return path;
   const r = relative(cwd, path);
-  return r && !r.startsWith('..') && !isAbsolute(r) ? r : path;
+  return r && r !== '..' && !r.startsWith('../') && !isAbsolute(r) ? r : path;
 }
 
 const lineCount = (s: string) => (s ? s.replace(/\n$/, '').split('\n').length : 0);
+
+const PATH_MAX = 1024;
+const clipPath = (p: string) => (p.length > PATH_MAX ? p.slice(0, PATH_MAX) : p);
+
+/**
+ * Count added and removed lines between `oldText` and `newText`, stripping shared prefix/suffix
+ * lines first so unchanged context lines are not double-counted.
+ */
+export function countLineDiff(oldText: string, newText: string): { added: number; removed: number } {
+  if (oldText === newText) return { added: 0, removed: 0 };
+  const a = oldText ? oldText.replace(/\n$/, '').split('\n') : [];
+  const b = newText ? newText.replace(/\n$/, '').split('\n') : [];
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+  const remA = a.slice(start, endA + 1);
+  const remB = b.slice(start, endB + 1);
+  if (!remA.length || !remB.length) return { added: remB.length, removed: remA.length };
+  // Use exact LCS for moderate hunks; multiset fallback for very large blocks.
+  if (remA.length * remB.length <= 250_000) {
+    const n = remB.length;
+    let prev = new Uint32Array(n + 1);
+    let curr = new Uint32Array(n + 1);
+    for (let i = 1; i <= remA.length; i++) {
+      for (let j = 1; j <= n; j++) {
+        curr[j] = remA[i - 1] === remB[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+      curr.fill(0);
+    }
+    const lcs = prev[n]!;
+    return { added: remB.length - lcs, removed: remA.length - lcs };
+  }
+  const count = (xs: string[]) => xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>());
+  const ca = count(remA);
+  const cb = count(remB);
+  let added = 0;
+  let removed = 0;
+  for (const [l, k] of cb) added += Math.max(0, k - (ca.get(l) ?? 0));
+  for (const [l, k] of ca) removed += Math.max(0, k - (cb.get(l) ?? 0));
+  return { added, removed };
+}
+
+/**
+ * File-change path, op, and +/- counts for Claude Code file tools (`Edit`, `Write`, `MultiEdit`,
+ * `NotebookEdit`): prefers `tool_use_result` (`structuredPatch` / `type: 'create'`), falling back
+ * to `old_string`/`new_string`, `edits[]`, `content`, or `new_source` from the tool input.
+ */
+export function fileChangeCounts(
+  tool: string,
+  input: unknown,
+  structured: unknown,
+): { path: string; op: 'create' | 'edit'; added?: number; removed?: number } | undefined {
+  if (!FILE_TOOLS.has(tool)) return undefined;
+  const c = fileChange(input, structured);
+  if (c) return { path: c.path, op: c.created ? 'create' : 'edit', added: c.added, removed: c.removed };
+  const i = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+  const r = structured && typeof structured === 'object' ? (structured as Record<string, unknown>) : undefined;
+  const path = str(r?.filePath) ?? str(i?.file_path) ?? str(i?.notebook_path);
+  if (!path) return undefined;
+  if (tool === 'Write') {
+    // Only emit Write line counts when `fileChange` confirmed creation or a structured patch above;
+    // without `tool_use_result`, Write may overwrite an existing file of unknown line count.
+    const op: 'create' | 'edit' = r?.type === 'create' ? 'create' : 'edit';
+    return { path, op };
+  }
+  if (tool === 'Edit') {
+    if (typeof i?.old_string === 'string' && typeof i?.new_string === 'string') {
+      const { added, removed } = countLineDiff(i.old_string, i.new_string);
+      return { path, op: 'edit', added, removed };
+    }
+    return { path, op: 'edit' };
+  }
+  if (tool === 'MultiEdit') {
+    if (Array.isArray(i?.edits)) {
+      let added = 0;
+      let removed = 0;
+      let any = false;
+      for (const e of i.edits as Array<Record<string, unknown>>) {
+        if (typeof e?.old_string === 'string' && typeof e?.new_string === 'string') {
+          const d = countLineDiff(e.old_string, e.new_string);
+          added += d.added;
+          removed += d.removed;
+          any = true;
+        }
+      }
+      if (any) return { path, op: 'edit', added, removed };
+    }
+    return { path, op: 'edit' };
+  }
+  if (tool === 'NotebookEdit') {
+    const mode = str(i?.edit_mode) ?? 'replace';
+    const src = typeof i?.new_source === 'string' ? i.new_source : undefined;
+    if (mode === 'insert' && src !== undefined) return { path, op: 'edit', added: lineCount(src), removed: 0 };
+    if (mode === 'replace' && src !== undefined) return { path, op: 'edit', added: lineCount(src) };
+    return { path, op: 'edit' };
+  }
+  return { path, op: 'edit' };
+}
+
+/**
+ * Structured `ItemDetail` (`file` or `read`) for a Claude Code tool call (docs/design/session-info
+ * §4.2, §5.1). Pass `includeCounts: false` on `item.started` or failed completions.
+ */
+export function itemDetail(
+  tool: string,
+  input: unknown,
+  structured: unknown,
+  cwd?: string,
+  includeCounts = true,
+): ItemDetail | undefined {
+  if (FILE_TOOLS.has(tool)) {
+    const c = fileChangeCounts(tool, input, includeCounts ? structured : undefined);
+    if (!c) return undefined;
+    return {
+      kind: 'file',
+      files: [
+        {
+          path: clipPath(displayPath(c.path, cwd)),
+          op: c.op,
+          ...(includeCounts && c.added !== undefined ? { added: c.added } : {}),
+          ...(includeCounts && c.removed !== undefined ? { removed: c.removed } : {}),
+        },
+      ],
+    };
+  }
+  if (READ_TOOLS.has(tool)) {
+    const i = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
+    if (!i) return undefined;
+    if (tool === 'Read' || tool === 'NotebookRead') {
+      const p = str(i.file_path) ?? str(i.notebook_path) ?? str(i.path);
+      if (!p) return undefined;
+      return { kind: 'read', files: [{ path: clipPath(displayPath(p, cwd)), op: 'read' }] };
+    }
+    if (tool === 'LS') {
+      const p = str(i.path);
+      if (!p) return undefined;
+      return { kind: 'read', files: [{ path: clipPath(displayPath(p, cwd)), op: 'list' }] };
+    }
+    // Glob / Grep: only emit a read entry when an actual path/directory was given (never treat a regex/glob pattern as a filename).
+    const p = str(i.path);
+    if (!p) return undefined;
+    return { kind: 'read', files: [{ path: clipPath(displayPath(p, cwd)), op: 'search' }] };
+  }
+  return undefined;
+}
 
 /**
  * A file change's path and +/- line counts, from Claude Code's `tool_use_result` (`type: "create"`
