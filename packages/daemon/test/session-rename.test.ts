@@ -20,7 +20,7 @@ import { cleanups, daemon, tmp, until, type World } from './helpers.js';
  */
 
 const OWNER: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'test', adapter: 'test' };
-const DISPLAY: Origin = { kind: 'human', principal: { id: 'external:display', labels: ['external'] }, evidence: 'device_only', via: 'display', adapter: 'display' };
+const DISPLAY: Origin = { kind: 'peer', principal: { id: 'external:display', labels: ['external'] }, evidence: 'shared_secret', via: 'display', adapter: 'display' };
 const alice = { channelUserId: 'alice', evidence: 'platform_signed' as const };
 const bob = { channelUserId: 'bob', evidence: 'platform_signed' as const };
 const dm = { conversation: { id: 'c-alice', kind: 'dm' as const } };
@@ -297,8 +297,9 @@ describe('session.rename', () => {
       detail: { reason: 'not_holder' },
     });
 
-    // Owner and host connections may rename any session.
-    expect(await k().sessions.rename('display:x', 'Owner renamed', OWNER)).toMatchObject({ ok: true, value: { title: 'Owner renamed', titleSource: 'explicit' } });
+    // Owner and host connections may rename any session; an external module without ownerBy cannot spoof an owner origin (ID-10).
+    await expect(k().sessions.rename('display:x', 'Spoofed', OWNER)).rejects.toThrow(/refused origin/);
+    expect(await c.renameSession('display:x', 'Owner renamed')).toMatchObject({ title: 'Owner renamed', titleSource: 'explicit' });
     const h = await w.host({ name: 'board' });
     expect(await h.exchange({ type: 'session.rename', sessionKey: 'mine', title: 'Host renamed' })).toMatchObject({
       ok: true,

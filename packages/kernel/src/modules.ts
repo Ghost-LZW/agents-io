@@ -628,14 +628,14 @@ export class ModuleHost {
    * context). What one returns is checked against its manifest; a `setup` that throws or returns
    * something wrong fails the start (a config error naming the module).
    */
-  async setup(kernel: (id: string, ownerBy?: readonly OwnerByRule[]) => KernelContext): Promise<void> {
+  async setup(kernel: (id: string, ownerBy?: readonly OwnerByRule[], builtin?: boolean) => KernelContext): Promise<void> {
     if (this.setUp) throw new Error('modules are set up once');
     this.setUp = true;
     for (const m of this.all) {
       if (!m.enabled) continue;
       const id = m.r.manifest.id;
       let instance: ModuleInstance;
-      const ctx = kernel(id, m.ownerBy);
+      const ctx = kernel(id, m.ownerBy, m.r.origin === 'builtin');
       m.kernel = ctx;
       try {
         instance = await m.r.manifest.setup(ctx, m.config);
@@ -1204,7 +1204,7 @@ function frozenPolicy(p: Policy): Policy {
 }
 
 /** One module's `KernelContext` over the gateway's backend: its log prefix, its records namespace, its own extra identities. */
-export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly OwnerByRule[]): KernelContext {
+export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly OwnerByRule[], builtin = false): KernelContext {
   const live = (): KernelBackend => {
     if (!k.ready()) throw new Error(`module ${id}: the kernel is not ready during setup (only id and log are)`);
     return k;
@@ -1289,19 +1289,31 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         const o = isObject(opts) ? opts : {};
         return live().archiveSession(text(sessionKey, 'sessions.archive: sessionKey'), archived, origin, { ...(typeof o.close === 'boolean' ? { close: o.close } : {}), ...(o.force === true ? { force: true } : {}) });
       },
-      rename: (sessionKey, title, origin, opts) => {
+      rename: async (sessionKey, title, origin, opts) => {
         if (title !== null && typeof title !== 'string') throw new Error(`module ${id}: sessions.rename takes (sessionKey, title: string | null, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.rename takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.rename refused origin (${refused})`);
+        }
         const o = isObject(opts) ? opts : {};
         return live().renameSession(text(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
       },
-      info: (q, origin) => {
+      info: async (q, origin) => {
         if (!isObject(q)) throw new Error(`module ${id}: sessions.info takes ({ sessionKey } | { machine, kind, nativeId }, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.info takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.info refused origin (${refused})`);
+        }
         return live().sessionInfoQuery(q as SessionInfoQuery, origin);
       },
-      files: (sessionKey, origin) => {
+      files: async (sessionKey, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.files takes (sessionKey, origin)`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.files refused origin (${refused})`);
+        }
         return live().sessionFiles(text(sessionKey, 'sessions.files: sessionKey'), origin);
       },
       close: (sessionKey, opts, origin) => {

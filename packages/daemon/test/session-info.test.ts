@@ -166,7 +166,7 @@ describe('session.info, LaunchRecord and session.started (#SI-3, #SI-6)', () => 
         return {};
       },
     };
-    const registry = new ModuleRegistry([...builtinModules.modules.map((m) => m.manifest), probeMod]);
+    const registry = new ModuleRegistry([...builtinModules.modules, { manifest: probeMod, origin: 'builtin' as const }]);
     const w = await startDaemon({
       harness: h,
       moduleRegistry: registry,
