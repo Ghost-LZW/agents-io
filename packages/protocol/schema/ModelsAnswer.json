@@ -73,6 +73,10 @@
           "description": {
             "type": "string"
           },
+          "contextWindow": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "ready": {
             "type": "boolean"
           },

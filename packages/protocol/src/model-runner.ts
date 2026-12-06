@@ -44,6 +44,8 @@ export interface ModelResolution {
   model?: string;
   effort?: string;
   profile?: string;
+  /** Feature `session.context.limit` (SI-8): context window size in tokens reported by the resolver or its catalog list. */
+  contextWindow?: number;
   warn: string[];
   /** What may leave the machine (PL-2): names, display fields, env keys. */
   view: Record<string, unknown>;
@@ -271,6 +273,12 @@ export class CommandModelSource {
     return this.list(undefined, LIST_FRESH_MS);
   }
 
+  /** Last successful process-env catalog list in memory (non-blocking, for sync readers like `sessions`). */
+  cachedList(): readonly CatalogEntry[] | undefined {
+    const last = this.listed.get('');
+    return last?.result.ok ? last.result.value : undefined;
+  }
+
   /** The entry of `name` in the list (in `inst`'s environment), or why there is none (`model_unknown`, or the list's failure). */
   async entry(name: string, inst?: ModelSourceInstance, timeoutMs?: number): Promise<ModelSourceResult<CatalogEntry>> {
     if (!this.section()) return this.unknown(name, []);
@@ -313,6 +321,7 @@ export class CommandModelSource {
       return unavailable(`${inst.name} on ${here} bypasses permissions by model id (bypassModels), which a resolved model's settings could send to another endpoint`, { model: name, reason: 'bypass_models' });
     const model = mapped.value.model ?? r.value.model;
     const effort = mapped.value.effort ?? r.value.effort;
+    const contextWindow = r.value.contextWindow ?? e.value.contextWindow;
     return {
       ok: true,
       value: {
@@ -323,8 +332,13 @@ export class CommandModelSource {
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
         ...(r.value.profile !== undefined ? { profile: r.value.profile } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
         warn: [...(r.value.warn ?? [])],
-        view: resolvedView(name, r.value, { ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) }),
+        view: resolvedView(name, r.value, {
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        }),
       },
     };
   }

@@ -332,8 +332,9 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     expect(usageEv.usage.input_tokens).toBe(2200);
     expect(usageEv.context).toMatchObject({ used: 6800 });
     expect(usageEv.context).not.toHaveProperty('limit');
+    expect(usageEv.context).not.toHaveProperty('limitSource');
 
-    // When a step or its usage explicitly reports context_window / model_context_window and cache aliases, limit is populated.
+    // When a step or its usage explicitly reports context_window / model_context_window and cache aliases, limit + limitSource: 'harness' are populated.
     const withWindow = parseLines([
       { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck window\n</USER_REQUEST>' },
       {
@@ -346,8 +347,26 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
         content: 'Done.',
       },
     ]);
-    const winUsage = withWindow.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
-    expect(winUsage.context).toMatchObject({ used: 10600, limit: 1048576 });
+    const winUsage = withWindow.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number; limitSource?: string } };
+    expect(winUsage.context).toMatchObject({ used: 10600, limit: 1048576, limitSource: 'harness' });
+
+    // Explicit bracketed model-id marker (e.g. `[1m]`) populates limit with limitSource: 'model'.
+    const withMarker = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck marker\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'agy-model-beta[1m]',
+        input_tokens: 3000,
+        cache_read_tokens: 7000,
+        output_tokens: 120,
+        content: 'Done.',
+      },
+    ]);
+    const markerUsage = withMarker.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number; limitSource?: string } };
+    expect(markerUsage.context).toMatchObject({ used: 10000, limit: 1_000_000, limitSource: 'model' });
   });
 
   it('extracts file/read item.detail and diff.updated from untruncated args or unified diff output, omitting counts when truncated #SI-4', () => {

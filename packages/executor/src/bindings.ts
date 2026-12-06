@@ -394,6 +394,7 @@ export class HostRuntime {
             ...(e.profile !== undefined ? { profile: e.profile } : {}),
             ...(e.model !== undefined ? { model: e.model } : {}),
             ...(e.effort !== undefined ? { effort: e.effort } : {}),
+            ...(e.contextWindow !== undefined ? { contextWindow: e.contextWindow } : {}),
           })),
         };
       },

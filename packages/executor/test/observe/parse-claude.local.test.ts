@@ -409,8 +409,8 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       },
       { type: 'system', subtype: 'turn_duration', durationMs: 200, uuid: 's1m' },
     ].flatMap((l) => p1m.line(l));
-    const u1m = ev1m.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
-    expect(u1m.context).toEqual({ used: 10000, limit: 1000000, updatedAt: 1764830000000 });
+    const u1m = ev1m.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number; limitSource?: string } };
+    expect(u1m.context).toEqual({ used: 10000, limit: 1000000, limitSource: 'model', updatedAt: 1764830000000 });
 
     // A later unmarked model call must NOT inherit an earlier [1m] limit.
     const pSwitch = new ClaudeTranscriptParser({ fileKey: 'fksw', cwd: '/home/dev/src/app', now: () => 1764830000000 });

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ContextUsage, SessionInfo, SessionInfoAnswer, SessionResolvedState, errors, type ContextUsage as ContextUsageType } from '@agents-io/protocol';
+import { ContextUsage, SessionInfo, SessionInfoAnswer, SessionResolvedState, errors, parseModelContextWindow, type ContextUsage as ContextUsageType } from '@agents-io/protocol';
 import { FEATURES, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor } from '@agents-io/kernel';
 import type { FakeTurnScript } from '@agents-io/testkit';
 import { formatInfoLines } from '../src/cli.js';
@@ -23,8 +23,10 @@ describe('context fullness (feature session.context)', () => {
     const c = await w.client();
 
     expect(FEATURES).toContain('session.context');
+    expect(FEATURES).toContain('session.context.limit');
     expect(FEATURES).toContain('session.state');
     expect(await c.features()).toContain('session.context');
+    expect(await c.features()).toContain('session.context.limit');
     expect(await c.features()).toContain('session.state');
 
     await c.input('s:ctx', 'first');
@@ -32,14 +34,14 @@ describe('context fullness (feature session.context)', () => {
 
     const s1 = w.gw.sessions().find((x) => x.sessionKey === 's:ctx')!;
     expect(errors(SessionInfo, s1)).toEqual([]);
-    expect(s1.context).toEqual({ used: 42300, limit: 200000, updatedAt: 1764830000000 });
+    expect(s1.context).toEqual({ used: 42300, limit: 200000, limitSource: 'harness', updatedAt: 1764830000000 });
     expect(errors(ContextUsage, s1.context)).toEqual([]);
     expect(s1.resolvedState).toMatchObject({ phase: 'idle' });
     expect(errors(SessionResolvedState, s1.resolvedState)).toEqual([]);
 
     const info1 = await c.sessionInfo({ sessionKey: 's:ctx' });
     expect(errors(SessionInfoAnswer, info1)).toEqual([]);
-    expect(info1.context).toEqual({ used: 42300, limit: 200000, updatedAt: 1764830000000 });
+    expect(info1.context).toEqual({ used: 42300, limit: 200000, limitSource: 'harness', updatedAt: 1764830000000 });
     expect(info1.counts).toMatchObject({ compactions: 1, outputTokens: 350 });
     expect(info1.resolvedState).toMatchObject({ phase: 'idle' });
     expect(formatInfoLines(info1)).toContain('context    42.3k / 200k (21%)');
@@ -58,7 +60,10 @@ describe('context fullness (feature session.context)', () => {
     const s2 = w.gw.sessions().find((x) => x.sessionKey === 's:ctx')!;
     expect(s2.context).toEqual({ used: 18500, updatedAt: 1764830060000 });
     expect(s2.context).not.toHaveProperty('limit');
+    expect(s2.context).not.toHaveProperty('limitSource');
     expect(formatContextUsage(s2.context!)).toBe('18.5k tokens');
+    expect(formatContextUsage({ used: 42300, limit: 200000, limitSource: 'model' })).toBe('42.3k / 200k (21%, model)');
+    expect(formatContextUsage({ used: 42300, limit: 200000, limitSource: 'config' })).toBe('42.3k / 200k (21%, config)');
 
     // Survives daemon restart on the same database.
     await w.stop();
@@ -119,5 +124,221 @@ describe('context fullness (feature session.context)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('resolves secondary context.limit with honest limitSource (harness > model > config > omitted) and never guesses from used #SI-8', async () => {
+    // 1. Explicit model-id window marker parsing (syntax only, never a model-name lookup table)
+    expect(parseModelContextWindow('synthetic-model[1m]')).toBe(1_000_000);
+    expect(parseModelContextWindow('synthetic-model[200k]')).toBe(200_000);
+    expect(parseModelContextWindow('synthetic-model[1.5M]')).toBe(1_500_000);
+    expect(parseModelContextWindow('synthetic-model')).toBeUndefined();
+    expect(parseModelContextWindow('synthetic-1m-model')).toBeUndefined();
+
+    // 2. Model resolver catalog (`models.list` returning `contextWindow`) + operator `contextWindows` config + `harnesses.<name>.contextWindow`
+    const dir = mkdtempSync(join(tmpdir(), 'aio-ctx-resolver-'));
+    const listScript = join(dir, 'list.mjs');
+    const resolveScript = join(dir, 'resolve.mjs');
+    writeFileSync(
+      listScript,
+      `console.log(JSON.stringify([
+        { name: 'cat-a', harness: 'claude-code', model: 'model-from-resolver', contextWindow: 512000, ready: true },
+        { name: 'cat-other-kind', harness: 'codex', model: 'model-from-other-kind', contextWindow: 384000, ready: true },
+        { name: 'cat-ambig-1', harness: 'claude-code', model: 'model-ambiguous', contextWindow: 200000, ready: true },
+        { name: 'cat-ambig-2', harness: 'claude-code', model: 'model-ambiguous', contextWindow: 400000, ready: true },
+        { name: 'cat-no-win', harness: 'claude-code', model: 'model-unknown-win', ready: true }
+      ]));\n`,
+    );
+    writeFileSync(resolveScript, `console.log(JSON.stringify({ harness: 'claude-code', model: 'model-from-resolver', contextWindow: 512000 }));\n`);
+
+    try {
+      const w = await daemon({
+        raw: {
+          models: {
+            list: [process.execPath, listScript],
+            resolve: [process.execPath, resolveScript, '{name}'],
+          },
+          contextWindows: {
+            'claude-code:model-kind-config': 300000,
+            'codex:model-kind-config': 777000,
+            'model-kind-config': 250000,
+            'model-id-config': 128000,
+            'model-from-resolver': 999999, // resolver ("model") must win over config!
+          },
+        },
+      });
+      const c = await w.client();
+
+      const seed = (key: string, modelId: string | undefined, ctx: ContextUsageType, observed = false) => {
+        w.gw.hub.append(key, {
+          ts: 1_765_000_000_000,
+          level: 'detail',
+          audience: 'status',
+          durability: 'durable',
+          visibility: 'operators',
+          harness: 'fake',
+          generation: 1,
+          body: { t: 'session.placed', machine: 'local', kind: 'fake', cwd: '/tmp/demo' },
+        });
+        if (observed) {
+          w.gw.hub.append(key, {
+            ts: 1_765_000_000_000,
+            level: 'detail',
+            audience: 'status',
+            durability: 'durable',
+            visibility: 'operators',
+            harness: 'fake',
+            generation: 1,
+            body: { t: 'session.bound', nativeId: `m1/${key}`, observe: { origin: 'terminal', input: 'none', answers: 'none', interrupt: 'none' } },
+          });
+        }
+        if (modelId !== undefined) {
+          w.gw.hub.append(key, {
+            ts: 1_765_000_000_001,
+            level: 'detail',
+            audience: 'status',
+            durability: 'durable',
+            visibility: 'operators',
+            harness: 'fake',
+            generation: 1,
+            body: { t: 'session.ready', nativeId: `n_${key}`, ...(modelId ? { model: modelId } : {}) },
+          });
+        }
+        w.gw.hub.append(key, {
+          ts: 1_765_000_000_002,
+          level: 'debug',
+          audience: 'internal',
+          durability: 'durable',
+          visibility: 'operators',
+          harness: 'fake',
+          generation: 1,
+          body: { t: 'usage', usage: { input_tokens: ctx.used }, context: ctx },
+        });
+      };
+
+      // (a) Harness-reported limit wins over model marker, resolver, and config
+      seed('s:win-harness', 'model-from-resolver[1m]', { used: 50000, limit: 272000, limitSource: 'harness', updatedAt: 100 });
+      const infoHarness = await c.sessionInfo({ sessionKey: 's:win-harness' });
+      expect(infoHarness.context).toEqual({ used: 50000, limit: 272000, limitSource: 'harness', updatedAt: 100 });
+
+      // (b) Explicit `[1m]` model suffix gives `limitSource: "model"`
+      seed('s:win-suffix', 'synthetic-x[1m]', { used: 237189, updatedAt: 200 });
+      const infoSuffix = await c.sessionInfo({ sessionKey: 's:win-suffix' });
+      expect(infoSuffix.context).toEqual({ used: 237189, limit: 1_000_000, limitSource: 'model', updatedAt: 200 });
+      expect(formatInfoLines(infoSuffix)).toContain('context    237k / 1M (24%, model)');
+
+      // (c) Model resolver catalog `contextWindow` gives `limitSource: "model"` and beats `contextWindows` config
+      seed('s:win-resolver', 'model-from-resolver', { used: 102400, updatedAt: 300 });
+      const infoResolver = await c.sessionInfo({ sessionKey: 's:win-resolver' });
+      expect(infoResolver.context).toEqual({ used: 102400, limit: 512000, limitSource: 'model', updatedAt: 300 });
+      expect(errors(ContextUsage, infoResolver.context)).toEqual([]);
+      // Sync `sessions()` now also sees it from the cached catalog!
+      expect(w.gw.sessions().find((s) => s.sessionKey === 's:win-resolver')?.context).toEqual({
+        used: 102400,
+        limit: 512000,
+        limitSource: 'model',
+        updatedAt: 300,
+      });
+      // `models` frame exposes `contextWindow` from the resolver catalog
+      const modelsAns = await c.models({});
+      expect(modelsAns.models.find((m) => m.name === 'cat-a')?.contextWindow).toBe(512000);
+
+      // (d) Disagreement between two resolver catalog entries refuses to guess (omits limit & limitSource)
+      seed('s:win-ambig', 'model-ambiguous', { used: 150000, updatedAt: 350 });
+      const infoAmbig = await c.sessionInfo({ sessionKey: 's:win-ambig' });
+      expect(infoAmbig.context).toEqual({ used: 150000, updatedAt: 350 });
+      expect(infoAmbig.context).not.toHaveProperty('limit');
+      expect(infoAmbig.context).not.toHaveProperty('limitSource');
+
+      // (d2) Unambiguous cross-kind catalog fallback works when no same-kind entry matches
+      seed('s:win-other-kind', 'model-from-other-kind', { used: 70000, updatedAt: 375 });
+      const infoOtherKind = await c.sessionInfo({ sessionKey: 's:win-other-kind' });
+      expect(infoOtherKind.context).toEqual({ used: 70000, limit: 384000, limitSource: 'model', updatedAt: 375 });
+
+      // (e) Operator `contextWindows` config (`<kind>:<modelId>` preferred over `<modelId>`) gives `limitSource: "config"`
+      seed('s:win-cfg-kind', 'model-kind-config', { used: 60000, updatedAt: 400 });
+      const infoCfgKind = await c.sessionInfo({ sessionKey: 's:win-cfg-kind' });
+      expect(infoCfgKind.context).toEqual({ used: 60000, limit: 300000, limitSource: 'config', updatedAt: 400 });
+
+      seed('s:win-cfg-id', 'model-id-config', { used: 32000, updatedAt: 450 });
+      const infoCfgId = await c.sessionInfo({ sessionKey: 's:win-cfg-id' });
+      expect(infoCfgId.context).toEqual({ used: 32000, limit: 128000, limitSource: 'config', updatedAt: 450 });
+
+      // (f) Unknown model with high `used` count omits both `limit` and `limitSource` (never guessed from `used`)
+      seed('s:win-unknown', 'model-unknown-win', { used: 950000, updatedAt: 500 });
+      const infoUnknown = await c.sessionInfo({ sessionKey: 's:win-unknown' });
+      expect(infoUnknown.context).toEqual({ used: 950000, updatedAt: 500 });
+      expect(infoUnknown.context).not.toHaveProperty('limit');
+      expect(infoUnknown.context).not.toHaveProperty('limitSource');
+
+      // (g) CLI `aio info --json` shows `limit` + `limitSource`
+      const cliOut = JSON.parse((await cli(['info', 's:win-resolver', '--json', '--socket', w.config.socketPath])).out) as SessionInfoAnswer;
+      expect(cliOut.context).toEqual({ used: 102400, limit: 512000, limitSource: 'model', updatedAt: 300 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. `harnesses.<name>.contextWindow` applies to hosted sessions on that instance, NEVER to observed sessions
+    const wInst = await daemon({
+      raw: {
+        harnesses: {
+          'claude-custom': { use: 'claude-code', contextWindow: 180000 },
+        },
+        agents: {
+          dev: { harness: 'claude-custom' },
+        },
+      },
+    });
+    const cInst = await wInst.client();
+    wInst.gw.hub.append('s:hosted-inst', {
+      ts: 1_765_000_000_000,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'claude-custom',
+      generation: 1,
+      body: { t: 'session.placed', machine: 'local', kind: 'claude-code', instance: 'claude-custom', cwd: '/tmp/demo' },
+    });
+    wInst.gw.hub.append('s:hosted-inst', {
+      ts: 1_765_000_000_001,
+      level: 'debug',
+      audience: 'internal',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'claude-custom',
+      generation: 1,
+      body: { t: 'usage', usage: { input_tokens: 45000 }, context: { used: 45000, updatedAt: 600 } },
+    });
+    const infoHosted = await cInst.sessionInfo({ sessionKey: 's:hosted-inst' });
+    expect(infoHosted.context).toEqual({ used: 45000, limit: 180000, limitSource: 'config', updatedAt: 600 });
+    // `models` frame exposes instance `contextWindow`
+    const instModels = await cInst.models({});
+    expect(instModels.models.find((m) => m.name === 'instance:claude-custom')?.contextWindow).toBe(180000);
+
+    // Observed session must NOT inherit `harnesses.<name>.contextWindow`
+    wInst.gw.hub.append('observe:m1/obs-1', {
+      ts: 1_765_000_000_000,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'observe',
+      generation: 1,
+      body: { t: 'session.bound', nativeId: 'm1/obs-1', observe: { origin: 'terminal', input: 'none', answers: 'none', interrupt: 'none' } },
+    });
+    wInst.gw.hub.append('observe:m1/obs-1', {
+      ts: 1_765_000_000_001,
+      level: 'debug',
+      audience: 'internal',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'observe',
+      generation: 1,
+      body: { t: 'usage', usage: { input_tokens: 45000 }, context: { used: 45000, updatedAt: 601 } },
+    });
+    const infoObs = await cInst.sessionInfo({ sessionKey: 'observe:m1/obs-1' });
+    expect(infoObs.context).toEqual({ used: 45000, updatedAt: 601 });
+    expect(infoObs.context).not.toHaveProperty('limit');
+    expect(infoObs.context).not.toHaveProperty('limitSource');
   });
 });

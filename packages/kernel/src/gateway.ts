@@ -10,6 +10,7 @@ import {
   errors,
   filterLaunchFlags,
   formatAddress,
+  parseModelContextWindow,
   routeKey,
   sanitizeDiffFileAnswer,
   sanitizeFsFindAnswer,
@@ -25,6 +26,7 @@ import {
   workspaceGitStatus,
   type AdminQueue,
   type CapturedItemDiff,
+  type ContextUsage,
   type SessionDiffFileQuery,
   type SessionFsFindQuery,
   type SessionFsListQuery,
@@ -720,6 +722,8 @@ export class Gateway {
   private readonly launchMaterial: Omit<InProcessLaunch, 'support'> | undefined;
   /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
   private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
+  /** Last best-effort catalog warm-up timestamp per machine (for `session.info` context limit resolution, avoiding repeated probes on failing/none resolvers). */
+  private readonly catalogWarmAt = new Map<string, number>();
   /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
   private readonly plannedNamed = new Map<string, string>();
   /** Per session on this machine: its catalog name's resolution (SECRET settings: memory only, never logged, PL-2), re-run at a plan for another name and at a set. */
@@ -5606,7 +5610,8 @@ ${a.summary}` }],
             const lines = where ? [whereLine(where)] : [`cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`];
             const row = this.index.get(key);
             if (row?.origin) lines.push(formatStartedLine(row, where));
-            if (row?.context) lines.push(`Context: ${formatContextUsage(row.context)}`);
+            const resolvedCtx = this.resolveContextUsage(key, row, where);
+            if (resolvedCtx) lines.push(`Context: ${formatContextUsage(resolvedCtx)}`);
             return lines;
           })(info ? info.placement : this.placement(key)),
           `state ${info?.state ?? 'not open'}${info?.turnId ? ` · turn ${info.turnId}` : ''}${info?.queued ? ` · ${info.queued} queued` : ''}${info?.pendingRequests.length ? ` · waiting on ${info.pendingRequests.length} approval(s)` : ''}`,
@@ -6042,6 +6047,8 @@ ${a.summary}` }],
     let takenAsId = false;
     /** Feature `models`: the session's machine said the name needs another harness process for this session (`process: "differs"`). */
     let reopen = false;
+    /** Local catalog resolution to commit to `localModels` ONLY after `changeRun` succeeds. */
+    let pendingLocalModel: ModelResolution | undefined;
     if (set.model === null) Object.assign(o, { model: null, preset: null, named: null });
     else if (set.model !== undefined) {
       const machine = this.placement(key)?.machine ?? LOCAL_MACHINE;
@@ -6061,6 +6068,7 @@ ${a.summary}` }],
         const c = await this.catalogCheck(key, r, set.model);
         if (!c.ok) return c;
         reopen = c.reopen;
+        pendingLocalModel = c.localResolution;
         Object.assign(o, { named: c.named, preset: null, model: null, effort: null });
       } else if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
       else if (r.instance !== undefined) Object.assign(o, { named: r.named, preset: null, model: null, effort: null });
@@ -6085,6 +6093,8 @@ ${a.summary}` }],
         ...(reopen ? { reopen } : {}),
         ...(opts.within ? { within: (applies, seq) => opts.within!({ ok: true, value: { ...this.sessionConfig(key), applies } }, seq) } : {}),
       });
+      if (pendingLocalModel !== undefined) this.localModels.set(key, pendingLocalModel);
+      else if (set.model !== undefined) this.localModels.delete(key);
       return { ok: true, value: { ...this.sessionConfig(key), applies }, ...(takenAsId ? { takenAsId } : {}) };
     } catch (e) {
       const err = e as Error & { code?: string; detail?: Record<string, unknown> };
@@ -6101,7 +6111,11 @@ ${a.summary}` }],
    * machine: this daemon's resolver, for the instance of its kind the session runs on (the result is
    * kept for the next turn's plan; settings in memory only, PL-2).
    */
-  private async catalogCheck(key: string, r: Extract<ResolvedName, { ok: true }>, raw: string): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean } | CreateRefusal> {
+  private async catalogCheck(
+    key: string,
+    r: Extract<ResolvedName, { ok: true }>,
+    raw: string,
+  ): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean; localResolution?: ModelResolution } | CreateRefusal> {
     const name = r.catalog!;
     const kind = r.kind!;
     const place = this.placeRecord(key);
@@ -6118,12 +6132,22 @@ ${a.summary}` }],
       if (!provider?.query) return refusal('unavailable', `no module asks ${machine} about model names here`, { machine });
       try {
         const v = await provider.query(machine, 'place.check', { namedModel: name, kind, target, sessionKey: key, instance: placedInstance(machine, target) });
-        const profile = (v.model as { profile?: unknown } | undefined)?.profile;
+        const resolved = v.model as { profile?: unknown; contextWindow?: unknown } | undefined;
+        const profile = resolved?.profile;
+        const contextWindow = typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1 ? resolved.contextWindow : undefined;
         // Another target is another binding anyway (the lane switches); on the same one, a name of other settings reopens it.
         const differs = v.process === 'differs' && target === place.target;
         if (differs) this.remoteReopen.set(key, name);
         else this.remoteReopen.delete(key);
-        return { ok: true, named: { ...r.named, ...(typeof profile === 'string' ? { profile } : {}) }, reopen: differs };
+        return {
+          ok: true,
+          named: {
+            ...r.named,
+            ...(typeof profile === 'string' ? { profile } : {}),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+          },
+          reopen: differs,
+        };
       } catch (e) {
         const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
         if (err.code === 'machine_away') return refusal('machine_away', `${machine} is offline; a model name is checked there (set it when it is back)`, { machine });
@@ -6151,8 +6175,16 @@ ${a.summary}` }],
     if (!x.ok) return refusal(x.error.code, x.error.message, { ...x.error.detail, model: raw, machine: LOCAL_MACHINE });
     const cur = this.localModels.get(key);
     const reopen = run?.harness === inst.name && !sameModelProcess(cur?.instance === inst.name ? cur.settings : undefined, x.value.settings);
-    this.localModels.set(key, x.value);
-    return { ok: true, named: { ...r.named, ...(x.value.profile !== undefined ? { profile: x.value.profile } : {}) }, reopen };
+    return {
+      ok: true,
+      named: {
+        ...r.named,
+        ...(x.value.profile !== undefined ? { profile: x.value.profile } : {}),
+        ...(x.value.contextWindow !== undefined ? { contextWindow: x.value.contextWindow } : {}),
+      },
+      reopen,
+      localResolution: x.value,
+    };
   }
 
   /**
@@ -6709,6 +6741,29 @@ ${a.summary}` }],
         lastAt: row?.lastAt,
       });
 
+      if (
+        row?.context &&
+        row.context.limit === undefined &&
+        parseModelContextWindow(placement?.modelId ?? row?.modelId) === undefined &&
+        parseModelContextWindow(placement?.model) === undefined
+      ) {
+        // Warm the session's machine catalog with a cooldown so `aio info` can report `limitSource: "model"` without hammering failing/none resolvers.
+        const nowMs = Date.now();
+        const lastWarm = this.catalogWarmAt.get(machine) ?? 0;
+        if (nowMs - lastWarm >= 30_000) {
+          if (machine === LOCAL_MACHINE) {
+            if (this.modelSource.configured && this.modelSource.cachedList() === undefined) {
+              this.catalogWarmAt.set(machine, nowMs);
+              await this.modelSource.list().catch(() => undefined);
+            }
+          } else if (!this.catalogSeen.has(machine)) {
+            this.catalogWarmAt.set(machine, nowMs);
+            await this.catalogOf(machine).catch(() => undefined);
+          }
+        }
+      }
+      const context = this.resolveContextUsage(key, row, placement);
+
       const value: SessionInfoAnswer = {
         sessionKey: key,
         ...(strippedNativeId !== undefined ? { nativeId: strippedNativeId } : {}),
@@ -6721,7 +6776,7 @@ ${a.summary}` }],
         gitBranch,
         ...(placement?.running !== undefined ? { running: placement.running } : {}),
         ...(placement ? { placement } : {}),
-        ...(row?.context ? { context: row.context } : {}),
+        ...(context ? { context } : {}),
         resolvedState,
         ...(resumeCommand ? { resumeCommand } : {}),
         ...(transcriptPath ? { transcriptPath } : {}),
@@ -8788,7 +8843,7 @@ ${a.summary}` }],
       // Feature `session.rename` (SI-2): the session's title and where it came from.
       ...(titled ? { title: titled.title, titleSource: titled.titleSource } : {}),
       ...(row?.firstLine !== undefined ? { firstLine: row.firstLine } : {}),
-      ...(row?.context ? { context: row.context } : {}),
+      ...((ctx) => (ctx ? { context: ctx } : {}))(this.resolveContextUsage(sessionKey, row, placement)),
       resolvedState,
       ...(parent !== undefined ? { parent, sessionKind: 'subagent' as const } : {}),
       ...(runningChildren > 0 ? { runningChildren } : {}),
@@ -9337,6 +9392,7 @@ ${a.summary}` }],
     /** Feature `models`: the catalog name refused where it would run (said after the harness), and the profile it resolved to there. */
     let modelRefused: CreateRefusal | undefined;
     let modelProfile: string | undefined;
+    let modelContextWindow: number | undefined;
     const provider = this.modules.placementProvider();
     if (local) {
       if (args.cwd !== undefined) {
@@ -9381,8 +9437,9 @@ ${a.summary}` }],
             ...(catalogName !== undefined ? { namedModel: catalogName } : {}),
           });
           if (typeof v.cwd === 'string') cwdShown = v.cwd;
-          const resolved = v.model as { profile?: unknown } | undefined;
+          const resolved = v.model as { profile?: unknown; contextWindow?: unknown } | undefined;
           if (typeof resolved?.profile === 'string') modelProfile = resolved.profile;
+          if (typeof resolved?.contextWindow === 'number' && Number.isInteger(resolved.contextWindow) && resolved.contextWindow >= 1) modelContextWindow = resolved.contextWindow;
         } catch (e) {
           const err = e as { code?: string; message: string; detail?: Record<string, unknown> };
           if (err.code === 'cwd_refused') return refusal('cwd_refused', `${machine}: ${err.message}`, { ...err.detail, path: remoteCwd ?? err.detail?.path, machine });
@@ -9411,6 +9468,7 @@ ${a.summary}` }],
       const r = await this.localResolve(catalogName, harness.target);
       if (!r.ok) return refusal(r.error.code, r.error.message, { ...r.error.detail, model: args.model, machine });
       if (r.value.profile !== undefined) modelProfile = r.value.profile;
+      if (r.value.contextWindow !== undefined) modelContextWindow = r.value.contextWindow;
     }
     // Feature `session.pane` (docs/design/session-placement §5.3): last, once everything else passed.
     // `"required"` refuses what cannot host a pane; `true` and a default run headless and say why (`paneSkipped`).
@@ -9442,7 +9500,10 @@ ${a.summary}` }],
           : { machine, instance: placedInstance(machine, harness.target), kind: harness.kind, target: harness.target, ...(remoteCwd !== undefined ? { cwd: remoteCwd } : {}), ...(cwdShown !== undefined ? { shown: cwdShown } : {}), ...(checked ? {} : { unchecked: true as const }), ...(hosting?.pane ? { pane: { label: paneLabel } } : {}) };
     const run: RunOverride = {};
     if (model?.ok) {
-      run.named = modelProfile !== undefined && model.named.source === 'catalog' ? { ...model.named, profile: modelProfile } : model.named;
+      run.named =
+        model.named.source === 'catalog' && (modelProfile !== undefined || modelContextWindow !== undefined)
+          ? { ...model.named, ...(modelProfile !== undefined ? { profile: modelProfile } : {}), ...(modelContextWindow !== undefined ? { contextWindow: modelContextWindow } : {}) }
+          : model.named;
       if (model.preset !== undefined) run.preset = model.preset;
       if (model.model !== undefined) run.model = model.model;
     }
@@ -9495,6 +9556,101 @@ ${a.summary}` }],
         });
       }
     });
+  }
+
+  /**
+   * Feature `session.context.limit` (SI-8): resolve `context.limit` and `context.limitSource` in
+   * strict provenance order without ever guessing from `used` or a compiled model-name table:
+   * 1. `"harness"`: explicitly reported by the harness / SDK / transcript on `usage.context`.
+   * 2. `"model"`: explicit bracketed window suffix on `modelId`/`model` (`[1m]`, `[200k]`) OR
+   *    `contextWindow` from the session's machine's model resolver (`models.resolve` / `models.list`).
+   * 3. `"config"`: explicit operator config (`contextWindows` by `<kind>:<modelId>` or `<modelId>`,
+   *    or `harnesses.<instance>.contextWindow` for non-observed sessions on that instance).
+   * 4. Omitted when no entitled source knows the window.
+   */
+  private resolveContextUsage(
+    sessionKey: string,
+    row: IndexRow | undefined,
+    placement: Placement | undefined,
+  ): ContextUsage | undefined {
+    const raw = row?.context;
+    if (!raw) return undefined;
+    const base: ContextUsage = {
+      used: raw.used,
+      ...(raw.updatedAt !== undefined ? { updatedAt: raw.updatedAt } : {}),
+    };
+    if (raw.limit !== undefined && Number.isInteger(raw.limit) && raw.limit >= 1) {
+      return { ...base, limit: raw.limit, limitSource: raw.limitSource ?? 'harness' };
+    }
+
+    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    const kind = placement?.harness?.kind ?? row?.kind;
+    const modelId = placement?.modelId ?? row?.modelId;
+    const modelName = placement?.model;
+    const modelSource = placement?.modelSource;
+
+    // 2a. Explicit bracketed window marker on the model id (e.g. `[1m]`, `[200k]`).
+    const fromMarker = parseModelContextWindow(modelId) ?? parseModelContextWindow(modelName);
+    if (fromMarker !== undefined) {
+      return { ...base, limit: fromMarker, limitSource: 'model' };
+    }
+
+    // 2b. Model resolver metadata (`models.resolve` for this session's active catalog model, or cached `models.list` on its machine).
+    if (modelSource === 'catalog' && modelName !== undefined) {
+      const localRes = this.localModels.get(sessionKey);
+      const named = this.runOverride(sessionKey)?.named;
+      const resolvedWin =
+        (localRes?.name === modelName ? localRes.contextWindow : undefined) ??
+        (named?.source === 'catalog' && named.name === modelName ? named.contextWindow : undefined);
+      if (resolvedWin !== undefined && Number.isInteger(resolvedWin) && resolvedWin >= 1) {
+        return { ...base, limit: resolvedWin, limitSource: 'model' };
+      }
+    }
+    const catalog = this.cachedCatalogOf(machine);
+    if (catalog === undefined && machine === LOCAL_MACHINE && this.modelSource.configured) {
+      const nowMs = Date.now();
+      if (nowMs - (this.catalogWarmAt.get(machine) ?? 0) >= 30_000) {
+        this.catalogWarmAt.set(machine, nowMs);
+        // Non-blocking warm-up so subsequent sync reads (`sessions`, hub announce) see catalog windows.
+        void this.modelSource.list().catch(() => undefined);
+      }
+    }
+    if (catalog && catalog.length > 0) {
+      const fromCatalog = lookupCatalogContextWindow(catalog, {
+        ...(kind !== undefined ? { kind } : {}),
+        ...(modelId !== undefined ? { modelId } : {}),
+        ...(modelSource === 'catalog' && modelName !== undefined ? { catalogName: modelName } : {}),
+      });
+      if (fromCatalog !== undefined) {
+        return { ...base, limit: fromCatalog, limitSource: 'model' };
+      }
+    }
+
+    // 3. Explicit operator config (`contextWindows`, then `harnesses.<instance>.contextWindow` for hosted sessions).
+    const cwMap = this.o.config.contextWindows;
+    if (cwMap && modelId) {
+      const kindKey = kind ? `${kind}:${modelId}` : undefined;
+      const byKind = kindKey !== undefined && Object.hasOwn(cwMap, kindKey) ? cwMap[kindKey] : undefined;
+      const byId = Object.hasOwn(cwMap, modelId) ? cwMap[modelId] : undefined;
+      const fromMap = byKind ?? byId;
+      if (fromMap !== undefined && Number.isInteger(fromMap) && fromMap >= 1) {
+        return { ...base, limit: fromMap, limitSource: 'config' };
+      }
+    }
+    if (!placement?.observed && !this.isObservedSession(sessionKey, row) && placement?.harness?.instance && Object.hasOwn(this.o.config.harnesses, placement.harness.instance)) {
+      const inst = this.o.config.harnesses[placement.harness.instance];
+      if (inst?.contextWindow !== undefined && Number.isInteger(inst.contextWindow) && inst.contextWindow >= 1) {
+        return { ...base, limit: inst.contextWindow, limitSource: 'config' };
+      }
+    }
+
+    return base;
+  }
+
+  private cachedCatalogOf(machine: string): readonly CatalogEntry[] | undefined {
+    if (machine === LOCAL_MACHINE) return this.modelSource.cachedList();
+    const seen = this.catalogSeen.get(machine);
+    return seen?.state === 'ok' ? seen.entries : undefined;
   }
 
   /**
@@ -9614,7 +9770,7 @@ ${a.summary}` }],
         const listed = m?.instances?.some((t) => t.target === inst.name) === true;
         if (!listed && !inst.unavailable) continue;
         const r = agentRun({}, inst);
-        out.push({ name: `instance:${inst.name}`, source: 'instance', bare: inst.name, kind: inst.kind, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}), ready: !inst.unavailable, ...(inst.unavailable ? { why: inst.unavailable } : {}) });
+        out.push({ name: `instance:${inst.name}`, source: 'instance', bare: inst.name, kind: inst.kind, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}), ...(inst.contextWindow !== undefined ? { contextWindow: inst.contextWindow } : {}), ready: !inst.unavailable, ...(inst.unavailable ? { why: inst.unavailable } : {}) });
       }
     } else for (const t of m?.instances ?? []) out.push({ name: `instance:${t.target}`, source: 'instance', bare: t.target, kind: t.kind, ready: true });
     for (const p of this.presetViews()) {
@@ -10834,10 +10990,48 @@ class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
 /** The refusals of a model name where it would run (feature `models`): said as they come, with their detail. */
 const MODEL_REFUSALS = new Set(['model_unknown', 'model_unavailable', 'model_source_failed', 'model_source_invalid']);
 
+/**
+ * Match a session's model against a machine's catalog entries to recover an unambiguous `contextWindow`.
+ * Never guesses when two matching entries disagree on window size (SI-8).
+ */
+function lookupCatalogContextWindow(
+  entries: readonly CatalogEntry[],
+  q: { kind?: string; modelId?: string; catalogName?: string },
+): number | undefined {
+  const valid = (n: unknown): number | undefined =>
+    typeof n === 'number' && Number.isInteger(n) && n >= 1 ? n : undefined;
+  const unique = (matches: readonly CatalogEntry[]): number | undefined => {
+    const wins = new Set(matches.map((e) => valid(e.contextWindow)).filter((w): w is number => w !== undefined));
+    return wins.size === 1 ? [...wins][0] : undefined;
+  };
+  if (q.catalogName !== undefined) {
+    const exact = entries.filter((e) => e.name === q.catalogName && (q.kind === undefined || e.harness === q.kind));
+    if (exact.length > 0) return unique(exact);
+  }
+  if (q.modelId !== undefined) {
+    const matchesModel = (e: CatalogEntry) => e.model === q.modelId || e.name === q.modelId;
+    if (q.kind !== undefined) {
+      const sameKind = entries.filter((e) => e.harness === q.kind && matchesModel(e));
+      if (sameKind.length > 0) return unique(sameKind);
+    }
+    const anyKind = entries.filter(matchesModel);
+    return unique(anyKind);
+  }
+  return undefined;
+}
+
 /** A `models.list` answer's entries, when they have the shape of a catalog list (names, kinds): an executor checked them already. */
 function checkCatalogShape(raw: unknown): CatalogEntry[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  return raw.every((e) => e && typeof e === 'object' && typeof (e as { name?: unknown }).name === 'string' && typeof (e as { harness?: unknown }).harness === 'string') ? (raw as CatalogEntry[]) : undefined;
+  return raw.every((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const rec = e as { name?: unknown; harness?: unknown; contextWindow?: unknown };
+    if (typeof rec.name !== 'string' || typeof rec.harness !== 'string') return false;
+    if (rec.contextWindow !== undefined && (typeof rec.contextWindow !== 'number' || !Number.isInteger(rec.contextWindow) || rec.contextWindow < 1)) return false;
+    return true;
+  })
+    ? (raw as CatalogEntry[])
+    : undefined;
 }
 
 /** What `Gateway.sessionRead` read of a target: its turns, the target as resolved, the source and the header's facts; or a refusal (`RefReason` as the code). */

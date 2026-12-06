@@ -134,6 +134,8 @@ export interface ConfigName {
   model?: string;
   effort?: string;
   description?: string;
+  /** Feature `session.context.limit` (SI-8): operator-configured context window on this harness instance. */
+  contextWindow?: number;
   ready: boolean;
   why?: string;
 }
@@ -242,6 +244,7 @@ export function catalogEntries(entries: readonly CatalogEntry[], q: { kind?: str
       ...(e.effort !== undefined ? { effort: e.effort } : {}),
       ...(e.profile !== undefined ? { profile: e.profile } : {}),
       ...(e.description !== undefined ? { description: e.description } : {}),
+      ...(e.contextWindow !== undefined ? { contextWindow: e.contextWindow } : {}),
       ready: e.ready !== false,
       ...(e.ready === false ? { why: e.why ?? 'not ready' } : {}),
       ...(q.sessionKind !== undefined && e.harness !== q.sessionKind ? { otherHarness: true } : {}),
@@ -261,6 +264,7 @@ export function modelEntries(names: readonly ConfigName[], q: { kind?: string; s
       ...(n.effort !== undefined ? { effort: n.effort } : {}),
       ...(n.source === 'preset' ? { profile: n.bare } : {}),
       ...(n.description !== undefined ? { description: n.description } : {}),
+      ...(n.contextWindow !== undefined ? { contextWindow: n.contextWindow } : {}),
       ready: n.ready,
       ...(n.why !== undefined ? { why: n.why } : {}),
       ...(q.sessionKind !== undefined && n.kind !== q.sessionKind ? { otherHarness: true } : {}),

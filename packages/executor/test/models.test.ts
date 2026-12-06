@@ -92,7 +92,7 @@ describe('a model resolver on an executor', () => {
     const secret = `gw-secret-${randomUUID()}`;
     const stub = stubResolver({
       list: [
-        { name: 'fast', harness: 'bridge', profile: 'gw/fast', description: 'the gateway, fast' },
+        { name: 'fast', harness: 'bridge', profile: 'gw/fast', description: 'the gateway, fast', contextWindow: 256000 },
         { name: 'fast-2', harness: 'bridge' },
         { name: 'other', harness: 'bridge' },
       ],
@@ -128,10 +128,10 @@ describe('a model resolver on an executor', () => {
     // The listing and a check: names, display fields and env keys only.
     host.send({ t: 'q', qid: 'q_1', op: 'models.list', args: {} });
     const listed = await host.waitFor(() => host.link.frames.find((f) => f.t === 'qr' && f.qid === 'q_1'));
-    expect(listed.value).toMatchObject({ source: { state: 'ok' }, models: [{ name: 'fast', harness: 'bridge', ready: true, profile: 'gw/fast', description: 'the gateway, fast' }, { name: 'fast-2' }, { name: 'other' }] });
+    expect(listed.value).toMatchObject({ source: { state: 'ok' }, models: [{ name: 'fast', harness: 'bridge', ready: true, profile: 'gw/fast', description: 'the gateway, fast', contextWindow: 256000 }, { name: 'fast-2' }, { name: 'other' }] });
     host.send({ t: 'q', qid: 'q_2', op: 'place.check', args: { namedModel: 'fast' } });
     const checked = await host.waitFor(() => host.link.frames.find((f) => f.t === 'qr' && f.qid === 'q_2'));
-    expect(checked).toMatchObject({ ok: true, value: { target: 'fake', kind: 'bridge', model: { name: 'fast', harness: 'bridge', model: 'gw-model-1', effort: 'high', ready: true, envKeys: ['GW_KEY'] } } });
+    expect(checked).toMatchObject({ ok: true, value: { target: 'fake', kind: 'bridge', model: { name: 'fast', harness: 'bridge', model: 'gw-model-1', effort: 'high', contextWindow: 256000, ready: true, envKeys: ['GW_KEY'] } } });
 
     const B = bid('m');
     const opened = await host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness: 'fake', run: { harness: 'h', model: 'm', profile: 'default' }, namedModel: 'fast' });

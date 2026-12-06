@@ -120,7 +120,7 @@ function boxA(o: { features?: string[]; noResolver?: boolean } = {}) {
             return {
               source: { state: 'ok' },
               models: [
-                { name: 'fast', harness: 'claude-code', ready: true, profile: 'gw/fast' },
+                { name: 'fast', harness: 'claude-code', ready: true, profile: 'gw/fast', contextWindow: 200000 },
                 { name: 'fast-2', harness: 'claude-code', ready: true },
                 { name: 'other', harness: 'claude-code', ready: true },
                 { name: 'slow', harness: 'claude-code', ready: false, why: 'not signed in' },
@@ -135,7 +135,7 @@ function boxA(o: { features?: string[]; noResolver?: boolean } = {}) {
             cwd: '~',
             target: 'claude',
             kind: 'claude-code',
-            ...(n !== undefined ? { model: { name: n, harness: 'claude-code', ready: true, envKeys: ['GW_KEY'], ...(n === 'fast' ? { profile: 'gw/fast' } : {}) } } : {}),
+            ...(n !== undefined ? { model: { name: n, harness: 'claude-code', ready: true, envKeys: ['GW_KEY'], ...(n === 'fast' ? { profile: 'gw/fast', contextWindow: 200000 } : {}) } } : {}),
             ...(n !== undefined && (args.bid ?? args.sessionKey) !== undefined ? { process: bindingName !== undefined && process(n) === process(bindingName) ? 'same' : 'differs' } : {}),
           };
         },
@@ -172,7 +172,7 @@ describe('model names from a catalog on another machine (the host half of the re
       ['broken', 'catalog', true],
       ['catalog:claude', 'catalog', true],
     ]);
-    expect(a.models.find((m) => m.name === 'fast')).toMatchObject({ harness: 'claude-code', profile: 'gw/fast' });
+    expect(a.models.find((m) => m.name === 'fast')).toMatchObject({ harness: 'claude-code', profile: 'gw/fast', contextWindow: 200000 });
     expect(a.models.find((m) => m.name === 'slow')).toMatchObject({ why: 'not signed in' });
 
     const r = await frame(c, { type: 'session.create', opId: 'op-fast', machine: 'box-a', model: 'fast', input: text('hello') });

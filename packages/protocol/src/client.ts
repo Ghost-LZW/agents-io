@@ -1110,6 +1110,8 @@ export const ModelEntry = Type.Object(
     effort: Type.Optional(Type.String()),
     profile: Type.Optional(Type.String()),
     description: Type.Optional(Type.String()),
+    /** Feature `session.context.limit` (SI-8): model context window size in tokens when declared by the catalog or config. */
+    contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
     ready: Type.Boolean(),
     why: Type.Optional(Type.String()),
     otherHarness: Type.Optional(Type.Boolean()),

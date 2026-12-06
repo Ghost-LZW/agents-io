@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, type Body, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -204,8 +204,8 @@ interface Turn {
   lastWords?: string;
   /** `message.id` → its last usage. */
   usage: Map<string, Record<string, unknown>>;
-  /** Latest non-synthetic assistant message's single-call context occupancy paired atomically with its model's explicit `[1m]` limit (never guessed) and timestamp. */
-  lastContext?: { used: number; limit?: number; updatedAt: number };
+  /** Latest non-synthetic assistant message's single-call context occupancy paired atomically with its explicit window limit & source (never guessed) and timestamp. */
+  lastContext?: ContextUsage;
   apiError?: string;
   lastStop?: string | null;
   /** Files this turn changed so far, path → +/- lines (`diff.updated` sends the whole set each time). */
@@ -476,9 +476,24 @@ export class ClaudeTranscriptParser {
       if (m.model !== '<synthetic>') {
         const ctxUsed = claudeContextUsed(m.usage);
         if (ctxUsed !== undefined) {
+          const pickWin = (...vals: unknown[]): number | undefined => {
+            for (const x of vals) if (typeof x === 'number' && Number.isFinite(x) && x >= 1) return Math.round(x);
+            return undefined;
+          };
+          const harnessLimit = pickWin(
+            m.usage.context_window,
+            m.usage.contextWindow,
+            m.usage.model_context_window,
+            v.context_window,
+            v.contextWindow,
+            v.model_context_window,
+          );
           const modelName = typeof m.model === 'string' && m.model ? m.model : this.model;
-          const limit = /\[\s*1m\s*\]/i.test(modelName) ? 1_000_000 : undefined;
-          turn.lastContext = { used: ctxUsed, ...(limit !== undefined ? { limit } : {}), updatedAt: this.ts };
+          const requestedModel = typeof v.requestedModel === 'string' ? v.requestedModel : undefined;
+          const modelLimit = harnessLimit === undefined ? (parseModelContextWindow(modelName) ?? parseModelContextWindow(requestedModel)) : undefined;
+          const limit = harnessLimit ?? modelLimit;
+          const limitSource = harnessLimit !== undefined ? ('harness' as const) : modelLimit !== undefined ? ('model' as const) : undefined;
+          turn.lastContext = { used: ctxUsed, ...(limit !== undefined ? { limit, limitSource } : {}), updatedAt: this.ts };
         }
       }
     }

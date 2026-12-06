@@ -1039,6 +1039,7 @@ export const FEATURES = [
   'session.info',
   'session.compacted',
   'session.context',
+  'session.context.limit',
   'session.state',
   'reach.tell',
   'reach.listen',
