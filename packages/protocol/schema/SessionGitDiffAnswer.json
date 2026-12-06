@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionGitDiffAnswer",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "isGit",
+        "reason"
+      ],
+      "properties": {
+        "isGit": {
+          "const": false,
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "const": "not_a_git_repo",
+              "type": "string"
+            },
+            {
+              "const": "git_unavailable",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "isGit",
+        "path",
+        "scope",
+        "status",
+        "hunks",
+        "truncated"
+      ],
+      "properties": {
+        "isGit": {
+          "const": true,
+          "type": "boolean"
+        },
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "const": "head",
+              "type": "string"
+            },
+            {
+              "const": "staged",
+              "type": "string"
+            },
+            {
+              "const": "unstaged",
+              "type": "string"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "const": "added",
+              "type": "string"
+            },
+            {
+              "const": "modified",
+              "type": "string"
+            },
+            {
+              "const": "deleted",
+              "type": "string"
+            },
+            {
+              "const": "renamed",
+              "type": "string"
+            },
+            {
+              "const": "untracked",
+              "type": "string"
+            },
+            {
+              "const": "clean",
+              "type": "string"
+            }
+          ]
+        },
+        "fromPath": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "binary": {
+          "const": true,
+          "type": "boolean"
+        },
+        "oversized": {
+          "const": true,
+          "type": "boolean"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "secret": {
+          "const": true,
+          "type": "boolean"
+        },
+        "redacted": {
+          "const": "secret",
+          "type": "string"
+        },
+        "added": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removed": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hunks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "oldStart",
+              "oldLines",
+              "newStart",
+              "newLines",
+              "lines"
+            ],
+            "properties": {
+              "oldStart": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "oldLines": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "newStart": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "newLines": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "header": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "text"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "context",
+                          "type": "string"
+                        },
+                        {
+                          "const": "add",
+                          "type": "string"
+                        },
+                        {
+                          "const": "remove",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "oldLine": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "newLine": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "type": "string"
+        }
+      }
+    }
+  ]
+}

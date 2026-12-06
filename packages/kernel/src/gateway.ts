@@ -12,10 +12,25 @@ import {
   formatAddress,
   routeKey,
   sanitizeDiffFileAnswer,
+  sanitizeFsFindAnswer,
+  sanitizeFsListAnswer,
+  sanitizeFsReadAnswer,
+  sanitizeGitDiffAnswer,
+  sanitizeGitStatusAnswer,
   sanitizeItemDiffAnswer,
+  workspaceFsFind,
+  workspaceFsList,
+  workspaceFsRead,
+  workspaceGitDiff,
+  workspaceGitStatus,
   type AdminQueue,
   type CapturedItemDiff,
   type SessionDiffFileQuery,
+  type SessionFsFindQuery,
+  type SessionFsListQuery,
+  type SessionFsReadQuery,
+  type SessionGitDiffQuery,
+  type SessionGitStatusQuery,
   type SessionItemDiffQuery,
   type Attention,
   type BackendAccess,
@@ -1470,6 +1485,11 @@ export class Gateway {
       sessionFiles: async (key, origin, opts) => gw().sessionFilesQuery(key, origin, opts) as Awaited<ReturnType<KernelBackend['sessionFiles']>>,
       sessionItemDiff: (q, origin) => gw().sessionItemDiffQuery(q, origin) as ReturnType<KernelBackend['sessionItemDiff']>,
       sessionDiffFile: (q, origin) => gw().sessionDiffFileQuery(q, origin) as ReturnType<KernelBackend['sessionDiffFile']>,
+      sessionGitStatus: (q, origin) => gw().sessionGitStatusQuery(q, origin) as ReturnType<KernelBackend['sessionGitStatus']>,
+      sessionGitDiff: (q, origin) => gw().sessionGitDiffQuery(q, origin) as ReturnType<KernelBackend['sessionGitDiff']>,
+      sessionFsList: (q, origin) => gw().sessionFsListQuery(q, origin) as ReturnType<KernelBackend['sessionFsList']>,
+      sessionFsRead: (q, origin) => gw().sessionFsReadQuery(q, origin) as ReturnType<KernelBackend['sessionFsRead']>,
+      sessionFsFind: (q, origin) => gw().sessionFsFindQuery(q, origin) as ReturnType<KernelBackend['sessionFsFind']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
@@ -7475,6 +7495,241 @@ ${a.summary}` }],
       }
       fn(notice);
     });
+  }
+
+  /** Set of relative paths changed in this session (respecting U20 withholding for non-owner callers). */
+  private sessionChangedPaths(sessionKey: string, full: boolean): Set<string> {
+    const out = new Set<string>();
+    const filesAns =
+      !full && this.hub.log.hasChecked?.(sessionKey)
+        ? (() => {
+            const all = this.hub.log.read(sessionKey, 0);
+            const w = withholding(all);
+            return w.none
+              ? this.index.files(sessionKey)
+              : foldEventsToSessionFiles(all, {
+                  initialCwd: this.indexTables(sessionKey).cwd,
+                  allow: (e) => w.of(e) === undefined,
+                });
+          })()
+        : this.index.files(sessionKey);
+    for (const f of filesAns.files) {
+      if (f.changed) out.add(f.path);
+    }
+    return out;
+  }
+
+  private async queryRemoteWorkspace(
+    machine: string,
+    op: 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find',
+    args: Record<string, unknown>,
+  ): Promise<{ ok: true; raw: Record<string, unknown> } | { ok: false; outcome: Outcome }> {
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return { ok: false, outcome: refusal('unsupported', `${machine} has no executor query support`, { machine }) };
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m) return { ok: false, outcome: refusal('machine_unknown', `no machine ${machine}`, { machine }) };
+    if (m.state === 'away') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+    try {
+      const raw = await provider.query(machine, op, args);
+      return { ok: true, raw };
+    } catch (err) {
+      const e = err as { code?: string; message?: string; detail?: Record<string, unknown> };
+      const code = e.code ?? 'failed';
+      if (code === 'machine_away' || code === 'unreachable') return { ok: false, outcome: refusal('away', `${machine} is offline`, { machine }) };
+      if (code === 'unsupported') return { ok: false, outcome: refusal('unsupported', e.message ?? `${machine}'s executor does not support ${op}`, { machine, reason: 'executor_too_old' }) };
+      if (code === 'cwd_refused') return { ok: false, outcome: refusal('outside_scope', e.message ?? 'path is outside allowed roots', e.detail) };
+      return { ok: false, outcome: refusal(code, e.message ?? `${op} failed`, e.detail) };
+    }
+  }
+
+  /** Feature `session.git` (SI-10): live working-tree git status on the session's machine. */
+  async sessionGitStatusQuery(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.git.status');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+
+    if (auth.machine === LOCAL_MACHINE) {
+      const r = await workspaceGitStatus({ cwd: auth.cwd, limit: q.limit, cursor: q.cursor, changedPaths });
+      return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey });
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.git.status', {
+      cwd: auth.cwd,
+      ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+      changedPaths: [...changedPaths],
+    });
+    if (!rem.ok) return rem.outcome;
+    return { ok: true, value: sanitizeGitStatusAnswer(rem.raw, { cwd: auth.cwd, limit: q.limit, changedPaths }) };
+  }
+
+  /** Feature `session.git` (SI-10): live uncommitted git diff for one file against HEAD. */
+  async sessionGitDiffQuery(q: SessionGitDiffQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.git.diff');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
+    const scope = q.scope ?? 'head';
+
+    if (auth.machine === LOCAL_MACHINE) {
+      const r = await workspaceGitDiff({
+        cwd: auth.cwd,
+        path: q.path,
+        scope,
+        cursor: q.cursor,
+        maxLines: q.maxLines,
+        maxBytes: q.maxBytes,
+        allowSecrets: auth.full,
+      });
+      return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, path: q.path });
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.git.diff', {
+      cwd: auth.cwd,
+      path: q.path,
+      scope,
+      ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+      ...(q.maxLines !== undefined ? { maxLines: q.maxLines } : {}),
+      ...(q.maxBytes !== undefined ? { maxBytes: q.maxBytes } : {}),
+    });
+    if (!rem.ok) return rem.outcome;
+    return {
+      ok: true,
+      value: sanitizeGitDiffAnswer(rem.raw, {
+        path: q.path,
+        scope,
+        cwd: auth.cwd,
+        allowSecrets: false,
+        maxLines: q.maxLines,
+        maxBytes: q.maxBytes,
+      }),
+    };
+  }
+
+  /** Feature `session.fs` (SI-10): read-only single-directory listing inside session scope. */
+  async sessionFsListQuery(q: SessionFsListQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.list');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+
+    if (auth.machine === LOCAL_MACHINE) {
+      const r = await workspaceFsList({
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        path: q.path,
+        includeIgnored: q.includeIgnored,
+        limit: q.limit,
+        cursor: q.cursor,
+        changedPaths,
+      });
+      return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, ...(q.path ? { path: q.path } : {}) });
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.fs.list', {
+      cwd: auth.cwd,
+      ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+      ...(q.path !== undefined ? { path: q.path } : {}),
+      ...(q.includeIgnored !== undefined ? { includeIgnored: q.includeIgnored } : {}),
+      ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+      changedPaths: [...changedPaths],
+    });
+    if (!rem.ok) return rem.outcome;
+    return {
+      ok: true,
+      value: sanitizeFsListAnswer(rem.raw, {
+        path: q.path ?? '.',
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        limit: q.limit,
+        changedPaths,
+      }),
+    };
+  }
+
+  /** Feature `session.fs` (SI-10): bounded text file read inside session scope. */
+  async sessionFsReadQuery(q: SessionFsReadQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.read');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
+
+    if (auth.machine === LOCAL_MACHINE) {
+      const r = await workspaceFsRead({
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        path: q.path,
+        startLine: q.startLine,
+        maxLines: q.maxLines,
+        maxBytes: q.maxBytes,
+        allowSecrets: auth.full,
+      });
+      return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, path: q.path });
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.fs.read', {
+      cwd: auth.cwd,
+      ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+      path: q.path,
+      ...(q.startLine !== undefined ? { startLine: q.startLine } : {}),
+      ...(q.maxLines !== undefined ? { maxLines: q.maxLines } : {}),
+      ...(q.maxBytes !== undefined ? { maxBytes: q.maxBytes } : {}),
+    });
+    if (!rem.ok) return rem.outcome;
+    return {
+      ok: true,
+      value: sanitizeFsReadAnswer(rem.raw, {
+        path: q.path,
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        allowSecrets: false,
+        maxLines: q.maxLines,
+        maxBytes: q.maxBytes,
+      }),
+    };
+  }
+
+  /** Feature `session.fs` (SI-10): bounded read-only file search inside session scope. */
+  async sessionFsFindQuery(q: SessionFsFindQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.fs.find');
+    if (!auth.ok) return auth.outcome;
+    if (!auth.cwd) return refusal('not_found', `session ${q.sessionKey} has no known working directory`, { sessionKey: q.sessionKey });
+    const changedPaths = this.sessionChangedPaths(q.sessionKey, auth.full);
+
+    if (auth.machine === LOCAL_MACHINE) {
+      const r = await workspaceFsFind({
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        query: q.query,
+        glob: q.glob,
+        path: q.path,
+        maxDepth: q.maxDepth,
+        includeIgnored: q.includeIgnored,
+        limit: q.limit,
+        cursor: q.cursor,
+        changedPaths,
+      });
+      return r.ok ? { ok: true, value: r.value } : refusal(r.code, r.message, { sessionKey: q.sessionKey, ...(q.path ? { path: q.path } : {}) });
+    }
+    const rem = await this.queryRemoteWorkspace(auth.machine, 'workspace.fs.find', {
+      cwd: auth.cwd,
+      ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+      ...(q.query !== undefined ? { query: q.query } : {}),
+      ...(q.glob !== undefined ? { glob: q.glob } : {}),
+      ...(q.path !== undefined ? { path: q.path } : {}),
+      ...(q.maxDepth !== undefined ? { maxDepth: q.maxDepth } : {}),
+      ...(q.includeIgnored !== undefined ? { includeIgnored: q.includeIgnored } : {}),
+      ...(q.limit !== undefined ? { limit: q.limit } : {}),
+      ...(q.cursor !== undefined ? { cursor: q.cursor } : {}),
+      changedPaths: [...changedPaths],
+    });
+    if (!rem.ok) return rem.outcome;
+    return {
+      ok: true,
+      value: sanitizeFsFindAnswer(rem.raw, {
+        path: q.path ?? '.',
+        cwd: auth.cwd,
+        extraDirs: auth.extraDirs,
+        limit: q.limit,
+        changedPaths,
+      }),
+    };
   }
 
   /** Backward durable event paging for external readers (`KernelContext.historyExternal`, U20 / DL-7). */

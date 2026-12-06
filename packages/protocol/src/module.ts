@@ -17,6 +17,18 @@ import type { ScheduleDraft } from './schedule.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
 import type { NoticesReadResult, WaitNotice } from './wait.js';
+import type {
+  SessionFsFindAnswer,
+  SessionFsFindQuery,
+  SessionFsListAnswer,
+  SessionFsListQuery,
+  SessionFsReadAnswer,
+  SessionFsReadQuery,
+  SessionGitDiffAnswer,
+  SessionGitDiffQuery,
+  SessionGitStatusAnswer,
+  SessionGitStatusQuery,
+} from './workspace-fs.js';
 import type { Watch } from './watch.js';
 
 /*
@@ -567,7 +579,7 @@ export interface ModulePlacement {
    * sessions, titles included (`{ sessions, next?, failed? }`, `exec-wire.ts` `ExecQueryResult`);
    * asked only for a reader allowed them (an owner or a host, OV-8), never stored.
    */
-  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check' | 'session.item.diff' | 'session.diff.file', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  query?(machine: string, op: 'place.check' | 'models.list' | 'past.list' | 'past.info.get' | 'pane.tabs' | 'pane.screen.check' | 'session.item.diff' | 'session.diff.file' | 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find', args: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /**
    * Feature `session.close` (docs/HOSTS.md §4.26, docs/design/session-placement §5.7; only to a
    * machine whose executor lists `pane.close`): ask the machine running `sessionKey` on `instance`
@@ -965,6 +977,16 @@ export interface KernelContext {
      * recorded changes to one file across the session or a single turn, on demand and bounded.
      */
     diffFile?(q: SessionDiffFileQuery, origin: Origin): Promise<{ ok: true; value: SessionDiffFileAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** `session.git.status` (feature `session.git`, SI-10): live working-tree git status. */
+    gitStatus?(q: SessionGitStatusQuery, origin: Origin): Promise<{ ok: true; value: SessionGitStatusAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** `session.git.diff` (feature `session.git`, SI-10): live uncommitted git diff for one file. */
+    gitDiff?(q: SessionGitDiffQuery, origin: Origin): Promise<{ ok: true; value: SessionGitDiffAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** `session.fs.list` (feature `session.fs`, SI-10): read-only single-directory listing. */
+    fsList?(q: SessionFsListQuery, origin: Origin): Promise<{ ok: true; value: SessionFsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** `session.fs.read` (feature `session.fs`, SI-10): bounded text file read (binary/oversized/secret metadata only). */
+    fsRead?(q: SessionFsReadQuery, origin: Origin): Promise<{ ok: true; value: SessionFsReadAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** `session.fs.find` (feature `session.fs`, SI-10): bounded read-only file search by name/glob. */
+    fsFind?(q: SessionFsFindQuery, origin: Origin): Promise<{ ok: true; value: SessionFsFindAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     /**
      * `session.close` (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9), with the same
      * answer and codes as the frame, as `origin`: end the agent agents-io started in a herdr tab for

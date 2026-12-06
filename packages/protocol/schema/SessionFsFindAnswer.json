@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionFsFindAnswer",
+  "type": "object",
+  "required": [
+    "path",
+    "entries",
+    "truncated"
+  ],
+  "properties": {
+    "path": {
+      "maxLength": 1024,
+      "type": "string"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "path",
+          "kind",
+          "ignored",
+          "changed"
+        ],
+        "properties": {
+          "name": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "file",
+                "type": "string"
+              },
+              {
+                "const": "dir",
+                "type": "string"
+              },
+              {
+                "const": "symlink",
+                "type": "string"
+              },
+              {
+                "const": "other",
+                "type": "string"
+              }
+            ]
+          },
+          "size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mtimeMs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ignored": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "secret": {
+            "const": true,
+            "type": "boolean"
+          },
+          "symlinkTargetOutside": {
+            "const": true,
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "nextCursor": {
+      "type": "string"
+    }
+  }
+}

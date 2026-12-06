@@ -375,6 +375,12 @@ function resolveMissingTarget(absCandidate: string): string | undefined {
       const realAnc = realpathSync(cur);
       return parts.length ? join(realAnc, ...parts.reverse()) : realAnc;
     } catch {
+      // A dangling/unresolvable symlink in the target or any intermediate component fails closed.
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return undefined;
+      } catch {
+        // does not exist
+      }
       const parent = dirname(cur);
       if (parent === cur) return undefined;
       const base = cur.slice(parent === sep ? 1 : parent.length + 1);
@@ -1184,12 +1190,18 @@ function formatDiffCursor(c: DiffCursor): string {
  * Always makes forward progress (emits at least one line when one exists) so a caller can page
  * through any diff deterministically with `nextCursor`.
  */
+/** Clamp an optional finite number to an integer in `[min, max]`, falling back on non-finite / NaN inputs. */
+export function clampInt(v: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 export function paginateDiffFiles(
   files: readonly DiffFilePatch[],
   opts: { cursor?: string; maxLines?: number; maxBytes?: number } = {},
 ): { files: DiffFilePatch[]; truncated: boolean; nextCursor?: string } {
-  const maxLines = Math.max(1, Math.min(WORKSPACE_LIMITS.maxDiffLines, Math.floor(opts.maxLines ?? WORKSPACE_LIMITS.defaultMaxDiffLines)));
-  const maxBytes = Math.max(1024, Math.min(WORKSPACE_LIMITS.maxDiffBytes, Math.floor(opts.maxBytes ?? WORKSPACE_LIMITS.defaultMaxDiffBytes)));
+  const maxLines = clampInt(opts.maxLines, WORKSPACE_LIMITS.defaultMaxDiffLines, 1, WORKSPACE_LIMITS.maxDiffLines);
+  const maxBytes = clampInt(opts.maxBytes, WORKSPACE_LIMITS.defaultMaxDiffBytes, 1024, WORKSPACE_LIMITS.maxDiffBytes);
   const start = parseDiffCursor(opts.cursor);
 
   const out: DiffFilePatch[] = [];
@@ -1249,8 +1261,8 @@ export function paginateDiffEntries(
   entries: readonly SessionDiffFileEntry[],
   opts: { cursor?: string; maxLines?: number; maxBytes?: number } = {},
 ): { entries: SessionDiffFileEntry[]; truncated: boolean; nextCursor?: string } {
-  const maxLines = Math.max(1, Math.min(WORKSPACE_LIMITS.maxDiffLines, Math.floor(opts.maxLines ?? WORKSPACE_LIMITS.defaultMaxDiffLines)));
-  const maxBytes = Math.max(1024, Math.min(WORKSPACE_LIMITS.maxDiffBytes, Math.floor(opts.maxBytes ?? WORKSPACE_LIMITS.defaultMaxDiffBytes)));
+  const maxLines = clampInt(opts.maxLines, WORKSPACE_LIMITS.defaultMaxDiffLines, 1, WORKSPACE_LIMITS.maxDiffLines);
+  const maxBytes = clampInt(opts.maxBytes, WORKSPACE_LIMITS.defaultMaxDiffBytes, 1024, WORKSPACE_LIMITS.maxDiffBytes);
   const start = parseDiffCursor(opts.cursor);
 
   const out: SessionDiffFileEntry[] = [];

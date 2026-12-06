@@ -7,6 +7,16 @@ import type {
   RequestChangeEvent,
   RequestsListAnswer,
   SessionFilesAnswer,
+  SessionFsFindAnswer,
+  SessionFsFindQuery,
+  SessionFsListAnswer,
+  SessionFsListQuery,
+  SessionFsReadAnswer,
+  SessionFsReadQuery,
+  SessionGitDiffAnswer,
+  SessionGitDiffQuery,
+  SessionGitStatusAnswer,
+  SessionGitStatusQuery,
   SessionHistoryPage,
   SessionInfoAnswer,
   SessionInfoQuery,
@@ -1099,6 +1109,11 @@ export interface KernelBackend {
   sessionFiles(sessionKey: string, origin: Origin, opts?: { turnId?: string }): Promise<{ ok: true; value: SessionFilesAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   sessionItemDiff(q: SessionItemDiffQuery, origin: Origin): Promise<{ ok: true; value: SessionItemDiffAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   sessionDiffFile(q: SessionDiffFileQuery, origin: Origin): Promise<{ ok: true; value: SessionDiffFileAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionGitStatus(q: SessionGitStatusQuery, origin: Origin): Promise<{ ok: true; value: SessionGitStatusAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionGitDiff(q: SessionGitDiffQuery, origin: Origin): Promise<{ ok: true; value: SessionGitDiffAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionFsList(q: SessionFsListQuery, origin: Origin): Promise<{ ok: true; value: SessionFsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionFsRead(q: SessionFsReadQuery, origin: Origin): Promise<{ ok: true; value: SessionFsReadAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  sessionFsFind(q: SessionFsFindQuery, origin: Origin): Promise<{ ok: true; value: SessionFsFindAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
@@ -1370,6 +1385,51 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: sessions.diffFile refused origin (${refused})`);
         }
         return live().sessionDiffFile(q as SessionDiffFileQuery, origin);
+      },
+      gitStatus: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.gitStatus takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.gitStatus takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.gitStatus refused origin (${refused})`);
+        }
+        return live().sessionGitStatus(q as SessionGitStatusQuery, origin);
+      },
+      gitDiff: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.gitDiff takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.gitDiff takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.gitDiff refused origin (${refused})`);
+        }
+        return live().sessionGitDiff(q as SessionGitDiffQuery, origin);
+      },
+      fsList: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.fsList takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsList takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.fsList refused origin (${refused})`);
+        }
+        return live().sessionFsList(q as SessionFsListQuery, origin);
+      },
+      fsRead: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.fsRead takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsRead takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.fsRead refused origin (${refused})`);
+        }
+        return live().sessionFsRead(q as SessionFsReadQuery, origin);
+      },
+      fsFind: async (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.fsFind takes (query, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsFind takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          if (refused) throw new Error(`module ${id}: sessions.fsFind refused origin (${refused})`);
+        }
+        return live().sessionFsFind(q as SessionFsFindQuery, origin);
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);

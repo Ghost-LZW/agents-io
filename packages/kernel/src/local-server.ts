@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -85,6 +85,16 @@ export interface LocalHost {
   sessionDiffFileQuery?(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome>;
   /** Feature `requests.list`: open pending requests across sessions (or one session), as the connection's origin; without it the frame is `unsupported`. */
   requestsList?(origin: Origin, opts?: { sessionKey?: string }): Outcome;
+  /** Feature `session.git` (SI-10): live working-tree git status. */
+  sessionGitStatusQuery?(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.git` (SI-10): live uncommitted git diff for one file. */
+  sessionGitDiffQuery?(q: SessionGitDiffQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.fs` (SI-10): read-only single-directory listing. */
+  sessionFsListQuery?(q: SessionFsListQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.fs` (SI-10): bounded text file read. */
+  sessionFsReadQuery?(q: SessionFsReadQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.fs` (SI-10): bounded read-only file search. */
+  sessionFsFindQuery?(q: SessionFsFindQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -549,6 +559,83 @@ export class FrameConn implements Peer {
       if (!this.host.requestsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.list is not supported by this server' });
       try {
         return this.result(f.id, this.host.requestsList(this.origin(f.sessionKey ?? ''), f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : undefined));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.git.status') {
+      if (!this.host.sessionGitStatusQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.git.status is not supported by this server' });
+      try {
+        const q: SessionGitStatusQuery = {
+          sessionKey: f.sessionKey,
+          ...(f.limit !== undefined ? { limit: f.limit } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+        };
+        return this.result(f.id, await this.host.sessionGitStatusQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.git.diff') {
+      if (!this.host.sessionGitDiffQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.git.diff is not supported by this server' });
+      try {
+        const q: SessionGitDiffQuery = {
+          sessionKey: f.sessionKey,
+          path: f.path,
+          ...(f.scope !== undefined ? { scope: f.scope } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
+          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
+        };
+        return this.result(f.id, await this.host.sessionGitDiffQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.fs.list') {
+      if (!this.host.sessionFsListQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.list is not supported by this server' });
+      try {
+        const q: SessionFsListQuery = {
+          sessionKey: f.sessionKey,
+          ...(f.path !== undefined ? { path: f.path } : {}),
+          ...(f.includeIgnored !== undefined ? { includeIgnored: f.includeIgnored } : {}),
+          ...(f.limit !== undefined ? { limit: f.limit } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+        };
+        return this.result(f.id, await this.host.sessionFsListQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.fs.read') {
+      if (!this.host.sessionFsReadQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.read is not supported by this server' });
+      try {
+        const q: SessionFsReadQuery = {
+          sessionKey: f.sessionKey,
+          path: f.path,
+          ...(f.startLine !== undefined ? { startLine: f.startLine } : {}),
+          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
+          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
+        };
+        return this.result(f.id, await this.host.sessionFsReadQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.fs.find') {
+      if (!this.host.sessionFsFindQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.fs.find is not supported by this server' });
+      try {
+        const q: SessionFsFindQuery = {
+          sessionKey: f.sessionKey,
+          ...(f.query !== undefined ? { query: f.query } : {}),
+          ...(f.glob !== undefined ? { glob: f.glob } : {}),
+          ...(f.path !== undefined ? { path: f.path } : {}),
+          ...(f.maxDepth !== undefined ? { maxDepth: f.maxDepth } : {}),
+          ...(f.includeIgnored !== undefined ? { includeIgnored: f.includeIgnored } : {}),
+          ...(f.limit !== undefined ? { limit: f.limit } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+        };
+        return this.result(f.id, await this.host.sessionFsFindQuery(q, this.origin(f.sessionKey)));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

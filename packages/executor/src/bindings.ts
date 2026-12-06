@@ -1506,6 +1506,7 @@ export class HostRuntime {
           ...(this.paneDeps ? [EXEC_FEATURES.paneTab, EXEC_FEATURES.listenLine] : []),
           EXEC_FEATURES.pastInfo,
           EXEC_FEATURES.itemDiff,
+          EXEC_FEATURES.workspace,
         ],
       },
       inventory: await this.inventory(),

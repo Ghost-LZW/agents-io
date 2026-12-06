@@ -1,7 +1,23 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { CONSENT_CODE_PATTERN, EXEC_QUERY_OPS, type CatalogEntry, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult, type ModelSourceError, type ModelSourceResult } from '@agents-io/protocol';
+import {
+  CONSENT_CODE_PATTERN,
+  EXEC_QUERY_OPS,
+  workspaceFsFind,
+  workspaceFsList,
+  workspaceFsRead,
+  workspaceGitDiff,
+  workspaceGitStatus,
+  type CatalogEntry,
+  type ExecPaneInfo,
+  type ExecQuery,
+  type ExecQueryError,
+  type ExecQueryResult,
+  type GitDiffScope,
+  type ModelSourceError,
+  type ModelSourceResult,
+} from '@agents-io/protocol';
 import { readPaneDefault, type ExecutorConfig, type Instance, type PaneSettings } from './config.js';
 import { resolveCwd } from './open-args.js';
 import { SCREEN_LINES } from './observe/screen.js';
@@ -74,6 +90,16 @@ export async function answerQuery(
   }
   if (q.op === 'session.diff.file') {
     const r = await extra!.diffFile!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
+  if (
+    q.op === 'workspace.git.status' ||
+    q.op === 'workspace.git.diff' ||
+    q.op === 'workspace.fs.list' ||
+    q.op === 'workspace.fs.read' ||
+    q.op === 'workspace.fs.find'
+  ) {
+    const r = await workspaceQuery(q.op, q.args, cfg);
     return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
   }
   if (q.op === 'pane.screen.check') {
@@ -218,4 +244,99 @@ export function shortenHome(path: string, home: string = homedir()): string {
     if (path.startsWith(base + sep)) return `~${path.slice(base.length)}`;
   }
   return path;
+}
+
+/**
+ * Feature `workspace` (INVARIANTS SI-10): read-only git status/diff and workspace browsing on this
+ * executor's disk. Validates `cwd` and every `extraDir` against `cfg.cwdRoots` and denies secrets
+ * across the executor link (`allowSecrets: false`).
+ */
+async function workspaceQuery(
+  op: 'workspace.git.status' | 'workspace.git.diff' | 'workspace.fs.list' | 'workspace.fs.read' | 'workspace.fs.find',
+  args: Record<string, unknown>,
+  cfg: ExecutorConfig,
+): Promise<{ ok: true; value: unknown } | { ok: false; error: ExecQueryError }> {
+  const rawCwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
+  if (!rawCwd) return { ok: false, error: no('invalid_args', 'cwd is required') };
+  const checkedCwd = resolveCwd(rawCwd, cfg);
+  if (!checkedCwd.ok) return { ok: false, error: checkedCwd.error };
+  const cwd = checkedCwd.value;
+
+  const extraDirs: string[] = [];
+  if (Array.isArray(args.extraDirs)) {
+    for (const d of args.extraDirs) {
+      if (typeof d !== 'string' || !d.trim()) continue;
+      const checked = resolveCwd(d.trim(), cfg);
+      if (checked.ok) extraDirs.push(checked.value);
+    }
+  }
+  const changedPaths = new Set<string>(
+    Array.isArray(args.changedPaths) ? args.changedPaths.filter((p): p is string => typeof p === 'string' && p.length > 0) : [],
+  );
+  // Secrets never cross the executor link by default (SI-10).
+  const allowSecrets = false;
+
+  if (op === 'workspace.git.status') {
+    const r = await workspaceGitStatus({
+      cwd,
+      ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
+      changedPaths,
+    });
+    return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
+  }
+  if (op === 'workspace.git.diff') {
+    const path = typeof args.path === 'string' && args.path ? args.path : undefined;
+    if (!path) return { ok: false, error: no('invalid_args', 'path is required') };
+    const scope: GitDiffScope = args.scope === 'staged' || args.scope === 'unstaged' ? args.scope : 'head';
+    const r = await workspaceGitDiff({
+      cwd,
+      path,
+      scope,
+      ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
+      ...(typeof args.maxLines === 'number' ? { maxLines: args.maxLines } : {}),
+      ...(typeof args.maxBytes === 'number' ? { maxBytes: args.maxBytes } : {}),
+      allowSecrets,
+    });
+    return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
+  }
+  if (op === 'workspace.fs.list') {
+    const r = await workspaceFsList({
+      cwd,
+      extraDirs,
+      ...(typeof args.path === 'string' ? { path: args.path } : {}),
+      ...(typeof args.includeIgnored === 'boolean' ? { includeIgnored: args.includeIgnored } : {}),
+      ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
+      changedPaths,
+    });
+    return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
+  }
+  if (op === 'workspace.fs.read') {
+    const path = typeof args.path === 'string' && args.path ? args.path : undefined;
+    if (!path) return { ok: false, error: no('invalid_args', 'path is required') };
+    const r = await workspaceFsRead({
+      cwd,
+      extraDirs,
+      path,
+      ...(typeof args.startLine === 'number' ? { startLine: args.startLine } : {}),
+      ...(typeof args.maxLines === 'number' ? { maxLines: args.maxLines } : {}),
+      ...(typeof args.maxBytes === 'number' ? { maxBytes: args.maxBytes } : {}),
+      allowSecrets,
+    });
+    return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
+  }
+  const r = await workspaceFsFind({
+    cwd,
+    extraDirs,
+    ...(typeof args.query === 'string' ? { query: args.query } : {}),
+    ...(typeof args.glob === 'string' ? { glob: args.glob } : {}),
+    ...(typeof args.path === 'string' ? { path: args.path } : {}),
+    ...(typeof args.maxDepth === 'number' ? { maxDepth: args.maxDepth } : {}),
+    ...(typeof args.includeIgnored === 'boolean' ? { includeIgnored: args.includeIgnored } : {}),
+    ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+    ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
+    changedPaths,
+  });
+  return r.ok ? { ok: true, value: r.value } : { ok: false, error: no(r.code, r.message) };
 }

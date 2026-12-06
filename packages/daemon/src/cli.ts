@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 import { DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -181,10 +181,16 @@ local ends (as the local principal)
   aio files     <session key> [--turn <turn id>] [--json]                (files changed (+added −removed) and read in a session or one turn,
                                                                         newest first, paths relative to cwd else ~/…; --json: SessionFilesAnswer;
                                                                         65 not_found; 69 older daemon; 77 not allowed)
-  aio diff      <session key> (--item <item id> [--path <p>] | <path> [--turn <turn id>]) [--cursor <c>] [--max-lines n] [--max-bytes n] [--json]
-                                                                       (structured hunks of one file-change item or one file's recorded changes;
-                                                                        never in the event stream; 65 not_found/outside_scope; 69 older daemon;
-                                                                        75 machine away; 77 not allowed)
+  aio diff      <session key> (--item <item id> [--path <p>] | <path> [--turn <turn id>] | --git <path> | --git-status) [--cursor <c>] [--max-lines n] [--max-bytes n] [--json]
+                                                                       (structured hunks of one file-change item, one file's recorded changes,
+                                                                        or live git working-tree diff/status; never in the event stream;
+                                                                        65 not_found/outside_scope; 69 older daemon; 75 away; 77 not allowed)
+  aio git       (status <session key> [--limit n] [--cursor <c>] | diff <session key> <path> [--scope head|staged|unstaged] [--cursor <c>] [--max-lines n] [--max-bytes n]) [--json]
+                                                                       (working tree git status and uncommitted diff against HEAD on the
+                                                                        session's machine; returns isGit=false outside git checkouts)
+  aio fs        (ls <session key> [<path>] [--no-ignored] [--limit n] [--cursor <c>] | read <session key> <path> [--start-line n] [--max-lines n] [--max-bytes n] | find <session key> [--query q] [--glob g] [--path p] [--max-depth n] [--ignored] [--limit n] [--cursor <c>]) [--json]
+                                                                       (read-only workspace browse inside session cwd and declared extra dirs;
+                                                                        binary/oversized/secret files return metadata only, never bytes)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
@@ -306,6 +312,8 @@ const EXAMPLES: Record<string, string[]> = {
   info: ['aio info s:coder:abc123', 'aio info --native local claude-code abc123 --json'],
   files: ['aio files s:coder:abc123', 'aio files s:coder:abc123 --turn t_1 --json'],
   diff: ['aio diff s:coder:abc123 --item call_1', 'aio diff s:coder:abc123 src/app.ts --turn t_1 --json'],
+  git: ['aio git status s:coder:abc123 --json', 'aio git diff s:coder:abc123 src/app.ts'],
+  fs: ['aio fs ls s:coder:abc123 src', 'aio fs read s:coder:abc123 src/app.ts --start-line 1 --max-lines 80', 'aio fs find s:coder:abc123 --glob "*.ts" --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
@@ -514,6 +522,14 @@ export function parseCli(argv: string[]): CliArgs {
         cursor: { type: 'string' },
         'max-lines': { type: 'string' },
         'max-bytes': { type: 'string' },
+        git: { type: 'string' },
+        'git-status': { type: 'boolean' },
+        ignored: { type: 'boolean' },
+        'no-ignored': { type: 'boolean' },
+        'start-line': { type: 'string' },
+        query: { type: 'string' },
+        glob: { type: 'string' },
+        'max-depth': { type: 'string' },
       },
     });
   } catch (e) {
@@ -528,7 +544,7 @@ export function parseCli(argv: string[]): CliArgs {
   if (values.times !== undefined && !/^[1-9]\d*$/.test(values.times)) throw new ConfigError('--times must be a positive number');
   if (values.next !== undefined && !/^[1-9]\d*$/.test(values.next)) throw new ConfigError('--next must be a positive number');
   if (values.sequence !== undefined && !/^\d+$/.test(values.sequence)) throw new ConfigError('--sequence must be a whole number');
-  if (values.scope !== undefined && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
+  if (values.scope !== undefined && cmd !== 'git' && cmd !== 'diff' && values.scope !== 'thread' && values.scope !== 'chat') throw new ConfigError('--scope must be thread or chat');
   if (values.state !== undefined && !['working', 'done', 'failed', 'none'].includes(values.state)) throw new ConfigError('--state must be working, done, failed or none');
   // `aio <command> --help`: that command's usage (`rest` keeps the command's name for it).
   if (values.help) return { cmd: 'help', values, rest: positionals };
@@ -1707,17 +1723,38 @@ async function filesCmd(a: CliArgs): Promise<number> {
 async function diffCmd(a: CliArgs): Promise<number> {
   const sessionKey = a.rest[0]?.trim();
   const itemId = str(a, 'item');
+  const gitPath = str(a, 'git');
+  const gitStatus = a.values['git-status'] === true;
   const posPath = a.rest[1]?.trim();
   const optPath = str(a, 'path');
   const turnId = str(a, 'turn');
+  const rawScope = str(a, 'scope');
   const cursor = str(a, 'cursor');
   const maxLines = posIntOpt(a, 'max-lines');
   const maxBytes = posIntOpt(a, 'max-bytes');
   if (!sessionKey) {
-    throw new ConfigError('usage: aio diff <session key> (--item <itemId> [--path <p>] | <path> [--turn <turnId>]) [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+    throw new ConfigError('usage: aio diff <session key> (--item <itemId> [--path <p>] | <path> [--turn <turnId>] | --git <path> | --git-status) [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+  }
+  if (a.rest.length > 2) {
+    throw new ConfigError('aio diff: unexpected extra arguments');
+  }
+  if (gitStatus) {
+    if (gitPath || itemId || posPath || optPath || turnId || rawScope) {
+      throw new ConfigError('aio diff: --git-status cannot be combined with --git, --item, <path>, --path, --turn, or --scope');
+    }
+    return runGitStatus(a, sessionKey);
+  }
+  if (gitPath) {
+    if (itemId || posPath || optPath || turnId) {
+      throw new ConfigError('aio diff: --git cannot be combined with --item, <path>, --path, or --turn');
+    }
+    return runGitDiff(a, sessionKey, gitPath);
+  }
+  if (rawScope) {
+    throw new ConfigError('aio diff: --scope is only valid with --git <path>');
   }
   if (!itemId && !posPath) {
-    throw new ConfigError('aio diff: specify --item <itemId> or a <path>');
+    throw new ConfigError('aio diff: specify --item <itemId>, a <path>, --git <path>, or --git-status');
   }
   if (itemId && posPath) {
     throw new ConfigError('aio diff: use --path <p> to filter --item <itemId>, not a second positional');
@@ -1727,9 +1764,6 @@ async function diffCmd(a: CliArgs): Promise<number> {
   }
   if (posPath && optPath) {
     throw new ConfigError('aio diff: pass a file path positionally, not with --path');
-  }
-  if (a.rest.length > 2) {
-    throw new ConfigError('aio diff: unexpected extra arguments');
   }
   const client = await LocalClient.connect(socketOf(a));
   try {
@@ -1770,6 +1804,266 @@ async function diffCmd(a: CliArgs): Promise<number> {
       if (e.code === 'away' || e.code === 'machine_away' || e.code === 'unreachable') return 75;
       if (e.code === 'not_found' || e.code === 'outside_scope' || e.code === 'invalid_path') return 65;
       return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function featureSupported(client: LocalClient, feature: string, cmdName: string): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes(feature)) return true;
+  console.error(`aio ${cmdName}: this daemon is older: it has no ${feature} (upgrade it)`);
+  return false;
+}
+
+function workspaceErrorCode(e: CommandError): number {
+  if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+  if (e.code === 'away' || e.code === 'machine_away' || e.code === 'unreachable') return 75;
+  if (['not_found', 'outside_scope', 'invalid_path', 'not_a_file', 'not_a_directory', 'machine_unknown'].includes(e.code)) return 65;
+  return 1;
+}
+
+export function formatGitStatusLines(r: SessionGitStatusAnswer): string[] {
+  if (!r.isGit) return [`(not a git checkout: ${r.reason})`];
+  const hdr: string[] = [];
+  if (r.branch) hdr.push(`branch=${escapeTerminalPath(r.branch)}`);
+  if (r.head) hdr.push(`head=${escapeTerminalPath(r.head.slice(0, 12))}`);
+  if (r.ahead || r.behind) hdr.push(`+${r.ahead ?? 0}/-${r.behind ?? 0}`);
+  const lines = hdr.length ? [hdr.join(' ')] : [];
+  if (r.entries.length === 0) {
+    lines.push('(working tree clean)');
+    return lines;
+  }
+  for (const e of r.entries) {
+    const xy = escapeTerminalPath(`${e.index}${e.worktree}`);
+    const label = e.fromPath ? `${escapeTerminalPath(e.fromPath)} -> ${escapeTerminalPath(e.path)}` : escapeTerminalPath(e.path);
+    const flags = [e.changed ? 'session' : undefined, e.secret ? 'secret' : undefined].filter(Boolean);
+    lines.push(`${xy} ${e.status.padEnd(10)} ${label}${flags.length ? ` [${flags.join(', ')}]` : ''}`);
+  }
+  if (r.truncated) lines.push(`(truncated ${r.entries.length}/${r.total}${r.nextCursor ? `; next cursor: ${escapeTerminalPath(r.nextCursor)}` : ''})`);
+  return lines;
+}
+
+export function formatGitDiffLines(r: SessionGitDiffAnswer): string[] {
+  if (!r.isGit) return [`(not a git checkout: ${r.reason})`];
+  const label = r.fromPath ? `${escapeTerminalPath(r.fromPath)} -> ${escapeTerminalPath(r.path)}` : escapeTerminalPath(r.path);
+  const tags: string[] = [r.scope, r.status];
+  if (r.added !== undefined || r.removed !== undefined) tags.push(`+${r.added ?? 0} -${r.removed ?? 0}`);
+  if (r.binary) tags.push(`binary${r.size !== undefined ? ` (${r.size} bytes)` : ''}`);
+  if (r.oversized) tags.push(`oversized (${r.size ?? 0} bytes)`);
+  if (r.redacted === 'secret') tags.push('secret redacted');
+  else if (r.secret) tags.push('secret');
+  const lines = [`=== ${label} [${tags.join(', ')}] ===`];
+  for (const h of r.hunks) {
+    lines.push(`@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@${h.header ? ` ${escapeTerminalPath(h.header)}` : ''}`);
+    for (const l of h.lines) {
+      const prefix = l.kind === 'add' ? '+' : l.kind === 'remove' ? '-' : ' ';
+      lines.push(`${prefix}${escapeTerminalPath(l.text)}`);
+    }
+  }
+  if (r.truncated) lines.push(`(truncated${r.nextCursor ? `; next cursor: ${escapeTerminalPath(r.nextCursor)}` : ''})`);
+  return lines;
+}
+
+export function formatFsEntriesLines(entries: SessionFsListAnswer['entries'], truncated: boolean, nextCursor?: string): string[] {
+  if (entries.length === 0) return ['(empty)'];
+  const lines = entries.map((e) => {
+    const kind = e.kind === 'dir' ? 'd' : e.kind === 'symlink' ? 'l' : e.kind === 'file' ? '-' : '?';
+    const size = e.size !== undefined ? String(e.size).padStart(8) : ''.padStart(8);
+    const flags = [
+      e.changed ? 'changed' : undefined,
+      e.ignored ? 'ignored' : undefined,
+      e.secret ? 'secret' : undefined,
+      e.symlinkTargetOutside ? 'outside-link' : undefined,
+    ].filter(Boolean);
+    return `${kind} ${size}  ${escapeTerminalPath(e.path)}${flags.length ? `  [${flags.join(', ')}]` : ''}`;
+  });
+  if (truncated) lines.push(`(truncated${nextCursor ? `; next cursor: ${escapeTerminalPath(nextCursor)}` : ''})`);
+  return lines;
+}
+
+export function formatFsReadLines(r: SessionFsReadAnswer): string[] {
+  if (r.kind === 'binary') return [`(${escapeTerminalPath(r.path)}: binary, ${r.size} bytes)`];
+  if (r.kind === 'oversized') return [`(${escapeTerminalPath(r.path)}: oversized, ${r.size} bytes > ${r.maxBytes} max)`];
+  if (r.kind === 'secret') return [`(${escapeTerminalPath(r.path)}: secret file blocked, ${r.size} bytes)`];
+  const lines = r.content === '' ? [] : r.content.split('\n').map((l, i) => `${String(r.startLine + i).padStart(5)} | ${escapeTerminalPath(l)}`);
+  if (r.truncated) lines.push(`(truncated; next --start-line ${r.nextStartLine})`);
+  return lines.length ? lines : ['(empty file)'];
+}
+
+async function runGitStatus(a: CliArgs, sessionKey: string): Promise<number> {
+  const limit = posIntOpt(a, 'limit');
+  const cursor = str(a, 'cursor');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.sessionGitStatus({
+        sessionKey,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else for (const line of formatGitStatusLines(r)) console.log(line);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await featureSupported(client, 'session.git', 'git'))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      return workspaceErrorCode(e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function runGitDiff(a: CliArgs, sessionKey: string, path: string): Promise<number> {
+  const rawScope = str(a, 'scope');
+  if (rawScope !== undefined && rawScope !== 'head' && rawScope !== 'staged' && rawScope !== 'unstaged') {
+    throw new ConfigError('--scope for git diff must be head, staged, or unstaged');
+  }
+  const scope = rawScope as GitDiffScope | undefined;
+  const cursor = str(a, 'cursor');
+  const maxLines = posIntOpt(a, 'max-lines');
+  const maxBytes = posIntOpt(a, 'max-bytes');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.sessionGitDiff({
+        sessionKey,
+        path,
+        ...(scope ? { scope } : {}),
+        ...(cursor ? { cursor } : {}),
+        ...(maxLines !== undefined ? { maxLines } : {}),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+      });
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else for (const line of formatGitDiffLines(r)) console.log(line);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await featureSupported(client, 'session.git', 'git'))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      return workspaceErrorCode(e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * `aio git status <sessionKey> [--limit <n>] [--cursor <c>] [--json]`
+ * `aio git diff <sessionKey> <path> [--scope head|staged|unstaged] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]`
+ */
+async function gitCmd(a: CliArgs): Promise<number> {
+  const [sub, sessionKey, path, ...extra] = a.rest;
+  if (sub === 'status') {
+    if (!sessionKey || path !== undefined) throw new ConfigError('usage: aio git status <session key> [--limit <n>] [--cursor <c>] [--json]');
+    return runGitStatus(a, sessionKey);
+  }
+  if (sub === 'diff') {
+    if (!sessionKey || !path || extra.length > 0) throw new ConfigError('usage: aio git diff <session key> <path> [--scope head|staged|unstaged] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+    return runGitDiff(a, sessionKey, path);
+  }
+  throw new ConfigError('usage: aio git (status <session key> | diff <session key> <path>) […] [--json]');
+}
+
+/**
+ * `aio fs ls <sessionKey> [<path>] [--no-ignored] [--limit <n>] [--cursor <c>] [--json]`
+ * `aio fs read <sessionKey> <path> [--start-line <n>] [--max-lines <n>] [--max-bytes <n>] [--json]`
+ * `aio fs find <sessionKey> [--query <q>] [--glob <g>] [--path <p>] [--max-depth <n>] [--ignored] [--limit <n>] [--cursor <c>] [--json]`
+ */
+async function fsCmd(a: CliArgs): Promise<number> {
+  const [sub, sessionKey, arg3, ...extra] = a.rest;
+  if (!sub || !sessionKey) {
+    throw new ConfigError('usage: aio fs (ls <key> [<path>] | read <key> <path> | find <key>) […] [--json]');
+  }
+  if (a.values.ignored === true && a.values['no-ignored'] === true) {
+    throw new ConfigError('aio fs: --ignored and --no-ignored cannot be combined');
+  }
+  const optPath = str(a, 'path');
+  if (sub === 'ls' || sub === 'list') {
+    if (extra.length > 0) throw new ConfigError('usage: aio fs ls <session key> [<path>] [--no-ignored] [--limit <n>] [--cursor <c>] [--json]');
+    if (arg3 && optPath) throw new ConfigError('aio fs ls: pass <path> positionally or with --path, not both');
+  } else if (sub === 'read') {
+    if (arg3 && optPath) throw new ConfigError('aio fs read: pass <path> positionally or with --path, not both');
+    if (!(arg3 ?? optPath) || extra.length > 0) throw new ConfigError('usage: aio fs read <session key> <path> [--start-line <n>] [--max-lines <n>] [--max-bytes <n>] [--json]');
+  } else if (sub === 'find') {
+    if (arg3 !== undefined || extra.length > 0) throw new ConfigError('usage: aio fs find <session key> [--query <q>] [--glob <g>] [--path <p>] [--max-depth <n>] [--ignored] [--limit <n>] [--cursor <c>] [--json]');
+  } else {
+    throw new ConfigError('usage: aio fs (ls <key> [<path>] | read <key> <path> | find <key>) […] [--json]');
+  }
+
+  const limit = posIntOpt(a, 'limit');
+  const cursor = str(a, 'cursor');
+  const startLine = posIntOpt(a, 'start-line');
+  const maxLines = posIntOpt(a, 'max-lines');
+  const maxBytes = posIntOpt(a, 'max-bytes');
+  const maxDepth = posIntOpt(a, 'max-depth');
+
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      if (sub === 'ls' || sub === 'list') {
+        const includeIgnored = a.values['no-ignored'] === true ? false : a.values.ignored === true ? true : undefined;
+        const path = arg3 ?? optPath;
+        const r = await client.sessionFsList({
+          sessionKey,
+          ...(path ? { path } : {}),
+          ...(includeIgnored !== undefined ? { includeIgnored } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(cursor ? { cursor } : {}),
+        });
+        if (a.values.json) console.log(JSON.stringify(r, null, 2));
+        else for (const line of formatFsEntriesLines(r.entries, r.truncated, r.nextCursor)) console.log(line);
+        return 0;
+      }
+      if (sub === 'read') {
+        const path = (arg3 ?? optPath)!;
+        const r = await client.sessionFsRead({
+          sessionKey,
+          path,
+          ...(startLine !== undefined ? { startLine } : {}),
+          ...(maxLines !== undefined ? { maxLines } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+        });
+        if (a.values.json) console.log(JSON.stringify(r, null, 2));
+        else for (const line of formatFsReadLines(r)) console.log(line);
+        return 0;
+      }
+      const query = str(a, 'query');
+      const glob = str(a, 'glob');
+      const includeIgnored = a.values.ignored === true ? true : undefined;
+      const r: SessionFsFindAnswer = await client.sessionFsFind({
+        sessionKey,
+        ...(query ? { query } : {}),
+        ...(glob ? { glob } : {}),
+        ...(optPath ? { path: optPath } : {}),
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+        ...(includeIgnored !== undefined ? { includeIgnored } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else for (const line of formatFsEntriesLines(r.entries, r.truncated, r.nextCursor)) console.log(line);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await featureSupported(client, 'session.fs', 'fs'))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      return workspaceErrorCode(e);
     }
   } finally {
     client.close();
@@ -3912,7 +4206,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, requests: requestsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
