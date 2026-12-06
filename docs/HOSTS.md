@@ -1430,6 +1430,11 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
   - `notices.read(origin, opts?)`, `notices.ack(origin, opts)`, and `notices.onChange(origin, fn)` (owner feed access across owner principals; ID-10 `moduleOriginRefusal` and `origin.kind === "human"` enforced for external modules).
 - **CLI**: `aio requests [--session <key>] [--json]` (exits 0, 2 usage, 65 `not_found`, 69 older daemon, 77 not allowed). `aio notify [--all] [--follow] [--json] [--no-ack]` adds `--no-ack` for non-destructive feed reads.
 
+### 4.40 Completed and failed turn owner feed notices (feature `feed.turns`; INVARIANTS WN-9)
+
+- **Rule**: When a live, non-subagent conversation turn (`turn.started` / `turn.adopted` observed in the current daemon process) completes with `status: "failed"`, or completes normally after running at least `waits.turnNoticeAfterMs` (default `30000` ms; `0` disables), and neither an active owner `Wait` (covering `turn` or `finished`) nor an active session waiter already covers the child, the daemon writes one wait-free owner feed notice (`code: "turn.completed"` or `"turn.failed"`, `eventId: "turn-notice:<sessionKey>:<turnId>"`, `target: sessionKey`) carrying the turn's error line and bounded `lastText` (up to 1000 chars).
+- **Exclusions**: Cancelled turns, `run:` sessions, harness-spawned subagent children, historical/replayed observed turns, and quick back-and-forth turns under `waits.turnNoticeAfterMs` do not emit feed notices. Focus/seen tracking remains client-side; every client and `aio notify` read the same durable feed notices.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

@@ -857,6 +857,8 @@ export class Gateway {
   readonly startedAt = Date.now();
   private readonly log: LogFn;
   private stopped = false;
+  /** Feature `feed.turns`: start timestamp (ms) of live turns seen since daemon startup (`sessionKey\0turnId -> ts`). */
+  private readonly liveTurnStarts = new Map<string, number>();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -1308,8 +1310,21 @@ export class Gateway {
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
+      if (b.t === 'turn.started' || b.t === 'turn.adopted') {
+        if (e.ts >= this.startedAt - 5_000 && this.isOurSession(e.sessionKey)) {
+          this.liveTurnStarts.set(`${e.sessionKey}\0${b.turnId}`, e.ts);
+          if (this.liveTurnStarts.size > 2048) {
+            const oldest = this.liveTurnStarts.keys().next().value;
+            if (oldest !== undefined) this.liveTurnStarts.delete(oldest);
+          }
+        }
+      }
       if (b.t === 'turn.completed') {
         this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done', e.ts);
+        const key = `${e.sessionKey}\0${b.turnId}`;
+        const startedAt = this.liveTurnStarts.get(key);
+        this.liveTurnStarts.delete(key);
+        this.maybeWriteTurnFeedNotice(e, b, startedAt);
       }
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -7304,6 +7319,54 @@ ${a.summary}` }],
       if (hit && hit.found) return hit;
     }
     return undefined;
+  }
+
+  /**
+   * Feature `feed.turns` (docs/HOSTS.md §4.40): write a wait-free owner feed notice (WN-9) for a
+   * live non-subagent turn that failed or ran at least `waits.turnNoticeAfterMs` (default 30 s)
+   * when no active owner or upstream-session wait already covers the session.
+   */
+  private maybeWriteTurnFeedNotice(e: SessionEvent, b: BodyOf<'turn.completed'>, startedAt: number | undefined): void {
+    if (this.stopped || startedAt === undefined) return;
+    const thresholdMs = this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 30_000;
+    if (thresholdMs <= 0) return;
+    if (b.status === 'interrupted') return;
+    if (!this.isOurSession(e.sessionKey) || e.sessionKey.startsWith('run:') || e.sessionKey.startsWith('subagent:')) return;
+    if (this.dispatches.list({ of: e.sessionKey, active: true, limit: 1 }).some((d) => d.kind === 'subagent')) return;
+    const owners = new Set(this.ownerPrincipals());
+    if (owners.size === 0) return;
+    const activeWaits = this.waits.dispatcher.registry.list({ child: e.sessionKey, state: 'active' });
+    for (const w of activeWaits) {
+      // Upstream agent session already waits on this child, or an owner wait already writes a turn/finished row.
+      if ('session' in w.waiter) return;
+      if (owners.has(w.waiter.person) && (w.events.includes('turn') || w.events.includes('finished'))) return;
+    }
+    const failed = b.status === 'failed';
+    const elapsedMs = Math.max(0, e.ts - startedAt);
+    if (!failed && elapsedMs < thresholdMs) return;
+
+    const head = this.hub.log.head(e.sessionKey);
+    const from = Math.max(0, head - 200);
+    let lastText = '';
+    for (const ev of this.hub.log.read(e.sessionKey, from, head)) {
+      if (ev.visibility !== 'participants' || ev.turnId !== b.turnId) continue;
+      if (ev.body.t === 'text.snapshot' && typeof ev.body.text === 'string' && ev.body.text.trim()) {
+        lastText = ev.body.text.trim();
+      }
+    }
+    if (lastText.length > 1000) lastText = `…${lastText.slice(-999)}`;
+    const errLine = b.error ? [b.error.code, b.error.message].filter(Boolean).join(': ').trim() : '';
+    const parts = [errLine, lastText].filter(Boolean);
+    const text = (parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.')).slice(0, 2000);
+    this.waits.addOwnerNotice(
+      `turn-notice:${e.sessionKey}:${b.turnId}`,
+      {
+        code: failed ? 'turn.failed' : 'turn.completed',
+        text,
+        target: e.sessionKey,
+      },
+      e.sessionKey,
+    );
   }
 
   /**
