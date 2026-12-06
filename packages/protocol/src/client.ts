@@ -1271,6 +1271,8 @@ export const SessionInfo = Type.Object({
   placement: Type.Optional(Placement),
   /** Feature `session.archive`: when it was put away (epoch ms of its `session.archived`); absent when it is not archived. */
   archivedAt: Type.Optional(Type.Number()),
+  /** When the session ended (epoch ms of its `notice { code: 'session_ended' }`, e.g. an exited or forgotten observed terminal agent); absent while not ended. */
+  endedAt: Type.Optional(Type.Number()),
   /**
    * Feature `sessions.where`: its first and latest durable event (epoch ms), from the session index,
    * the same values its `sessions.past` entry has; absent for a session the index has no row for yet

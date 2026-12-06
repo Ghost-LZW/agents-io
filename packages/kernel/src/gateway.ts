@@ -2511,6 +2511,13 @@ export class Gateway {
         if (e.body.t === 'session.bound') this.topics.setNativeId(sessionKey, e.body.nativeId);
         this.o.onHarnessEvent?.(sessionKey, e);
       },
+      onHarnessClosed: () => {
+        if (this.stopped || !this.isObservedSession(sessionKey)) return;
+        if (this.index.get(sessionKey)?.endedAt === undefined) return;
+        const cur = this.lanes.get(sessionKey);
+        if (!cur || cur !== lane) return;
+        void this.closeLane(sessionKey, cur, 'observed session ended').catch((e) => this.log('warn', `${sessionKey}: closing ended observed lane failed: ${(e as Error).message}`));
+      },
       // The modules' hook (topic titles); a checked turn's once its checked answers settled (U20: what a
       // module reads of it then is past the host's exit check, or held).
       onTurnCompleted: (turnId, status, checked) => this.turnCompleted(sessionKey, turnId, status, checked),
@@ -7305,10 +7312,11 @@ ${a.summary}` }],
     const titled = this.titleOf(sessionKey, row);
     // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
     const observed = bound?.observe.origin === 'pane' ? undefined : bound;
+    const state = placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
     return {
       sessionKey,
       harness: s.harness,
-      state: s.state,
+      state,
       head: s.seq,
       ...(s.turn ? { turnId: s.turn.turnId } : {}),
       queued: s.queued.length,
@@ -7321,6 +7329,7 @@ ${a.summary}` }],
       // SI-1: every listed session has one (its machine and hosting always said).
       placement,
       ...(row?.archivedAt !== undefined ? { archivedAt: row.archivedAt } : {}),
+      ...(row?.endedAt !== undefined ? { endedAt: row.endedAt } : {}),
       // Feature `sessions.where`: the index's own times, the same values its `sessions.past` entry has.
       ...(row?.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
       ...(row?.lastAt !== undefined ? { lastAt: row.lastAt } : {}),
@@ -7458,7 +7467,7 @@ ${a.summary}` }],
     // started is not shown (herdr may have given its id to another tab since).
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
-    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative });
+    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative, endedAt: row?.endedAt });
     let tabShown: Placement['tab'];
     if (running === true) {
       if (observed) {
@@ -7510,7 +7519,9 @@ ${a.summary}` }],
    *    (§1.2: nothing of that machine can be read now);
    *  - an adopted terminal agent whose machine sends no `observed` list at all (no observe there).
    */
-  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined }): boolean | undefined {
+  private runningOf(sessionKey: string, o: { observed: boolean; state: 'ready' | 'away' | undefined; fallback: boolean; machine: string; observeNative: string | undefined; endedAt?: number }): boolean | undefined {
+    // Once an observed session has recorded `session_ended` (and not been re-bound since), it is known not running even if its machine is now away.
+    if (o.observed && o.endedAt !== undefined) return false;
     if (o.fallback || o.state === 'away') return undefined;
     // `aio tui` holds the session in a person's terminal: that terminal is the process running it.
     if (this.takeovers.get(sessionKey)?.takeover.connected) return true;
@@ -8630,8 +8641,10 @@ ${a.summary}` }],
     const title = titled ? { title: titled.title, titleSource: (titled.titleSource === 'explicit' && !explicitOk ? 'session' : titled.titleSource) as PastSession['titleSource'] } : {};
     const cwd = p?.cwd ?? row.cwd;
     const kind = p?.harness?.kind ?? row.kind;
+    const snap = this.hub.snapshot(key);
+    const state = p?.observed === true && row.endedAt !== undefined && p.running !== true ? 'ended' : snap.state;
     return {
-      hosted: { sessionKey: key, ...(agent !== undefined ? { agent } : {}), state: this.hub.snapshot(key).state },
+      hosted: { sessionKey: key, ...(agent !== undefined ? { agent } : {}), state },
       machine: p?.machine ?? row.machine ?? LOCAL_MACHINE,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(kind !== undefined ? { kind } : {}),

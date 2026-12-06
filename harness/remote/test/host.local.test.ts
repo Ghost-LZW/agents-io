@@ -272,4 +272,54 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
     expect(a.host.isLive(a.machineId)).toBe(true);
     expect(b.frames('welcome')[0]).toMatchObject({ hostId: a.host.hostId, hostEpoch: a.host.hostEpoch, linkEpoch: 2, features: ['respond', 'launch.material'] });
   });
+
+  it('sync returns close for already-ended (fully applied and settled) or forgotten observe bindings, and keeps ones with unapplied events or unracked command results', async () => {
+    const a = await machine();
+    const endedKey = `observe:${a.machineId}/nat-ended`;
+    const unappliedKey = `observe:${a.machineId}/nat-unapplied`;
+    const unrackedKey = `observe:${a.machineId}/nat-unracked`;
+    const forgottenKey = `observe:${a.machineId}/nat-forgotten`;
+    const bEnded = a.host.pin(endedKey, 'observe', a.m).bid;
+    const bUnapplied = a.host.pin(unappliedKey, 'observe', a.m).bid;
+    const bUnracked = a.host.pin(unrackedKey, 'observe', a.m).bid;
+    const bForgotten = a.host.pin(forgottenKey, 'observe', a.m).bid;
+
+    // Initial sync establishes journal JID on all routes.
+    a.link.connect(hello());
+
+    a.host.adoptObserved({ sessionKey: endedKey, machineId: a.machineId, harness: 'observe-claude', nativeId: 'nat-ended', by: 'test' });
+    a.host.observeEnded(endedKey, 'ended');
+    a.log.append(endedKey, { ts: 1, level: 'detail', audience: 'status', durability: 'durable', src: execSrc(JID, bEnded, 2), body: { t: 'notice', code: 'other', message: 'done' } });
+
+    a.host.adoptObserved({ sessionKey: unappliedKey, machineId: a.machineId, harness: 'observe-codex', nativeId: 'nat-unapplied', by: 'test' });
+    a.host.observeEnded(unappliedKey, 'ended');
+    a.log.append(unappliedKey, { ts: 1, level: 'detail', audience: 'status', durability: 'durable', src: execSrc(JID, bUnapplied, 1), body: { t: 'notice', code: 'other', message: 'partial' } });
+
+    a.host.adoptObserved({ sessionKey: unrackedKey, machineId: a.machineId, harness: 'observe-claude', nativeId: 'nat-unracked', by: 'test' });
+    a.host.observeEnded(unrackedKey, 'ended');
+    a.log.append(unrackedKey, { ts: 1, level: 'detail', audience: 'status', durability: 'durable', src: execSrc(JID, bUnracked, 2), body: { t: 'notice', code: 'other', message: 'done' } });
+
+    a.host.adoptObserved({ sessionKey: forgottenKey, machineId: a.machineId, harness: 'observe-agy', nativeId: 'nat-forgotten', by: 'test' });
+    a.host.observeEnded(forgottenKey, 'forgotten');
+
+    a.link.close(1006, 'dropped');
+    const l2 = new FakeLink(a.host, a.machineId);
+    const r = l2.connect(
+      hello({
+        syncN: 1,
+        bindings: [
+          { bid: bEnded, esid: `e_${'1'.repeat(26)}`, gen: 1, lastX: 2, ackX: 2, he: 1, floorN: 0, maxN: 0, turns: [] },
+          { bid: bUnapplied, esid: `e_${'2'.repeat(26)}`, gen: 1, lastX: 3, ackX: 1, he: 1, floorN: 0, maxN: 0, turns: [] },
+          { bid: bUnracked, esid: `e_${'3'.repeat(26)}`, gen: 1, lastX: 2, ackX: 2, he: 1, floorN: 0, maxN: 2, turns: [] },
+          { bid: bForgotten, esid: `e_${'4'.repeat(26)}`, gen: 1, lastX: 5, ackX: 1, he: 1, floorN: 0, maxN: 0, turns: [] },
+        ],
+      }),
+    );
+    expect(r?.bindings).toEqual({
+      [bEnded]: 'close',
+      [bUnapplied]: 'keep',
+      [bUnracked]: 'keep',
+      [bForgotten]: 'close',
+    });
+  });
 });

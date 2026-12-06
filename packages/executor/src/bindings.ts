@@ -205,6 +205,8 @@ export class HostRuntime {
   private readonly turnWaiters = new Map<string, Array<() => void>>();
   /** Events of a binding whose open has not been answered yet: emitted once its `bind` record is written. */
   private readonly opening = new Map<string, HarnessEvent[]>();
+  /** Bindings whose open/rebuild has reserved a live `maxBindings` slot while async launch work runs. */
+  private readonly pendingLive = new Set<string>();
   /** A session that ended by itself before its open was answered (a followed pane whose process was gone, step 1c): closed once its binding is live. */
   private readonly endedWhileOpening = new Map<string, string>();
   private inventoryCache: ExecInventoryEntry[] | undefined;
@@ -1126,14 +1128,20 @@ export class HostRuntime {
 
   /**
    * Reopen the observe bindings whose sessions are not open in this process (at start, and on a
-   * host's `resume` that keeps them): from the last cursor, so nothing is sent twice. One that cannot
-   * be reopened (its terminal agent exited and its transcript is gone) ends with `closed`.
+   * host's `resume` that keeps them): from the last cursor, so nothing is sent twice. Already-ended
+   * observe bindings whose final events and command results were acked are forgotten first; one that
+   * cannot be reopened (its terminal agent exited and its transcript is gone) ends with `closed`.
    */
   async reopenObserved(): Promise<void> {
+    this.pruneEndedBindings(true);
     // Pane bindings (step 1c) first: their own reopen.
     await this.reopenPanes().catch((e: unknown) => this.log('error', `following pane sessions again: ${e instanceof Error ? e.message : String(e)}`));
     for (const b of [...this.journal.bindings.values()]) {
-      if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid) || b.nativeId === undefined) continue;
+      if (!this.isObserve(b.harness) || b.ended || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
+      if (b.nativeId === undefined) {
+        this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
+        continue;
+      }
       const inst = this.cfg.instances.get(b.harness)!;
       const cursor = b.obs ?? this.journal.obsCursors.get(`${b.harness}:${b.nativeId}`);
       const pending = this.openInputs(b);
@@ -1149,7 +1157,81 @@ export class HostRuntime {
         this.emit(b, { ts: Date.now(), turnId: x.turnId, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: x.turnId, status: 'ambiguous', error: { code: 'delivery_unconfirmed', retryable: false, message: 'the executor restarted while this message was typed into the terminal, and the terminal agent is gone; it is not typed again' } } });
       this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } }, { reason: 'the terminal agent exited' });
     }
+    this.pruneEndedBindings();
     this.flushNow();
+  }
+
+  /**
+   * Live bindings held for this host (`limits.maxBindings`): ended bindings (an exited observed
+   * terminal agent awaiting final ack, or a closed headless/pane binding kept for rebuild/close) do
+   * not count against the per-host limit.
+   */
+  private liveBindingCount(): number {
+    let n = 0;
+    for (const b of this.journal.bindings.values()) if (!b.ended) n += 1;
+    for (const bid of this.pendingLive) {
+      const b = this.journal.bindings.get(bid);
+      if (!b || b.ended) n += 1;
+    }
+    return n;
+  }
+
+  /** Whether a binding still has an unclosed herdr tab tracked in the journal. */
+  private hasOpenTab(bid: string): boolean {
+    for (const t of this.journal.tabs.values()) if (t.bid === bid) return true;
+    return false;
+  }
+
+  /** Forget a binding from the journal and clear its in-memory state (observe cursors and pane tabs survive `forget`). */
+  private forgetBinding(bid: string, sync = false): void {
+    this.journal.append({ k: 'forget', bid }, sync);
+    this.sentX.delete(bid);
+    this.durableX.delete(bid);
+    this.replayTo.delete(bid);
+    this.resolved.delete(bid);
+    this.checkedModels.delete(bid);
+    this.launchNoticed.delete(bid);
+    this.checkReplays();
+  }
+
+  /**
+   * Release ended bindings that are no longer needed:
+   * - An ended observe binding whose events and command results have all been acked (`ackX >= lastX`,
+   *   `rackN >= maxN`) is forgotten immediately (its cursor and sequence high-water mark stay in the
+   *   journal, and its host session and log stay as past).
+   * - Unacked ended bindings (`ackX < lastX` or `rackN < maxN`) are never discarded before the host
+   *   acknowledges them, so class-A events (turn completions, `closed`) and command results are not
+   *   lost while offline.
+   * - Settled ended non-observe bindings (closed headless/pane bindings retained for `rebuild` /
+   *   `paneClose`, with no open tab) are bounded to `max(maxBindings * 2, 64)`, evicting the oldest
+   *   settled ones first when exceeded.
+   */
+  private pruneEndedBindings(sync = false): void {
+    let forgotten = false;
+    for (const b of [...this.journal.bindings.values()]) {
+      if (!b.ended || !this.isObserve(b.harness) || this.live.has(b.bid) || this.opening.has(b.bid)) continue;
+      if (b.ackX >= b.lastX && b.rackN >= b.maxN) {
+        this.forgetBinding(b.bid);
+        forgotten = true;
+      }
+    }
+    const cap = Math.max(this.cfg.maxBindings * 2, 64);
+    const settledNonObserve = [...this.journal.bindings.values()].filter(
+      (b) => b.ended && !this.isObserve(b.harness) && !this.live.has(b.bid) && !this.opening.has(b.bid) && b.ackX >= b.lastX && b.rackN >= b.maxN && !this.hasOpenTab(b.bid),
+    );
+    if (settledNonObserve.length > cap) {
+      let excess = settledNonObserve.length - cap;
+      for (const b of settledNonObserve) {
+        if (excess <= 0) break;
+        this.forgetBinding(b.bid);
+        forgotten = true;
+        excess -= 1;
+      }
+    }
+    if (forgotten) {
+      if (sync) this.journal.sync();
+      else this.scheduleFlush();
+    }
   }
 
   /**
@@ -1227,9 +1309,7 @@ export class HostRuntime {
     for (const [bid, verdict] of Object.entries(r.bindings)) {
       if (verdict !== 'close' || !this.journal.bindings.has(bid)) continue;
       await this.closeLive(bid, 'the host no longer has this session');
-      this.journal.append({ k: 'forget', bid }, true);
-      this.sentX.delete(bid);
-      this.durableX.delete(bid);
+      this.forgetBinding(bid, true);
     }
     for (const b of this.journal.bindings.values()) {
       const acked = r.acks[b.bid] ?? 0;
@@ -1244,6 +1324,7 @@ export class HostRuntime {
       const rack = r.racks[b.bid];
       if (rack !== undefined && rack > b.rackN) this.journal.append({ k: 'rack', bid: b.bid, n: rack });
     }
+    this.pruneEndedBindings(true);
     this.synced = true;
     this.pump();
     this.sendObserved();
@@ -1255,6 +1336,7 @@ export class HostRuntime {
       const b = this.journal.bindings.get(bid);
       if (b && x > b.ackX) this.journal.append({ k: 'ack', bid, x: Math.min(x, b.lastX) });
     }
+    this.pruneEndedBindings();
     this.pump();
   }
 
@@ -1263,6 +1345,7 @@ export class HostRuntime {
       const b = this.journal.bindings.get(bid);
       if (b && n > b.rackN) this.journal.append({ k: 'rack', bid, n });
     }
+    this.pruneEndedBindings();
   }
 
   /** Run `fn` on a binding's command chain (after its earlier commands, before its later ones). */
@@ -1352,6 +1435,7 @@ export class HostRuntime {
   // ---- hello --------------------------------------------------------------
 
   async hello(): Promise<ExecHello> {
+    this.pruneEndedBindings(true);
     const bindings: ExecHelloBinding[] = [...this.journal.bindings.values()].map((b) => {
       this.replayTo.set(b.bid, b.lastX);
       return {
@@ -1481,8 +1565,8 @@ export class HostRuntime {
         this.resolved.delete(b.bid);
         this.checkedModels.delete(b.bid);
         this.launchNoticed.delete(b.bid);
-        // A terminal agent the host stopped following is not reopened at the next start.
-        if (this.isObserve(b.harness)) this.journal.append({ k: 'end', bid: b.bid });
+        // Any binding explicitly closed by the host is no longer live (frees its `maxBindings` slot; observe/pane are not reopened at start).
+        this.journal.append({ k: 'end', bid: b.bid });
         return this.result(b, c, { ok: true });
       }
     }
@@ -1555,63 +1639,69 @@ export class HostRuntime {
       const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
       return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
     }
-    if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
+    const needsSlot = !b || b.ended === true;
+    if (needsSlot && this.liveBindingCount() >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live bindings per host`));
     if (!live && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
-    let args = plan.value.args;
-    let inst = plan.value.instance;
-    // Feature `models` (§2.3): the name resolved here, now; refused with the source's code before anything opens.
-    let resolution: Resolution | undefined;
-    if (c.namedModel !== undefined) {
-      if (inst.mode === 'observe') return fail(execError('model_unavailable', `${inst.name} follows a terminal agent, which runs the model it was started with`, { model: c.namedModel }));
-      const r = await this.resolveFor(c.namedModel, inst);
-      if (!r.ok) return fail(modelError(r.error));
-      resolution = r.value;
-      const w = await this.withModel(c.bid, inst, args, c.run, r.value, c.pane !== undefined);
-      if (!w.ok) return fail(w.error);
-      ({ instance: inst, args } = w);
+    if (needsSlot) this.pendingLive.add(c.bid);
+    try {
+      let args = plan.value.args;
+      let inst = plan.value.instance;
+      // Feature `models` (§2.3): the name resolved here, now; refused with the source's code before anything opens.
+      let resolution: Resolution | undefined;
+      if (c.namedModel !== undefined) {
+        if (inst.mode === 'observe') return fail(execError('model_unavailable', `${inst.name} follows a terminal agent, which runs the model it was started with`, { model: c.namedModel }));
+        const r = await this.resolveFor(c.namedModel, inst);
+        if (!r.ok) return fail(modelError(r.error));
+        resolution = r.value;
+        const w = await this.withModel(c.bid, inst, args, c.run, r.value, c.pane !== undefined);
+        if (!w.ok) return fail(w.error);
+        ({ instance: inst, args } = w);
+      }
+      if (c.pane) return await this.openPane(c, b, inst, args, fail, resolution);
+      if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
+        // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
+        const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
+        // Typed input (§5.3) journals its steps on this binding.
+        args = { ...args, options: { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(c.bid) } };
+      }
+      const lm = await this.withLaunchMaterial(inst, args, 'headless');
+      if (!lm.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return fail(lm.error);
+      }
+      args = lm.args;
+      const opened = await this.openSession(c.bid, c.gen, inst, args);
+      if (!opened.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return fail(opened.error);
+      }
+      if (inst === plan.value.instance) this.ownServed.delete(c.bid);
+      if (resolution) this.resolved.set(c.bid, resolution);
+      else this.resolved.delete(c.bid);
+      const esid = randomId('e');
+      // The journal keeps the open as sent: the model's name, never its settings (PL-2).
+      this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
+      const nb = this.journal.bindings.get(c.bid)!;
+      if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
+      if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
+      this.opened(nb);
+      if (resolution) this.warnModel(nb, resolution);
+      this.launchOutcome(nb, lm.outcome);
+      const safeStarted = opened.started
+        ? { ...opened.started, ...(Array.isArray(opened.started.flags) ? { flags: filterLaunchFlags(opened.started.flags as string[]) } : {}) }
+        : undefined;
+      return this.result(nb, c, {
+        ok: true,
+        value: {
+          esid,
+          mode: b ? 'rebuilt' : 'opened',
+          ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
+          ...(safeStarted ? { started: safeStarted } : {}),
+        },
+      });
+    } finally {
+      if (needsSlot) this.pendingLive.delete(c.bid);
     }
-    if (c.pane) return this.openPane(c, b, inst, args, fail, resolution);
-    if (plan.value.instance.mode === 'observe' && args.resume !== undefined) {
-      // A native id this journal has read before (a re-follow): continue from its cursor (§4.6).
-      const cursor = (b?.nativeId === args.resume ? b.obs : undefined) ?? this.journal.obsCursors.get(`${plan.value.instance.name}:${args.resume}`);
-      // Typed input (§5.3) journals its steps on this binding.
-      args = { ...args, options: { ...(cursor ? { [OBSERVE_CURSOR_OPTION]: cursor } : {}), [INPUT_OPTION]: this.inputPort(c.bid) } };
-    }
-    const lm = await this.withLaunchMaterial(inst, args, 'headless');
-    if (!lm.ok) {
-      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
-      return fail(lm.error);
-    }
-    args = lm.args;
-    const opened = await this.openSession(c.bid, c.gen, inst, args);
-    if (!opened.ok) {
-      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
-      return fail(opened.error);
-    }
-    if (inst === plan.value.instance) this.ownServed.delete(c.bid);
-    if (resolution) this.resolved.set(c.bid, resolution);
-    else this.resolved.delete(c.bid);
-    const esid = randomId('e');
-    // The journal keeps the open as sent: the model's name, never its settings (PL-2).
-    this.journal.append({ k: 'bind', bid: c.bid, esid, gen: c.gen, he: c.he, harness: plan.value.instance.name, open: openBodyOf(c), ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}) });
-    const nb = this.journal.bindings.get(c.bid)!;
-    if (!this.durableX.has(c.bid)) this.durableX.set(c.bid, nb.lastX);
-    if (this.synced && !this.sentX.has(c.bid)) this.sentX.set(c.bid, nb.ackX);
-    this.opened(nb);
-    if (resolution) this.warnModel(nb, resolution);
-    this.launchOutcome(nb, lm.outcome);
-    const safeStarted = opened.started
-      ? { ...opened.started, ...(Array.isArray(opened.started.flags) ? { flags: filterLaunchFlags(opened.started.flags as string[]) } : {}) }
-      : undefined;
-    return this.result(nb, c, {
-      ok: true,
-      value: {
-        esid,
-        mode: b ? 'rebuilt' : 'opened',
-        ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
-        ...(safeStarted ? { started: safeStarted } : {}),
-      },
-    });
   }
 
   /**
@@ -1885,44 +1975,51 @@ export class HostRuntime {
     const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
     const plan = planOpen(body, this.cfg);
     if (!plan.ok) return plan;
+    const needsSlot = b.ended === true;
+    if (needsSlot && this.liveBindingCount() >= this.cfg.maxBindings) return { ok: false, error: execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live bindings per host`) };
     if (this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
-    let inst = plan.value.instance;
-    let args = plan.value.args;
-    // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
-    if (inst.mode === 'observe') args = { ...args, options: { ...args.options, [INPUT_OPTION]: this.inputPort(b.bid) } };
-    // The journal keeps the name: it is resolved again here (never replaced by another model, PL-3).
-    let resolution: Resolution | undefined;
-    if (body.namedModel !== undefined) {
-      const r = await this.resolveFor(body.namedModel, inst);
-      if (!r.ok) return { ok: false, error: modelError(r.error) };
-      resolution = r.value;
-      const w = await this.withModel(b.bid, inst, args, body.run, r.value, false);
-      if (!w.ok) return w;
-      ({ instance: inst, args } = w);
+    if (needsSlot) this.pendingLive.add(b.bid);
+    try {
+      let inst = plan.value.instance;
+      let args = plan.value.args;
+      // An observed terminal agent opened again on a command: its typed input journals here too (§5.3).
+      if (inst.mode === 'observe') args = { ...args, options: { ...args.options, [INPUT_OPTION]: this.inputPort(b.bid) } };
+      // The journal keeps the name: it is resolved again here (never replaced by another model, PL-3).
+      let resolution: Resolution | undefined;
+      if (body.namedModel !== undefined) {
+        const r = await this.resolveFor(body.namedModel, inst);
+        if (!r.ok) return { ok: false, error: modelError(r.error) };
+        resolution = r.value;
+        const w = await this.withModel(b.bid, inst, args, body.run, r.value, false);
+        if (!w.ok) return w;
+        ({ instance: inst, args } = w);
+      }
+      const lm = await this.withLaunchMaterial(inst, args, 'headless');
+      if (!lm.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return lm;
+      }
+      args = lm.args;
+      const opened = await this.openSession(b.bid, b.gen, inst, args);
+      if (!opened.ok) {
+        if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
+        return opened;
+      }
+      if (inst === plan.value.instance) this.ownServed.delete(b.bid);
+      if (resolution) this.resolved.set(b.bid, resolution);
+      else this.resolved.delete(b.bid);
+      const esid = randomId('e');
+      const nativeId = opened.nativeId ?? b.nativeId;
+      this.journal.append({ k: 'bind', bid: b.bid, esid, gen: b.gen, he: Math.max(b.he, he), harness: b.harness, open: b.open, ...(nativeId !== undefined ? { nativeId } : {}) });
+      // The new compute binding is announced before any event of it (§5.3); every `ev` carries its esid too.
+      if (nativeId !== undefined) this.emit(b, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId } });
+      this.opened(b);
+      if (resolution) this.warnModel(b, resolution);
+      this.launchOutcome(b, lm.outcome);
+      return { ok: true };
+    } finally {
+      if (needsSlot) this.pendingLive.delete(b.bid);
     }
-    const lm = await this.withLaunchMaterial(inst, args, 'headless');
-    if (!lm.ok) {
-      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
-      return lm;
-    }
-    args = lm.args;
-    const opened = await this.openSession(b.bid, b.gen, inst, args);
-    if (!opened.ok) {
-      if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
-      return opened;
-    }
-    if (inst === plan.value.instance) this.ownServed.delete(b.bid);
-    if (resolution) this.resolved.set(b.bid, resolution);
-    else this.resolved.delete(b.bid);
-    const esid = randomId('e');
-    const nativeId = opened.nativeId ?? b.nativeId;
-    this.journal.append({ k: 'bind', bid: b.bid, esid, gen: b.gen, he: Math.max(b.he, he), harness: b.harness, open: b.open, ...(nativeId !== undefined ? { nativeId } : {}) });
-    // The new compute binding is announced before any event of it (§5.3); every `ev` carries its esid too.
-    if (nativeId !== undefined) this.emit(b, { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId } });
-    this.opened(b);
-    if (resolution) this.warnModel(b, resolution);
-    this.launchOutcome(b, lm.outcome);
-    return { ok: true };
   }
 
   /** What the session said while it opened (a `turn.adopted`), now under its binding's new esid. */
