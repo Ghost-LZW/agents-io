@@ -26,6 +26,7 @@ import {
   type SessionCreateArgs,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
+  type SessionHistoryAnswer,
   type SessionCaps,
   type SessionCompactResult,
   type SessionPrewarmResult,
@@ -351,6 +352,22 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.adopt', ...args })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionAdoptAnswer;
+  }
+
+  /**
+   * Page backwards through a session's durable event log (`session.history`, feature
+   * `session.history`, docs/HOSTS.md §4.31).
+   */
+  async sessionHistory(sessionKey: string, o: { before?: number; limit?: number; tier?: Tier } = {}): Promise<SessionHistoryAnswer> {
+    const r = (await this.request({
+      type: 'session.history',
+      sessionKey,
+      ...(o.before !== undefined ? { before: o.before } : {}),
+      ...(o.limit !== undefined ? { limit: o.limit } : {}),
+      ...(o.tier !== undefined ? { tier: o.tier } : {}),
+    })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionHistoryAnswer;
   }
 
   /**

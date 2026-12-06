@@ -1,5 +1,6 @@
-import { parseInputSource } from '@agents-io/protocol';
+import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
+  SessionHistoryPage,
   AdminModule,
   AdminSession,
   AdminStatus,
@@ -196,7 +197,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'blobs', 'placement', 'models',
+  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1051,6 +1052,8 @@ export interface KernelBackend {
   head(sessionKey: string): number;
   /** The hub's subscription at tier `full` (`KernelContext.subscribe`). */
   subscribe(sessionKey: string, fromSeq: number | undefined): KernelSubscription;
+  /** Backward durable event paging through the U20 external gate (`KernelContext.historyExternal`). */
+  historyExternal?(sessionKey: string, o?: { before?: number; limit?: number }): SessionHistoryPage;
   /** Put a blob in the host's store (`KernelContext.blobs.put`). */
   putBlob(bytes: Uint8Array, meta: { mime: string; name?: string }): Promise<string>;
   appendNative(logKey: string, e: Parameters<KernelContext['appendNative']>[1]): void;
@@ -1229,6 +1232,26 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         close: () => view.close(),
         [Symbol.asyncIterator]: () => view[Symbol.asyncIterator](),
       };
+    },
+    historyExternal: (sessionKey, o) => {
+      const key = text(sessionKey, 'historyExternal: sessionKey');
+      const before = o?.before;
+      const limit = o?.limit;
+      if (before !== undefined && (typeof before !== 'number' || !Number.isInteger(before) || before < 0)) {
+        throw new Error(`module ${id}: historyExternal: before must be a seq (an integer, 0 or more)`);
+      }
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > SESSION_HISTORY_LIMIT_MAX)) {
+        throw new Error(`module ${id}: historyExternal: limit must be an integer between 1 and ${SESSION_HISTORY_LIMIT_MAX}`);
+      }
+      const k = live();
+      if (k.historyExternal) return k.historyExternal(key, { ...(before !== undefined ? { before } : {}), ...(limit !== undefined ? { limit } : {}) });
+      const source: ExternalSource = { events: (s, from) => k.events(s, from ?? 0), subscribe: (s, a) => k.subscribe(s, a?.fromSeq) };
+      const cap = limit ?? 200;
+      const all = replay(source, key, 0).shown;
+      const eligible = before !== undefined ? all.filter((e) => e.seq < before) : all;
+      if (eligible.length <= cap) return { events: eligible, more: false };
+      const cut = eligible.length - cap;
+      return { events: eligible.slice(cut), from: eligible[cut - 1]!.seq, more: true };
     },
     blobs: {
       put: async (bytes, meta) => {

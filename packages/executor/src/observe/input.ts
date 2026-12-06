@@ -1,7 +1,7 @@
 import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
-import { claudeInputLine } from './parse-claude.js';
+import { claudeInputLine, type ClaudeInputLine } from './parse-claude.js';
 import type { InputPane } from './pane.js';
-import { boxHolds, isCollapsed, readClaudeScreen, SCREEN_LINES, type ClaudeScreen } from './screen.js';
+import { boxHolds, isCollapsed, readScreen, SCREEN_LINES, type PaneScreen, type ScreenKind } from './screen.js';
 
 /*
  * Typed input into a terminal agent's pane (docs/design/observe-only §5.3, §5.4, increment 4; herdr
@@ -103,6 +103,10 @@ export interface InputPace {
 export const INPUT_PACE: InputPace = { delayMs: [300, 550, 800], receiptMs: 8000, secondMs: 6000, readyEveryMs: 1000, readyRepeatMs: 3000, readyForMs: 600_000, slashIdleMs: 1500, resumeMs: 8000, startBudgetMs: 6000 };
 
 export interface PaneInputOptions {
+  /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
+  kind?: ScreenKind;
+  /** How a transcript line is read as a receipt (default `claudeInputLine`). */
+  inputLine?: (value: unknown) => ClaudeInputLine | undefined;
   /** The pane now; undefined: no way to type now. */
   pane: () => InputPane | undefined;
   /** Journal a step, fsynced, before its bytes. */
@@ -118,11 +122,11 @@ export interface PaneInputOptions {
 const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
 
 /** The idle box holds exactly our text: what it shows, or (our text looking like the dim suggestion) its raw text. */
-const holdsOurs = (sc: Extract<ClaudeScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
+const holdsOurs = (sc: Extract<PaneScreen, { kind: 'idle' }>, text: string): boolean => boxHolds(sc.box, text) || (sc.suggestion !== undefined && boxHolds(sc.suggestion, text));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Step 1: the inputs' text as typed. Throws `input_unavailable` (not text) or `input_too_long`. */
-export function renderInput(inputs: readonly InputRecord[], where: string): string {
+export function renderInput(inputs: readonly InputRecord[], where: string, kind: ScreenKind = 'claude-code'): string {
   const parts: string[] = [];
   for (const c of inputs.flatMap((i) => i.content)) {
     if (c.type === 'text') parts.push(c.text);
@@ -131,9 +135,9 @@ export function renderInput(inputs: readonly InputRecord[], where: string): stri
   }
   const text = sanitize(parts.join('\n\n')).trim();
   if (!text) throw coded('input_unavailable', `the message has no text to type into ${where}; nothing was typed`);
-  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode.
-  if (text.startsWith('!')) throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (Claude Code's bash mode); nothing was typed: start it with another character`);
-  if (text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
+  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode; agy also reserves `!` for shell mode.
+  if (text.startsWith('!')) throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (${kind === 'agy' ? "Antigravity's" : "Claude Code's"} bash mode); nothing was typed: start it with another character`);
+  if (kind === 'claude-code' && text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
   if (Buffer.byteLength(text) > INPUT_MAX) throw coded('input_too_long', `the message is longer than ${INPUT_MAX / 1024} KiB; nothing was typed into ${where}: send a shorter one`);
   return text;
 }
@@ -187,6 +191,8 @@ const ev = (body: HarnessEvent['body'], turnId?: string, extra: Partial<HarnessE
 const withRes = (e: HarnessEvent, res: InputRes): HarnessEvent => ({ ...e, native: { ...((e.native as Record<string, unknown> | undefined) ?? {}), input: res } });
 
 export class PaneInput {
+  private readonly kind: ScreenKind;
+  private readonly inputLine: (value: unknown) => ClaudeInputLine | undefined;
   private readonly pace: InputPace;
   private delivery: Delivery | undefined;
   /** Native turn → the host turn it is. */
@@ -204,6 +210,8 @@ export class PaneInput {
   private closed = false;
 
   constructor(private readonly o: PaneInputOptions) {
+    this.kind = o.kind ?? 'claude-code';
+    this.inputLine = o.inputLine ?? claudeInputLine;
     this.pace = { ...INPUT_PACE, ...o.pace };
   }
 
@@ -254,7 +262,7 @@ export class PaneInput {
     const pane = this.o.pane();
     if (!pane || this.closed) throw coded('input_unavailable', 'no way to type into this terminal now');
     if (this.delivery && !this.delivery.done) throw coded('agent_blocked', `our earlier message is still being delivered to ${pane.where()}`);
-    const text = renderInput(inputs, pane.where());
+    const text = renderInput(inputs, pane.where(), this.kind);
     const why = (await this.blockedWhy(pane)) ?? ((await pane.holds()) ? undefined : 'it no longer holds the agent this session follows');
     if (why) {
       this.armReady();
@@ -304,7 +312,7 @@ export class PaneInput {
     if (st === 'blocked') return 'it is asking a question in its terminal';
     const raw = await pane.read(SCREEN_LINES);
     if (raw === undefined) return 'herdr did not show its screen';
-    const sc = readClaudeScreen(raw);
+    const sc = readScreen(this.kind, raw);
     if (sc.kind === 'dialog') return 'it is asking a question in its terminal';
     if (sc.kind === 'working') return 'it is working';
     if (sc.kind === 'unknown') return 'its screen does not show the input prompt';
@@ -319,7 +327,7 @@ export class PaneInput {
     if (d.found || d.done || this.closed) return;
     const raw = await pane.read(SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
-    const sc = raw !== undefined ? readClaudeScreen(raw) : ({ kind: 'unknown' } as const);
+    const sc = raw !== undefined ? readScreen(this.kind, raw) : ({ kind: 'unknown' } as const);
     if (!pasted) {
       // herdr did not confirm it (a timeout may still land it later): never an Enter on a paste we cannot vouch for.
       this.staleFp = d.fp;
@@ -335,7 +343,7 @@ export class PaneInput {
     // Step 7: one more Enter only while exactly our text is in the box and no dialog shows.
     const again = await pane.read(SCREEN_LINES);
     if (d.found || d.done || this.closed) return;
-    const sc2 = again !== undefined ? readClaudeScreen(again) : undefined;
+    const sc2 = again !== undefined ? readScreen(this.kind, again) : undefined;
     if (sc2?.kind === 'idle' && holdsOurs(sc2, text)) {
       if (!(await this.enter(d, pane, 2))) return;
       if (await this.waitFound(d, this.pace.secondMs)) return;
@@ -421,7 +429,7 @@ export class PaneInput {
   lineEvents(value: unknown, offset: number, parsed: HarnessEvent[]): HarnessEvent[] {
     const d = this.delivery;
     const watching = d !== undefined && !d.done && !d.found && offset >= d.offset;
-    const il = watching || this.awaitTurn ? claudeInputLine(value) : undefined;
+    const il = watching || this.awaitTurn ? this.inputLine(value) : undefined;
     const out: HarnessEvent[] = [];
     let res: InputRes | undefined;
     let after: HarnessEvent[] = [];

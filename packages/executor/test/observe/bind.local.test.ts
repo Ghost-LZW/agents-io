@@ -329,5 +329,14 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
       [203, 'observe-agy', 'agy', false, '-', 'idle', 'none', expect.stringContaining('did not report a session id')],
       [204, 'observe-agy', 'agy', false, '-', 'unknown', 'none', expect.stringContaining('outside herdr')],
     ]);
+
+    // With observe.input: 'pane', herdr agy panes report input: 'pane' while outside-herdr stays 'none'.
+    const paneList = await new Discovery({ claudeConfigDirs: [], agyHomes: [agyHome], ps: () => psText(fakes), home: base, cwdRoots: [base], herdrExec, input: 'pane' }).scan();
+    expect(paneList.map((l) => [l.pid, l.entry.input])).toEqual([
+      [201, 'pane'],
+      [202, 'pane'],
+      [203, 'pane'],
+      [204, 'none'],
+    ]);
   });
 });

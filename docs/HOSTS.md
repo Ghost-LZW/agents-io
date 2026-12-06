@@ -1185,6 +1185,21 @@ $ aio exec models clear      # 去掉
 - **原生事件投影**：`ItemSummary.media` 按引用列出图片（`{ kind: "image", mime?, path?, source, bytes? }`，从不传原始字节）；较长或多行终端用户输入在 `user_message` 的 `inputSummary` 保留全文。
 - **主人权限（ID-10 修订）**：经配置了原始 `ownerBy` 的北向模块、且 `origin.by` 命中该规则且不经 `link:` 到达的主人请求，经 `KernelContext.sessions.adopt` / `lanes.input` / `lanes.command` / `lanes.withdraw` 拥有完整主人权限（含手开终端输入、回答屏幕卡片与打断），终端读屏与防陈旧保护（OV-4、OV-5）照旧执行。
 
+### 4.31 反向分页读取会话事件日志（feature `session.history`；INVARIANTS DL-7）
+
+让本地客户端、宿主与北向模块按序列号向前分页读取会话的持久事件日志，避免在长会话上一次重放整个日志。
+
+```jsonc
+// 请求：取 seq < before（省略时从日志头开始）的最多 limit 条（默认 200，上限 500）持久事件
+{ "v": 1, "type": "session.history", "id": "r1", "sessionKey": "s:dev:abc", "before": 1401, "limit": 200 }
+// 答复：events 按 seq 升序；from 是未返回的最大合格 seq（下一页用 before = from + 1）；more 为 false 时无 from
+{ "v": 1, "type": "result", "id": "r1", "ok": true, "value": { "sessionKey": "s:dev:abc", "events": [ /* ... */ ], "from": 1185, "more": true } }
+```
+
+- **存储与性能**：SQLite 日志在 `(session_key, seq)` 主键上按 `ORDER BY seq DESC LIMIT ?` 反向扫描，常规会话单页只读 `O(limit)` 行。
+- **模块接口（`KernelContext.historyExternal`）**：北向与显示插件经 `KernelContext.historyExternal(sessionKey, { before?, limit? })` 分页，自动跳过 `internal` 事件；有受检轮次的会话走与 `subscribeExternal` 相同的 U20 出口检查闸门（DL-7），被扣下的事件永不返回。
+- **命令行**：`aio session history <sessionKey> [--before <seq>] [--limit <n>] [--json]`；还有更早事件时 stderr 提示下一页命令。
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

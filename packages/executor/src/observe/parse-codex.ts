@@ -20,6 +20,9 @@ export interface CodexParserOptions {
 const TITLE_MAX = 200;
 const FULL_PROMPT_MAX = 24_000;
 const BROWSER_CTX = /<in-app-browser-context>[\s\S]*?<\/in-app-browser-context>/g;
+const CODEX_STRIP_BLOCKS = /<(system-reminder|environment_context|permissions instructions|collaboration_mode|INSTRUCTIONS)>[\s\S]*?<\/\1>/gi;
+const CODEX_NOISE_RE = /^(?:<turn_aborted>[\s\S]*<\/turn_aborted>|# AGENTS\.md instructions for\b[\s\S]*)$/i;
+const CODEX_WAKE_RE = /^<(?:task-notification|subagent_notification)\b/i;
 const SHELL_WRAP = /^\/(?:usr\/)?bin\/(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/;
 
 const oneLine = (s: string, max: number): string => {
@@ -89,6 +92,7 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
 
 interface CodexTurn {
   turnId: string;
+  initiator: 'foreign' | 'harness';
   /** Interim commentary text since the last tool item (never accumulated across tool calls). */
   interim?: string;
   lastWords?: string;
@@ -96,15 +100,18 @@ interface CodexTurn {
   itemSeq: number;
 }
 
-function parseUserMessage(item: Line): { title: string; fullText?: string; media: ItemMedia[] } {
+function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'none'; title: string; fullText?: string; media: ItemMedia[] } {
   const texts: string[] = [];
+  const rawTexts: string[] = [];
   const media: ItemMedia[] = [];
   const content = Array.isArray(item.content) ? (item.content as Line[]) : [];
   for (const part of content) {
     if (!part || typeof part !== 'object') continue;
     if (typeof part.text === 'string') {
-      const cleaned = part.text.replace(BROWSER_CTX, '').trim();
-      if (cleaned) texts.push(cleaned);
+      const trimmed = part.text.trim();
+      if (trimmed) rawTexts.push(trimmed);
+      const cleaned = part.text.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+      if (cleaned && !CODEX_NOISE_RE.test(cleaned)) texts.push(cleaned);
     } else if (part.type === 'local_image' || part.type === 'input_image' || part.type === 'image') {
       const path = typeof part.path === 'string' && part.path ? part.path : typeof part.file_path === 'string' && part.file_path ? part.file_path : undefined;
       const mime = typeof part.mime_type === 'string' && part.mime_type ? part.mime_type : typeof part.media_type === 'string' && part.media_type ? part.media_type : undefined;
@@ -112,10 +119,15 @@ function parseUserMessage(item: Line): { title: string; fullText?: string; media
     }
   }
   const plain = texts.join('\n').trim();
+  const rawJoined = rawTexts.join('\n').trim();
+  if (!media.length && !plain && rawJoined) return { kind: 'none', title: '', media };
+  if (!media.length && CODEX_WAKE_RE.test(plain)) {
+    return { kind: 'wake', title: plain.toLowerCase().startsWith('<subagent_notification') ? 'a message from another agent' : 'a background task finished', media };
+  }
   const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
   const title = [oneLine(plain, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
   const fullText = plain && plain !== title ? (plain.length > FULL_PROMPT_MAX ? plain.slice(0, FULL_PROMPT_MAX) : plain) : undefined;
-  return { title, ...(fullText ? { fullText } : {}), media };
+  return { kind: 'user', title, ...(fullText ? { fullText } : {}), media };
 }
 
 function extractAgentText(item: Line): string {
@@ -217,7 +229,7 @@ export class CodexTranscriptParser {
         const trigger = p.turn_attribution?.turn_trigger;
         const initiator: 'foreign' | 'harness' = trigger === undefined || trigger === null || trigger === 'user' ? 'foreign' : 'harness';
         const turnId = `o:${rawTurn}`;
-        this.turn = { turnId, finalEmitted: false, itemSeq: 0 };
+        this.turn = { turnId, initiator, finalEmitted: false, itemSeq: 0 };
         this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
         return;
       }
@@ -264,7 +276,7 @@ export class CodexTranscriptParser {
   private ensureTurn(ord: string, initiator: 'foreign' | 'harness'): CodexTurn {
     if (!this.turn) {
       const turnId = `o:${this.o.fileKey}:${ord}`;
-      this.turn = { turnId, finalEmitted: false, itemSeq: 0 };
+      this.turn = { turnId, initiator, finalEmitted: false, itemSeq: 0 };
       this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
     }
     return this.turn;
@@ -278,8 +290,20 @@ export class CodexTranscriptParser {
 
     switch (item.type) {
       case 'UserMessage': {
-        this.ensureTurn(ord, 'foreign');
         const u = parseUserMessage(item);
+        if (u.kind === 'none') return;
+        const turn = this.ensureTurn(ord, u.kind === 'wake' ? 'harness' : 'foreign');
+        if (u.kind === 'wake' || turn.initiator === 'harness') {
+          this.out.push({
+            ts: this.ts,
+            turnId: turn.turnId,
+            level: 'detail',
+            audience: 'status',
+            durability: 'durable',
+            body: { t: 'notice', code: 'other', message: u.title || 'a system prompt' },
+          });
+          return;
+        }
         const id = `user:${itemId}`;
         this.emit(
           {

@@ -290,6 +290,7 @@ function render(e: HarnessEvent, initiators: ReadonlyMap<string, string>): strin
     case 'permission.mode':
       return `  mode: ${b.mode}\n`;
     case 'notice':
+      if (e.level === 'detail' && e.turnId && initiators.get(e.turnId) === 'harness') return `  woken by: ${b.message}\n`;
       return `  ! ${b.message}\n`;
     default:
       return '';

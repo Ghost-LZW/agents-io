@@ -208,6 +208,8 @@ const UNKNOWN_CODES = new Set(['executor_restarted', 'adapter_timeout', 'executo
 
 export class Journal {
   readonly bindings = new Map<string, BindingState>();
+  /** Keys journaled before a binding's `bind` record (e.g., folder-trust at `start: "now"`). */
+  private readonly preBindKeys = new Map<string, Set<string>>();
   /** The last observe cursor per `<harness>:<nativeId>`, whatever binding read it (kept across `forget`). */
   readonly obsCursors = new Map<string, ObsRecordCursor>();
   /** Pane starts by binding (kept across `forget`): at most one tab per open, and the uuids agents-io launched. */
@@ -361,10 +363,13 @@ export class Journal {
           else delete p.again;
         }
         const b = this.bindings.get(rec.bid);
+        const pre = this.preBindKeys.get(rec.bid);
+        if (pre) this.preBindKeys.delete(rec.bid);
         if (b) {
           Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });
           if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
           delete b.ended;
+          if (pre) for (const c of pre) b.keyed.add(c);
         } else
           this.bindings.set(rec.bid, {
             bid: rec.bid,
@@ -383,12 +388,13 @@ export class Journal {
             results: new Map(),
             turns: new Map(),
             inputs: new Map(),
-            keyed: new Set(),
+            keyed: new Set(pre),
           });
         return;
       }
       case 'forget':
         this.bindings.delete(rec.bid);
+        this.preBindKeys.delete(rec.bid);
         return;
       case 'tab':
         this.panes.set(rec.bid, { bid: rec.bid, cid: rec.cid, step: 'tab' });
@@ -438,7 +444,14 @@ export class Journal {
       }
     }
     const b = this.bindings.get(rec.bid);
-    if (!b) return;
+    if (!b) {
+      if (rec.k === 'key') {
+        let s = this.preBindKeys.get(rec.bid);
+        if (!s) this.preBindKeys.set(rec.bid, (s = new Set()));
+        s.add(rec.cid);
+      }
+      return;
+    }
     switch (rec.k) {
       case 'gen':
         b.gen = rec.gen;
@@ -512,6 +525,11 @@ export class Journal {
         return;
       }
     }
+  }
+
+  /** Whether a key command (`cid`) was already journaled for `bid` (including pre-bind launch keys). */
+  isKeyed(bid: string, cid: string): boolean {
+    return this.bindings.get(bid)?.keyed.has(cid) === true || this.preBindKeys.get(bid)?.has(cid) === true;
   }
 }
 

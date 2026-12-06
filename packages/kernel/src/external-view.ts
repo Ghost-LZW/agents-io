@@ -1,5 +1,5 @@
-import type { KernelContext, KernelSubscription, SessionEvent } from '@agents-io/protocol';
-import { passes, withholding, withholdingFold } from '@agents-io/session';
+import { SESSION_HISTORY_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX, type KernelContext, type KernelSubscription, type SessionEvent, type SessionHistoryPage, type Tier } from '@agents-io/protocol';
+import { passes, withholding, withholdingFold, type SessionLog } from '@agents-io/session';
 
 /*
  * A session's events as a reader outside the daemon may see them while they come (the north
@@ -28,14 +28,7 @@ function checks(e: SessionEvent): boolean {
   return b.t === 'topic.changed' && b.check !== undefined;
 }
 
-/**
- * A session's durable events from `fromSeq` as an external reader may read them now (U20): those
- * shown, and those still withheld (`checking`; give them to an `ExternalView` as `waiting`). Held
- * ones are left out, and so are `internal` ones: what the live view never gives
- * (`KernelContext.subscribe`'s default visibility), a replay does not either.
- */
-export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
-  const all = k.events(sessionKey, 0);
+function replayEvents(all: readonly SessionEvent[], fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
   const head = all.at(-1)?.seq ?? 0;
   const from = all.filter((e) => e.seq > fromSeq && passes(e, 'full'));
   const w = withholding(all);
@@ -49,6 +42,74 @@ export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): 
     else if (s === undefined) shown.push(e);
   }
   return { shown, waiting, head };
+}
+
+/**
+ * A session's durable events from `fromSeq` as an external reader may read them now (U20): those
+ * shown, and those still withheld (`checking`; give them to an `ExternalView` as `waiting`). Held
+ * ones are left out, and so are `internal` ones: what the live view never gives
+ * (`KernelContext.subscribe`'s default visibility), a replay does not either.
+ */
+export function replay(k: ExternalSource, sessionKey: string, fromSeq: number): { shown: SessionEvent[]; waiting: SessionEvent[]; head: number } {
+  return replayEvents(k.events(sessionKey, 0), fromSeq);
+}
+
+/**
+ * One page of durable events strictly before `before` (`seq < before`), ascending, bounded to
+ * `limit` (default 200, max 500). `from` is the highest eligible `seq` left out (next page:
+ * `before = from + 1`); absent when `more` is false.
+ *
+ * Uses `log.readBefore` in O(limit) chunks whenever U20 withholding does not apply (or `external`
+ * is false); when `external` is true and the session has checked turns, applies the exact same U20
+ * withholding gate as `replay()`.
+ */
+export function historyPage(
+  log: Pick<SessionLog, 'read' | 'readBefore' | 'head' | 'hasChecked'>,
+  sessionKey: string,
+  o: { before?: number; limit?: number; tier?: Tier; external?: boolean } = {},
+): SessionHistoryPage {
+  const limit = Math.min(Math.max(o.limit ?? SESSION_HISTORY_LIMIT_DEFAULT, 1), SESSION_HISTORY_LIMIT_MAX);
+  const before = o.before ?? log.head(sessionKey) + 1;
+  if (before <= 0) return { events: [], more: false };
+  const tier: Tier = o.external ? 'full' : (o.tier ?? 'full');
+
+  if (o.external && log.hasChecked?.(sessionKey)) {
+    const eligible = replayEvents(log.read(sessionKey, 0), 0).shown.filter((e) => e.seq < before);
+    if (eligible.length <= limit) return { events: eligible, more: false };
+    const cut = eligible.length - limit;
+    return { events: eligible.slice(cut), from: eligible[cut - 1]!.seq, more: true };
+  }
+
+  if (!log.readBefore) {
+    const eligible = log.read(sessionKey, 0).filter((e) => e.seq < before && passes(e, tier));
+    if (eligible.length <= limit) return { events: eligible, more: false };
+    const cut = eligible.length - limit;
+    return { events: eligible.slice(cut), from: eligible[cut - 1]!.seq, more: true };
+  }
+
+  const chunkSize = Math.min(Math.max(limit * 2, 64), 1000);
+  let cursor = before;
+  let collected: SessionEvent[] = [];
+  for (;;) {
+    const chunk = log.readBefore(sessionKey, cursor, chunkSize);
+    if (!chunk.events.length) break;
+    const kept = chunk.events.filter((e) => passes(e, tier));
+    if (kept.length) collected = [...kept, ...collected];
+    cursor = chunk.events[0]!.seq;
+    if (collected.length > limit || !chunk.more) break;
+  }
+  if (collected.length <= limit) return { events: collected, more: false };
+  const cut = collected.length - limit;
+  return { events: collected.slice(cut), from: collected[cut - 1]!.seq, more: true };
+}
+
+/** One backward page of durable events as an external reader may see them (U20, DL-7). */
+export function historyExternal(
+  log: Pick<SessionLog, 'read' | 'readBefore' | 'head' | 'hasChecked'>,
+  sessionKey: string,
+  o: { before?: number; limit?: number } = {},
+): SessionHistoryPage {
+  return historyPage(log, sessionKey, { ...o, tier: 'full', external: true });
 }
 
 /** A subscription's events through the U20 gate: iterate it; `close` ends it. */

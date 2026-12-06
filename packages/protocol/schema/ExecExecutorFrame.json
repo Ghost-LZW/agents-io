@@ -838,6 +838,32 @@
                             "declared": {
                               "type": "string"
                             },
+                            "by": {
+                              "additionalProperties": true,
+                              "type": "object",
+                              "properties": {
+                                "tenant": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "user": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "workspace": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                },
+                                "via": {
+                                  "minLength": 1,
+                                  "maxLength": 256,
+                                  "type": "string"
+                                }
+                              }
+                            },
                             "self": {
                               "type": "boolean"
                             },
@@ -1836,6 +1862,48 @@
                             }
                           }
                         },
+                        "media": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind",
+                              "source"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              "mime": {
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "anyOf": [
+                                  {
+                                    "const": "user",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "read",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "tool",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "bytes": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
+                            }
+                          }
+                        },
                         "tool": {
                           "type": "object",
                           "required": [
@@ -1979,6 +2047,48 @@
                             },
                             "isError": {
                               "type": "boolean"
+                            }
+                          }
+                        },
+                        "media": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind",
+                              "source"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "image",
+                                "type": "string"
+                              },
+                              "mime": {
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "anyOf": [
+                                  {
+                                    "const": "user",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "read",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "tool",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "bytes": {
+                                "minimum": 0,
+                                "type": "integer"
+                              }
                             }
                           }
                         },

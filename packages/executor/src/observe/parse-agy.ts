@@ -35,8 +35,10 @@ const STRIP_BLOCKS: readonly RegExp[] = [
   /<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g,
   /<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g,
   /<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/g,
+  /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
   /<attached_images>[\s\S]*?<\/attached_images>/g,
 ];
+const HARNESS_INJECTED_RE = /<(?:EPHEMERAL_MESSAGE|SYSTEM_MESSAGE|USER_SETTINGS_CHANGE|ADDITIONAL_METADATA|system-reminder|task-notification)\b/i;
 const INTERRUPTED_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?:\s+please continue\b.*)?$/i;
 const TIMESTAMP_HEADER_RE = /^(?:Created At: [^\r\n]*\r?\n)(?:Completed At: [^\r\n]*\r?\n)?(?:Output:\r?\n)?/;
 const TRUNCATION_RE = /\n?<truncated \d+ bytes>\n?/;
@@ -221,10 +223,35 @@ export const agyKey = (v: unknown): string | undefined => {
   return `ag:${idx}:${l.type}:${status}:${created}:${h}`;
 };
 
+/** An agy transcript line as typed input's receipt reads it (`PaneInput`); undefined for anything else. */
+export function agyInputLine(value: unknown): { k: 'prompt'; text: string } | { k: 'command'; name: string } | { k: 'compact' } | undefined {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object') return undefined;
+  if (v.type === 'CHECKPOINT') return { k: 'compact' };
+  if (v.type !== 'USER_INPUT') return undefined;
+  const source = typeof v.source === 'string' ? v.source : '';
+  if (source && source !== 'USER_EXPLICIT') return undefined;
+  const raw = typeof v.content === 'string' ? v.content : '';
+  const { text } = agyCleanUserText(raw);
+  if (!text) return undefined;
+  if (text.startsWith('/')) {
+    const name = text.split(/\s+/)[0]!;
+    return name === '/compact' ? { k: 'compact' } : { k: 'command', name };
+  }
+  return { k: 'prompt', text };
+}
+
 /** An agy transcript line that opens a turn (for `findOpening`). */
 export function agyOpensTurn(value: unknown): boolean {
   const v = value as Line | null;
-  return !!v && typeof v === 'object' && v.type === 'USER_INPUT';
+  if (!v || typeof v !== 'object' || v.type !== 'USER_INPUT') return false;
+  const source = typeof v.source === 'string' ? v.source : '';
+  const raw = typeof v.content === 'string' ? v.content : '';
+  if (!source || source === 'USER_EXPLICIT') {
+    const { text, attachedImages } = agyCleanUserText(raw);
+    if (!text && !attachedImages.length && !(Array.isArray(v.media) && v.media.length) && HARNESS_INJECTED_RE.test(raw)) return false;
+  }
+  return true;
 }
 
 /** An agy transcript line whose tool call carries a plan (for `findOpening`). */
@@ -555,9 +582,17 @@ export class AgyTranscriptParser {
       ...attachedImages.map((path): ItemMedia => ({ kind: 'image', path, source: 'user' })),
       ...extractStepMedia(v.media, 'user', seenPaths),
     ];
+    // Purely harness-injected metadata/reminder wrappers with no real user request are not user prompts.
+    if (initiator === 'foreign' && !text && !media.length && HARNESS_INJECTED_RE.test(raw)) return;
     this.openTurn(stepIdx, initiator);
+    if (initiator === 'harness') {
+      // System / background-task / subagent wakes are not user prompts: emit a quiet detail notice.
+      const msg = oneLine(text, TITLE_MAX) || 'a system prompt';
+      this.emitNotice(msg);
+      return;
+    }
     const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
-    const title = [oneLine(text, TITLE_MAX), imgTag].filter(Boolean).join(' ') || (initiator === 'harness' ? 'a system prompt' : '(empty)');
+    const title = [oneLine(text, TITLE_MAX), imgTag].filter(Boolean).join(' ') || '(empty)';
     const fullText = text && text !== title ? (text.length > FULL_PROMPT_MAX ? text.slice(0, FULL_PROMPT_MAX) : text) : undefined;
     const itemId = `user:${this.o.fileKey}:s${stepIdx}`;
     this.emit(
@@ -745,6 +780,18 @@ export class AgyTranscriptParser {
     if (usage) this.emit({ t: 'usage', usage });
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}) });
     this.turn = undefined;
+  }
+
+  private emitNotice(message: string): void {
+    const turnId = this.turn?.turnId;
+    this.out.push({
+      ts: this.ts,
+      ...(turnId !== undefined ? { turnId } : {}),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'notice', code: 'other', message },
+    });
   }
 
   private emit(body: Body, itemId?: string): void {

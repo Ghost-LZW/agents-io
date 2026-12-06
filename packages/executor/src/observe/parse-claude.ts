@@ -35,6 +35,7 @@ export interface ClaudeParserOptions {
 const MODE_RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, dontAsk: 4, bypassPermissions: 5 };
 
 const PASTED = /<\/?pasted_content\b[^>]*>/g;
+const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
 const INTERRUPTED = /^\[Request interrupted by user/;
 const CONTINUED = 'This session is being continued';
 const TITLE_MAX = 200;
@@ -46,7 +47,7 @@ type UserKind =
   | { k: 'results'; blocks: Line[]; interrupted: boolean }
   | { k: 'interrupted' }
   | { k: 'compact' }
-  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; fullText?: string; media?: ItemMedia[] }
+  | { k: 'open'; initiator: 'foreign' | 'harness'; title: string; notice?: string; fullText?: string; media?: ItemMedia[] }
   | { k: 'none' };
 
 function imageRefOf(b: Line, source: ItemMedia['source']): ItemMedia | undefined {
@@ -67,7 +68,7 @@ function textOf(content: unknown, source: ItemMedia['source'] = 'user'): { text?
   return { ...(texts.length ? { text: texts.join('\n') } : {}), images: media.length, media };
 }
 
-const unwrap = (s: string) => s.replace(PASTED, '').trim();
+const unwrap = (s: string) => s.replace(SYSTEM_REMINDER, '').replace(PASTED, '').trim();
 
 function promptTitle(text: string | undefined, images: number): string {
   const t = oneLine(unwrap(text ?? ''), TITLE_MAX);
@@ -92,18 +93,20 @@ function classifyUser(v: Line): UserKind {
   if (text !== undefined && INTERRUPTED.test(text)) return { k: 'interrupted' };
   const origin = v.origin?.kind;
   const source = v.promptSource;
-  // A peer agent's message (written as meta) and a background task's notification wake the agent by themselves.
-  if (origin === 'peer') return { k: 'open', initiator: 'harness', title: 'a message from another agent' };
+  // A peer agent's message (written as meta) and a background task's notification wake the agent by themselves:
+  // they are not user prompts, so they emit a quiet notice rather than a `user_message` bubble.
+  if (origin === 'peer') return { k: 'open', initiator: 'harness', title: 'a message from another agent', notice: 'a message from another agent' };
   if (v.isMeta === true) return { k: 'none' };
-  if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished' };
+  if (origin === 'task-notification') return { k: 'open', initiator: 'harness', title: 'a background task finished', notice: 'a background task finished' };
   if (source === 'system' || source === 'sdk') {
-    const title = source === 'sdk' ? promptTitle(text, images) : 'a system prompt';
-    const fullText = source === 'sdk' ? fullPromptOf(text, title) : undefined;
+    if (source === 'system') return { k: 'open', initiator: 'harness', title: 'a system prompt', notice: 'a system prompt' };
+    const title = promptTitle(text, images);
+    const fullText = fullPromptOf(text, title);
     return { k: 'open', initiator: 'harness', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
   }
   const plain = unwrap(text ?? '');
-  // Noise the terminal writes as user lines: slash-command records and their output, caveats, instruction files.
-  if (!images && (plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
+  // Noise the terminal writes as user lines: system reminders, slash-command records and their output, caveats, instruction files.
+  if (!images && (!plain || plain.startsWith('<') || plain.startsWith('# AGENTS.md') || plain.startsWith('Caveat: '))) return { k: 'none' };
   const title = promptTitle(text, images);
   const fullText = fullPromptOf(text, title);
   return { k: 'open', initiator: 'foreign', title, ...(fullText ? { fullText } : {}), ...(media.length ? { media } : {}) };
@@ -351,6 +354,18 @@ export class ClaudeTranscriptParser {
       case 'open': {
         const base = typeof v.turnPromptId === 'string' ? v.turnPromptId : typeof v.promptId === 'string' ? v.promptId : undefined;
         this.open(v, u.initiator, base);
+        if (u.notice !== undefined) {
+          const turnId = this.turn?.turnId;
+          this.out.push({
+            ts: this.ts,
+            ...(turnId !== undefined ? { turnId } : {}),
+            level: 'detail',
+            audience: 'status',
+            durability: 'durable',
+            body: { t: 'notice', code: 'other', message: u.notice },
+          });
+          return;
+        }
         if (typeof v.uuid === 'string') {
           this.emit(
             {

@@ -136,6 +136,37 @@
     "observed": {
       "type": "boolean"
     },
+    "chat": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "anyOf": [
+            {
+              "const": "adopted",
+              "type": "string"
+            },
+            {
+              "const": "adoptable",
+              "type": "string"
+            },
+            {
+              "const": "not_readable",
+              "type": "string"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
     "launchMaterial": {
       "type": "object",
       "required": [

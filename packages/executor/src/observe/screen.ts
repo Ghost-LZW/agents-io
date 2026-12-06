@@ -1,30 +1,25 @@
 import { createHash } from 'node:crypto';
 
 /*
- * What a Claude Code terminal UI's screen says, for typed input (docs/design/observe-only §5.3 steps
- * 2, 5 and 7, increment 4): pure, from the pane's visible text as herdr reads it (`pane read --source
- * visible`, plain). Only what the input guard needs: whether the bottom shows the idle input box and
- * what it holds, a dialog (a numbered menu with its cursor, a "Do you want to …" box), the working
- * cue (`esc to interrupt`), else unknown. Menus as cards (increment 5, §6): `readClaudeMenu` below.
+ * What a terminal agent UI's screen says, for typed input (docs/design/observe-only §5.3 steps 2, 5
+ * and 7, increment 4) and menus as cards (increment 5, §6): pure, from the pane's visible text as
+ * herdr reads it (`pane read --source visible --ansi`). Supports Claude Code (`claude-code`) and
+ * Antigravity CLI (`agy`).
  *
- * The input box, as Claude Code 2.1 draws it (check against the installed version): between two
- * horizontal rules, its first line starting with the prompt mark `>` (or `❯`), continuation lines
- * indented; or, in older versions, a rounded box `╭─╮ │ > … │ ╰─╯`. Below it a footer (`? for
- * shortcuts`, the mode line) or, while the box holds `/…` or `@…`, the command or file list Claude
- * Code draws under it: up to `FOOTER_MAX` lines (check the list's length against the installed
- * version). An empty box may show a dim suggestion (`Try "…"`), which plain text cannot tell from
- * typed text: it is taken as empty (`suggestion` keeps its text, so our own input of that shape can
- * still be entered). A person who typed exactly `Try "…"` would get our paste after it: a known edge
- * (OV-4), which the exact-box check before Enter (step 5) still keeps from being sent. A long paste
- * shows collapsed as `[Pasted text #N +M lines]`. Raw screen text never leaves the executor (OV-10):
- * only the verdict.
+ * Raw screen text never leaves the executor except as the bounded prompt lines of an unrecognised
+ * dialog on a choiceless "waiting in the terminal" request (OV-10): recognised screens emit only
+ * the verdict (input guard) or the structured menu (cards).
  */
 
-export type ClaudeScreen =
+export type ScreenKind = 'claude-code' | 'agy';
+
+export type PaneScreen =
   | { kind: 'idle'; box: string; suggestion?: string }
   | { kind: 'dialog' }
   | { kind: 'working' }
   | { kind: 'unknown' };
+
+export type ClaudeScreen = PaneScreen;
 
 /** How many bottom lines are looked at (the read asks herdr for this many). */
 export const SCREEN_LINES = 40;
@@ -36,65 +31,160 @@ const PROMPT = /^\s*[>❯](?:\s|$)/;
 const SIDE = /^\s*│(.*)│\s*$/;
 /** Lines below the box that are its footer (shortcuts, modes, hints, the `/` or `@` list): at most this many. */
 const FOOTER_MAX = 14;
-/** A menu's cursor line (`❯ 1. Yes`), or a question box's own words. */
-const DIALOG = [/^\s*[│ ]*\s*❯\s*\d+\.\s/, /Do you want to (proceed|make this edit|create|allow|run)/i, /Would you like to proceed/i, /\bEsc to cancel\b/i, /Enter to confirm/i, /Yes, and don't ask again/i];
-const WORKING = /esc to interrupt/i;
-const SUGGESTION = /^Try "[^"]*"$/;
+/** A menu's cursor line (`❯ 1. Yes`), or a question box's own words (Claude Code). */
+const CLAUDE_DIALOG = [
+  /^\s*[│ ]*\s*❯\s*\d+\.\s/,
+  /Do you want to (proceed|make this edit|create|allow|run)/i,
+  /Would you like to proceed/i,
+  /\bEsc to cancel\b/i,
+  /Enter to confirm/i,
+  /Yes, and don't ask again/i,
+  /Do you trust the files in this folder/i,
+  /Quick safety check:.*trust/i,
+];
+const CLAUDE_WORKING = /esc to interrupt/i;
+const CLAUDE_SUGGESTION = /^Try "[^"]*"$/;
+
+/** Antigravity CLI (`agy`) screen cues. */
+const AGY_FEEDBACK_Q = /How's the CLI experience so far\?/i;
+const AGY_FEEDBACK_OPTS = /\[1\]\s*Good\s+\[2\]\s*Fine\s+\[3\]\s*Bad\s+\[0\]\s*Skip/i;
+const AGY_PLACEHOLDER = /^(?:Auto mode|Plan mode|Accept edits):.*\(shift\+tab to cycle\)$/i;
+const AGY_WORKING_FOOTER = /\besc to cancel\b/i;
+const AGY_SPINNER = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(?:Working|Loading|Generating|Thinking|Running|\d+\/\d+\s+steps)/i;
+const AGY_START_NOTICE = /^\s*[┃│]\s*esc to dismiss\s*$/i;
+const AGY_NAV_FOOTER = /↑\/↓\s*Navigate/i;
+const AGY_CONFIRM_FOOTER = /↑\/↓\s*Navigate\b.*\benter\s+(?:Confirm|Select)\b/i;
+const AGY_DIALOG_FOOTER = /(?:↑\/↓\s*Navigate|\benter\s+(?:Confirm|Select)\b|\besc\s+Skip\b|\bf\s+full diff\b|\be\s+edit\b)/i;
+const AGY_PROMPT_QUESTION =
+  /(?:Allow (?:access to this (?:file|URL)|creation of this file|calling this tool|administrator elevation|remote debugging|sandbox bypass)|Run this command\?|Accept this file edit|Do you trust the contents of this project\?|Requesting permission for:|Question\s+\d+\/\d+:)/i;
 
 const strip = (l: string) => l.replace(/\s+$/, '');
 /** Terminal escape sequences (`pane read --ansi`): CSI (colours, cursor), OSC (titles, links), and single ESC pairs. */
 const ESCAPES = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
 const plain = (l: string) => l.replace(ESCAPES, '');
+
 /**
- * A line's text that is not drawn dim (SGR 2): Claude Code draws its suggested next prompt dim in the
- * empty box (seen as `❯ ESC[2mcat when.txt ESC[0m` on Claude Code 2.1), and a person's typing plain.
+ * A line's text that is not drawn muted: Claude Code draws its suggested next prompt dim (SGR 2),
+ * and agy draws its mode placeholder in dark gray (SGR 38;5;8 / 90 / 2), while a person's typing
+ * is plain. Skips extended color payloads (`38;2;r;g;b`, `48;5;n`, etc.) so their `2` is never
+ * mistaken for SGR 2 (dim).
  */
-function undimmed(raw: string): string {
+function unmuted(raw: string, gray256 = false): string {
   let dim = false;
+  let grayFg = false;
   let out = '';
   for (const part of raw.split(/(\x1b\[[0-9;]*m)/)) {
     const sgr = /^\x1b\[([0-9;]*)m$/.exec(part);
     if (sgr) {
-      for (const p of (sgr[1] || '0').split(';')) {
-        if (p === '' || p === '0' || p === '22') dim = false;
-        else if (p === '2') dim = true;
+      const codes = (sgr[1] || '0').split(';').map((s) => (s === '' ? 0 : Number(s)));
+      for (let i = 0; i < codes.length; i += 1) {
+        const c = codes[i]!;
+        if (c === 38 || c === 48 || c === 58) {
+          const mode = codes[i + 1];
+          if (mode === 5) {
+            if (gray256 && c === 38) grayFg = codes[i + 2] === 8;
+            i += 2;
+          } else if (mode === 2) {
+            if (gray256 && c === 38) grayFg = false;
+            i += 4;
+          }
+          continue;
+        }
+        if (c === 0) {
+          dim = false;
+          grayFg = false;
+        } else if (c === 22) dim = false;
+        else if (c === 2) dim = true;
+        else if (gray256 && c === 90) grayFg = true;
+        else if (gray256 && (c === 39 || (c >= 30 && c <= 37) || (c >= 91 && c <= 97))) grayFg = false;
       }
       continue;
     }
-    if (!dim) out += plain(part);
+    if (!dim && !grayFg) out += plain(part);
   }
   return out;
 }
 
-/** The screen's verdict. */
-export function readClaudeScreen(text: string): ClaudeScreen {
+/** Normalise the bottom `SCREEN_LINES` lines with trailing blanks removed. */
+function tailLines(text: string): { raw: string[]; lines: string[] } {
   const raw = text.replace(/\r\n?/g, '\n').split('\n').slice(-SCREEN_LINES);
-  const lines = raw.map((l) => strip(plain(l)));
+  const lines = raw.map((l) => strip(plain(l).replace(/\u00a0/g, ' ')));
   while (lines.length && lines[lines.length - 1] === '') {
     lines.pop();
     raw.pop();
   }
+  return { raw, lines };
+}
+
+/** Whether the bottom of an agy screen shows the non-request CLI feedback survey. */
+export function isFeedbackPrompt(kind: ScreenKind, text: string): boolean {
+  if (kind !== 'agy') return false;
+  const { lines } = tailLines(text);
+  if (!lines.length) return false;
+  const bottom = lines.slice(Math.max(0, lines.length - 8));
+  return bottom.some((l) => AGY_FEEDBACK_Q.test(l)) || bottom.some((l) => AGY_FEEDBACK_OPTS.test(l));
+}
+
+/** The screen's verdict for either supported harness kind. */
+export function readScreen(kind: ScreenKind, text: string): PaneScreen {
+  return kind === 'agy' ? readAgyScreen(text) : readClaudeScreen(text);
+}
+
+/** The screen's verdict (Claude Code). */
+export function readClaudeScreen(text: string): ClaudeScreen {
+  const { raw, lines } = tailLines(text);
   if (!lines.length) return { kind: 'unknown' };
   const box = findBox(lines);
   const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
   // The spinner line sits right above the box while a turn runs (the box takes typing then, queued).
-  if (tail.some((l) => WORKING.test(l))) return { kind: 'working' };
+  if (tail.some((l) => CLAUDE_WORKING.test(l))) return { kind: 'working' };
   const below = box ? lines.slice(box.end + 1) : tail;
-  if (below.some((l) => DIALOG.some((d) => d.test(l)))) return { kind: 'dialog' };
-  if (!box) return tail.some((l) => DIALOG.some((d) => d.test(l))) ? { kind: 'dialog' } : { kind: 'unknown' };
+  if (below.some((l) => CLAUDE_DIALOG.some((d) => d.test(l)))) return { kind: 'dialog' };
+  if (!box) return tail.some((l) => CLAUDE_DIALOG.some((d) => d.test(l))) ? { kind: 'dialog' } : { kind: 'unknown' };
   // A menu drawn between rules whose cursor line reads like the prompt (`❯ 1. Yes`) is a dialog, never the box (the safe side).
-  if (DIALOG[0]!.test(lines[box.start + 1] ?? '')) return { kind: 'dialog' };
+  if (CLAUDE_DIALOG[0]!.test(lines[box.start + 1] ?? '')) return { kind: 'dialog' };
   // A dialog drawn above the box (a question tool's choices) shows its cursor between the last answer and the box.
   const above = lines.slice(Math.max(0, box.start - 12), box.start);
-  if (above.some((l) => DIALOG[0]!.test(l))) return { kind: 'dialog' };
+  if (above.some((l) => CLAUDE_DIALOG[0]!.test(l))) return { kind: 'dialog' };
   // With colours (`pane read --ansi`): text drawn dim in the box is Claude Code's suggestion, not typing.
   const body = raw.slice(box.start + 1, box.end);
   if (body.some((l) => l.includes('\x1b'))) {
-    const typed = boxText(body.map((l) => strip(undimmed(l))).map((l, i) => (i === 0 && !PROMPT.test(l) ? `❯ ${l}` : l)));
+    const typed = boxText(body.map((l) => strip(unmuted(l, false).replace(/\u00a0/g, ' '))).map((l, i) => (i === 0 && !PROMPT.test(l) ? `❯ ${l}` : l)));
     if (typed === '' && box.text !== '') return { kind: 'idle', box: '', suggestion: box.text };
     if (typed !== '') return { kind: 'idle', box: box.text };
   }
-  return SUGGESTION.test(box.text) ? { kind: 'idle', box: '', suggestion: box.text } : { kind: 'idle', box: box.text };
+  return CLAUDE_SUGGESTION.test(box.text) ? { kind: 'idle', box: '', suggestion: box.text } : { kind: 'idle', box: box.text };
+}
+
+/** The screen's verdict (Antigravity CLI, `agy`). */
+export function readAgyScreen(text: string): PaneScreen {
+  const { raw, lines } = tailLines(text);
+  if (!lines.length) return { kind: 'unknown' };
+  // The CLI feedback survey replaces the input box and is never a request or an empty box.
+  if (isFeedbackPrompt('agy', text)) return { kind: 'unknown' };
+  // Check menus and dialogs BEFORE `esc to cancel`: agy keeps `esc to cancel` in its footer while a confirmation menu is open.
+  if (readAgyMenu(text) !== undefined) return { kind: 'dialog' };
+  const box = findBox(lines);
+  const tail = lines.slice(Math.max(0, lines.length - FOOTER_MAX - 9));
+  // A start notice (`esc to dismiss`) above the box swallows typed input until dismissed.
+  if (tail.some((l) => AGY_START_NOTICE.test(l))) return { kind: 'dialog' };
+  // Unrecognised dialog cues (e.g., a multi-select question or novel confirmation overlay without an input box below it).
+  const below = box ? lines.slice(box.end + 1) : tail;
+  if (below.some((l) => AGY_NAV_FOOTER.test(l))) return { kind: 'dialog' };
+  if (!box && tail.some((l) => AGY_DIALOG_FOOTER.test(l) || AGY_PROMPT_QUESTION.test(l))) return { kind: 'dialog' };
+  // Working: `esc to cancel` in the footer (not a dialog, checked above) or an active spinner line right above the box.
+  const footer = box ? lines.slice(box.end + 1) : lines.slice(Math.max(0, lines.length - 4));
+  const aboveBox = box ? lines.slice(Math.max(0, box.start - 6), box.start) : tail;
+  if (footer.some((l) => AGY_WORKING_FOOTER.test(l)) || aboveBox.some((l) => AGY_SPINNER.test(l))) return { kind: 'working' };
+  if (!box) return { kind: 'unknown' };
+  // With colours (`pane read --ansi`): agy draws its mode placeholder in 38;5;8 gray (or SGR 2/90), and typed text plain.
+  const body = raw.slice(box.start + 1, box.end);
+  if (body.some((l) => l.includes('\x1b'))) {
+    const typed = boxText(body.map((l) => strip(unmuted(l, true).replace(/\u00a0/g, ' '))).map((l, i) => (i === 0 && !PROMPT.test(l) ? `> ${l}` : l)));
+    if (typed === '' && box.text !== '') return { kind: 'idle', box: '', suggestion: box.text };
+    if (typed !== '') return { kind: 'idle', box: box.text };
+  }
+  return AGY_PLACEHOLDER.test(box.text) ? { kind: 'idle', box: '', suggestion: box.text } : { kind: 'idle', box: box.text };
 }
 
 /** The bottom-most input box: its lines (start..end, borders included) and its text (lines joined with `\n`). */
@@ -139,15 +229,13 @@ const squash = (s: string) => s.replace(/\s+/g, '');
 
 /**
  * The box holds exactly `text` and nothing else (§5.3 step 5): the same characters (whitespace, and
- * where the box wrapped, aside), or Claude Code's collapsed placeholder for a paste of that many
- * lines.
+ * where the box wrapped, aside), or a collapsed placeholder for a paste of that many lines.
  */
 export function boxHolds(box: string, text: string): boolean {
   const b = box.trim();
   const m = COLLAPSED.exec(b);
   if (m) {
     const lines = text.split('\n').length;
-    // `+M lines`: the lines after the first, or all of them (check against the installed version); without a count, a long single line.
     return m[1] === undefined ? lines === 1 && text.length > 200 : lines > 1 && (Number(m[1]) === lines - 1 || Number(m[1]) === lines);
   }
   return squash(b) === squash(text) && squash(text) !== '';
@@ -155,37 +243,14 @@ export function boxHolds(box: string, text: string): boolean {
 
 // ---- menus as cards (docs/design/observe-only §6, increment 5) ----
 
-/*
- * A menu Claude Code draws at the bottom of its screen while it waits (check against the installed
- * version): a permission menu (a header such as `Bash command` or `Edit file`, what it would run or
- * change, `Do you want to proceed?`, then `❯ 1. Yes` / `2. Yes, and don't ask again …` / `3. No, and
- * tell Claude what to do differently (esc)`), or a question with numbered options (AskUserQuestion,
- * the plan approval), each option maybe with an indented description line, a key hint below
- * (`Enter to select · ↑/↓ to navigate · Esc to cancel`). Drawn between rules or in a rounded box.
- *
- * Recognised only when it is surely a live menu (the safe side: else the choiceless request stays):
- * 2 to 9 options numbered 1..n, exactly one cursor (`❯`), nothing below them but their descriptions
- * and at most 4 lines (a key hint, a border): no input box, footer or working cue there (an answer's
- * Markdown list, or a person typing `1. …` in the box, fails this); no checkbox options (a
- * multi-select is not answered from here). Its fingerprint hashes what it shows but its cursor (the
- * header, what it asks about, the question, the options), so an arrow keeps it and any other change
- * does not (two menus showing the same text are the same menu to it: `cards.ts` also ties a card to
- * its turn and to the transcript's tool results). Some options are left to the terminal (`held`): a
- * "don't ask again" that Claude Code keeps beyond its session (a Bash command's, a domain's, an MCP
- * server's rule in its settings; only its edit menu's "during this session" is offered, and that one
- * accepts every edit for the rest of its session), a question's free-text choice, a choice that
- * changes the permission mode. Raw screen text never leaves the executor (OV-10): only this verdict,
- * as the card.
- */
-
 /** What an option of a permission menu does: the decision it is (`allow_once` Yes, `allow_session` Yes and don't ask again, `deny` No). */
 export type MenuRole = 'allow_once' | 'allow_session' | 'deny';
 
 /**
  * Why an option is left to the terminal (never pressed from a card): `persists` a "don't ask again"
- * that Claude Code keeps beyond its session (a rule in its settings: a command's, a domain's, a
- * server's), `free_text` a choice that opens its own text field (`Type something.`), `mode` a choice
- * that changes its permission mode (a plan's "auto-accept edits", "bypass permissions").
+ * that the harness keeps beyond its session, `free_text` a choice that opens its own text field
+ * (`Type something.`, `Write-in...`, `No, and tell ...`), `mode` a choice that changes its
+ * permission mode.
  */
 export type MenuHeld = 'persists' | 'free_text' | 'mode';
 
@@ -198,51 +263,91 @@ export interface MenuOption {
   held?: MenuHeld;
 }
 
-export interface ClaudeMenu {
-  /** `permission`: a tool's Yes / don't ask again / No; `question`: any other numbered choice. */
+export interface PaneMenu {
+  /** `permission`: a tool's Yes / don't ask again / No; `question`: any other choice menu. */
   kind: 'permission' | 'question';
-  /** A permission menu's subject: `file` an edit or a write, `tool` a command or another tool. */
+  /** A permission menu's subject: `file` an edit, create or delete, `tool` a command, read or other tool. */
   target?: 'file' | 'tool';
+  /** True when this menu is the harness's startup folder-trust confirmation. */
+  trust?: boolean;
+  /** How `deny` is pressed: `'escape'` (default, Claude Code / agy `esc Skip`) or `'option'` (navigate to the explicit `deny` option + Enter). */
+  denyKey?: 'escape' | 'option';
+  /** Elevated privilege risk (e.g. administrator elevation or sandbox bypass). */
+  elevated?: boolean;
   header?: string;
   title: string;
   /** What it asks about (the command, the file and its change), as shown. */
   preview?: string;
   options: MenuOption[];
-  /** The option the cursor is on. */
+  /** The option the cursor is on (1-based). */
   cursor: number;
   fp: string;
 }
 
-const OPTION = /^(\s*)(❯\s*)?(\d)[.)]\s+(\S.*?)\s*$/;
+export type ClaudeMenu = PaneMenu;
+
+const CLAUDE_OPTION = /^(\s*)(❯\s*)?(\d)[.)]\s+(\S.*?)\s*$/;
+const AGY_OPTION = /^(\s*)([>❯]\s*)?(\d)[.)]\s+(\S.*?)\s*$/;
 const BORDER = /^\s*[╭╰][─╌]+[╮╯]\s*$/;
 const FOOTER = /\? for shortcuts/;
 const CHECKBOX = /^(\[[ xX✓✔]?\]|[☐☑☒◯◉●○])\s/;
 const ALLOW_ONCE = /^yes(, proceed)?\.?$/i;
 const ALLOW_SESSION = /^yes, (and )?((don'?t|do not) ask again|always allow|allow all\b.*\bduring this session)/i;
-/** A "don't ask again" that ends with Claude Code's session (its edit menu's): the only one a card offers as `allow_session`. */
-const SESSION_ONLY = /\bduring this session\b/i;
-/** A question's option that opens Claude Code's own text field. */
-const FREE_TEXT = /^(type something|type here|other \(type)/i;
-/** A question's option that changes Claude Code's permission mode (a plan's approval). */
+/** A "don't ask again" that ends with the session (Claude edit menu's "during this session", agy's "in this conversation"). */
+const SESSION_ONLY = /\b(?:during this session|in this conversation)\b/i;
+/** A question's option that opens the harness's own text field. */
+const FREE_TEXT = /^(?:type something|type here|other \(type|write-in\b)/i;
+/** A choice that changes the permission mode. */
 const MODE = /\b(auto-accept|accept edits|bypass permissions|dangerously|don'?t ask again|auto mode)\b/i;
-/** A permission menu's other "Yes, and …" (Claude Code 2.1: "Yes, and switch to auto mode"): shown, left to the terminal. */
-const YES_AND = /^yes, and\b/i;
+/** A permission menu's other "Yes, and …" (switch to auto mode): shown, left to the terminal. */
+const YES_AND = /^yes, (?:and\b|use auto mode\b)/i;
 const DENY = /^no\b/i;
-const FILE = /\b(make this edit|edit|create|write|overwrite)\b/i;
+const CLAUDE_FILE = /\b(make this edit|edit|create|write|overwrite)\b/i;
+
+/** Folder-trust cues (Claude Code and agy). */
+const TRUST_QUESTION = /\b(?:do you trust\b|trust this folder\b|quick safety check:.*trust)/i;
+const TRUST_YES = /^yes,?\s*(?:i trust this folder|proceed)\b/i;
+const TRUST_NO = /^no,?\s*exit\b/i;
+
+/** agy permission option classification. */
+const AGY_FREE_TEXT = /^(?:write-in\b|type something\b|type here\b|other \(type|no,\s*and tell\b|yes,\s*and tell\b)/i;
+const AGY_ALWAYS_DENY = /^no,\s*and always deny\b/i;
+const AGY_ALLOW_ALWAYS = /^yes,\s*(?:and\s+)?(?:always allow|always grant|(?:don'?t|do not) ask again|allow all)\b/i;
+const AGY_PERSIST_CUE = /\b(?:always|permanently|all future|don'?t ask|do not ask)\b/i;
+const AGY_ALLOW_ONCE = /^yes(?:,\s*(?:proceed|approve|elevate|allow\b|accept\b|grant permission\b|run\b).*)?\.?$/i;
+const AGY_DENY = /^no(?:,\s*(?:deny\b|reject\b|cancel\b).*)?\.?$/i;
+const AGY_WRITE_FILE = /\b(?:create file|creation of this file|edit file|make this edit|this file edit|delete file|write|overwrite)\b/i;
+const AGY_ELEVATED = /\b(?:administrator elevation|sandbox bypass)\b/i;
 
 /** One screen line without the rounded box's sides. */
 const inner = (l: string): string => SIDE.exec(l)?.[1]?.replace(/\s+$/, '') ?? l;
 
-/** The menu at the bottom of the screen, when there surely is one; else undefined. */
+function menuFingerprint(kind: PaneMenu['kind'], header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/** The menu at the bottom of the screen for `kind`, when there surely is one; else undefined. */
+export function readMenu(kind: ScreenKind, text: string): PaneMenu | undefined {
+  return kind === 'agy' ? readAgyMenu(text) : readClaudeMenu(text);
+}
+
+/** The menu at the bottom of a Claude Code screen, when there surely is one; else undefined. */
 export function readClaudeMenu(text: string): ClaudeMenu | undefined {
-  // Escape sequences off (the pane is read with `--ansi`, `readClaudeScreen`).
-  const raw = text.replace(/\r\n?/g, '\n').split('\n').map((l) => strip(plain(l))).slice(-SCREEN_LINES);
-  while (raw.length && raw[raw.length - 1] === '') raw.pop();
+  const { lines: raw } = tailLines(text);
   const lines = raw.map(inner);
+  const numbered = readClaudeNumberedMenu(raw, lines);
+  if (numbered) return numbered;
+  return readUnnumberedMenu(raw, lines, 'claude-code');
+}
+
+function readClaudeNumberedMenu(raw: string[], lines: string[]): ClaudeMenu | undefined {
   // The last option: near the bottom.
   let last = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 1 - 16); i -= 1) {
-    if (OPTION.test(lines[i]!)) {
+    if (CLAUDE_OPTION.test(lines[i]!)) {
       last = i;
       break;
     }
@@ -254,7 +359,7 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
   let blanks = 0;
   for (let i = last; i >= 0; i -= 1) {
     const l = lines[i]!;
-    const m = OPTION.exec(l);
+    const m = CLAUDE_OPTION.exec(l);
     if (m) {
       const n = Number(m[3]);
       const want = found.length ? found[found.length - 1]!.n - 1 : n;
@@ -287,7 +392,7 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
   while (k < below.length && below[k]!.trim() !== '' && below[k]!.length - below[k]!.trimStart().length >= lastCol - 1 && !BORDER.test(raw[last + 1 + k]!)) lastDesc.push(below[k++]!.trim());
   const rest = below.slice(k).filter((l, j) => l.trim() !== '' && !BORDER.test(raw[last + 1 + k + j]!));
   if (rest.length > 4) return undefined;
-  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || PROMPT.test(l) || FOOTER.test(l) || WORKING.test(l))) return undefined;
+  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || PROMPT.test(l) || FOOTER.test(l) || CLAUDE_WORKING.test(l))) return undefined;
   opts[opts.length - 1]!.desc = lastDesc;
   // The question: the first line above the options; what it asks about: the lines above it, up to the menu's top.
   let t = opts[0]!.i - 1;
@@ -301,11 +406,12 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
   }
   while (body.length && body[0] === '') body.shift();
   while (body.length && body[body.length - 1] === '') body.pop();
-  if (lines.slice(t).some((l) => WORKING.test(l))) return undefined;
+  if (lines.slice(t).some((l) => CLAUDE_WORKING.test(l))) return undefined;
   const header = body[0] || undefined;
   const preview = body.slice(1).join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined;
   const options: MenuOption[] = opts.map((o) => ({ n: o.n, label: o.label, ...(o.desc.length ? { description: o.desc.join(' ') } : {}) }));
   const cursor = opts.find((o) => o.cursor)!.n;
+  const trust = isTrustContent(header, title, preview, options);
   // A permission menu: exactly one plain Yes, at most one "don't ask again", exactly one No, nothing else.
   const roleOf = (label: string): MenuRole | undefined => {
     const l = label.replace(/\s*\((esc|shift\+tab|tab)\)\s*$/i, '').trim();
@@ -313,9 +419,8 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
   };
   const roles = options.map((o) => roleOf(o.label));
   const count = (r: MenuRole) => roles.filter((x) => x === r).length;
-  // Claude Code 2.1 adds other "Yes, and …" options (switch to auto mode): they keep it a permission menu, left to the terminal.
   const other = (i: number) => roles[i] === undefined && YES_AND.test(options[i]!.label) && MODE.test(options[i]!.label);
-  const permission = roles.every((r, i) => r !== undefined || other(i)) && count('allow_once') === 1 && count('allow_session') <= 1 && count('deny') === 1;
+  const permission = !trust && roles.every((r, i) => r !== undefined || other(i)) && count('allow_once') === 1 && count('allow_session') <= 1 && count('deny') === 1;
   if (permission)
     options.forEach((o, i) => {
       const role = roles[i];
@@ -329,10 +434,318 @@ export function readClaudeMenu(text: string): ClaudeMenu | undefined {
       else if (MODE.test(o.label)) o.held = 'mode';
     });
   const kind = permission ? 'permission' : 'question';
-  const target = permission ? (FILE.test(title) || FILE.test(header ?? '') ? 'file' : 'tool') : undefined;
-  const fp = createHash('sha256')
-    .update(JSON.stringify([kind, header ?? '', title, preview ?? '', options.map((o) => [o.n, o.label, o.description ?? ''])]))
-    .digest('hex')
-    .slice(0, 16);
-  return { kind, ...(target ? { target } : {}), ...(header ? { header } : {}), title, ...(preview ? { preview } : {}), options, cursor, fp };
+  const target = permission ? (CLAUDE_FILE.test(title) || CLAUDE_FILE.test(header ?? '') ? 'file' : 'tool') : undefined;
+  const fp = menuFingerprint(kind, header, title, preview, options);
+  return { kind, ...(target ? { target } : {}), ...(trust ? { trust: true } : {}), ...(header ? { header } : {}), title, ...(preview ? { preview } : {}), options, cursor, fp };
+}
+
+/** The menu at the bottom of an Antigravity CLI (`agy`) screen, when there surely is one; else undefined. */
+export function readAgyMenu(text: string): PaneMenu | undefined {
+  if (isFeedbackPrompt('agy', text)) return undefined;
+  const { lines: raw } = tailLines(text);
+  if (!raw.length) return undefined;
+  const lines = raw.map(inner);
+  const numbered = readAgyNumberedMenu(raw, lines);
+  if (numbered) return numbered;
+  return readUnnumberedMenu(raw, lines, 'agy');
+}
+
+function readAgyNumberedMenu(raw: string[], lines: string[]): PaneMenu | undefined {
+  let last = -1;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 1 - 16); i -= 1) {
+    if (AGY_OPTION.test(lines[i]!)) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return undefined;
+  const found: { i: number; n: number; label: string; cursor: boolean; glyph?: string; col: number; desc: string[] }[] = [];
+  let pending: string[] = [];
+  let blanks = 0;
+  for (let i = last; i >= 0; i -= 1) {
+    const l = lines[i]!;
+    const m = AGY_OPTION.exec(l);
+    if (m) {
+      const n = Number(m[3]);
+      const want = found.length ? found[found.length - 1]!.n - 1 : n;
+      if (n !== want) return undefined;
+      found.push({
+        i,
+        n,
+        label: m[4]!,
+        cursor: m[2] !== undefined,
+        ...(m[2] ? { glyph: m[2].trim() } : {}),
+        col: l.length - l.trimStart().length + (m[2]?.length ?? 0) + 3,
+        desc: pending.reverse(),
+      });
+      pending = [];
+      blanks = 0;
+      if (n === 1) break;
+      continue;
+    }
+    if (l.trim() === '') {
+      if (++blanks > 1) return undefined;
+      continue;
+    }
+    blanks = 0;
+    if (!found.length || l.length - l.trimStart().length < 3) return undefined;
+    pending.push(l.trim());
+  }
+  if (!found.length || found[found.length - 1]!.n !== 1) return undefined;
+  const opts = found.reverse();
+  if (opts.length < 2 || opts.length > 9) return undefined;
+  const cursors = opts.filter((o) => o.cursor);
+  if (cursors.length !== 1) return undefined;
+  if (opts.some((o) => CHECKBOX.test(o.label))) return undefined;
+
+  // Below the last option: description, then at most 4 footer lines; never an input box or `? for shortcuts`.
+  const lastCol = opts[opts.length - 1]!.col;
+  const below = lines.slice(last + 1);
+  let k = 0;
+  const lastDesc: string[] = [];
+  while (k < below.length && below[k]!.trim() !== '' && below[k]!.length - below[k]!.trimStart().length >= lastCol - 1 && !BORDER.test(raw[last + 1 + k]!) && !AGY_DIALOG_FOOTER.test(below[k]!)) {
+    lastDesc.push(below[k++]!.trim());
+  }
+  const rest = below.slice(k).filter((l, j) => l.trim() !== '' && !BORDER.test(raw[last + 1 + k + j]!));
+  if (rest.length > 4) return undefined;
+  if (below.some((l, j) => RULE.test(raw[last + 1 + j]!) || PROMPT.test(l) || FOOTER.test(l))) return undefined;
+  opts[opts.length - 1]!.desc = lastDesc;
+
+  // Find the question line above option 1.
+  let t = opts[0]!.i - 1;
+  while (t >= 0 && lines[t]!.trim() === '') t -= 1;
+  if (t < 0 || RULE.test(raw[t]!) || BORDER.test(raw[t]!)) return undefined;
+  const title = lines[t]!.trim();
+
+  // Collect preview lines up to the horizontal rule; in agy the header (`File access`, `Create file`, `Question`) sits right above that rule.
+  const body: string[] = [];
+  let ruleAt = -1;
+  for (let i = t - 1; i >= Math.max(0, t - 18); i -= 1) {
+    if (RULE.test(raw[i]!) || BORDER.test(raw[i]!)) {
+      ruleAt = i;
+      break;
+    }
+    body.unshift(lines[i]!.trim());
+  }
+  while (body.length && body[0] === '') body.shift();
+  while (body.length && body[body.length - 1] === '') body.pop();
+
+  let header: string | undefined;
+  let preview: string | undefined;
+  if (ruleAt > 0) {
+    let h = ruleAt - 1;
+    while (h >= Math.max(0, ruleAt - 2) && lines[h]!.trim() === '') h -= 1;
+    const candidate = h >= 0 ? lines[h]!.trim() : '';
+    if (candidate && candidate.length <= 60 && !/^[●○▸>…?│─]/.test(candidate) && !RULE.test(raw[h]!)) {
+      header = candidate;
+      preview = body.join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined;
+    }
+  }
+  if (header === undefined) {
+    header = body[0] || undefined;
+    preview = body.slice(1).join('\n').replace(/\n{3,}/g, '\n\n').trim() || undefined;
+  }
+
+  // ASCII `>` cursor is also Markdown blockquote syntax: require a dialog footer or a recognised agy prompt question.
+  const hasFooter = rest.some((l) => AGY_DIALOG_FOOTER.test(l));
+  const hasPromptCue = AGY_PROMPT_QUESTION.test(title) || AGY_PROMPT_QUESTION.test(header ?? '') || (header !== undefined && ruleAt > 0 && title.endsWith('?'));
+  if (cursors[0]!.glyph === '>' && !hasFooter && !hasPromptCue) return undefined;
+
+  const options: MenuOption[] = opts.map((o) => ({ n: o.n, label: o.label, ...(o.desc.length ? { description: o.desc.join(' ') } : {}) }));
+  const cursor = cursors[0]!.n;
+  const trust = isTrustContent(header, title, preview, options);
+
+  // Classify agy permission options.
+  type AgyClass = { role?: MenuRole; held?: MenuHeld };
+  const classify = (label: string): AgyClass => {
+    const l = label.replace(/\s*\((esc|shift\+tab|tab)\)\s*$/i, '').trim();
+    if (AGY_FREE_TEXT.test(l)) return { held: 'free_text' };
+    if (AGY_ALWAYS_DENY.test(l)) return { held: 'persists' };
+    if (AGY_ALLOW_ALWAYS.test(l)) return SESSION_ONLY.test(l) ? { role: 'allow_session' } : { role: 'allow_session', held: 'persists' };
+    if (AGY_PERSIST_CUE.test(l)) return SESSION_ONLY.test(l) ? { role: 'allow_session' } : { held: 'persists' };
+    if (MODE.test(l)) return { held: 'mode' };
+    if (AGY_ALLOW_ONCE.test(l)) return { role: 'allow_once' };
+    if (AGY_DENY.test(l)) return { role: 'deny' };
+    return {};
+  };
+  const classes = options.map((o) => classify(o.label));
+  const activeCount = (r: MenuRole) => classes.filter((c) => c.role === r && !c.held).length;
+  const permission = !trust && classes.every((c) => c.role !== undefined || c.held !== undefined) && activeCount('allow_once') === 1 && activeCount('allow_session') <= 1 && activeCount('deny') === 1;
+  const hasEscSkip = rest.some((l) => /\besc\s+Skip\b/i.test(l));
+  const explicitDenyFallback = !permission && !trust && !hasEscSkip && activeCount('deny') === 1;
+
+  if (permission) {
+    options.forEach((o, i) => {
+      const c = classes[i]!;
+      if (c.role) o.role = c.role;
+      if (c.held) o.held = c.held;
+    });
+  } else {
+    options.forEach((o, i) => {
+      const c = classes[i]!;
+      if (c.held) o.held = c.held;
+      if (trust && TRUST_NO.test(o.label)) o.role = 'deny';
+      else if (explicitDenyFallback && c.role === 'deny') o.role = 'deny';
+    });
+  }
+
+  const kind = permission ? 'permission' : 'question';
+  const subject = [header ?? '', title].join('\n');
+  const target = permission ? (AGY_WRITE_FILE.test(subject) ? 'file' : 'tool') : undefined;
+  const elevated = permission && AGY_ELEVATED.test(subject) ? true : undefined;
+  const denyKey: 'escape' | 'option' = permission || trust || explicitDenyFallback ? 'option' : 'escape';
+  const fp = menuFingerprint(kind, header, title, preview, options);
+  return {
+    kind,
+    ...(target ? { target } : {}),
+    ...(trust ? { trust: true } : {}),
+    ...(elevated ? { elevated: true } : {}),
+    denyKey,
+    ...(header ? { header } : {}),
+    title,
+    ...(preview ? { preview } : {}),
+    options,
+    cursor,
+    fp,
+  };
+}
+
+/**
+ * Unnumbered arrow-key list (agy's folder-trust prompt: `> Yes, I trust this folder` / `  No, exit`
+ * under `↑/↓ Navigate · enter Confirm`, or Claude Code's unnumbered trust prompt under `Enter to confirm`).
+ * Only read when a navigation/confirm footer sits at the bottom and no input box sits below.
+ */
+function readUnnumberedMenu(raw: string[], lines: string[], kind: ScreenKind): PaneMenu | undefined {
+  const bottom = lines.slice(Math.max(0, lines.length - 5));
+  const hasNav = kind === 'agy' ? bottom.some((l) => AGY_CONFIRM_FOOTER.test(l)) : bottom.some((l) => /\benter to confirm\b/i.test(l));
+  if (!hasNav) return undefined;
+  const footerStart = lines.findLastIndex((l) => (kind === 'agy' ? AGY_CONFIRM_FOOTER.test(l) : /\benter to confirm\b/i.test(l)));
+  if (footerStart <= 0) return undefined;
+  // Never match if an input box or `? for shortcuts` sits near the bottom.
+  if (lines.slice(Math.max(0, footerStart - 2)).some((l) => FOOTER.test(l))) return undefined;
+
+  const cursorRe = kind === 'agy' ? /^(\s*)([>❯])\s+(\S.*?)\s*$/ : /^(\s*)(❯)\s+(\S.*?)\s*$/;
+  let cur = -1;
+  let indent = 0;
+  for (let i = footerStart - 1; i >= Math.max(0, footerStart - 16); i -= 1) {
+    const m = cursorRe.exec(lines[i]!);
+    if (m) {
+      if (CHECKBOX.test(m[3]!)) return undefined;
+      cur = i;
+      indent = m[1]!.length + 2;
+      break;
+    }
+  }
+  if (cur < 0) return undefined;
+  const isSibling = (l: string): boolean => {
+    if (l.trim() === '' || RULE.test(l) || BORDER.test(l)) return false;
+    if (AGY_DIALOG_FOOTER.test(l) || /\benter to confirm\b/i.test(l)) return false;
+    const lead = l.length - l.trimStart().length;
+    return lead === indent && !CHECKBOX.test(l.trim());
+  };
+  let first = cur;
+  let last = cur;
+  while (first - 1 >= 0 && isSibling(lines[first - 1]!)) first -= 1;
+  while (last + 1 < footerStart && isSibling(lines[last + 1]!)) last += 1;
+  if (last - first + 1 < 2 || last - first + 1 > 9) return undefined;
+  // Nothing below `last` before the footer except blanks.
+  for (let i = last + 1; i < footerStart; i += 1) if (lines[i]!.trim() !== '') return undefined;
+
+  const options: MenuOption[] = [];
+  for (let i = first; i <= last; i += 1) {
+    const label = i === cur ? lines[i]!.replace(cursorRe, '$3').trim() : lines[i]!.trim();
+    options.push({ n: i - first + 1, label });
+  }
+  const cursor = cur - first + 1;
+
+  // Collect lines above `first` up to the previous rule (or at most 14 lines).
+  const above: string[] = [];
+  for (let i = first - 1; i >= Math.max(0, first - 14); i -= 1) {
+    if (RULE.test(raw[i]!) || BORDER.test(raw[i]!)) break;
+    above.unshift(lines[i]!.trim());
+  }
+  while (above.length && above[0] === '') above.shift();
+  while (above.length && above[above.length - 1] === '') above.pop();
+  if (!above.length) return undefined;
+  // Prefer the last line containing `?` as the question title; the rest form header + preview.
+  let qIdx = above.length - 1;
+  for (let i = above.length - 1; i >= 0; i -= 1) {
+    if (above[i]!.includes('?')) {
+      qIdx = i;
+      break;
+    }
+  }
+  const title = above[qIdx]!;
+  const others = [...above.slice(0, qIdx), ...above.slice(qIdx + 1)].filter((l) => l !== '');
+  const header = others[0] || undefined;
+  const preview = others.slice(1).join('\n').trim() || undefined;
+  const trust = isTrustContent(header, title, preview, options);
+  options.forEach((o) => {
+    if (FREE_TEXT.test(o.label) || (kind === 'agy' && AGY_FREE_TEXT.test(o.label))) o.held = 'free_text';
+    else if (kind === 'agy' && (AGY_ALWAYS_DENY.test(o.label) || ((AGY_ALLOW_ALWAYS.test(o.label) || AGY_PERSIST_CUE.test(o.label)) && !SESSION_ONLY.test(o.label)))) o.held = 'persists';
+    else if (MODE.test(o.label)) o.held = 'mode';
+    if (trust && TRUST_NO.test(o.label)) o.role = 'deny';
+  });
+  const denyKey: 'escape' | 'option' = kind === 'agy' && trust ? 'option' : 'escape';
+  const fp = menuFingerprint('question', header, title, preview, options);
+  return { kind: 'question', ...(trust ? { trust: true } : {}), denyKey, ...(header ? { header } : {}), title, ...(preview ? { preview } : {}), options, cursor, fp };
+}
+
+function isTrustContent(header: string | undefined, title: string, preview: string | undefined, options: readonly MenuOption[]): boolean {
+  const joined = [header ?? '', title, preview ?? ''].join('\n');
+  const hasYes = options.some((o) => TRUST_YES.test(o.label));
+  const hasNo = options.some((o) => TRUST_NO.test(o.label));
+  return hasYes && hasNo && TRUST_QUESTION.test(joined);
+}
+
+/**
+ * Folder-trust confirmation at launch (`origin: "pane"`): recognised strictly by its trust question
+ * and explicit `Yes, I trust this folder` / `Yes, proceed` + `No, exit` options (never any other
+ * prompt). Returns the menu and the 1-based option index that trusts the folder.
+ */
+export function readTrustMenu(kind: ScreenKind, text: string): { menu: PaneMenu; acceptOption: number } | undefined {
+  const menu = readMenu(kind, text);
+  if (!menu?.trust) return undefined;
+  const yes = menu.options.find((o) => TRUST_YES.test(o.label) && !o.held);
+  if (!yes) return undefined;
+  return { menu, acceptOption: yes.n };
+}
+
+/**
+ * Bounded plain lines of an unrecognised prompt at the bottom of the screen, for the choiceless
+ * "waiting in the terminal" request when a screen looks like a prompt (`dialog` or herdr `blocked`)
+ * but `readMenu` does not recognise it. Never returns the feedback survey or an empty string.
+ */
+export function extractUnrecognizedPrompt(kind: ScreenKind, text: string): string | undefined {
+  if (isFeedbackPrompt(kind, text)) return undefined;
+  const { raw, lines } = tailLines(text);
+  if (!lines.length) return undefined;
+  // Take from the highest opening border/rule in the bottom 24 lines (skipping closing borders at the bottom).
+  let start = Math.max(0, lines.length - 16);
+  const floor = Math.max(0, lines.length - 24);
+  for (let i = floor; i < lines.length; i += 1) {
+    const l = raw[i]!;
+    if (RULE.test(l) || (/^\s*[╭┌]/.test(l) && BORDER.test(l))) {
+      // Only take a rule/opening border that has non-empty prompt content beneath it.
+      const hasBodyBelow = lines.slice(i + 1).some((x) => {
+        const t = inner(x).trim();
+        return t !== '' && !RULE.test(x) && !BORDER.test(x);
+      });
+      if (hasBodyBelow) {
+        start = i;
+        break;
+      }
+    }
+  }
+  // Include one header line directly above the rule if present (agy draws the header above the rule).
+  if (start > 0 && RULE.test(raw[start]!)) {
+    const above = lines[start - 1]?.trim() ?? '';
+    if (above && above.length <= 60 && !/^[●○▸>…?│─]/.test(above)) start -= 1;
+  }
+  const chunk = lines
+    .slice(start)
+    .map((l) => inner(l).trim())
+    .filter((l) => l !== '' && !RULE.test(l) && !BORDER.test(l));
+  if (!chunk.length) return undefined;
+  return chunk.slice(-20).join('\n').slice(0, 2000).trim() || undefined;
 }

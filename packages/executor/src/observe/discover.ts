@@ -632,7 +632,7 @@ export class Discovery {
         ...(p.cwd ? { cwd: this.short(p.cwd) } : {}),
         where: m.where,
         state,
-        input: p.kind === 'claude-code' && this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
+        input: (p.kind === 'claude-code' || p.kind === 'agy') && this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });

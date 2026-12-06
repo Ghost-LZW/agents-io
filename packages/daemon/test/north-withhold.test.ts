@@ -173,6 +173,35 @@ describe('the U20 gate for a module of someone else\'s (KernelContext.subscribeE
     expect(texts(after.replayed)).toEqual(['warm', SECRET]);
     expect(texts(k.events(KEY)).filter((t) => t === SECRET)).toHaveLength(2);
     expect(() => k.subscribeExternal(KEY, { fromSeq: -1 })).toThrow(/module probe: subscribeExternal: fromSeq must be a seq/);
+
+    // KernelContext.historyExternal applies the exact same U20 exit-check gate while paging backwards.
+    const histAll: SessionEvent[] = [];
+    let before: number | undefined;
+    for (let guard = 0; guard < 50; guard += 1) {
+      const page = k.historyExternal(KEY, { ...(before !== undefined ? { before } : {}), limit: 3 });
+      histAll.unshift(...page.events);
+      if (!page.more) {
+        expect(page.from).toBeUndefined();
+        break;
+      }
+      expect(typeof page.from).toBe('number');
+      before = page.from! + 1;
+    }
+    expect(histAll.map((e) => e.seq)).toEqual(after.replayed.map((e) => e.seq));
+    expect(texts(histAll)).toEqual(['warm', SECRET]);
+    expect(() => k.historyExternal(KEY, { before: -1 })).toThrow(/historyExternal: before must be a seq/);
+    expect(() => k.historyExternal(KEY, { limit: 0 })).toThrow(/historyExternal: limit must be an integer/);
+
+    // Local client `session.history` frame (feature `session.history`) pages backwards cleanly.
+    const client = await w.client();
+    expect(await client.features()).toContain('session.history');
+    const localPage = await client.sessionHistory(KEY, { limit: 4 });
+    expect(localPage.sessionKey).toBe(KEY);
+    expect(localPage.events.length).toBe(4);
+    expect(localPage.more).toBe(true);
+    expect(typeof localPage.from).toBe('number');
+    expect(localPage.from!).toBeLessThan(localPage.events[0]!.seq);
+    await expect(client.sessionHistory('no-such-session')).rejects.toThrow(/no such session/);
   });
 });
 

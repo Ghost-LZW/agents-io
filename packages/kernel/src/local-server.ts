@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -78,6 +78,8 @@ export interface LocalHost {
   sessionAdopt?(args: SessionAdoptArgs, origin: Origin): Promise<Outcome>;
   /** `session.read` (docs/HOSTS.md §4.28): another session's brief, page or turn, as the connection's origin; without it the frame is `unsupported`. */
   sessionRead?(q: SessionReadQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.history`: page backwards through a session's durable event log. */
+  sessionHistory?(args: { sessionKey: string; before?: number; limit?: number; tier?: Tier }): Outcome;
   /** Feature `session.config`: the `session.config.set` frame (once per principal and `opId`). */
   setSessionConfig?(args: SessionConfigSet & { sessionKey: string; opId: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }>;
   addWatch(by: Origin, watch: WatchDraft): Promise<AddWatchResult>;
@@ -479,6 +481,22 @@ export class FrameConn implements Peer {
       };
       try {
         return this.result(f.id, await this.host.sessionAdopt(args, this.origin('')));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.history') {
+      if (!this.host.sessionHistory) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.history is not supported by this server' });
+      try {
+        return this.result(
+          f.id,
+          this.host.sessionHistory({
+            sessionKey: f.sessionKey,
+            ...(f.before !== undefined ? { before: f.before } : {}),
+            ...(f.limit !== undefined ? { limit: f.limit } : {}),
+            ...(f.tier !== undefined ? { tier: f.tier } : {}),
+          }),
+        );
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

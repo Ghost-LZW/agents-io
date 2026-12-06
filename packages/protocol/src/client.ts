@@ -120,6 +120,50 @@ export const TopicSwitchFrame = Type.Union([
 ]);
 export type TopicSwitchFrame = Static<typeof TopicSwitchFrame>;
 
+export const SESSION_HISTORY_LIMIT_DEFAULT = 200;
+export const SESSION_HISTORY_LIMIT_MAX = 500;
+
+/**
+ * Page backwards through a session's durable event log (feature `session.history`, docs/HOSTS.md
+ * §4.31): durable events with `seq < before` (default: from the head), oldest first, at most
+ * `limit` (default 200, max 500), filtered by `tier` (default `full`, never `internal`).
+ * Value: `SessionHistoryAnswer`.
+ */
+export const SessionHistoryFrame = Type.Object({
+  v: V,
+  type: Type.Literal('session.history'),
+  id: Type.String(),
+  sessionKey: Type.String({ minLength: 1 }),
+  before: Type.Optional(Type.Integer({ minimum: 0 })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: SESSION_HISTORY_LIMIT_MAX })),
+  tier: Type.Optional(Tier),
+});
+export type SessionHistoryFrame = Static<typeof SessionHistoryFrame>;
+
+/** One backward page of durable events (without sessionKey; used by `KernelContext.historyExternal`). */
+export const SessionHistoryPage = Type.Object(
+  {
+    events: Type.Array(SessionEvent),
+    /** Highest eligible `seq` not sent (next page: `before = from + 1`); absent when `more` is false. */
+    from: Type.Optional(Type.Integer({ minimum: 1 })),
+    more: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type SessionHistoryPage = Static<typeof SessionHistoryPage>;
+
+/** `session.history`'s answer (feature `session.history`, docs/HOSTS.md §4.31). */
+export const SessionHistoryAnswer = Type.Object(
+  {
+    sessionKey: Type.String(),
+    events: Type.Array(SessionEvent),
+    from: Type.Optional(Type.Integer({ minimum: 1 })),
+    more: Type.Boolean(),
+  },
+  { additionalProperties: true },
+);
+export type SessionHistoryAnswer = Static<typeof SessionHistoryAnswer>;
+
 /**
  * What `session.create` takes besides its envelope (`SessionCreateArgs`; the same as
  * `KernelContext.sessions.create`). A model name is `preset:<name>`, `instance:<name>` (on another
@@ -360,6 +404,8 @@ export const ClientFrame = Type.Union([
     pane: Type.Optional(Type.Object({ mux: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), server: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })), id: Type.String({ minLength: 1, maxLength: 128 }) })),
     nativeId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   }),
+  /** Page backwards through a session's durable event log (feature `session.history`, docs/HOSTS.md §4.31). Value: `SessionHistoryAnswer`. */
+  SessionHistoryFrame,
   /**
    * Read another session (docs/HOSTS.md §4.28; docs/design/session-references §3, §5.1; INVARIANTS
    * RF-1, RF-9): its brief, a page of older turns (`before`, `limit`) or one turn (`turn`), reduced
@@ -999,6 +1045,10 @@ export const SessionInfo = Type.Object({
    */
   createdAt: Type.Optional(Type.Number()),
   lastAt: Type.Optional(Type.Number()),
+  /** Explicit session title from `session.placed.title`, from the session index. */
+  title: Type.Optional(Type.String()),
+  /** First non-empty line of the first user prompt (admitted input or observed `user_message`), from the session index. */
+  firstLine: Type.Optional(Type.String()),
 });
 export type SessionInfo = Static<typeof SessionInfo>;
 
@@ -1048,5 +1098,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.adopt', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

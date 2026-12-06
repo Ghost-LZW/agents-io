@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
 import { Observer } from '../../src/observe/observer.js';
-import { OBSERVE_CURSOR_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
+import { INPUT_OPTION, OBSERVE_CURSOR_OPTION, ObserveHarness, type ObsCursor } from '../../src/observe/session.js';
+import { PaneHerdr } from '../../src/pane/herdr.js';
 import { claudeDir, fixture, psText, tmp } from './helpers.js';
 
 /*
@@ -352,5 +353,147 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     const afterReopen = await collect(s2, () => false, 200);
     await s2.close('test');
     expect(afterReopen.filter((e) => e.body.t !== 'session.bound')).toEqual([]);
+  });
+
+  it('observe-agy with pane input and cards: declares capabilities, surfaces File access card while working, suppresses feedback, surfaces unrecognised screen text, surfaces hand-opened trust, types and stops #OV-4 #OV-5', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy-live');
+    const agyId = '44444444-5555-4666-8777-888888888888';
+    const logsDir = join(agyHome, 'brain', agyId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcript = join(logsDir, 'transcript.jsonl');
+    const rule = '─'.repeat(70);
+
+    const step0 = { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-06T00:00:00Z', content: '<USER_REQUEST>\nInspect file\n</USER_REQUEST>' };
+    writeFileSync(transcript, JSON.stringify(step0) + '\n');
+
+    let agentStatus: 'working' | 'blocked' | 'idle' = 'working';
+    let screenText = [
+      'File access',
+      rule,
+      '',
+      'Read: /work/sample/secret.txt',
+      '',
+      'Allow access to this file?',
+      '> 1. Yes, allow access',
+      '  2. No, deny access',
+      '',
+      '  ↑/↓ Navigate · enter Confirm',
+      'esc to cancel                                              sample-model · high',
+    ].join('\n');
+    const keysSent: string[] = [];
+    const pasted: string[] = [];
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: PID, ppid: 200, startSec: T, command: 'agy' },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [{ pane_id: 'w1:p1', terminal_id: 'term_agy', revision: 1, agent: 'agy', agent_status: agentStatus, cwd: CWD, state_change_seq: 7, agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: agyId } }],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'list') return JSON.stringify({ panes: [{ pane_id: 'w1:p1', terminal_id: 'term_agy' }] });
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 200 } } });
+      return undefined;
+    };
+    const paneHerdr = new PaneHerdr({
+      exec: async (_p, args) => {
+        if (args[0] === 'session' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) };
+        if (args[0] === 'agent' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ result: { agents: [{ pane_id: 'w1:p1', agent: 'agy', agent_status: agentStatus }] } }) };
+        if (args[0] === 'pane' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ panes: [{ pane_id: 'w1:p1', terminal_id: 'term_agy' }] }) };
+        if (args[0] === 'pane' && args[1] === 'read') return { ok: true, stdout: screenText };
+        if (args[0] === 'pane' && args[1] === 'send-text') {
+          pasted.push(args[3]!);
+          const clean = args[3]!.replace(/^\x1b\[200~|\x1b\[201~$/g, '');
+          screenText = [rule, `> ${clean}`, rule, 'auto · sample-model · high'].join('\n');
+          return { ok: true, stdout: '{}' };
+        }
+        if (args[0] === 'pane' && args[1] === 'send-keys') {
+          keysSent.push(args[3]!);
+          if (args[3] === 'enter' && pasted.length > 0) {
+            const step2 = { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-06T00:00:05Z', content: '<USER_REQUEST>\nFollow up\n</USER_REQUEST>' };
+            writeFileSync(transcript, readFileSync(transcript, 'utf8') + JSON.stringify(step2) + '\n');
+            agentStatus = 'working';
+            screenText = ['⣷  Working...', rule, '> ', rule, 'esc to cancel'].join('\n');
+          } else {
+            screenText = [rule, '> ', rule, '? for shortcuts'].join('\n');
+          }
+          return { ok: true, stdout: '{}' };
+        }
+        return { ok: true, stdout: '{}' };
+      },
+    });
+
+    const observer = new Observer({ claudeConfigDirs: [], agyHomes: [agyHome], ps, herdrExec, scanMs: 25, input: 'pane' });
+    const agyHarness = new ObserveHarness({
+      name: 'observe-agy',
+      kind: 'agy',
+      observer,
+      herdr: paneHerdr,
+      pace: { runningMs: 10, idleMs: 20, scanMs: 25 },
+      inputPace: { delayMs: [10, 10, 10], receiptMs: 1000, secondMs: 500 },
+      cardsPace: { readEveryMs: 10, stableMs: 20, quietMs: 40 },
+      alive: () => true,
+    });
+    stops.push(() => agyHarness.dispose());
+    const agyRun = { harness: 'observe-agy', model: '', profile: 'default' };
+    const inputOpt = { step: () => undefined, key: () => undefined, cards: () => true };
+
+    const s = await agyHarness.open({ sessionKey: 'b-ag-cards', generation: 1, cwd: '/', run: agyRun, resume: agyId, options: { [INPUT_OPTION]: inputOpt } });
+    // 1. Declares input: 'pane', answers: 'screen', interrupt: 'keys' and opens the File access card even though herdr reports `working`.
+    const opened = await collect(s, (evs) => evs.some((e) => e.body.t === 'request.opened'), 3000);
+    expect(opened[0]!.body).toMatchObject({
+      t: 'session.bound',
+      observe: { input: 'pane', answers: 'screen', interrupt: 'keys' },
+    });
+    const req = opened.find((e) => e.body.t === 'request.opened')!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(req).toMatchObject({ kind: 'tool_approval', title: 'Antigravity asks in herdr w1:p1: Allow access to this file?', allowedDecisions: ['allow_once', 'deny'] });
+
+    // Answer the File access card with allow_once -> presses Enter.
+    await s.respond(req.requestId, { kind: 'allow_once' });
+    expect(keysSent).toEqual(['enter']);
+
+    // Finish step 0 cleanly.
+    const step1 = { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-06T00:00:02Z', content: 'Read complete.' };
+    writeFileSync(transcript, readFileSync(transcript, 'utf8') + JSON.stringify(step1) + '\n');
+    await collect(s, (evs) => evs.some((e) => e.body.t === 'turn.completed'), 2000);
+
+    // 2. Feedback survey: even if herdr reports blocked, NEVER surfaced as a card or choiceless request.
+    agentStatus = 'blocked';
+    screenText = [" How's the CLI experience so far? Help us improve:", ' [1] Good  [2] Fine  [3] Bad  [0] Skip', '', '? for shortcuts'].join('\n');
+    const fbEvs = await collect(s, () => false, 150);
+    expect(fbEvs.filter((e) => e.body.t === 'request.opened')).toEqual([]);
+
+    // 3. Unrecognised prompt (multi-select checkboxes): surfaces as choiceless request WITH screen lines as text.
+    screenText = ['Question', rule, '', 'Question 1/1: Select modules', '', '> 1. [ ] Core', '  2. [ ] CLI', '', '  ↑/↓ Navigate · space Toggle'].join('\n');
+    const unrec = await collect(s, (evs) => evs.some((e) => e.body.t === 'request.opened' && e.body.allowedDecisions.length === 0), 2000);
+    const choiceless = unrec.find((e) => e.body.t === 'request.opened')!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(choiceless.allowedDecisions).toEqual([]);
+    expect(choiceless.questions![0]!.text).toContain('Question 1/1: Select modules');
+
+    // 4. Hand-opened folder-trust prompt is surfaced as a card (NEVER auto-answered!).
+    keysSent.length = 0;
+    screenText = ['Accessing workspace:', '', '/work/demo', '', 'Do you trust the contents of this project?', '', '> Yes, I trust this folder', '  No, exit', '', '  ↑/↓ Navigate · enter Confirm'].join('\n');
+    const trustEvs = await collect(s, (evs) => evs.some((e) => e.body.t === 'request.opened' && e.body.allowedDecisions.includes('answer')), 2000);
+    expect(trustEvs.find((e) => e.body.t === 'request.opened')!.body).toMatchObject({ kind: 'question', title: expect.stringContaining('Do you trust the contents of this project?') });
+    expect(keysSent).toEqual([]);
+
+    // 5. Typed input into idle agy box + interrupt on running turn (`esc to cancel`).
+    agentStatus = 'idle';
+    screenText = [rule, '> ', rule, '? for shortcuts'].join('\n');
+    await collect(s, (evs) => evs.some((e) => e.body.t === 'request.resolved'), 1000);
+    await s.startTurn('host-t2', [{ inputId: 'in2', ts: 1, origin: { kind: 'human', principal: { id: 'p', labels: ['owner'] }, evidence: 'verified', via: 'local' }, content: [{ type: 'text', text: 'Follow up' }] }], agyRun);
+    await collect(s, (evs) => evs.some((e) => e.body.t === 'input.consumed' && e.body.turnId === 'host-t2'), 2000);
+    keysSent.length = 0;
+    await s.interrupt('host-t2');
+    expect(keysSent).toEqual(['escape']);
+    await s.close('test');
   });
 });

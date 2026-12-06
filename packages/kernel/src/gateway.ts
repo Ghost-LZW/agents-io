@@ -18,6 +18,8 @@ import {
   type SessionCaps,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
+  type SessionHistoryAnswer,
+  type SessionHistoryPage,
   type Placement,
   type PlacementMachine,
   type AdminSession,
@@ -217,6 +219,7 @@ import type { ClientCommand, SessionInfo } from './frames.js';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
+import { historyExternal, historyPage } from './external-view.js';
 import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
 import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.js';
@@ -1291,6 +1294,7 @@ export class Gateway {
       events: (key, fromSeq) => gw().hub.log.read(key, fromSeq),
       head: (key) => gw().hub.log.head(key),
       subscribe: (key, fromSeq) => moduleSubscription(gw().hub.subscribe({ sessionKey: key, tier: 'full', ...(fromSeq !== undefined ? { fromSeq } : {}) })),
+      historyExternal: (key, o) => gw().sessionHistoryExternal(key, o),
       putBlob: (bytes, meta) => gw().blobs.put(bytes, meta),
       appendNative: (key, e) => {
         gw().hub.append(key, { ts: Date.now(), level: e.level, audience: e.audience, durability: 'durable', visibility: e.visibility, body: { t: 'native', name: e.name }, native: e.native });
@@ -6151,6 +6155,28 @@ ${a.summary}` }],
   }
 
   /**
+   * The `session.history` frame (LocalHost, feature `session.history`, docs/HOSTS.md §4.31):
+   * one backward page of durable events for a known session (`seq < before`, ascending, at most
+   * `limit`, filtered by `tier`). Local clients / host connections only (same standing as `subscribe`).
+   */
+  sessionHistory(args: { sessionKey: string; before?: number; limit?: number; tier?: Tier }): Outcome {
+    if (!this.isOurSession(args.sessionKey)) return refusal('not_found', `no such session: ${args.sessionKey}`);
+    const page = historyPage(this.hub.log, args.sessionKey, {
+      ...(args.before !== undefined ? { before: args.before } : {}),
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+      ...(args.tier !== undefined ? { tier: args.tier } : {}),
+      external: false,
+    });
+    const value: SessionHistoryAnswer = { sessionKey: args.sessionKey, events: page.events, ...(page.from !== undefined ? { from: page.from } : {}), more: page.more };
+    return { ok: true, value };
+  }
+
+  /** Backward durable event paging for external readers (`KernelContext.historyExternal`, U20 / DL-7). */
+  sessionHistoryExternal(sessionKey: string, o?: { before?: number; limit?: number }): SessionHistoryPage {
+    return historyExternal(this.hub.log, sessionKey, o);
+  }
+
+  /**
    * An input a session admitted found it archived (feature `session.archive`): it is back already
    * (the index folds `input.admitted` so), and `session.archived { archived: false }` says so in its
    * log, after that append (never inside it) and only while nothing else changed it since.
@@ -6769,6 +6795,8 @@ ${a.summary}` }],
       // Feature `sessions.where`: the index's own times, the same values its `sessions.past` entry has.
       ...(row?.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
       ...(row?.lastAt !== undefined ? { lastAt: row.lastAt } : {}),
+      ...(row?.title !== undefined ? { title: row.title } : {}),
+      ...(row?.firstLine !== undefined ? { firstLine: row.firstLine } : {}),
     };
   }
 

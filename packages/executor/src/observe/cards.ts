@@ -1,41 +1,36 @@
 import { randomBytes } from 'node:crypto';
 import type { Decision, HarnessEvent } from '@agents-io/protocol';
 import type { InputPane, PaneKey } from './pane.js';
-import { readClaudeMenu, readClaudeScreen, SCREEN_LINES, type ClaudeMenu, type MenuHeld, type MenuOption, type MenuRole } from './screen.js';
+import {
+  extractUnrecognizedPrompt,
+  isFeedbackPrompt,
+  readMenu,
+  readScreen,
+  readTrustMenu,
+  SCREEN_LINES,
+  type MenuHeld,
+  type MenuOption,
+  type MenuRole,
+  type PaneMenu,
+  type ScreenKind,
+} from './screen.js';
 
 /*
- * Menus as cards, and stop (docs/design/observe-only §6, §5.7, increment 5; herdr and Claude Code),
- * for an adopted terminal agent and for a pane-hosted session alike (docs/design/session-placement
- * §5.6 step 3). Keys go only into the pane the session bound, each one (OV-5):
+ * Menus as cards, and stop (docs/design/observe-only §6, §5.7, increment 5; herdr, Claude Code and
+ * Antigravity CLI), for an adopted terminal agent and for a pane-hosted session alike
+ * (docs/design/session-placement §5.6 step 3). Keys go only into the pane the session bound, each
+ * one (OV-5):
  *
- *   - after a fresh read of the screen whose menu has the card's fingerprint (`readClaudeMenu`: what
- *     it shows but its cursor) and, for an arrow's next key, the cursor where that arrow put it;
+ *   - after a fresh read of the screen whose menu has the card's fingerprint (`readMenu`: what it
+ *     shows but its cursor) and, for an arrow's next key, the cursor where that arrow put it;
  *   - while the pane still holds the bound agent (`InputPane.holds`: its process, its terminal under
  *     that pane id; PL-9);
  *   - journaled (fsync) under its command's `cid` before it is pressed (`r:<requestId>` for an
  *     answer, `i:<turnId>` for a stop): the runtime never runs a command again once one of its keys
  *     is journaled, so a restart never presses a key twice;
- *   - one at a time (`up`/`down` toward the chosen option, then `enter`; `escape` for deny and stop).
- *     No digit: it chooses at once in Claude Code's menus, with no read before the confirming key.
- *
- * Cards: while herdr says the agent is blocked (or a card is open), the screen is read (one read at a
- * time, off the session's loop, every `readEveryMs`); a menu seen with the same fingerprint on two
- * reads at least `stableMs` apart opens one `request.opened` (the choiceless request, if open, is
- * resolved first): a permission menu as `tool_approval` (`file_change` for an edit) whose
- * `allowedDecisions` are the decisions it offers (`allow_once` its Yes, `allow_session` its "don't ask
- * again", `deny` its No, pressed as Escape); any other numbered menu as a `question` answered by
- * option (`answer`, or `deny` = Escape). The keys and the fingerprint stay here; the card carries the
- * question, what it asks about and the options. A menu that changed or went away closes its card
- * (`request.resolved`, by the harness); a changed one gets a fresh card (a new id). A card is also
- * tied to its turn and to the count of tool results the transcript showed when it opened: two menus
- * with the same text are the same menu on screen, so a turn that ended or a tool that finished since
- * (the menu answered in the terminal, an identical one shown after it) closes the card too, and the
- * menu still there gets a fresh one. An answer whose read does not match, or that names what the menu
- * does not offer, ends `stale_request` or `decision_unavailable` with nothing more pressed, and the
- * card is replaced (never left open with the lane's request resolved). Options left to the terminal
- * (`MenuOption.held`: a "don't ask again" Claude Code keeps beyond its session, a free-text choice, a
- * mode change) are never pressed: the card names them in its preview. After an answer the same menu
- * is not carded again for `quietMs` (Claude Code takes the key).
+ *   - one at a time (`up`/`down` toward the chosen option, then `enter`; `escape` for stop and
+ *     escape-denied menus). No digit: it chooses at once in Claude Code's menus, with no read before
+ *     the confirming key.
  */
 
 export interface CardsPace {
@@ -56,6 +51,8 @@ export interface OpenCard {
 }
 
 export interface PaneCardsOptions {
+  /** Which terminal UI's screen grammar to read (default `'claude-code'`). */
+  kind?: ScreenKind;
   /** The pane now; undefined: no read and no key now. */
   pane: () => InputPane | undefined;
   /** Journal a key (fsync) under its command's cid before it is pressed; throws: not pressed. Absent: nothing is ever pressed. */
@@ -82,18 +79,25 @@ const ORDER: MenuRole[] = ['allow_once', 'allow_session', 'deny'];
 /** How long a reopened session's card waits for a pane to read before it closes (the reopen's first scans). */
 const RESTORE_WAIT_MS = 10_000;
 
-/** Why an option is left to the terminal, as the card says it. */
 /** `request.opened.heldOptions[].why`: the code a display words for an option only the terminal takes. */
-const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permission_mode'> = { persists: 'kept_beyond_session', free_text: 'free_text', mode: 'permission_mode' };
+const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permission_mode'> = {
+  persists: 'kept_beyond_session',
+  free_text: 'free_text',
+  mode: 'permission_mode',
+};
 
-const HELD_NOTE: Record<MenuHeld, string> = {
-  persists: 'Claude Code keeps this rule in its settings beyond this session',
-  free_text: "it opens Claude Code's own text field",
-  mode: "it changes Claude Code's permission mode",
+const harnessLabel = (kind: ScreenKind): string => (kind === 'agy' ? 'Antigravity' : 'Claude Code');
+
+const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
+  const name = harnessLabel(kind);
+  if (why === 'persists') return `${name} keeps this rule in its settings beyond this session`;
+  if (why === 'free_text') return `it opens ${name}'s own text field`;
+  return `it changes ${name}'s permission mode`;
 };
 
 /** The card of a menu (`request.opened`'s body), from what the screen shows. */
-export function cardBody(requestId: string, menu: ClaudeMenu, where: string): Extract<HarnessEvent['body'], { t: 'request.opened' }> {
+export function cardBody(requestId: string, menu: PaneMenu, where: string, kind: ScreenKind = 'claude-code'): Extract<HarnessEvent['body'], { t: 'request.opened' }> {
+  const name = harnessLabel(kind);
   const permission = menu.kind === 'permission';
   const offered = menu.options.filter((o) => !o.held);
   const roles = permission ? ORDER.filter((r) => offered.some((o) => o.role === r)) : [];
@@ -103,15 +107,19 @@ export function cardBody(requestId: string, menu: ClaudeMenu, where: string): Ex
     .filter((x): x is string => !!x)
     .join('\n')
     .slice(0, 4000);
-  // The edit menu's "during this session" switches Claude Code to accepting every edit until it exits: said on the option.
   const describe = (o: MenuOption): string | undefined =>
-    o.role === 'allow_session' ? [o.description, menu.target === 'file' ? "for the rest of Claude Code's session: every edit, not only this one" : "for the rest of Claude Code's session"].filter(Boolean).join('; ') : o.description;
+    o.role === 'allow_session'
+      ? [o.description, menu.target === 'file' ? `for the rest of ${name}'s session: every edit, not only this one` : `for the rest of ${name}'s session`].filter(Boolean).join('; ')
+      : o.description;
+  const risk: { writes?: boolean; elevated?: boolean } = {};
+  if (permission && menu.target === 'file') risk.writes = true;
+  if (menu.elevated) risk.elevated = true;
   return {
     t: 'request.opened',
     requestId,
     kind: permission ? (menu.target === 'file' ? 'file_change' : 'tool_approval') : 'question',
-    title: `Claude Code asks in ${where}: ${menu.title}`.slice(0, 500),
-    risk: permission && menu.target === 'file' ? { writes: true } : {},
+    title: `${name} asks in ${where}: ${menu.title}`.slice(0, 500),
+    risk,
     ...(about ? { inputPreview: about } : {}),
     ...(held.length ? { heldOptions: held } : {}),
     questions: [
@@ -131,19 +139,24 @@ export function cardBody(requestId: string, menu: ClaudeMenu, where: string): Ex
   };
 }
 
-const heldError = (o: MenuOption) => coded('decision_unavailable', `"${o.label.slice(0, 80)}" is chosen in its terminal only (${HELD_NOTE[o.held!]}); nothing was pressed`);
+const heldError = (o: MenuOption, kind: ScreenKind) => coded('decision_unavailable', `"${o.label.slice(0, 80)}" is chosen in its terminal only (${heldNote(o.held!, kind)}); nothing was pressed`);
 
 /** The option an answer names: its digit, else its label (case aside, unique). */
-export function optionOf(menu: ClaudeMenu, decision: Decision): number | 'escape' {
+export function optionOf(menu: PaneMenu, decision: Decision, kind: ScreenKind = 'claude-code'): number | 'escape' {
   switch (decision.kind) {
-    case 'deny':
-      // Claude Code's menus take Escape as their No (a permission menu) or as cancel (a question).
+    case 'deny': {
+      if (menu.denyKey === 'option') {
+        const denyOpt = menu.options.find((x) => x.role === 'deny' && !x.held);
+        if (denyOpt) return denyOpt.n;
+      }
+      // Menus without an explicit deny option (or Claude Code's menus) take Escape as No / cancel.
       return 'escape';
+    }
     case 'allow_once':
     case 'allow_session': {
       const o = menu.kind === 'permission' ? menu.options.find((x) => x.role === decision.kind) : undefined;
       if (!o) throw coded('decision_unavailable', `this menu does not offer ${decision.kind === 'allow_once' ? 'allow once' : 'allow for the session'}; nothing was pressed`);
-      if (o.held) throw heldError(o);
+      if (o.held) throw heldError(o, kind);
       return o.n;
     }
     case 'answer': {
@@ -151,7 +164,7 @@ export function optionOf(menu: ClaudeMenu, decision: Decision): number | 'escape
       const want = (Array.isArray(v) ? v[0] : v)?.trim();
       if (!want) throw coded('decision_unavailable', 'the answer names no option; nothing was pressed');
       const pick = (o: MenuOption): number => {
-        if (o.held) throw heldError(o);
+        if (o.held) throw heldError(o, kind);
         return o.n;
       };
       if (/^\d$/.test(want)) {
@@ -167,9 +180,41 @@ export function optionOf(menu: ClaudeMenu, decision: Decision): number | 'escape
   }
 }
 
+/**
+ * Answer a launch-time folder-trust prompt (`origin: "pane"` only), walking the cursor one key at
+ * a time with a fresh screen + `holds()` check and journaled key before every press (OV-5).
+ */
+export async function answerTrustPrompt(o: {
+  pane: InputPane;
+  kind: ScreenKind;
+  key: (cid: string, key: PaneKey) => void;
+  cid: string;
+  expectedFp: string;
+  acceptOption: number;
+  closed?: () => boolean;
+}): Promise<'answered' | 'stale'> {
+  let expect: number | undefined;
+  for (let step = 0; step < 12; step += 1) {
+    if (o.closed?.()) return 'stale';
+    if (!(await o.pane.holds()) || o.closed?.()) return 'stale';
+    const raw = await o.pane.read(SCREEN_LINES);
+    if (raw === undefined || o.closed?.()) return 'stale';
+    const trust = readTrustMenu(o.kind, raw);
+    if (!trust || trust.menu.fp !== o.expectedFp || trust.acceptOption !== o.acceptOption) return 'stale';
+    if (expect !== undefined && trust.menu.cursor !== expect) return 'stale';
+    const k: PaneKey = trust.menu.cursor === o.acceptOption ? 'enter' : trust.menu.cursor < o.acceptOption ? 'down' : 'up';
+    o.key(o.cid, k);
+    if (!(await o.pane.key(k))) return 'stale';
+    if (k === 'enter') return 'answered';
+    expect = k === 'down' ? trust.menu.cursor + 1 : trust.menu.cursor - 1;
+  }
+  return 'stale';
+}
+
 export class PaneCards {
+  private readonly kind: ScreenKind;
   private readonly pace: CardsPace;
-  private open: (OpenCard & { menu: ClaudeMenu; mark?: number }) | undefined;
+  private open: (OpenCard & { menu: PaneMenu; mark?: number }) | undefined;
   /** A card an earlier process opened (from the cursor): kept if the same menu shows in the same turn, else resolved. */
   private restored: OpenCard | undefined;
   private restoredAt = 0;
@@ -177,12 +222,19 @@ export class PaneCards {
   private candidate: { fp: string; at: number; turn?: string; mark?: number } | undefined;
   /** The menu just answered: not carded again until then. */
   private quiet: { fp?: string; until: number } | undefined;
+  /** Bounded text of an unrecognised dialog seen on the last read (for the choiceless fallback request). */
+  private unrecognized: string | undefined;
+  /** Whether the last read showed a non-request feedback survey (never surfaced, never answered). */
+  private feedback = false;
+  /** Whether the last read showed an unrecognised dialog screen (even if herdr did not report `blocked`). */
+  private dialogUnrecognized = false;
   private next = 0;
   private reading = false;
   private answering = false;
   private closed = false;
 
   constructor(private readonly o: PaneCardsOptions) {
+    this.kind = o.kind ?? 'claude-code';
     this.pace = { ...CARDS_PACE, ...o.pace };
   }
 
@@ -195,6 +247,21 @@ export class PaneCards {
   /** A card is open, or one was just answered: the choiceless request is not opened meanwhile. */
   get busy(): boolean {
     return this.open !== undefined || this.restored !== undefined || this.answering || (this.quiet !== undefined && Date.now() < this.quiet.until);
+  }
+
+  /** Bounded plain lines of an unrecognised prompt seen on the last read, if any. */
+  get unrecognizedText(): string | undefined {
+    return this.unrecognized;
+  }
+
+  /** True when the last screen read showed a non-request feedback line (suppress choiceless blocked requests). */
+  get feedbackVisible(): boolean {
+    return this.feedback;
+  }
+
+  /** True when the last read showed an unrecognised dialog screen (so the session can surface a choiceless request even when herdr does not report `blocked`). */
+  get hasUnrecognizedDialog(): boolean {
+    return this.dialogUnrecognized;
   }
 
   /** How long a blocked agent may take to show a card (two reads `stableMs` apart, at the read pace): the choiceless request waits this long first. */
@@ -215,17 +282,21 @@ export class PaneCards {
   }
 
   /**
-   * Read the screen when it may show a menu (`blocked`: herdr says so) or a card is open; never
-   * waits on the session's loop. Opens, keeps, or closes the card.
+   * Read the screen when it may show a menu (`watch`: herdr says blocked, or for agy an open turn
+   * that may show a confirmation without herdr saying blocked) or a card is open; never waits on
+   * the session's loop. Opens, keeps, or closes the card.
    */
-  poll(blocked: boolean): Promise<void> {
+  poll(watch: boolean): Promise<void> {
     const now = Date.now();
     if (this.closed || this.reading || this.answering || now < this.next) return Promise.resolve();
-    if (!blocked && !this.open && !this.restored && !this.candidate) return Promise.resolve();
+    if (!watch && !this.open && !this.restored && !this.candidate) {
+      this.unrecognized = undefined;
+      this.feedback = false;
+      this.dialogUnrecognized = false;
+      return Promise.resolve();
+    }
     const pane = this.o.pane();
     if (!pane || !this.o.key) {
-      // No keys here (herdr off, input turned off after a restart; not just a reopen still waiting for its first scan):
-      // a card an earlier process opened cannot be answered from here; it closes.
       const r = this.restored;
       if (r && now - this.restoredAt > RESTORE_WAIT_MS) {
         this.restored = undefined;
@@ -239,21 +310,37 @@ export class PaneCards {
       .read(SCREEN_LINES)
       .then((raw) => {
         if (this.closed || this.answering || raw === undefined) return;
-        this.seen(readClaudeMenu(raw), blocked, pane.where());
+        if (isFeedbackPrompt(this.kind, raw)) {
+          this.feedback = true;
+          this.unrecognized = undefined;
+          this.dialogUnrecognized = false;
+          this.seen(undefined, watch, pane.where());
+          return;
+        }
+        this.feedback = false;
+        const menu = readMenu(this.kind, raw);
+        if (menu) {
+          this.unrecognized = undefined;
+          this.dialogUnrecognized = false;
+        } else {
+          const isDialog = readScreen(this.kind, raw).kind === 'dialog';
+          this.dialogUnrecognized = isDialog;
+          this.unrecognized = isDialog || watch ? extractUnrecognizedPrompt(this.kind, raw) : undefined;
+        }
+        this.seen(menu, watch, pane.where());
       })
       .catch((e: unknown) => this.o.log?.('debug', `cards: ${e instanceof Error ? e.message : String(e)}`))
       .finally(() => (this.reading = false));
     return Promise.resolve();
   }
 
-  private seen(menu: ClaudeMenu | undefined, blocked: boolean, where: string): void {
+  private seen(menu: PaneMenu | undefined, watch: boolean, where: string): void {
     const now = Date.now();
     const turn = this.o.turn();
     const mark = this.o.mark?.();
     const r = this.restored;
     if (r) {
       this.restored = undefined;
-      // The same menu is still up after the restart, in the same turn, and no answer of it was being pressed then: its card stays, no second one.
       if (menu?.fp === r.fp && r.turnId === turn && !this.o.keyed?.(`r:${r.requestId}`)) {
         this.open = { ...r, menu, ...(mark !== undefined ? { mark } : {}) };
         return;
@@ -266,11 +353,10 @@ export class PaneCards {
         c.menu = menu;
         return;
       }
-      // Answered or changed in the terminal (a turn ended, a tool finished: an identical menu after it is another): its card closes; a menu there gets its own card.
       this.open = undefined;
       this.resolve(c);
     }
-    if (!menu || !blocked) {
+    if (!menu || !watch) {
       this.candidate = undefined;
       return;
     }
@@ -289,7 +375,7 @@ export class PaneCards {
     this.o.beforeOpen?.();
     const requestId = `${this.o.base()}:${menu.fp.slice(0, 8)}:${randomBytes(3).toString('hex')}`;
     this.open = { requestId, fp: menu.fp, menu, ...(turn !== undefined ? { turnId: turn } : {}), ...(mark !== undefined ? { mark } : {}) };
-    this.o.emit([{ ts: Date.now(), ...(turn !== undefined ? { turnId: turn } : {}), level: 'primary', audience: 'status', durability: 'durable', body: cardBody(requestId, menu, where) } as HarnessEvent]);
+    this.o.emit([{ ts: Date.now(), ...(turn !== undefined ? { turnId: turn } : {}), level: 'primary', audience: 'status', durability: 'durable', body: cardBody(requestId, menu, where, this.kind) } as HarnessEvent]);
   }
 
   private resolve(c: OpenCard): void {
@@ -302,6 +388,9 @@ export class PaneCards {
     this.open = undefined;
     this.restored = undefined;
     this.candidate = undefined;
+    this.unrecognized = undefined;
+    this.feedback = false;
+    this.dialogUnrecognized = false;
     if (c) this.resolve(c);
   }
 
@@ -309,9 +398,7 @@ export class PaneCards {
    * A decision for a card (§6 "Answer"): the menu's keys, one at a time, each right after a fresh
    * read that matches the card (the same menu, its cursor where the last key put it, the card's turn
    * and tool results). Throws `stale_request` or `decision_unavailable`: nothing (more) pressed, and
-   * the card is replaced (closed; a menu still there gets a fresh card), so the lane's resolved
-   * request never leaves a card open here. A request that is not a card (the choiceless one, which
-   * shows no choices) is refused `decision_unavailable`.
+   * the card is replaced (closed; a menu still there gets a fresh card).
    */
   async respond(requestId: string, decision: Decision): Promise<void> {
     const c = this.open && this.open.requestId === requestId ? this.open : this.restored?.requestId === requestId ? this.restored : undefined;
@@ -337,7 +424,7 @@ export class PaneCards {
         if (!(await pane.holds())) throw this.stale(c, where, pressed, 'the pane no longer holds the agent this session follows');
         const raw = await pane.read(SCREEN_LINES);
         if (this.closed) throw this.stale(c, where, pressed, 'the session closed');
-        const menu = raw !== undefined ? readClaudeMenu(raw) : undefined;
+        const menu = raw !== undefined ? readMenu(this.kind, raw) : undefined;
         if (!menu || menu.fp !== c.fp) throw this.stale(c, where, pressed, raw === undefined ? 'herdr did not show its screen' : menu ? 'the menu changed' : 'the menu is no longer there');
         if (c.turnId !== this.o.turn()) throw this.stale(c, where, pressed, 'its turn ended');
         const now = this.o.mark?.();
@@ -345,7 +432,7 @@ export class PaneCards {
         if (expect !== undefined && menu.cursor !== expect) throw this.stale(c, where, pressed, 'the cursor is not where the last key put it');
         if (target === undefined) {
           try {
-            target = optionOf(menu, decision);
+            target = optionOf(menu, decision, this.kind);
           } catch (e) {
             throw this.stale(c, where, pressed, e instanceof Error ? e.message.replace(/; nothing was pressed$/, '') : String(e), 'decision_unavailable');
           }
@@ -356,7 +443,6 @@ export class PaneCards {
         pressed += 1;
         if (!(await pane.key(key))) throw this.stale(c, where, pressed, 'herdr did not confirm the key');
         if (key === 'enter' || key === 'escape') {
-          // Answered: Claude Code takes it; this menu is not carded again meanwhile.
           this.open = undefined;
           this.restored = undefined;
           this.quiet = { fp: c.fp, until: Date.now() + this.pace.quietMs };
@@ -393,13 +479,12 @@ export class PaneCards {
     if (!(await pane.holds()) || this.closed) return false;
     const raw = await pane.read(SCREEN_LINES);
     if (raw === undefined || this.closed || this.answering) return false;
-    const menu = readClaudeMenu(raw);
+    const menu = readMenu(this.kind, raw);
     const card = this.open ?? this.restored;
     const onCard = menu !== undefined && card?.fp === menu.fp;
-    if (!onCard && readClaudeScreen(raw).kind !== 'working') return false;
+    if (!onCard && readScreen(this.kind, raw).kind !== 'working') return false;
     this.o.key(cid, 'escape');
     await pane.key('escape');
-    // A menu Escape answered closes its card at the next read; it is not carded again meanwhile.
     this.quiet = { ...(menu ? { fp: menu.fp } : {}), until: Date.now() + this.pace.quietMs };
     this.next = 0;
     return true;

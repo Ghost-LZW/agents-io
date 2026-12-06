@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { HarnessEvent, InputRecord } from '@agents-io/protocol';
 import type { HerdrStatus } from '../../src/observe/herdr.js';
 import { delayFor, fingerprint, PaneInput, renderInput, sanitize, slashOf, type InputPace, type InputState, type InputStep } from '../../src/observe/input.js';
+import { agyInputLine } from '../../src/observe/parse-agy.js';
 import { herdrPane, type InputPane } from '../../src/observe/pane.js';
 import { ClaudeTranscriptParser } from '../../src/observe/parse-claude.js';
 import { boxHolds, readClaudeScreen } from '../../src/observe/screen.js';
@@ -447,5 +448,68 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     // The API envelope form of a read is taken too.
     const env = new PaneHerdr({ exec: async () => ({ ok: true, stdout: JSON.stringify({ id: '1', result: { type: 'pane_read', read: { text: 'a\nb\nc' } } }) }) });
     expect(await env.read({ name: 'default', isDefault: true }, 'w1:p2', 2)).toBe('b\nc');
+  });
+
+  it('Antigravity (agy) typed input: recognises ANSI 38;5;8 placeholder as empty, takes USER_INPUT receipt, and refuses working/dialog/feedback screens #OV-4', async () => {
+    const rule = '─'.repeat(70);
+    const agyEmptyAnsi = [
+      `\x1b[0m\x1b[38;5;8m${rule}\x1b[0m`,
+      '\x1b[0m\x1b[38;5;12m>\x1b[0m \x1b[0m\x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m',
+      `\x1b[0m\x1b[38;5;8m${rule}\x1b[0m`,
+      '\x1b[0m\x1b[38;5;8m? for shortcuts                                          auto · sample-model · high\x1b[0m',
+    ].join('\n');
+    let currentScreen = agyEmptyAnsi;
+    const steps: InputStep[] = [];
+    const emitted: HarnessEvent[] = [];
+    let enters = 0;
+    const pane: InputPane = {
+      where: () => 'herdr w1:p2',
+      read: async () => currentScreen,
+      status: async () => 'idle',
+      holds: async () => true,
+      paste: async (t) => {
+        currentScreen = [rule, `> ${t}`, rule, 'auto · sample-model · high'].join('\n');
+        return true;
+      },
+      enter: async () => {
+        enters += 1;
+        return true;
+      },
+      key: async () => true,
+    };
+    const input = new PaneInput({
+      kind: 'agy',
+      inputLine: agyInputLine,
+      pane: () => pane,
+      step: (s) => steps.push(s),
+      emit: (e) => emitted.push(...e),
+      pace: { delayMs: [10, 10, 10], receiptMs: 200, secondMs: 100 },
+    });
+    const textInput = (id: string, text: string): InputRecord => ({
+      inputId: id,
+      ts: 1,
+      origin: { kind: 'human', principal: { id: 'p', labels: ['owner'] }, evidence: 'verified', via: 'local' },
+      content: [{ type: 'text', text }],
+    });
+    // Refuses while working (`esc to cancel`), dialog, or feedback survey.
+    currentScreen = ['⣷  Running...', rule, '> ', rule, 'esc to cancel'].join('\n');
+    await expect(input.start('t-busy', [textInput('i0', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+    currentScreen = [" How's the CLI experience so far? Help us improve:", ' [1] Good  [2] Fine  [3] Bad  [0] Skip', '', '? for shortcuts'].join('\n');
+    await expect(input.start('t-fb', [textInput('i0b', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+
+    // Empty box with ANSI placeholder: pastes, verifies exact box, presses Enter, and matches USER_INPUT receipt.
+    currentScreen = agyEmptyAnsi;
+    await input.start('t-ag-1', [textInput('i1', 'check the tests')], 100);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(enters).toBe(1);
+    expect(steps.map((s) => s.step)).toEqual(['intent', 'pasted', 'entered']);
+    const line = { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\ncheck the tests\n</USER_REQUEST>' };
+    const parsed: HarnessEvent[] = [{ ts: 1, turnId: 'o:ag1:s4', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'o:ag1:s4', inputIds: [], replyRoute: null, initiator: 'foreign' } }];
+    const rewritten = input.lineEvents(line, 120, parsed);
+    expect(rewritten.map((e) => [e.body.t, e.turnId])).toEqual([
+      ['turn.started', 't-ag-1'],
+      ['input.consumed', 't-ag-1'],
+    ]);
+    input.close();
   });
 });

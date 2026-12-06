@@ -289,6 +289,32 @@
                   "declared": {
                     "type": "string"
                   },
+                  "by": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "properties": {
+                      "tenant": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "user": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "workspace": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "via": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      }
+                    }
+                  },
                   "self": {
                     "type": "boolean"
                   },
@@ -874,6 +900,32 @@
                   "declared": {
                     "type": "string"
                   },
+                  "by": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "properties": {
+                      "tenant": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "user": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "workspace": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "via": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      }
+                    }
+                  },
                   "self": {
                     "type": "boolean"
                   },
@@ -1458,6 +1510,32 @@
                   },
                   "declared": {
                     "type": "string"
+                  },
+                  "by": {
+                    "additionalProperties": true,
+                    "type": "object",
+                    "properties": {
+                      "tenant": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "user": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "workspace": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      },
+                      "via": {
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "type": "string"
+                      }
+                    }
                   },
                   "self": {
                     "type": "boolean"
