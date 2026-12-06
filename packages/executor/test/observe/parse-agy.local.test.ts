@@ -303,4 +303,50 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     expect(wakes[0]!.turnId).toBe('o:ag123456:s1');
     expect((wakes[0]!.body as { message: string }).message).toBe('Task finished with exit code 0');
   });
+
+  it('reports latest step context occupancy (input + cache_read + cache_write), never turn sum or guessed limit', () => {
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'agy-model-alpha',
+        usage: { input_tokens: 1000, cache_read_tokens: 4000, cache_write_tokens: 200, output_tokens: 100 },
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok' },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'agy-model-alpha',
+        usage: { input_tokens: 1200, cache_read_tokens: 5500, cache_write_tokens: 100, output_tokens: 90 },
+        content: 'Finished.',
+      },
+    ]);
+    const usageEv = events.find((e) => e.body.t === 'usage')!.body as { usage: Record<string, number>; context?: { used: number; limit?: number } };
+    // Turn sum is still in usage (2200 + 9500 + 300), while context.used is step 3's occupancy only: 1200 + 5500 + 100 = 6800.
+    expect(usageEv.usage.input_tokens).toBe(2200);
+    expect(usageEv.context).toMatchObject({ used: 6800 });
+    expect(usageEv.context).not.toHaveProperty('limit');
+
+    // When a step or its usage explicitly reports context_window / model_context_window and cache aliases, limit is populated.
+    const withWindow = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nCheck window\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'agy-model-beta',
+        usage: { input_tokens: 2000, cache_read_input_tokens: 8000, cache_creation_input_tokens: 500, cache_write_1h_tokens: 100, output_tokens: 250, model_context_window: 1048576 },
+        content: 'Done.',
+      },
+    ]);
+    const winUsage = withWindow.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
+    expect(winUsage.context).toMatchObject({ used: 10600, limit: 1048576 });
+  });
 });

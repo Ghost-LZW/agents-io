@@ -347,4 +347,101 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     const mixed = p2.line({ type: 'user', uuid: 'u-rem-2', message: { role: 'user', content: '<system-reminder>internal note</system-reminder>\nCheck build status' } });
     expect(mixed.find((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message')?.body).toMatchObject({ item: { title: 'Check build status' } });
   });
+
+  it('reports latest non-synthetic assistant context occupancy (never turn sum, never guessed limit)', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkctx', cwd: '/home/dev/src/app', now: () => 1764830000000 });
+    const events = [
+      { type: 'user', uuid: 'u1', promptId: 'p-ctx', message: { role: 'user', content: 'Check context' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        message: {
+          id: 'm1',
+          model: 'claude-test-1',
+          usage: { input_tokens: 1000, cache_creation_input_tokens: 500, cache_read_input_tokens: 2000, output_tokens: 50 },
+          content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }],
+        },
+      },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      {
+        type: 'assistant',
+        uuid: 'a2',
+        message: {
+          id: 'm2',
+          model: 'claude-test-1',
+          usage: { input_tokens: 200, cache_creation_input_tokens: 300, cache_read_input_tokens: 4500, output_tokens: 80 },
+          content: [{ type: 'text', text: 'Done.' }],
+          stop_reason: 'end_turn',
+        },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a3',
+        message: {
+          id: 'm3',
+          model: '<synthetic>',
+          usage: { input_tokens: 99999 },
+          content: [{ type: 'text', text: 'ignored synthetic' }],
+        },
+      },
+      { type: 'system', subtype: 'turn_duration', durationMs: 900, uuid: 's1' },
+    ].flatMap((l) => p.line(l));
+
+    const usageEv = events.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number; updatedAt?: number } };
+    // Latest non-synthetic message (m2): 200 + 300 + 4500 = 5000 (not m1+m2 sum 8500, and ignoring <synthetic> 99999).
+    expect(usageEv.context).toEqual({ used: 5000, updatedAt: 1764830000000 });
+    expect(usageEv.context).not.toHaveProperty('limit');
+
+    // Explicit [1m] model suffix reports limit: 1_000_000 without guessing unmarked models.
+    const p1m = new ClaudeTranscriptParser({ fileKey: 'fk1m', cwd: '/home/dev/src/app', now: () => 1764830000000 });
+    const ev1m = [
+      { type: 'user', uuid: 'u1m', promptId: 'p-1m', message: { role: 'user', content: 'Check 1m' } },
+      {
+        type: 'assistant',
+        uuid: 'a1m',
+        message: {
+          id: 'm1m',
+          model: 'claude-test-1[1m]',
+          usage: { input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 40 },
+          content: [{ type: 'text', text: 'Ok.' }],
+          stop_reason: 'end_turn',
+        },
+      },
+      { type: 'system', subtype: 'turn_duration', durationMs: 200, uuid: 's1m' },
+    ].flatMap((l) => p1m.line(l));
+    const u1m = ev1m.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
+    expect(u1m.context).toEqual({ used: 10000, limit: 1000000, updatedAt: 1764830000000 });
+
+    // A later unmarked model call must NOT inherit an earlier [1m] limit.
+    const pSwitch = new ClaudeTranscriptParser({ fileKey: 'fksw', cwd: '/home/dev/src/app', now: () => 1764830000000 });
+    const evSw = [
+      { type: 'user', uuid: 'us1', promptId: 'p-sw', message: { role: 'user', content: 'Switch' } },
+      {
+        type: 'assistant',
+        uuid: 'as1',
+        message: {
+          id: 'ms1',
+          model: 'claude-test-1[1m]',
+          usage: { input_tokens: 1000 },
+          content: [{ type: 'tool_use', id: 'ts1', name: 'Bash', input: { command: 'ls' } }],
+        },
+      },
+      { type: 'user', uuid: 'us2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ts1', content: 'ok' }] } },
+      {
+        type: 'assistant',
+        uuid: 'as2',
+        message: {
+          id: 'ms2',
+          model: 'claude-test-2',
+          usage: { input_tokens: 500 },
+          content: [{ type: 'text', text: 'Done.' }],
+          stop_reason: 'end_turn',
+        },
+      },
+      { type: 'system', subtype: 'turn_duration', durationMs: 200, uuid: 'ss1' },
+    ].flatMap((l) => pSwitch.line(l));
+    const uSw = evSw.find((e) => e.body.t === 'usage')!.body as { context?: { used: number; limit?: number } };
+    expect(uSw.context).toEqual({ used: 500, updatedAt: 1764830000000 });
+    expect(uSw.context).not.toHaveProperty('limit');
+  });
 });

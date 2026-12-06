@@ -216,4 +216,42 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     });
     expect(dup).toEqual([]);
   });
+
+  it('extracts context occupancy from last_token_usage + model_context_window and never uses total_token_usage', () => {
+    const p = new CodexTranscriptParser({ fileKey: 'cxctx', now: () => 1764830000000 });
+    p.line({ timestamp: '2026-12-06T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } });
+    p.line({ timestamp: '2026-12-06T10:00:00.100Z', type: 'event_msg', payload: { type: 'user_message', turn_id: 't1', message: 'Check' } });
+
+    const withLast = p.line({
+      timestamp: '2026-12-06T10:00:01.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 14200, cached_input_tokens: 10000, output_tokens: 300, total_tokens: 14500 },
+          total_token_usage: { input_tokens: 95000, output_tokens: 4000, total_tokens: 99000 },
+          model_context_window: 272000,
+        },
+      },
+    });
+    expect(withLast[0]!.body).toMatchObject({
+      t: 'usage',
+      context: { used: 14200, limit: 272000, updatedAt: Date.parse('2026-12-06T10:00:01.000Z') },
+    });
+
+    // When only cumulative total_token_usage is present (no last_token_usage), context is omitted.
+    const totalOnly = p.line({
+      timestamp: '2026-12-06T10:00:02.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 99000, total_tokens: 103000 },
+          model_context_window: 272000,
+        },
+      },
+    });
+    expect(totalOnly[0]!.body).toMatchObject({ t: 'usage' });
+    expect(totalOnly[0]!.body).not.toHaveProperty('context');
+  });
 });

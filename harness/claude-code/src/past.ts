@@ -319,7 +319,7 @@ export async function claudePastInfo(configDir: string, nativeId: string, io: Pa
     }
     try {
       const e = readClaudePast({ path, id: nativeId, lastAt: Math.floor(st.mtimeMs), bytes: st.size }, io);
-      if (e) return { ...e, kind: 'claude-code' };
+      if (e) return { ...e, kind: 'claude-code', transcriptPath: path };
     } catch {
       return undefined;
     }

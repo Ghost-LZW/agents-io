@@ -575,7 +575,17 @@ export class CodexSession implements HarnessSession {
         // earlier one), which can arrive between our turn/start and its answer.
         const t = this.turnFor(p.turnId, false);
         if (t) t.usage = p.tokenUsage;
-        this.emit({ t: 'usage', usage: p.tokenUsage }, { turnId: t?.turnId, level: 'debug', audience: 'internal' });
+        const last = p.tokenUsage?.last;
+        const usedRaw =
+          typeof last?.inputTokens === 'number' && Number.isFinite(last.inputTokens) && last.inputTokens >= 0
+            ? last.inputTokens
+            : typeof last?.totalTokens === 'number' && Number.isFinite(last.totalTokens) && last.totalTokens >= 0
+              ? last.totalTokens
+              : undefined;
+        const win = p.tokenUsage?.modelContextWindow;
+        const limit = typeof win === 'number' && Number.isFinite(win) && win >= 1 ? Math.round(win) : undefined;
+        const context = usedRaw !== undefined ? { used: Math.round(usedRaw), ...(limit !== undefined ? { limit } : {}), updatedAt: Date.now() } : undefined;
+        this.emit({ t: 'usage', usage: p.tokenUsage, ...(context ? { context } : {}) }, { turnId: t?.turnId, level: 'debug', audience: 'internal' });
         return;
       }
       case 'thread/status/changed': {

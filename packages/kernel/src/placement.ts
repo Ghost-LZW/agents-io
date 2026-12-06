@@ -1,5 +1,7 @@
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
-import type { Placement } from '@agents-io/protocol';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { Attention, ContextUsage, Placement, SessionResolvedState } from '@agents-io/protocol';
 
 /*
  * Feature `session.placement` (INVARIANTS PL-1; docs/HOSTS.md §4.19): the helpers the gateway, the
@@ -80,4 +82,143 @@ export function whereLine(p: Placement): string {
   // Launch material (PL-12): its rev, or why the latest launch went without it.
   if (p.launchMaterial) parts.push(p.launchMaterial.state === 'applied' ? `launch ${p.launchMaterial.rev ?? '(no rev)'}` : `launch skipped (${p.launchMaterial.reason ?? 'unknown'})`);
   return parts.join(' · ');
+}
+
+function compactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, '')}k`;
+  return String(n);
+}
+
+/** Human-readable context fullness (`42.3k / 200k (21%)` when `limit` is known, else `42.3k tokens`). */
+export function formatContextUsage(c: ContextUsage): string {
+  if (c.limit !== undefined && c.limit > 0) {
+    const pct = Math.round((c.used / c.limit) * 100);
+    return `${compactTokens(c.used)} / ${compactTokens(c.limit)} (${pct}%)`;
+  }
+  return `${compactTokens(c.used)} tokens`;
+}
+
+const SAFE_NATIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
+
+/** Per-harness CLI command to resume a session when `nativeId` is safe (never option-like) and a resolver knows the kind. */
+export function resumeCommandFor(
+  kind: string | undefined,
+  nativeId: string | undefined,
+  resolveCmd?: (kind: string, nativeId: string) => string | undefined,
+): string | undefined {
+  if (!kind || !nativeId || !SAFE_NATIVE_ID_RE.test(nativeId)) return undefined;
+  return resolveCmd?.(kind, nativeId);
+}
+
+/** Read at most `maxBytes` from a regular non-symlink file without blocking on FIFOs/special files. */
+function readSmallRegularFile(filePath: string, maxBytes = 512): string | undefined {
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 4096) return undefined;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(filePath, flags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return undefined;
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Read the checked-out git branch of a local directory purely from `.git/HEAD` (bounded,
+ * non-blocking, symlink-rejecting; supporting verified worktree/submodule `gitdir:` pointers under
+ * `.git/worktrees/` or `.git/modules/`, walking up at most 8 parents, never spawning a subprocess).
+ */
+export function readGitBranchSync(cwd: string | undefined, home: string = homedir()): string | undefined {
+  if (!cwd) return undefined;
+  let dir = cwd.startsWith('~/') && home ? join(home, cwd.slice(2)) : cwd === '~' && home ? home : cwd;
+  if (!isAbsolute(dir)) return undefined;
+  for (let depth = 0; depth < 8; depth++) {
+    const dotGit = join(dir, '.git');
+    let lst;
+    try {
+      lst = lstatSync(dotGit);
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+      continue;
+    }
+    if (lst.isSymbolicLink()) return undefined;
+    let headPath: string | undefined;
+    if (lst.isDirectory()) {
+      headPath = join(dotGit, 'HEAD');
+    } else if (lst.isFile()) {
+      const ptr = readSmallRegularFile(dotGit, 512)?.trim();
+      const m = ptr ? /^gitdir:\s*(.+)$/i.exec(ptr) : null;
+      if (!m) return undefined;
+      const target = m[1]!.trim();
+      const gitDir = isAbsolute(target) ? resolve(target) : resolve(dir, target);
+      // Only allow standard Git worktree/submodule metadata paths (`/.git/worktrees/...` or `/.git/modules/...`).
+      if (!/[\\/]\.git[\\/](worktrees|modules)[\\/]/.test(gitDir)) return undefined;
+      headPath = join(gitDir, 'HEAD');
+    } else {
+      return undefined;
+    }
+    const head = readSmallRegularFile(headPath, 512)?.trim();
+    if (!head) return undefined;
+    const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    if (ref) return ref[1]!.trim() || undefined;
+    if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7);
+    return undefined;
+  }
+  return undefined;
+}
+
+export type ResolvableSessionState = 'idle' | 'running' | 'requires_action' | 'stalled' | 'error' | 'ended';
+
+/**
+ * Feature `session.state`: resolve one authoritative `{ phase, reason, confirmedAt }` for a hosted
+ * or adopted session from its daemon state, placement, pending requests, attention, and timestamps.
+ */
+export function resolveSessionState(input: {
+  state: ResolvableSessionState | string;
+  placement?: Placement;
+  pendingRequests: number;
+  attention?: Attention;
+  endedAt?: number;
+  lastAt?: number;
+}): SessionResolvedState {
+  const attSince = input.attention && input.attention.since > 0 ? input.attention.since : undefined;
+  const pickAt = (preferred?: number) => {
+    const t = preferred ?? input.lastAt;
+    return t !== undefined ? { confirmedAt: t } : {};
+  };
+  if (input.placement?.state === 'away') return { phase: 'away', reason: 'machine_away', ...pickAt() };
+  if (input.state === 'ended') return { phase: 'ended', reason: 'process_exited', ...pickAt(input.endedAt) };
+  if (input.pendingRequests > 0 || input.state === 'requires_action') {
+    return { phase: 'waiting', reason: 'pending_request', ...pickAt(input.attention?.state === 'needs_you' ? attSince : undefined) };
+  }
+  if (input.state === 'stalled') {
+    return { phase: 'running', reason: 'turn_stalled', ...pickAt(attSince) };
+  }
+  if (input.state === 'running') {
+    return { phase: 'running', reason: 'turn_active', ...pickAt(input.attention?.state === 'working' ? attSince : undefined) };
+  }
+  if (input.state === 'error' || input.attention?.state === 'failed') {
+    const failedReason = input.attention?.reasons.find((r) => r.kind === 'failed');
+    const code = failedReason && 'code' in failedReason && typeof failedReason.code === 'string' && failedReason.code ? failedReason.code : 'turn_failed';
+    const failAt = failedReason && 'at' in failedReason && typeof failedReason.at === 'number' && failedReason.at > 0 ? failedReason.at : attSince;
+    return { phase: 'failed', reason: code, ...pickAt(failAt) };
+  }
+  if (input.placement?.observed && input.placement.running === undefined) {
+    return { phase: 'unknown', reason: 'unconfirmed', ...pickAt() };
+  }
+  return { phase: 'idle', reason: input.placement?.running === true ? 'process_idle' : 'no_active_turn', ...pickAt(input.attention?.state === 'idle' ? attSince : undefined) };
 }

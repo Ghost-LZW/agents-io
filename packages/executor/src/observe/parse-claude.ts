@@ -202,6 +202,8 @@ interface Turn {
   lastWords?: string;
   /** `message.id` → its last usage. */
   usage: Map<string, Record<string, unknown>>;
+  /** Latest non-synthetic assistant message's single-call context occupancy paired atomically with its model's explicit `[1m]` limit (never guessed) and timestamp. */
+  lastContext?: { used: number; limit?: number; updatedAt: number };
   apiError?: string;
   lastStop?: string | null;
 }
@@ -465,7 +467,17 @@ export class ClaudeTranscriptParser {
     turn.apiError = undefined;
     const msgId = String(m.id ?? v.uuid);
     if (this.pending && this.pending.msgId !== msgId) this.flush();
-    if (m.usage && typeof m.usage === 'object') turn.usage.set(msgId, m.usage);
+    if (m.usage && typeof m.usage === 'object') {
+      turn.usage.set(msgId, m.usage);
+      if (m.model !== '<synthetic>') {
+        const ctxUsed = claudeContextUsed(m.usage);
+        if (ctxUsed !== undefined) {
+          const modelName = typeof m.model === 'string' && m.model ? m.model : this.model;
+          const limit = /\[\s*1m\s*\]/i.test(modelName) ? 1_000_000 : undefined;
+          turn.lastContext = { used: ctxUsed, ...(limit !== undefined ? { limit } : {}), updatedAt: this.ts };
+        }
+      }
+    }
     const base = typeof v.apiBlockIndex === 'number' ? v.apiBlockIndex : 0;
     (m.content as Line[]).forEach((b, i) => {
       if (b?.type === 'thinking' || b?.type === 'redacted_thinking') {
@@ -656,7 +668,8 @@ export class ClaudeTranscriptParser {
     if (t.lastWords && status !== 'ambiguous') this.emit({ t: 'text.snapshot', text: t.lastWords, final: true });
     const usage = sumUsage(t.usage);
     const whole = usage || durationMs !== undefined ? { ...(usage ? { usage } : {}), ...(durationMs !== undefined ? { durationMs } : {}) } : undefined;
-    if (whole) this.emit({ t: 'usage', usage: whole });
+    const context = t.lastContext;
+    if (whole || context) this.emit({ t: 'usage', usage: whole ?? {}, ...(context ? { context } : {}) });
     if (status === 'completed' && t.apiError) (status = 'failed'), (error = { code: 'api_error', retryable: false, message: t.apiError });
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(whole ? { usage: whole } : {}), ...(error ? { error } : {}) });
     this.turn = undefined;
@@ -682,6 +695,20 @@ function sumUsage(per: Map<string, Record<string, unknown>>): Record<string, num
   const sum: Record<string, number> = {};
   for (const u of per.values()) for (const [k, n] of Object.entries(u)) if (typeof n === 'number') sum[k] = (sum[k] ?? 0) + n;
   return sum;
+}
+
+/** Single-message context window occupancy from a Claude assistant `message.usage`: `input + cache_creation + cache_read`. */
+function claudeContextUsed(u: Record<string, unknown>): number | undefined {
+  let found = false;
+  let total = 0;
+  for (const k of ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'] as const) {
+    const v = u[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      total += v;
+      found = true;
+    }
+  }
+  return found ? Math.round(total) : undefined;
 }
 
 /**

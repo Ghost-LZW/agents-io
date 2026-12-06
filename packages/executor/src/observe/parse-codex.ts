@@ -371,12 +371,34 @@ export class CodexTranscriptParser {
         // Do not flush a deferred `task_started` on pre-turn `token_count` accounting lines, or `UserMessage`
         // on the next line would lose `turn.started` for OV-4 host receipt mapping.
         if (this.turn && !this.turn.startedEmitted) return;
-        const info = p.info?.last_token_usage ?? p.info?.total_token_usage;
-        if (info && typeof info === 'object') {
-          const usage: Record<string, number> = {};
-          for (const [k, n] of Object.entries(info as Record<string, unknown>)) if (typeof n === 'number') usage[k] = n;
-          if (Object.keys(usage).length) this.emit({ t: 'usage', usage });
+        const last = p.info?.last_token_usage;
+        const total = p.info?.total_token_usage;
+        const numsOf = (raw: unknown): Record<string, number> => {
+          const out: Record<string, number> = {};
+          if (raw && typeof raw === 'object') {
+            for (const [k, n] of Object.entries(raw as Record<string, unknown>)) if (typeof n === 'number' && Number.isFinite(n)) out[k] = n;
+          }
+          return out;
+        };
+        const lastNums = numsOf(last);
+        const totalNums = numsOf(total);
+        // Keep incremental per-request usage (`last_token_usage`) distinct from session-cumulative snapshots (`total_token_usage`).
+        const usage: Record<string, unknown> = Object.keys(lastNums).length ? lastNums : Object.keys(totalNums).length ? { total: totalNums } : {};
+        // Single-call context occupancy comes ONLY from `last_token_usage` (never session-cumulative `total_token_usage`).
+        let context: { used: number; limit?: number; updatedAt: number } | undefined;
+        if (last && typeof last === 'object') {
+          const l = last as Record<string, unknown>;
+          const usedRaw =
+            typeof l.input_tokens === 'number' && Number.isFinite(l.input_tokens) && l.input_tokens >= 0
+              ? l.input_tokens
+              : typeof l.total_tokens === 'number' && Number.isFinite(l.total_tokens) && l.total_tokens >= 0
+                ? l.total_tokens
+                : undefined;
+          const win = p.info?.model_context_window;
+          const limit = typeof win === 'number' && Number.isFinite(win) && win >= 1 ? Math.round(win) : undefined;
+          if (usedRaw !== undefined) context = { used: Math.round(usedRaw), ...(limit !== undefined ? { limit } : {}), updatedAt: this.ts };
         }
+        if (Object.keys(usage).length || context) this.emit({ t: 'usage', usage, ...(context ? { context } : {}) });
         return;
       }
       default:

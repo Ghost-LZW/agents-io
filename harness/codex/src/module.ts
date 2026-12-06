@@ -83,6 +83,7 @@ export const CODEX_LAUNCH_MATERIAL: LaunchMaterialSupport = {
 export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   kind: 'codex',
   schema: Instance,
+  resumeCommand: (nativeId) => `codex resume ${nativeId}`,
   defaults: { model: '', modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL', configDirEnv: ['CODEX_HOME'] },
   declares: CODEX_DECLARATIONS,
   launchMaterial: CODEX_LAUNCH_MATERIAL,

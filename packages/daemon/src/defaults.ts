@@ -155,7 +155,13 @@ export class Gateway extends KernelGateway {
   declare readonly configStore: ConfigStoreBase | undefined;
 
   static override start(o: GatewayOptions): Promise<Gateway> {
-    return KernelGateway.start({ ...builtin(o), consoleFactory: o.consoleFactory ?? consoleFactory, cli: o.cli ?? fileURLToPath(new URL('./cli.js', import.meta.url)) }) as Promise<Gateway>;
+    const defaultResume = (kind: string, nativeId: string) => (kind === 'agy' ? `agy --resume ${nativeId}` : undefined);
+    return KernelGateway.start({
+      ...builtin(o),
+      resumeCommand: o.resumeCommand ?? defaultResume,
+      consoleFactory: o.consoleFactory ?? consoleFactory,
+      cli: o.cli ?? fileURLToPath(new URL('./cli.js', import.meta.url)),
+    }) as Promise<Gateway>;
   }
 
   static [Symbol.hasInstance](v: unknown): boolean {

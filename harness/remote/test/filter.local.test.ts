@@ -68,6 +68,16 @@ describe('proxy filter (host-executor §6.7)', () => {
     const opened = filterExecutorEvent(ev(8, { turnId: 't1', body: { t: 'request.opened', requestId: 'r2', kind: 'tool_approval', title: 'x', risk: {}, allowedDecisions: ['allow'], allowAlways: false, defaultDeny: true, resolver: { kind: 'host' } } }), JID, c);
     expect(opened.event!.body).not.toHaveProperty('resolver');
     expect(filterExecutorEvent(ev(9, { body: { t: 'usage', usage: { input: 3 } } }), JID, c).event!.body).toEqual({ t: 'usage', usage: { input: 3, reportedBy: `executor:${MACHINE}` } });
+    // Valid `usage.context` is preserved (sanitized); malformed context is stripped.
+    expect(filterExecutorEvent(ev(10, { body: { t: 'usage', usage: { input: 3 }, context: { used: 1200, limit: 200000, updatedAt: 42, extra: 'drop' } as never } }), JID, c).event!.body).toEqual({
+      t: 'usage',
+      usage: { input: 3, reportedBy: `executor:${MACHINE}` },
+      context: { used: 1200, limit: 200000, updatedAt: 42 },
+    });
+    expect(filterExecutorEvent(ev(11, { body: { t: 'usage', usage: { input: 3 }, context: { used: -5 } as never } }), JID, c).event!.body).toEqual({
+      t: 'usage',
+      usage: { input: 3, reportedBy: `executor:${MACHINE}` },
+    });
   });
 
   it('takes back reserved notice codes and machine-qualifies native ids #HX-4', () => {

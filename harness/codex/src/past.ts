@@ -359,7 +359,7 @@ export async function codexPastInfo(home: string, nativeId: string, io: CodexPas
   try {
     // Skip session_index.jsonl (up to 8 MiB of titles): session.info does not use titles and must stay within 64 KiB head bounds.
     const e = readCodexPast(hit, new Map(), io);
-    return e ? { ...e, kind: 'codex' } : undefined;
+    return e ? { ...e, kind: 'codex', transcriptPath: hit.path } : undefined;
   } catch {
     return undefined;
   }

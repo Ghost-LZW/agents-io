@@ -432,6 +432,12 @@
             },
             "subagents": {
               "type": "number"
+            },
+            "compactions": {
+              "type": "number"
+            },
+            "outputTokens": {
+              "type": "number"
             }
           }
         },
@@ -663,6 +669,79 @@
           }
         }
       }
+    },
+    "context": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "used"
+      ],
+      "properties": {
+        "used": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      }
+    },
+    "resolvedState": {
+      "type": "object",
+      "required": [
+        "phase",
+        "reason"
+      ],
+      "properties": {
+        "phase": {
+          "anyOf": [
+            {
+              "const": "running",
+              "type": "string"
+            },
+            {
+              "const": "waiting",
+              "type": "string"
+            },
+            {
+              "const": "idle",
+              "type": "string"
+            },
+            {
+              "const": "ended",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "type": "string"
+            },
+            {
+              "const": "away",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "confirmedAt": {
+          "type": "number"
+        }
+      }
+    },
+    "resumeCommand": {
+      "type": "string"
+    },
+    "transcriptPath": {
+      "type": "string"
     }
   }
 }

@@ -137,6 +137,7 @@ export async function pastList(
 /** One session as it leaves the machine: home shortened, title cut to a line's length, a `cwd` too long to take left out. */
 function view(n: NativePast): NativePast {
   const cwd = n.cwd !== undefined ? shortenHome(n.cwd) : undefined;
+  const transcriptPath = n.transcriptPath !== undefined ? shortenHome(n.transcriptPath) : undefined;
   return {
     nativeId: n.nativeId,
     kind: n.kind,
@@ -151,6 +152,7 @@ function view(n: NativePast): NativePast {
     ...(n.effort !== undefined ? { effort: cut(n.effort, 64) } : {}),
     ...(n.client !== undefined ? { client: cut(n.client, EXEC_PAST_LIMITS.clientChars) } : {}),
     ...(n.gitBranch !== undefined ? { gitBranch: cut(n.gitBranch, 256) } : {}),
+    ...(transcriptPath !== undefined && transcriptPath.length <= EXEC_PAST_LIMITS.cwdChars ? { transcriptPath } : {}),
   };
 }
 

@@ -127,6 +127,16 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     case 'usage': {
       const u = b.usage;
       b.usage = u !== null && typeof u === 'object' && !Array.isArray(u) ? { ...u, reportedBy: `executor:${ctx.machineId}` } : { value: u, reportedBy: `executor:${ctx.machineId}` };
+      if (b.context !== undefined) {
+        const c = b.context as { used?: unknown; limit?: unknown; updatedAt?: unknown } | null;
+        if (c && typeof c === 'object' && !Array.isArray(c) && typeof c.used === 'number' && Number.isInteger(c.used) && c.used >= 0) {
+          const limit = typeof c.limit === 'number' && Number.isInteger(c.limit) && c.limit >= 1 ? c.limit : undefined;
+          const updatedAt = typeof c.updatedAt === 'number' && Number.isFinite(c.updatedAt) ? c.updatedAt : undefined;
+          b.context = { used: c.used, ...(limit !== undefined ? { limit } : {}), ...(updatedAt !== undefined ? { updatedAt } : {}) };
+        } else {
+          delete b.context;
+        }
+      }
       break;
     }
     case 'session.bound':
