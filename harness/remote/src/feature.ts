@@ -427,7 +427,12 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
           if (mode === 'mux' && e.where.mux === 'none') continue;
           if (h.isForgottenNative(e.machineId, e.nativeId)) continue;
           void adoptObservedSession(kernel, h, { ref: e.ref, machine: machineName, by: 'auto (config)', waitForBound: false }).then((r) => {
-            if (!r.ok) kernel.log('warn', `observe: auto-adopt ${machineName}/${e.ref} (${e.nativeId}): ${r.code}: ${r.message}`);
+            if (r.ok) {
+              h.clearAdoptError(e.machineId, e.nativeId!);
+            } else {
+              h.recordAdoptError(e.machineId, e.nativeId!, r.code, r.message);
+              kernel.log('warn', `observe: auto-adopt ${machineName}/${e.ref} (${e.nativeId}): ${r.code}: ${r.message}`);
+            }
           });
         }
       };
@@ -799,7 +804,7 @@ function observedEntry(e: ObservedView): PlacementObserved {
     input: e.input,
     bound: e.bound,
     ...(e.session ? { sessionKey: e.session } : {}),
-    ...(e.note !== undefined ? { note: e.note } : {}),
+    ...(e.note !== undefined ? { note: e.note } : e.session === undefined && e.adoptError ? { note: `not followed: ${e.adoptError.message}` } : {}),
     ...(typeof (e as { version?: unknown }).version === 'string' ? { version: (e as { version: string }).version } : {}),
     ...(typeof (e as { client?: unknown }).client === 'string' ? { client: (e as { client: string }).client } : {}),
   };

@@ -23,8 +23,8 @@ import { IdentityMap, OWNER_LABEL, ownerIdentities } from './identity.js';
 
 export type { ControlArgs };
 
-/** Default maximum number of active watches per target session. */
-export const DEFAULT_WATCH_LIMIT = 20;
+/** Default maximum number of active watches per target session (undefined = unlimited). */
+export const DEFAULT_WATCH_LIMIT: number | undefined = undefined;
 
 /** One `policy.watchAllowlist` entry. */
 export type WatchAllowlistEntry = Partial<
@@ -38,7 +38,7 @@ export type SessionPolicy = Policy;
  * Every hook filled in, except `admit`: routing is the `Router`'s binding tables.
  * `admit` is legacy and only present when a host app set it (see `RouterOptions.legacyAdmit`).
  */
-export type FullPolicy = Required<Omit<SessionPolicy, 'admit'>> & Pick<SessionPolicy, 'admit'>;
+export type FullPolicy = Required<Omit<SessionPolicy, 'admit' | 'watchLimit'>> & Pick<SessionPolicy, 'admit' | 'watchLimit'>;
 
 export interface DefaultPolicyOptions {
   /** Owners as `${channel}:${channelUserId}`. Nobody else is identified. */
@@ -188,7 +188,7 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       };
     },
 
-    watchLimit: o.watchLimit ?? DEFAULT_WATCH_LIMIT,
+    ...(o.watchLimit !== undefined ? { watchLimit: o.watchLimit } : {}),
 
     async watch({ watch, by }: { watch: Watch; by: Origin }): Promise<'allow' | 'deny'> {
       if (isOwner(by)) return 'allow';
@@ -229,7 +229,7 @@ export function withDefaults(p: SessionPolicy = {}): FullPolicy {
     control: p.control?.bind(p) ?? d.control,
     escalate: p.escalate?.bind(p) ?? d.escalate,
     watch: p.watch?.bind(p) ?? d.watch,
-    watchLimit: p.watchLimit ?? d.watchLimit,
+    ...(p.watchLimit !== undefined ? { watchLimit: p.watchLimit } : d.watchLimit !== undefined ? { watchLimit: d.watchLimit } : {}),
     triage: p.triage?.bind(p) ?? d.triage,
     contact: p.contact?.bind(p) ?? d.contact,
   };

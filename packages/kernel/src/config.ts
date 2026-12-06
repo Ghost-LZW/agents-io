@@ -493,6 +493,8 @@ const KernelFile = Type.Object(
               Closed,
             ),
           ),
+          /** Optional cap on active waits per waiter (absent = unlimited). */
+          maxChildren: Type.Optional(Type.Integer({ minimum: 1 })),
         },
         Closed,
       ),
@@ -542,7 +544,7 @@ const KernelFile = Type.Object(
           answerOnBehalf: Type.Optional(Type.Boolean()),
           /** Schedules an agent may keep for its session (schedule_add), default 20. */
           scheduleLimit: Type.Optional(Type.Integer({ minimum: 0 })),
-          /** Maximum active watches per target session (default 20). */
+          /** Optional maximum active watches per target session (absent = unlimited). */
           watchLimit: Type.Optional(Type.Integer({ minimum: 0 })),
           /** The shortest period of an agent's schedule, in minutes, default 5. */
           scheduleMinMinutes: Type.Optional(Type.Number({ minimum: 1 })),
@@ -878,7 +880,7 @@ export interface Config {
     routes: string[];
     watchAllowlist: WatchAllowlistEntry[];
     /** Maximum active watches per target session. */
-    watchLimit: number;
+    watchLimit?: number;
     /** Schedules an agent may keep for its session. */
     scheduleLimit: number;
     /** The shortest period of an agent's schedule, in minutes. */
@@ -1396,7 +1398,11 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     channels: ctx.channels === false ? [] : resolveChannels(c.channels ?? [], env, path, warnings, channelRegistry, tenant),
     outputTools,
     topics: { parkedIdleMs: c.topics?.parkedIdleMs ?? DEFAULT_PARKED_IDLE_MS },
-    waits: { personRoute: c.waits?.person?.route ?? 'owner', rate: { perChild: c.waits?.rate?.perChild ?? { count: 10, windowMs: 900_000 } } },
+    waits: {
+      personRoute: c.waits?.person?.route ?? 'owner',
+      rate: { perChild: c.waits?.rate?.perChild ?? { count: 10, windowMs: 900_000 } },
+      ...(c.waits?.maxChildren !== undefined ? { maxChildren: c.waits.maxChildren } : {}),
+    },
     hostCallouts: {
       resolveTimeoutMs: c.hostCallouts?.resolve?.timeoutMs ?? 3000,
       reviewTimeoutMs: c.hostCallouts?.review?.timeoutMs ?? 15_000,
@@ -1413,7 +1419,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       strangers: c.policy?.strangers ?? 'drop',
       routes: c.policy?.routes ?? [],
       watchAllowlist: c.policy?.watchAllowlist ?? [],
-      watchLimit: c.policy?.watchLimit ?? DEFAULT_WATCH_LIMIT,
+      ...(c.policy?.watchLimit !== undefined ? { watchLimit: c.policy.watchLimit } : DEFAULT_WATCH_LIMIT !== undefined ? { watchLimit: DEFAULT_WATCH_LIMIT } : {}),
       scheduleLimit: c.policy?.scheduleLimit ?? 20,
       scheduleMinMinutes: c.policy?.scheduleMinMinutes ?? 5,
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,

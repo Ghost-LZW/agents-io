@@ -237,7 +237,7 @@ export class WatchRegistry {
     if (this.watchLimit !== undefined) {
       const count = this.list({ target: w.target.sessionKey }).filter((x) => x.id !== w.id).length;
       if (count >= this.watchLimit) {
-        throw new WatchError('forbidden', `session ${w.target.sessionKey} already has ${count} watches (limit is ${this.watchLimit}); remove one first`);
+        throw new WatchError('forbidden', `session ${w.target.sessionKey} already has ${count} watches (limit is ${this.watchLimit}); remove one (aio watch remove <id>) or raise policy.watchLimit`);
       }
     }
     commit(() => this.q.put.run(w.id, JSON.stringify(w)));
@@ -642,7 +642,7 @@ export interface WatchDispatcherOptions {
   onError?: (err: unknown, watchId: string) => void;
   /** Called whenever a watch is removed (manual, once auto-removal, expired, or session_end). */
   onRemoved?: (watch: Watch, reason: WatchRemovalReason) => void;
-  /** Maximum active watches per target session (default: policy.watchLimit or 20). */
+  /** Maximum active watches per target session (default: policy.watchLimit, or unlimited when omitted). */
   watchLimit?: number;
   /** Digest text: lines per item are clipped to this many characters (default 240). */
   digestLineChars?: number;
@@ -658,7 +658,7 @@ export interface WatchDispatcherOptions {
 export class WatchDispatcher {
   readonly registry: WatchRegistry;
   private readonly policy: FullPolicy;
-  private readonly watchLimit: number;
+  private readonly watchLimit: number | undefined;
   private readonly now: () => number;
   private readonly newId: (prefix: string) => string;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -750,8 +750,8 @@ export class WatchDispatcher {
     // Reap expired watches before checking the per-session limit so expired entries do not count.
     this.pruneExpired();
     const activeCount = this.registry.list({ target: watch.target.sessionKey }).filter((w) => w.id !== watch.id).length;
-    if (activeCount >= this.watchLimit) {
-      return { ok: false, code: 'forbidden', message: `session ${watch.target.sessionKey} already has ${activeCount} watches (limit is ${this.watchLimit}); remove one first` };
+    if (this.watchLimit !== undefined && activeCount >= this.watchLimit) {
+      return { ok: false, code: 'forbidden', message: `session ${watch.target.sessionKey} already has ${activeCount} watches (limit is ${this.watchLimit}); remove one (aio watch remove <id>) or raise policy.watchLimit` };
     }
     if (existing) {
       // A replaced digest watch flushes what it buffered under the old definition first.

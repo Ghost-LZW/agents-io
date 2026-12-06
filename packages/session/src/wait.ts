@@ -315,6 +315,7 @@ export interface WaitDispatcherOptions {
   /** Done waits and read rows are kept this long (default 7 days); unread rows, and their waits, until read. */
   keepDoneMs?: number;
   /** Active waits per waiter (default 100). */
+  /** Optional cap on active waits per waiter (default: unlimited). */
   maxChildren?: number;
   /** `lastText`: at most this many characters of the end of the child's answer (default 1000). */
   lastTextChars?: number;
@@ -365,7 +366,7 @@ export class WaitDispatcher {
   readonly registry: WaitRegistry;
   private readonly now: () => number;
   private readonly keepDoneMs: number;
-  private readonly maxChildren: number;
+  private readonly maxChildren: number | undefined;
   private readonly lastTextChars: number;
   private readonly rate: WaitRate;
   /** Children with a scheduled pump. */
@@ -380,7 +381,7 @@ export class WaitDispatcher {
     this.registry = o.registry;
     this.now = o.now ?? Date.now;
     this.keepDoneMs = o.keepDoneMs ?? 7 * DAY;
-    this.maxChildren = o.maxChildren ?? 100;
+    this.maxChildren = o.maxChildren;
     this.lastTextChars = o.lastTextChars ?? 1000;
     this.rate = o.rate ?? { count: 10, windowMs: 900_000 };
   }
@@ -419,8 +420,11 @@ export class WaitDispatcher {
     const prior = this.registry.get(w.id);
     if (prior) return { ok: true, wait: prior, created: false };
     const key = waiterKey(w.waiter);
-    const active = this.registry.list({ state: 'active' }).filter((x) => waiterKey(x.waiter) === key).length;
-    if (active >= this.maxChildren) return { ok: false, code: 'limit', message: `${key} already waits on ${active} sessions (at most ${this.maxChildren}); remove some (aio wait remove <id>)` };
+    if (this.maxChildren !== undefined) {
+      const active = this.registry.list({ state: 'active' }).filter((x) => waiterKey(x.waiter) === key).length;
+      if (active >= this.maxChildren)
+        return { ok: false, code: 'limit', message: `${key} already waits on ${active} sessions (at most ${this.maxChildren}); remove some (aio wait remove <id>) or raise waits.maxChildren` };
+    }
     const cursor = w.cursor ?? (isRunKey(w.child.sessionKey) ? 0 : this.o.log.head(w.child.sessionKey));
     const r = this.registry.add({ ...w, cursor, state: 'active', createdAt: this.now() });
     return { ok: true, ...r };
@@ -450,11 +454,17 @@ export class WaitDispatcher {
   }
 
   /** Resume a stopped wait from its cursor: what happened meanwhile is told now. */
-  resume(id: string): { ok: true; wait: Wait } | { ok: false; code: 'not_found' | 'bad_state'; message: string } {
+  resume(id: string): { ok: true; wait: Wait } | { ok: false; code: 'not_found' | 'bad_state' | 'limit'; message: string } {
     const w = this.registry.get(id);
     if (!w) return { ok: false, code: 'not_found', message: `no wait ${id}` };
     if (w.state === 'done') return { ok: false, code: 'bad_state', message: `wait ${id} is done (its child's covered turn or end was told); wait again instead` };
     if (w.state === 'stopped') {
+      if (this.maxChildren !== undefined) {
+        const key = waiterKey(w.waiter);
+        const active = this.registry.list({ state: 'active' }).filter((x) => waiterKey(x.waiter) === key).length;
+        if (active >= this.maxChildren)
+          return { ok: false, code: 'limit', message: `${key} already waits on ${active} sessions (at most ${this.maxChildren}); remove some (aio wait remove <id>) or raise waits.maxChildren` };
+      }
       const { endedAt: _e, ...rest } = w;
       this.registry.update({ ...rest, state: 'active' });
       this.pumpChild(w.child.sessionKey);

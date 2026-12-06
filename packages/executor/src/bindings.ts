@@ -6,6 +6,7 @@ import {
   EXEC_FEATURES,
   EXEC_HOST_FEATURES,
   EXEC_LIMITS,
+  EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
   EXEC_OBSERVED_LIMITS,
   execError,
   filterLaunchFlags,
@@ -214,6 +215,7 @@ export class HostRuntime {
   // The attached link and what it has been sent.
   private link: LinkPort | undefined;
   private synced = false;
+  private maxFrame: number = EXEC_LIMITS.maxFrame;
   private window: { events: number; bytes: number } = { ...EXEC_LIMITS.window };
   /** Per binding: the highest `x` sent on this link. */
   private readonly sentX = new Map<string, number>();
@@ -668,7 +670,6 @@ export class HostRuntime {
       if (this.synced && !this.sentX.has(bid)) this.sentX.set(bid, nb.ackX);
       return { ok: true, how: 'again' };
     }
-    if (!this.live.has(bid) && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
     // A start again launches: with this machine's launch material (a follow launches nothing, and gets none).
     let launch: LaunchMaterialOutcome | undefined;
     if (how.again) {
@@ -1123,7 +1124,14 @@ export class HostRuntime {
     }
     this.lastObservedAt = Date.now();
     this.sentRev = this.observer.rev;
-    link.send({ t: 'observed', rev: this.observer.rev, list: this.observer.entries() });
+    link.send({ t: 'observed', rev: this.observer.rev, list: this.observedEntries(false) });
+  }
+
+  /** Observed entries capped to the host's advertised limit (`observed.512` or legacy 64) and frame budget. */
+  private observedEntries(forHello: boolean) {
+    const maxEntries = this.hostFeatures.has(EXEC_HOST_FEATURES.observed512) ? EXEC_OBSERVED_LIMITS.maxEntries : EXEC_OBSERVED_LEGACY_MAX_ENTRIES;
+    const maxBytes = Math.max(4_096, Math.floor(this.maxFrame * (forHello ? 0.5 : 0.85)));
+    return this.observer!.entries({ maxEntries, maxBytes });
   }
 
   /**
@@ -1162,16 +1170,15 @@ export class HostRuntime {
   }
 
   /**
-   * Live bindings held for this host (`limits.maxBindings`): ended bindings (an exited observed
-   * terminal agent awaiting final ack, or a closed headless/pane binding kept for rebuild/close) do
-   * not count against the per-host limit.
+   * Live non-observe bindings held for this host (for an explicitly configured `limits.maxBindings`;
+   * absent by default = unlimited). Observe bindings and ended bindings are never counted or refused.
    */
   private liveBindingCount(): number {
     let n = 0;
-    for (const b of this.journal.bindings.values()) if (!b.ended) n += 1;
+    for (const b of this.journal.bindings.values()) if (!b.ended && !this.isObserve(b.harness)) n += 1;
     for (const bid of this.pendingLive) {
       const b = this.journal.bindings.get(bid);
-      if (!b || b.ended) n += 1;
+      if (!b || (b.ended && !this.isObserve(b.harness))) n += 1;
     }
     return n;
   }
@@ -1215,7 +1222,7 @@ export class HostRuntime {
         forgotten = true;
       }
     }
-    const cap = Math.max(this.cfg.maxBindings * 2, 64);
+    const cap = Math.max((this.cfg.maxBindings ?? 64) * 2, 128);
     const settledNonObserve = [...this.journal.bindings.values()].filter(
       (b) => b.ended && !this.isObserve(b.harness) && !this.live.has(b.bid) && !this.opening.has(b.bid) && b.ackX >= b.lastX && b.rackN >= b.maxN && !this.hasOpenTab(b.bid),
     );
@@ -1286,6 +1293,7 @@ export class HostRuntime {
     if (w.hostEpoch > this.journal.seenEpoch) this.journal.append({ k: 'epoch', he: w.hostEpoch }, true);
     this.link = link;
     this.synced = false;
+    this.maxFrame = Math.min(w.limits.maxFrame, EXEC_LIMITS.maxFrame);
     this.window = { ...w.limits.window };
     this.hostFeatures = new Set(w.features);
     this.sentX.clear();
@@ -1489,7 +1497,7 @@ export class HostRuntime {
 
   /** The list `hello` carries: this link has it from then on. */
   private observedNow() {
-    const list = this.observer!.entries();
+    const list = this.observedEntries(true);
     this.sentRev = this.observer!.rev;
     this.lastObservedAt = Date.now();
     return list;
@@ -1639,9 +1647,12 @@ export class HostRuntime {
       const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
       return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
     }
-    const needsSlot = !b || b.ended === true;
-    if (needsSlot && this.liveBindingCount() >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live bindings per host`));
-    if (!live && this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`));
+    const isObs = plan.value.instance.mode === 'observe';
+    const needsSlot = !isObs && (!b || b.ended === true);
+    if (needsSlot && this.cfg.maxBindings !== undefined && this.liveBindingCount() >= this.cfg.maxBindings)
+      return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live non-observe bindings per host; raise or remove limits.maxBindings in ${this.cfg.path}`));
+    if (!live && !isObs && !c.pane && this.cfg.maxConcurrentHarnesses !== undefined && this.harnessCount() >= this.cfg.maxConcurrentHarnesses)
+      return fail(execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} headless harness sessions at a time; raise or remove limits.maxConcurrentHarnesses in ${this.cfg.path} or close an idle session`));
     if (needsSlot) this.pendingLive.add(c.bid);
     try {
       let args = plan.value.args;
@@ -1975,9 +1986,12 @@ export class HostRuntime {
     const body: OpenBody = { ...b.open, ...(b.nativeId !== undefined ? { resume: b.nativeId } : {}) };
     const plan = planOpen(body, this.cfg);
     if (!plan.ok) return plan;
-    const needsSlot = b.ended === true;
-    if (needsSlot && this.liveBindingCount() >= this.cfg.maxBindings) return { ok: false, error: execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live bindings per host`) };
-    if (this.harnessCount() >= this.cfg.maxConcurrentHarnesses) return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} harness sessions at a time`) };
+    const isObs = plan.value.instance.mode === 'observe';
+    const needsSlot = !isObs && b.ended === true;
+    if (needsSlot && this.cfg.maxBindings !== undefined && this.liveBindingCount() >= this.cfg.maxBindings)
+      return { ok: false, error: execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} live non-observe bindings per host; raise or remove limits.maxBindings in ${this.cfg.path}`) };
+    if (!isObs && this.cfg.maxConcurrentHarnesses !== undefined && this.harnessCount() >= this.cfg.maxConcurrentHarnesses)
+      return { ok: false, error: execError('limit_reached', `this machine runs at most ${this.cfg.maxConcurrentHarnesses} headless harness sessions at a time; raise or remove limits.maxConcurrentHarnesses in ${this.cfg.path} or close an idle session`) };
     if (needsSlot) this.pendingLive.add(b.bid);
     try {
       let inst = plan.value.instance;

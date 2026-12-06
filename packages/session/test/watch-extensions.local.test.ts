@@ -300,6 +300,15 @@ describe('session-end cleanup and per-session watchLimit', () => {
     expect(w.watches.list({ target: TARGET }).map((x) => x.id)).toEqual(['w2', 'w3']);
     await w.close();
   });
+
+  it('allows unlimited watches per session by default when watchLimit is not configured', async () => {
+    const w = clockWorld();
+    for (let i = 0; i < 30; i++) {
+      expect((await w.watches.add(OWNER, draft({ id: `wu-${i}` }))).ok).toBe(true);
+    }
+    expect(w.watches.list({ target: TARGET })).toHaveLength(30);
+    await w.close();
+  });
 });
 
 describe('generalized subscription sources', () => {

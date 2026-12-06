@@ -232,6 +232,10 @@ describe('wait dispatcher: stop, resume, limits, pruning', () => {
     expect(reg('wt_1', 'a')).toMatchObject({ ok: true, created: true });
     expect(reg('wt_1', 'b')).toMatchObject({ ok: true, created: false, wait: { child: { sessionKey: 'a' } } });
     expect(reg('wt_2', 'b')).toMatchObject({ ok: false, code: 'limit' });
+    // Resuming a stopped wait also respects opt-in maxChildren.
+    waits.stopWait('wt_1');
+    expect(reg('wt_2', 'b')).toMatchObject({ ok: true, created: true });
+    expect(waits.resume('wt_1')).toMatchObject({ ok: false, code: 'limit' });
     expect(waits.register({ id: 'wt_3', child: { sessionKey: 'b' }, waiter: { person: 'you' }, events: ['turn'], until: 'turn', answerBy: 'person', madeBy: 'cli' }).ok).toBe(true);
   });
 

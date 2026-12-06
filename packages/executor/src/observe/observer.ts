@@ -6,7 +6,7 @@ import { Discovery, type DiscoverOptions, type ObservedLocal } from './discover.
  * shared by every host this executor serves and by the adopted sessions, which read its last list.
  * When the list changes, `rev` rises and listeners hear it (each host link then sends its `observed`
  * frame, at most every 2 s). What goes on the wire is metadata only (OV-8): bound and adopted
- * entries first, at most 64.
+ * entries first, up to `EXEC_OBSERVED_LIMITS.maxEntries` (64 for hosts without `observed.512`).
  */
 
 export interface ObserverOptions extends DiscoverOptions {
@@ -23,6 +23,7 @@ export class Observer {
   private wire = '';
   rev = 0;
   private timer: NodeJS.Timeout | undefined;
+  private lastOverflow = 0;
   private readonly listeners = new Set<() => void>();
   private readonly scanMs: number;
   /** Native ids an adopted session holds, by any host: listed first. */
@@ -94,12 +95,39 @@ export class Observer {
     return list;
   }
 
-  /** The `observed` list: bound and adopted entries first, at most 64 (§2.5). */
-  entries(): ExecObserved[] {
+  /**
+   * The `observed` list: bound and adopted entries first, capped by `maxEntries` (default
+   * `EXEC_OBSERVED_LIMITS.maxEntries`) and an optional serialized UTF-8 byte budget (`maxBytes`).
+   */
+  entries(opts?: { maxEntries?: number; maxBytes?: number }): ExecObserved[] {
+    const maxEntries = Math.max(1, opts?.maxEntries ?? EXEC_OBSERVED_LIMITS.maxEntries);
+    const maxBytes = opts?.maxBytes;
     const rank = (l: ObservedLocal) => (l.entry.nativeId !== undefined && this.adopted.has(l.entry.nativeId) ? 0 : l.entry.bound ? 1 : 2);
-    return [...this.list]
-      .sort((a, b) => rank(a) - rank(b))
-      .slice(0, EXEC_OBSERVED_LIMITS.maxEntries)
-      .map((l) => ({ ...l.entry, where: { ...l.entry.where } }));
+    const sorted = [...this.list].sort((a, b) => rank(a) - rank(b));
+    const out: ExecObserved[] = [];
+    let bytes = 2; // `[]`
+    let byteTrimmed = false;
+    for (const l of sorted) {
+      if (out.length >= maxEntries) break;
+      const item: ExecObserved = { ...l.entry, where: { ...l.entry.where } };
+      if (maxBytes !== undefined) {
+        const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + (out.length > 0 ? 1 : 0);
+        if (bytes + itemBytes > maxBytes) {
+          byteTrimmed = true;
+          break;
+        }
+        bytes += itemBytes;
+      }
+      out.push(item);
+    }
+    const dropped = this.list.length - out.length;
+    if (dropped > 0 && dropped !== this.lastOverflow) {
+      this.lastOverflow = dropped;
+      const why = byteTrimmed ? `frame byte budget (${maxBytes} bytes)` : `wire cap ${maxEntries}`;
+      this.o.log?.('warn', `observed list has ${this.list.length} terminal agents (${why}); showing the first ${out.length} (adopted and bound first)`);
+    } else if (dropped === 0) {
+      this.lastOverflow = 0;
+    }
+    return out;
   }
 }

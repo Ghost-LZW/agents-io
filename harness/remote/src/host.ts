@@ -55,6 +55,8 @@ export interface ObservedView extends ExecObserved {
   at: number;
   /** The host session that adopted it, if any. */
   session?: string;
+  /** Last automatic follow/adopt refusal for this terminal agent, cleared on adoption or exit. */
+  adoptError?: { code: string; message: string };
 }
 
 /** The host session key of an observed terminal agent (waited-on §3.2's key). */
@@ -173,6 +175,8 @@ export class ExecutorHost {
   private events: ExecutorHostOptions['events'];
   private readonly links = new Map<string, LinkHandle>();
   private readonly routes = new Map<string, Route>();
+  /** Recent automatic follow/adopt refusals per `<machineId>/<nativeId>`, surfaced so refusals are never silent. */
+  private readonly adoptErrors = new Map<string, { code: string; message: string; at: number }>();
   private readonly waiters = new Map<string, Set<(r: ExecRes) => void>>();
   private readonly dirtyAcks = new Set<string>();
   private readonly dirtyRacks = new Set<string>();
@@ -620,7 +624,7 @@ export class ExecutorHost {
     this.links.set(link.machineId, link);
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
-    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.launchMaterial] };
+    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512] };
   }
 
   /** The link is gone: the machine is away; its sessions stay open (§7.1). */
@@ -948,6 +952,8 @@ export class ExecutorHost {
     this.db
       .prepare('INSERT INTO module_executors_observed (tenant, machine_id, rev, list_json, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (tenant, machine_id) DO UPDATE SET rev = excluded.rev, list_json = excluded.list_json, at = excluded.at')
       .run(TENANT, machineId, rev, JSON.stringify(list), Date.now());
+    const present = new Set(list.flatMap((e) => (e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
+    for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
     const m = this.enroll.machineById(machineId);
     if (m && m.state === 'approved') {
       try {
@@ -962,7 +968,7 @@ export class ExecutorHost {
   observedLists(machineName?: string): ObservedView[] {
     const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number }[];
     const adopted = new Map<string, string>();
-    for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
+    for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
       for (const id of JSON.parse(r.native_ids) as string[]) adopted.set(`${r.machine_id}/${id}`, r.session_key);
     }
     const out: ObservedView[] = [];
@@ -976,8 +982,19 @@ export class ExecutorHost {
         list = JSON.parse(r.list_json) as ExecObserved[];
       } catch {}
       for (const e of list) {
-        const session = e.nativeId !== undefined ? adopted.get(`${m.machine_id}/${e.nativeId}`) : undefined;
-        out.push({ ...e, machine: m.name, machineId: m.machine_id, machineLive: this.isLive(m.machine_id), rev: r.rev, at: r.at, ...(session ? { session } : {}) });
+        const key = e.nativeId !== undefined ? `${m.machine_id}/${e.nativeId}` : undefined;
+        const session = key !== undefined ? adopted.get(key) : undefined;
+        const err = session === undefined && key !== undefined ? this.adoptErrors.get(key) : undefined;
+        out.push({
+          ...e,
+          machine: m.name,
+          machineId: m.machine_id,
+          machineLive: this.isLive(m.machine_id),
+          rev: r.rev,
+          at: r.at,
+          ...(session ? { session } : {}),
+          ...(err ? { adoptError: { code: err.code, message: err.message } } : {}),
+        });
       }
     }
     return out;
@@ -992,8 +1009,19 @@ export class ExecutorHost {
     return this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[];
   }
 
+  /** Record a failed automatic adoption so displays and `aio observe` never stay silent. */
+  recordAdoptError(machineId: string, nativeId: string, code: string, message: string): void {
+    this.adoptErrors.set(`${machineId}/${nativeId}`, { code, message, at: Date.now() });
+  }
+
+  /** Clear any recorded auto-adopt refusal once the agent is adopted or forgotten. */
+  clearAdoptError(machineId: string, nativeId: string): void {
+    this.adoptErrors.delete(`${machineId}/${nativeId}`);
+  }
+
   /** Record an adoption (again: a re-follow of a forgotten or ended one starts a new life of the same session). */
   adoptObserved(o: { sessionKey: string; machineId: string; harness: string; nativeId: string; by: string }): void {
+    this.clearAdoptError(o.machineId, o.nativeId);
     const row = this.observeRow(o.sessionKey);
     if (!row) {
       this.db
@@ -1023,6 +1051,22 @@ export class ExecutorHost {
       } catch {}
     }
     return false;
+  }
+
+  /** Any non-forgotten observed session (active or ended) that owns `nativeId` on `machineId`, so re-follows reuse it. */
+  observeSessionForNative(machineId: string, nativeId: string): string | undefined {
+    const rows = this.db.prepare('SELECT session_key, native_ids FROM module_executors_observe WHERE tenant = ? AND machine_id = ? AND forgotten_at IS NULL').all(TENANT, machineId) as { session_key: string; native_ids: string }[];
+    for (const r of rows) {
+      try {
+        if ((JSON.parse(r.native_ids) as string[]).includes(nativeId)) return r.session_key;
+      } catch {}
+    }
+    return undefined;
+  }
+
+  /** Remove a brand-new adoption row whose initial open failed before anything was followed. */
+  unadoptObserved(sessionKey: string): void {
+    this.db.prepare('DELETE FROM module_executors_observe WHERE tenant = ? AND session_key = ?').run(TENANT, sessionKey);
   }
 
   /** The terminal agent exited (`closed`), or the owner forgot it. */

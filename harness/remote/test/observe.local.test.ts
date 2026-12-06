@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ExecEv, ExecObserved, HarnessEvent, KernelContext } from '@agents-io/protocol';
 import { filterExecutorEvent, LogTurns, type FilterContext } from '../src/filter.js';
 import { observeSessionKey } from '../src/host.js';
-import { adoptObservedSession, chatAvailabilityOf, observeCommand } from '../src/observe.js';
+import { adoptObservedSession, chatAvailabilityOf, observeCommand, renderObserved } from '../src/observe.js';
 import { executorsModule } from '../src/feature.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, newHost } from './helpers.js';
 
@@ -216,5 +216,44 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
         where: { mux: 'herdr', server: 'default', pane: 'w1:p4' },
       }),
     ).toMatchObject({ status: 'not_readable', reason: 'no_transcript' });
+  });
+
+  it('surfaces follow/auto-adopt refusals explicitly as not followed in chatAvailability and renderObserved, and cleans up failed fresh adoption rows', async () => {
+    const h = newHost();
+    const { machineId } = await enrolled(h.host, 'box-a');
+    const link = new FakeLink(h.host, machineId);
+    link.connect(hello({ observed: [entry(A)], observedRev: 1 }));
+    let failOpen = true;
+    const kernel = {
+      lanes: {
+        has: () => false,
+        open: async () => {
+          if (failOpen) throw Object.assign(new Error('too busy, retry later'), { code: 'limit_reached' });
+        },
+      },
+    } as unknown as KernelContext;
+
+    // A fresh adoption whose lanes.open fails must NOT stay marked adopted; recordAdoptError surfaces it.
+    const r = await adoptObservedSession(kernel, h.host, { ref: 'd_aaaaaaaaaa', machine: 'box-a', by: 'auto (config)', waitForBound: false });
+    expect(r).toEqual({ ok: false, code: 'limit_reached', message: 'box-a: too busy, retry later' });
+    if (!r.ok) h.host.recordAdoptError(machineId, A, r.code, r.message);
+    expect(h.host.observeRow(observeSessionKey(machineId, A))).toBeUndefined();
+    const failedList = h.host.observedLists();
+    expect(failedList[0]?.session).toBeUndefined();
+    expect(failedList[0]?.adoptError).toEqual({ code: 'limit_reached', message: 'box-a: too busy, retry later' });
+    expect(chatAvailabilityOf(failedList[0]!)).toEqual({
+      status: 'not_readable',
+      reason: 'limit_reached',
+      message: 'not followed: box-a: too busy, retry later',
+    });
+    expect(renderObserved(failedList)).toContain('not followed: box-a: too busy, retry later');
+
+    // Retrying once lanes.open succeeds adopts cleanly and clears the refusal.
+    failOpen = false;
+    const r2 = await adoptObservedSession(kernel, h.host, { ref: 'd_aaaaaaaaaa', machine: 'box-a', by: 'auto (config)', waitForBound: false });
+    expect(r2.ok).toBe(true);
+    expect(h.host.observedLists()[0]?.session).toBe(observeSessionKey(machineId, A));
+    expect(h.host.observedLists()[0]?.adoptError).toBeUndefined();
+    expect(chatAvailabilityOf(h.host.observedLists()[0]!)).toEqual({ status: 'adopted' });
   });
 });
