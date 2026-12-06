@@ -985,7 +985,14 @@ export class AgyTranscriptParser {
     if (cacheRead !== undefined) u.cache_read_tokens = cacheRead;
     if (cacheWrite !== undefined) u.cache_write_tokens = cacheWrite;
     if (cacheWrite1h !== undefined) u.cache_write_1h_tokens = cacheWrite1h;
-    const win = pickNum(
+    const pickWin = (...keys: string[]): number | undefined => {
+      for (const k of keys) {
+        const val = src[k] ?? v[k];
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 1) return Math.round(val);
+      }
+      return undefined;
+    };
+    const harnessLimit = pickWin(
       'context_window',
       'model_context_window',
       'contextWindow',
@@ -995,7 +1002,6 @@ export class AgyTranscriptParser {
       'context_limit',
       'contextLimit',
     );
-    const harnessLimit = win !== undefined && win >= 1 ? Math.round(win) : undefined;
     const stepModel = typeof v.model === 'string' && v.model ? v.model : this.model;
     const modelLimit = harnessLimit === undefined ? parseModelContextWindow(stepModel) : undefined;
     const stepLimit = harnessLimit ?? modelLimit;

@@ -722,6 +722,8 @@ export class Gateway {
   private readonly launchMaterial: Omit<InProcessLaunch, 'support'> | undefined;
   /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
   private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
+  /** Last best-effort catalog warm-up timestamp per machine (for `session.info` context limit resolution, avoiding repeated probes on failing/none resolvers). */
+  private readonly catalogWarmAt = new Map<string, number>();
   /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
   private readonly plannedNamed = new Map<string, string>();
   /** Per session on this machine: its catalog name's resolution (SECRET settings: memory only, never logged, PL-2), re-run at a plan for another name and at a set. */
@@ -6045,6 +6047,8 @@ ${a.summary}` }],
     let takenAsId = false;
     /** Feature `models`: the session's machine said the name needs another harness process for this session (`process: "differs"`). */
     let reopen = false;
+    /** Local catalog resolution to commit to `localModels` ONLY after `changeRun` succeeds. */
+    let pendingLocalModel: ModelResolution | undefined;
     if (set.model === null) Object.assign(o, { model: null, preset: null, named: null });
     else if (set.model !== undefined) {
       const machine = this.placement(key)?.machine ?? LOCAL_MACHINE;
@@ -6064,6 +6068,7 @@ ${a.summary}` }],
         const c = await this.catalogCheck(key, r, set.model);
         if (!c.ok) return c;
         reopen = c.reopen;
+        pendingLocalModel = c.localResolution;
         Object.assign(o, { named: c.named, preset: null, model: null, effort: null });
       } else if (r.preset !== undefined) Object.assign(o, { preset: r.preset, named: r.named, model: null, effort: null });
       else if (r.instance !== undefined) Object.assign(o, { named: r.named, preset: null, model: null, effort: null });
@@ -6088,6 +6093,8 @@ ${a.summary}` }],
         ...(reopen ? { reopen } : {}),
         ...(opts.within ? { within: (applies, seq) => opts.within!({ ok: true, value: { ...this.sessionConfig(key), applies } }, seq) } : {}),
       });
+      if (pendingLocalModel !== undefined) this.localModels.set(key, pendingLocalModel);
+      else if (set.model !== undefined) this.localModels.delete(key);
       return { ok: true, value: { ...this.sessionConfig(key), applies }, ...(takenAsId ? { takenAsId } : {}) };
     } catch (e) {
       const err = e as Error & { code?: string; detail?: Record<string, unknown> };
@@ -6104,7 +6111,11 @@ ${a.summary}` }],
    * machine: this daemon's resolver, for the instance of its kind the session runs on (the result is
    * kept for the next turn's plan; settings in memory only, PL-2).
    */
-  private async catalogCheck(key: string, r: Extract<ResolvedName, { ok: true }>, raw: string): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean } | CreateRefusal> {
+  private async catalogCheck(
+    key: string,
+    r: Extract<ResolvedName, { ok: true }>,
+    raw: string,
+  ): Promise<{ ok: true; named: KernelNamedModel; reopen: boolean; localResolution?: ModelResolution } | CreateRefusal> {
     const name = r.catalog!;
     const kind = r.kind!;
     const place = this.placeRecord(key);
@@ -6164,7 +6175,6 @@ ${a.summary}` }],
     if (!x.ok) return refusal(x.error.code, x.error.message, { ...x.error.detail, model: raw, machine: LOCAL_MACHINE });
     const cur = this.localModels.get(key);
     const reopen = run?.harness === inst.name && !sameModelProcess(cur?.instance === inst.name ? cur.settings : undefined, x.value.settings);
-    this.localModels.set(key, x.value);
     return {
       ok: true,
       named: {
@@ -6173,6 +6183,7 @@ ${a.summary}` }],
         ...(x.value.contextWindow !== undefined ? { contextWindow: x.value.contextWindow } : {}),
       },
       reopen,
+      localResolution: x.value,
     };
   }
 
@@ -6730,14 +6741,25 @@ ${a.summary}` }],
         lastAt: row?.lastAt,
       });
 
-      if (row?.context && row.context.limit === undefined && !parseModelContextWindow(placement?.modelId ?? row?.modelId)) {
-        // Warm the session's machine catalog once when a model resolver is configured so `aio info` can report `limitSource: "model"`.
-        if (machine === LOCAL_MACHINE) {
-          if (this.modelSource.configured && this.modelSource.cachedList() === undefined) {
-            await this.catalogOf(LOCAL_MACHINE).catch(() => undefined);
+      if (
+        row?.context &&
+        row.context.limit === undefined &&
+        parseModelContextWindow(placement?.modelId ?? row?.modelId) === undefined &&
+        parseModelContextWindow(placement?.model) === undefined
+      ) {
+        // Warm the session's machine catalog with a cooldown so `aio info` can report `limitSource: "model"` without hammering failing/none resolvers.
+        const nowMs = Date.now();
+        const lastWarm = this.catalogWarmAt.get(machine) ?? 0;
+        if (nowMs - lastWarm >= 30_000) {
+          if (machine === LOCAL_MACHINE) {
+            if (this.modelSource.configured && this.modelSource.cachedList() === undefined) {
+              this.catalogWarmAt.set(machine, nowMs);
+              await this.modelSource.list().catch(() => undefined);
+            }
+          } else if (!this.catalogSeen.has(machine)) {
+            this.catalogWarmAt.set(machine, nowMs);
+            await this.catalogOf(machine).catch(() => undefined);
           }
-        } else if (!this.catalogSeen.has(machine)) {
-          await this.catalogOf(machine).catch(() => undefined);
         }
       }
       const context = this.resolveContextUsage(key, row, placement);
@@ -9573,15 +9595,25 @@ ${a.summary}` }],
       return { ...base, limit: fromMarker, limitSource: 'model' };
     }
 
-    // 2b. Model resolver metadata (`models.resolve` for this session, persisted named model, or cached `models.list` on its machine).
-    const resolvedWin = this.localModels.get(sessionKey)?.contextWindow ?? this.runOverride(sessionKey)?.named?.contextWindow;
-    if (resolvedWin !== undefined && Number.isInteger(resolvedWin) && resolvedWin >= 1) {
-      return { ...base, limit: resolvedWin, limitSource: 'model' };
+    // 2b. Model resolver metadata (`models.resolve` for this session's active catalog model, or cached `models.list` on its machine).
+    if (modelSource === 'catalog' && modelName !== undefined) {
+      const localRes = this.localModels.get(sessionKey);
+      const named = this.runOverride(sessionKey)?.named;
+      const resolvedWin =
+        (localRes?.name === modelName ? localRes.contextWindow : undefined) ??
+        (named?.source === 'catalog' && named.name === modelName ? named.contextWindow : undefined);
+      if (resolvedWin !== undefined && Number.isInteger(resolvedWin) && resolvedWin >= 1) {
+        return { ...base, limit: resolvedWin, limitSource: 'model' };
+      }
     }
     const catalog = this.cachedCatalogOf(machine);
     if (catalog === undefined && machine === LOCAL_MACHINE && this.modelSource.configured) {
-      // Non-blocking warm-up so subsequent sync reads (`sessions`, hub announce) see catalog windows.
-      void this.modelSource.list().catch(() => undefined);
+      const nowMs = Date.now();
+      if (nowMs - (this.catalogWarmAt.get(machine) ?? 0) >= 30_000) {
+        this.catalogWarmAt.set(machine, nowMs);
+        // Non-blocking warm-up so subsequent sync reads (`sessions`, hub announce) see catalog windows.
+        void this.modelSource.list().catch(() => undefined);
+      }
     }
     if (catalog && catalog.length > 0) {
       const fromCatalog = lookupCatalogContextWindow(catalog, {
@@ -9597,14 +9629,15 @@ ${a.summary}` }],
     // 3. Explicit operator config (`contextWindows`, then `harnesses.<instance>.contextWindow` for hosted sessions).
     const cwMap = this.o.config.contextWindows;
     if (cwMap && modelId) {
-      const byKind = kind ? cwMap[`${kind}:${modelId}`] : undefined;
-      const byId = cwMap[modelId];
+      const kindKey = kind ? `${kind}:${modelId}` : undefined;
+      const byKind = kindKey !== undefined && Object.hasOwn(cwMap, kindKey) ? cwMap[kindKey] : undefined;
+      const byId = Object.hasOwn(cwMap, modelId) ? cwMap[modelId] : undefined;
       const fromMap = byKind ?? byId;
       if (fromMap !== undefined && Number.isInteger(fromMap) && fromMap >= 1) {
         return { ...base, limit: fromMap, limitSource: 'config' };
       }
     }
-    if (!placement?.observed && placement?.harness?.instance) {
+    if (!placement?.observed && !this.isObservedSession(sessionKey, row) && placement?.harness?.instance && Object.hasOwn(this.o.config.harnesses, placement.harness.instance)) {
       const inst = this.o.config.harnesses[placement.harness.instance];
       if (inst?.contextWindow !== undefined && Number.isInteger(inst.contextWindow) && inst.contextWindow >= 1) {
         return { ...base, limit: inst.contextWindow, limitSource: 'config' };
@@ -10973,8 +11006,7 @@ function lookupCatalogContextWindow(
   };
   if (q.catalogName !== undefined) {
     const exact = entries.filter((e) => e.name === q.catalogName && (q.kind === undefined || e.harness === q.kind));
-    const w = unique(exact);
-    if (w !== undefined) return w;
+    if (exact.length > 0) return unique(exact);
   }
   if (q.modelId !== undefined) {
     const matchesModel = (e: CatalogEntry) => e.model === q.modelId || e.name === q.modelId;

@@ -249,6 +249,11 @@ describe('context fullness (feature session.context)', () => {
       expect(infoAmbig.context).not.toHaveProperty('limit');
       expect(infoAmbig.context).not.toHaveProperty('limitSource');
 
+      // (d2) Unambiguous cross-kind catalog fallback works when no same-kind entry matches
+      seed('s:win-other-kind', 'model-from-other-kind', { used: 70000, updatedAt: 375 });
+      const infoOtherKind = await c.sessionInfo({ sessionKey: 's:win-other-kind' });
+      expect(infoOtherKind.context).toEqual({ used: 70000, limit: 384000, limitSource: 'model', updatedAt: 375 });
+
       // (e) Operator `contextWindows` config (`<kind>:<modelId>` preferred over `<modelId>`) gives `limitSource: "config"`
       seed('s:win-cfg-kind', 'model-kind-config', { used: 60000, updatedAt: 400 });
       const infoCfgKind = await c.sessionInfo({ sessionKey: 's:win-cfg-kind' });
