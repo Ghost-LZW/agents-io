@@ -1,4 +1,5 @@
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HarnessEvent, HarnessSession } from '@agents-io/protocol';
 import { Observer } from '../../src/observe/observer.js';
@@ -203,5 +204,77 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
       expect(new Set(items).size, t).toBe(items.length);
     }
     expect(ids('turn.completed')).toHaveLength(1);
+  });
+
+  it('reports the transcript model via session.ready for Claude Code and Codex (including turn_context before task_started), heals older cursors without model on reopen, and never duplicates on subsequent reopens #OV-6', async () => {
+    // Claude Code: 1-turn transcript reports model from assistant line via session.ready.
+    const cm = machine();
+    appendFileSync(cm.path, lines.slice(cut).join('\n') + '\n');
+    const cs = await cm.harness.open({ sessionKey: 'b-cc', generation: 1, cwd: '/', run, resume: SESSION });
+    const cevs = await collect(cs, completed);
+    await cs.close('test');
+    expect(cevs.filter((e) => e.body.t === 'session.ready').map((e) => e.body)).toEqual([{ t: 'session.ready', nativeId: SESSION, model: 'claude-test-1' }]);
+
+    // Codex: turn_context before task_started (primed on first adoption), then mid-session model switch,
+    // then reopen from a legacy cursor (without model) heals immediately without a new turn,
+    // then reopen from the updated cursor emits no duplicate session.ready.
+    const base = tmp();
+    const codexHome = join(base, 'codex');
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '06');
+    mkdirSync(dayDir, { recursive: true });
+    const cxId = '019a2470-1111-4000-8000-000000000001';
+    const rollout = join(dayDir, `rollout-2026-12-06T00-00-00-${cxId}.jsonl`);
+    const turn1 = [
+      { timestamp: '2026-12-06T00:00:00.000Z', type: 'session_meta', payload: { id: cxId, cwd: CWD, originator: 'codex_cli_rs' } },
+      { timestamp: '2026-12-06T00:00:00.500Z', type: 'turn_context', payload: { turn_id: 't1', model: 'codex-model-alpha', cwd: CWD } },
+      { timestamp: '2026-12-06T00:00:01.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      { timestamp: '2026-12-06T00:00:01.500Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'AgentMessage', id: 'm1', phase: 'final_answer', content: [{ type: 'Text', text: 'hello' }] } } },
+      { timestamp: '2026-12-06T00:00:02.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1' } },
+    ];
+    writeFileSync(rollout, turn1.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: PID, ppid: 200, startSec: T, command: `codex resume ${cxId}` },
+      ]);
+    const observer = new Observer({ claudeConfigDirs: [], codexHomes: [codexHome], ps, herdr: 'off', scanMs: 30 });
+    const cxHarness = new ObserveHarness({ name: 'observe-codex', kind: 'codex', observer, pace: { runningMs: 10, idleMs: 20, scanMs: 30 }, alive: () => true });
+    stops.push(() => cxHarness.dispose());
+    const cxRun = { harness: 'observe-codex', model: '', profile: 'default' };
+
+    const s1 = await cxHarness.open({ sessionKey: 'b-cx', generation: 1, cwd: '/', run: cxRun, resume: cxId });
+    const evs1 = await collect(s1, completed);
+    // Primed turn_context before task_started emitted session.ready before turn.started.
+    const types1 = evs1.map((e) => e.body.t);
+    expect(types1.indexOf('session.ready')).toBeGreaterThan(-1);
+    expect(types1.indexOf('session.ready')).toBeLessThan(types1.indexOf('turn.started'));
+    expect(evs1.filter((e) => e.body.t === 'session.ready').map((e) => e.body)).toEqual([{ t: 'session.ready', nativeId: cxId, model: 'codex-model-alpha' }]);
+
+    // A second turn switches models mid-session.
+    const turn2 = [
+      { timestamp: '2026-12-06T00:01:00.000Z', type: 'turn_context', payload: { turn_id: 't2', model: 'codex-model-beta', cwd: CWD } },
+      { timestamp: '2026-12-06T00:01:00.500Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't2', turn_attribution: { turn_trigger: 'background' } } },
+      { timestamp: '2026-12-06T00:01:01.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't2' } },
+    ];
+    appendFileSync(rollout, turn2.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const evs2 = await collect(s1, completed);
+    await s1.close('test');
+    expect(evs2.filter((e) => e.body.t === 'session.ready').map((e) => e.body)).toEqual([{ t: 'session.ready', nativeId: cxId, model: 'codex-model-beta' }]);
+
+    // Simulate a restart from a pre-fix cursor (no `model` field): heals immediately on reopen with no new turn.
+    const lastCursor = cursorOf(evs2.at(-1)!);
+    expect(lastCursor.model).toBe('codex-model-beta');
+    const { model: _dropped, ...legacyCursor } = lastCursor;
+    const sLegacy = await cxHarness.open({ sessionKey: 'b-cx', generation: 2, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: legacyCursor } });
+    const healedEvs = await collect(sLegacy, (evs) => evs.some((e) => e.body.t === 'session.ready'), 1500);
+    await sLegacy.close('test');
+    expect(healedEvs.map((e) => e.body)).toEqual([{ t: 'session.ready', nativeId: cxId, model: 'codex-model-beta' }]);
+
+    // Reopen from the healed cursor (which carries `model`): emits no duplicate session.ready.
+    const sClean = await cxHarness.open({ sessionKey: 'b-cx', generation: 3, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(healedEvs.at(-1)!) } });
+    const cleanEvs = await collect(sClean, () => false, 200);
+    await sClean.close('test');
+    expect(cleanEvs.filter((e) => e.body.t === 'session.ready')).toEqual([]);
   });
 });

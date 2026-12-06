@@ -112,6 +112,9 @@ type Raw = Record<string, string | number | null>;
 /** Column groups a dirty row's rebuild keeps from the old row when the log it still has says nothing of them. */
 const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], ['model_id', 'model_harness', 'model_planned'], ['agent'], ['machine'], ['kind'], ['title'], ['first_line'], ['launch_json']] as const;
 
+/** A hand-opened observed terminal session (not a pane-hosted session agents-io started itself). */
+const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
+
 export class SessionIndex {
   private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
@@ -140,7 +143,7 @@ export class SessionIndex {
         'INSERT INTO session_index (session_key, seq, archived_seq) VALUES (?1, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, observe_json, model_planned FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -171,15 +174,18 @@ export class SessionIndex {
    * or dirty row (built), and a row behind its head (caught up from its seq). One read of each log at most.
    */
   private build(fresh: boolean): void {
-    const have = new Map((this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null }[]).map((r) => [r.session_key, r]));
+    const have = new Map(
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; observe_json: string | null; model_planned: string | null }[]).map((r) => [r.session_key, r]),
+    );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
       const row = have.get(key);
+      const staleObservedModel = row !== undefined && row.model_planned !== null && isObserved(parse<ObserveDeclaration>(row.observe_json));
       // Each session in its own savepoint: one that fails is left as it was, marked dirty.
       this.db.exec('SAVEPOINT session_index_row');
       try {
         if (row !== undefined && !fresh) {
-          if (row.dirty) this.rebuild(key);
+          if (row.dirty || staleObservedModel) this.rebuild(key, staleObservedModel);
           else {
             // The listing columns of a row from before them (or one an older daemon moved on): from where they stopped, up to where the row is.
             const listed = row.listed_seq ?? 0;
@@ -196,6 +202,20 @@ export class SessionIndex {
         this.db.exec('RELEASE session_index_row');
         this.q.dirty.run(key);
         this.src.warn?.(key, (e as Error).message);
+      }
+    }
+    // Stale observed rows whose log was trimmed away completely: drop the poisoned plan without waiting for a log entry.
+    if (!fresh) {
+      for (const [key, row] of have) {
+        if (heads.has(key) || row.model_planned === null || !isObserved(parse<ObserveDeclaration>(row.observe_json))) continue;
+        const old = this.raw(key);
+        if (!old) continue;
+        const sets: Record<string, string | number | null> = { model_planned: null };
+        if (old.model_id === old.model_planned) {
+          sets.model_id = null;
+          sets.model_harness = null;
+        }
+        this.update(key, sets);
       }
     }
     // A session the tables know without a log (prepared, never opened): its row, not placed yet.
@@ -215,14 +235,25 @@ export class SessionIndex {
     this.fill(key, ran);
   }
 
-  /** A row a fold failed on, built again from its log; what the log no longer has (trimmed) is kept from the old row. */
-  private rebuild(key: string): void {
+  /** A row a fold failed on (or a stale observed row being healed), built again from its log; what the log no longer has (trimmed) is kept from the old row. */
+  private rebuild(key: string, dropPlannedModel = false): void {
     const old = this.raw(key)!;
     this.q.drop.run(key);
     this.buildRow(key);
     const now = this.raw(key)!;
     const sets: Record<string, string | number | null> = {};
-    for (const group of KEPT_GROUPS) if (group.every((c) => now[c] === null) && group.some((c) => old[c] !== null)) for (const c of group) sets[c] = old[c] ?? null;
+    for (const group of KEPT_GROUPS) {
+      if (dropPlannedModel && group[0] === 'model_id') {
+        // An observed row healed from a poisoned `model_planned`: only keep a trimmed-away
+        // report (`model_id !== model_planned`), never the plan itself.
+        if (now.model_id === null && old.model_id !== null && old.model_id !== undefined && old.model_id !== old.model_planned) {
+          sets.model_id = old.model_id;
+          sets.model_harness = old.model_harness ?? null;
+        }
+        continue;
+      }
+      if (group.every((c) => now[c] === null) && group.some((c) => old[c] !== null)) for (const c of group) sets[c] = old[c] ?? null;
+    }
     const natives = { ...(parse<Record<string, string>>(old.natives_json) ?? {}), ...(parse<Record<string, string>>(now.natives_json) ?? {}) };
     if (Object.keys(natives).length) sets.natives_json = JSON.stringify(natives);
     // Every native id it was bound to: the old row's and the log's.
@@ -288,6 +319,13 @@ export class SessionIndex {
           sets.pane_json = b.observe.pane ? JSON.stringify(b.observe.pane) : null;
           const cwd = (b.observe as { cwd?: unknown }).cwd;
           if (typeof cwd === 'string' && cwd) sets.cwd = cwd;
+          if (isObserved(b.observe) && row?.model_planned !== null && row?.model_planned !== undefined) {
+            sets.model_planned = null;
+            if (row.model_id === row.model_planned) {
+              sets.model_id = null;
+              sets.model_harness = null;
+            }
+          }
         }
         this.update(key, sets);
         break;
@@ -318,8 +356,10 @@ export class SessionIndex {
         // A turn on another instance, or planning another model than the turn before (`/model`, a
         // preset): that is what runs now until a report says more. The same plan again keeps the
         // report; a turn with no plan (one the harness's own terminal started) says nothing.
+        // An observed (hand-opened) session runs whatever its person chose: a plan means nothing.
         if (!b.run?.model) break;
         const r = this.raw(key);
+        if (isObserved(parse<ObserveDeclaration>(r?.observe_json))) break;
         const planned = b.run.model;
         if (r?.model_harness !== e.harness || r?.model_planned !== planned) this.update(key, { model_id: planned, model_harness: e.harness, model_planned: planned });
         break;

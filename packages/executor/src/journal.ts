@@ -155,6 +155,8 @@ export interface ObsRecordCursor {
   blocked?: { requestId: string; turnId?: string };
   /** The menu card open then (observe-only §6): a reopen that finds the same menu keeps it, else resolves it. */
   card?: { requestId: string; fp: string; turnId?: string };
+  /** The model last reported via `session.ready` (`observe/session.ts` `ObsCursor`). */
+  model?: string;
 }
 export type ResRecord = Extract<JournalRecord, { k: 'res' }>;
 

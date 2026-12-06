@@ -237,4 +237,57 @@ describe('whether a harness process holds the session (session.running)', () => 
     const json = JSON.parse((await cli(['sessions', '--json', '--socket', w.config.socketPath])).out) as SessionInfo[];
     expect(json.find((s) => s.sessionKey === 's')).toEqual(info(w, 's'));
   });
+
+  it('an adopted terminal agent never gets the default agent model on placement, listing, session.config, or turn.started; once reported it keeps the reported model #PL-1', async () => {
+    const entry: PlacementObserved = { ref: 'd_bbbbbbbbbb', kind: 'codex', startedAt: 1, where: { mux: 'herdr' }, pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, nativeId: 'native-cx', state: 'idle', bound: true, sessionKey: 'watched:cx' };
+    const observeDecl: ObserveDeclaration = { input: 'pane', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr w1:p2', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' } };
+    let emitReady = false;
+    const fake = new FakeHarness(async (t) => {
+      t.emit({ t: 'session.bound', nativeId: 'native-cx', observe: observeDecl });
+      if (emitReady) t.emit({ t: 'session.ready', nativeId: 'native-cx', model: 'codex-reported-1' });
+      t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
+    });
+    const machine: PlacementMachine = { name: 'box-a', self: false, hostname: 'box-a.example', state: 'ready', kinds: ['codex'], defaultCwd: '~', features: ['query'], instances: [], observed: [entry] };
+    const adapter: HarnessAdapter = {
+      id: '@box-a/observe-codex',
+      probe: () => fake.probe(),
+      open: (args) => fake.open(args),
+      placeOf: (): HarnessPlace => ({ machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target: 'observe-codex', kind: 'codex', cwd: '~/src/app' }),
+      availability: { state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' },
+    };
+    const mod: ModuleManifest = {
+      id: 'box-cx',
+      kind: 'feature',
+      setup: (k) => ({
+        start: async () => k.agents.provide('watched', adapter),
+        placement: { machines: () => [machine], adapterFor: () => adapter },
+      }),
+    };
+    const w = await withBox({ module: mod });
+    const c = await w.client();
+    // Turn 1: no session.ready yet — placement, listing, session.config, and turn.started must never carry the default agent's `sonnet`.
+    await c.input('watched:cx', 'first');
+    await settled(w, 'watched:cx');
+    const p1 = info(w, 'watched:cx').placement!;
+    expect(p1.observed).toBe(true);
+    expect(p1.modelId).toBeUndefined();
+    const past1 = (await c.sessionsPast()).sessions.find((s) => s.hosted?.sessionKey === 'watched:cx')!;
+    expect(past1.model).toBeUndefined();
+    expect(w.gw.sessionConfig('watched:cx')).toMatchObject({ model: null, modelId: null });
+    const started1 = w.gw.hub.log.read('watched:cx', 0).find((e) => e.body.t === 'turn.started')!.body as { run?: { model?: string } };
+    expect(started1.run?.model ?? '').toBe('');
+
+    // Turn 2: harness reports `codex-reported-1` — placement and listing show it, and a subsequent turn does not overwrite it.
+    emitReady = true;
+    await c.input('watched:cx', 'second');
+    await settled(w, 'watched:cx');
+    expect(info(w, 'watched:cx').placement!.modelId).toBe('codex-reported-1');
+    const past2 = (await c.sessionsPast()).sessions.find((s) => s.hosted?.sessionKey === 'watched:cx')!;
+    expect(past2.model).toBe('codex-reported-1');
+
+    emitReady = false;
+    await c.input('watched:cx', 'third');
+    await settled(w, 'watched:cx');
+    expect(info(w, 'watched:cx').placement!.modelId).toBe('codex-reported-1');
+  });
 });
