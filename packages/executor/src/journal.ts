@@ -210,6 +210,8 @@ export class Journal {
   readonly bindings = new Map<string, BindingState>();
   /** Keys journaled before a binding's `bind` record (e.g., folder-trust at `start: "now"`). */
   private readonly preBindKeys = new Map<string, Set<string>>();
+  /** High-water marks (`lastX`, `maxN`) of forgotten bindings, kept so re-binding the same `bid` stays strictly monotonic against host cursors. */
+  readonly forgotWatermarks = new Map<string, { lastX: number; maxN: number }>();
   /** The last observe cursor per `<harness>:<nativeId>`, whatever binding read it (kept across `forget`). */
   readonly obsCursors = new Map<string, ObsRecordCursor>();
   /** Pane starts by binding (kept across `forget`): at most one tab per open, and the uuids agents-io launched. */
@@ -370,7 +372,10 @@ export class Journal {
           if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
           delete b.ended;
           if (pre) for (const c of pre) b.keyed.add(c);
-        } else
+        } else {
+          const wm = this.forgotWatermarks.get(rec.bid);
+          const baseX = wm?.lastX ?? 0;
+          const baseN = wm?.maxN ?? 0;
           this.bindings.set(rec.bid, {
             bid: rec.bid,
             esid: rec.esid,
@@ -379,23 +384,33 @@ export class Journal {
             harness: rec.harness,
             open: rec.open,
             ...(rec.nativeId !== undefined ? { nativeId: rec.nativeId } : {}),
-            lastX: 0,
-            ackX: 0,
-            rackN: 0,
-            floorN: 0,
-            maxN: 0,
+            lastX: baseX,
+            ackX: baseX,
+            rackN: baseN,
+            floorN: baseN,
+            maxN: baseN,
             events: [],
             results: new Map(),
             turns: new Map(),
             inputs: new Map(),
             keyed: new Set(pre),
           });
+        }
         return;
       }
-      case 'forget':
+      case 'forget': {
+        const prev = this.bindings.get(rec.bid);
+        if (prev) {
+          const cur = this.forgotWatermarks.get(rec.bid);
+          this.forgotWatermarks.set(rec.bid, {
+            lastX: Math.max(cur?.lastX ?? 0, prev.lastX),
+            maxN: Math.max(cur?.maxN ?? 0, prev.maxN),
+          });
+        }
         this.bindings.delete(rec.bid);
         this.preBindKeys.delete(rec.bid);
         return;
+      }
       case 'tab':
         this.panes.set(rec.bid, { bid: rec.bid, cid: rec.cid, step: 'tab' });
         return;

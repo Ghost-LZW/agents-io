@@ -290,4 +290,127 @@ describe('whether a harness process holds the session (session.running)', () => 
     await settled(w, 'watched:cx');
     expect(info(w, 'watched:cx').placement!.modelId).toBe('codex-reported-1');
   });
+
+  it('an exited observed session reports placement.running=false, state=ended, endedAt, and live=false across claude-code, codex, and agy while staying in sessions.past #SI-7', async () => {
+    const kinds = ['claude-code', 'codex', 'agy'] as const;
+    const entries: PlacementObserved[] = kinds.map((kind, i) => ({
+      ref: `d_exit00000${i}`,
+      kind,
+      startedAt: 1,
+      where: { mux: 'herdr' },
+      pane: { mux: 'herdr', server: 'default', id: `w1:p${i + 1}` },
+      nativeId: `native-exit-${kind}`,
+      state: 'idle',
+      bound: true,
+      sessionKey: `watched:exit-${kind}`,
+    }));
+    const triggers = new Map<string, () => void>();
+    const machine: PlacementMachine = { name: 'box-a', self: false, hostname: 'box-a.example', state: 'ready', kinds: [...kinds], defaultCwd: '~', features: ['query'], instances: [], observed: [...entries] };
+    const adapter: HarnessAdapter = {
+      id: '@box-a/observe',
+      probe: async () => ({
+        version: 'observe-1',
+        caps: { steer: 'none', interrupt: false, approvals: false, questions: false, tokenDeltas: false, cancelQueued: false, injectWithoutTurn: false, resume: false, switchModelMidSession: false, switchProfileMidSession: false, switchEffortMidSession: false },
+      }),
+      open: async (args) => {
+        const kind = kinds.find((k) => args.sessionKey.endsWith(k))!;
+        const nativeId = `native-exit-${kind}`;
+        const queue: import('@agents-io/protocol').HarnessEvent[] = [
+          { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId, observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', where: 'herdr' } } },
+        ];
+        let done = false;
+        let wake: (() => void) | undefined;
+        triggers.set(args.sessionKey, () => {
+          queue.push({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: 'the terminal agent exited' } });
+          done = true;
+          wake?.();
+          wake = undefined;
+        });
+        return {
+          nativeId: () => nativeId,
+          startTurn: async () => {},
+          steer: async () => ({ applied: false as const }),
+          interrupt: async () => {},
+          respond: async () => {},
+          close: async () => {
+            done = true;
+            wake?.();
+          },
+          events: {
+            async *[Symbol.asyncIterator]() {
+              for (;;) {
+                const ev = queue.shift();
+                if (ev) {
+                  yield ev;
+                  continue;
+                }
+                if (done) return;
+                await new Promise<void>((r) => (wake = r));
+              }
+            },
+          },
+        };
+      },
+      placeOf: (key): HarnessPlace => {
+        const kind = kinds.find((k) => key.endsWith(k))!;
+        return { machine: 'box-a', machineId: 'm_aaaaaaaaaaaaaaaaaaaa', hostname: 'box-a.example', target: `observe-${kind}`, kind, cwd: '~/src/app' };
+      },
+      availability: { state: () => 'ready', since: () => undefined, on: () => () => undefined, awayNotice: () => 'away' },
+    };
+    const mod: ModuleManifest = {
+      id: 'box-exit',
+      kind: 'feature',
+      setup: (k) => ({
+        start: async () => {
+          k.agents.provide('watched', adapter);
+          for (const kind of kinds) await k.lanes.open(`watched:exit-${kind}`, 'watched', { eager: true });
+        },
+        placement: { machines: () => [machine], adapterFor: () => adapter },
+      }),
+    };
+    const w = await withBox({ module: mod });
+    const c = await w.client();
+    for (const kind of kinds) {
+      const key = `watched:exit-${kind}`;
+      await until(() => info(w, key)?.placement?.observed === true);
+      expect(info(w, key)).toMatchObject({ state: 'idle', live: true, placement: { running: true, observed: true } });
+      expect(info(w, key).endedAt).toBeUndefined();
+    }
+
+    // Trigger process exit for all three harnesses.
+    machine.observed = [];
+    for (const kind of kinds) triggers.get(`watched:exit-${kind}`)!();
+
+    for (const kind of kinds) {
+      const key = `watched:exit-${kind}`;
+      await until(() => info(w, key)?.live === false && info(w, key)?.endedAt !== undefined);
+      const s = info(w, key);
+      expect(errors(SessionInfo, s)).toEqual([]);
+      expect(s.state).toBe('ended');
+      expect(typeof s.endedAt).toBe('number');
+      expect(s.live).toBe(false);
+      expect(s.placement?.running).toBe(false);
+    }
+
+    // All three remain in sessions.past with hosted.state === 'ended'.
+    const past = await c.sessionsPast();
+    for (const kind of kinds) {
+      const key = `watched:exit-${kind}`;
+      const entry = past.sessions.find((x) => x.hosted?.sessionKey === key);
+      expect(entry).toBeDefined();
+      expect(entry!.hosted?.state).toBe('ended');
+      expect(entry!.running).toBe(false);
+    }
+
+    // Restarting on the persisted database preserves endedAt and state=ended (and backfills ended_seq cleanly).
+    await w.stop();
+    const again = await withBox({ module: { ...mod, setup: () => ({ placement: { machines: () => [machine], adapterFor: () => adapter } }) } }, w.dir);
+    for (const kind of kinds) {
+      const s = info(again, `watched:exit-${kind}`);
+      expect(s.state).toBe('ended');
+      expect(typeof s.endedAt).toBe('number');
+      expect(s.placement?.running).toBe(false);
+    }
+    await again.stop();
+  });
 });

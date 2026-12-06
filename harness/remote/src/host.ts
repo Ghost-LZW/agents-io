@@ -691,6 +691,22 @@ export class ExecutorHost {
     const bids = (this.db.prepare('SELECT bid FROM module_executors_sessions WHERE tenant = ? AND machine_id = ?').all(TENANT, machineId) as { bid: string }[]).map((r) => r.bid);
     const routes = bids.map((bid) => this.route(bid)!);
     for (const r of routes) this.readApplied(r);
+    // An observed terminal agent whose session already ended (or was forgotten), whose events the host
+    // has already applied, and whose command results are all settled no longer needs an executor binding:
+    // tell the executor to close and forget it.
+    for (const [bid, b] of [...listed]) {
+      const row = this.sessionByBid(bid);
+      if (!row) continue;
+      const obs = this.observeRow(row.session_key);
+      if (!obs) continue;
+      const r = this.routes.get(bid);
+      const applied = r?.appliedX ?? 0;
+      const hasPendingOutbox = this.rows(bid, ['queued', 'sent', 'accepted']).length > 0;
+      if ((obs.forgotten_at !== null || (obs.ended_at !== null && r?.jid === hello.jid && b.lastX <= applied)) && b.maxN <= this.rackOf(bid) && !hasPendingOutbox) {
+        verdicts[bid] = 'close';
+        listed.delete(bid);
+      }
+    }
     // (1) Wiped or rolled back: another journal, an older `syncN`, or a binding behind the host's cursor.
     const reset =
       routes.some((r) => r.jid !== undefined && r.jid !== hello.jid) ||

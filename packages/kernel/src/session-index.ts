@@ -71,6 +71,8 @@ export interface IndexRow {
   lastAt?: number;
   /** Feature `session.archive`: when it was put away (the `session.archived` event's `ts`); absent when it is not. */
   archivedAt?: number;
+  /** When the session ended (epoch ms of its `notice { code: 'session_ended' }`, cleared on a new `session.bound`); absent while not ended. */
+  endedAt?: number;
   /** Feature `session.rename` (SI-2): the person's title from the latest `session.titled`, and its event seq. */
   renamedTitle?: string;
   renamedSeq?: number;
@@ -126,6 +128,9 @@ const ROUTE_COLUMNS = ['last_route TEXT', 'route_seq INTEGER'] as const;
 /** Columns added for `session.info` (SI-3): first start (`origin_json`), latest start (`start_json`), permission mode, counts, and catch-up seq. */
 const INFO_COLUMNS = ['origin_json TEXT', 'start_json TEXT', 'perm_mode TEXT', 'counts_json TEXT', 'info_seq INTEGER'] as const;
 
+/** Columns added for session end tracking (`ended_at` from `notice { code: 'session_ended' }`, cleared on `session.bound`, and catch-up seq). */
+const ENDED_COLUMNS = ['ended_at INTEGER', 'ended_seq INTEGER'] as const;
+
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
 export interface IndexPosition {
   lastAt: number;
@@ -143,7 +148,7 @@ const KEPT_GROUPS = [['cwd'], ['observe_json', 'observe_native', 'pane_json'], [
 const isObserved = (v: ObserveDeclaration | undefined): boolean => v !== undefined && v.origin !== 'pane';
 
 export class SessionIndex {
-  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed', StatementSync>;
+  private readonly q: Record<'get' | 'touch' | 'ensure' | 'all' | 'dirty' | 'drop' | 'times' | 'page' | 'natives' | 'archived' | 'archivedAt' | 'routed' | 'infoed' | 'ended', StatementSync>;
   private readonly setters = new Map<string, StatementSync>();
 
   constructor(
@@ -164,16 +169,17 @@ export class SessionIndex {
     for (const c of RENAME_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of ROUTE_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     for (const c of INFO_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
+    for (const c of ENDED_COLUMNS) if (!have.has(c.split(' ')[0]!)) this.db.exec(`ALTER TABLE session_index ADD COLUMN ${c}`);
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
-      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, and info are folded: `foldOne` folds them too).
+      // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, and end are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq) VALUES (?1, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -188,6 +194,7 @@ export class SessionIndex {
       archivedAt: this.db.prepare('SELECT archived_at FROM session_index WHERE session_key = ?'),
       routed: this.db.prepare('UPDATE session_index SET route_seq = MAX(COALESCE(route_seq, 0), ?1) WHERE session_key = ?2'),
       infoed: this.db.prepare('UPDATE session_index SET info_seq = MAX(COALESCE(info_seq, 0), ?1) WHERE session_key = ?2'),
+      ended: this.db.prepare('UPDATE session_index SET ended_seq = MAX(COALESCE(ended_seq, 0), ?1) WHERE session_key = ?2'),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -207,7 +214,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -233,6 +240,11 @@ export class SessionIndex {
             const infoTo = row.info_seq ?? 0;
             if (infoTo < row.seq) {
               for (const e of this.src.read(key, infoTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldInfo(e, true);
+            }
+            // Ended state (`ended_seq`): `notice { code: 'session_ended' }` / `session.bound` for older tables.
+            const endedTo = row.ended_seq ?? 0;
+            if (endedTo < row.seq) {
+              for (const e of this.src.read(key, endedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldEnded(e, true);
             }
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             // Backfill `first_line` for observed rows folded before `user_message` items populated it.
@@ -317,6 +329,8 @@ export class SessionIndex {
     const trimmed = retained.length === 0 || retained[0]!.seq > 1;
     // Archived: the old row's when the log it still has says nothing of it (its `session.archived` trimmed away, no input since).
     if (typeof old.archived_at === 'number' && now.archived_at === null && !retained.some((e) => archiveChange(e) !== undefined)) sets.archived_at = old.archived_at;
+    // Ended: the old row's when the log it still has holds neither `session_ended` nor a later `session.bound`.
+    if (typeof old.ended_at === 'number' && now.ended_at === null && !retained.some((e) => e.body.t === 'session.bound' || (e.body.t === 'notice' && e.body.code === 'session_ended'))) sets.ended_at = old.ended_at;
     // Renamed title (SI-2): the old row's when the log it still has holds no `session.titled` (its rename was trimmed away).
     if (typeof old.renamed_title === 'string' && now.renamed_title === null && !retained.some((e) => e.body.t === 'session.titled')) {
       sets.renamed_title = old.renamed_title;
@@ -386,6 +400,7 @@ export class SessionIndex {
     this.foldArchive(e, false);
     this.foldRoute(e, false);
     this.foldInfo(e, false);
+    this.foldEnded(e, false);
     const b = e.body;
     switch (b.t) {
       case 'session.placed':
@@ -592,6 +607,18 @@ export class SessionIndex {
     this.update(key, sets);
   }
 
+  /** Fold session end state: `notice { code: 'session_ended' }` records `ended_at`; a new `session.bound` clears it. */
+  private foldEnded(e: SessionEvent, catchUp: boolean): void {
+    const b = e.body;
+    if (b.t === 'notice' && b.code === 'session_ended') {
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : Date.now();
+      this.update(e.sessionKey, { ended_at: ts });
+    } else if (b.t === 'session.bound') {
+      this.update(e.sessionKey, { ended_at: null });
+    }
+    if (catchUp) this.q.ended.run(e.seq, e.sessionKey);
+  }
+
   /**
    * Sessions newest first (feature `sessions.past`): by when they last changed, then by key, after
    * `before`, at most `limit`. Sessions with no event (prepared, never opened) are not listed.
@@ -640,6 +667,7 @@ export class SessionIndex {
     put('createdAt', typeof r.created_at === 'number' ? r.created_at : undefined);
     put('lastAt', typeof r.last_at === 'number' ? r.last_at : undefined);
     put('archivedAt', typeof r.archived_at === 'number' ? r.archived_at : undefined);
+    put('endedAt', typeof r.ended_at === 'number' ? r.ended_at : undefined);
     put('renamedTitle', s('renamed_title'));
     put('renamedSeq', typeof r.renamed_seq === 'number' ? r.renamed_seq : undefined);
     put('lastRoute', s('last_route'));

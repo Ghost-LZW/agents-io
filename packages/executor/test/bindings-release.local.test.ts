@@ -1,0 +1,429 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  EXEC_LIMITS,
+  execCid,
+  type ExecCmd,
+  type ExecEv,
+  type ExecExecutorFrame,
+  type ExecRes,
+  type HarnessAdapter,
+  type HarnessEvent,
+  type HarnessSession,
+  type RunSpec,
+} from '@agents-io/protocol';
+import { HostRuntime, type LinkPort } from '../src/bindings.js';
+import type { ExecutorConfig, Instance } from '../src/config.js';
+import { Journal } from '../src/journal.js';
+import { HOST_ID, bid, quietLog, run, tmp } from './helpers.js';
+
+/** Minimal in-process harness session whose exit can be triggered synchronously by a test. */
+class ControllableSession implements HarnessSession {
+  readonly events: AsyncIterable<HarnessEvent>;
+  private readonly queue: HarnessEvent[] = [];
+  private waiter: (() => void) | undefined;
+  private done = false;
+
+  constructor(private readonly native?: string) {
+    this.events = this.stream();
+  }
+
+  nativeId(): string | undefined {
+    return this.native;
+  }
+
+  push(ev: HarnessEvent): void {
+    if (this.done) return;
+    this.queue.push(ev);
+    const w = this.waiter;
+    this.waiter = undefined;
+    w?.();
+  }
+
+  exit(): void {
+    if (this.done) return;
+    this.done = true;
+    const w = this.waiter;
+    this.waiter = undefined;
+    w?.();
+  }
+
+  async startTurn(): Promise<void> {}
+  async steer() {
+    return { applied: false as const };
+  }
+  async interrupt(): Promise<void> {}
+  async respond(): Promise<void> {}
+  async close(): Promise<void> {
+    this.exit();
+  }
+
+  private async *stream(): AsyncGenerator<HarnessEvent> {
+    for (;;) {
+      const e = this.queue.shift();
+      if (e) {
+        yield e;
+        continue;
+      }
+      if (this.done) return;
+      await new Promise<void>((r) => (this.waiter = r));
+    }
+  }
+}
+
+class ControllableAdapter implements HarnessAdapter {
+  readonly opened = new Map<string, ControllableSession>();
+  failOpen = false;
+
+  constructor(readonly id: string) {}
+
+  async probe() {
+    return {
+      version: '1.0.0',
+      caps: {
+        steer: 'none' as const,
+        interrupt: false,
+        approvals: false,
+        questions: false,
+        tokenDeltas: false,
+        cancelQueued: false,
+        injectWithoutTurn: false,
+        resume: false,
+        switchModelMidSession: false,
+        switchProfileMidSession: false,
+        switchEffortMidSession: false,
+      },
+    };
+  }
+
+  async open(args: { sessionKey: string; resume?: string }): Promise<HarnessSession> {
+    if (this.failOpen) throw Object.assign(new Error('terminal agent gone'), { code: 'observe_gone' });
+    const s = new ControllableSession(args.resume ?? `nat_${args.sessionKey}`);
+    this.opened.set(args.sessionKey, s);
+    return s;
+  }
+}
+
+function makeInstance(name: string, kind: string, adapter: ControllableAdapter, mode: 'drive' | 'observe'): Instance {
+  return {
+    name,
+    kind,
+    mode,
+    launch: {},
+    run: { harness: name, model: 'test-model', profile: 'default' } as RunSpec,
+    options: {},
+    module: { id: kind, kind: 'harness', setup: () => ({}) } as unknown as Instance['module'],
+    adapter: () => adapter,
+  };
+}
+
+function makeConfig(instances: Instance[], maxBindings: number): ExecutorConfig {
+  const work = tmp('aio-bind-work-');
+  return {
+    path: `${work}/config.json`,
+    hosts: new Map(),
+    instances: new Map(instances.map((i) => [i.name, i])),
+    cwdRoots: [work],
+    defaultCwd: work,
+    maxBindings,
+    maxConcurrentHarnesses: 32,
+    observe: { enabled: true, input: 'none' },
+  };
+}
+
+class MockLink implements LinkPort {
+  readonly frames: ExecExecutorFrame[] = [];
+  closed = false;
+  send(f: ExecExecutorFrame): void {
+    this.frames.push(f);
+  }
+  close(): void {
+    this.closed = true;
+  }
+  res(cid: string): ExecRes | undefined {
+    return this.frames.find((f): f is ExecRes => f.t === 'res' && f.cid === cid);
+  }
+  evs(b: string): ExecEv[] {
+    return this.frames.filter((f): f is ExecEv => f.t === 'ev' && f.bid === b);
+  }
+}
+
+async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const openCmd = (b: string, n: number, harness: string, extra: Record<string, unknown> = {}): ExecCmd => ({
+  t: 'cmd',
+  cid: execCid.open(b, 1, 1),
+  n,
+  op: 'open',
+  bid: b,
+  gen: 1,
+  he: 1,
+  harness,
+  run,
+  ...extra,
+});
+
+async function connect(rt: HostRuntime): Promise<MockLink> {
+  const link = new MockLink();
+  await rt.welcome(link, {
+    t: 'welcome',
+    v: 1,
+    hostId: HOST_ID,
+    hostEpoch: 1,
+    linkEpoch: 1,
+    limits: { maxFrame: EXEC_LIMITS.maxFrame, window: EXEC_LIMITS.window },
+    features: ['respond'],
+  });
+  await rt.resume({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+  return link;
+}
+
+const runtimes: HostRuntime[] = [];
+afterEach(async () => {
+  for (const r of runtimes.reverse()) {
+    await r.stop().catch(() => undefined);
+    r.journal.close();
+  }
+  runtimes.length = 0;
+});
+
+function makeRuntime(opts: { journalDir?: string; maxBindings?: number } = {}) {
+  const obsClaude = new ControllableAdapter('observe-claude');
+  const obsCodex = new ControllableAdapter('observe-codex');
+  const obsAgy = new ControllableAdapter('observe-agy');
+  const drive = new ControllableAdapter('drive-claude');
+  const cfg = makeConfig(
+    [
+      makeInstance('observe-claude', 'claude-code', obsClaude, 'observe'),
+      makeInstance('observe-codex', 'codex', obsCodex, 'observe'),
+      makeInstance('observe-agy', 'agy', obsAgy, 'observe'),
+      makeInstance('drive-claude', 'claude-code', drive, 'drive'),
+    ],
+    opts.maxBindings ?? 2,
+  );
+  const dir = opts.journalDir ?? tmp('aio-bind-journal-');
+  const journal = Journal.open(dir);
+  const logs: string[] = [];
+  const rt = new HostRuntime({ hostId: HOST_ID, journal, config: cfg, log: quietLog(logs) });
+  runtimes.push(rt);
+  return { rt, journal, dir, cfg, obsClaude, obsCodex, obsAgy, drive, logs };
+}
+
+describe('exited bindings release and live-only maxBindings limit', () => {
+  it('releases ended observe bindings on exit after ack across claude-code, codex, and agy while preserving obsCursors #OV-6', async () => {
+    const { rt, obsClaude, obsCodex, obsAgy } = makeRuntime({ maxBindings: 3 });
+    const link = await connect(rt);
+
+    const cases = [
+      { b: bid('a'), harness: 'observe-claude', adapter: obsClaude, nativeId: 'nat-claude-1' },
+      { b: bid('b'), harness: 'observe-codex', adapter: obsCodex, nativeId: 'nat-codex-1' },
+      { b: bid('c'), harness: 'observe-agy', adapter: obsAgy, nativeId: 'nat-agy-1' },
+    ];
+
+    for (const c of cases) {
+      const cmd = openCmd(c.b, 1, c.harness, { resume: c.nativeId });
+      rt.command(cmd);
+      const res = await waitFor(() => link.res(cmd.cid));
+      expect(res.ok).toBe(true);
+      rt.rack({ t: 'rack', r: { [c.b]: 1 } });
+
+      // Emit an event carrying an observe cursor, then exit the terminal agent.
+      const s = c.adapter.opened.get(c.b)!;
+      s.push({
+        ts: Date.now(),
+        level: 'debug',
+        audience: 'internal',
+        durability: 'durable',
+        body: { t: 'session.bound', nativeId: c.nativeId },
+        native: { obs: { nativeId: c.nativeId, fileKey: 'fk1', turnStart: 128, n: 1 } },
+      });
+      s.exit();
+
+      const closedEv = await waitFor(() => link.evs(c.b).find((e) => e.closed));
+      expect(closedEv.closed?.reason).toContain('exited');
+      // Still retained until host acks the closed event so nothing is lost.
+      expect(rt.journal.bindings.has(c.b)).toBe(true);
+      expect(rt.journal.bindings.get(c.b)!.ended).toBe(true);
+
+      // Once host acks, the ended observe binding is forgotten immediately, while its cursor stays.
+      rt.ack({ t: 'ack', a: { [c.b]: closedEv.x } });
+      expect(rt.journal.bindings.has(c.b)).toBe(false);
+      expect(rt.journal.obsCursors.get(`${c.harness}:${c.nativeId}`)).toMatchObject({ nativeId: c.nativeId, turnStart: 128, n: 1 });
+
+      // Re-following the same pinned `bid` later keeps event numbering strictly monotonic above the forgotten `lastX` (never restarts at 1).
+      const reopenCmd: ExecCmd = { t: 'cmd', cid: execCid.open(c.b, 1, 2), n: 2, op: 'open', bid: c.b, gen: 2, he: 1, harness: c.harness, run, resume: c.nativeId };
+      rt.command(reopenCmd);
+      expect((await waitFor(() => link.res(reopenCmd.cid))).ok).toBe(true);
+      const s2 = c.adapter.opened.get(c.b)!;
+      s2.push({ ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.bound', nativeId: c.nativeId } });
+      const nextEv = await waitFor(() => link.evs(c.b).find((e) => e.gen === 2));
+      expect(nextEv.x).toBe(closedEv.x + 1);
+      s2.exit();
+      const closedEv2 = await waitFor(() => link.evs(c.b).find((e) => e.gen === 2 && e.closed));
+      rt.rack({ t: 'rack', r: { [c.b]: 2 } });
+      rt.ack({ t: 'ack', a: { [c.b]: closedEv2.x } });
+      expect(rt.journal.bindings.has(c.b)).toBe(false);
+    }
+  });
+
+  it('counts only live bindings against maxBindings; ended bindings never block new opens, but reviving at the live cap is refused', async () => {
+    const { rt, obsClaude, drive } = makeRuntime({ maxBindings: 2 });
+    const link = await connect(rt);
+
+    // Open two bindings (reaching maxBindings = 2).
+    const b1 = bid('1');
+    const b2 = bid('2');
+    const b3 = bid('3');
+    const b4 = bid('4');
+    const b5 = bid('5');
+
+    const c1 = openCmd(b1, 1, 'observe-claude', { resume: 'nat-1' });
+    const c2 = openCmd(b2, 1, 'drive-claude');
+    rt.command(c1);
+    rt.command(c2);
+    expect((await waitFor(() => link.res(c1.cid))).ok).toBe(true);
+    expect((await waitFor(() => link.res(c2.cid))).ok).toBe(true);
+
+    // While both are live, a third binding is refused limit_reached.
+    const c3Refused = openCmd(b3, 1, 'observe-claude', { resume: 'nat-3' });
+    rt.command(c3Refused);
+    expect(await waitFor(() => link.res(c3Refused.cid))).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
+
+    // Both b1 (observe) and b2 (drive) exit — even BEFORE host acks them, they are ended and stop counting.
+    obsClaude.opened.get(b1)!.exit();
+    drive.opened.get(b2)!.exit();
+    await waitFor(() => link.evs(b1).find((e) => e.closed));
+    await waitFor(() => link.evs(b2).find((e) => e.closed));
+    expect(rt.journal.bindings.get(b1)?.ended).toBe(true);
+    expect(rt.journal.bindings.get(b2)?.ended).toBe(true);
+
+    // Two new live bindings open without limit_reached (even though b1 & b2 are still in journal awaiting ack).
+    const c4 = openCmd(b4, 1, 'observe-claude', { resume: 'nat-4' });
+    const c5 = openCmd(b5, 1, 'drive-claude');
+    rt.command(c4);
+    rt.command(c5);
+    expect((await waitFor(() => link.res(c4.cid))).ok).toBe(true);
+    expect((await waitFor(() => link.res(c5.cid))).ok).toBe(true);
+
+    // Reviving ended b2 while 2 live bindings are already held is refused with limit_reached.
+    const c2Revive: ExecCmd = { t: 'cmd', cid: execCid.open(b2, 1, 2), n: 2, op: 'open', bid: b2, gen: 2, he: 1, harness: 'drive-claude', run };
+    rt.command(c2Revive);
+    expect(await waitFor(() => link.res(c2Revive.cid))).toMatchObject({ ok: false, error: { code: 'limit_reached' } });
+
+    // Explicitly closing a live headless binding (`op: 'close'`) frees its live slot immediately.
+    const close5: ExecCmd = { t: 'cmd', cid: execCid.close(b5, 1, 1), n: 2, op: 'close', bid: b5, gen: 1, he: 1, reason: 'idle' };
+    rt.command(close5);
+    expect((await waitFor(() => link.res(close5.cid))).ok).toBe(true);
+    expect(rt.journal.bindings.get(b5)?.ended).toBe(true);
+
+    // With 1 slot free, two concurrent opens for different bids cannot both succeed: exactly one opens, the other gets limit_reached.
+    const b6 = bid('6');
+    const b7 = bid('7');
+    const c6 = openCmd(b6, 1, 'drive-claude');
+    const c7 = openCmd(b7, 1, 'drive-claude');
+    rt.command(c6);
+    rt.command(c7);
+    const r6 = await waitFor(() => link.res(c6.cid));
+    const r7 = await waitFor(() => link.res(c7.cid));
+    expect([r6.ok, r7.ok].sort()).toEqual([false, true]);
+    expect((r6.ok ? r7 : r6).error?.code).toBe('limit_reached');
+  });
+
+  it('heals already-stuck ended observe bindings at startup (reopenObserved / hello) and closes dead un-ended ones', async () => {
+    const dir = tmp('aio-bind-heal-');
+    // Seed a journal on disk mimicking the stuck 32-binding state: 3 ended+acked observe bindings and 1 un-ended observe binding whose agent is gone.
+    const j0 = Journal.open(dir);
+    for (const [ch, harness] of [
+      ['a', 'observe-claude'],
+      ['b', 'observe-codex'],
+      ['c', 'observe-agy'],
+    ] as const) {
+      const id = bid(ch);
+      j0.append({ k: 'bind', bid: id, esid: `e_${ch.repeat(26)}`, gen: 1, he: 1, harness, open: { harness, run, resume: `nat-${ch}` }, nativeId: `nat-${ch}` });
+      j0.append({ k: 'res', bid: id, cid: execCid.open(id, 1, 1), n: 1, ok: true });
+      j0.append({ k: 'rack', bid: id, n: 1 });
+      j0.append({
+        k: 'ev',
+        bid: id,
+        esid: `e_${ch.repeat(26)}`,
+        gen: 1,
+        x: 1,
+        cls: 'A',
+        e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'the terminal agent exited' } },
+        closed: { reason: 'the terminal agent exited' },
+      });
+      j0.append({ k: 'ack', bid: id, x: 1 });
+    }
+    const deadBid = bid('d');
+    j0.append({ k: 'bind', bid: deadBid, esid: `e_${'d'.repeat(26)}`, gen: 1, he: 1, harness: 'observe-agy', open: { harness: 'observe-agy', run, resume: 'nat-dead' }, nativeId: 'nat-dead' });
+    j0.append({ k: 'res', bid: deadBid, cid: execCid.open(deadBid, 1, 1), n: 1, ok: true });
+    j0.append({ k: 'rack', bid: deadBid, n: 1 });
+    j0.close();
+
+    // Start a fresh HostRuntime on that journal with observe adapters reporting the dead agent gone.
+    const { rt, obsAgy } = makeRuntime({ journalDir: dir, maxBindings: 2 });
+    obsAgy.failOpen = true;
+    expect(rt.journal.bindings.size).toBe(4);
+
+    await rt.reopenObserved();
+    // All 3 ended+acked observe bindings were healed immediately; deadBid could not reopen and is now ended.
+    expect(rt.journal.bindings.has(bid('a'))).toBe(false);
+    expect(rt.journal.bindings.has(bid('b'))).toBe(false);
+    expect(rt.journal.bindings.has(bid('c'))).toBe(false);
+    expect(rt.journal.bindings.get(deadBid)?.ended).toBe(true);
+
+    // Connect and verify hello omits the 3 healed bindings and only replays deadBid's closed event.
+    const link = await connect(rt);
+    const hello = link.frames.find((f) => f.t === 'hello')!;
+    expect(hello.t === 'hello' ? hello.bindings.map((x) => x.bid) : []).toEqual([deadBid]);
+
+    const closedEv = await waitFor(() => link.evs(deadBid).find((e) => e.closed));
+    rt.ack({ t: 'ack', a: { [deadBid]: closedEv.x } });
+    expect(rt.journal.bindings.size).toBe(0);
+  });
+
+  it('never discards unacked offline ended observe bindings, and bounds settled ended non-observe bindings to max(maxBindings * 2, 64)', async () => {
+    const dir = tmp('aio-bind-cap-');
+    const j0 = Journal.open(dir);
+    // 70 settled ended non-observe bindings + 3 unacked offline ended observe bindings.
+    for (let i = 0; i < 70; i++) {
+      const id = `b_${String(i).padStart(26, '0')}`;
+      j0.append({ k: 'bind', bid: id, esid: `e_${String(i).padStart(26, '0')}`, gen: 1, he: 1, harness: 'drive-claude', open: { harness: 'drive-claude', run }, nativeId: `nat-d-${i}` });
+      j0.append({ k: 'res', bid: id, cid: execCid.open(id, 1, 1), n: 1, ok: true });
+      j0.append({ k: 'rack', bid: id, n: 1 });
+      j0.append({ k: 'end', bid: id });
+    }
+    for (let i = 0; i < 3; i++) {
+      const id = `b_obs${String(i).padStart(23, '0')}`;
+      j0.append({ k: 'bind', bid: id, esid: `e_obs${String(i).padStart(23, '0')}`, gen: 1, he: 1, harness: 'observe-claude', open: { harness: 'observe-claude', run, resume: `nat-o-${i}` }, nativeId: `nat-o-${i}` });
+      j0.append({
+        k: 'ev',
+        bid: id,
+        esid: `e_obs${String(i).padStart(23, '0')}`,
+        gen: 1,
+        x: 1,
+        cls: 'A',
+        e: { ts: 1, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: 'exited' } },
+        closed: { reason: 'the terminal agent exited' },
+      });
+    }
+    j0.close();
+
+    const { rt } = makeRuntime({ journalDir: dir, maxBindings: 8 });
+    expect(rt.journal.bindings.size).toBe(73);
+    await rt.hello();
+    // Settled non-observe cap is max(8 * 2, 64) = 64 (6 oldest evicted); all 3 unacked observe bindings are preserved intact.
+    expect(rt.journal.bindings.size).toBe(67);
+    expect(rt.journal.bindings.has(`b_${'0'.repeat(26)}`)).toBe(false);
+    expect(rt.journal.bindings.has(`b_${'69'.padStart(26, '0')}`)).toBe(true);
+    expect(rt.journal.bindings.has(`b_obs${'0'.padStart(23, '0')}`)).toBe(true);
+    expect(rt.journal.bindings.has(`b_obs${'2'.padStart(23, '0')}`)).toBe(true);
+  });
+});

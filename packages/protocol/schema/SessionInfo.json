@@ -583,6 +583,9 @@
     "archivedAt": {
       "type": "number"
     },
+    "endedAt": {
+      "type": "number"
+    },
     "createdAt": {
       "type": "number"
     },

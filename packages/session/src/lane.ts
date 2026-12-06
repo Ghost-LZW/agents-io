@@ -169,6 +169,8 @@ export interface LaneOptions {
   onLoopGuard?: (a: { sessionKey: string; input: InputRecord; trip: LoopGuardTrip }) => void;
   /** An input with a cause was admitted (as an input or as context), e.g. to index it for `explain --chain`. Errors are ignored. */
   onCause?: (a: { sessionKey: string; input: InputRecord }) => void;
+  /** Called once after a live harness session's event stream closes on its own (outside `this.serial`). */
+  onHarnessClosed?: () => void;
   /**
    * When true (isolated/attested lanes), only explicit `openHarness()` may spawn a harness process.
    * If a live harness exits while inputs are queued, `ensureSession` rejects the queued turn instead
@@ -1985,17 +1987,19 @@ export class Lane {
       await s.close('harness stream failed').catch(() => undefined);
     }
     if (this.detached) return; // the turn keeps running natively; the next host adopts it
-    await this.serial(() => this.onHarnessClosed(s, gen));
+    const closed = await this.serial(() => this.onHarnessClosed(s, gen));
+    if (closed) this.o.onHarnessClosed?.();
   }
 
-  private async onHarnessClosed(s: HarnessSession, gen: number): Promise<void> {
-    if (this.session !== s || gen !== this.generation) return;
+  private async onHarnessClosed(s: HarnessSession, gen: number): Promise<boolean> {
+    if (this.session !== s || gen !== this.generation) return false;
     this.session = undefined;
     const t = this.turn;
     if (t && !t.starting) {
       // The harness died mid-turn: outcome unknown, never auto-retried.
       await this.finishTurn(t, { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'harness_closed', retryable: false } }, undefined, gen);
     }
+    return true;
   }
 
   /**
