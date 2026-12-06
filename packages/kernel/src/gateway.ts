@@ -7312,7 +7312,7 @@ ${a.summary}` }],
     const titled = this.titleOf(sessionKey, row);
     // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
     const observed = bound?.observe.origin === 'pane' ? undefined : bound;
-    const state = row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
+    const state = placement.observed && row?.endedAt !== undefined && placement.running !== true ? 'ended' : s.state;
     return {
       sessionKey,
       harness: s.harness,
@@ -8642,7 +8642,7 @@ ${a.summary}` }],
     const cwd = p?.cwd ?? row.cwd;
     const kind = p?.harness?.kind ?? row.kind;
     const snap = this.hub.snapshot(key);
-    const state = row.endedAt !== undefined && p?.running !== true ? 'ended' : snap.state;
+    const state = p?.observed === true && row.endedAt !== undefined && p.running !== true ? 'ended' : snap.state;
     return {
       hosted: { sessionKey: key, ...(agent !== undefined ? { agent } : {}), state },
       machine: p?.machine ?? row.machine ?? LOCAL_MACHINE,
