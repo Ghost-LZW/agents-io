@@ -301,8 +301,13 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
           return;
         }
         if (text.includes('fail')) {
-          t.emit({ t: 'text.snapshot', text: 'Partial log before crash.', final: true }, { audience: 'answer' });
-          throw new Error('simulated build error');
+          t.emit({ t: 'text.snapshot', text: 'Partial log before crash. token=sk-live-secret-1234567890abcdef', final: true }, { audience: 'answer' });
+          throw new Error('simulated build error with Bearer super-secret-token-value');
+        }
+        if (text.includes('emoji')) {
+          await new Promise((r) => setTimeout(r, 110));
+          t.emit({ t: 'text.snapshot', text: '🚀'.repeat(700), final: true }, { audience: 'answer' });
+          return;
         }
         t.emit({ t: 'text.snapshot', text: 'quick reply', final: true }, { audience: 'answer' });
       },
@@ -330,17 +335,36 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
       target: 's:long',
     });
 
-    // Failed turn: writes `code: "turn.failed"` notice immediately even if < thresholdMs.
+    // Failed turn: writes safe summary without raw error.message and redacts secret-looking words in preview.
     await c.command({ type: 'input', sessionKey: 's:fail', input: { content: [{ type: 'text', text: 'fail now' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:fail', 0).some((e) => e.body.t === 'turn.completed'));
     const afterFail = await c.noticesRead({ all: true });
     const failNotice = afterFail.notices.find((n) => n.child === 's:fail');
     expect(failNotice?.wait).toBeNull();
     expect(failNotice?.block).toMatchObject({ event: 'notice', code: 'turn.failed', target: 's:fail' });
-    expect((failNotice?.block as { text: string }).text).toContain('Partial log before crash.');
+    const failText = (failNotice?.block as { text: string }).text;
+    expect(failText).toContain('Partial log before crash.');
+    expect(failText).not.toContain('super-secret-token-value');
+    expect(failText).not.toContain('sk-live-secret-1234567890abcdef');
 
-    // Active owner Wait on the session suppresses duplicate `turn-notice:` row.
-    await c.waitAdd({ child: { sessionKey: 's:waited' }, until: 'turn', events: ['turn'] });
+    // Long emoji answer: tail truncation stays <= 1000 UTF-16 code units and emits zero lone surrogates.
+    await c.command({ type: 'input', sessionKey: 's:emoji', input: { content: [{ type: 'text', text: 'emoji work' }] }, mode: 'queue' });
+    await until(() => w.gw.hub.log.read('s:emoji', 0).some((e) => e.body.t === 'turn.completed'));
+    const emojiNotice = (await c.noticesRead({ all: true })).notices.find((n) => n.child === 's:emoji');
+    const emojiText = (emojiNotice?.block as { text: string } | undefined)?.text ?? '';
+    expect(emojiText.startsWith('…')).toBe(true);
+    expect(emojiText.length).toBeLessThanOrEqual(1000);
+    expect(/[\ud800-\udfff]/.test(emojiText.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ''))).toBe(false);
+
+    // Wait targeting a DIFFERENT inputId does NOT suppress a notice for this turn.
+    await c.waitAdd({ child: { sessionKey: 's:other-wait' }, until: { inputId: 'unrelated-input-id' }, events: ['turn'] });
+    await c.command({ type: 'input', sessionKey: 's:other-wait', input: { content: [{ type: 'text', text: 'long unrelated' }] }, mode: 'queue' });
+    await until(() => w.gw.hub.log.read('s:other-wait', 0).some((e) => e.body.t === 'turn.completed'));
+    const otherWaitNotices = (await c.noticesRead({ all: true })).notices.filter((n) => n.child === 's:other-wait');
+    expect(otherWaitNotices.some((n) => n.eventId.startsWith('turn-notice:'))).toBe(true);
+
+    // Active owner Wait covering this turn (even without 'turn' in events on a one-shot until: "turn") suppresses duplicate `turn-notice:` row.
+    await c.waitAdd({ child: { sessionKey: 's:waited' }, until: 'turn', events: ['needs_you'] });
     await c.command({ type: 'input', sessionKey: 's:waited', input: { content: [{ type: 'text', text: 'long waited' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:waited', 0).some((e) => e.body.t === 'turn.completed'));
     await new Promise((r) => setTimeout(r, 50));

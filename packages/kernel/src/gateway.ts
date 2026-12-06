@@ -11,6 +11,7 @@ import {
   filterLaunchFlags,
   formatAddress,
   parseModelContextWindow,
+  redactLine,
   routeKey,
   sanitizeDiffFileAnswer,
   sanitizeFsFindAnswer,
@@ -858,7 +859,11 @@ export class Gateway {
   private readonly log: LogFn;
   private stopped = false;
   /** Feature `feed.turns`: start timestamp (ms) of live turns seen since daemon startup (`sessionKey\0turnId -> ts`). */
-  private readonly liveTurnStarts = new Map<string, number>();
+  /** Live active turns observed in this daemon process (`sessionKey` -> turn tracking for feature `feed.turns`). */
+  private readonly liveTurns = new Map<
+    string,
+    { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; lastAnswer?: string }
+  >();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -1307,24 +1312,49 @@ export class Gateway {
       const b = e.body;
       if (b.t === 'notice' && b.code === 'session_ended') {
         this.listen.markTargetDead(e.sessionKey);
+        this.liveTurns.delete(e.sessionKey);
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
-      if (b.t === 'turn.started' || b.t === 'turn.adopted') {
-        if (e.ts >= this.startedAt - 5_000 && this.isOurSession(e.sessionKey)) {
-          this.liveTurnStarts.set(`${e.sessionKey}\0${b.turnId}`, e.ts);
-          if (this.liveTurnStarts.size > 2048) {
-            const oldest = this.liveTurnStarts.keys().next().value;
-            if (oldest !== undefined) this.liveTurnStarts.delete(oldest);
-          }
+      if (b.t === 'turn.started') {
+        if (this.turnNoticeThresholdMs() > 0 && e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
+          this.liveTurns.set(e.sessionKey, {
+            turnId: b.turnId,
+            startedAt: e.ts,
+            wallAt: Date.now(),
+            inputIds: [...b.inputIds],
+          });
+        } else {
+          this.liveTurns.delete(e.sessionKey);
+        }
+      } else if (b.t === 'input.consumed') {
+        const live = this.liveTurns.get(e.sessionKey);
+        if (live && live.turnId === b.turnId) {
+          live.inputIds.push(...b.inputIds);
+        }
+      } else if (b.t === 'text.snapshot') {
+        const live = this.liveTurns.get(e.sessionKey);
+        if (
+          live &&
+          live.turnId === e.turnId &&
+          e.visibility === 'participants' &&
+          e.audience === 'answer' &&
+          b.final &&
+          typeof b.text === 'string' &&
+          b.text.trim()
+        ) {
+          live.lastAnswer = b.text.trim();
         }
       }
       if (b.t === 'turn.completed') {
         this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done', e.ts);
-        const key = `${e.sessionKey}\0${b.turnId}`;
-        const startedAt = this.liveTurnStarts.get(key);
-        this.liveTurnStarts.delete(key);
-        this.maybeWriteTurnFeedNotice(e, b, startedAt);
+        const live = this.liveTurns.get(e.sessionKey);
+        if (live && live.turnId === b.turnId) {
+          this.liveTurns.delete(e.sessionKey);
+          this.maybeWriteTurnFeedNotice(e, b, live);
+        } else {
+          this.liveTurns.delete(e.sessionKey);
+        }
       }
     });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
@@ -7321,43 +7351,132 @@ ${a.summary}` }],
     return undefined;
   }
 
-  /**
-   * Feature `feed.turns` (docs/HOSTS.md §4.40): write a wait-free owner feed notice (WN-9) for a
-   * live non-subagent turn that failed or ran at least `waits.turnNoticeAfterMs` (default 30 s)
-   * when no active owner or upstream-session wait already covers the session.
-   */
-  private maybeWriteTurnFeedNotice(e: SessionEvent, b: BodyOf<'turn.completed'>, startedAt: number | undefined): void {
-    if (this.stopped || startedAt === undefined) return;
-    const thresholdMs = this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 30_000;
-    if (thresholdMs <= 0) return;
-    if (b.status === 'interrupted') return;
-    if (!this.isOurSession(e.sessionKey) || e.sessionKey.startsWith('run:') || e.sessionKey.startsWith('subagent:')) return;
-    if (this.dispatches.list({ of: e.sessionKey, active: true, limit: 1 }).some((d) => d.kind === 'subagent')) return;
-    const owners = new Set(this.ownerPrincipals());
-    if (owners.size === 0) return;
-    const activeWaits = this.waits.dispatcher.registry.list({ child: e.sessionKey, state: 'active' });
-    for (const w of activeWaits) {
-      // Upstream agent session already waits on this child, or an owner wait already writes a turn/finished row.
-      if ('session' in w.waiter) return;
-      if (owners.has(w.waiter.person) && (w.events.includes('turn') || w.events.includes('finished'))) return;
-    }
-    const failed = b.status === 'failed';
-    const elapsedMs = Math.max(0, e.ts - startedAt);
-    if (!failed && elapsedMs < thresholdMs) return;
+  private turnNoticeThresholdMs(): number {
+    return this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 30_000;
+  }
 
-    const head = this.hub.log.head(e.sessionKey);
-    const from = Math.max(0, head - 200);
-    let lastText = '';
-    for (const ev of this.hub.log.read(e.sessionKey, from, head)) {
-      if (ev.visibility !== 'participants' || ev.turnId !== b.turnId) continue;
-      if (ev.body.t === 'text.snapshot' && typeof ev.body.text === 'string' && ev.body.text.trim()) {
-        lastText = ev.body.text.trim();
+  /** True when `sessionKey` is a durable subagent child or matches an observed subagent child on a machine. */
+  private isSubagentSession(sessionKey: string): boolean {
+    if (sessionKey.startsWith('run:') || sessionKey.startsWith('subagent:')) return true;
+    if (this.dispatches.subagentParents().has(sessionKey)) return true;
+    const row = this.index.get(sessionKey);
+    const placement = this.placement(sessionKey);
+    const ids = new Set<string>([sessionKey]);
+    const addNative = (v: string | undefined) => {
+      if (!v) return;
+      ids.add(v);
+      const slash = v.indexOf('/');
+      if (slash >= 0 && slash + 1 < v.length) ids.add(v.slice(slash + 1));
+    };
+    addNative(placement?.nativeId);
+    addNative(row?.observeNative);
+    for (const v of Object.values(row?.natives ?? {})) addNative(v);
+    for (const m of this.machines()) {
+      for (const obs of m.observed ?? []) {
+        for (const child of obs.children ?? []) {
+          if (ids.has(child.id)) return true;
+        }
       }
     }
-    if (lastText.length > 1000) lastText = `…${lastText.slice(-999)}`;
-    const errLine = b.error ? [b.error.code, b.error.message].filter(Boolean).join(': ').trim() : '';
-    const parts = [errLine, lastText].filter(Boolean);
-    const text = (parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.')).slice(0, 2000);
+    return false;
+  }
+
+  /** Replace lone UTF-16 surrogates with U+FFFD (target-agnostic equivalent of String.prototype.toWellFormed). */
+  private static toWellFormedUtf16(raw: string): string {
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+      const cu = raw.charCodeAt(i);
+      if (cu >= 0xd800 && cu <= 0xdbff) {
+        const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += raw[i]! + raw[i + 1]!;
+          i += 1;
+        } else {
+          out += '\uFFFD';
+        }
+      } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+        out += '\uFFFD';
+      } else {
+        out += raw[i]!;
+      }
+    }
+    return out;
+  }
+
+  /** Surrogate-safe UTF-16 tail truncation (reserving 1 code unit for the leading ellipsis). */
+  private static truncateTailUtf16(raw: string, maxUnits: number): string {
+    const s = Gateway.toWellFormedUtf16(raw);
+    if (s.length <= maxUnits) return s;
+    let start = s.length - (maxUnits - 1);
+    if (start < s.length) {
+      const cu = s.charCodeAt(start);
+      if (cu >= 0xdc00 && cu <= 0xdfff) start += 1;
+    }
+    return `…${s.slice(start)}`;
+  }
+
+  /** Surrogate-safe UTF-16 head truncation (reserving 1 code unit for the trailing ellipsis). */
+  private static truncateHeadUtf16(raw: string, maxUnits: number): string {
+    const s = Gateway.toWellFormedUtf16(raw);
+    if (s.length <= maxUnits) return s;
+    let end = maxUnits - 1;
+    if (end > 0) {
+      const cu = s.charCodeAt(end - 1);
+      if (cu >= 0xd800 && cu <= 0xdbff) end -= 1;
+    }
+    return `${s.slice(0, end)}…`;
+  }
+
+  /**
+   * Feature `feed.turns` (docs/HOSTS.md §4.40): write a wait-free owner feed notice (WN-9) for a
+   * live non-subagent turn (`turn.started` observed in this process) that completed with `failed`
+   * or `completed` after at least `waits.turnNoticeAfterMs` (default 30 s), when no active owner
+   * or upstream-session wait will already deliver that turn.
+   */
+  private maybeWriteTurnFeedNotice(
+    e: SessionEvent,
+    b: BodyOf<'turn.completed'>,
+    live: { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; lastAnswer?: string },
+  ): void {
+    if (this.stopped) return;
+    if (e.visibility !== 'participants') return;
+    const thresholdMs = this.turnNoticeThresholdMs();
+    if (thresholdMs <= 0) return;
+    if (b.status !== 'completed' && b.status !== 'failed') return;
+    if (!this.isOurSession(e.sessionKey) || this.isSubagentSession(e.sessionKey)) return;
+    const owners = new Set(this.ownerPrincipals());
+    if (owners.size === 0) return;
+
+    // Match WaitDispatcher coverage and delivery rules: suppress only when an active wait will deliver THIS turn.
+    const activeWaits = this.waits.dispatcher.registry.list({ child: e.sessionKey, state: 'active' });
+    for (const w of activeWaits) {
+      if (w.cursor >= e.seq) continue;
+      const inputId = typeof w.until === 'object' ? w.until.inputId : undefined;
+      const covers =
+        w.until === 'end' ||
+        w.until === 'turn' ||
+        (inputId !== undefined && live.inputIds.includes(inputId));
+      if (!covers) continue;
+      const willDeliver = w.until !== 'end' || w.events.includes('turn');
+      if (!willDeliver) continue;
+      if ('session' in w.waiter || owners.has(w.waiter.person)) return;
+    }
+
+    const failed = b.status === 'failed';
+    if (!failed) {
+      const eventElapsed = Math.max(0, e.ts - live.startedAt);
+      const wallElapsed = Math.max(0, Date.now() - live.wallAt);
+      if (eventElapsed < thresholdMs || wallElapsed < thresholdMs) return;
+    }
+
+    const safeAnswer = live.lastAnswer
+      ? Gateway.truncateTailUtf16(redactLine(live.lastAnswer).trim(), 1000)
+      : '';
+    // Map failure codes to a fixed safe summary; never copy raw error.message into the feed.
+    const errCode = b.error?.code && /^[a-z0-9._-]{1,64}$/i.test(b.error.code) ? b.error.code : undefined;
+    const failSummary = failed ? (errCode ? `Turn failed (${errCode}).` : 'Turn failed.') : '';
+    const parts = [failSummary, safeAnswer].filter(Boolean);
+    const text = Gateway.truncateHeadUtf16(parts.join('\n\n') || (failed ? 'Turn failed.' : 'Turn completed.'), 2000);
     this.waits.addOwnerNotice(
       `turn-notice:${e.sessionKey}:${b.turnId}`,
       {
