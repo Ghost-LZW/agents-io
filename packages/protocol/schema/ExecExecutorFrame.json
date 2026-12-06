@@ -498,6 +498,22 @@
                   },
                   "terminal": {
                     "type": "string"
+                  },
+                  "workspaceId": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "workspaceLabel": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "tabId": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "tabLabel": {
+                    "maxLength": 128,
+                    "type": "string"
                   }
                 }
               },
@@ -2563,6 +2579,15 @@
                         },
                         "pane": {
                           "type": "string"
+                        },
+                        "workspaceId": {
+                          "type": "string"
+                        },
+                        "workspaceLabel": {
+                          "type": "string"
+                        },
+                        "label": {
+                          "type": "string"
                         }
                       }
                     },
@@ -4260,6 +4285,22 @@
                     "type": "string"
                   },
                   "terminal": {
+                    "type": "string"
+                  },
+                  "workspaceId": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "workspaceLabel": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "tabId": {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  "tabLabel": {
+                    "maxLength": 128,
                     "type": "string"
                   }
                 }

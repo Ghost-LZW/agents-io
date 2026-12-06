@@ -313,7 +313,17 @@ export const Body = Type.Union([
     client: Type.Optional(Type.String()),
     hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal')]),
     adopted: Type.Optional(Type.Boolean()),
-    tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String(), pane: Type.Optional(Type.String()) })),
+    tab: Type.Optional(
+      Type.Object({
+        mux: Type.Literal('herdr'),
+        server: Type.String(),
+        id: Type.String(),
+        pane: Type.Optional(Type.String()),
+        workspaceId: Type.Optional(Type.String()),
+        workspaceLabel: Type.Optional(Type.String()),
+        label: Type.Optional(Type.String()),
+      }),
+    ),
     cwd: Type.Optional(Type.String()),
     modelName: Type.Optional(Type.String()),
     model: Type.Optional(Type.String()),

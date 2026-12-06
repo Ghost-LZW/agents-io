@@ -563,8 +563,8 @@ export interface HarnessSessionStarted {
   client?: string;
   /** When the harness's own session began (epoch ms). */
   startedAt?: number;
-  /** Herdr tab opened by agents-io for a pane-hosted session. */
-  tab?: { server: string; id: string; pane?: string };
+  /** Herdr tab opened by agents-io for a pane-hosted session (with optional workspace/tab labels). */
+  tab?: { server: string; id: string; pane?: string; workspaceId?: string; workspaceLabel?: string; label?: string };
   /** Allowlisted flag names agents-io passed (never resolver args, paths, or values). */
   flags?: string[];
   /** Permission mode at start (e.g. Claude `permissionMode`, Codex `approvalPolicy`). */

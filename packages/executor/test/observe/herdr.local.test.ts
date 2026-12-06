@@ -26,6 +26,8 @@ interface FakeState {
   agents: Record<string, unknown[]>;
   panes: Record<string, unknown[]>;
   shells: Record<string, number>;
+  workspaces?: Record<string, unknown[]>;
+  tabs?: Record<string, unknown[]>;
 }
 
 /** A fake `herdr`: `session list --json`, `[--session <s>] agent list | pane list | pane process-info --pane <id>`. */
@@ -52,6 +54,8 @@ if (cmd === 'session list') process.stdout.write(JSON.stringify({ sessions: s.se
 else if (cmd === 'agent list') out({ type: 'agent_list', agents: s.agents[server] || [] });
 else if (cmd === 'pane list') out({ type: 'pane_list', panes: s.panes[server] || [] });
 else if (cmd === 'pane process-info') out({ type: 'pane_process_info', process_info: { pane_id: a[3], shell_pid: s.shells[server + ' ' + a[3]], foreground_process_group_id: 1, foreground_processes: [{ pid: 9, name: 'vim', argv0: 'vim', argv: ['vim', 'secret.txt'], cmdline: 'vim secret.txt', cwd: '/x' }] } });
+else if (cmd === 'workspace list') { if (s.workspaces) out({ type: 'workspace_list', workspaces: s.workspaces[server] || [] }); else process.exit(2); }
+else if (cmd === 'tab list') { if (s.tabs) out({ type: 'tab_list', tabs: s.tabs[server] || [] }); else process.exit(2); }
 else process.exit(2);
 `,
   );
@@ -125,7 +129,7 @@ describe('herdr, read directly (observe-only §3.2 step 2a, 1c)', () => {
       expect(argv).not.toContain('--machine');
       expect(argv).not.toContain('--remote');
       const sub = argv[0] === '--session' ? argv.slice(2) : argv;
-      expect(['session list', 'agent list', 'pane list', 'pane process-info']).toContain(sub.slice(0, 2).join(' '));
+      expect(['session list', 'agent list', 'pane list', 'pane process-info', 'workspace list', 'tab list']).toContain(sub.slice(0, 2).join(' '));
     }
     // A second scan with the same revision asks no process-info again.
     const before = m.h.calls().filter((a) => a.includes('process-info')).length;
@@ -245,6 +249,44 @@ describe('a blocked period across an executor restart (observe-only §6)', () =>
     expect(resolved!.body).toMatchObject({ requestId, decision: null });
     expect(evs3.all.filter((x) => x.body.t === 'request.opened')).toEqual([]);
     await s3.close('test');
+  });
+
+  it('enriches herdr panes with workspace and tab labels via local workspace list / tab list without leaking conversation titles or using forwarding flags #OV-8 #OV-9 #SI-1', async () => {
+    const m = machine(
+      {
+        servers: [{ name: 'default', default: true }],
+        agents: { default: [agent('w1:p1', { status: 'working' })] },
+        panes: {},
+        shells: { 'default w1:p1': 101 },
+        workspaces: { default: [{ workspace_id: 'w1', label: '  Backend\u0007\nServices  ', number: 1 }] },
+        tabs: { default: [{ tab_id: 't1', workspace_id: 'w1', label: 'API\u202e Server', number: 1 }] },
+      },
+      [{ shell: 101, claude: 4001 }],
+      { 4001: A },
+    );
+    const d = new Discovery(m.opts);
+    const [l] = await d.scan();
+    expect(l!.entry.where).toEqual({
+      mux: 'herdr',
+      server: 'default',
+      pane: 'w1:p1',
+      workspaceId: 'w1',
+      workspaceLabel: 'Backend Services',
+      tabId: 't1',
+      tabLabel: 'API Server',
+    });
+    // Conversation-derived title / terminal_title* stay excluded (OV-8).
+    expect(JSON.stringify(l!.entry)).not.toContain('a title from the conversation');
+    // Only local herdr calls, never --machine / --remote (OV-9).
+    for (const argv of m.h.calls()) {
+      expect(argv).not.toContain('--machine');
+      expect(argv).not.toContain('--remote');
+    }
+    // Cached resolveTabPlace answers pane-hosted tab place without another subprocess call.
+    const callsBefore = m.h.calls().length;
+    const place = await d.resolveTabPlace('default', 't1');
+    expect(place).toEqual({ id: 't1', workspaceId: 'w1', workspaceLabel: 'Backend Services', label: 'API Server' });
+    expect(m.h.calls().length).toBe(callsBefore);
   });
 });
 

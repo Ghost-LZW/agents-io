@@ -202,6 +202,11 @@ export interface Where {
   server?: string;
   pane?: string;
   terminal?: string;
+  /** Multiplexer workspace & tab metadata from local `herdr` (OV-8: never screen content or `terminal_title*`). */
+  workspaceId?: string;
+  workspaceLabel?: string;
+  tabId?: string;
+  tabLabel?: string;
 }
 
 /** Walk up at most 30 parents: an agents-io ancestor, the first multiplexer, the first terminal. */
@@ -698,7 +703,18 @@ export class Discovery {
         p.unlisted = 'its working directory is outside cwdRoots';
       }
       procs.push(p);
-      const where: Where = pane ? { mux: 'herdr', server: pane.server, pane: pane.pane, ...(anc.where.terminal ? { terminal: anc.where.terminal } : {}) } : anc.where;
+      const where: Where = pane
+        ? {
+            mux: 'herdr',
+            server: pane.server,
+            pane: pane.pane,
+            ...(anc.where.terminal ? { terminal: anc.where.terminal } : {}),
+            ...(pane.workspaceId ? { workspaceId: pane.workspaceId } : {}),
+            ...(pane.workspaceLabel ? { workspaceLabel: pane.workspaceLabel } : {}),
+            ...(pane.tabId ? { tabId: pane.tabId } : {}),
+            ...(pane.tabLabel ? { tabLabel: pane.tabLabel } : {}),
+          }
+        : anc.where;
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
       meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
@@ -755,6 +771,15 @@ export class Discovery {
     this.outside = outside;
     this.last = { at: now, list };
     return list;
+  }
+
+  /** Resolve current tab id, workspace & tab labels for a pane-hosted herdr tab via the local `HerdrClient` (OV-9). */
+  resolveTabPlace(
+    serverName: string,
+    tabId?: string,
+    paneId?: string,
+  ): Promise<{ id?: string; workspaceId?: string; workspaceLabel?: string; label?: string } | undefined> {
+    return this.herdr ? this.herdr.resolveTabPlace(serverName, tabId, paneId) : Promise.resolve(undefined);
   }
 
   /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */

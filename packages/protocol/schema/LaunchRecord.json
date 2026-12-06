@@ -115,6 +115,7 @@
     "tab": {
       "anyOf": [
         {
+          "additionalProperties": true,
           "type": "object",
           "required": [
             "mux",
@@ -133,6 +134,15 @@
               "type": "string"
             },
             "pane": {
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            },
+            "workspaceLabel": {
+              "type": "string"
+            },
+            "label": {
               "type": "string"
             }
           }

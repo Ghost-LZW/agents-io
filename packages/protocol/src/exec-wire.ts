@@ -382,7 +382,16 @@ export type ObservedState = (typeof OBSERVED_STATES)[number];
  * `iTerm2`, …). A display joins its own live terminal of that pane to the session by `(server, pane)`.
  */
 export const ExecObservedWhere = Type.Object(
-  { mux: Type.String(), server: Type.Optional(Type.String()), pane: Type.Optional(Type.String()), terminal: Type.Optional(Type.String()) },
+  {
+    mux: Type.String(),
+    server: Type.Optional(Type.String()),
+    pane: Type.Optional(Type.String()),
+    terminal: Type.Optional(Type.String()),
+    workspaceId: Type.Optional(Type.String({ maxLength: 128 })),
+    workspaceLabel: Type.Optional(Type.String({ maxLength: 128 })),
+    tabId: Type.Optional(Type.String({ maxLength: 128 })),
+    tabLabel: Type.Optional(Type.String({ maxLength: 128 })),
+  },
   { additionalProperties: true },
 );
 export type ExecObservedWhere = Static<typeof ExecObservedWhere>;
@@ -831,11 +840,14 @@ export const ExecStarted = Type.Object(
 );
 export type ExecStarted = Static<typeof ExecStarted>;
 
-/** Feature `pane.tab` (SI-3): the herdr tab agents-io opened for a pane-hosted session. */
+/** Feature `pane.tab` (SI-3): the herdr tab agents-io opened for a pane-hosted session, with optional workspace/tab labels. */
 export const ExecTab = Type.Object({
   server: Type.String({ minLength: 1, maxLength: 128 }),
   id: Type.String({ minLength: 1, maxLength: 128 }),
   pane: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  workspaceId: Type.Optional(Type.String({ maxLength: 128 })),
+  workspaceLabel: Type.Optional(Type.String({ maxLength: 128 })),
+  label: Type.Optional(Type.String({ maxLength: 128 })),
 });
 export type ExecTab = Static<typeof ExecTab>;
 

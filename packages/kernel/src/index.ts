@@ -20,7 +20,7 @@ export * from './records.js';
 export * from './token.js';
 // What a session can do (feature `session.caps`), and the words the CLI and chat use for it.
 export { capsColumn, capsLine, deriveSessionCaps, type SessionCapsSources } from './session-caps.js';
-export { LOCAL_MACHINE, paneText, placementColumn, shortenHome, whereLine } from './placement.js';
+export { LOCAL_MACHINE, paneText, placementColumn, shortenHome, tabPlaceText, whereLine } from './placement.js';
 export { createdSessionKey, modelLines } from './session-create.js';
 export { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, pastPartialLine, pastState, pastWhen } from './sessions-past.js';
 export { SessionIndex, type IndexRow, type IndexSources } from './session-index.js';

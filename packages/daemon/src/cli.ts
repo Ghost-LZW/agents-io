@@ -24,6 +24,7 @@ import {
   pastState,
   pastWhen,
   placementColumn,
+  tabPlaceText,
   consoleUrlPath,
   harnessModuleCommands,
   readConfigFile,
@@ -1319,8 +1320,22 @@ export function formatInfoLines(r: SessionInfoAnswer): string[] {
   lines.push(head);
   const running = r.running === true ? 'running' : r.running === false ? 'not running' : 'unknown';
   lines.push(`machine    ${r.machine} · ${l.hosting}${l.adopted === true ? ' (adopted)' : ''} · ${running}`);
+  const liveTab = r.placement?.tab;
+  const fmtTab = (t: NonNullable<SessionInfoAnswer['placement']>['tab']) => {
+    if (!t) return '';
+    const place = tabPlaceText(t);
+    return `herdr ${t.server} ${t.id}${t.pane ? ` (${t.pane})` : ''}${place ? ` · ${place}` : ''}`;
+  };
+  if (liveTab) {
+    lines.push(`tab        ${fmtTab(liveTab)}`);
+  }
   if (l.tab !== 'none' && l.tab !== 'unknown') {
-    lines.push(`tab        herdr ${l.tab.server} ${l.tab.id}${l.tab.pane ? ` (${l.tab.pane})` : ''}`);
+    const startFmt = fmtTab(l.tab);
+    if (!liveTab) {
+      lines.push(`${r.running === false ? 'start tab ' : 'tab       '} ${startFmt}`);
+    } else if (startFmt !== fmtTab(liveTab)) {
+      lines.push(`start tab  ${startFmt}`);
+    }
   }
   lines.push(`cwd        ${l.cwd}${r.gitBranch !== 'unknown' ? ` · branch ${r.gitBranch}` : ''}`);
   lines.push(

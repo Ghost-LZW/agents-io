@@ -762,13 +762,35 @@ function observedEntry(e: ObservedView): PlacementObserved {
   const w = e.where;
   const pane = w.mux !== 'none' && w.pane ? { mux: w.mux, ...(w.server ? { server: w.server } : {}), id: w.pane } : undefined;
   const modelId = (e as { modelId?: unknown }).modelId;
+  const tab =
+    w.mux === 'herdr' && typeof w.tabId === 'string' && w.tabId
+      ? {
+          mux: 'herdr' as const,
+          server: w.server ?? 'default',
+          id: w.tabId,
+          ...(w.pane !== undefined ? { pane: w.pane } : {}),
+          ...(typeof w.workspaceId === 'string' && w.workspaceId ? { workspaceId: w.workspaceId } : {}),
+          ...(typeof w.workspaceLabel === 'string' && w.workspaceLabel ? { workspaceLabel: w.workspaceLabel } : {}),
+          ...(typeof w.tabLabel === 'string' && w.tabLabel ? { label: w.tabLabel } : {}),
+        }
+      : undefined;
   return {
     ref: e.ref,
     kind: e.kind,
     ...(e.cwd !== undefined ? { cwd: e.cwd } : {}),
     startedAt: e.startedAt,
-    where: { mux: w.mux, ...(w.server !== undefined ? { server: w.server } : {}), ...(w.pane !== undefined ? { pane: w.pane } : {}), ...(w.terminal !== undefined ? { terminal: w.terminal } : {}) },
+    where: {
+      mux: w.mux,
+      ...(w.server !== undefined ? { server: w.server } : {}),
+      ...(w.pane !== undefined ? { pane: w.pane } : {}),
+      ...(w.terminal !== undefined ? { terminal: w.terminal } : {}),
+      ...(typeof w.workspaceId === 'string' && w.workspaceId ? { workspaceId: w.workspaceId } : {}),
+      ...(typeof w.workspaceLabel === 'string' && w.workspaceLabel ? { workspaceLabel: w.workspaceLabel } : {}),
+      ...(typeof w.tabId === 'string' && w.tabId ? { tabId: w.tabId } : {}),
+      ...(typeof w.tabLabel === 'string' && w.tabLabel ? { tabLabel: w.tabLabel } : {}),
+    },
     ...(pane ? { pane } : {}),
+    ...(tab ? { tab } : {}),
     hosting: 'terminal',
     chat: chatAvailabilityOf(e),
     ...(e.bound && e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
