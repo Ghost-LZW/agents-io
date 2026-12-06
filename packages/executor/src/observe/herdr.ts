@@ -46,6 +46,11 @@ export interface HerdrPane {
   /** herdr's progress counters (a seq that moves is progress). */
   stateSeq?: number;
   completionSeq?: number;
+  /** Multiplexer workspace & tab metadata (from `pane`/`agent`/`workspace`/`tab list`; OV-8: never screen content or `terminal_title*`). */
+  workspaceId?: string;
+  workspaceLabel?: string;
+  tabId?: string;
+  tabLabel?: string;
 }
 
 export interface HerdrServer {
@@ -73,6 +78,22 @@ type Json = Record<string, unknown>;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const CTRL_BIDI = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Clean a multiplexer workspace or tab label (single line, stripped of control/bidi chars, max 128 chars). */
+export function cleanMuxLabel(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const s = v.replace(/[\r\n\t]+/g, ' ').replace(CTRL_BIDI, '').replace(/\s+/g, ' ').trim();
+  if (!s) return undefined;
+  return s.length > 128 ? s.slice(0, 128) : s;
+}
+
+/** Validate a multiplexer workspace or tab id (non-empty, no control/bidi chars, ≤128 chars to fit wire bounds). */
+function cleanMuxId(v: unknown): string | undefined {
+  const s = str(v);
+  if (!s || s.length > 128 || CTRL_BIDI.test(s)) return undefined;
+  return s;
+}
 
 function parse(text: string | undefined): unknown {
   if (text === undefined) return undefined;
@@ -119,6 +140,8 @@ function paneOf(server: string, v: unknown): HerdrPane | undefined {
     ...(session ? { session } : {}),
     ...(num(o.state_change_seq) !== undefined ? { stateSeq: num(o.state_change_seq) } : {}),
     ...(num(o.completion_seq) !== undefined ? { completionSeq: num(o.completion_seq) } : {}),
+    ...(cleanMuxId(o.workspace_id) ? { workspaceId: cleanMuxId(o.workspace_id) } : {}),
+    ...(cleanMuxId(o.tab_id) ? { tabId: cleanMuxId(o.tab_id) } : {}),
   };
 }
 
@@ -150,11 +173,12 @@ export class HerdrClient {
   private readonly exec: HerdrExec;
   private readonly timeoutMs: number;
   private readonly budgetMs: number;
-  /** The running scan's deadline (calls past it are not made), and the scan itself (one at a time). */
-  private deadline = Infinity;
+  /** The running scan (one at a time). */
   private scanning: Promise<HerdrScan> | undefined;
   /** `server\0pane` → the revision and shell pid last read: process-info is asked again only when the revision moved. */
   private readonly shells = new Map<string, { revision: number | undefined; shellPid: number | undefined }>();
+  /** Last workspace/tab label snapshot per server (bounded cache for `resolveTabPlace`). */
+  private readonly places = new Map<string, { at: number; workspaces: Map<string, string>; tabs: Map<string, { workspaceId?: string; label?: string }>; paneTab: Map<string, string> }>();
   /** Every argv this client ran (the #OV-9 test reads it). */
   readonly calls: string[][] = [];
 
@@ -165,19 +189,19 @@ export class HerdrClient {
     this.budgetMs = o.budgetMs ?? 2000;
   }
 
-  private async run(server: HerdrServer | undefined, args: string[]): Promise<string | undefined> {
+  private async run(server: HerdrServer | undefined, args: string[], deadline = Infinity): Promise<string | undefined> {
     const argv = [...(server && !server.isDefault ? ['--session', server.name] : []), ...args];
     // OV-9: only this machine's herdr, never forwarded to another machine's.
     if (argv.some((a) => FORWARDING.has(a))) throw new Error('herdr: --machine and --remote are never used');
-    const left = this.deadline - Date.now();
-    if (left <= 0) return undefined; // the scan's time is up: this call "did not answer"
+    const left = deadline - Date.now();
+    if (left <= 0) return undefined; // the operation's time is up: this call "did not answer"
     this.calls.push(argv);
     return this.exec(this.path, argv, Math.min(this.timeoutMs, left));
   }
 
   /** The running servers (`session list --json`); `undefined` when herdr did not answer. */
-  async servers(): Promise<HerdrServer[] | undefined> {
-    const r = resultOf(await this.run(undefined, ['session', 'list', '--json']));
+  async servers(deadline = Infinity): Promise<HerdrServer[] | undefined> {
+    const r = resultOf(await this.run(undefined, ['session', 'list', '--json'], deadline));
     if (!r || !Array.isArray(r.sessions)) return undefined;
     const out: HerdrServer[] = [];
     for (const s of r.sessions as Json[]) {
@@ -189,25 +213,92 @@ export class HerdrClient {
   }
 
   /** The agents a server sees (`agent list`); `undefined` when it did not answer. */
-  async agents(server: HerdrServer): Promise<HerdrPane[] | undefined> {
-    const r = resultOf(await this.run(server, ['agent', 'list']));
+  async agents(server: HerdrServer, deadline = Infinity): Promise<HerdrPane[] | undefined> {
+    const r = resultOf(await this.run(server, ['agent', 'list'], deadline));
     if (!r || !Array.isArray(r.agents)) return undefined;
     return (r.agents as unknown[]).map((a) => paneOf(server.name, a)).filter((p): p is HerdrPane => !!p);
   }
 
   /** Every pane of a server (`pane list`), for agents herdr has not detected. */
-  async panes(server: HerdrServer): Promise<HerdrPane[] | undefined> {
-    const r = resultOf(await this.run(server, ['pane', 'list']));
+  async panes(server: HerdrServer, deadline = Infinity): Promise<HerdrPane[] | undefined> {
+    const r = resultOf(await this.run(server, ['pane', 'list'], deadline));
     if (!r || !Array.isArray(r.panes)) return undefined;
     return (r.panes as unknown[]).map((p) => paneOf(server.name, p)).filter((p): p is HerdrPane => !!p);
   }
 
+  /** Workspaces of a server (`workspace list`): id → cleaned label (OV-8 metadata only; undefined if unsupported/failed). */
+  async workspaces(server: HerdrServer, deadline = Infinity): Promise<Map<string, string> | undefined> {
+    const r = resultOf(await this.run(server, ['workspace', 'list'], deadline));
+    if (!r || !Array.isArray(r.workspaces)) return undefined;
+    const out = new Map<string, string>();
+    for (const w of r.workspaces as Json[]) {
+      const id = cleanMuxId(w?.workspace_id);
+      const label = cleanMuxLabel(w?.label);
+      if (id && label) out.set(id, label);
+    }
+    return out;
+  }
+
+  /** Tabs of a server (`tab list`): id → { workspaceId?, label? } (OV-8 metadata only; undefined if unsupported/failed). */
+  async tabs(server: HerdrServer, deadline = Infinity): Promise<Map<string, { workspaceId?: string; label?: string }> | undefined> {
+    const r = resultOf(await this.run(server, ['tab', 'list'], deadline));
+    if (!r || !Array.isArray(r.tabs)) return undefined;
+    const out = new Map<string, { workspaceId?: string; label?: string }>();
+    for (const t of r.tabs as Json[]) {
+      const id = cleanMuxId(t?.tab_id);
+      if (!id) continue;
+      const workspaceId = cleanMuxId(t?.workspace_id);
+      const label = cleanMuxLabel(t?.label);
+      out.set(id, { ...(workspaceId ? { workspaceId } : {}), ...(label ? { label } : {}) });
+    }
+    return out;
+  }
+
+  /**
+   * Look up current tab id, workspace & tab labels for a pane-hosted tab (OV-9 local-only): uses
+   * the cached scan snapshot when fresh (< 5 s), else runs bounded local calls under its own
+   * deadline without touching any running scan's budget. Resolves by `paneId` first (handles moved
+   * panes), falling back to `tabId`.
+   */
+  async resolveTabPlace(
+    serverName: string,
+    tabId?: string,
+    paneId?: string,
+  ): Promise<{ id?: string; workspaceId?: string; workspaceLabel?: string; label?: string } | undefined> {
+    const cached = this.places.get(serverName);
+    const format = (ws: Map<string, string>, ts: Map<string, { workspaceId?: string; label?: string }>, paneTab: Map<string, string>) => {
+      const effectiveTabId = (paneId ? paneTab.get(paneId) : undefined) ?? tabId;
+      if (!effectiveTabId) return undefined;
+      const t = ts.get(effectiveTabId);
+      if (!t) return effectiveTabId !== tabId ? { id: effectiveTabId } : undefined;
+      const wsLabel = t.workspaceId ? ws.get(t.workspaceId) : undefined;
+      return {
+        id: effectiveTabId,
+        ...(t.workspaceId ? { workspaceId: t.workspaceId } : {}),
+        ...(wsLabel ? { workspaceLabel: wsLabel } : {}),
+        ...(t.label ? { label: t.label } : {}),
+      };
+    };
+    if (cached && Date.now() - cached.at < 5_000) return format(cached.workspaces, cached.tabs, cached.paneTab);
+    if (this.scanning) return cached ? format(cached.workspaces, cached.tabs, cached.paneTab) : undefined;
+    const deadline = Date.now() + Math.min(500, this.timeoutMs);
+    const srv: HerdrServer = { name: serverName, isDefault: serverName === 'default' };
+    const [ws, ts, ps] = await Promise.all([this.workspaces(srv, deadline), this.tabs(srv, deadline), paneId ? this.panes(srv, deadline) : Promise.resolve(undefined)]);
+    if (!ws && !ts && !ps) return undefined;
+    const wsMap = ws ?? new Map<string, string>();
+    const tabMap = ts ?? new Map<string, { workspaceId?: string; label?: string }>();
+    const paneTab = new Map<string, string>();
+    for (const p of ps ?? []) if (p.tabId) paneTab.set(p.pane, p.tabId);
+    this.places.set(serverName, { at: Date.now(), workspaces: wsMap, tabs: tabMap, paneTab });
+    return format(wsMap, tabMap, paneTab);
+  }
+
   /** The pane's shell pid (`pane process-info --pane <id>`), cached by the pane's revision. */
-  async shellPid(server: HerdrServer, p: HerdrPane): Promise<number | undefined> {
+  async shellPid(server: HerdrServer, p: HerdrPane, deadline = Infinity): Promise<number | undefined> {
     const key = `${server.name}\0${p.pane}`;
     const cached = this.shells.get(key);
     if (cached && p.revision !== undefined && cached.revision === p.revision) return cached.shellPid;
-    const r = resultOf(await this.run(server, ['pane', 'process-info', '--pane', p.pane]));
+    const r = resultOf(await this.run(server, ['pane', 'process-info', '--pane', p.pane], deadline));
     const info = r?.process_info && typeof r.process_info === 'object' ? (r.process_info as Json) : r;
     const shellPid = num(info?.shell_pid);
     // A call that did not answer is not cached: the next scan asks again.
@@ -230,23 +321,26 @@ export class HerdrClient {
       return await p;
     } finally {
       this.scanning = undefined;
-      this.deadline = Infinity;
     }
   }
 
   private async scanOnce(pids: readonly number[], ancestors: (pid: number) => readonly number[]): Promise<HerdrScan> {
-    this.deadline = Date.now() + this.budgetMs;
+    const deadline = Date.now() + this.budgetMs;
     const byPid = new Map<number, HerdrMatch>();
-    const servers = await this.servers();
+    const servers = await this.servers(deadline);
     if (!servers) return { answered: false, byPid };
     const chains = new Map(pids.map((pid) => [pid, ancestors(pid)]));
     const seen = new Set<string>();
+    const paneTabsByServer = new Map<string, Map<string, string>>();
     for (const [key] of this.shells) if (!servers.some((s) => key.startsWith(`${s.name}\0`))) this.shells.delete(key);
     const assign = async (server: HerdrServer, panes: readonly HerdrPane[], detected: boolean) => {
+      let pt = paneTabsByServer.get(server.name);
+      if (!pt) paneTabsByServer.set(server.name, (pt = new Map()));
       for (const p of panes) {
+        if (p.tabId) pt.set(p.pane, p.tabId);
         if (seen.has(`${server.name}\0${p.pane}`)) continue;
         if (![...chains.keys()].some((pid) => !byPid.has(pid))) return;
-        const shell = await this.shellPid(server, p);
+        const shell = await this.shellPid(server, p, deadline);
         if (shell === undefined) continue;
         seen.add(`${server.name}\0${p.pane}`);
         for (const [pid, chain] of chains) {
@@ -257,13 +351,41 @@ export class HerdrClient {
       }
     };
     for (const s of servers) {
-      const agents = await this.agents(s);
+      const agents = await this.agents(s, deadline);
       if (agents) await assign(s, agents, true);
     }
     for (const s of servers) {
       if (![...chains.keys()].some((pid) => !byPid.has(pid))) break;
-      const panes = await this.panes(s);
+      const panes = await this.panes(s, deadline);
       if (panes) await assign(s, panes, false);
+    }
+    // Enrich matched panes with workspace & tab labels (one workspace list + tab list per matched server, within budgetMs; OV-8/OV-9).
+    if (byPid.size > 0) {
+      const matchedServers = new Set([...byPid.values()].map((m) => m.server));
+      for (const s of servers) {
+        if (!matchedServers.has(s.name)) continue;
+        const ws = await this.workspaces(s, deadline);
+        const ts = await this.tabs(s, deadline);
+        if (!ws && !ts) continue;
+        const wsMap = ws ?? new Map<string, string>();
+        const tabMap = ts ?? new Map<string, { workspaceId?: string; label?: string }>();
+        this.places.set(s.name, { at: Date.now(), workspaces: wsMap, tabs: tabMap, paneTab: paneTabsByServer.get(s.name) ?? new Map() });
+        for (const [pid, m] of byPid) {
+          if (m.server !== s.name) continue;
+          const tabInfo = m.tabId ? tabMap.get(m.tabId) : undefined;
+          const workspaceId = m.workspaceId ?? tabInfo?.workspaceId;
+          const workspaceLabel = workspaceId ? wsMap.get(workspaceId) : undefined;
+          const tabLabel = tabInfo?.label;
+          if (workspaceId || workspaceLabel || tabLabel) {
+            byPid.set(pid, {
+              ...m,
+              ...(workspaceId ? { workspaceId } : {}),
+              ...(workspaceLabel ? { workspaceLabel } : {}),
+              ...(tabLabel ? { tabLabel } : {}),
+            });
+          }
+        }
+      }
     }
     return { answered: true, byPid };
   }

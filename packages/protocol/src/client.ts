@@ -631,6 +631,25 @@ export const SessionAdoptArgs = Type.Object(
 export type SessionAdoptArgs = Static<typeof SessionAdoptArgs>;
 
 /**
+ * Multiplexer tab place (`Placement.tab`, `PlacementObserved.tab`, `LaunchRecord.tab`, SI-1/OV-8):
+ * identifies the herdr tab (and optional workspace/tab labels from local `herdr workspace list` /
+ * `herdr tab list`, never pane screen content or `terminal_title*`).
+ */
+export const PlacementTab = Type.Object(
+  {
+    mux: Type.Literal('herdr'),
+    server: Type.String(),
+    id: Type.String(),
+    pane: Type.Optional(Type.String()),
+    workspaceId: Type.Optional(Type.String()),
+    workspaceLabel: Type.Optional(Type.String()),
+    label: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type PlacementTab = Static<typeof PlacementTab>;
+
+/**
  * Where a session runs, on which harness and model (feature `session.placement`, INVARIANTS PL-1;
  * docs/HOSTS.md §4.19): one object for a driven local session, a session on another machine
  * (`remote`) and an observed terminal agent. Derived by the daemon from what it knows; a field it
@@ -679,12 +698,11 @@ export const Placement = Type.Object(
      */
     running: Type.Optional(Type.Boolean()),
     /**
-     * Feature `sessions.where`: the herdr tab agents-io opened for a pane-hosted session, only while
-     * `running` (herdr may give its ids to another tab after). Sent by the machine's executor
-     * (`ExecOpenValue.tab`, a later increment): absent from an older executor, and from one that has
-     * not sent it yet.
+     * Feature `sessions.where`: the herdr tab holding a pane-hosted or observed herdr session, only
+     * while `running` (herdr may give its ids to another tab after), with optional workspace and tab
+     * labels (`workspaceId`, `workspaceLabel`, `label`) from local `herdr workspace list` / `tab list`.
      */
-    tab: Type.Optional(Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String() }, { additionalProperties: true })),
+    tab: Type.Optional(PlacementTab),
     /** `kind`: the harness kind (`claude-code`, `codex`, …); `instance`: the host's instance (or module agent) it runs on; `target`: the executor's instance on that machine; `version` (feature `sessions.where`): what the harness said it is when it was last probed, absent while nothing probed it. */
     harness: Type.Optional(Type.Object({ kind: Type.Optional(Type.String()), instance: Type.String(), target: Type.Optional(Type.String()), version: Type.Optional(Type.String()) })),
     /** The model chosen for the session (a model id, or a preset's name); absent: the agent's own. */
@@ -739,6 +757,8 @@ export const PlacementObserved = Type.Object(
     startedAt: Type.Number(),
     where: Type.Record(Type.String(), Type.Unknown()),
     pane: Type.Optional(ObservePane),
+    /** Herdr tab and workspace/tab labels for a hand-opened herdr session (OV-8 metadata only). */
+    tab: Type.Optional(PlacementTab),
     /** Hand-opened terminal agent: always `terminal` (observe-only §15.5). */
     hosting: Type.Optional(Type.Literal('terminal')),
     /** Whether a chat view is available (`adopted` / `adoptable` / `not_readable` and why). */
@@ -846,6 +866,8 @@ export const SessionCreateAnswer = Type.Object({
     Type.Object({
       state: Type.Union([Type.Literal('started'), Type.Literal('waiting'), Type.Literal('pending'), Type.Literal('failed')]),
       pane: Type.Optional(ObservePane),
+    /** Herdr tab and workspace/tab labels for a hand-opened herdr session (OV-8 metadata only). */
+    tab: Type.Optional(PlacementTab),
       error: Type.Optional(Type.Object({ code: Type.String(), message: Type.String(), detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())) })),
     }),
   ),
@@ -1111,11 +1133,7 @@ export const LaunchRecord = Type.Object(
     }),
     hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), UnknownValue]),
     adopted: Type.Union([Type.Boolean(), UnknownValue]),
-    tab: Type.Union([
-      Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String(), pane: Type.Optional(Type.String()) }),
-      Type.Literal('none'),
-      UnknownValue,
-    ]),
+    tab: Type.Union([PlacementTab, Type.Literal('none'), UnknownValue]),
     model: Type.Optional(Type.String()),
     modelSource: Type.Optional(Type.String()),
     profile: Type.Optional(Type.String()),

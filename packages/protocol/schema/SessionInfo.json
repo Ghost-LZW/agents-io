@@ -452,6 +452,18 @@
             },
             "id": {
               "type": "string"
+            },
+            "pane": {
+              "type": "string"
+            },
+            "workspaceId": {
+              "type": "string"
+            },
+            "workspaceLabel": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
             }
           }
         },

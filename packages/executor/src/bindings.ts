@@ -50,6 +50,7 @@ import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody }
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
+import { cleanMuxLabel } from './observe/herdr.js';
 import type { Observer } from './observe/observer.js';
 import type { InputRes, InputState } from './observe/input.js';
 import { INPUT_OPTION, isObsCursor, OBSERVE_CURSOR_OPTION, type InputOption } from './observe/session.js';
@@ -1535,7 +1536,23 @@ export class HostRuntime {
       const p = paneLive ? this.journal.panes.get(b.bid) : undefined;
       // A pane binding says so (step 1c: it is followed, its terminal UI up): its pane as its last `session.bound` declared it, else as journaled.
       const at = paneLive ? (this.panePlaced.get(b.bid) ?? (p?.pane ? { ...(p.server ? { server: p.server } : {}), id: p.pane } : undefined)) : undefined;
-      const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), paneStart: { state: 'started' as const } } : {};
+      const tabRec = paneLive && p ? this.journal.tabs.get(tabKey(b.bid, p.cid)) : undefined;
+      const tabSrv = at?.server ?? p?.server ?? 'default';
+      const tabPlace = paneLive && (p?.tab || at?.id) ? await this.observer?.discovery.resolveTabPlace(tabSrv, p?.tab, at?.id ?? p?.pane).catch(() => undefined) : undefined;
+      const resolvedTabId = tabPlace?.id ?? p?.tab;
+      const resolvedTabLabel = tabPlace?.label ?? cleanMuxLabel(tabRec?.label);
+      const tabVal =
+        paneLive && resolvedTabId
+          ? {
+              server: tabSrv,
+              id: resolvedTabId,
+              ...(at?.id ?? p?.pane ? { pane: at?.id ?? p?.pane } : {}),
+              ...(tabPlace?.workspaceId ? { workspaceId: tabPlace.workspaceId } : {}),
+              ...(tabPlace?.workspaceLabel ? { workspaceLabel: tabPlace.workspaceLabel } : {}),
+              ...(resolvedTabLabel ? { label: resolvedTabLabel } : {}),
+            }
+          : undefined;
+      const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
       return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
     }
     if (!b && this.journal.bindings.size >= this.cfg.maxBindings) return fail(execError('limit_reached', `this machine serves at most ${this.cfg.maxBindings} bindings per host`));
@@ -1623,6 +1640,12 @@ export class HostRuntime {
       if (!r.ok) return fail(r.error);
       const nb = this.journal.bindings.get(c.bid)!;
       const p = this.journal.panes.get(c.bid);
+      const tabRec = p ? this.journal.tabs.get(tabKey(c.bid, p.cid)) : undefined;
+      const curServer = r.pane?.server ?? p?.server ?? 'default';
+      const curPane = r.pane?.pane ?? p?.pane;
+      const tabPlace = r.how !== 'again' && (p?.tab || curPane) ? await this.observer?.discovery.resolveTabPlace(curServer, p?.tab, curPane).catch(() => undefined) : undefined;
+      const resolvedTabId = tabPlace?.id ?? p?.tab;
+      const tabLabel = tabPlace?.label ?? cleanMuxLabel(tabRec?.label);
       return this.result(nb, c, {
         ok: true,
         value: {
@@ -1631,7 +1654,18 @@ export class HostRuntime {
           ...(nb.nativeId !== undefined ? { nativeId: nb.nativeId } : {}),
           hosting: 'pane',
           ...(r.pane ? { pane: { mux: 'herdr', server: r.pane.server, id: r.pane.pane } } : {}),
-          ...(r.how !== 'again' && p?.tab ? { tab: { server: p.server ?? 'default', id: p.tab, ...(p.pane ? { pane: p.pane } : {}) } } : {}),
+          ...(r.how !== 'again' && resolvedTabId
+            ? {
+                tab: {
+                  server: curServer,
+                  id: resolvedTabId,
+                  ...(curPane ? { pane: curPane } : {}),
+                  ...(tabPlace?.workspaceId ? { workspaceId: tabPlace.workspaceId } : {}),
+                  ...(tabPlace?.workspaceLabel ? { workspaceLabel: tabPlace.workspaceLabel } : {}),
+                  ...(tabLabel ? { label: tabLabel } : {}),
+                },
+              }
+            : {}),
           cwd: shortenHome(args.cwd),
           paneStart: { state: r.how === 'again' ? 'pending' : 'started' },
         },
@@ -1670,6 +1704,9 @@ export class HostRuntime {
     this.opened(nb);
     this.launchOutcome(nb, lm.outcome);
     const p = this.journal.panes.get(c.bid);
+    const tabRec = p ? this.journal.tabs.get(tabKey(c.bid, p.cid)) : undefined;
+    const tabPlace = p?.tab ? await this.observer?.discovery.resolveTabPlace(p.server ?? 'default', p.tab, p.pane).catch(() => undefined) : undefined;
+    const tabLabel = tabPlace?.label ?? cleanMuxLabel(tabRec?.label);
     const state = !launched ? 'pending' : (opt.started ?? 'started');
     return this.result(nb, c, {
       ok: true,
@@ -1679,7 +1716,18 @@ export class HostRuntime {
         ...(opened.nativeId !== undefined ? { nativeId: opened.nativeId } : {}),
         hosting: 'pane',
         ...(p?.pane ? { pane: { mux: 'herdr', ...(p.server ? { server: p.server } : {}), id: p.pane } } : {}),
-        ...(p?.tab ? { tab: { server: p.server ?? 'default', id: p.tab, ...(p.pane ? { pane: p.pane } : {}) } } : {}),
+        ...(p?.tab
+          ? {
+              tab: {
+                server: p.server ?? 'default',
+                id: p.tab,
+                ...(p.pane ? { pane: p.pane } : {}),
+                ...(tabPlace?.workspaceId ? { workspaceId: tabPlace.workspaceId } : {}),
+                ...(tabPlace?.workspaceLabel ? { workspaceLabel: tabPlace.workspaceLabel } : {}),
+                ...(tabLabel ? { label: tabLabel } : {}),
+              },
+            }
+          : {}),
         ...(opened.started ? { started: opened.started } : {}),
         cwd: shortenHome(args.cwd),
         paneStart: { state },

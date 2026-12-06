@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Placement } from '@agents-io/protocol';
-import { placementColumn, shortenHome, whereLine } from '../src/placement.js';
+import { placementColumn, shortenHome, tabPlaceText, whereLine } from '../src/placement.js';
 
 /*
  * How placement is said (feature `session.placement`, INVARIANTS PL-1): the home shortened to `~`,
@@ -44,5 +44,41 @@ describe('placement as people read it', () => {
     expect(whereLine({ machine: 'box-a', self: false, state: 'away', cwd: '~/x', harness: { instance: 'observe', kind: 'claude-code' }, modelId: 'model-x', pane: { mux: 'herdr', id: 'w1:p1' }, observed: true })).toBe(
       'Where: box-a ~/x · claude-code (observe) · running model-x · pane herdr w1:p1 · away',
     );
+  });
+
+  it('multiplexer workspace and tab labels render as "workspace › tab" in placementColumn and whereLine when present #SI-1 #OV-8', () => {
+    expect(tabPlaceText({ mux: 'herdr', server: 'default', id: 't1', workspaceLabel: 'Core', label: 'API' })).toBe('Core › API');
+    expect(tabPlaceText({ mux: 'herdr', server: 'default', id: 't1', workspaceLabel: 'Core' })).toBe('Core');
+    expect(tabPlaceText({ mux: 'herdr', server: 'default', id: 't1', label: 'API' })).toBe('API');
+    expect(tabPlaceText({ mux: 'herdr', server: 'default', id: 't1' })).toBeUndefined();
+
+    const obs: Placement = {
+      machine: 'box-a',
+      self: false,
+      cwd: '~/src/app',
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p1' },
+      tab: { mux: 'herdr', server: 'default', id: 't1', pane: 'w1:p1', workspaceId: 'w1', workspaceLabel: 'Core', label: 'API' },
+      harness: { kind: 'claude-code', instance: 'observe' },
+      hosting: 'terminal',
+      running: true,
+      observed: true,
+    };
+    expect(placementColumn(obs)).toBe('box-a:~/src/app claude-code (observed, herdr w1:p1, Core › API)');
+    expect(whereLine(obs)).toBe('Where: box-a ~/src/app · claude-code (observe) · pane herdr w1:p1 (Core › API)');
+
+    const hostedPane: Placement = {
+      machine: 'box-a',
+      self: false,
+      cwd: '~/src/app',
+      pane: { mux: 'herdr', server: 'default', id: 'w1:p3' },
+      tab: { mux: 'herdr', server: 'default', id: 't3', pane: 'w1:p3', workspaceId: 'w1', workspaceLabel: 'Release', label: 'Tests' },
+      harness: { kind: 'claude-code', instance: '@box-a/cc', target: 'cc' },
+      model: 'fast',
+      hosting: 'pane',
+      running: true,
+      observed: false,
+    };
+    expect(placementColumn(hostedPane)).toBe('box-a:~/src/app claude-code fast · pane herdr w1:p3 (Release › Tests)');
+    expect(whereLine(hostedPane)).toBe('Where: box-a ~/src/app · claude-code (cc) · in herdr w1:p3 (Release › Tests) (started by agents-io)');
   });
 });

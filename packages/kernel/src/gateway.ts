@@ -6346,7 +6346,18 @@ ${a.summary}` }],
     const client = started?.client ?? obsMatch?.client;
     const hosting: 'headless' | 'pane' | 'terminal' = observed ? 'terminal' : placement?.hosting === 'pane' || place?.pane !== undefined ? 'pane' : 'headless';
     const adopted = observed;
-    const tab = started?.tab ? { mux: 'herdr' as const, server: started.tab.server, id: started.tab.id, ...(started.tab.pane ? { pane: started.tab.pane } : {}) } : undefined;
+    const srcTab = started?.tab ?? obsMatch?.tab;
+    const tab = srcTab
+      ? {
+          mux: 'herdr' as const,
+          server: srcTab.server,
+          id: srcTab.id,
+          ...(srcTab.pane ? { pane: srcTab.pane } : {}),
+          ...(srcTab.workspaceId ? { workspaceId: srcTab.workspaceId } : {}),
+          ...(srcTab.workspaceLabel ? { workspaceLabel: srcTab.workspaceLabel } : {}),
+          ...(srcTab.label ? { label: srcTab.label } : {}),
+        }
+      : undefined;
     const cwd = placement?.cwd ?? (row?.cwd ? shortenHome(row.cwd) : undefined);
 
     let model: string | undefined;
@@ -6524,7 +6535,7 @@ ${a.summary}` }],
     const obsList = m?.observed;
     const obsHit = obsList?.find((o) => o.kind === q.kind && o.nativeId === q.nativeId);
     const running = obsHit ? true : obsList !== undefined ? false : undefined;
-    const launchRecord = buildNativeLaunchRecord(machine, meta, obsHit !== undefined);
+    const launchRecord = buildNativeLaunchRecord(machine, meta, obsHit !== undefined, obsHit?.tab);
     const value: SessionInfoAnswer = {
       nativeId: meta.nativeId,
       machine,
@@ -7448,10 +7459,22 @@ ${a.summary}` }],
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
     const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
     const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative });
-    const tabShown =
-      hosting === 'pane' && running === true && row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)
-        ? { mux: 'herdr' as const, server: row.start.tab.server, id: row.start.tab.id }
-        : undefined;
+    let tabShown: Placement['tab'];
+    if (running === true) {
+      if (observed) {
+        const obsEntry = this.machines()
+          .find((x) => x.name === machine)
+          ?.observed?.find((e) => e.sessionKey === sessionKey || (row?.observeNative !== undefined && e.nativeId === row.observeNative));
+        // Live observation is authoritative (including when it has no tab: never resurrect a stale recorded tab).
+        if (obsEntry) {
+          if (obsEntry.tab) tabShown = { ...obsEntry.tab };
+        } else if (row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
+          tabShown = { ...row.start.tab };
+        }
+      } else if (hosting === 'pane' && row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)) {
+        tabShown = { ...row.start.tab };
+      }
+    }
     return {
       machine,
       self,
@@ -9604,8 +9627,9 @@ function buildHostedLaunchRecord(args: {
   const adopted: boolean | 'unknown' = o?.adopted !== undefined ? o.adopted : hosting !== 'unknown' ? observed : 'unknown';
   basis.adopted = adopted !== 'unknown' ? 'recorded' : 'unknown';
 
-  const tab: LaunchRecord['tab'] = hosting !== 'pane' ? 'none' : o?.tab ? o.tab : 'unknown';
-  basis.tab = hosting !== 'pane' ? 'recorded' : o?.tab ? 'recorded' : notYetOrUnknown;
+  const liveTab = o?.tab ?? (observed && placement?.tab ? placement.tab : undefined);
+  const tab: LaunchRecord['tab'] = liveTab ? liveTab : hosting !== 'pane' ? 'none' : 'unknown';
+  basis.tab = liveTab ? 'recorded' : hosting !== 'pane' ? 'recorded' : notYetOrUnknown;
 
   let modelId = o?.model;
   let modelBasis: InfoBasis | undefined = o?.modelFrom ?? (o?.model ? 'recorded' : undefined);
@@ -9689,7 +9713,7 @@ function buildHostedLaunchRecord(args: {
 }
 
 /** Build a `LaunchRecord` for a never-hosted native session from `NativePast` (PL-10, OV-8). */
-function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean): LaunchRecord {
+function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean, liveTab?: Placement['tab']): LaunchRecord {
   const { hosting, basis: hostingBasis } = inferNativeHosting(live, n.kind, n.client);
   const cwd = n.cwd ? shortenHome(n.cwd) : 'unknown';
   const basis: Record<string, InfoBasis> = {
@@ -9702,7 +9726,7 @@ function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean):
     'harness.client': n.client ? 'transcript' : 'unknown',
     hosting: hostingBasis,
     adopted: 'recorded',
-    tab: 'recorded',
+    tab: liveTab ? 'recorded' : 'recorded',
     modelId: n.model ? 'transcript' : 'unknown',
     effort: n.effort ? 'transcript' : 'unknown',
     mode: 'unknown',
@@ -9726,7 +9750,7 @@ function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean):
     },
     hosting,
     adopted: false,
-    tab: 'none',
+    tab: liveTab ? { ...liveTab } : 'none',
     modelId: n.model ?? 'unknown',
     effort: n.effort ?? 'unknown',
     mode: 'unknown',
@@ -9763,9 +9787,13 @@ function formatStartedLine(row: IndexRow, placement: Placement | undefined): str
   parts.push(`${kind} ${ver}`);
   parts.push(`model ${o.model ?? 'unknown'}`);
   parts.push(`effort ${o.effort ?? 'unknown'}${o.effort && o.effortFrom ? ` (${o.effortFrom})` : ''}`);
-  if (o.hosting === 'pane') parts.push(o.tab ? `in a tab (herdr ${o.tab.server}, ${o.tab.id})` : 'in a tab');
-  else if (o.hosting === 'terminal') parts.push('in a terminal');
-  else parts.push('headless');
+  if (o.hosting === 'pane') {
+    const place = o.tab ? [o.tab.workspaceLabel, o.tab.label].filter(Boolean).join(' › ') : '';
+    parts.push(o.tab ? `in a tab (herdr ${o.tab.server}, ${o.tab.id}${place ? `, ${place}` : ''})` : 'in a tab');
+  } else if (o.hosting === 'terminal') {
+    const place = o.tab ? [o.tab.workspaceLabel, o.tab.label].filter(Boolean).join(' › ') : '';
+    parts.push(place ? `in a terminal (${place})` : 'in a terminal');
+  } else parts.push('headless');
   const startAt = o.nativeStartedAt ?? o.at ?? row.createdAt;
   if (startAt !== undefined) parts.push(fmtShortDateTime(startAt));
   if (row.lastAt !== undefined) parts.push(`active ${fmtShortTime(row.lastAt)}`);

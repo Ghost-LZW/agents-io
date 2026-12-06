@@ -24,6 +24,15 @@ export function paneText(p: NonNullable<Placement['pane']>): string {
   return `${p.mux} ${p.server && p.server !== 'default' ? `${p.server}:` : ''}${p.id}`;
 }
 
+/** Human-readable workspace & tab place (`"workspace › tab"`, or whichever label is present; undefined when neither). */
+export function tabPlaceText(t: Placement['tab'] | undefined): string | undefined {
+  if (!t) return undefined;
+  const ws = t.workspaceLabel?.trim();
+  const tab = t.label?.trim();
+  if (ws && tab) return `${ws} › ${tab}`;
+  return ws || tab || undefined;
+}
+
 /**
  * The `aio sessions` "where" column: `box-a:~/src/app claude-code fast/high`,
  * `local:~/repo codex (preset deep)`, `box-a:~/src/app claude-code (observed, herdr w1:p1)`, and
@@ -38,11 +47,12 @@ export function placementColumn(p: Placement): string {
   const parts = [`${p.machine}:${p.cwd ?? '?'}`];
   const kind = p.harness?.kind ?? p.harness?.instance;
   if (kind) parts.push(kind);
-  if (p.observed) parts.push(`(observed${p.pane ? `, ${paneText(p.pane)}` : ''})`);
+  const place = tabPlaceText(p.tab);
+  if (p.observed) parts.push(`(observed${p.pane ? `, ${paneText(p.pane)}` : ''}${place ? `, ${place}` : ''})`);
   else if (p.model && p.modelSource === 'preset') parts.push(`(preset ${p.model})${p.effort ? ` ${p.effort}` : ''}`);
   else if (p.model) parts.push(`${p.model}${p.effort ? `/${p.effort}` : ''}`);
   else if (p.effort) parts.push(`effort ${p.effort}`);
-  if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}` : '· pane (not running)');
+  if (p.hosting === 'pane' && !p.observed) parts.push(p.pane ? `· pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : '· pane (not running)');
   else if (p.running === false) parts.push('(not running)');
   return parts.join(' ');
 }
@@ -62,9 +72,10 @@ export function whereLine(p: Placement): string {
     parts.push(p.harness.kind ? `${p.harness.kind} (${name})` : name);
   }
   if (p.modelId) parts.push(`running ${p.modelId}`);
-  if (p.observed) parts.push(p.pane ? `pane ${paneText(p.pane)}` : 'observed');
+  const place = tabPlaceText(p.tab);
+  if (p.observed) parts.push(p.pane ? `pane ${paneText(p.pane)}${place ? ` (${place})` : ''}` : 'observed');
   // Feature `session.pane`: its own terminal UI in a herdr tab agents-io opened.
-  else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)} (started by agents-io)` : 'in a herdr tab (not running)');
+  else if (p.hosting === 'pane') parts.push(p.pane ? `in ${paneText(p.pane)}${place ? ` (${place})` : ''} (started by agents-io)` : 'in a herdr tab (not running)');
   if (p.state === 'away') parts.push('away');
   // Launch material (PL-12): its rev, or why the latest launch went without it.
   if (p.launchMaterial) parts.push(p.launchMaterial.state === 'applied' ? `launch ${p.launchMaterial.rev ?? '(no rev)'}` : `launch skipped (${p.launchMaterial.reason ?? 'unknown'})`);

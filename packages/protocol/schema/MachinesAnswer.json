@@ -168,6 +168,39 @@
                     }
                   }
                 },
+                "tab": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "required": [
+                    "mux",
+                    "server",
+                    "id"
+                  ],
+                  "properties": {
+                    "mux": {
+                      "const": "herdr",
+                      "type": "string"
+                    },
+                    "server": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "pane": {
+                      "type": "string"
+                    },
+                    "workspaceId": {
+                      "type": "string"
+                    },
+                    "workspaceLabel": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "hosting": {
                   "const": "terminal",
                   "type": "string"
