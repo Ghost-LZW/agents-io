@@ -17,6 +17,7 @@ import {
   type CapturedItemDiff,
   type SessionDiffFileQuery,
   type SessionItemDiffQuery,
+  type Attention,
   type BackendAccess,
   type DispatchRecord,
   type DispatchState,
@@ -24,6 +25,11 @@ import {
   type DispatchedAnswer,
   type DispatchedQuery,
   type ExecObservedChild,
+  type NoticesReadResult,
+  type OpenRequest,
+  type RequestChangeEvent,
+  type RequestsListAnswer,
+  type WaitNotice,
   type Waiter,
   type BackendsForgetResult,
   type BackendsKeyResult,
@@ -1466,6 +1472,12 @@ export class Gateway {
       sessionDiffFile: (q, origin) => gw().sessionDiffFileQuery(q, origin) as ReturnType<KernelBackend['sessionDiffFile']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
+      requestsList: async (origin, opts) => gw().requestsList(origin, opts) as Awaited<ReturnType<KernelBackend['requestsList']>>,
+      onRequestChange: (origin, fn) => gw().onRequestChange(origin, fn),
+      onAttentionChange: (origin, fn) => gw().onAttentionChange(origin, fn),
+      noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
+      noticesAck: async (origin, opts) => gw().noticesAckOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesAck']>>,
+      onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
       models: async (q) => {
         const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -1619,6 +1631,7 @@ export class Gateway {
         const p = gw().config.policy;
         return { principals: p.owners, ...(p.ownerSessionKey !== undefined ? { sessionKey: p.ownerSessionKey } : {}) };
       },
+      allOwners: () => gw().ownerPrincipals(),
       ownerRoute: () => gw().ownerRoute(),
       redispatch: async (item, o) => {
         const r = await gw().ingress.redispatch(item, { by: o.by, ...(o.session !== undefined ? { session: o.session } : {}), ...(o.agent !== undefined ? { agent: o.agent } : {}), ...(o.on !== undefined ? { on: o.on } : {}) });
@@ -7216,6 +7229,252 @@ ${a.summary}` }],
       if (hit && hit.found) return hit;
     }
     return undefined;
+  }
+
+  /**
+   * Feature `requests.list` (docs/HOSTS.md §4.38): list open pending requests across sessions
+   * (or one session) from in-memory session snapshots (zero log reads). Readers gated like `full`
+   * tier: owner, host, console see all sessions; holder plugins see only sessions they hold;
+   * backend keys receive `forbidden`.
+   */
+  requestsList(origin: Origin, opts?: { sessionKey?: string }): Outcome {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return refusal('forbidden', 'backend keys cannot call requests.list', { reason: 'backend_key' });
+    }
+    const owners = this.ownerPrincipals();
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    let keys: string[];
+    if (opts?.sessionKey !== undefined) {
+      const k = opts.sessionKey;
+      if (!this.isOurSession(k) || !this.sessionExists(k)) {
+        return refusal('not_found', `no session ${k}`, { sessionKey: k });
+      }
+      if (!full && (principal === undefined || this.sessionHolder(k, owners) !== principal)) {
+        return refusal('forbidden', `reading requests of ${k} is not allowed for ${principal ?? 'this caller'}`, { sessionKey: k, reason: 'not_holder' });
+      }
+      keys = [k];
+    } else {
+      keys = this.sessions('include', true)
+        .map((s) => s.sessionKey)
+        .filter((k) => full || (principal !== undefined && this.sessionHolder(k, owners) === principal));
+    }
+    const requests: OpenRequest[] = [];
+    for (const k of keys) {
+      const snap = this.hub.snapshot(k);
+      if (!snap.pendingRequests.length) continue;
+      for (const req of snap.pendingRequests) {
+        const meta = snap.pendingMeta?.[req.requestId];
+        requests.push(this.buildOpenRequest(k, req, meta, origin, owners));
+      }
+    }
+    requests.sort((a, b) => a.openedAt - b.openedAt || (a.sessionKey < b.sessionKey ? -1 : a.sessionKey > b.sessionKey ? 1 : a.requestId < b.requestId ? -1 : 1));
+    const value: RequestsListAnswer = { requests };
+    return { ok: true, value };
+  }
+
+  private buildOpenRequest(
+    sessionKey: string,
+    req: BodyOf<'request.opened'>,
+    meta: { openedAt: number; turnId?: string } | undefined,
+    origin: Origin,
+    owners: string[],
+  ): OpenRequest {
+    const row = this.index.get(sessionKey);
+    const placement = this.isOurSession(sessionKey) ? this.placement(sessionKey) : undefined;
+    const agent = this.agentOfSession(sessionKey);
+    const principal = origin.principal?.id;
+    const isOwner = origin.kind !== 'peer' && ((origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal)));
+    const lane = this.lanes.get(sessionKey);
+    const liveInLane = lane?.hasPendingRequest(req.requestId) === true;
+    let answerable = false;
+    if (liveInLane) {
+      if (req.resolver?.kind === 'human') {
+        if (req.resolver.principals.length === 0) {
+          // Screen-card requests have empty principals and allow owner resolution via Policy.control.
+          answerable = isOwner && req.allowedDecisions.length > 0;
+        } else if (principal !== undefined && req.resolver.principals.includes(principal)) {
+          answerable = true;
+        }
+      } else if (req.resolver?.kind === 'host') {
+        answerable = origin.kind === 'system';
+      }
+    }
+    const harnessKind = placement?.harness?.kind ?? row?.start?.kind ?? row?.origin?.kind;
+    const harnessInstance = placement?.harness?.instance ?? row?.start?.instance ?? row?.origin?.instance;
+    const harnessModel = placement?.model ?? row?.start?.model ?? row?.origin?.model;
+    const openedAt = meta?.openedAt ?? row?.createdAt ?? 0;
+    return {
+      sessionKey,
+      requestId: req.requestId,
+      kind: req.kind,
+      title: req.title,
+      ...(meta?.turnId !== undefined ? { turnId: meta.turnId } : {}),
+      openedAt,
+      ...(req.expiresAt !== undefined ? { expiresAt: req.expiresAt } : {}),
+      risk: req.risk,
+      ...(req.inputPreview !== undefined ? { inputPreview: req.inputPreview } : {}),
+      ...(req.heldOptions !== undefined ? { heldOptions: req.heldOptions } : {}),
+      ...(req.questions !== undefined ? { questions: req.questions } : {}),
+      allowedDecisions: req.allowedDecisions,
+      allowAlways: req.allowAlways,
+      defaultDeny: req.defaultDeny,
+      ...(req.resolver !== undefined ? { resolverKind: req.resolver.kind } : {}),
+      answerable,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(harnessKind !== undefined
+        ? {
+            harness: {
+              kind: harnessKind,
+              ...(harnessInstance !== undefined ? { instance: harnessInstance } : {}),
+              ...(harnessModel !== undefined ? { model: harnessModel } : {}),
+            },
+          }
+        : {}),
+      ...(placement?.machine !== undefined ? { machine: placement.machine } : {}),
+      ...(placement?.cwd !== undefined ? { cwd: placement.cwd } : {}),
+    };
+  }
+
+  /** Subscribe to committed `request.opened` / `request.resolved` events visible to `origin` (`KernelContext.requests.onChange`). */
+  onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void {
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return () => undefined;
+    }
+    const owners = this.ownerPrincipals();
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    return this.hub.onEvent((e) => {
+      const b = e.body;
+      if (b.t !== 'request.opened' && b.t !== 'request.resolved') return;
+      if (e.visibility === 'internal') return;
+      if (!this.isOurSession(e.sessionKey)) return;
+      if (!full && (principal === undefined || this.sessionHolder(e.sessionKey, owners) !== principal)) return;
+      if (b.t === 'request.opened') {
+        const request = this.buildOpenRequest(e.sessionKey, b, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) }, origin, owners);
+        fn({ type: 'opened', sessionKey: e.sessionKey, seq: e.seq, ts: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}), request });
+      } else {
+        fn({
+          type: 'resolved',
+          sessionKey: e.sessionKey,
+          seq: e.seq,
+          ts: e.ts,
+          ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+          requestId: b.requestId,
+          decision: b.decision,
+          by: b.by,
+        });
+      }
+    });
+  }
+
+  /** Subscribe to committed `Attention` updates visible to `origin` (`KernelContext.attention.onChange`, LN-11). */
+  onAttentionChange(origin: Origin, fn: (sessionKey: string, attention: Attention) => void): () => void {
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return () => undefined;
+    }
+    const owners = this.ownerPrincipals();
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    return this.hub.onAttention((sessionKey, attention) => {
+      if (!this.isOurSession(sessionKey)) return;
+      if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) return;
+      fn(sessionKey, attention);
+    });
+  }
+
+  /** Owner principals whose durable feeds an owner-origin module reads/acks. */
+  private ownerFeedPersons(origin: Origin): string[] {
+    const owners = this.ownerPrincipals();
+    const id = origin.principal?.id;
+    if (owners.length) return owners;
+    return id ? [id] : [];
+  }
+
+  /** Read the owner's durable feed across owner principals (`KernelContext.notices.read`), deduplicating before cursor/limit pagination. */
+  noticesReadOwner(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Outcome {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const persons = this.ownerFeedPersons(origin);
+    if (!persons.length) return fail('bad_request', 'no owner feed configured');
+    // Gather all rows across owner principals first so identical logical notices (same wait+eventId)
+    // collapse onto one canonical minimum seq before applying `after` and `limit` (oldest-first).
+    const byLogical = new Map<string, { notice: WaitNotice; anyUnread: boolean }>();
+    for (const p of persons) {
+      const r = this.waits.readFor(p, { all: true });
+      for (const n of r.notices) {
+        const key = `${n.wait ?? 'notice'}|${n.eventId}`;
+        const prev = byLogical.get(key);
+        if (!prev) {
+          byLogical.set(key, { notice: n, anyUnread: !n.read });
+        } else {
+          const anyUnread = prev.anyUnread || !n.read;
+          const winner = n.seq < prev.notice.seq ? n : prev.notice;
+          byLogical.set(key, { notice: { ...winner, read: !anyUnread }, anyUnread });
+        }
+      }
+    }
+    const logical = [...byLogical.values()].map((v) => v.notice).sort((a, b) => a.seq - b.seq);
+    const unread = logical.filter((n) => !n.read).length;
+    const after = opts?.after ?? 0;
+    const filtered = logical.filter((n) => (opts?.all ? true : !n.read) && n.seq > after);
+    const limit = opts?.limit;
+    const notices = limit !== undefined ? filtered.slice(0, limit) : filtered;
+    const value: NoticesReadResult = { person: persons[0]!, notices, unread };
+    return { ok: true, value };
+  }
+
+  /** Ack rows in the owner's durable feed (`KernelContext.notices.ack`), covering all copies of logical notices up to `upTo`. */
+  noticesAckOwner(origin: Origin, opts: { upTo?: number; seq?: number }): Outcome {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    const persons = this.ownerFeedPersons(origin);
+    if (!persons.length) return fail('bad_request', 'no owner feed configured');
+    const upTo = opts.upTo ?? opts.seq;
+    let acked = 0;
+    if (upTo === undefined) {
+      for (const p of persons) acked += this.waits.ackFor(p, {}).acked;
+    } else {
+      // Find all logical keys whose canonical (minimum) seq is <= upTo, and ack up to the highest copy seq of those logical keys per person.
+      const coveredKeys = new Set<string>();
+      const perPersonAll = persons.map((p) => ({ person: p, rows: this.waits.readFor(p, { all: true }).notices }));
+      const minSeq = new Map<string, number>();
+      for (const { rows } of perPersonAll) {
+        for (const n of rows) {
+          const key = `${n.wait ?? 'notice'}|${n.eventId}`;
+          const prev = minSeq.get(key);
+          if (prev === undefined || n.seq < prev) minSeq.set(key, n.seq);
+        }
+      }
+      for (const [k, s] of minSeq) if (s <= upTo) coveredKeys.add(k);
+      for (const { person, rows } of perPersonAll) {
+        let maxSeq = upTo;
+        for (const n of rows) {
+          const key = `${n.wait ?? 'notice'}|${n.eventId}`;
+          if (coveredKeys.has(key) && n.seq > maxSeq) maxSeq = n.seq;
+        }
+        acked += this.waits.ackFor(person, { upTo: maxSeq }).acked;
+      }
+    }
+    const post = this.noticesReadOwner(origin, { all: true });
+    const unread = post.ok ? (post.value as NoticesReadResult).unread : 0;
+    return { ok: true, value: { acked, unread } };
+  }
+
+  /** Subscribe to new rows appended to the owner's durable feed (`KernelContext.notices.onChange`). */
+  onOwnerNotice(origin: Origin, fn: (notice: WaitNotice) => void): () => void {
+    const persons = new Set(this.ownerFeedPersons(origin));
+    const recent = new Set<string>();
+    return this.waits.onNotice((person, notice) => {
+      if (!persons.has(person)) return;
+      const dedupeKey = `${notice.wait ?? 'notice'}|${notice.eventId}`;
+      if (recent.has(dedupeKey)) return;
+      recent.add(dedupeKey);
+      if (recent.size > 512) {
+        const first = recent.values().next().value;
+        if (first !== undefined) recent.delete(first);
+      }
+      fn(notice);
+    });
   }
 
   /** Backward durable event paging for external readers (`KernelContext.historyExternal`, U20 / DL-7). */

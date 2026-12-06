@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, PlacementMachine, RenderedMessage, ReplyRoute, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 import { DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -97,8 +97,10 @@ local ends (as the local principal)
                                                                        --of: reverse lookup for a target session; --orphaned: active
                                                                        dispatches waited on by nobody; --active: non-settled only;
                                                                        --json: { dispatches }; 69 older daemon, 77 not allowed)
-  aio notify    [--all] [--follow] [--json]                           (what the runs and sessions you wait on did; marks it read;
-                                                                       --json: one notice per line)
+  aio notify    [--all] [--follow] [--json] [--no-ack]                (what the runs and sessions you wait on did; marks it read unless
+                                                                       --no-ack; --json: one notice per line)
+  aio requests  [--session <key>] [--json]                            (open pending requests across sessions, oldest first;
+                                                                       --json: { requests }; 65 not_found, 69 older daemon, 77 not allowed)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
@@ -421,6 +423,7 @@ export function parseCli(argv: string[]): CliArgs {
         active: { type: 'boolean' },
         all: { type: 'boolean' },
         follow: { type: 'boolean' },
+        'no-ack': { type: 'boolean' },
         id: { type: 'string' },
         cron: { type: 'string' },
         tz: { type: 'string' },
@@ -1602,6 +1605,65 @@ function posIntOpt(a: CliArgs, name: string): number | undefined {
   return Number.parseInt(raw, 10);
 }
 
+async function requestsSupported(client: LocalClient): Promise<boolean> {
+  try {
+    const f = await client.features();
+    if (f.includes('requests.list')) return true;
+    console.error('aio requests: this daemon is older: it has no requests.list (upgrade it)');
+    return false;
+  } catch (e) {
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+      console.error('aio requests: this daemon is older: it has no requests.list (upgrade it)');
+      return false;
+    }
+    throw e;
+  }
+}
+
+/** Human-readable lines for `aio requests` (feature `requests.list`). */
+export function formatRequestLines(r: RequestsListAnswer): string[] {
+  if (r.requests.length === 0) return ['(no open requests)'];
+  return r.requests.map((q: OpenRequest) => {
+    const title = escapeTerminalPath(q.title);
+    const meta = [q.kind, ...(q.answerable ? ['answerable'] : ['read-only']), ...(q.machine ? [q.machine] : [])].join(', ');
+    return `${q.sessionKey}\t${q.requestId}\t${meta}\t${title}`;
+  });
+}
+
+/**
+ * `aio requests [--session <key>] [--json]` (feature `requests.list`).
+ * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
+ */
+async function requestsCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--json]');
+  const sessionKey = str(a, 'session');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.requestsList(sessionKey ? { sessionKey } : {});
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatRequestLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await requestsSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      if (e.code === 'not_found') return 65;
+      return exitCodeFor(e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
 /**
  * `aio files <session key> [--turn <turnId>] [--json]` (feature `session.files`, SI-4; `--turn` SI-9).
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
@@ -2767,13 +2829,21 @@ async function notifyCmd(a: CliArgs): Promise<number> {
       const last = ns.at(-1);
       if (last) {
         after = last.seq;
-        await client.noticesAck({ upTo: last.seq });
+        if (a.values['no-ack'] !== true) await client.noticesAck({ upTo: last.seq });
       }
     };
     await show(first.notices);
     if (!first.notices.length && a.values.follow !== true) console.error(a.values.all === true ? 'no notices' : 'no unread notices');
     const more = first.unread - first.notices.filter((n) => !n.read).length;
-    if (first.notices.length === LIMIT && a.values.follow !== true) console.error(a.values.all === true ? `(the oldest ${LIMIT} shown)` : `(${more} more unread: aio notify again)`);
+    if (first.notices.length === LIMIT && a.values.follow !== true) {
+      console.error(
+        a.values.all === true
+          ? `(the oldest ${LIMIT} shown)`
+          : a.values['no-ack'] === true
+            ? `(${more} more unread; run without --no-ack to advance)`
+            : `(${more} more unread: aio notify again)`,
+      );
+    }
     if (a.values.follow !== true) return 0;
     process.on('SIGINT', onSig);
     process.on('SIGTERM', onSig);
@@ -3842,7 +3912,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, requests: requestsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

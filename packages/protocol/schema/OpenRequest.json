@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/OpenRequest",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "requestId",
+    "kind",
+    "title",
+    "openedAt",
+    "risk",
+    "allowedDecisions",
+    "allowAlways",
+    "defaultDeny",
+    "answerable"
+  ],
+  "properties": {
+    "sessionKey": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "requestId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "const": "tool_approval",
+          "type": "string"
+        },
+        {
+          "const": "file_change",
+          "type": "string"
+        },
+        {
+          "const": "permissions",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "type": "string"
+        },
+        {
+          "const": "elicitation",
+          "type": "string"
+        }
+      ]
+    },
+    "title": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    },
+    "openedAt": {
+      "type": "number"
+    },
+    "expiresAt": {
+      "type": "number"
+    },
+    "risk": {
+      "type": "object",
+      "properties": {
+        "writes": {
+          "type": "boolean"
+        },
+        "network": {
+          "type": "boolean"
+        },
+        "elevated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "inputPreview": {
+      "type": "string"
+    },
+    "heldOptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "why"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "const": "kept_beyond_session",
+                "type": "string"
+              },
+              {
+                "const": "free_text",
+                "type": "string"
+              },
+              {
+                "const": "permission_mode",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "header": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "label"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "multiSelect": {
+            "type": "boolean"
+          },
+          "secret": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "allowedDecisions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowAlways": {
+      "type": "boolean"
+    },
+    "defaultDeny": {
+      "type": "boolean"
+    },
+    "resolverKind": {
+      "anyOf": [
+        {
+          "const": "human",
+          "type": "string"
+        },
+        {
+          "const": "host",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "type": "string"
+        }
+      ]
+    },
+    "answerable": {
+      "type": "boolean"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "harness": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        }
+      }
+    },
+    "machine": {
+      "type": "string"
+    },
+    "cwd": {
+      "type": "string"
+    }
+  }
+}

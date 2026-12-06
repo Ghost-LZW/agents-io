@@ -3479,6 +3479,11 @@
                             },
                             "via": {
                               "type": "string"
+                            },
+                            "where": {
+                              "minLength": 1,
+                              "maxLength": 64,
+                              "type": "string"
                             }
                           }
                         },

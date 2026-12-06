@@ -12,6 +12,7 @@ import {
   type Wait,
   type WaitAddRequest,
   type WaitEvent,
+  type WaitNotice,
   type Waiter,
 } from '@agents-io/protocol';
 import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type WaitDelivery, type WaitRate } from '@agents-io/session';
@@ -133,6 +134,11 @@ export class KernelWaits {
   /** Set or replace the callback that receives claimed deliveries for `{ session }` waiters. */
   setSessionWaitHandler(fn: ((w: Wait, d: WaitDelivery) => void) | undefined): void {
     this.sessionWaitHandler = fn;
+  }
+
+  /** Subscribe to new feed notices appended for any person (wait-backed or wait-free WN-9). */
+  onNotice(fn: (person: string, notice: WaitNotice) => void): () => void {
+    return this.dispatcher.onNotice(fn);
   }
 
   /** Write a wait-free feed row (WN-9) for `person` (e.g. pane typing consent granted) and wake readers. */
@@ -374,7 +380,7 @@ export class KernelWaits {
     return ok(isHost(origin) || isOwner(origin) ? all : all.filter((w) => this.mayManage(origin, w)));
   }
 
-  /** `notices.read`: the connection's person's feed. */
+  /** `notices.read`: the connection's person's feed (or all owner principals when `persons` is given). */
   async read(origin: Origin, f: { after?: number; all?: boolean; wait?: string; limit?: number; waitMs?: number }, signal?: AbortSignal): Promise<Outcome> {
     const person = personOf(origin);
     if (person === undefined) return fail('bad_request', 'this connection is not a person: it has no feed');
@@ -385,6 +391,22 @@ export class KernelWaits {
       signal,
     );
     return ok({ person, notices, unread: this.dispatcher.registry.unread(person) });
+  }
+
+  /** Read a specific person's feed synchronously (used by `KernelContext.notices.read` for verified owner origins). */
+  readFor(person: string, f: { after?: number; all?: boolean; limit?: number } = {}): { person: string; notices: WaitNotice[]; unread: number } {
+    const notices = this.dispatcher.registry.notices(person, {
+      ...(f.after !== undefined ? { after: f.after } : {}),
+      ...(f.all ? { all: true } : {}),
+      ...(f.limit !== undefined ? { limit: f.limit } : {}),
+    });
+    return { person, notices, unread: this.dispatcher.registry.unread(person) };
+  }
+
+  /** Ack a specific person's feed rows (used by `KernelContext.notices.ack` for verified owner origins). */
+  ackFor(person: string, f: { upTo?: number; wait?: string } = {}): { acked: number; unread: number } {
+    const acked = this.dispatcher.registry.ack(person, f);
+    return { acked, unread: this.dispatcher.registry.unread(person) };
   }
 
   /** `notices.ack`. */

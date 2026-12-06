@@ -1086,7 +1086,7 @@ export class ObserveSession implements HarnessSession {
         level: 'detail',
         audience: 'status',
         durability: 'durable',
-        body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness' } },
+        body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness', where: 'terminal' } },
       } as HarnessEvent,
     ]);
   }

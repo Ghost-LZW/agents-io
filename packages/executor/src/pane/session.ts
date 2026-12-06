@@ -1230,7 +1230,7 @@ export class PaneSession implements HarnessSession {
     const b = this.blocked;
     if (!b) return;
     this.blocked = undefined;
-    this.signal([{ ts: Date.now(), ...(b.turnId ? { turnId: b.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness' } } } as HarnessEvent]);
+    this.signal([{ ts: Date.now(), ...(b.turnId ? { turnId: b.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: { kind: 'harness', where: 'terminal' } } } as HarnessEvent]);
   }
 }
 

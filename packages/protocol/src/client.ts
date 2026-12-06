@@ -498,6 +498,13 @@ export const ClientFrame = Type.Union([
     { additionalProperties: false },
   ),
   /**
+   * Open pending requests across sessions (feature `requests.list`, docs/HOSTS.md §4.38).
+   * Zero-log-read from in-memory session snapshots. Readers gated as `full` tier (owner, host,
+   * console see all sessions; holder plugin sees only sessions it holds; backend key `forbidden`).
+   * Value: `RequestsListAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('requests.list'), id: Type.String(), sessionKey: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+  /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
    * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
    * opened itself, proven by its machine's executor journal; never a terminal it adopted or a process
@@ -1519,5 +1526,5 @@ export const ServerFrame = Type.Union([
 export type ServerFrame = Static<typeof ServerFrame>;
 
 export { SessionDiffFileAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
