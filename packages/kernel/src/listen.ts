@@ -1,0 +1,595 @@
+import { randomUUID } from 'node:crypto';
+import {
+  LISTEN_KINDS,
+  formatListenLine,
+  formatListenSystemInput,
+  type ListenAddRequest,
+  type ListenConsentRequest,
+  type ListenItem,
+  type ListenKind,
+  type ListenListRequest,
+  type ListenNextRequest,
+  type ListenStopRequest,
+  type ListenTimerAddRequest,
+  type ListenTimerCancelRequest,
+  type ListenTimerListRequest,
+  type Listener,
+  type ObservePane,
+  type Origin,
+  type SessionAskRequest,
+  type SessionAskResult,
+  type SessionTellRequest,
+  type SessionTellResult,
+  type Wait,
+} from '@agents-io/protocol';
+import {
+  ListenManager,
+  OWNER_LABEL,
+  waitNoticeLine,
+  type Hub,
+  type ListenLimits,
+  type PushDeliveryOutcome,
+  type WaitDelivery,
+} from '@agents-io/session';
+import type { DatabaseSync } from 'node:sqlite';
+import type { LogFn, Outcome } from './gateway.js';
+import type { KernelWaits } from './waits.js';
+
+/*
+ * Kernel side of wake, listen, timers, tell/ask, and echo-proved pane consent
+ * (docs/design/agent-reach §13–§14; INVARIANTS RF-16, RF-17, WN-9, OV-4).
+ */
+
+export interface TargetInfo {
+  /** True when the session is an observed/adopted terminal pane (requires echo consent for pane typing). */
+  observed: boolean;
+  pane?: ObservePane;
+  machine?: string;
+  harnessKind?: string;
+  /** Whether the target's harness supports exit-and-relaunch wake (`false` refuses `via: "exit"` with `not_yet`). */
+  supportsExit?: boolean;
+}
+
+export interface KernelListenDeps {
+  db?: DatabaseSync;
+  hub: Hub;
+  waits: KernelWaits;
+  knownTarget(target: string): boolean;
+  isSharedSession(target: string): boolean;
+  targetInfo(target: string): TargetInfo | undefined;
+  /** Deliver a batch of items as ONE queued `system` input to a hosted session (WN-3). */
+  deliverSystemInput(target: string, text: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  /** Type ONE framed line (≤ 200 chars) into an echo-consented observed pane via the checked OV-4 path. */
+  deliverPaneLine(target: string, line: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
+  deliverExit?(target: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  /** Read-only check whether `code` was echoed on `target`'s terminal pane screen (`pane.screen.check`). */
+  checkPaneEcho(target: string, code: string): Promise<boolean>;
+  mayOperate?(target: string, origin: Origin): Promise<boolean>;
+  limits?: Partial<ListenLimits>;
+  now?: () => number;
+  log: LogFn;
+}
+
+const ok = (value: unknown): Outcome => ({ ok: true, value });
+const fail = (code: string, message: string, detail?: Record<string, unknown>): Outcome => ({ ok: false, code, message, ...(detail ? { detail } : {}) });
+
+const isHost = (o: Origin) => o.kind === 'system' && o.adapter === 'host';
+const isOwner = (o: Origin) => (o.principal?.labels ?? []).includes(OWNER_LABEL);
+
+function madeBy(o: Origin): string {
+  if (isHost(o)) return o.via;
+  if (o.adapter === 'local') return o.principal?.id ?? 'cli';
+  return o.principal?.id ?? o.via;
+}
+
+export class KernelListen {
+  readonly manager: ListenManager;
+
+  constructor(private readonly d: KernelListenDeps) {
+    this.manager = new ListenManager({
+      ...(d.db ? { db: d.db } : {}),
+      ...(d.now ? { now: d.now } : {}),
+      ...(d.limits ? { limits: d.limits } : {}),
+      onDeliver: (listener, items) => this.handlePushDeliver(listener, items),
+      onListenerEnded: (listener) => this.handleListenerEnded(listener),
+      onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),
+    });
+    d.waits.setSessionWaitHandler((w, del) => this.onSessionWait(w, del));
+  }
+
+  start(): void {
+    this.manager.start();
+  }
+
+  stop(): void {
+    this.manager.stop();
+  }
+
+  close(): void {
+    this.manager.close();
+  }
+
+  /** Wait until all in-flight push deliveries settle (tests & graceful shutdown). */
+  idle(): Promise<void> {
+    return this.manager.idle();
+  }
+
+  /** Mark listeners on `target` dead (e.g. session ended/closed) and stop their backing waits. */
+  markTargetDead(target: string): Listener[] {
+    return this.manager.markTargetDead(target);
+  }
+
+  // ---- Tell & Ask ---------------------------------------------------------
+
+  /**
+   * `session.tell`: send a fire-and-forget notice (`expect: "none"`). Never requires a waiter.
+   * Reports `{ delivery: "delivered" | "queued" | "unknown_recipient" }`.
+   */
+  async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+
+    if (!this.d.knownTarget(f.target)) {
+      const res: SessionTellResult = { delivery: 'unknown_recipient', reason: `unknown target ${f.target}` };
+      return ok(res);
+    }
+    if (this.d.isSharedSession(f.target)) {
+      return fail('shared_session', `${f.target} is a shared conversation; agent tells are refused (RF-16)`);
+    }
+
+    const from = f.from ?? madeBy(origin);
+    const enq = this.manager.enqueue({
+      target: f.target,
+      kind: 'tell',
+      expect: 'none',
+      from,
+      summary: f.line,
+      ...(f.body !== undefined ? { body: f.body } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
+      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+    });
+    if (!enq.ok) return fail(enq.code, enq.message);
+
+    // Wait briefly for an in-flight push delivery or woken puller to settle so delivery status is truthful.
+    const status = await this.observeDelivery(f.target, enq.item.id, 'tell');
+    const res: SessionTellResult = {
+      delivery: status.delivered ? 'delivered' : 'queued',
+      itemId: enq.item.id,
+      ...(status.listenerId ? { listenerId: status.listenerId } : {}),
+      ...(status.channel ? { channel: status.channel } : {}),
+      ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
+      ...(status.reason ? { reason: status.reason } : {}),
+    };
+    return ok(res);
+  }
+
+  /**
+   * `session.ask`: send a request (`expect: "reply"`). Requires a waiter (`f.waiter`, or an active
+   * listener on `f.from` for `'answer'`), otherwise refused with `no_waiter`.
+   */
+  async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+
+    if (f.from !== undefined) {
+      const fromErr = await this.checkAccess(origin, f.from);
+      if (fromErr) return fromErr;
+    }
+
+    const hasFromListener = f.from !== undefined && this.manager.activeListeners(f.from, 'answer').length > 0;
+    if (!f.waiter && !hasFromListener) {
+      return fail(
+        'no_waiter',
+        'session.ask requires a waiter (pass `waiter`, or attach an active listener for `answer` on the asking session); use session.tell for a fire-and-forget notice',
+      );
+    }
+
+    const requestId = f.clientId ? `ask_${f.clientId}` : `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    if (!this.d.knownTarget(f.target)) {
+      const res: SessionAskResult = { delivery: 'unknown_recipient', requestId, reason: `unknown target ${f.target}` };
+      return ok(res);
+    }
+    if (this.d.isSharedSession(f.target)) {
+      return fail('shared_session', `${f.target} is a shared conversation; agent requests are refused (RF-16)`);
+    }
+
+    const from = f.from ?? madeBy(origin);
+    // Dedup check BEFORE registering a backing wait so clientId retries never leak extra waits.
+    const existing = f.clientId !== undefined ? this.manager.findByClientId(f.target, from, f.clientId) : undefined;
+    if (existing) {
+      const status = await this.observeDelivery(f.target, existing.id, 'ask');
+      const res: SessionAskResult = {
+        delivery: status.delivered ? 'delivered' : 'queued',
+        requestId: existing.requestId ?? requestId,
+        itemId: existing.id,
+        ...(status.listenerId ? { listenerId: status.listenerId } : {}),
+        ...(status.channel ? { channel: status.channel } : {}),
+        ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
+        ...(status.reason ? { reason: status.reason } : {}),
+      };
+      return ok(res);
+    }
+
+    let waitId: string | undefined;
+    if (f.waiter) {
+      const wr = await this.d.waits.add(origin, {
+        child: { sessionKey: f.target },
+        waiter: f.waiter,
+        events: ['needs_you', 'turn', 'finished'],
+        until: 'turn',
+      });
+      if (!wr.ok) return wr;
+      waitId = (wr.value as Wait).id;
+    }
+
+    const enq = this.manager.enqueue({
+      target: f.target,
+      kind: 'ask',
+      expect: 'reply',
+      from,
+      summary: f.line,
+      requestId,
+      ...(f.body !== undefined ? { body: f.body } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
+      ...(f.hop !== undefined ? { hop: f.hop } : {}),
+    });
+    if (!enq.ok) {
+      if (waitId) this.d.waits.drop(waitId);
+      return fail(enq.code, enq.message);
+    }
+
+    const status = await this.observeDelivery(f.target, enq.item.id, 'ask');
+    const res: SessionAskResult = {
+      delivery: status.delivered ? 'delivered' : 'queued',
+      requestId,
+      itemId: enq.item.id,
+      ...(status.listenerId ? { listenerId: status.listenerId } : {}),
+      ...(waitId ? { waitId } : {}),
+      ...(status.channel ? { channel: status.channel } : {}),
+      ...(!status.delivered ? { queued: this.manager.pendingCount(f.target) } : {}),
+      ...(status.reason ? { reason: status.reason } : {}),
+    };
+    return ok(res);
+  }
+
+  // ---- Listeners ----------------------------------------------------------
+
+  async add(origin: Origin, f: ListenAddRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+
+    const channel = f.channel ?? { via: 'queue' as const };
+    const kinds: ListenKind[] = f.kinds?.length ? [...f.kinds] : [...LISTEN_KINDS];
+    const info = this.d.targetInfo(f.target);
+
+    // Channel validation at attach time.
+    if (channel.via === 'input' || channel.via === 'line' || channel.via === 'exit') {
+      if (this.d.isSharedSession(f.target)) {
+        return fail('shared_session', `${f.target} is a shared conversation; automatic wake delivery is refused (RF-16)`);
+      }
+    }
+    if (channel.via === 'line') {
+      if (!this.manager.isConsented(f.target, info?.pane)) {
+        return fail(
+          'consent_required',
+          `pane typing on ${f.target} requires echo-proved consent from inside that pane (run \`aio listen consent request ${f.target}\`, echo the code in that pane, then verify)`,
+        );
+      }
+    } else if (channel.via === 'input') {
+      if (info?.observed && !this.manager.isConsented(f.target, info.pane)) {
+        return fail(
+          'consent_required',
+          `${f.target} is an observed terminal pane; typing into it requires echo-proved consent from inside that pane`,
+        );
+      }
+    } else if (channel.via === 'exit') {
+      if (info?.supportsExit === false) {
+        return fail('not_yet', `exit wake channel is not supported on ${info.harnessKind ?? 'this harness'} yet; use \`input\`, \`wait\`, or \`queue\``);
+      }
+    }
+
+    // Check listener cap BEFORE registering backing waits so a refused attach never leaks waits.
+    const capCheck = this.manager.canAddListener(f.target, channel.via);
+    if (!capCheck.ok) return fail(capCheck.code, capCheck.message);
+
+    // Register backing session waits if `--for session` with children is requested.
+    const waitIds: string[] = [];
+    if (kinds.includes('session') && f.children?.length) {
+      for (const child of [...new Set(f.children)]) {
+        if (child === f.target) {
+          this.dropWaitIds(waitIds);
+          return fail('wait_cycle', `session ${f.target} cannot wait on itself`);
+        }
+        const wr = await this.d.waits.add(origin, {
+          child: { sessionKey: child },
+          waiter: { session: f.target },
+          events: ['needs_you', 'turn', 'finished'],
+          until: 'end',
+        });
+        if (!wr.ok) {
+          this.dropWaitIds(waitIds);
+          return wr;
+        }
+        waitIds.push((wr.value as Wait).id);
+      }
+    }
+
+    const r = this.manager.addListener({
+      target: f.target,
+      channel,
+      kinds,
+      ...(f.children?.length ? { children: f.children } : {}),
+      ...(waitIds.length ? { waitIds } : {}),
+      ...(f.ttlMinutes !== undefined ? { ttlMinutes: f.ttlMinutes } : {}),
+      madeBy: madeBy(origin),
+      ...(f.note !== undefined ? { note: f.note } : {}),
+    });
+    if (!r.ok) {
+      this.dropWaitIds(waitIds);
+      return fail(r.code, r.message);
+    }
+
+    return ok(r.listener);
+  }
+
+  list(origin: Origin, f: ListenListRequest): Outcome {
+    const res = this.manager.listListeners({
+      ...(f.target !== undefined ? { target: f.target } : {}),
+      ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
+    });
+    if (isHost(origin) || isOwner(origin)) return ok(res);
+    const me = madeBy(origin);
+    const listeners = res.listeners.filter((l) => l.madeBy === me);
+    const allowedTargets = new Set(listeners.map((l) => l.target));
+    const pendingByTarget: Record<string, number> = {};
+    for (const [k, v] of Object.entries(res.pendingByTarget)) {
+      if (allowedTargets.has(k)) pendingByTarget[k] = v;
+    }
+    return ok({ listeners, pendingByTarget });
+  }
+
+  async stopListener(origin: Origin, f: ListenStopRequest): Promise<Outcome> {
+    const cur = this.manager.getListener(f.listenerId);
+    if (!cur) return fail('not_found', `no listener ${f.listenerId}`);
+    if (!isHost(origin) && !isOwner(origin) && cur.madeBy !== madeBy(origin)) {
+      const authErr = await this.checkAccess(origin, cur.target);
+      if (authErr) return authErr;
+    }
+    return ok(this.manager.stopListener(f.listenerId));
+  }
+
+  async next(origin: Origin, f: ListenNextRequest, signal?: AbortSignal): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+    const res = await this.manager.next(
+      f.target,
+      {
+        ...(f.waitMs !== undefined ? { waitMs: f.waitMs } : {}),
+        ...(f.once !== undefined ? { once: f.once } : {}),
+        ...(f.maxBatch !== undefined ? { maxBatch: f.maxBatch } : {}),
+        ...(f.kinds !== undefined ? { kinds: f.kinds } : {}),
+      },
+      signal,
+    );
+    return ok(res);
+  }
+
+  // ---- Echo-proved pane typing consent (OV-4, RF-17) ----------------------
+
+  async consent(origin: Origin, f: ListenConsentRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+
+    switch (f.op) {
+      case 'status':
+        return ok(this.manager.getConsent(f.target));
+      case 'request': {
+        const info = this.d.targetInfo(f.target);
+        return ok(this.manager.requestConsent(f.target, info?.pane));
+      }
+      case 'verify': {
+        if (!f.code) return fail('bad_request', 'consent verification requires `code`');
+        const info = this.d.targetInfo(f.target);
+        // Validate pending challenge, expiry, code, and pane identity BEFORE reading the pane screen.
+        const pre = this.manager.canVerifyConsent(f.target, f.code, info?.pane);
+        if (!pre.ok) return fail(pre.code, pre.message);
+        const matched = await this.d.checkPaneEcho(f.target, f.code);
+        const r = this.manager.verifyConsent(f.target, f.code, matched, info?.pane);
+        if (!r.ok) return fail(r.code, r.message);
+        // WN-9: write a wait-free audit notice to the owner's feed when pane typing consent is granted.
+        this.d.waits.addOwnerNotice(
+          `listen.consent.granted:${f.target}:${r.consent.grantedAt ?? Date.now()}`,
+          {
+            code: 'listen.consent.granted',
+            text: `Echo-proved pane typing consent granted for ${f.target} (rate-limited to ${this.manager.limits.linePerHour}/hour; revoke anytime with \`aio listen consent revoke ${f.target}\`)`,
+            target: f.target,
+          },
+          f.target,
+        );
+        return ok(r.consent);
+      }
+      case 'revoke': {
+        const consent = this.manager.revokeConsent(f.target);
+        // Stop any active `line` listeners on this target immediately (items stay queued for pull).
+        for (const l of this.manager.activeListeners(f.target)) {
+          if (l.channel.via === 'line' || (l.channel.via === 'input' && this.d.targetInfo(f.target)?.observed)) {
+            this.manager.stopListener(l.id);
+          }
+        }
+        this.d.waits.addOwnerNotice(
+          `listen.consent.revoked:${f.target}:${consent.revokedAt ?? Date.now()}`,
+          {
+            code: 'listen.consent.revoked',
+            text: `Pane typing consent revoked for ${f.target}`,
+            target: f.target,
+          },
+          f.target,
+        );
+        return ok(consent);
+      }
+    }
+  }
+
+  // ---- Durable follow-up timers -------------------------------------------
+
+  async addTimer(origin: Origin, f: ListenTimerAddRequest): Promise<Outcome> {
+    const authErr = await this.checkAccess(origin, f.target);
+    if (authErr) return authErr;
+    const r = this.manager.addTimer({
+      target: f.target,
+      ...(f.delayMs !== undefined ? { delayMs: f.delayMs } : {}),
+      ...(f.fireAt !== undefined ? { fireAt: f.fireAt } : {}),
+      note: f.note,
+      madeBy: madeBy(origin),
+    });
+    return r.ok ? ok(r.timer) : fail(r.code, r.message);
+  }
+
+  listTimers(origin: Origin, f: ListenTimerListRequest): Outcome {
+    const all = this.manager.listTimers({
+      ...(f.target !== undefined ? { target: f.target } : {}),
+      ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
+    });
+    if (isHost(origin) || isOwner(origin)) return ok(all);
+    const me = madeBy(origin);
+    return ok(all.filter((t) => t.madeBy === me));
+  }
+
+  async cancelTimer(origin: Origin, f: ListenTimerCancelRequest): Promise<Outcome> {
+    const cur = this.manager.getTimer(f.timerId);
+    if (!cur) return fail('not_found', `no timer ${f.timerId}`);
+    if (!isHost(origin) && !isOwner(origin) && cur.madeBy !== madeBy(origin)) {
+      const authErr = await this.checkAccess(origin, cur.target);
+      if (authErr) return authErr;
+    }
+    return ok(this.manager.cancelTimer(f.timerId));
+  }
+
+  // ---- Internal delivery & wait integration -------------------------------
+
+  private async handlePushDeliver(listener: Listener, items: ListenItem[]): Promise<PushDeliveryOutcome> {
+    const target = listener.target;
+    // Re-check shared_session at delivery time (RF-16).
+    if (this.d.isSharedSession(target)) return 'deferred';
+
+    const info = this.d.targetInfo(target);
+    const via = listener.channel.via;
+
+    if (via === 'line' || (via === 'input' && info?.observed)) {
+      // OV-4 + Decision 27 + RF-17: NEVER type into an observed pane without active echo-proved consent matching the current pane.
+      if (!this.manager.isConsented(target, info?.pane)) return 'deferred';
+      if (!this.manager.hasLineQuota(target, info?.pane)) return 'deferred';
+      const line = formatListenLine(items);
+      const outcome = await this.d.deliverPaneLine(target, line, items);
+      if (outcome === 'delivered') {
+        this.manager.bumpLineQuota(target, info?.pane);
+        this.recordObserveTyped(target, line.length, info?.pane, items.map((i) => i.id));
+      }
+      return outcome;
+    }
+
+    if (via === 'input') {
+      const text = formatListenSystemInput(items);
+      return this.d.deliverSystemInput(target, text, items);
+    }
+
+    return 'deferred';
+  }
+
+  private recordObserveTyped(target: string, chars: number, pane: ObservePane | undefined, itemIds: string[]): void {
+    try {
+      this.d.hub.append(target, {
+        ts: this.d.now?.() ?? Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        visibility: 'operators',
+        body: {
+          t: 'observe.typed',
+          reason: 'listen.line',
+          chars,
+          ...(pane ? { pane } : {}),
+          ...(itemIds.length ? { itemIds: itemIds.slice(0, 50) } : {}),
+        },
+      });
+    } catch (err) {
+      this.d.log('warn', `${target}: observe.typed not written: ${(err as Error).message}`);
+    }
+  }
+
+  private handleListenerEnded(listener: Listener): void {
+    if (listener.waitIds?.length) this.stopWaitIds(listener.waitIds);
+  }
+
+  private stopWaitIds(waitIds: readonly string[]): void {
+    for (const id of waitIds) {
+      try {
+        this.d.waits.dispatcher.stopWait(id);
+      } catch (err) {
+        this.d.log('warn', `listen stopWait ${id}: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  private dropWaitIds(waitIds: readonly string[]): void {
+    for (const id of waitIds) {
+      try {
+        this.d.waits.drop(id);
+      } catch (err) {
+        this.d.log('warn', `listen dropWait ${id}: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /** Receives claimed wait deliveries for `{ session }` waiters and enqueues them as `kind: 'session'`. */
+  private onSessionWait(w: Wait, d: WaitDelivery): void {
+    if (!('session' in w.waiter)) return;
+    const target = w.waiter.session;
+    const event =
+      d.event === 'needs_you'
+        ? 'needs_you'
+        : d.block.status === 'failed'
+          ? 'failed'
+          : d.event === 'finished'
+            ? 'finished'
+            : 'turn';
+    const summary = waitNoticeLine({ event: d.event, block: d.block }, 200);
+    this.manager.enqueue({
+      target,
+      kind: 'session',
+      expect: 'none',
+      from: w.child.sessionKey,
+      child: w.child.sessionKey,
+      event,
+      summary,
+      clientId: `wait:${w.id}:${d.eventId}`,
+      skipRateCheck: true,
+    });
+  }
+
+  private async observeDelivery(
+    target: string,
+    itemId: string,
+    kind: ListenKind,
+  ): Promise<{ delivered: boolean; listenerId?: string; channel?: Listener['channel']['via']; reason?: string }> {
+    const active = this.manager.activeListeners(target, kind);
+    const primary = active[0];
+    // Allow woken microtask pullers or push delivery for THIS target to settle (never blocks on other targets).
+    await new Promise((r) => setImmediate(r));
+    await this.manager.idleTarget(target);
+    const row = this.manager.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(itemId) as { state: string } | undefined;
+    const delivered = row?.state === 'delivered';
+    return {
+      delivered,
+      ...(primary ? { listenerId: primary.id, channel: primary.channel.via } : {}),
+      ...(!delivered && !primary ? { reason: 'no_active_listener' } : {}),
+    };
+  }
+
+  private async checkAccess(origin: Origin, target: string): Promise<Outcome | undefined> {
+    if (isHost(origin) || isOwner(origin)) return undefined;
+    if (this.d.mayOperate && (await this.d.mayOperate(target, origin))) return undefined;
+    return fail('forbidden', `${origin.principal?.id ?? 'this connection'} may not operate ${target}`);
+  }
+}

@@ -4,6 +4,7 @@ import {
   routeKey,
   waitActionId,
   type BodyOf,
+  type FeedNoticeBlock,
   type Origin,
   type ReplyRoute,
   type Resolver,
@@ -13,7 +14,7 @@ import {
   type WaitEvent,
   type Waiter,
 } from '@agents-io/protocol';
-import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type WaitRate } from '@agents-io/session';
+import { OWNER_LABEL, WaitDispatcher, WaitRegistry, waitNoticeLine, waiterKey, type ChildEnd, type Hub, type WaitDelivery, type WaitRate } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LogFn, Outcome } from './gateway.js';
 import { runWaitId } from './runs.js';
@@ -58,6 +59,8 @@ export interface KernelWaitsDeps {
   mayOperate?(child: string, origin: Origin): Promise<boolean>;
   /** One plain line through the outbox (kind `notice`), once per operationId. */
   send?(route: ReplyRoute, line: { operationId: string; sessionKey: string; text: string; actions?: { id: string; label: string }[] }): Promise<unknown>;
+  /** Delivered once per claimed event for a session waiter (`{ session: string }`). */
+  onSessionWait?(w: Wait, d: WaitDelivery): void;
   settings?: WaitsSettings;
   log: LogFn;
   now?: () => number;
@@ -75,9 +78,11 @@ export class KernelWaits {
   readonly dispatcher: WaitDispatcher;
 
   private readonly settings: WaitsSettings;
+  private sessionWaitHandler: ((w: Wait, d: WaitDelivery) => void) | undefined;
 
   constructor(private readonly d: KernelWaitsDeps) {
     this.settings = d.settings ?? DEFAULT_WAITS;
+    this.sessionWaitHandler = d.onSessionWait;
     const send = d.send;
     this.dispatcher = new WaitDispatcher({
       registry: new WaitRegistry({ ...(d.db ? { db: d.db } : {}), ...(d.now ? { now: d.now } : {}) }),
@@ -86,6 +91,7 @@ export class KernelWaits {
       agentOf: (k) => d.agentOf(k) ?? (k.startsWith('run:') ? this.runAgent(k) : undefined),
       ended: (k) => this.childEnd(k),
       settle: (k) => this.settle(k),
+      onSessionWait: (w, del) => this.sessionWaitHandler?.(w, del),
       rate: this.settings.rate.perChild,
       ...(this.settings.maxChildren !== undefined ? { maxChildren: this.settings.maxChildren } : {}),
       ...(send
@@ -113,6 +119,26 @@ export class KernelWaits {
 
   close(): void {
     this.dispatcher.registry.close();
+  }
+
+  /** Set or replace the callback that receives claimed deliveries for `{ session }` waiters. */
+  setSessionWaitHandler(fn: ((w: Wait, d: WaitDelivery) => void) | undefined): void {
+    this.sessionWaitHandler = fn;
+  }
+
+  /** Write a wait-free feed row (WN-9) for `person` (e.g. pane typing consent granted) and wake readers. */
+  addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
+    return this.dispatcher.addNotice(person, eventId, block, child);
+  }
+
+  /** Write a wait-free feed row (WN-9) to every owner principal (local owner included). */
+  addOwnerNotice(eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number[] {
+    const seqs: number[] = [];
+    for (const owner of new Set(this.d.owners?.() ?? [])) {
+      const seq = this.dispatcher.addNotice(owner, eventId, block, child);
+      if (seq !== undefined) seqs.push(seq);
+    }
+    return seqs;
   }
 
   /**
@@ -352,12 +378,14 @@ export class KernelWaits {
   }
 
   /**
-   * Who may be named a waiter: any person, on any route, for an owner or a host; oneself for anyone
-   * else, told in the feed only (no route of their own: a route would mirror the child's turns and
-   * send its end there). No session waiters in this version.
+   * Who may be named a waiter: any person or session for an owner or a host; oneself (feed only)
+   * for anyone else. Session waiters deliver through `onSessionWait` (e.g. `KernelListen`).
    */
   private refuseWaiter(origin: Origin, waiter: Waiter): { ok: false; code: string; message: string } | undefined {
-    if ('session' in waiter) return { ok: false, code: 'unsupported', message: 'a session waiter is not supported by this daemon yet (only a person: {"person": "<id>"})' };
+    if ('session' in waiter) {
+      if (isHost(origin) || isOwner(origin)) return undefined;
+      return { ok: false, code: 'forbidden', message: `${personOf(origin) ?? 'this connection'} may not make ${waiterKey(waiter)} a waiter` };
+    }
     if (isHost(origin) || isOwner(origin)) return undefined;
     if (personOf(origin) === waiter.person) {
       if (typeof waiter.route === 'object') return { ok: false, code: 'forbidden', message: 'only an owner or a host names a route for a waiter; yours is the feed (route "none")' };

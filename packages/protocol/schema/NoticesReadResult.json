@@ -34,7 +34,26 @@
             "type": "number"
           },
           "wait": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "const": "wait",
+                "type": "string"
+              },
+              {
+                "const": "notice",
+                "type": "string"
+              }
+            ]
           },
           "eventId": {
             "type": "string"
@@ -42,15 +61,23 @@
           "event": {
             "anyOf": [
               {
-                "const": "needs_you",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "const": "needs_you",
+                    "type": "string"
+                  },
+                  {
+                    "const": "turn",
+                    "type": "string"
+                  },
+                  {
+                    "const": "finished",
+                    "type": "string"
+                  }
+                ]
               },
               {
-                "const": "turn",
-                "type": "string"
-              },
-              {
-                "const": "finished",
+                "const": "notice",
                 "type": "string"
               }
             ]
@@ -65,62 +92,152 @@
             "type": "boolean"
           },
           "block": {
-            "type": "object",
-            "required": [
-              "event",
-              "wait",
-              "child"
-            ],
-            "properties": {
-              "event": {
-                "anyOf": [
-                  {
-                    "const": "agent.needs_you",
-                    "type": "string"
-                  },
-                  {
-                    "const": "turn.completed",
-                    "type": "string"
-                  },
-                  {
-                    "const": "agent.finished",
-                    "type": "string"
-                  }
-                ]
-              },
-              "wait": {
-                "type": "string"
-              },
-              "child": {
+            "anyOf": [
+              {
                 "type": "object",
                 "required": [
-                  "sessionKey"
+                  "event",
+                  "wait",
+                  "child"
                 ],
                 "properties": {
-                  "sessionKey": {
+                  "event": {
+                    "anyOf": [
+                      {
+                        "const": "agent.needs_you",
+                        "type": "string"
+                      },
+                      {
+                        "const": "turn.completed",
+                        "type": "string"
+                      },
+                      {
+                        "const": "agent.finished",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "wait": {
                     "type": "string"
                   },
-                  "agent": {
+                  "child": {
+                    "type": "object",
+                    "required": [
+                      "sessionKey"
+                    ],
+                    "properties": {
+                      "sessionKey": {
+                        "type": "string"
+                      },
+                      "agent": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "turnId": {
                     "type": "string"
-                  }
-                }
-              },
-              "turnId": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string"
-              },
-              "exitCode": {
-                "type": "number"
-              },
-              "error": {
-                "type": "object",
-                "required": [
-                  "code"
-                ],
-                "properties": {
-                  "code": {
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "exitCode": {
+                    "type": "number"
+                  },
+                  "error": {
+                    "type": "object",
+                    "required": [
+                      "code"
+                    ],
+                    "properties": {
+                      "code": {
+                        "type": "string"
+                      },
+                      "message": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "lastText": {
+                    "type": "string"
+                  },
+                  "request": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "requestId",
+                          "kind",
+                          "title",
+                          "answerable"
+                        ],
+                        "properties": {
+                          "requestId": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "expiresAt": {
+                            "type": "number"
+                          },
+                          "questions": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": [
+                                "id",
+                                "text"
+                              ],
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "text": {
+                                  "type": "string"
+                                },
+                                "header": {
+                                  "type": "string"
+                                },
+                                "options": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "label"
+                                    ],
+                                    "properties": {
+                                      "label": {
+                                        "type": "string"
+                                      },
+                                      "description": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                },
+                                "multiSelect": {
+                                  "type": "boolean"
+                                },
+                                "secret": {
+                                  "type": "boolean"
+                                }
+                              }
+                            }
+                          },
+                          "answerable": {
+                            "type": "boolean"
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "state": {
                     "type": "string"
                   },
                   "message": {
@@ -128,93 +245,34 @@
                   }
                 }
               },
-              "lastText": {
-                "type": "string"
-              },
-              "request": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "required": [
-                      "requestId",
-                      "kind",
-                      "title",
-                      "answerable"
-                    ],
-                    "properties": {
-                      "requestId": {
-                        "type": "string"
-                      },
-                      "kind": {
-                        "type": "string"
-                      },
-                      "title": {
-                        "type": "string"
-                      },
-                      "expiresAt": {
-                        "type": "number"
-                      },
-                      "questions": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "required": [
-                            "id",
-                            "text"
-                          ],
-                          "properties": {
-                            "id": {
-                              "type": "string"
-                            },
-                            "text": {
-                              "type": "string"
-                            },
-                            "header": {
-                              "type": "string"
-                            },
-                            "options": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "required": [
-                                  "label"
-                                ],
-                                "properties": {
-                                  "label": {
-                                    "type": "string"
-                                  },
-                                  "description": {
-                                    "type": "string"
-                                  }
-                                }
-                              }
-                            },
-                            "multiSelect": {
-                              "type": "boolean"
-                            },
-                            "secret": {
-                              "type": "boolean"
-                            }
-                          }
-                        }
-                      },
-                      "answerable": {
-                        "type": "boolean"
-                      }
-                    }
+              {
+                "type": "object",
+                "required": [
+                  "event",
+                  "code",
+                  "text"
+                ],
+                "properties": {
+                  "event": {
+                    "const": "notice",
+                    "type": "string"
                   },
-                  {
-                    "type": "null"
+                  "code": {
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "text": {
+                    "maxLength": 2000,
+                    "type": "string"
+                  },
+                  "target": {
+                    "maxLength": 512,
+                    "type": "string"
                   }
-                ]
-              },
-              "state": {
-                "type": "string"
-              },
-              "message": {
-                "type": "string"
+                }
               }
-            }
+            ]
           }
         }
       }

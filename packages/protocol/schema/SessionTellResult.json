@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionTellResult",
+  "type": "object",
+  "required": [
+    "delivery"
+  ],
+  "properties": {
+    "delivery": {
+      "anyOf": [
+        {
+          "const": "delivered",
+          "type": "string"
+        },
+        {
+          "const": "queued",
+          "type": "string"
+        },
+        {
+          "const": "unknown_recipient",
+          "type": "string"
+        }
+      ]
+    },
+    "itemId": {
+      "type": "string"
+    },
+    "listenerId": {
+      "type": "string"
+    },
+    "channel": {
+      "anyOf": [
+        {
+          "const": "queue",
+          "type": "string"
+        },
+        {
+          "const": "wait",
+          "type": "string"
+        },
+        {
+          "const": "exit",
+          "type": "string"
+        },
+        {
+          "const": "input",
+          "type": "string"
+        },
+        {
+          "const": "line",
+          "type": "string"
+        }
+      ]
+    },
+    "queued": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "reason": {
+      "type": "string"
+    }
+  }
+}

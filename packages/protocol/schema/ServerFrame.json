@@ -2505,6 +2505,63 @@
                   "type": "object",
                   "required": [
                     "t",
+                    "reason",
+                    "chars"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "observe.typed",
+                      "type": "string"
+                    },
+                    "reason": {
+                      "anyOf": [
+                        {
+                          "const": "listen.line",
+                          "type": "string"
+                        },
+                        {
+                          "const": "input",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "chars": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pane": {
+                      "additionalProperties": true,
+                      "type": "object",
+                      "required": [
+                        "mux",
+                        "id"
+                      ],
+                      "properties": {
+                        "mux": {
+                          "type": "string"
+                        },
+                        "server": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "itemIds": {
+                      "maxItems": 50,
+                      "type": "array",
+                      "items": {
+                        "maxLength": 128,
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
                     "snapshot"
                   ],
                   "properties": {

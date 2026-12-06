@@ -10,6 +10,7 @@ import { ConfigError } from './config-error.js';
 import { parseClientFrame, type ClientCommand, type ClientFrame, type ServerFrame, type SessionInfo } from './frames.js';
 import type { Outcome } from './gateway.js';
 import type { KernelWaits } from './waits.js';
+import type { KernelListen } from './listen.js';
 
 /** One socket connection, as the host protocol sees it. */
 export interface Peer {
@@ -95,6 +96,8 @@ export interface LocalHost {
   tuiAttach?(sessionKey: string | undefined): Promise<Outcome>;
   /** `wait.*` and `notices.*` frames (feature `waits`); without it they are answered `unsupported`. */
   readonly waitFrames?: Pick<KernelWaits, 'add' | 'remove' | 'resume' | 'list' | 'read' | 'ack'>;
+  /** `session.tell`, `session.ask`, and `listen.*` frames (features `reach.tell`, `reach.listen`, `reach.listen.line`). */
+  readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'>;
   /** Topic frames; without it they are answered `unsupported`. */
   readonly topicFrames?: {
     topicList(f: { conversation?: string; sessionKey?: string }): Topic[];
@@ -532,6 +535,48 @@ export class FrameConn implements Peer {
       const { v: _v, type: _t, id: _i, ...q } = f;
       try {
         return this.result(f.id, await this.host.sessionRead(q, this.origin('')));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (
+      f.type === 'session.tell' ||
+      f.type === 'session.ask' ||
+      f.type === 'listen.add' ||
+      f.type === 'listen.list' ||
+      f.type === 'listen.stop' ||
+      f.type === 'listen.next' ||
+      f.type === 'listen.consent' ||
+      f.type === 'listen.timer.add' ||
+      f.type === 'listen.timer.list' ||
+      f.type === 'listen.timer.cancel'
+    ) {
+      const l = this.host.listenFrames;
+      if (!l) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
+      try {
+        const { v: _v, type: _t, id: _i, ...body } = f;
+        switch (f.type) {
+          case 'session.tell':
+            return this.result(f.id, await l.tell(this.origin(f.target), body as Parameters<KernelListen['tell']>[1]));
+          case 'session.ask':
+            return this.result(f.id, await l.ask(this.origin(f.target), body as Parameters<KernelListen['ask']>[1]));
+          case 'listen.add':
+            return this.result(f.id, await l.add(this.origin(f.target), body as Parameters<KernelListen['add']>[1]));
+          case 'listen.list':
+            return this.result(f.id, l.list(this.origin(f.target ?? ''), body as Parameters<KernelListen['list']>[1]));
+          case 'listen.stop':
+            return this.result(f.id, await l.stopListener(this.origin(''), body as Parameters<KernelListen['stopListener']>[1]));
+          case 'listen.next':
+            return this.result(f.id, await l.next(this.origin(f.target), body as Parameters<KernelListen['next']>[1], this.signal));
+          case 'listen.consent':
+            return this.result(f.id, await l.consent(this.origin(f.target), body as Parameters<KernelListen['consent']>[1]));
+          case 'listen.timer.add':
+            return this.result(f.id, await l.addTimer(this.origin(f.target), body as Parameters<KernelListen['addTimer']>[1]));
+          case 'listen.timer.list':
+            return this.result(f.id, l.listTimers(this.origin(f.target ?? ''), body as Parameters<KernelListen['listTimers']>[1]));
+          case 'listen.timer.cancel':
+            return this.result(f.id, await l.cancelTimer(this.origin(''), body as Parameters<KernelListen['cancelTimer']>[1]));
+        }
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

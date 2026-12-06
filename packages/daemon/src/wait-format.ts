@@ -19,6 +19,7 @@ export function formatNotice(n: WaitNotice, o: { time?: boolean; textChars?: num
 
 /** How to answer a child's request from a terminal (`aio answer`), or where it can be answered. */
 function answerHint(n: WaitNotice): string | undefined {
+  if (n.block.event === 'notice') return undefined;
   const r = n.block.request;
   if (!r) return n.block.state === 'stalled' ? `(look at it where it runs: aio attach --session ${n.child})` : undefined;
   // Asked of someone else (a chat identity that is not you): `aio answer` would be refused.
@@ -34,6 +35,7 @@ function answerHint(n: WaitNotice): string | undefined {
 
 /** `aio wait`'s exit code for the notice it ends on: 0 completed, 1 failed (or anything else), 10 needs you. */
 export function noticeExitCode(n: WaitNotice): number {
+  if (n.event === 'notice' || n.block.event === 'notice') return 0;
   if (n.event === 'needs_you') return 10;
   return n.block.status === 'completed' ? 0 : 1;
 }

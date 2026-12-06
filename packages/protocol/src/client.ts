@@ -5,6 +5,18 @@ import { InputMode } from './commands.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
 import { Decision } from './requests.js';
 import { SessionReadFields } from './refs.js';
+import {
+  ListenAddFields,
+  ListenConsentFields,
+  ListenListFields,
+  ListenNextFields,
+  ListenStopFields,
+  ListenTimerAddFields,
+  ListenTimerCancelFields,
+  ListenTimerListFields,
+  SessionAskFields,
+  SessionTellFields,
+} from './reach.js';
 import { ResultFrame } from './wire.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
@@ -465,6 +477,33 @@ export const ClientFrame = Type.Union([
    * cannot read its transcript), `failed`, `unsupported` (a pane or observed target), `bad_request`.
    */
   Type.Object({ v: V, type: Type.Literal('session.read'), id: Type.String(), ...SessionReadFields }),
+  /**
+   * Send a fire-and-forget notice (`expect: "none"`) to another session (feature `reach.tell`,
+   * docs/design/agent-reach §13–§14; INVARIANTS RF-16). Never requires a waiter. Value:
+   * `SessionTellResult` (`delivered | queued | unknown_recipient`).
+   */
+  Type.Object({ v: V, type: Type.Literal('session.tell'), id: Type.String(), ...SessionTellFields }),
+  /**
+   * Send a request (`expect: "reply"`) to another session (feature `reach.tell`, RF-16). Requires
+   * a waiter (`no_waiter` otherwise). Value: `SessionAskResult`.
+   */
+  Type.Object({ v: V, type: Type.Literal('session.ask'), id: Type.String(), ...SessionAskFields }),
+  /** Attach or replace a listener for a session (feature `reach.listen`, RF-16, RF-17). Value: `Listener`. */
+  Type.Object({ v: V, type: Type.Literal('listen.add'), id: Type.String(), ...ListenAddFields }),
+  /** Inspect active listeners and pending counts (feature `reach.listen`). Value: `ListenListResult`. */
+  Type.Object({ v: V, type: Type.Literal('listen.list'), id: Type.String(), ...ListenListFields }),
+  /** Stop a listener and its backing session waits (feature `reach.listen`). Value: `Listener`. */
+  Type.Object({ v: V, type: Type.Literal('listen.stop'), id: Type.String(), ...ListenStopFields }),
+  /** Claim (or long-poll for) the next batch of pending items (feature `reach.listen`). Value: `ListenNextResult`. */
+  Type.Object({ v: V, type: Type.Literal('listen.next'), id: Type.String(), ...ListenNextFields }),
+  /** Request, echo-verify, revoke, or check pane-typing consent (feature `reach.listen.line`, RF-17, OV-4). Value: `ListenConsent`. */
+  Type.Object({ v: V, type: Type.Literal('listen.consent'), id: Type.String(), ...ListenConsentFields }),
+  /** Arm a durable follow-up timer (feature `reach.listen`). Value: `ListenTimer`. */
+  Type.Object({ v: V, type: Type.Literal('listen.timer.add'), id: Type.String(), ...ListenTimerAddFields }),
+  /** List follow-up timers (feature `reach.listen`). Value: `ListenTimer[]`. */
+  Type.Object({ v: V, type: Type.Literal('listen.timer.list'), id: Type.String(), ...ListenTimerListFields }),
+  /** Cancel an armed follow-up timer (feature `reach.listen`). Value: `ListenTimer`. */
+  Type.Object({ v: V, type: Type.Literal('listen.timer.cancel'), id: Type.String(), ...ListenTimerCancelFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -1368,5 +1407,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

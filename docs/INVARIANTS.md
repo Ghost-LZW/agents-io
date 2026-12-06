@@ -1287,8 +1287,9 @@
 - **状态**：有测试（herdr 与 Claude Code、agy、Codex；tmux 随其增量）。
 - **注意**：
   1. 读屏与 Enter 之间不到一秒的空隙里人仍可能打字：设计接受这个窗口。空输入框里 Claude 显示的暗色建议（`Try "…"`）纯文本里认不出，当作空：人恰好打了 `Try "…"` 这样的字时我们的粘贴会接在后面（已知的边角），Enter 之前的检查兜底，不会送出。空白不计：人在我们的文字中间加的空格或换行仍会被当作我们的文字按 Enter（输入框按宽度折行，空白定不了）。
-  3. 窗格里换没换人按进程与终端 id 判断：herdr 没给终端 id 的窗格只看进程还在不在。`/` 与 `@` 之下 Claude Code 画的命令或文件列表当作页脚（至多 14 行）；列表开着时 Enter 是选中而不是提交，这时回执来不了，结果是 `delivery_unconfirmed`（不会再打），要在真机上核对。
   2. 屏幕的样子（输入框的线、提示符、折叠粘贴的写法、`enter` 键名、`pane read` 的输出格式）按 Claude Code 2.1 与 herdr 0.9.3 写的，要在真机上核对一次。
+  3. 窗格里换没换人按进程与终端 id 判断：herdr 没给终端 id 的窗格只看进程还在不在。`/` 与 `@` 之下 Claude Code 画的命令或文件列表当作页脚（至多 14 行）；列表开着时 Enter 是选中而不是提交，这时回执来不了，结果是 `delivery_unconfirmed`（不会再打），要在真机上核对。
+  4. **Wake / listen pane typing (RF-17)**: Automatic wake delivery (`channel: { via: "line" }` or `input` on an observed pane) never types without echo-proved consent from inside that pane (`listen.consent`, `evidence: "echo"` via read-only `pane.screen.check`), stays single-line ≤ 200 chars with no body, is rate-limited to `linePerHour: 4`, passes through the same checked OV-4 pane input path, and writes a durable `observe.typed` audit event.
 
 ### OV-5 卡片与停止的按键：只按在新读的、与卡片相同的菜单上，一次一个，先记日志，至多一次
 
@@ -1782,7 +1783,7 @@
 - **聊天路径（第 2 增量）**：主人在聊天里 `/run <agent> <文字>` 起一个任务运行（`mode: task` 的 agent），这次运行的第一个 observe 路由是这个聊天，等待者是打这条命令的人、路由就是这个聊天（`{ person, route }`），同样在 lane 打开之前登记，登记不了就不跑（回一行 `Not started: …`）；它的 `run.ended` 不交给任何宿主（这个聊天从等待那里听到结局）。不是能操作会话的人（`Policy.control`）发的 `/run` 是普通消息。
 - **实现（聊天路径）**：`packages/kernel/src/commands.ts`（`KERNEL_COMMANDS` 的 `run`、`runCommand`）；`packages/kernel/src/gateway.ts` `chatRun`、`commandHost.runTask`。
 - **测试（聊天路径）**：`packages/daemon/test/waits-chat.test.ts` "/run <agent> <text>: a run with a person wait on this chat"、"a non-owner's /run and /waits are ordinary messages"。
-- **状态**：有测试（CLI 与聊天路径）。`KernelContext.waits.register`、`agent_run` 的路径在以后的增量。
+- **状态**：有测试（CLI、聊天与会话等待者路径）。A fire-and-forget notice (`session.tell`, expect none) is explicitly not a request and never requires a waiter (RF-16); a request (`session.ask`, expect reply) requires a waiter (`no_waiter` otherwise). Session waiters (`session` key) are accepted for owners and hosts and deliver claimed events (`finished`, `failed`, `needs_you`, `turn`) into `KernelListen`.
 - **细节（按原则自决，决定 13）**：
   1. 等待者 `"me"` 只是 CLI 的写法：线上的 `upstream` 是 `Waiter`，字面的 `"me"` 不合 schema（`invalid_frame`）。CLI 用一条普通的本地连接问 `notices.read { limit: 0 }` 得到本地的人是谁，不读自己的配置（客户端的配置可能与守护进程的不同）。
   2. `wait.add` 不要求子会话已存在（`aio input --notify` 的会话可能由这条输入建出来），只拒绝从没跑过的 `run:` 键（`not_found`）。
@@ -1821,6 +1822,13 @@
 - **测试（聊天）**：`packages/daemon/test/waits-chat.test.ts` "/run <agent> <text>: a run with a person wait on this chat"、"past waits.rate.perChild a digest line with Stop notices; a stranger's tap changes nothing"、"a non-owner's /run and /waits are ordinary messages"、"aio run --detach: the run is mirrored on the owner's DM"；`packages/daemon/test/waits-lark.e2e.test.ts` "/run in the owner's DM: the run's end is one line there; /waits shows a running run with a Stop button whose click stops the wait"。
 - **状态**：有测试（终端与聊天）。
 
+### WN-9 Wait-free notices in a person's feed survive restarts and never collide with wait rows
+
+- **承诺**：A person's durable feed (`wait_notices`, read via `notices.read` / `aio notify`) supports wait-free rows (`wait: null`, `source: "notice"`, `event: "notice"`, `block: FeedNoticeBlock`) alongside wait-backed rows (`wait: "<waitId>"`, `source: "wait"`). Additive SQLite migration relaxes `wait_id` to nullable and adds `source TEXT NOT NULL DEFAULT 'wait'` plus partial unique indexes `(wait_id, event_id) WHERE wait_id IS NOT NULL` and `(principal, event_id) WHERE wait_id IS NULL`. Wait-free rows are idempotent per `(principal, eventId)`, wake long-polling feed readers immediately, survive restarts, and are acknowledged with `notices.ack` just like wait rows.
+- **实现**：`packages/protocol/src/wait.ts` (`FeedNoticeBlock`, `WaitNotice.wait`, `WaitNotice.source`); `packages/session/src/wait.ts` (`WaitRegistry.migrateWaitNotices`, `putNotice`, `WaitDispatcher.addNotice`, `waitNoticeLine`); `packages/kernel/src/waits.ts` (`addNotice`, `addOwnerNotice`); `packages/daemon/src/wait-format.ts` (`formatNotice`, `noticeExitCode`).
+- **测试**：标签 `#WN-9`；`packages/session/test/listen.test.ts` (additive migration of legacy `wait_notices`, wait-free persistence across restart, idempotency); `packages/daemon/test/listen-tell.test.ts` (owner feed receives wait-free consent audit notices via `notices.read` across restart).
+- **状态**：已覆盖。
+
 ---
 
 ## 14c. 会话引用（RF）
@@ -1847,6 +1855,20 @@
 - **实现**：`packages/kernel/src/refs.ts`（`RefHandles`：`mint`、`get`、`touch`、`dropHolder`；`newHandle`、`targetName`）；`packages/kernel/src/gateway.ts` `sessionRead`（先读、再发）。
 - **测试**：标签 `#RF-9`；`packages/kernel/test/refs.test.ts`（每个（持有者、目标）一个、行里只有名字；数量上限丢最久没用的、过期后再读发新的、持有者的跟着去）；`packages/daemon/test/session-read.test.ts`（同一个读者同一个目标同一个句柄，按句柄读一样，绑定过的原生 id 与会话键同一个句柄；被拒的读一个句柄都不发）。
 - **状态**：部分覆盖（第 1 增量）。持有者只有人（`person:<主体>`）；会话做持有者（引用放进输入、agent 的工具）与它被移除时去掉句柄随第 3、4 增量；每次用都写读的记录（RF-5）随第 2 增量。
+
+### RF-16 Agent wake, tell, ask, timers, and session waiters distinguish requests from notices, batch deliveries, enforce one active delivery per session, and guard against loops and shared conversations
+
+- **承诺**：Any session can register listeners (`listen.add`, features `reach.tell` and `reach.listen`) over channels `queue`, `wait`, `exit` (`not_yet` on unsupported harnesses such as `codex`), `input` (queued `system` input per WN-3 on hosted sessions; echo-consented only on observed panes), and `line` (echo-consented observed panes). Multiple pending items for the same target batch into one delivery (up to `maxBatch: 20`); push delivery is serialized per target (`inFlight` lock) so at most one active delivery runs at a time per session, with arrivals during a delivery draining in the next batch. Pending queues are bounded (`pendingCap: 50`), dropping the oldest pending notice (`expect: "none"`) and never dropping a pending request (`expect: "reply"`). Long-poll `listen.next` leaves items pending if the caller disconnects before receiving them. Follow-up timers (`listen.timer.*`) persist in SQLite, fire atomically with item creation, and recover missed firings on restart. `session.tell` (`expect: "none"`) never requires a waiter and honestly reports `delivered | queued | unknown_recipient`; `session.ask` (`expect: "reply"`) requires a waiter (`no_waiter` otherwise). Self-sends (`self`), hop limits (`maxHops: 8`), pair caps (`pairCount: 10 / 15 min`), sender caps (`perMinute: 6`, `perHour: 60`), and shared conversations (`shared_session`, re-checked at delivery) are refused. Stopping or expiring a `--for session` listener stops its backing session waits.
+- **实现**：`packages/protocol/src/reach.ts`; `packages/protocol/src/client.ts` (`session.tell`, `session.ask`, `listen.*`); `packages/session/src/listen.ts` (`ListenManager`); `packages/session/src/wait.ts` (`deliverSession`, `onSessionWait`); `packages/kernel/src/listen.ts` (`KernelListen`); `packages/kernel/src/waits.ts`; `packages/kernel/src/gateway.ts`; `packages/kernel/src/local-server.ts`; `packages/kernel/src/client.ts`; `packages/daemon/src/cli.ts` (`aio tell`, `aio ask`, `aio listen`).
+- **测试**：标签 `#RF-16`；`packages/session/test/listen.test.ts`; `packages/daemon/test/listen-tell.test.ts`.
+- **状态**：已覆盖。
+
+### RF-17 Pane typing for wake delivery requires echo-proved consent from inside that pane, stays rate-limited and framed, and logs observe.typed
+
+- **承诺**：Automatic wake typing into an observed/adopted terminal pane (`channel: { via: "line" }`, or `channel: { via: "input" }` on an observed pane; feature `reach.listen.line`, executor feature `listen.line`) is refused (`consent_required`) until the pane proves consent by echoing a single-use 60-second challenge code (`aio-consent-…`) verified via read-only `pane.screen.check` (returning `{ matched: boolean }` only, never raw screen text). Without proved consent, items stay queued for pull (`aio listen --once --json`). Revocation (`listen.consent revoke`) takes effect immediately and stops active pane-typing listeners. Every typed wake is a single framed, quoted line ≤ 200 chars with no body, no newlines/control chars, and no leading `!`/`#`, rate-limited to `linePerHour: 4`, sent through the checked OV-4 pane path (deferring without loss when busy/blocked), logged durably as `observe.typed { reason: "listen.line", chars, pane?, itemIds }`, and accompanied by a wait-free owner feed audit notice (WN-9) on consent grant/revocation.
+- **实现**：`packages/protocol/src/reach.ts` (`formatListenLine`, `ListenConsent`, `CONSENT_CODE_PATTERN`); `packages/protocol/src/events.ts` (`observe.typed`); `packages/protocol/src/exec-wire.ts` (`EXEC_FEATURES.listenLine`, `pane.screen.check`); `packages/executor/src/query.ts` (`paneScreenCheck`); `packages/executor/src/bindings.ts`; `packages/session/src/listen.ts` (`requestConsent`, `verifyConsent`, `revokeConsent`, `consumeLineQuota`); `packages/kernel/src/listen.ts` (`consent`, `handlePushDeliver`, `recordObserveTyped`).
+- **测试**：标签 `#RF-17`；`packages/session/test/listen.test.ts`; `packages/daemon/test/listen-tell.test.ts`.
+- **状态**：已覆盖。
 
 ---
 

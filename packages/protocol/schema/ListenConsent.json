@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ListenConsent",
+  "type": "object",
+  "required": [
+    "target",
+    "state"
+  ],
+  "properties": {
+    "target": {
+      "minLength": 1,
+      "maxLength": 512,
+      "type": "string"
+    },
+    "pane": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "mux",
+        "id"
+      ],
+      "properties": {
+        "mux": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "none",
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "type": "string"
+        },
+        {
+          "const": "granted",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "type": "string"
+        }
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "expiresAt": {
+      "type": "number"
+    },
+    "grantedAt": {
+      "type": "number"
+    },
+    "revokedAt": {
+      "type": "number"
+    },
+    "evidence": {
+      "const": "echo",
+      "type": "string"
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { waitActionId, type ReplyRoute, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
+import { waitActionId, type FeedNoticeBlock, type ReplyRoute, type SessionEvent, type Wait, type WaitEvent, type WaitNotice, type WaitNoticeBlock, type WaitState, type Waiter } from '@agents-io/protocol';
 import type { SessionLog } from './log.js';
 
 /*
@@ -53,7 +53,7 @@ export interface WaitRegistryOptions {
   now?: () => number;
 }
 
-type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
+type Q = 'put' | 'del' | 'all' | 'claim' | 'delClaims' | 'notice' | 'freeNotice' | 'read' | 'readWait' | 'unread' | 'unreadOf' | 'ack' | 'ackWait' | 'pruneClaims' | 'pruneNotices' | 'rateGet' | 'ratePut' | 'pruneRates';
 
 /** `waits.rate.perChild`: at most `count` channel notices per (waiter, child) in `windowMs`; past it one digest line per window. */
 export interface WaitRate {
@@ -81,24 +81,29 @@ export class WaitRegistry {
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS wait_notices (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, at INTEGER NOT NULL,
-        wait_id TEXT NOT NULL, event_id TEXT NOT NULL, child TEXT NOT NULL, event TEXT NOT NULL,
-        final INTEGER NOT NULL, block TEXT NOT NULL, read_at INTEGER,
-        UNIQUE (wait_id, event_id)
+        wait_id TEXT, source TEXT NOT NULL DEFAULT 'wait', event_id TEXT NOT NULL, child TEXT NOT NULL, event TEXT NOT NULL,
+        final INTEGER NOT NULL, block TEXT NOT NULL, read_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS wait_notices_principal ON wait_notices (principal, seq);
       CREATE TABLE IF NOT EXISTS wait_rates (
         key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL, folded INTEGER NOT NULL
       ) WITHOUT ROWID;
     `);
+    this.migrateWaitNotices();
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS wait_notices_wait_event ON wait_notices (wait_id, event_id) WHERE wait_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS wait_notices_free_event ON wait_notices (principal, event_id) WHERE wait_id IS NULL;
+    `);
     const p = (sql: string) => this.db.prepare(sql);
-    const cols = 'seq, at, wait_id, event_id, event, child, final, block, read_at';
+    const cols = 'seq, at, wait_id, source, event_id, event, child, final, block, read_at';
     this.q = {
       put: p('INSERT INTO waits (id, child, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
       del: p('DELETE FROM waits WHERE id = ?'),
       all: p('SELECT json FROM waits'),
       claim: p('INSERT OR IGNORE INTO wait_delivered (wait_id, event_id, at) VALUES (?, ?, ?)'),
       delClaims: p('DELETE FROM wait_delivered WHERE wait_id = ?'),
-      notice: p('INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, event_id, child, event, final, block) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+      notice: p("INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, source, event_id, child, event, final, block) VALUES (?, ?, ?, 'wait', ?, ?, ?, ?, ?)"),
+      freeNotice: p("INSERT OR IGNORE INTO wait_notices (principal, at, wait_id, source, event_id, child, event, final, block) VALUES (?, ?, NULL, 'notice', ?, ?, 'notice', 0, ?)"),
       read: p(`SELECT ${cols} FROM wait_notices WHERE principal = ? AND seq > ? AND (? = 1 OR read_at IS NULL) ORDER BY seq LIMIT ?`),
       readWait: p(`SELECT ${cols} FROM wait_notices WHERE principal = ? AND seq > ? AND (? = 1 OR read_at IS NULL) AND wait_id = ? ORDER BY seq LIMIT ?`),
       unread: p('SELECT COUNT(*) AS n FROM wait_notices WHERE principal = ? AND read_at IS NULL'),
@@ -116,6 +121,28 @@ export class WaitRegistry {
       const w = JSON.parse(r.json) as Wait;
       this.waits.set(w.id, w);
     }
+  }
+
+  /** Additive migration (WN-9): older DBs have `wait_id TEXT NOT NULL` and no `source` column. */
+  private migrateWaitNotices(): void {
+    const info = this.db.prepare('PRAGMA table_info(wait_notices)').all() as { name: string; notnull: number }[];
+    const waitCol = info.find((c) => c.name === 'wait_id');
+    const hasSource = info.some((c) => c.name === 'source');
+    if (waitCol && waitCol.notnull === 0 && hasSource) return;
+    this.tx(() => {
+      this.db.exec(`
+        CREATE TABLE wait_notices_new (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, at INTEGER NOT NULL,
+          wait_id TEXT, source TEXT NOT NULL DEFAULT 'wait', event_id TEXT NOT NULL, child TEXT NOT NULL, event TEXT NOT NULL,
+          final INTEGER NOT NULL, block TEXT NOT NULL, read_at INTEGER
+        );
+        INSERT INTO wait_notices_new (seq, principal, at, wait_id, source, event_id, child, event, final, block, read_at)
+          SELECT seq, principal, at, wait_id, ${hasSource ? 'source' : "'wait'"}, event_id, child, event, final, block, read_at FROM wait_notices;
+        DROP TABLE wait_notices;
+        ALTER TABLE wait_notices_new RENAME TO wait_notices;
+        CREATE INDEX IF NOT EXISTS wait_notices_principal ON wait_notices (principal, seq);
+      `);
+    });
   }
 
   get(id: string): Wait | undefined {
@@ -181,6 +208,35 @@ export class WaitRegistry {
     return seq;
   }
 
+  /**
+   * A session waiter's delivery: atomically claims `(wait_id, event_id)` and advances the wait's
+   * cursor (and marks it `done` when `d.final`). Returns true when fresh and requested (`d.tell`).
+   */
+  deliverSession(w: Wait, d: WaitDelivery, cursor: number): boolean {
+    if (!('session' in w.waiter)) throw new Error('deliverSession: not a session waiter');
+    const now = this.now();
+    const next: Wait = { ...w, cursor, ...(d.final ? { state: 'done' as const, endedAt: now } : {}) };
+    let tell = false;
+    this.tx(() => {
+      const fresh = Number(this.q.claim.run(w.id, d.eventId, now).changes) > 0;
+      if (fresh && d.tell) tell = true;
+      this.q.put.run(w.id, w.child.sessionKey, JSON.stringify(next));
+    });
+    this.waits.set(w.id, structuredClone(next));
+    return tell;
+  }
+
+  /**
+   * Write a wait-free feed row (WN-9): `wait_id = NULL`, `source = "notice"`, idempotent per
+   * `(principal, eventId)`. Returns the row's seq when newly inserted.
+   */
+  putNotice(principal: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
+    const now = this.now();
+    const full: FeedNoticeBlock = { event: 'notice', ...block };
+    const r = this.q.freeNotice.run(principal, now, eventId, child, JSON.stringify(full));
+    return Number(r.changes) > 0 ? Number(r.lastInsertRowid) : undefined;
+  }
+
   /** Claim `eventId` for a wait outside a feed row (`mirror:<turnId>`): true the first time only. */
   claim(waitId: string, eventId: string): boolean {
     return Number(this.q.claim.run(waitId, eventId, this.now()).changes) > 0;
@@ -210,15 +266,27 @@ export class WaitRegistry {
     const rows = (o.wait !== undefined ? this.q.readWait.all(person, after, all, o.wait, limit) : this.q.read.all(person, after, all, limit)) as {
       seq: number;
       at: number;
-      wait_id: string;
+      wait_id: string | null;
+      source: 'wait' | 'notice';
       event_id: string;
-      event: WaitEvent;
+      event: WaitEvent | 'notice';
       child: string;
       final: number;
       block: string;
       read_at: number | null;
     }[];
-    return rows.map((r) => ({ seq: Number(r.seq), at: Number(r.at), wait: r.wait_id, eventId: r.event_id, event: r.event, child: r.child, final: r.final === 1, read: r.read_at !== null, block: JSON.parse(r.block) as WaitNoticeBlock }));
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      at: Number(r.at),
+      wait: r.wait_id,
+      source: r.source ?? (r.wait_id === null ? 'notice' : 'wait'),
+      eventId: r.event_id,
+      event: r.event,
+      child: r.child,
+      final: r.final === 1,
+      read: r.read_at !== null,
+      block: JSON.parse(r.block) as WaitNoticeBlock | FeedNoticeBlock,
+    }));
   }
 
   unread(person: string): number {
@@ -321,6 +389,8 @@ export interface WaitDispatcherOptions {
   lastTextChars?: number;
   /** A person waiter's channel (mirrored turns, the end line, digest lines); without it, the feed only. */
   channel?: WaitChannel;
+  /** Delivered once per claimed event for a session waiter (`{ session: string }`). */
+  onSessionWait?(w: Wait, d: WaitDelivery): void;
   /** `waits.rate.perChild` (default 10 per 15 min): channel notices per (waiter, child) before they fold into a digest line. */
   rate?: WaitRate;
   onError?(err: unknown, waitId: string): void;
@@ -342,7 +412,11 @@ const oneLine = (s: string, n: number) => {
  * Done: …`, `run:r_42 (dev) needs you: Rebase onto which branch?  1) main  2) release`. The child's
  * words (`lastText`, a question) are shown, never interpreted.
  */
-export function waitNoticeLine(n: { event: WaitEvent; block: WaitNoticeBlock }, textChars = 400): string {
+export function waitNoticeLine(n: { event: WaitEvent | 'notice'; block: WaitNoticeBlock | FeedNoticeBlock }, textChars = 400): string {
+  if (n.event === 'notice' || n.block.event === 'notice') {
+    const nb = n.block as FeedNoticeBlock;
+    return `[${nb.code}] ${oneLine(nb.text, textChars)}`;
+  }
   const b = n.block;
   const who = `${b.child.sessionKey}${b.child.agent !== undefined ? ` (${b.child.agent})` : ''}`;
   if (n.event === 'needs_you') {
@@ -476,6 +550,13 @@ export class WaitDispatcher {
     return this.registry.list(f);
   }
 
+  /** Write a wait-free feed row (WN-9) for `person` and wake any long-poll on their feed. */
+  addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
+    const seq = this.registry.putNotice(person, eventId, block, child);
+    if (seq !== undefined) this.wakeFeed(person);
+    return seq;
+  }
+
   /**
    * A person's feed rows; with `waitMs`, when there is none yet, wait that long (or until `signal`
    * aborts) for one.
@@ -549,7 +630,7 @@ export class WaitDispatcher {
    * turn again tells neither twice.
    */
   private pump(w: Wait): void {
-    if (!('person' in w.waiter)) return; // session waiters: a later increment
+    const isPerson = 'person' in w.waiter;
     const child = w.child.sessionKey;
     const run = isRunKey(child);
     const floor = this.o.log.floor(child);
@@ -571,12 +652,26 @@ export class WaitDispatcher {
     const closed = new Set(events.flatMap((e) => (e.body.t === 'request.resolved' ? [e.body.requestId] : [])));
     /** `advance`: the cursor moves to `seq` (a turn's end, the wait's end); else it stays and the claim dedupes. */
     const tell = (d: Omit<WaitDelivery, 'tell'>, seq: number, advance = true): boolean => {
-      const told = this.registry.deliver(w, { ...d, tell: d.final || w.events.includes(d.event) }, advance ? seq : w.cursor);
-      w = this.registry.get(w.id)!;
-      if (advance) cursor = seq;
-      if (told !== undefined) {
-        this.wakeFeed((w.waiter as { person: string }).person);
-        this.onTold(w, d);
+      const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
+      if (isPerson) {
+        const told = this.registry.deliver(w, delivery, advance ? seq : w.cursor);
+        w = this.registry.get(w.id)!;
+        if (advance) cursor = seq;
+        if (told !== undefined) {
+          this.wakeFeed((w.waiter as { person: string }).person);
+          this.onTold(w, d);
+        }
+      } else {
+        const told = this.registry.deliverSession(w, delivery, advance ? seq : w.cursor);
+        w = this.registry.get(w.id)!;
+        if (advance) cursor = seq;
+        if (told) {
+          try {
+            this.o.onSessionWait?.(w, delivery);
+          } catch (err) {
+            this.o.onError?.(err, w.id);
+          }
+        }
       }
       return d.final;
     };
@@ -593,12 +688,12 @@ export class WaitDispatcher {
         case 'turn.started':
         case 'turn.adopted':
           if (inputId !== undefined && b.inputIds.includes(inputId)) inputTurn = b.turnId;
-          if (covers(b.turnId)) this.mirror(w, b.turnId);
+          if (isPerson && covers(b.turnId)) this.mirror(w, b.turnId);
           break;
         case 'input.consumed':
           if (inputId !== undefined && b.inputIds.includes(inputId)) {
             inputTurn = b.turnId;
-            this.mirror(w, b.turnId);
+            if (isPerson) this.mirror(w, b.turnId);
           }
           break;
         case 'notice':
@@ -636,7 +731,7 @@ export class WaitDispatcher {
               ...(b.questions?.length ? { questions: b.questions.slice(0, 8).map((q) => ({ ...q, ...(q.options ? { options: q.options.slice(0, 8) } : {}) })) } : {}),
               // The lane answers only a listed principal (`resolveCommand`): the waiter may answer
               // when it is one (the resolver step lists the person waiters, and every owner for an owner).
-              answerable: b.resolver.principals.includes((w.waiter as { person: string }).person),
+              answerable: isPerson ? b.resolver.principals.includes((w.waiter as { person: string }).person) : false,
             },
             ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
           };

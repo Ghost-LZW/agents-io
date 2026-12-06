@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/Listener",
+  "type": "object",
+  "required": [
+    "id",
+    "target",
+    "channel",
+    "kinds",
+    "state",
+    "createdAt",
+    "expiresAt",
+    "madeBy"
+  ],
+  "properties": {
+    "id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "target": {
+      "minLength": 1,
+      "maxLength": 512,
+      "type": "string"
+    },
+    "channel": {
+      "type": "object",
+      "required": [
+        "via"
+      ],
+      "properties": {
+        "via": {
+          "anyOf": [
+            {
+              "const": "queue",
+              "type": "string"
+            },
+            {
+              "const": "wait",
+              "type": "string"
+            },
+            {
+              "const": "exit",
+              "type": "string"
+            },
+            {
+              "const": "input",
+              "type": "string"
+            },
+            {
+              "const": "line",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "kinds": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "const": "tell",
+            "type": "string"
+          },
+          {
+            "const": "session",
+            "type": "string"
+          },
+          {
+            "const": "timer",
+            "type": "string"
+          },
+          {
+            "const": "ask",
+            "type": "string"
+          },
+          {
+            "const": "answer",
+            "type": "string"
+          },
+          {
+            "const": "mail",
+            "type": "string"
+          },
+          {
+            "const": "ref.read",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "children": {
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "maxLength": 512,
+        "type": "string"
+      }
+    },
+    "waitIds": {
+      "type": "array",
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "state": {
+      "anyOf": [
+        {
+          "const": "active",
+          "type": "string"
+        },
+        {
+          "const": "stale",
+          "type": "string"
+        },
+        {
+          "const": "dead",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "type": "string"
+        }
+      ]
+    },
+    "createdAt": {
+      "type": "number"
+    },
+    "expiresAt": {
+      "type": "number"
+    },
+    "lastPolledAt": {
+      "type": "number"
+    },
+    "stoppedAt": {
+      "type": "number"
+    },
+    "madeBy": {
+      "type": "string"
+    },
+    "note": {
+      "maxLength": 200,
+      "type": "string"
+    }
+  }
+}

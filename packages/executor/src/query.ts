@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { EXEC_QUERY_OPS, type CatalogEntry, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult, type ModelSourceError, type ModelSourceResult } from '@agents-io/protocol';
+import { CONSENT_CODE_PATTERN, EXEC_QUERY_OPS, type CatalogEntry, type ExecPaneInfo, type ExecQuery, type ExecQueryError, type ExecQueryResult, type ModelSourceError, type ModelSourceResult } from '@agents-io/protocol';
 import { readPaneDefault, type ExecutorConfig, type Instance, type PaneSettings } from './config.js';
 import { resolveCwd } from './open-args.js';
+import { SCREEN_LINES } from './observe/screen.js';
 import type { PaneHerdr } from './pane/herdr.js';
 
 /*
@@ -40,8 +41,12 @@ export type QueryPast = (args: Record<string, unknown>) => Promise<{ ok: true; v
 
 /** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`); `past`: it lists its sessions (feature `past`); `pastInfo`: one session's metadata (`past.info.get`). */
 export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels, past?: QueryPast, pastInfo?: QueryPast): Promise<ExecQueryResult> {
-  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past) || (q.op === 'past.info.get' && !pastInfo))
+  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past) || (q.op === 'past.info.get' && !pastInfo) || (q.op === 'pane.screen.check' && !herdr))
     return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
+  if (q.op === 'pane.screen.check') {
+    const r = await paneScreenCheck(q.args, cfg, herdr!);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
   if (q.op === 'models.list') return { t: 'qr', qid: q.qid, ok: true, value: await models!.list() };
   if (q.op === 'past.list') {
     const r = await past!(q.args);
@@ -80,6 +85,30 @@ export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: Pan
     value = { ...value, pane: p.value };
   }
   return { t: 'qr', qid: q.qid, ok: true, value };
+}
+
+/**
+ * Feature `listen.line` (INVARIANTS OV-4, RF-17): read-only check whether a single-use consent
+ * challenge token (`CONSENT_CODE_PATTERN`) was echoed inside `pane`. Returns ONLY `{ matched }`;
+ * raw screen text never leaves the executor (OV-8, OV-10).
+ */
+export async function paneScreenCheck(
+  args: Record<string, unknown>,
+  cfg: ExecutorConfig,
+  herdr: PaneHerdr,
+): Promise<{ ok: true; value: { matched: boolean } } | { ok: false; error: ExecQueryError }> {
+  const pane = typeof args.pane === 'string' && args.pane.trim() ? args.pane.trim() : undefined;
+  const token = typeof args.token === 'string' ? args.token : undefined;
+  if (!pane) return { ok: false, error: no('invalid_args', 'pane id is required', { field: 'pane' }) };
+  if (!token || !CONSENT_CODE_PATTERN.test(token)) return { ok: false, error: no('invalid_args', 'token must be a valid consent challenge code', { field: 'token' }) };
+  const want = typeof args.server === 'string' && args.server !== '' ? args.server : cfg.pane?.server;
+  const c = await herdr.check(want);
+  if (!c.ok) return { ok: false, error: no('herdr_unavailable', `${c.message} on this machine`, { reason: c.reason, ...(want !== undefined ? { server: want } : {}) }) };
+  const raw = await herdr.read(c.server, pane, SCREEN_LINES);
+  if (raw === undefined) return { ok: true, value: { matched: false } };
+  // eslint-disable-next-line no-control-regex
+  const plain = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g, '');
+  return { ok: true, value: { matched: plain.includes(token) } };
 }
 
 /**
