@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
@@ -268,6 +268,66 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(list.map((l) => [l.pid, l.entry.bound, l.entry.nativeId ?? '-', l.entry.note ?? ''])).toEqual([
       [201, true, 's-live', ''],
       [202, false, '-', "its registry file names no session id: can't tell which conversation is its"],
+    ]);
+  });
+
+  it('discovers agy in herdr via agent_session (with custom agyHomes), and keeps agy outside herdr or without a herdr id unbound without guessing', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy-home');
+    const app = join(base, 'app');
+    mkdirSync(app, { recursive: true });
+    const ID_OK = '11111111-2222-4333-8444-555555555555';
+    const ID_START = '22222222-3333-4444-8555-666666666666';
+    const logs = join(agyHome, 'brain', ID_OK, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' }) + '\n');
+
+    expect(harnessOf('agy --model model-a')).toBe('agy');
+    expect(harnessOf('agy acp')).toBeUndefined();
+
+    const fakes: FakeProc[] = [
+      { pid: 10, ppid: 1, startSec: T - 100, command: 'herdr' },
+      { pid: 20, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 21, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 22, ppid: 10, startSec: T - 90, command: '-zsh' },
+      { pid: 30, ppid: 1, startSec: T - 80, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+      { pid: 31, ppid: 30, startSec: T - 70, command: '-zsh' },
+      { pid: 201, ppid: 20, startSec: T + 1, command: 'agy --model model-a' }, // herdr + id + transcript: bound
+      { pid: 202, ppid: 21, startSec: T + 2, command: 'agy' }, // herdr + id, transcript not yet written: starting
+      { pid: 203, ppid: 22, startSec: T + 3, command: 'agy' }, // herdr, no agent_session id: unbound
+      { pid: 204, ppid: 31, startSec: T + 4, command: 'agy' }, // outside herdr: unbound
+      { pid: 205, ppid: 20, startSec: T + 5, command: 'agy acp' }, // non-interactive acp: ignored
+    ];
+
+    const herdrExec = async (_path: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') {
+        return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 'term_1', revision: 1, agent: 'agy', agent_status: 'working', cwd: app, agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: ID_OK } },
+              { pane_id: 'w1:p2', terminal_id: 'term_2', revision: 1, agent: 'agy', agent_status: 'idle', cwd: app, agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: ID_START } },
+              { pane_id: 'w1:p3', terminal_id: 'term_3', revision: 1, agent: 'agy', agent_status: 'idle', cwd: app },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const p = args[3];
+        const shell = p === 'w1:p1' ? 20 : p === 'w1:p2' ? 21 : 22;
+        return JSON.stringify({ result: { process_info: { shell_pid: shell } } });
+      }
+      return undefined;
+    };
+
+    const list = await new Discovery({ claudeConfigDirs: [], agyHomes: [agyHome], ps: () => psText(fakes), home: base, cwdRoots: [base], herdrExec }).scan();
+    expect(list.map((l) => [l.pid, l.entry.harness, l.entry.kind, l.entry.bound, l.entry.nativeId ?? '-', l.entry.state, l.entry.input, l.entry.note ?? ''])).toEqual([
+      [201, 'observe-agy', 'agy', true, ID_OK, 'running', 'none', ''],
+      [202, 'observe-agy', 'agy', false, ID_START, 'idle', 'none', 'starting: no transcript yet'],
+      [203, 'observe-agy', 'agy', false, '-', 'idle', 'none', expect.stringContaining('did not report a session id')],
+      [204, 'observe-agy', 'agy', false, '-', 'unknown', 'none', expect.stringContaining('outside herdr')],
     ]);
   });
 });

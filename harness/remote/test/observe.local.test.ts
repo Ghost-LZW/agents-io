@@ -188,4 +188,33 @@ describe('adopting a terminal agent the host already follows (observe-only §2.3
     expect(resolve({ observe: { adopt: 'mux' } }).observeAdopt).toEqual({ default: 'mux', perMachine: {} });
     expect(resolve({ observe: { adopt: { local: 'mux', 'box-a': 'all' } } }).observeAdopt).toEqual({ default: 'ask', perMachine: { local: 'mux', 'box-a': 'all' } });
   });
+
+  it('classifies observe-agy chat availability cleanly: adoptable, adopted, starting, and outside-herdr/no-id not_readable', () => {
+    const base = { machine: 'box-a', machineId: MACHINE, machineLive: true, at: 1, harness: 'observe-agy', kind: 'agy', live: true, startedAt: 1, state: 'idle', input: 'none' } as const;
+    expect(chatAvailabilityOf({ ...base, ref: 'd_ag1', nativeId: A, bound: true, where: { mux: 'herdr', server: 'default', pane: 'w1:p1' } })).toEqual({ status: 'adoptable' });
+    expect(chatAvailabilityOf({ ...base, ref: 'd_ag1', nativeId: A, bound: true, session: observeSessionKey(MACHINE, A), where: { mux: 'herdr', server: 'default', pane: 'w1:p1' } })).toEqual({ status: 'adopted' });
+    expect(chatAvailabilityOf({ ...base, ref: 'd_ag2', nativeId: B, bound: false, note: 'starting: no transcript yet', where: { mux: 'herdr', server: 'default', pane: 'w1:p2' } })).toEqual({
+      status: 'not_readable',
+      reason: 'starting',
+      message: 'starting: no transcript yet',
+    });
+    expect(
+      chatAvailabilityOf({
+        ...base,
+        ref: 'd_ag3',
+        bound: false,
+        note: 'agy outside herdr has no session id: run agy inside a herdr pane so agents-io can bind its transcript',
+        where: { mux: 'none', terminal: 'iTerm2' },
+      }),
+    ).toMatchObject({ status: 'not_readable', reason: 'no_transcript' });
+    expect(
+      chatAvailabilityOf({
+        ...base,
+        ref: 'd_ag4',
+        bound: false,
+        note: 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration',
+        where: { mux: 'herdr', server: 'default', pane: 'w1:p4' },
+      }),
+    ).toMatchObject({ status: 'not_readable', reason: 'no_transcript' });
+  });
 });

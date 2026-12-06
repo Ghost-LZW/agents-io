@@ -18,6 +18,7 @@ import { PaneCards, type CardsPace, type OpenCard } from './cards.js';
 import { PaneInput, type InputPace, type InputState, type InputStep } from './input.js';
 import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
+import { AGY_PLAN_HINT, AgyTranscriptParser, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
 import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
@@ -157,7 +158,7 @@ export interface ObservePace {
 }
 
 export interface ObserveHarnessOptions {
-  /** The instance name (`observe-claude`, `observe-codex`). */
+  /** The instance name (`observe-claude`, `observe-codex`, `observe-agy`). */
   name: string;
   /** The harness kind this observe instance projects (default `'claude-code'`). */
   kind?: ObservedKind;
@@ -193,7 +194,7 @@ export class ObserveHarness implements HarnessAdapter {
     const cursor = isObsCursor(raw) ? raw : undefined;
     const inputRaw = args.options?.[INPUT_OPTION];
     const input = isInputOption(inputRaw) ? inputRaw : undefined;
-    const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : 'claude-code');
+    const kind: ObservedKind = this.o.kind ?? (this.o.name === 'observe-codex' ? 'codex' : this.o.name === 'observe-agy' ? 'agy' : 'claude-code');
     const live = (await this.o.observer.snapshot(1000)).find((l) => l.entry.kind === kind && l.entry.bound && l.entry.nativeId === id && l.path !== undefined);
     let s: ObserveSession;
     if (live) {
@@ -570,6 +571,15 @@ export class ObserveSession implements HarnessSession {
       this.n = 0;
     }
     const parsed = this.parser.line(l.value);
+    const emitModelIfChanged = () => {
+      const model = this.parser.modelId;
+      if (model !== undefined && model !== this.reportedModel) {
+        this.reportedModel = model;
+        this.n += 1;
+        if (this.replaying && model === this.emittedModel) return;
+        this.out(this.ready(model), { turnStart: this.turnStart, n: this.n });
+      }
+    };
     // The receipt of typed input (§5.3 step 6): a native turn that is a host turn carries its id.
     for (const e of this.input ? this.input.lineEvents(l.value, l.offset, parsed) : parsed) {
       if (e.body.t === 'turn.started') {
@@ -580,22 +590,17 @@ export class ObserveSession implements HarnessSession {
           this.sentTurn = e.body.turnId;
         }
       }
+      if (e.body.t === 'turn.completed') emitModelIfChanged();
       this.n += 1;
-      // A rewritten transcript read again: what was sent of this turn is not sent again; the first new event ends the replay.
+      // A rewritten transcript read again: what was sent of this turn is not sent again.
       const key = onceKey(e);
       if (key !== undefined) {
         if (this.replaying && this.sent.has(key)) continue;
-        this.replaying = false;
         this.sent.add(key);
       }
       this.out(e, { turnStart: this.turnStart, n: this.n });
     }
-    const model = this.parser.modelId;
-    if (model !== undefined && model !== this.reportedModel) {
-      this.reportedModel = model;
-      this.n += 1;
-      this.out(this.ready(model), { turnStart: this.turnStart, n: this.n });
-    }
+    emitModelIfChanged();
   }
 
   /**
@@ -617,6 +622,7 @@ export class ObserveSession implements HarnessSession {
   private newParser(): TranscriptParser {
     if (this.o.kind === 'codex') return new CodexTranscriptParser({ fileKey: this.fileKey });
     const cwd = this.target?.cwd;
+    if (this.o.kind === 'agy') return new AgyTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
     return new ClaudeTranscriptParser({ fileKey: this.fileKey, ...(cwd ? { cwd } : {}) });
   }
 
@@ -624,6 +630,14 @@ export class ObserveSession implements HarnessSession {
     if (this.o.kind === 'codex') {
       return {
         opensTurn: codexOpensTurn,
+        ...(turns !== undefined ? { turns, maxWindow: HISTORY_MAX_WINDOW } : {}),
+      };
+    }
+    if (this.o.kind === 'agy') {
+      return {
+        opensTurn: agyOpensTurn,
+        isPlan: agyIsPlan,
+        planHint: AGY_PLAN_HINT,
         ...(turns !== undefined ? { turns, maxWindow: HISTORY_MAX_WINDOW } : {}),
       };
     }
@@ -679,16 +693,19 @@ export class ObserveSession implements HarnessSession {
   }
 
   private newTail(start: number): JsonlTail {
+    const log = (m: string) => this.o.log?.('debug', `observe ${this.native}: ${m}`);
     const opts =
       this.o.kind === 'codex'
-        ? { keyOf: codexKey, log: (m: string) => this.o.log?.('debug', `observe ${this.native}: ${m}`) }
-        : { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log: (m: string) => this.o.log?.('debug', `observe ${this.native}: ${m}`) };
+        ? { keyOf: codexKey, log }
+        : this.o.kind === 'agy'
+          ? { keyOf: agyKey, verifyTail: true, log }
+          : { skipPrefixes: CLAUDE_SKIP_PREFIXES, keyOf: claudeKey, log };
     return new JsonlTail(this.path, opts, start);
   }
 
   /** The cross-turn parser state (mode, model, whether turns end on `turn_duration`) from the lines before `to`, emitting nothing. */
   private prime(to: number): void {
-    primeClaude(this.parser, this.path, to, this.o.kind === 'codex' ? [] : CLAUDE_SKIP_PREFIXES);
+    primeClaude(this.parser, this.path, to, this.o.kind === 'claude-code' ? CLAUDE_SKIP_PREFIXES : []);
   }
 
   private drain(): void {
@@ -696,7 +713,8 @@ export class ObserveSession implements HarnessSession {
       const r = this.tail!.poll();
       if (r.rewritten === 'lost') {
         // Read the last turn again with a fresh parser: its ids are the same, and what was sent of it is not sent again.
-        this.signal([notice('the transcript was rewritten; reading from the start of its last turn')]);
+        if (this.o.kind === 'agy') this.o.log?.('debug', `observe ${this.native}: transcript rewritten in place; re-reading last turn`);
+        else this.signal([notice('the transcript was rewritten; reading from the start of its last turn')]);
         this.replaying = true;
         let start = 0;
         try {
@@ -704,12 +722,15 @@ export class ObserveSession implements HarnessSession {
         } catch {}
         this.parser = this.newParser();
         this.prime(start);
-        this.reportedModel = this.emittedModel;
+        this.reportedModel = this.parser.modelId;
         this.tail!.reset(start);
         continue;
       }
       for (const l of r.lines) this.line(l);
-      if (!r.lines.length) return;
+      if (!r.lines.length) {
+        this.replaying = false;
+        return;
+      }
     }
   }
 
@@ -865,7 +886,7 @@ export class ObserveSession implements HarnessSession {
           t: 'request.opened',
           requestId,
           kind: 'question',
-          title: `${this.o.kind === 'codex' ? 'Codex' : 'Claude Code'} is waiting for an answer in its terminal`,
+          title: `${this.o.kind === 'codex' ? 'Codex' : this.o.kind === 'agy' ? 'Antigravity' : 'Claude Code'} is waiting for an answer in its terminal`,
           risk: {},
           questions: [{ id: 'blocked', text: `Waiting for an answer in its terminal (${where}).` }],
           allowedDecisions: [],

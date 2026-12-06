@@ -277,4 +277,80 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await sClean.close('test');
     expect(cleanEvs.filter((e) => e.body.t === 'session.ready')).toEqual([]);
   });
+
+  it('observe-agy: adopts a herdr agy pane, reports transcript model, handles in-place status rewrites without duplicates, and stays read only #OV-3 #OV-6', async () => {
+    const base = tmp();
+    const agyHome = join(base, 'agy');
+    const agyId = '33333333-4444-4555-8666-777777777777';
+    const logsDir = join(agyHome, 'brain', agyId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcript = join(logsDir, 'transcript.jsonl');
+
+    const step0 = { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-06T00:00:00Z', content: '<USER_REQUEST>\nCheck status\n</USER_REQUEST>' };
+    const step1Running = { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-12-06T00:00:01Z', model: 'agy-model-alpha', thinking: 'Reading logs', tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo ok"' } }] };
+    const step2Running = { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: '2026-12-06T00:00:02Z', content: 'running...' };
+    writeFileSync(transcript, [step0, step1Running, step2Running].map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: PID, ppid: 200, startSec: T, command: 'agy --model agy-model-alpha' },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [{ pane_id: 'w1:p1', terminal_id: 'term_agy', revision: 1, agent: 'agy', agent_status: 'working', cwd: CWD, agent_session: { agent: 'agy', kind: 'id', source: 'herdr:antigravity_cli', value: agyId } }],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 200 } } });
+      return undefined;
+    };
+
+    const observer = new Observer({ claudeConfigDirs: [], agyHomes: [agyHome], ps, herdrExec, scanMs: 30 });
+    const agyHarness = new ObserveHarness({ name: 'observe-agy', kind: 'agy', observer, pace: { runningMs: 10, idleMs: 20, scanMs: 30 }, alive: () => true });
+    stops.push(() => agyHarness.dispose());
+    const agyRun = { harness: 'observe-agy', model: '', profile: 'default' };
+
+    const s1 = await agyHarness.open({ sessionKey: 'b-ag', generation: 1, cwd: '/', run: agyRun, resume: agyId });
+    const first = await collect(s1, (evs) => evs.some((e) => e.body.t === 'session.ready'));
+    expect(first[0]!.body).toMatchObject({
+      t: 'session.bound',
+      nativeId: agyId,
+      observe: { input: 'none', answers: 'none', interrupt: 'none', fidelity: 'transcript', pane: { mux: 'herdr', server: 'default', id: 'w1:p1' } },
+    });
+    expect(first.find((e) => e.body.t === 'session.ready')!.body).toEqual({ t: 'session.ready', nativeId: agyId, model: 'agy-model-alpha' });
+    await expect(s1.startTurn('t1', [], agyRun)).rejects.toMatchObject({ code: 'input_unavailable' });
+
+    // In-place rewrite (same inode): step 1 and step 2 flip RUNNING → DONE, and step 3 finishes the turn.
+    const step1Done = { ...step1Running, status: 'DONE' };
+    const step2Done = { ...step2Running, status: 'DONE', content: 'ok' };
+    const step3Done = { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-06T00:00:03Z', model: 'agy-model-beta', content: 'Everything is healthy.' };
+    writeFileSync(transcript, [step0, step1Done, step2Done, step3Done].map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const rest = await collect(s1, completed, 3000);
+    await s1.close('test');
+
+    const all = [...first, ...rest];
+    // No duplicate turn.started, item.started, or reasoning after in-place rewrite replay.
+    expect(all.filter((e) => e.body.t === 'turn.started')).toHaveLength(1);
+    expect(all.filter((e) => e.body.t === 'item.started')).toHaveLength(1);
+    expect(all.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'reasoning')).toHaveLength(1);
+    expect(all.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'command')).toEqual([
+      expect.objectContaining({ body: expect.objectContaining({ item: expect.objectContaining({ status: 'completed', result: expect.objectContaining({ preview: 'ok' }) }) }) }),
+    ]);
+    expect(all.find((e) => e.body.t === 'text.snapshot' && e.body.final)!.body).toMatchObject({ text: 'Everything is healthy.', final: true });
+    expect(all.filter((e) => e.body.t === 'session.ready').map((e) => e.body)).toEqual([
+      { t: 'session.ready', nativeId: agyId, model: 'agy-model-alpha' },
+      { t: 'session.ready', nativeId: agyId, model: 'agy-model-beta' },
+    ]);
+    // Reopen from final cursor emits no duplicate turn/item/text/ready events.
+    const s2 = await agyHarness.open({ sessionKey: 'b-ag', generation: 2, cwd: '/', run: agyRun, resume: agyId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(all.at(-1)!) } });
+    const afterReopen = await collect(s2, () => false, 200);
+    await s2.close('test');
+    expect(afterReopen.filter((e) => e.body.t !== 'session.bound')).toEqual([]);
+  });
 });

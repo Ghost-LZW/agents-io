@@ -1,0 +1,757 @@
+import { createHash } from 'node:crypto';
+import { extname } from 'node:path';
+import type { Body, BodyOf, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
+
+type PlanStep = BodyOf<'plan.updated'>['steps'][number];
+
+/*
+ * Antigravity CLI (`agy`) transcript lines → session events, passively (docs/design/observe-only §15.4).
+ * Reads `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl` (steps: `USER_INPUT`,
+ * `PLANNER_RESPONSE`, `GENERIC`, `ERROR_MESSAGE`, `CHECKPOINT`, `SYSTEM_MESSAGE`). Deterministic:
+ * turn and item ids come from `fileKey` and `step_index`, never byte offsets (OV-6). Handles both
+ * duplicate `step_index` updates (a `RUNNING` step later appended as `DONE`/`ERROR`) and out-of-order
+ * parallel tool results (`step_index` matching `plannerStep + 1 + toolIdx`). Never carries raw image
+ * bytes: images are emitted as `ItemMedia` references only.
+ */
+
+type Line = Record<string, any>;
+
+export interface AgyParserOptions {
+  /** 8 base32 characters of a hash of the native id and the transcript's file name. */
+  fileKey: string;
+  /** For display paths in tool summaries. */
+  cwd?: string;
+  /** `result.preview` length. Default 400. */
+  previewChars?: number;
+  now?: () => number;
+}
+
+const TITLE_MAX = 200;
+const FULL_PROMPT_MAX = 24_000;
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.heif', '.bmp', '.tif', '.tiff']);
+const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+const ATTACHED_IMAGES_RE = /<attached_images>([\s\S]*?)<\/attached_images>/g;
+const STRIP_BLOCKS: readonly RegExp[] = [
+  /<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g,
+  /<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g,
+  /<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/g,
+  /<attached_images>[\s\S]*?<\/attached_images>/g,
+];
+const INTERRUPTED_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?:\s+please continue\b.*)?$/i;
+const TIMESTAMP_HEADER_RE = /^(?:Created At: [^\r\n]*\r?\n)(?:Completed At: [^\r\n]*\r?\n)?(?:Output:\r?\n)?/;
+const TRUNCATION_RE = /\n?<truncated \d+ bytes>\n?/;
+const MCP_TOOL_RE = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
+
+const oneLine = (s: string, max: number): string => {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, Math.max(0, max - 1))}…` : t;
+};
+
+const clipPreview = (text: string, max: number): { preview: string; truncated: boolean } => {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return { preview: trimmed, truncated: false };
+  return { preview: `${trimmed.slice(0, Math.max(0, max - 1))}…`, truncated: true };
+};
+
+export function isAgyRunningStatus(status: unknown): boolean {
+  if (typeof status !== 'string') return false;
+  switch (status.trim().toUpperCase()) {
+    case 'RUNNING':
+    case 'PENDING':
+    case 'IN_PROGRESS':
+    case 'QUEUED':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isAgyCancelledStatus(status: unknown): boolean {
+  if (typeof status !== 'string') return false;
+  const s = status.trim().toUpperCase();
+  return s === 'CANCELLED' || s === 'CANCELED' || s === 'CORTEX_STEP_STATUS_CANCELLED' || s === 'CORTEX_STEP_STATUS_CANCELED';
+}
+
+function isImagePath(p: string | undefined): boolean {
+  if (!p) return false;
+  return IMAGE_EXTS.has(extname(p).toLowerCase());
+}
+
+/** Convert a local `file://` URI or plain path to a clean path, rejecting control chars and query/fragment. */
+function localMediaPath(ref: string | undefined): string | undefined {
+  if (!ref) return undefined;
+  let s = ref.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return undefined;
+  if (/^file:\/\//i.test(s)) {
+    if (/[?#\\]/.test(s)) return undefined;
+    try {
+      const u = new URL(s);
+      if (u.username || u.password || (u.hostname && u.hostname.toLowerCase() !== 'localhost')) return undefined;
+      s = decodeURIComponent(u.pathname);
+    } catch {
+      return undefined;
+    }
+  }
+  return s || undefined;
+}
+
+function extractStepMedia(raw: unknown, source: ItemMedia['source'], seenPaths?: Set<string>): ItemMedia[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ItemMedia[] = [];
+  const seen = seenPaths ?? new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const m = entry as Line;
+    const mime = typeof m.mime_type === 'string' && m.mime_type ? m.mime_type : typeof m.mimeType === 'string' && m.mimeType ? m.mimeType : undefined;
+    const path = localMediaPath(typeof m.uri === 'string' ? m.uri : typeof m.path === 'string' ? m.path : undefined);
+    const isImg = (mime !== undefined && mime.toLowerCase().startsWith('image/')) || isImagePath(path);
+    if (!isImg) continue;
+    if (path) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+    }
+    const bytes = !path && typeof m.data === 'string' && m.data.length > 0 ? Math.floor((m.data.length * 3) / 4) : undefined;
+    if (!path && bytes === undefined && !mime) continue;
+    out.push({ kind: 'image', source, ...(mime ? { mime } : {}), ...(path ? { path } : {}), ...(bytes !== undefined ? { bytes } : {}) });
+  }
+  return out;
+}
+
+/** Extract clean user prompt text and any `<attached_images>` paths from `USER_INPUT.content`. */
+export function agyCleanUserText(raw: string): { text: string; attachedImages: string[] } {
+  const attachedImages: string[] = [];
+  const collectImages = (s: string) => {
+    ATTACHED_IMAGES_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ATTACHED_IMAGES_RE.exec(s)) !== null) {
+      for (const line of m[1]!.split('\n')) {
+        const p = localMediaPath(line);
+        if (p && !attachedImages.includes(p)) attachedImages.push(p);
+      }
+    }
+  };
+  collectImages(raw);
+  const req = USER_REQUEST_RE.exec(raw);
+  let text = req ? req[1]! : raw;
+  for (const re of STRIP_BLOCKS) text = text.replace(re, '');
+  return { text: text.trim(), attachedImages };
+}
+
+/** Decode a single value from agy's compact transcript `tool_calls[].args` (which JSON-encodes string values). */
+export function decodeAgyArg(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  // A string clipped by the compact exporter may start with `"` and have no closing quote.
+  if (trimmed.startsWith('"') && TRUNCATION_RE.test(trimmed)) {
+    const head = trimmed.slice(1).split(TRUNCATION_RE)[0] ?? '';
+    return head.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function decodeAgyArgs(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) out[k] = decodeAgyArg(v);
+  return out;
+}
+
+function strArg(args: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+/** Parse `update_steps` / `todo_write` tool args into `PlanStep[]`. */
+export function agyPlanSteps(name: string, rawArgs: unknown): PlanStep[] | undefined {
+  if (name !== 'update_steps' && name !== 'todo_write' && name !== 'TodoWrite') return undefined;
+  const args = decodeAgyArgs(rawArgs);
+  const rawSteps = args.steps ?? args.todos;
+  const arr = typeof rawSteps === 'string' ? (() => { try { return JSON.parse(rawSteps); } catch { return undefined; } })() : rawSteps;
+  if (!Array.isArray(arr) || !arr.length) return undefined;
+  const steps: PlanStep[] = [];
+  for (const s of arr) {
+    if (!s || typeof s !== 'object') continue;
+    const o = s as Record<string, unknown>;
+    const text = typeof o.title === 'string' ? o.title.trim() : typeof o.content === 'string' ? o.content.trim() : typeof o.text === 'string' ? o.text.trim() : '';
+    if (!text) continue;
+    const rawStatus = typeof o.status === 'string' ? o.status.trim().toLowerCase() : '';
+    const status: PlanStep['status'] = rawStatus === 'done' || rawStatus === 'completed' ? 'completed' : rawStatus === 'in_progress' ? 'in_progress' : 'pending';
+    steps.push({ text, status });
+  }
+  return steps.length ? steps : undefined;
+}
+
+function stripToolTimestamps(text: string): string {
+  return text.replace(TIMESTAMP_HEADER_RE, '');
+}
+
+/**
+ * Rewrite-resume key for an agy transcript line (`JsonlTail`). Includes step index, type, status,
+ * timestamp, and a short digest of rendered fields so an in-place status or content mutation does
+ * not match an older key (triggering a clean turn replay rather than silently skipping the update).
+ */
+export const agyKey = (v: unknown): string | undefined => {
+  const l = v as Line | null;
+  if (!l || typeof l !== 'object' || typeof l.type !== 'string') return undefined;
+  const idx = typeof l.step_index === 'number' ? String(l.step_index) : '?';
+  const status = typeof l.status === 'string' ? l.status : '';
+  const created = typeof l.created_at === 'string' ? l.created_at : '';
+  const h = createHash('sha256')
+    .update(JSON.stringify([l.content ?? '', l.thinking ?? '', l.error ?? '', l.tool_calls ?? null, l.media ?? null, l.model ?? '']))
+    .digest('hex')
+    .slice(0, 12);
+  return `ag:${idx}:${l.type}:${status}:${created}:${h}`;
+};
+
+/** An agy transcript line that opens a turn (for `findOpening`). */
+export function agyOpensTurn(value: unknown): boolean {
+  const v = value as Line | null;
+  return !!v && typeof v === 'object' && v.type === 'USER_INPUT';
+}
+
+/** An agy transcript line whose tool call carries a plan (for `findOpening`). */
+export function agyIsPlan(value: unknown): boolean {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object' || v.type !== 'PLANNER_RESPONSE' || !Array.isArray(v.tool_calls)) return false;
+  return v.tool_calls.some((tc: Line) => typeof tc?.name === 'string' && agyPlanSteps(tc.name, tc.args) !== undefined);
+}
+
+export const AGY_PLAN_HINT = '"update_steps"';
+
+function levelOf(b: Body): HarnessEvent['level'] {
+  switch (b.t) {
+    case 'item.started':
+    case 'item.completed':
+    case 'plan.updated':
+    case 'usage':
+      return 'detail';
+    default:
+      return 'primary';
+  }
+}
+
+function audienceOf(b: Body): HarnessEvent['audience'] {
+  switch (b.t) {
+    case 'text.snapshot':
+      return 'answer';
+    case 'item.started':
+    case 'item.completed':
+    case 'plan.updated':
+      return 'commentary';
+    default:
+      return 'status';
+  }
+}
+
+function classifyTool(name: string, args: Record<string, unknown>): { type: ItemSummary['type']; title: string; inputSummary?: string; tool?: { server: string; name: string }; readPath?: string } {
+  const low = name.toLowerCase();
+  const mcp = MCP_TOOL_RE.exec(name);
+  if (mcp) {
+    const server = mcp[1]!;
+    const toolName = mcp[2]!;
+    return { type: 'mcp_tool', title: `${server}.${toolName}`, tool: { server, name: toolName } };
+  }
+  switch (low) {
+    case 'run_command':
+    case 'bash':
+    case 'command_status':
+    case 'send_command_input': {
+      const cmd = strArg(args, 'CommandLine', 'command', 'Input', 'toolSummary');
+      return {
+        type: 'command',
+        title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
+        ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
+      };
+    }
+    case 'write_file':
+    case 'write_to_file':
+    case 'write': {
+      const p = strArg(args, 'Path', 'TargetFile', 'file_path', 'path');
+      return {
+        type: 'file_change',
+        title: p ? `Write: ${oneLine(p, 80)}` : 'Write',
+        ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+      };
+    }
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'multi_edit':
+    case 'edit': {
+      const p = strArg(args, 'Path', 'TargetFile', 'file_path', 'path');
+      return {
+        type: 'file_change',
+        title: p ? `Edit: ${oneLine(p, 80)}` : 'Edit',
+        ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+      };
+    }
+    case 'read_file':
+    case 'view_file':
+    case 'view_file_outline':
+    case 'view_code_item':
+    case 'read': {
+      const p = strArg(args, 'Path', 'AbsolutePath', 'file_path', 'path');
+      return {
+        type: 'tool',
+        title: p ? `Read: ${oneLine(p, 80)}` : 'Read',
+        ...(p ? { inputSummary: oneLine(p, 120), readPath: p } : {}),
+      };
+    }
+    case 'list_dir':
+    case 'ls': {
+      const p = strArg(args, 'DirectoryPath', 'Path', 'path');
+      return {
+        type: 'tool',
+        title: p ? `List: ${oneLine(p, 80)}` : 'List',
+        ...(p ? { inputSummary: oneLine(p, 120) } : {}),
+      };
+    }
+    case 'grep_search':
+    case 'grep': {
+      const q = strArg(args, 'Query', 'Pattern', 'pattern');
+      const p = strArg(args, 'SearchPath', 'Path', 'path');
+      const summary = [q, p ? `in ${p}` : undefined].filter(Boolean).join(' ');
+      return {
+        type: 'tool',
+        title: q ? `Grep: ${oneLine(q, 80)}` : 'Grep',
+        ...(summary ? { inputSummary: oneLine(summary, 120) } : {}),
+      };
+    }
+    case 'find_by_name':
+    case 'glob': {
+      const q = strArg(args, 'Pattern', 'pattern');
+      const p = strArg(args, 'SearchDirectory', 'Path', 'path');
+      const summary = [q, p ? `in ${p}` : undefined].filter(Boolean).join(' ');
+      return {
+        type: 'tool',
+        title: q ? `Glob: ${oneLine(q, 80)}` : 'Glob',
+        ...(summary ? { inputSummary: oneLine(summary, 120) } : {}),
+      };
+    }
+    case 'search_web':
+    case 'web_search': {
+      const q = strArg(args, 'query', 'Query');
+      return {
+        type: 'web_search',
+        title: q ? `WebSearch: ${oneLine(q, 80)}` : 'WebSearch',
+        ...(q ? { inputSummary: oneLine(q, 120) } : {}),
+      };
+    }
+    case 'read_url_content':
+    case 'web_fetch': {
+      const u = strArg(args, 'Url', 'url');
+      return {
+        type: 'web_search',
+        title: u ? `WebFetch: ${oneLine(u, 80)}` : 'WebFetch',
+        ...(u ? { inputSummary: oneLine(u, 120) } : {}),
+      };
+    }
+    case 'invoke_subagent': {
+      const role = strArg(args, 'Role', 'TypeName', 'toolSummary');
+      const prompt = strArg(args, 'Prompt', 'prompt');
+      const title = role && prompt ? `Subagent(${oneLine(role, 40)}): ${oneLine(prompt, 80)}` : role ? `Subagent: ${oneLine(role, 80)}` : prompt ? `Subagent: ${oneLine(prompt, 80)}` : 'Subagent';
+      return {
+        type: 'subagent',
+        title,
+        ...(prompt ? { inputSummary: oneLine(prompt, 120) } : role ? { inputSummary: oneLine(role, 120) } : {}),
+      };
+    }
+    case 'send_message':
+    case 'manage_subagents':
+    case 'swarm':
+    case 'run_workflow': {
+      const detail = strArg(args, 'Description', 'action', 'Action', 'Recipient', 'brief', 'Message');
+      return {
+        type: 'subagent',
+        title: detail ? `${name}: ${oneLine(detail, 80)}` : name,
+        ...(detail ? { inputSummary: oneLine(detail, 120) } : {}),
+      };
+    }
+    default: {
+      const summary = strArg(args, 'toolSummary', 'Description', 'Path', 'path', 'query', 'Action', 'action');
+      return {
+        type: 'tool',
+        title: summary ? `${name}: ${oneLine(summary, 80)}` : name || 'tool',
+        ...(summary ? { inputSummary: oneLine(summary, 120) } : {}),
+      };
+    }
+  }
+}
+
+interface OpenTool {
+  item: ItemSummary;
+  readPath?: string;
+}
+
+interface AgyTurn {
+  turnId: string;
+  openStep: number;
+  hadPlanner: boolean;
+  /** Ordered planner step texts (`stepIdx` → text), so a RUNNING → DONE update replaces in place. */
+  textByStep: Map<number, string>;
+  lastWords?: string;
+  finalEmitted: boolean;
+  emittedThinking: Set<number>;
+  emittedTools: Set<number>;
+  completedGeneric: Set<number>;
+  /** Per-step usage (`stepIdx` → token counts), summed at turn completion. */
+  usageByStep: Map<number, Record<string, number>>;
+}
+
+export class AgyTranscriptParser {
+  private turn: AgyTurn | undefined;
+  private model = '';
+  private results = 0;
+  private out: HarnessEvent[] = [];
+  private ts = 0;
+  private seq = 0;
+  private tools = new Map<string, OpenTool>();
+  /** Expected `GENERIC` `step_index` → `itemId` (for out-of-order parallel tool completions). */
+  private expectedTools = new Map<number, string>();
+  /** Fallback FIFO queue of open tool `itemId`s. */
+  private pendingQueue: string[] = [];
+
+  constructor(private readonly o: AgyParserOptions) {}
+
+  get turnOpen(): boolean {
+    return this.turn !== undefined;
+  }
+
+  get turnId(): string | undefined {
+    return this.turn?.turnId;
+  }
+
+  get toolResults(): number {
+    return this.results;
+  }
+
+  get modelId(): string | undefined {
+    return this.model || undefined;
+  }
+
+  /** Cross-turn state before where reading starts (a reopen or first-page history import). */
+  prime(value: unknown): void {
+    const v = value as Line | null;
+    if (!v || typeof v !== 'object') return;
+    if (v.type === 'PLANNER_RESPONSE' && typeof v.model === 'string' && v.model.trim()) this.model = v.model.trim();
+  }
+
+  /** The plan line found before the opening (§4.2): only its plan, outside any turn. */
+  plan(value: unknown): HarnessEvent[] {
+    this.out = [];
+    const v = value as Line | null;
+    if (!v || typeof v !== 'object' || v.type !== 'PLANNER_RESPONSE' || !Array.isArray(v.tool_calls)) return this.out;
+    for (const tc of v.tool_calls as Line[]) {
+      const steps = typeof tc?.name === 'string' ? agyPlanSteps(tc.name, tc.args) : undefined;
+      if (steps) this.emit({ t: 'plan.updated', steps });
+    }
+    return this.out;
+  }
+
+  /**
+   * Live idle signal from herdr (`idle` / `done`): if a turn saw planner work and has no open tools
+   * left (e.g., ended after a tool call or stopped cleanly without a final text-only planner step),
+   * close the turn cleanly.
+   */
+  idle(): HarnessEvent[] {
+    this.out = [];
+    this.ts = (this.o.now ?? Date.now)();
+    if (this.turn && this.tools.size === 0 && this.turn.hadPlanner) this.complete('completed');
+    return this.out;
+  }
+
+  end(why: 'process_exited' | 'conversation_cleared'): HarnessEvent[] {
+    this.out = [];
+    this.ts = (this.o.now ?? Date.now)();
+    if (why === 'process_exited') this.complete('ambiguous', { code: 'process_exited', retryable: false, message: 'the terminal agent exited' });
+    else this.complete('interrupted', { code: 'conversation_cleared', retryable: false, message: 'the conversation was cleared in the terminal' });
+    return this.out;
+  }
+
+  line(value: unknown): HarnessEvent[] {
+    this.out = [];
+    const v = value as Line | null;
+    if (!v || typeof v !== 'object' || typeof v.type !== 'string') return this.out;
+    const ts = typeof v.created_at === 'string' ? Date.parse(v.created_at) : NaN;
+    this.ts = Number.isFinite(ts) ? ts : (this.o.now ?? Date.now)();
+    const stepIdx = typeof v.step_index === 'number' && Number.isInteger(v.step_index) && v.step_index >= 0 ? v.step_index : ++this.seq;
+    if (typeof v.step_index === 'number' && v.step_index > this.seq) this.seq = v.step_index;
+
+    switch (v.type) {
+      case 'USER_INPUT':
+        this.onUserInput(v, stepIdx);
+        break;
+      case 'PLANNER_RESPONSE':
+        this.onPlannerResponse(v, stepIdx);
+        break;
+      case 'GENERIC':
+        this.onGeneric(v, stepIdx);
+        break;
+      case 'ERROR_MESSAGE':
+        this.onErrorMessage(v);
+        break;
+      case 'CHECKPOINT':
+        this.onCheckpoint(stepIdx);
+        break;
+      case 'SYSTEM_MESSAGE':
+        // Background task / subagent notifications: wait for planner work before opening a harness turn.
+        break;
+      default:
+        break;
+    }
+    return this.out;
+  }
+
+  private openTurn(stepIdx: number, initiator: 'foreign' | 'harness'): AgyTurn {
+    if (this.turn) this.complete('completed');
+    const turnId = `o:${this.o.fileKey}:s${stepIdx}`;
+    const turn: AgyTurn = {
+      turnId,
+      openStep: stepIdx,
+      hadPlanner: false,
+      textByStep: new Map(),
+      finalEmitted: false,
+      emittedThinking: new Set(),
+      emittedTools: new Set(),
+      completedGeneric: new Set(),
+      usageByStep: new Map(),
+    };
+    this.turn = turn;
+    this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
+    return turn;
+  }
+
+  private ensureTurn(stepIdx: number, initiator: 'foreign' | 'harness'): AgyTurn {
+    return this.turn ?? this.openTurn(stepIdx, initiator);
+  }
+
+  private onUserInput(v: Line, stepIdx: number): void {
+    // Duplicate step_index for the same opening input (e.g. RUNNING → DONE status update): skip.
+    if (this.turn?.openStep === stepIdx) return;
+    const source = typeof v.source === 'string' ? v.source : '';
+    const initiator: 'foreign' | 'harness' = !source || source === 'USER_EXPLICIT' ? 'foreign' : 'harness';
+    const raw = typeof v.content === 'string' ? v.content : '';
+    const { text, attachedImages } = agyCleanUserText(raw);
+    const seenPaths = new Set<string>(attachedImages);
+    const media: ItemMedia[] = [
+      ...attachedImages.map((path): ItemMedia => ({ kind: 'image', path, source: 'user' })),
+      ...extractStepMedia(v.media, 'user', seenPaths),
+    ];
+    this.openTurn(stepIdx, initiator);
+    const imgTag = media.length ? `[${media.length} image${media.length > 1 ? 's' : ''}]` : '';
+    const title = [oneLine(text, TITLE_MAX), imgTag].filter(Boolean).join(' ') || (initiator === 'harness' ? 'a system prompt' : '(empty)');
+    const fullText = text && text !== title ? (text.length > FULL_PROMPT_MAX ? text.slice(0, FULL_PROMPT_MAX) : text) : undefined;
+    const itemId = `user:${this.o.fileKey}:s${stepIdx}`;
+    this.emit(
+      {
+        t: 'item.completed',
+        item: {
+          itemId,
+          type: 'user_message',
+          title,
+          status: 'completed',
+          ...(fullText ? { inputSummary: fullText } : {}),
+          ...(media.length ? { media } : {}),
+        },
+      },
+      itemId,
+    );
+  }
+
+  private onPlannerResponse(v: Line, stepIdx: number): void {
+    if (typeof v.model === 'string' && v.model.trim()) this.model = v.model.trim();
+    const turn = this.ensureTurn(stepIdx, 'harness');
+    turn.hadPlanner = true;
+    this.recordUsage(turn, stepIdx, v);
+
+    const thinking = typeof v.thinking === 'string' ? v.thinking.trim() : '';
+    if (thinking && !turn.emittedThinking.has(stepIdx)) {
+      turn.emittedThinking.add(stepIdx);
+      const itemId = `ag:${this.o.fileKey}:s${stepIdx}:think`;
+      this.emit({ t: 'item.completed', item: { itemId, type: 'reasoning', title: oneLine(thinking, 120) || 'thinking', status: 'completed' } }, itemId);
+    }
+
+    const calls = Array.isArray(v.tool_calls) ? (v.tool_calls as Line[]).filter((c) => !!c && typeof c === 'object') : [];
+    if (calls.length > 0 && !turn.emittedTools.has(stepIdx)) {
+      turn.emittedTools.add(stepIdx);
+      for (let k = 0; k < calls.length; k++) {
+        const call = calls[k]!;
+        const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
+        const args = decodeAgyArgs(call.args);
+        const info = classifyTool(name, args);
+        const itemId = `ag:${this.o.fileKey}:s${stepIdx}:t${k}`;
+        const item: ItemSummary = {
+          itemId,
+          type: info.type,
+          title: info.title,
+          status: 'running',
+          ...(info.inputSummary ? { inputSummary: info.inputSummary } : {}),
+          ...(info.tool ? { tool: info.tool } : {}),
+        };
+        this.tools.set(itemId, { item, ...(info.readPath ? { readPath: info.readPath } : {}) });
+        this.expectedTools.set(stepIdx + 1 + k, itemId);
+        this.pendingQueue.push(itemId);
+        this.emit({ t: 'item.started', item }, itemId);
+        const steps = agyPlanSteps(name, call.args);
+        if (steps) this.emit({ t: 'plan.updated', steps });
+      }
+    }
+
+    const text = typeof v.content === 'string' ? v.content.trim() : '';
+    const running = isAgyRunningStatus(v.status);
+    if (text) {
+      turn.textByStep.set(stepIdx, text);
+      turn.lastWords = text;
+      if (!running && calls.length === 0) {
+        this.emit({ t: 'text.snapshot', text, final: true });
+        turn.finalEmitted = true;
+        this.complete('completed');
+        return;
+      }
+      const joined = [...turn.textByStep.values()].join('\n\n');
+      this.emit({ t: 'text.snapshot', text: joined, final: false });
+      return;
+    }
+
+    // A settled planner step with no tool calls and no pending tools closes the turn cleanly.
+    if (!running && v.status === 'DONE' && calls.length === 0 && this.tools.size === 0) {
+      this.complete('completed');
+    }
+  }
+
+  private onGeneric(v: Line, stepIdx: number): void {
+    // Still running: wait for the completed/error line (or in-place rewrite) before completing the tool item.
+    if (isAgyRunningStatus(v.status)) return;
+    const turn = this.ensureTurn(stepIdx, 'harness');
+    if (turn.completedGeneric.has(stepIdx)) return;
+    turn.completedGeneric.add(stepIdx);
+    this.results += 1;
+
+    let itemId = this.expectedTools.get(stepIdx);
+    if (itemId !== undefined) {
+      this.expectedTools.delete(stepIdx);
+      if (this.tools.has(itemId)) {
+        const qIdx = this.pendingQueue.indexOf(itemId);
+        if (qIdx >= 0) this.pendingQueue.splice(qIdx, 1);
+      } else {
+        itemId = undefined;
+      }
+    }
+    if (itemId === undefined) {
+      while (this.pendingQueue.length > 0) {
+        const next = this.pendingQueue.shift()!;
+        if (this.tools.has(next)) {
+          itemId = next;
+          break;
+        }
+      }
+    }
+    const open = itemId ? this.tools.get(itemId) : undefined;
+    if (itemId) this.tools.delete(itemId);
+
+    const errText = typeof v.error === 'string' && v.error.trim() ? v.error.trim() : '';
+    const rawContent = typeof v.content === 'string' ? stripToolTimestamps(v.content) : '';
+    const isError = errText !== '' || (typeof v.status === 'string' && v.status.trim().toUpperCase() === 'ERROR');
+    const previewSource = errText || rawContent;
+    const p = clipPreview(previewSource, this.o.previewChars ?? 400);
+
+    const mediaSource: ItemMedia['source'] = open?.readPath ? 'read' : 'tool';
+    const media = extractStepMedia(v.media, mediaSource);
+    if (open?.readPath && isImagePath(open.readPath) && !media.some((m) => m.path === open.readPath)) {
+      media.push({ kind: 'image', path: open.readPath, source: 'read' });
+    }
+
+    const finalId = itemId ?? `ag:${this.o.fileKey}:s${stepIdx}:res`;
+    const baseItem: ItemSummary = open?.item ?? { itemId: finalId, type: 'tool', title: 'tool', status: 'running' };
+    const completedItem: ItemSummary = {
+      ...baseItem,
+      status: isError ? 'failed' : 'completed',
+      result: { preview: p.preview, truncated: p.truncated, isError },
+      ...(media.length ? { media } : {}),
+    };
+    this.emit({ t: 'item.completed', item: completedItem }, finalId);
+  }
+
+  private onErrorMessage(v: Line): void {
+    const errText = (typeof v.error === 'string' && v.error.trim()) || (typeof v.content === 'string' && v.content.trim()) || 'Error';
+    if (isAgyCancelledStatus(v.status) || INTERRUPTED_RE.test(errText)) {
+      if (this.turn) this.complete('interrupted');
+      return;
+    }
+    if (this.turn) {
+      this.complete('failed', { code: 'api_error', retryable: false, message: oneLine(errText, 300) });
+    } else {
+      this.emit({ t: 'notice', code: 'other', message: oneLine(errText, 300) });
+    }
+  }
+
+  private onCheckpoint(stepIdx: number): void {
+    const itemId = `compaction:${this.o.fileKey}:s${stepIdx}`;
+    this.emit({ t: 'item.completed', item: { itemId, type: 'compaction', title: 'compacted the conversation', status: 'completed' } }, itemId);
+    this.emit({ t: 'notice', code: 'compacting', message: 'the conversation was compacted' });
+  }
+
+  private recordUsage(turn: AgyTurn, stepIdx: number, v: Line): void {
+    const src = (v.usage && typeof v.usage === 'object' ? (v.usage as Line) : v) as Line;
+    const u: Record<string, number> = {};
+    for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const) {
+      if (typeof src[k] === 'number' && Number.isFinite(src[k])) u[k] = src[k];
+    }
+    if (Object.keys(u).length) turn.usageByStep.set(stepIdx, u);
+  }
+
+  private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }): void {
+    const t = this.turn;
+    if (!t) return;
+    for (const [id, open] of this.tools) this.emit({ t: 'item.completed', item: { ...open.item, status: 'skipped' } }, id);
+    this.tools.clear();
+    this.expectedTools.clear();
+    this.pendingQueue = [];
+    if (t.lastWords && !t.finalEmitted && status !== 'ambiguous') {
+      this.emit({ t: 'text.snapshot', text: t.lastWords, final: true });
+      t.finalEmitted = true;
+    }
+    const usage = sumUsage(t.usageByStep);
+    if (usage) this.emit({ t: 'usage', usage });
+    this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}) });
+    this.turn = undefined;
+  }
+
+  private emit(body: Body, itemId?: string): void {
+    const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
+    this.out.push({
+      ts: this.ts,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(itemId !== undefined ? { itemId } : {}),
+      level: levelOf(body),
+      audience: audienceOf(body),
+      durability: 'durable',
+      body,
+    });
+  }
+}
+
+function sumUsage(per: Map<number, Record<string, number>>): Record<string, number> | undefined {
+  if (!per.size) return undefined;
+  const sum: Record<string, number> = {};
+  for (const u of per.values()) for (const [k, n] of Object.entries(u)) sum[k] = (sum[k] ?? 0) + n;
+  return sum;
+}

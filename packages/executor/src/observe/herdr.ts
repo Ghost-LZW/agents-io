@@ -25,6 +25,8 @@ export type HerdrStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 export interface HerdrAgentSession {
   kind: 'id' | 'path';
   value: string;
+  agent?: string;
+  source?: string;
 }
 
 /** One pane of one herdr server, as discovery keeps it. */
@@ -94,7 +96,9 @@ function sessionOf(v: unknown): HerdrAgentSession | undefined {
   const o = v as Json;
   const value = str(o.value);
   if (!value || (o.kind !== 'id' && o.kind !== 'path')) return undefined;
-  return { kind: o.kind, value };
+  const agent = str(o.agent);
+  const source = str(o.source);
+  return { kind: o.kind, value, ...(agent ? { agent } : {}), ...(source ? { source } : {}) };
 }
 
 function paneOf(server: string, v: unknown): HerdrPane | undefined {

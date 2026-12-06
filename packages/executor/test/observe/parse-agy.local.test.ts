@@ -1,0 +1,266 @@
+import { describe, expect, it } from 'vitest';
+import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
+import { AgyTranscriptParser, agyCleanUserText, agyIsPlan, agyKey, agyOpensTurn, decodeAgyArg } from '../../src/observe/parse-agy.js';
+
+function parseLines(lines: unknown[], after?: (p: AgyTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
+  const p = new AgyTranscriptParser({ fileKey: 'ag123456', cwd: '/home/dev/src/app', now: () => 0 });
+  const out = lines.flatMap((v) => p.line(v));
+  return after ? [...out, ...after(p)] : out;
+}
+
+describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', () => {
+  it('cleans user prompts, strips metadata tags, extracts attached image paths, and decodes JSON-encoded tool args', () => {
+    const raw = [
+      '<USER_REQUEST>',
+      'Inspect the failing build.',
+      '<attached_images>',
+      '/home/dev/src/app/error.png',
+      'file:///home/dev/src/app/trace.jpg',
+      '</attached_images>',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-12-06T12:00:00Z.',
+      '</ADDITIONAL_METADATA>',
+      '<USER_SETTINGS_CHANGE>',
+      'Model changed.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n');
+    expect(agyCleanUserText(raw)).toEqual({
+      text: 'Inspect the failing build.',
+      attachedImages: ['/home/dev/src/app/error.png', '/home/dev/src/app/trace.jpg'],
+    });
+    expect(decodeAgyArg('"/home/dev/src/app/main.ts"')).toBe('/home/dev/src/app/main.ts');
+    expect(decodeAgyArg('[{"status":"in_progress","title":"Step one"}]')).toEqual([{ status: 'in_progress', title: 'Step one' }]);
+    expect(decodeAgyArg('"line one\\n<truncated 120 bytes>\nstill cut')).toBe('line one\n');
+  });
+
+  it('projects a full turn: user prompt + media refs, reasoning, tool kinds, out-of-order results, plan, model, usage, and final reply', () => {
+    const longPrompt = 'Please fix the parser bug.\nLine two of the prompt.\nLine three of the prompt.';
+    const fakeBase64 = Buffer.from('synthetic-image-bytes').toString('base64');
+    const lines = [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:00Z',
+        content: `<USER_REQUEST>\n${longPrompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCurrent time\n</ADDITIONAL_METADATA>`,
+        media: [
+          { mime_type: 'image/png', uri: 'file:///home/dev/src/app/shot.png' },
+          { mime_type: 'image/jpeg', data: fakeBase64 },
+        ],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:01Z',
+        model: 'agy-model-alpha',
+        input_tokens: 1000,
+        cache_read_tokens: 200,
+        output_tokens: 90,
+        thinking: 'Checking the source files and running tests.',
+        content: 'Let me inspect the repository first.',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '"/home/dev/src/app/src/parser.ts"' } },
+          { name: 'read_file', args: { Path: '"/home/dev/src/app/diagram.png"' } },
+          { name: 'run_command', args: { CommandLine: '"pnpm test"', toolSummary: '"Run unit tests"' } },
+          { name: 'edit_file', args: { Path: '"/home/dev/src/app/src/parser.ts"' } },
+          { name: 'grep_search', args: { Query: '"parseLine"', SearchPath: '"/home/dev/src/app/src"' } },
+          { name: 'search_web', args: { query: '"vitest watch mode"' } },
+          { name: 'invoke_subagent', args: { Role: '"Code Reviewer"', Prompt: '"Review parser edge cases"' } },
+          { name: 'mcp__docs__lookup', args: { topic: '"streams"' } },
+          { name: 'update_steps', args: { steps: JSON.stringify([{ title: 'Read parser', status: 'done' }, { title: 'Patch bug', status: 'in_progress' }]) } },
+        ],
+      },
+      // Parallel tool result for tool #2 (step_index 4) lands BEFORE tool #1 (step_index 3) and tool #0 (step_index 2).
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:02Z',
+        content: 'Created At: 2026-12-06T10:00:02Z\nCompleted At: 2026-12-06T10:00:03Z\n14 tests passed',
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:02Z',
+        content: 'Created At: 2026-12-06T10:00:02Z\nCompleted At: 2026-12-06T10:00:02Z\nexport function parseLine() {}',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:02Z',
+        content: 'Created At: 2026-12-06T10:00:02Z\nCompleted At: 2026-12-06T10:00:02Z\nRead image file',
+        media: [{ mime_type: 'image/png', uri: 'file:///home/dev/src/app/diagram.png' }],
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-06T10:00:03Z',
+        error: 'Target text not found',
+      },
+      { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-06T10:00:03Z', content: 'src/parser.ts:1' },
+      { step_index: 7, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-06T10:00:03Z', content: '3 results' },
+      { step_index: 8, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-06T10:00:03Z', content: 'All edge cases look solid.' },
+      { step_index: 9, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-06T10:00:03Z', content: 'doc snippet' },
+      { step_index: 10, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-12-06T10:00:03Z', content: 'OK' },
+      {
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-06T10:00:04Z',
+        model: 'agy-model-alpha',
+        input_tokens: 500,
+        cache_read_tokens: 1000,
+        output_tokens: 60,
+        content: 'Fixed the parser bug and verified the tests pass.',
+      },
+    ];
+
+    expect(agyOpensTurn(lines[0])).toBe(true);
+    expect(agyOpensTurn(lines[1])).toBe(false);
+    expect(agyIsPlan(lines[1])).toBe(true);
+    expect(agyIsPlan(lines[11])).toBe(false);
+
+    const parser = new AgyTranscriptParser({ fileKey: 'ag123456', cwd: '/home/dev/src/app', now: () => 0 });
+    const events = lines.flatMap((v) => parser.line(v));
+    expect(parser.modelId).toBe('agy-model-alpha');
+    expect(parser.turnOpen).toBe(false);
+    expect(events.every((e) => e.turnId === 'o:ag123456:s0')).toBe(true);
+    expect(events[0]!.body).toMatchObject({ t: 'turn.started', turnId: 'o:ag123456:s0', initiator: 'foreign' });
+
+    const completedItems = events.filter((e) => e.body.t === 'item.completed').map((e) => (e.body as { item: ItemSummary }).item);
+    const user = completedItems.find((i) => i.type === 'user_message')!;
+    expect(user.title).toBe('Please fix the parser bug. Line two of the prompt. Line three of the prompt. [2 images]');
+    expect(user.inputSummary).toBe(longPrompt);
+    expect(user.media).toEqual([
+      { kind: 'image', source: 'user', mime: 'image/png', path: '/home/dev/src/app/shot.png' },
+      { kind: 'image', source: 'user', mime: 'image/jpeg', bytes: expect.any(Number) },
+    ]);
+    // Raw base64 bytes must never appear anywhere in serialized events.
+    expect(JSON.stringify(events)).not.toContain(fakeBase64);
+
+    expect(completedItems.find((i) => i.type === 'reasoning')!.title).toBe('Checking the source files and running tests.');
+    // Out-of-order step_index 4 matched `run_command` (tool #2), not `read_file` (tool #0).
+    expect(completedItems.find((i) => i.type === 'command')).toMatchObject({
+      title: 'Bash: pnpm test',
+      status: 'completed',
+      result: { preview: '14 tests passed', isError: false },
+    });
+    expect(completedItems.find((i) => i.itemId === 'ag:ag123456:s1:t0')).toMatchObject({
+      type: 'tool',
+      title: 'Read: /home/dev/src/app/src/parser.ts',
+      result: { preview: 'export function parseLine() {}', isError: false },
+    });
+    expect(completedItems.find((i) => i.itemId === 'ag:ag123456:s1:t1')).toMatchObject({
+      type: 'tool',
+      title: 'Read: /home/dev/src/app/diagram.png',
+      media: [{ kind: 'image', source: 'read', mime: 'image/png', path: '/home/dev/src/app/diagram.png' }],
+    });
+    expect(completedItems.find((i) => i.type === 'file_change')).toMatchObject({
+      title: 'Edit: /home/dev/src/app/src/parser.ts',
+      status: 'failed',
+      result: { preview: 'Target text not found', isError: true },
+    });
+    expect(completedItems.find((i) => i.itemId === 'ag:ag123456:s1:t4')).toMatchObject({ type: 'tool', title: 'Grep: parseLine' });
+    expect(completedItems.find((i) => i.type === 'web_search')).toMatchObject({ title: 'WebSearch: vitest watch mode' });
+    expect(completedItems.find((i) => i.type === 'subagent')).toMatchObject({ title: 'Subagent(Code Reviewer): Review parser edge cases' });
+    expect(completedItems.find((i) => i.type === 'mcp_tool')).toMatchObject({ title: 'docs.lookup', tool: { server: 'docs', name: 'lookup' } });
+
+    const plan = events.find((e) => e.body.t === 'plan.updated')!.body as { steps: { text: string; status: string }[] };
+    expect(plan.steps).toEqual([
+      { text: 'Read parser', status: 'completed' },
+      { text: 'Patch bug', status: 'in_progress' },
+    ]);
+
+    const texts = events.filter((e) => e.body.t === 'text.snapshot').map((e) => e.body as { text: string; final: boolean });
+    expect(texts[0]).toMatchObject({ final: false, text: 'Let me inspect the repository first.' });
+    expect(texts.at(-1)).toMatchObject({ final: true, text: 'Fixed the parser bug and verified the tests pass.' });
+
+    const usageEv = events.find((e) => e.body.t === 'usage')!.body as { usage: Record<string, number> };
+    expect(usageEv.usage).toEqual({ input_tokens: 1500, cache_read_tokens: 1200, output_tokens: 150 });
+    expect(events.at(-1)!.body).toMatchObject({ t: 'turn.completed', status: 'completed' });
+  });
+
+  it('handles RUNNING → DONE duplicate step_index lines without duplicating items or prematurely ending the turn', () => {
+    const p = new AgyTranscriptParser({ fileKey: 'ag999999', now: () => 0 });
+    const e0 = p.line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' });
+    expect(p.turnOpen).toBe(true);
+    expect(e0.some((e) => e.body.t === 'turn.started')).toBe(true);
+
+    // Duplicate USER_INPUT step 0 is ignored.
+    expect(p.line({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' })).toEqual([]);
+
+    // Step 1 arrives RUNNING with thinking + tool_calls; tool result step 2 arrives RUNNING first, then DONE.
+    const e1a = p.line({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'agy-model-beta', thinking: 'Checking', tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo hi"' } }] });
+    expect(e1a.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'reasoning')).toHaveLength(1);
+    expect(e1a.filter((e) => e.body.t === 'item.started')).toHaveLength(1);
+    expect(p.turnOpen).toBe(true);
+
+    const e1b = p.line({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-beta', thinking: 'Checking', tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo hi"' } }] });
+    expect(e1b).toEqual([]);
+
+    expect(p.line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'still running' })).toEqual([]);
+    // idle() must not close while a tool is open.
+    expect(p.idle()).toEqual([]);
+
+    const e2 = p.line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'hi' });
+    expect(e2.filter((e) => e.body.t === 'item.completed')).toHaveLength(1);
+    // Duplicate DONE for step 2 is ignored.
+    expect(p.line({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'hi' })).toEqual([]);
+
+    // Final planner response starts RUNNING (interim snapshot), then finishes DONE (final snapshot + turn.completed).
+    const e3a = p.line({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', content: 'Working on answer...' });
+    expect(e3a).toEqual([expect.objectContaining({ body: { t: 'text.snapshot', text: 'Working on answer...', final: false } })]);
+    expect(p.turnOpen).toBe(true);
+
+    const e3b = p.line({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All done.' });
+    expect(e3b.map((e) => e.body.t)).toEqual(['text.snapshot', 'turn.completed']);
+    expect(e3b[0]!.body).toEqual({ t: 'text.snapshot', text: 'All done.', final: true });
+    expect(p.turnOpen).toBe(false);
+  });
+
+  it('handles errors, cancellations, checkpoints, system wakes, idle fallback, and process exit', () => {
+    const events = parseLines(
+      [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nFirst\n</USER_REQUEST>' },
+        { step_index: 1, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'CANCELLED', error: 'User cancelled' },
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nSecond\n</USER_REQUEST>' },
+        { step_index: 3, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'ERROR', error: 'Rate limit exceeded' },
+        { step_index: 4, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', content: 'Summary of earlier steps' },
+        { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '[Message] background task finished' },
+        { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-gamma', tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }] },
+      ],
+      (p) => p.end('process_exited'),
+    );
+
+    const completed = events.filter((e) => e.body.t === 'turn.completed').map((e) => e.body);
+    expect(completed).toEqual([
+      expect.objectContaining({ turnId: 'o:ag123456:s0', status: 'interrupted' }),
+      expect.objectContaining({ turnId: 'o:ag123456:s2', status: 'failed', error: expect.objectContaining({ code: 'api_error', message: 'Rate limit exceeded' }) }),
+      expect.objectContaining({ turnId: 'o:ag123456:s6', status: 'ambiguous', error: expect.objectContaining({ code: 'process_exited' }) }),
+    ]);
+    expect(events.some((e) => e.body.t === 'turn.started' && e.body.turnId === 'o:ag123456:s6' && e.body.initiator === 'harness')).toBe(true);
+    expect(events.some((e) => e.body.t === 'notice' && e.body.code === 'compacting')).toBe(true);
+    expect(events.some((e) => e.body.t === 'item.completed' && e.body.item.status === 'skipped')).toBe(true);
+  });
+
+  it('agyKey changes when a step mutates status or content in place', () => {
+    const running = { step_index: 5, type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-12-06T10:00:00Z', content: 'hi' };
+    const done = { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-06T10:00:00Z', content: 'hi' };
+    const edited = { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-06T10:00:00Z', content: 'hi there' };
+    expect(agyKey(running)).toBeDefined();
+    expect(agyKey(running)).not.toBe(agyKey(done));
+    expect(agyKey(done)).not.toBe(agyKey(edited));
+  });
+});

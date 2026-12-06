@@ -64,7 +64,7 @@ export function classifyUnboundReason(note: string | undefined): string {
   if (low.includes('starting') || low.includes('no transcript yet')) return 'starting';
   if (low.includes('started together') || low.includes("can't tell them apart") || low.includes('ambiguous')) return 'ambiguous';
   if (low.includes('another terminal')) return 'duplicate_session';
-  if (low.includes('no registry file') || low.includes('no transcript') || low.includes('no explicit session id')) return 'no_transcript';
+  if (low.includes('no registry file') || low.includes('no transcript') || low.includes('no explicit session id') || low.includes('no session id') || low.includes('did not report a session id') || low.includes('does not show this agy pane') || low.includes('herdr did not answer')) return 'no_transcript';
   if (low.includes('unsupported')) return 'unsupported_harness';
   return 'unbound';
 }

@@ -17,7 +17,7 @@
  * is never claimed by a guess again (an explicit id may still take it).
  */
 
-export type ObservedKind = 'claude-code' | 'codex';
+export type ObservedKind = 'claude-code' | 'codex' | 'agy';
 
 /** One process discovery lists this round. `owner` is stable while the process lives (`pid:<pid>:<start>`). */
 export interface BindProc {
