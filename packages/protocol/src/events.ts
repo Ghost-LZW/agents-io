@@ -283,6 +283,20 @@ export const Body = Type.Union([
     inputId: Type.Optional(Type.String()),
   }),
   /**
+   * The session's title set or cleared by a person (feature `session.rename`, INVARIANTS SI-2): by
+   * `session.rename`, `KernelContext.sessions.rename`, `aio rename` or the chat's `/rename`. `title`
+   * is the cleaned 1..200 character title, or `null` when cleared; `titleSource` is `explicit` when
+   * set, or after a clear the source it fell back to (absent when none). `by`: the principal that
+   * renamed (`config.changed.by`). Written by the daemon only (the lane drops one an adapter sends);
+   * once per change (same title again writes none). Moves no time (`lastAt`), does not place or
+   * unarchive the session. Durable, card tier, never withheld.
+   */
+  T('session.titled', {
+    title: Type.Union([Type.String(), Type.Null()]),
+    titleSource: Type.Optional(Type.String()),
+    by: Type.String(),
+  }),
+  /**
    * The hook point before a pane-hosted session's agent is ended and its herdr tab closed (feature
    * `pane.close`, docs/design/session-placement §5.7): written by the executor that runs it, once
    * the close passed every refusal and right before its first signal (`archive`, `close`, `clean`),

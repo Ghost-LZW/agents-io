@@ -50,6 +50,7 @@ const COMMANDS: readonly ModuleCommandDef[] = [
   { name: 'compact', help: '/compact — compact the harness context (Claude Code)', helpBefore: 'tui' },
   { name: 'past', help: '/past [--on <machine>] [--cwd <dir> [--under]] [--agent <a>] [--kind <k>] — earlier sessions, newest first (owner, one-to-one chat)', helpBefore: 'tui' },
   { name: 'archive', help: '/archive [--keep-open] — put this topic’s session away (out of the session lists, nothing deleted; its herdr tab closes too unless --keep-open); your next message here brings it back', helpBefore: 'tui' },
+  { name: 'rename', help: '/rename <title> | --clear — set or clear this session’s title', helpBefore: 'tui' },
   { name: 'close', help: '/close [--force] — end this topic’s agent that agents-io started in a herdr tab and close that tab (nothing deleted); your next message here starts it again in a new tab', helpBefore: 'tui' },
 ];
 
@@ -202,6 +203,15 @@ function ownerCommandHandlers(k: KernelContext): Record<string, ModuleCommandHan
                 ? ' Its machine did not answer the close in time.'
                 : ` ${tab} was left open: ${cl.message ?? cl.code} (/close${cl.code === 'session_busy' || cl.code === 'input_pending' ? ' --force' : ''} closes it).`;
       return ok(`Archived ${key}: it is out of the session lists now; nothing is deleted and the topic stays. Your next message here brings it back (or aio unarchive ${key}).${said}`);
+    },
+    rename: async (c) => {
+      const arg = c.args.trim();
+      if (!arg) return no('Usage: /rename <title> or /rename --clear');
+      const clearing = arg === '--clear';
+      const r = await k.sessions.rename(c.sessionKey, clearing ? null : arg, c.origin);
+      if (!r.ok) return no(r.code === 'not_found' ? 'Nothing to rename here yet: this topic has no session.' : `Not renamed: ${r.message}`);
+      if (clearing) return ok(r.value.title ? `Cleared title (now: ${r.value.title}).` : 'Cleared title.');
+      return ok(`Renamed to: ${r.value.title}`);
     },
     close: async (c) => {
       const flags = c.args.trim();

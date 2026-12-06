@@ -307,7 +307,7 @@ describe('the chat command table (core-slimming G6)', () => {
       runConfig: { get: () => ({ harness: 'h', kind: 'k', plan: false, ownerProfileSwitch: false, overridden: false }), set: () => {}, presets: () => [], offering: () => [] },
       agents: { names: () => ['a'] },
       router: { setConversationAgent: () => {} },
-      sessions: { past: async () => ({ ok: true, value: { sessions: [] } }), archive: async (sessionKey: string) => ({ ok: true, value: { sessionKey, archived: true, archivedAt: 1 } }), close: async (sessionKey: string) => ({ ok: true, value: { sessionKey, state: 'not_running' } }) },
+      sessions: { past: async () => ({ ok: true, value: { sessions: [] } }), archive: async (sessionKey: string) => ({ ok: true, value: { sessionKey, archived: true, archivedAt: 1 } }), rename: async (sessionKey: string, title: string | null) => ({ ok: true, value: { sessionKey, ...(title !== null ? { title, titleSource: 'explicit' as const } : {}) } }), close: async (sessionKey: string) => ({ ok: true, value: { sessionKey, state: 'not_running' } }) },
     } as unknown as KernelContext;
     const instance = await ownerCommandsModule.setup(kernel, {});
     return new CommandTable(ownerCommandsModule.commands!.map((def) => ({ module: ownerCommandsModule.id, def, handler: instance.commands![def.name]! })));
@@ -326,19 +326,19 @@ describe('the chat command table (core-slimming G6)', () => {
     expect(table.help).toBe(HELP);
     expect(await run('help', '', table)).toEqual({ ok: true, reply: HELP });
     const names = [...KERNEL_COMMAND_NAMES, ...ownerCommandsModule.commands!.flatMap((d) => [d.name, ...(d.aliases ?? [])])];
-    expect([...names].sort()).toEqual(['agent', 'answer', 'archive', 'bypass', 'close', 'compact', 'effort', 'help', 'model', 'new', 'past', 'plan', 'preset', 'run', 'status', 'steer', 'stop', 'switch', 'topics', 'tui', 'waits']);
+    expect([...names].sort()).toEqual(['agent', 'answer', 'archive', 'bypass', 'close', 'compact', 'effort', 'help', 'model', 'new', 'past', 'plan', 'preset', 'rename', 'run', 'status', 'steer', 'stop', 'switch', 'topics', 'tui', 'waits']);
     for (const name of names) expect(await run(name, '', table), name).toMatchObject({ reply: expect.any(String) });
     for (const name of ['probe', 'helpme', 'x', 'models']) expect(await run(name, '', table), name).toBeUndefined();
   });
 
   it('with no module active, /help is the kernel\'s lines of that list, in its order, and the owner commands are ordinary messages #CT-2', async () => {
-    const owners = /^\/(agent|preset|model|plan|bypass|compact|past|archive|close) /;
+    const owners = /^\/(agent|preset|model|plan|bypass|compact|past|archive|rename|close) /;
     expect(COMMAND_HELP).toBe(HELP.split('\n').filter((l) => !owners.test(l)).join('\n'));
     expect(KERNEL_COMMAND_TABLE.help).toBe(COMMAND_HELP);
     expect(await run('help')).toEqual({ ok: true, reply: COMMAND_HELP });
     expect([...KERNEL_COMMAND_NAMES].sort()).toEqual(['answer', 'help', 'new', 'run', 'status', 'steer', 'stop', 'switch', 'topics', 'tui', 'waits']);
     for (const name of KERNEL_COMMAND_NAMES) expect(await run(name), name).toMatchObject({ reply: expect.any(String) });
-    for (const name of ['agent', 'preset', 'model', 'effort', 'plan', 'bypass', 'compact', 'past', 'archive', 'close', 'probe', 'helpme', 'x', 'models']) expect(await run(name), name).toBeUndefined();
+    for (const name of ['agent', 'preset', 'model', 'effort', 'plan', 'bypass', 'compact', 'past', 'archive', 'rename', 'close', 'probe', 'helpme', 'x', 'models']) expect(await run(name), name).toBeUndefined();
   });
 
   it('a module command\'s compact() queues the compaction command of the session\'s harness as the command\'s message, marked native by the kernel; unsupported without one; forbidden for a sender who may not operate the session (a command anyone may run) #CT-2', async () => {

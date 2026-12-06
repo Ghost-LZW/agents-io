@@ -161,6 +161,10 @@ describe('ACP server: sessions as ACP agents', () => {
     const e = await editor(w, 'zed');
     const list = await e.agent.request(methods.agent.session.list, {});
     expect(list.sessions.map((x) => x.sessionId)).toEqual(['S1']);
+    expect(list.sessions[0]!.title).toBe('from the owner side');
+    await local.renameSession('S1', 'Renamed title');
+    const renamedList = await e.agent.request(methods.agent.session.list, {});
+    expect(renamedList.sessions[0]!.title).toBe('Renamed title');
     await e.agent.request(methods.agent.session.load, { sessionId: 'S1', cwd: '/tmp', mcpServers: [] });
     expect(e.updates.map((u) => u.update.sessionUpdate)).toEqual(['user_message_chunk', 'agent_message_chunk']);
     expect(texts(e.updates, 'user_message_chunk')).toBe('[me] from the owner side');

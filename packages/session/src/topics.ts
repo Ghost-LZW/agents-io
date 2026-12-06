@@ -57,6 +57,11 @@ export interface TopicRegistryOptions {
   now?: () => number;
   newId?: () => string;
   /**
+   * Effective title of a topic's session (`Gateway.titleOf`, SI-2): used for `topic.changed.title`
+   * so an explicit session rename shows there without overwriting the topic table.
+   */
+  titleOf?: (sessionKey: string) => string | undefined;
+  /**
    * After each change, synchronously. Inside a transaction (`Hub.batch`) it is called before the
    * commit: its own writes to the database commit or roll back with the change; what it does
    * outside the database (timers, lanes) waits for the commit (`Hub.afterCommit`).
@@ -390,7 +395,8 @@ export class TopicRegistry {
   private changed(c: TopicChange): void {
     const hub = this.o.hub;
     if (hub) {
-      const body = { t: 'topic.changed' as const, conversation: c.conversation, ...(c.from ? { from: c.from.id } : {}), to: c.to.id, ...(c.to.title !== undefined ? { title: c.to.title } : {}), reason: c.reason, ...(c.check ? { check: c.check } : {}) };
+      const title = this.o.titleOf?.(c.to.sessionKey) ?? c.to.title;
+      const body = { t: 'topic.changed' as const, conversation: c.conversation, ...(c.from ? { from: c.from.id } : {}), to: c.to.id, ...(title !== undefined ? { title } : {}), reason: c.reason, ...(c.check ? { check: c.check } : {}) };
       for (const key of new Set([...(c.from ? [c.from.sessionKey] : []), c.to.sessionKey])) {
         const turnId = c.turn?.sessionKey === key ? { turnId: c.turn.turnId } : {};
         hub.append(key, { ts: this.now(), ...turnId, level: 'detail', audience: 'status', durability: 'durable', visibility: 'participants', body });

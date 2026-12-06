@@ -144,6 +144,10 @@ local ends (as the local principal)
                                                                        a session agents-io started in a herdr tab: its agent ends and that tab
                                                                        closes too, unless --keep-open; --force: also over a running turn or typing;
                                                                        --dry-run: each session as it is now, nothing changed; --json: the answers)
+  aio rename    <session key> (<title…> | --clear) [--op-id <id>] [--json]
+                                                                       (set a session's title, or --clear to fall back to its topic / first message;
+                                                                        kept in its log, shown in aio sessions, --past, /status and cards;
+                                                                        65 not_found, unsupported, invalid_frame; 69 older daemon; 77 not allowed)
   aio close     <session key>… [--force] [--dry-run] [--json]         (end the agent agents-io started in a herdr tab for a session and close that
                                                                        tab, never another tab; nothing is deleted: its next message starts it
                                                                        again in a new tab; 65 refused (its code first: session_busy, input_pending,
@@ -260,6 +264,7 @@ const EXAMPLES: Record<string, string[]> = {
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
+  rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
   close: ['aio close s:coder:abc123 --dry-run', 'aio close s:coder:abc123 --force --json'],
   run: ['aio run --agent exec --run-id fix-1 --cwd ~/src/app --json -- "run the tests and fix what fails"', 'aio run --agent exec --detach -- "nightly cleanup"', 'aio run cancel fix-1'],
   send: ['aio send --route \'{"channel":"lark-bot","account":"me","conversationId":"oc_123"}\' --operation-id op-1 --text "done"'],
@@ -1235,6 +1240,62 @@ async function archiveSupported(client: LocalClient, what: string): Promise<bool
   return false;
 }
 
+/** The daemon has feature `session.rename`; else says so (`aio rename`: upgrade it) and false. */
+async function renameSupported(client: LocalClient): Promise<boolean> {
+  const features = await client.features().catch(() => [] as string[]);
+  if (features.includes('session.rename')) return true;
+  console.error('aio rename: this daemon is older: it has no session.rename (upgrade it)');
+  return false;
+}
+
+/**
+ * `aio rename <key> (<title…> | --clear)` (feature `session.rename`, SI-2): set a session's own
+ * title (or `--clear` to return to its fallback title). Exit codes: 0; 2 usage; 65 refused
+ * (`not_found`, `unsupported`, `invalid_frame` from a daemon that has `session.rename`); 69 no
+ * daemon or one without `session.rename`; 77 not allowed.
+ */
+async function renameCmd(a: CliArgs): Promise<number> {
+  const [key, ...words] = a.rest;
+  const clear = a.values.clear === true;
+  if (!key || !key.trim()) throw new ConfigError('usage: aio rename <session key> (<title…> | --clear) [--op-id <id>] [--json]');
+  if (clear && words.length > 0) throw new ConfigError('aio rename: --clear takes no title');
+  if (!clear && words.length === 0) throw new ConfigError('usage: aio rename <session key> (<title…> | --clear) [--op-id <id>] [--json]');
+  const title = clear ? null : words.join(' ');
+  const opId = str(a, 'op-id');
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.renameSession(key, title, opId);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else if (r.title !== undefined) {
+        console.log(`${r.sessionKey}: ${r.title}${r.titleSource && r.titleSource !== 'explicit' ? ` (${r.titleSource})` : ''}`);
+      } else {
+        console.log(`${r.sessionKey}: (no title)`);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame') {
+        if (!(await renameSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      if (e.code === 'unsupported') {
+        if (!(await renameSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized') return 77;
+      if (e.code === 'not_found') return 65;
+      return 1;
+    }
+  } finally {
+    client.close();
+  }
+}
+
 /**
  * `aio archive <key>…` / `aio unarchive <key>…` (feature `session.archive`): put each session away
  * (out of `aio sessions` and a display's list, everywhere at once; never deleted) or back, one line
@@ -1497,6 +1558,8 @@ async function pastSessions(a: CliArgs): Promise<number> {
     ...(limit !== undefined ? { limit } : {}),
     // Feature `session.archive`: --archived lists only the hosted sessions put away (else every one, an archived one marked).
     ...(a.values.archived ? { archived: 'only' as const } : {}),
+    // Feature `session.rename`: this client handles `titleSource: "explicit"`.
+    declares: ['session.rename'],
   };
   const client = await LocalClient.connect(socketOf(a));
   try {
@@ -1549,7 +1612,7 @@ export function pastLines(r: SessionsPastAnswer, now: number = Date.now()): stri
  * attention (feature `attention`) and `archived` for one put away (feature `session.archive`).
  */
 export function sessionLine(s: SessionInfo): string {
-  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
+  return `${s.sessionKey}\t${s.state}\tseq ${s.head}${s.turnId ? `\tturn ${s.turnId}` : ''}${s.pendingRequests.length ? `\trequests ${s.pendingRequests.join(',')}` : ''}${s.launch?.cwd ? `\tcwd ${s.launch.cwd}` : ''}${s.launch?.envKeys.length ? `\tenv ${s.launch.envKeys.join(',')}` : ''}${s.title ? `\t${s.title}` : ''}${s.caps ? `\t${capsColumn(s.caps)}` : ''}${s.placement ? `\t${placementColumn(s.placement)}` : ''}${s.attention ? `\t${attentionColumn(s.attention)}` : ''}${s.archivedAt !== undefined ? '\tarchived' : ''}`;
 }
 
 /**
@@ -3003,7 +3066,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, notify: notifyCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

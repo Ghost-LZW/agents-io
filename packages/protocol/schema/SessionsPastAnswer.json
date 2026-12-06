@@ -90,6 +90,10 @@
           "titleSource": {
             "anyOf": [
               {
+                "const": "explicit",
+                "type": "string"
+              },
+              {
                 "const": "topic",
                 "type": "string"
               },

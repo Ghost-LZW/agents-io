@@ -977,7 +977,9 @@ export class HostService implements HostFrames {
  * `sessions.past` entry carries `machine` and `hosting`, so a display groups by computer and badges rows without a second
  * request; `SessionInfo.createdAt` / `.lastAt`, `Placement.harness.version` and `.tab`, and `PastSession.version` /
  * `.model` / `.effort`. `session.running` (SI-7; docs/HOSTS.md §4.29): `Placement.running` and `PastSession.running` say
- * whether a harness process holds the session now, left out where that cannot be told. These are the
+ * whether a harness process holds the session now, left out where that cannot be told. `session.rename` (SI-2;
+ * docs/HOSTS.md §4.30): the client frame `session.rename`, `SessionInfo.title` / `.titleSource`, `session.titled` in the
+ * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.
  */
 export const FEATURES = [
@@ -1031,6 +1033,7 @@ export const FEATURES = [
   'session.running',
   'session.adopt',
   'session.history',
+  'session.rename',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

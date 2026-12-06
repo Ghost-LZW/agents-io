@@ -2444,6 +2444,36 @@
                   "type": "object",
                   "required": [
                     "t",
+                    "title",
+                    "by"
+                  ],
+                  "properties": {
+                    "t": {
+                      "const": "session.titled",
+                      "type": "string"
+                    },
+                    "title": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "titleSource": {
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "t",
                     "why",
                     "transcript"
                   ],

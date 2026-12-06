@@ -79,6 +79,8 @@ import {
   type SessionsPastAnswer,
   type SessionArchiveAnswer,
   type SessionArchiveClose,
+  type SessionRenameAnswer,
+  type SessionTitleSource,
   type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
@@ -763,6 +765,10 @@ export class Gateway {
   private readonly unplaced = new Map<string, AgentConfig>();
   /** Feature `session.archive`: per session, the seq of the admitted input whose put-back `session.archived` is still to be written (`unarchivedByInput`). */
   private readonly unarchiveAfter = new Map<string, number>();
+  /** U20 (SI-2): `(conversation\0title)` pairs allowed for an explicit rename title in a checked conversation (in-memory only; cleared on restart). */
+  private readonly allowedRenameTitles = new Set<string>();
+  /** U20 (SI-2): deduplicated per-process check promises per `(conversation\0title)` so the scoped host is asked once per title. */
+  private readonly renameTitleChecks = new Map<string, Promise<boolean>>();
   /** Per-session adapters of launched sessions (decision 7), closed with their lane. */
   private readonly launched = new Map<string, LaunchAdapters>();
   private readonly compositors: Compositor[] = [];
@@ -861,7 +867,7 @@ export class Gateway {
     void this.hostBlobs.sweep();
     for (const id of this.backends.pruneUnconfigured()) this.log('warn', `backend ${id} is no longer in the config: its keys are revoked (its queue items, cursor and send grants are kept; aio backend forget ${id} removes them)`);
     // Every topic change is recorded (topic.changed) in the session left and the one now current.
-    this.topics = new TopicRegistry({ ...db, hub: this.hub, onChange: (ch) => this.topicChanged(ch) });
+    this.topics = new TopicRegistry({ ...db, hub: this.hub, titleOf: (key) => this.topicEventTitleOf(key), onChange: (ch) => this.topicChanged(ch) });
     // Feature `session.placement` (PL-6): the session index, from the logs and the pin, launch and run tables, then each append.
     this.index = new SessionIndex(this.records.db, {
       heads: () => (log instanceof SqliteSessionLog && log.db === this.records.db ? log.heads() : new Map(log.sessions().map((k) => [k, log.head(k)]))),
@@ -880,8 +886,8 @@ export class Gateway {
       } catch (err) {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
-      // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping does not.
-      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' ? this.unplaced.get(e.sessionKey) : undefined;
+      // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping and session metadata do not.
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
@@ -1230,6 +1236,8 @@ export class Gateway {
       placeTopic: (a) => this.placeTopic(a),
       // Inputs of a current topic say how to move between topics: the modules' hint (the topic tools', to agents offered them).
       topicHint: (agent: string | undefined) => this.modules.inputHint(agent),
+      // `/topics` and `/switch` show the session's title (`titleOf`, under U20 for checked conversations).
+      titleOf: (sessionKey, conversation) => this.checkedTitleOf(sessionKey, conversation),
       onReplyError: (err) => this.log('warn', `topic command reply failed: ${(err as Error).message}`),
       // A session whose agent is gone refuses the input: its log says so, and the route
       // too when the message was addressed to it (observe-only messages stay silent).
@@ -1311,6 +1319,8 @@ export class Gateway {
         const { seq: _seq, ...r } = gw().archiveSession(key, archived, origin);
         return (await gw().withArchiveClose(r, key, archived, origin, opts ?? {})) as Awaited<ReturnType<KernelBackend['archiveSession']>>;
       },
+      renameSession: (key, title, origin, opts) =>
+        gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       models: async (q) => {
@@ -1326,10 +1336,15 @@ export class Gateway {
       db: () => gw().records.db,
       topic: (key) => {
         const t = gw().topics.bySession(key);
-        return t ? topicView(t) : undefined;
+        return t ? gw().topicViewOf(t) : undefined;
       },
-      siblings: (key) => (gw().topics.bySession(key) ? gw().topics.siblings(key).map(topicView) : []),
-      titleSource: (topicId) => gw().topics.titleSource(topicId),
+      siblings: (key) => (gw().topics.bySession(key) ? gw().topics.siblings(key).map((t) => gw().topicViewOf(t)) : []),
+      titleSource: (topicId) => {
+        const t = gw().topics.get(topicId);
+        if (!t) return undefined;
+        if (gw().index.get(t.sessionKey)?.renamedTitle !== undefined) return 'explicit';
+        return gw().topics.titleSource(topicId);
+      },
       setAutoTitle: (topicId, expected, title, turnId) => gw().setAutoTitle(topicId, expected, title, turnId),
       // Agents add watches as themselves (kind agent); Policy.watch decides, the target is pinned to their session.
       addWatch: (key, draft) => gw().addWatch(agentOrigin(key, gw().agentOfSession(key)), { ...draft, target: { sessionKey: key } }),
@@ -1939,29 +1954,25 @@ export class Gateway {
     return { ok: true, value: { backend: id, items: r.items, routes: r.routes, closed } satisfies BackendsForgetResult };
   }
 
-  /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), run id, last event time. */
+  /** `GET /api/sessions`: `SessionInfo` plus agent, conversation (the latest reply route), topic, run id, last event time — all from the index and in-memory tables (SI-1: no whole-log read). */
   adminSessions(): AdminSessions {
     const c = this.o.config;
     return {
       sessions: this.sessions().map((info): AdminSession => {
-        let route: ReplyRoute | undefined;
-        let lastEventAt: number | undefined;
-        for (const e of this.hub.log.read(info.sessionKey, 0)) {
-          // Putting it away or back is not activity (feature `session.archive`): the time stays the last other event's.
-          if (e.body.t !== 'session.archived') lastEventAt = e.ts;
-          if (e.body.t === 'turn.started' && e.body.replyRoute) route = e.body.replyRoute;
-        }
+        const row = this.index.get(info.sessionKey);
+        const topic = this.topics.bySession(info.sessionKey);
         const agent =
           this.laneInfo.get(info.sessionKey)?.agent.name ??
-          (this.isObservedSession(info.sessionKey)
+          (this.isObservedSession(info.sessionKey, row)
             ? this.providedOf(info.sessionKey)?.agent.name
             : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
         return {
           ...info,
           ...(agent !== undefined ? { agent } : {}),
-          ...(route && route.channel !== 'local' ? { conversation: routeKey(route) } : {}),
+          ...(row?.lastRoute !== undefined ? { conversation: row.lastRoute } : {}),
+          ...(topic ? { topic: this.topicViewOf(topic) } : {}),
           ...(info.sessionKey.startsWith('run:') ? { runId: info.sessionKey.slice(4) } : {}),
-          ...(lastEventAt !== undefined ? { lastEventAt } : {}),
+          ...(row?.lastAt !== undefined ? { lastEventAt: row.lastAt } : {}),
         };
       }),
     };
@@ -2593,7 +2604,7 @@ export class Gateway {
    */
   private sessionExists(sessionKey: string): boolean {
     if (this.records.agentOf(sessionKey) !== undefined || this.records.launchOf(sessionKey) || this.lanes.has(sessionKey)) return true;
-    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed') return true;
+    for (const e of this.hub.log.read(sessionKey, 0)) if (e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.titled') return true;
     return false;
   }
 
@@ -3972,7 +3983,7 @@ ${a.summary}` }],
     };
     const handed = await this.handOver(from, r.topic, turn, summary);
     this.log('info', `${sessionKey}: rotated to topic ${r.topic.id} (${r.topic.sessionKey}), ${handed.length} input(s) handed over`);
-    return { topic: topicView(r.topic), previous: topicView(from), handed };
+    return { topic: this.topicViewOf(r.topic), previous: this.topicViewOf(from), handed };
   }
 
   /** session_switch: a parked topic becomes current again and gets the turn's inputs (its lane resumes the harness session). */
@@ -3984,7 +3995,7 @@ ${a.summary}` }],
     const r = this.topics.switchTo(topicId, 'agent', { turn: turnRef(turn) });
     const handed = await this.handOver(from, r.topic, turn);
     this.log('info', `${sessionKey}: switched back to topic ${r.topic.id} (${r.topic.sessionKey}), ${handed.length} input(s) handed over`);
-    return { topic: topicView(r.topic), ...(r.previous ? { previous: topicView(r.previous) } : {}), handed };
+    return { topic: this.topicViewOf(r.topic), ...(r.previous ? { previous: this.topicViewOf(r.previous) } : {}), handed };
   }
 
   /** A topic was parked: its lane idles out; the one now current keeps its lane. */
@@ -4022,11 +4033,13 @@ ${a.summary}` }],
   private async setAutoTitle(topicId: string, expected: string | undefined, title: string, turnId?: string): Promise<boolean> {
     const topic = this.topics.get(topicId);
     if (!topic) return false;
+    // Feature `session.rename` (SI-2): skip auto-titling while a person's explicit title is set.
+    if (this.index.get(topic.sessionKey)?.renamedTitle !== undefined) return false;
     // The title is said in its conversation (`/topics`, `/status`, the card) and read outside (`topic.changed`).
     if (this.titleChecked(topic.conversation, this.hub.log.read(topic.sessionKey, 0)) && !(await this.titleAllowed(topic.sessionKey, topic.conversation, title, turnId ?? `auto_${randomUUID()}`))) return false;
     if (this.stopped || !this.topics.setAutoTitle(topicId, expected, title)) return false;
     const sessionKey = this.topics.get(topicId)!.sessionKey;
-    for (const c of this.sessionCompositors.get(sessionKey) ?? []) void c.refreshLatestTitle().catch((e) => this.log('warn', `${sessionKey}: title card refresh failed: ${(e as Error).message}`));
+    for (const c of this.sessionCompositors.get(sessionKey) ?? []) void c.refreshLatestTitle({ skipExitCheck: true }).catch((e) => this.log('warn', `${sessionKey}: title card refresh failed: ${(e as Error).message}`));
     return true;
   }
 
@@ -4147,7 +4160,7 @@ ${a.summary}` }],
 
   /** `topic.list`: newest activity first, only those of `conversation` / `sessionKey` when given. */
   topicList(f: { conversation?: string; sessionKey?: string }) {
-    return this.topics.list({ ...(f.conversation !== undefined ? { conversation: f.conversation } : {}), ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}) }).map(topicView);
+    return this.topics.list({ ...(f.conversation !== undefined ? { conversation: f.conversation } : {}), ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}) }).map((t) => this.topicViewOf(t));
   }
 
   /**
@@ -4171,7 +4184,7 @@ ${a.summary}` }],
     // Switching to the current topic changes nothing and writes no event.
     const changes = target?.state !== 'current';
     const change = () => (target ? this.topics.switchTo(target.id, reason) : this.router.newTopic(agent, f.conversation, (f as { new: { title?: string } }).new, reason));
-    const answer = (r: ReturnType<typeof change>): Outcome => ({ ok: true, value: { topic: topicView(r.topic), ...(r.previous ? { previous: topicView(r.previous) } : {}), created: r.created } });
+    const answer = (r: ReturnType<typeof change>): Outcome => ({ ok: true, value: { topic: this.topicViewOf(r.topic), ...(r.previous ? { previous: this.topicViewOf(r.previous) } : {}), created: r.created } });
     try {
       const r = op ? op.commit(change, (r) => ({ outcome: answer(r), ...(changes ? { seq: this.hub.log.head(r.topic.sessionKey) } : {}) })) : change();
       return answer(r);
@@ -4241,9 +4254,9 @@ ${a.summary}` }],
    * (`topic.changed`, `sessions_list`): checked where the scoped host checks the conversation, or where the
    * session has had a checked turn (a scope cleared meanwhile: still checked, fail closed).
    */
-  private titleChecked(conversation: string, events: readonly SessionEvent[]): boolean {
-    const route = conversationRoute(conversation);
-    if (this.host.outboundScope() !== undefined && route && this.host.inScope(route)) return true;
+  private titleChecked(conversation: string, events: readonly SessionEvent[], route?: ReplyRoute): boolean {
+    const r = route ?? conversationRoute(conversation);
+    if (this.host.outboundScope() !== undefined && r && this.host.inScope(r)) return true;
     return events.some((e) => (e.body.t === 'turn.started' || e.body.t === 'turn.adopted' || e.body.t === 'turn.delivery_added') && e.body.checked === true);
   }
 
@@ -4251,10 +4264,10 @@ ${a.summary}` }],
    * U20: a topic title asked of the scoped host before it is kept (`kind: title`, the title as content;
    * session_rotate's summary of the topic left as a `details` section); only `allow` keeps it.
    */
-  private async titleAllowed(sessionKey: string, conversation: string, title: string, turnId: string, summary?: string): Promise<boolean> {
-    const route = conversationRoute(conversation) ?? localRoute(sessionKey);
+  private async titleAllowed(sessionKey: string, conversation: string, title: string, turnId: string, summary?: string, route?: ReplyRoute): Promise<boolean> {
+    const r = route ?? conversationRoute(conversation) ?? localRoute(sessionKey);
     const content = { text: title, ...(summary !== undefined ? { sections: [{ kind: 'details' as const, text: summary }] } : {}) };
-    const v = await this.askExit({ operationId: `title:${sessionKey}:${turnId}`, sessionKey, turnId, route, kind: 'title', content, checked: true }, 'title');
+    const v = await this.askExit({ operationId: `title:${sessionKey}:${turnId}`, sessionKey, turnId, route: r, kind: 'title', content, checked: true }, 'title');
     if (v.verdict === 'allow') return true;
     this.log('info', `${sessionKey}: topic title not kept: the outbound check answered ${v.verdict}${v.reason !== undefined ? ` (${v.reason})` : ''}`);
     return false;
@@ -4380,8 +4393,8 @@ ${a.summary}` }],
       ...((ch.source?.openOnProcess ?? pacing?.openOnProcess) && (openDelayMs ?? 0) > 0 ? { openOnProcess: true } : {}),
       ...(ack ? { ack: { doneAfterMs: (typeof ack === 'object' ? ack.doneAfterMs : undefined) ?? 60_000 } } : {}),
       interruptButton: preview ? (pacing?.interruptButton ?? true) : true,
-      // Cards of a topic session carry the topic's title (Lark: the card header).
-      title: () => this.topics.bySession(sessionKey)?.title,
+      // Cards carry the session's title (`titleOf`, under U20 for checked conversations; Lark: the card header).
+      title: (route) => this.cardTitleOf(sessionKey, route),
       onError: (err) => this.log('warn', `render to ${adapter.id} failed: ${(err as Error).message}`),
     });
     c.start();
@@ -5375,15 +5388,18 @@ ${a.summary}` }],
     const agentOf = (key: string) => this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
     return {
       allowed: async (sessionKey, origin) => (await this.policy.control({ sessionKey, op: 'reset', origin })) === 'allow',
-      status: (key, d) => {
+      status: async (key, d, replyRoute) => {
         const info = this.listedSession(key) ? this.sessionInfo(key) : undefined;
         // The chat line names /compact and /plan only where the chat has them (the owner commands' module on).
         const caps = info?.caps && this.chatCaps(info.caps);
         const run = this.sessionRun(key);
         const topic = this.topics.bySession(key);
+        const route = replyRoute ?? undefined;
+        const conv = route ? `${route.channel}:${route.account}:${route.conversationId}` : (d.topic?.conversation ?? this.index.get(key)?.lastRoute);
+        const title = conv ? await this.checkedTitleOf(key, conv, route) : this.titleOf(key)?.title;
         const native = this.nativeIdOf(key, run.harness);
         return [
-          `session ${key}${topic ? ` · topic ${topic.title ?? topic.id}` : ''}`,
+          `session ${key}${topic ? ` · topic ${title ?? topic.id}` : title ? ` · ${title}` : ''}`,
           `agent ${d.agent ?? agentOf(key).name}${run.preset ? ` · preset ${run.preset}` : ''} · ${run.harness} (${run.kind}) · model ${run.model ?? 'default'}${run.effort ? ` · effort ${run.effort}` : ''}${run.overridden ? ' (set here)' : ''}`,
           // The modules' lines (the owner commands': Plan mode and bypass), after what the session runs.
           ...this.modules.statusLines(key),
@@ -6060,6 +6076,209 @@ ${a.summary}` }],
     );
     if (r.replayed) return r;
     return this.withArchiveClose(r, args.sessionKey, archived, origin, opts);
+  }
+
+  /**
+   * The one title function (feature `session.rename`, SI-2): explicit person title (`renamed_title`),
+   * else topic title, else create title (`session.placed.title`), else first line of first input.
+   */
+  titleOf(key: string, row: IndexRow | undefined = this.index.get(key), opts: { skipExplicit?: boolean } = {}): { title: string; titleSource: SessionTitleSource } | undefined {
+    if (!opts.skipExplicit && row?.renamedTitle !== undefined) return { title: row.renamedTitle, titleSource: 'explicit' };
+    const topicTitle = this.topics.bySession(key)?.title;
+    if (topicTitle !== undefined) return { title: topicTitle, titleSource: 'topic' };
+    if (row?.title !== undefined) return { title: row.title, titleSource: 'session' };
+    if (row?.firstLine !== undefined) return { title: row.firstLine, titleSource: 'first_message' };
+    return undefined;
+  }
+
+  /** Protocol `Topic` view with its title resolved through `titleOf` (an explicit rename wins without touching the topic table). */
+  private topicViewOf(t: TopicRecord) {
+    const view = topicView(t);
+    const title = this.index.get(t.sessionKey)?.renamedTitle;
+    return title !== undefined ? { ...view, title } : view;
+  }
+
+  /** U20-safe title for `topic.changed` events (never leaks an unapproved explicit title into a scoped conversation). */
+  private topicEventTitleOf(sessionKey: string): string | undefined {
+    const renamed = this.index?.get(sessionKey)?.renamedTitle;
+    if (renamed === undefined) return undefined;
+    const conv = this.topics?.bySession(sessionKey)?.conversation;
+    if (conv && this.titleChecked(conv, this.hub.log.read(sessionKey, 0))) {
+      return this.allowedRenameTitles.has(`${conv}\u0000${renamed}`) ? renamed : undefined;
+    }
+    return renamed;
+  }
+
+  /** U20 (SI-2): check an explicit rename title once per `(conversation, title)` per process lifetime. */
+  private ensureRenameTitleAllowed(sessionKey: string, conversation: string, title: string, seq: number | undefined, route?: ReplyRoute): Promise<boolean> {
+    const baseConv = route ? `${route.channel}:${route.account}:${route.conversationId}` : conversation;
+    const cacheKey = `${baseConv}\u0000${title}`;
+    if (this.allowedRenameTitles.has(cacheKey)) return Promise.resolve(true);
+    const existing = this.renameTitleChecks.get(cacheKey);
+    if (existing) return existing;
+    const turnId = `rename:${seq ?? 0}`;
+    const p = this.titleAllowed(sessionKey, baseConv, title, turnId, undefined, route).then(
+      (ok) => {
+        if (ok) this.allowedRenameTitles.add(cacheKey);
+        return ok;
+      },
+      () => false,
+    );
+    this.renameTitleChecks.set(cacheKey, p);
+    return p;
+  }
+
+  /** Effective title of `sessionKey` when shown in `conversation` (`/status`, `/topics`, `/switch`), honouring U20. */
+  private async checkedTitleOf(sessionKey: string, conversation: string, route?: ReplyRoute): Promise<string | undefined> {
+    const row = this.index.get(sessionKey);
+    if (row?.renamedTitle !== undefined) {
+      const target = row.renamedTitle;
+      if (this.titleChecked(conversation, this.hub.log.read(sessionKey, 0), route)) {
+        const ok = await this.ensureRenameTitleAllowed(sessionKey, conversation, target, row.renamedSeq, route);
+        // Re-read after awaiting U20 so a cleared or superseded title is never published.
+        const now = this.index.get(sessionKey);
+        if (now?.renamedTitle !== target) {
+          return this.titleOf(sessionKey, now, { skipExplicit: now?.renamedTitle !== undefined })?.title;
+        }
+        if (!ok) return this.titleOf(sessionKey, now, { skipExplicit: true })?.title;
+      }
+      return target;
+    }
+    return this.titleOf(sessionKey, row)?.title;
+  }
+
+  /** Synchronous title for a card render on `route` (honours U20: falls back until `allow`, triggers one-time check). */
+  private cardTitleOf(sessionKey: string, route?: ReplyRoute): string | undefined {
+    const row = this.index.get(sessionKey);
+    if (row?.renamedTitle !== undefined) {
+      const conv = route ? `${route.channel}:${route.account}:${route.conversationId}` : this.topics.bySession(sessionKey)?.conversation;
+      if (conv && this.titleChecked(conv, this.hub.log.read(sessionKey, 0), route)) {
+        const cacheKey = `${conv}\u0000${row.renamedTitle}`;
+        if (this.allowedRenameTitles.has(cacheKey)) return row.renamedTitle;
+        void this.ensureRenameTitleAllowed(sessionKey, conv, row.renamedTitle, row.renamedSeq, route).then((ok) => {
+          if (ok && !this.stopped) {
+            for (const c of this.sessionCompositors.get(sessionKey) ?? []) {
+              void c.refreshLatestTitle({ skipExitCheck: true }).catch((e) => this.log('warn', `${sessionKey}: title card refresh failed: ${(e as Error).message}`));
+            }
+          }
+        });
+        return this.titleOf(sessionKey, row, { skipExplicit: true })?.title;
+      }
+      return row.renamedTitle;
+    }
+    return this.titleOf(sessionKey, row)?.title;
+  }
+
+  /** After a rename (or clear), check U20 where needed and refresh the session's cards. */
+  private async refreshRenamedCards(sessionKey: string, cleaned: string | null, seq: number): Promise<void> {
+    if (this.stopped) return;
+    const comps = this.sessionCompositors.get(sessionKey) ?? [];
+    if (!comps.length) return;
+    if (cleaned !== null) {
+      const events = this.hub.log.read(sessionKey, 0);
+      const targets = new Map<string, ReplyRoute | undefined>();
+      const topicConv = this.topics.bySession(sessionKey)?.conversation;
+      if (topicConv) targets.set(topicConv, undefined);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const b = events[i]!.body;
+        if (b.t === 'turn.started' && b.replyRoute) {
+          const base = `${b.replyRoute.channel}:${b.replyRoute.account}:${b.replyRoute.conversationId}`;
+          if (!targets.has(base)) targets.set(base, b.replyRoute);
+          break;
+        }
+      }
+      if (!targets.size) {
+        const lastRoute = this.index.get(sessionKey)?.lastRoute;
+        if (lastRoute) targets.set(lastRoute, undefined);
+      }
+      for (const [conv, route] of targets) {
+        if (this.titleChecked(conv, events, route)) {
+          await this.ensureRenameTitleAllowed(sessionKey, conv, cleaned, seq, route);
+        }
+      }
+    }
+    if (this.stopped) return;
+    for (const c of comps) {
+      await c.refreshLatestTitle({ skipExitCheck: true, ...(cleaned === null ? { allowEmpty: true } : {}) }).catch((e) => this.log('warn', `${sessionKey}: title card refresh failed: ${(e as Error).message}`));
+    }
+  }
+
+  /**
+   * Feature `session.rename` (SI-2): set or clear the person's title on a session, as `origin`.
+   * Who may: as `archiveSession` (owner, host, or the one principal that holds the session).
+   * Writes `session.titled` once per change; moves no time (`lastAt`), never writes the topic table,
+   * never unarchives or places the session.
+   */
+  renameSession(key: string, title: string | null, origin: Origin, opts: { within?: (answer: Outcome, seq: number) => void } = {}): Outcome & { seq?: number; written?: { title: string | null; seq: number } } {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (typeof key !== 'string' || !key) return refusal('invalid_frame', 'sessionKey is empty');
+    if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; a run cannot be renamed`, { sessionKey: key });
+    let cleaned: string | null;
+    if (title === null) cleaned = null;
+    else {
+      const c = cleanRenameTitle(title);
+      if (!c.ok) return refusal('invalid_frame', c.message, c.detail);
+      cleaned = c.title;
+    }
+    if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+    const owners = this.ownerPrincipals();
+    const principal = origin.principal?.id;
+    const full = this.ownerOrHost(origin, owners);
+    if (!full && (principal === undefined || this.sessionHolder(key, owners) !== principal))
+      return refusal('forbidden', `renaming ${key} is not allowed for ${principal ?? 'this caller'}: only the owner, a host, or the one principal that holds the session`, { sessionKey: key, reason: 'not_holder' });
+    const answer = (): Outcome => {
+      const t = this.titleOf(key);
+      return { ok: true, value: { sessionKey: key, ...(t ? { title: t.title, titleSource: t.titleSource } : {}) } satisfies SessionRenameAnswer };
+    };
+    const sameConv = origin.kind === 'human' && origin.via ? origin.via : undefined;
+    const current = this.index.get(key)?.renamedTitle ?? null;
+    if (current === cleaned) {
+      // A `/rename` typed in that conversation still marks `(conversation, title)` allowed for U20.
+      if (cleaned !== null && sameConv) this.allowedRenameTitles.add(`${sameConv}\u0000${cleaned}`);
+      return answer();
+    }
+    const fallback = cleaned === null ? this.titleOf(key, undefined, { skipExplicit: true }) : undefined;
+    const titleSource = cleaned !== null ? 'explicit' : fallback?.titleSource;
+    const res = this.hub.batch(() => {
+      const e = this.hub.append(key, {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'session.titled', title: cleaned, ...(titleSource !== undefined ? { titleSource } : {}), by: principal ?? 'local' },
+      });
+      const out = answer();
+      opts.within?.(out, e.seq);
+      return { ...out, seq: e.seq, written: { title: cleaned, seq: e.seq } };
+    });
+    if (res.ok && cleaned !== null) {
+      // Clear any stale denial for this exact `(conversation, title)` when freshly renamed.
+      for (const conv of [this.topics.bySession(key)?.conversation, this.index.get(key)?.lastRoute]) {
+        if (conv) this.renameTitleChecks.delete(`${conv}\u0000${cleaned}`);
+      }
+      // U20 (SI-2): `/rename` typed by a person in that conversation is allowed there without asking the scoped host.
+      if (sameConv) this.allowedRenameTitles.add(`${sameConv}\u0000${cleaned}`);
+    }
+    return res;
+  }
+
+  /** The `session.rename` frame (LocalHost) and `KernelContext.sessions.rename`: once per principal and `opId` when it has one (PR-3). */
+  async sessionRename(args: { sessionKey: string; title: string | null; opId?: string }, origin: Origin): Promise<Outcome & { seq?: number; replayed?: true }> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (args.opId === undefined) {
+      const { written, ...r } = this.renameSession(args.sessionKey, args.title, origin);
+      if (written) void this.refreshRenamedCards(args.sessionKey, written.title, written.seq);
+      return r;
+    }
+    let written: { title: string | null; seq: number } | undefined;
+    const r = await this.clientOps.run({ principal: origin.principal?.id ?? 'local', opId: args.opId, frameType: 'session.rename', sessionKey: args.sessionKey }, async (op) => {
+      const out = this.renameSession(args.sessionKey, args.title, origin, { within: (answer, seq) => op.settle(answer, seq) });
+      written = out.written;
+      const { written: _w, ...plain } = out;
+      return plain;
+    });
+    if (!r.replayed && written) void this.refreshRenamedCards(args.sessionKey, written.title, written.seq);
+    return r;
   }
 
   /**
@@ -6774,6 +6993,7 @@ ${a.summary}` }],
     const bound = this.observeBound(sessionKey, row);
     const caps = this.capsOf(sessionKey, bound?.observe, s.harness);
     const placement = this.placementOf(sessionKey, s.harness, row);
+    const titled = this.titleOf(sessionKey, row);
     // A pane-hosted session is not an observed terminal agent: its read-only state is in `caps`, its pane in `placement`.
     const observed = bound?.observe.origin === 'pane' ? undefined : bound;
     return {
@@ -6795,7 +7015,8 @@ ${a.summary}` }],
       // Feature `sessions.where`: the index's own times, the same values its `sessions.past` entry has.
       ...(row?.createdAt !== undefined ? { createdAt: row.createdAt } : {}),
       ...(row?.lastAt !== undefined ? { lastAt: row.lastAt } : {}),
-      ...(row?.title !== undefined ? { title: row.title } : {}),
+      // Feature `session.rename` (SI-2): the session's title and where it came from.
+      ...(titled ? { title: titled.title, titleSource: titled.titleSource } : {}),
       ...(row?.firstLine !== undefined ? { firstLine: row.firstLine } : {}),
     };
   }
@@ -8036,7 +8257,7 @@ ${a.summary}` }],
           if (row?.lastAt !== undefined) at = { lastAt: row.lastAt, sessionKey: key };
           // A task run's, and a key with only topic bookkeeping (a topic whose session never opened), are not earlier sessions.
           if (key.startsWith('run:') || !row || row.lastAt === undefined || !row.placed) continue;
-          const e = this.pastHosted(key, row);
+          const e = this.pastHosted(key, row, q.declares?.includes('session.rename') === true);
           if (q.machine !== undefined && e.machine !== q.machine) continue;
           // Its kind and directory as listed (where it would open now) or as `session.placed` said
           // (where it ran): its native session is left out as hosted, so it must be found by either.
@@ -8057,7 +8278,7 @@ ${a.summary}` }],
   }
 
   /** One hosted session as `sessions.past` lists it: its place as `SessionInfo.placement` says it (SI-1: the same function, so an entry and a live one never disagree), else as `session.placed` said. */
-  private pastHosted(key: string, row: IndexRow): PastSession {
+  private pastHosted(key: string, row: IndexRow, explicitOk = false): PastSession {
     let p: Placement | undefined;
     try {
       p = this.placement(key);
@@ -8072,8 +8293,8 @@ ${a.summary}` }],
         agent = undefined;
       }
     }
-    const topic = this.topics.bySession(key)?.title;
-    const title = topic ? { title: topic, titleSource: 'topic' as const } : row.title ? { title: row.title, titleSource: 'session' as const } : row.firstLine ? { title: row.firstLine, titleSource: 'first_message' as const } : {};
+    const titled = this.titleOf(key, row);
+    const title = titled ? { title: titled.title, titleSource: (titled.titleSource === 'explicit' && !explicitOk ? 'session' : titled.titleSource) as PastSession['titleSource'] } : {};
     const cwd = p?.cwd ?? row.cwd;
     const kind = p?.harness?.kind ?? row.kind;
     return {
@@ -8959,4 +9180,23 @@ function homeShortened(message: string, home: string = homedir()): string {
   const h = home.endsWith('/') ? home.slice(0, -1) : home;
   if (!h) return message;
   return message.replace(new RegExp(`${h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|$|[\\s'"\`:,)])`, 'g'), '~');
+}
+
+const MAX_RENAME_TITLE = 200;
+
+/**
+ * Clean a `session.rename` title (SI-2): collapse newlines/tabs to a single space, strip C0/DEL/C1
+ * control characters and Unicode bidi controls/overrides, trim ends, and require 1..200 UTF-16 code
+ * units. Returns an error detail (`reason: 'empty' | 'too_long'`) when rejected.
+ */
+function cleanRenameTitle(raw: string): { ok: true; title: string } | { ok: false; message: string; detail: Record<string, unknown> } {
+  const cleaned = raw
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .trim();
+  if (!cleaned.length) return { ok: false, message: 'title is empty after removing control characters', detail: { reason: 'empty', max: MAX_RENAME_TITLE } };
+  if (cleaned.length > MAX_RENAME_TITLE) return { ok: false, message: `title is too long (${cleaned.length} > ${MAX_RENAME_TITLE})`, detail: { reason: 'too_long', max: MAX_RENAME_TITLE } };
+  return { ok: true, title: cleaned };
 }

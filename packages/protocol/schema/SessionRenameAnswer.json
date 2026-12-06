@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionRenameAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "titleSource": {
+      "anyOf": [
+        {
+          "const": "explicit",
+          "type": "string"
+        },
+        {
+          "const": "topic",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "type": "string"
+        },
+        {
+          "const": "first_message",
+          "type": "string"
+        }
+      ]
+    }
+  }
+}
