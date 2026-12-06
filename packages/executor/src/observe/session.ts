@@ -78,6 +78,8 @@ export interface ObsCursor {
   blocked?: { requestId: string; turnId?: string };
   /** The menu card open then (increment 5): a reopen keeps it while the same menu shows, else resolves it. */
   card?: OpenCard;
+  /** The model last reported via `session.ready`: a reopen whose transcript has another (or an older cursor without one) reports it once. */
+  model?: string;
 }
 
 /** The executor-internal open option a reopen passes (the host cannot send `options`). */
@@ -113,6 +115,7 @@ export const isObsCursor = (v: unknown): v is ObsCursor => {
   const b = c.blocked;
   if (b !== undefined && !(!!b && typeof b === 'object' && typeof b.requestId === 'string' && (b.turnId === undefined || typeof b.turnId === 'string'))) return false;
   const k = c.card;
+  if (c.model !== undefined && typeof c.model !== 'string') return false;
   return k === undefined || (!!k && typeof k === 'object' && typeof k.requestId === 'string' && typeof k.fp === 'string' && (k.turnId === undefined || typeof k.turnId === 'string'));
 };
 
@@ -378,6 +381,10 @@ export class ObserveSession implements HarnessSession {
   private blockedSince: number | undefined;
   /** The base id of the choiceless request open now. */
   private blockedBase: string | undefined;
+  /** The model last reported while reading lines (matches replay cursor `n` on reopen). */
+  private reportedModel: string | undefined;
+  /** The model last emitted past `skipTo` (or carried in the reopen cursor); persisted in `obs.model`. */
+  private emittedModel: string | undefined;
 
   constructor(private readonly o: SessionOptions) {
     this.native = o.nativeId;
@@ -390,6 +397,7 @@ export class ObserveSession implements HarnessSession {
     const c = o.cursor;
     if (c && c.nativeId === this.native) {
       if (c.blocked) this.blocked = { ...c.blocked };
+      if (c.fileKey === this.fileKey && c.model) this.emittedModel = c.model;
       const pid = pidOf(c.owner);
       if (!o.target && c.owner && pid !== undefined) this.awaiting = { owner: c.owner, pid };
     }
@@ -539,6 +547,7 @@ export class ObserveSession implements HarnessSession {
       if (cursor.turnStart === this.skipTo.turnStart && cursor.n <= this.skipTo.n) return;
       this.skipTo = undefined;
     }
+    if (e.body.t === 'session.ready' && e.body.model) this.emittedModel = e.body.model;
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const prior = e.native as Record<string, unknown> | undefined;
     const obs: ObsCursor = {
@@ -549,6 +558,7 @@ export class ObserveSession implements HarnessSession {
       ...(owner ? { owner } : {}),
       ...(this.blocked ? { blocked: { requestId: this.blocked.requestId, ...(this.blocked.turnId ? { turnId: this.blocked.turnId } : {}) } } : {}),
       ...(this.cards?.card ? { card: this.cards.card } : {}),
+      ...(this.emittedModel ? { model: this.emittedModel } : {}),
     };
     this.push({ ...e, native: { ...(prior && typeof prior === 'object' ? prior : {}), obs } });
   }
@@ -579,6 +589,12 @@ export class ObserveSession implements HarnessSession {
         this.sent.add(key);
       }
       this.out(e, { turnStart: this.turnStart, n: this.n });
+    }
+    const model = this.parser.modelId;
+    if (model !== undefined && model !== this.reportedModel) {
+      this.reportedModel = model;
+      this.n += 1;
+      this.out(this.ready(model), { turnStart: this.turnStart, n: this.n });
     }
   }
 
@@ -631,11 +647,17 @@ export class ObserveSession implements HarnessSession {
     return { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'session.bound', nativeId: this.native, observe } };
   }
 
+  /** What the terminal agent runs, from its transcript (`placement.modelId`): `session.ready` when it changes. */
+  private ready(model: string): HarnessEvent {
+    return { ts: Date.now(), level: 'debug', audience: 'internal', durability: 'durable', body: { t: 'session.ready', nativeId: this.native, model } };
+  }
+
   private open(): void {
     const c = this.o.cursor;
     if (c && c.nativeId === this.native && c.fileKey === this.fileKey) {
       // Reopen (§4.6): from the restart point, with the mode and model the lines before it set; events up to the cursor are not sent again.
       this.prime(c.turnStart);
+      this.reportedModel = this.parser.modelId;
       this.turnStart = c.turnStart;
       this.n = 0;
       this.skipTo = { turnStart: c.turnStart, n: c.n };
@@ -648,6 +670,10 @@ export class ObserveSession implements HarnessSession {
     this.n = 0;
     if (first.start > 0) this.prime(first.start);
     this.out(this.bound(), { turnStart: first.start, n: 0 });
+    if (this.parser.modelId) {
+      this.reportedModel = this.parser.modelId;
+      this.out(this.ready(this.parser.modelId), { turnStart: first.start, n: 0 });
+    }
     if (first.plan) for (const e of this.parser.plan(first.plan.value)) this.out(e, { turnStart: first.start, n: 0 });
     this.tail = this.newTail(first.start);
   }
@@ -678,6 +704,7 @@ export class ObserveSession implements HarnessSession {
         } catch {}
         this.parser = this.newParser();
         this.prime(start);
+        this.reportedModel = this.emittedModel;
         this.tail!.reset(start);
         continue;
       }
@@ -702,6 +729,12 @@ export class ObserveSession implements HarnessSession {
     // A reopen's replay reads every line there is at once: past it, nothing is dropped any more.
     this.drain();
     this.skipTo = undefined;
+    // A reopen whose cursor did not carry this model (e.g. from an older executor before `session.ready` was emitted):
+    // report the model the transcript says now, once, without disturbing line cursors.
+    if (this.parser.modelId !== undefined && this.parser.modelId !== this.emittedModel) {
+      this.reportedModel = this.parser.modelId;
+      this.signal([this.ready(this.parser.modelId)]);
+    }
     this.rewatch();
     // A reopen without its terminal agent looks for it at once.
     let lastScan = this.target ? Date.now() : 0;
@@ -738,6 +771,8 @@ export class ObserveSession implements HarnessSession {
           this.target = now;
           this.fileKey = fileKeyOf(this.native, this.path);
           this.parser = this.newParser();
+          this.reportedModel = undefined;
+          this.emittedModel = undefined;
           this.turnStart = 0;
           this.n = 0;
           this.out(this.bound(), { turnStart: 0, n: 0 });

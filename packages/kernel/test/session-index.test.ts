@@ -121,6 +121,70 @@ describe('session index', () => {
     expect(idx.get('s')).toMatchObject({ modelId: 'gpt-y', modelHarness: 'cx' });
   });
 
+  it('an observed (hand-opened) session never takes a planned model from turn.started; a pane-hosted session keeps plan-until-report; stale observed rows with a planned model heal on open #PL-1 #PL-6', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, body: HarnessEvent['body'], harness = 'observe') => idx.fold(log.append(key, { ...ev(1, body), harness }));
+    const obsDecl = { input: 'none' as const, answers: 'none' as const, interrupt: 'none' as const, fidelity: 'transcript' as const };
+    const paneDecl = { ...obsDecl, input: 'pane' as const, origin: 'pane' as const };
+
+    // Hand-opened observed session: turn.started with a planned model before or after a report is ignored.
+    add('obs-cx', { t: 'session.bound', nativeId: 'm/cx1', observe: obsDecl });
+    add('obs-cx', { t: 'turn.started', turnId: 'o:t1', inputIds: [], replyRoute: null, initiator: 'harness', run: { harness: 'default-h', model: 'default-planned', profile: 'restricted' } });
+    expect(idx.get('obs-cx')!.modelId).toBeUndefined();
+    add('obs-cx', { t: 'session.ready', nativeId: 'm/cx1', model: 'codex-actual-1' });
+    expect(idx.get('obs-cx')).toMatchObject({ modelId: 'codex-actual-1', modelHarness: 'observe' });
+    // A subsequent turn carrying another plan never overwrites the reported model.
+    add('obs-cx', { t: 'turn.started', turnId: 'o:t2', inputIds: [], replyRoute: null, initiator: 'harness', run: { harness: 'default-h', model: 'other-planned', profile: 'restricted' } });
+    expect(idx.get('obs-cx')).toMatchObject({ modelId: 'codex-actual-1', modelHarness: 'observe' });
+    // A later report wins.
+    add('obs-cx', { t: 'session.ready', nativeId: 'm/cx1', model: 'codex-actual-2' });
+    expect(idx.get('obs-cx')).toMatchObject({ modelId: 'codex-actual-2', modelHarness: 'observe' });
+
+    // Pane-hosted session started by agents-io (`origin: 'pane'`) keeps plan-until-report.
+    add('pane-cc', { t: 'session.bound', nativeId: 'm/cc1', observe: paneDecl }, '@local/cc');
+    add('pane-cc', { t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: null, initiator: 'host', run: { harness: '@local/cc', model: 'pane-planned', profile: 'default' } }, '@local/cc');
+    expect(idx.get('pane-cc')).toMatchObject({ modelId: 'pane-planned', modelHarness: '@local/cc' });
+    add('pane-cc', { t: 'session.ready', nativeId: 'm/cc1', model: 'pane-actual' }, '@local/cc');
+    expect(idx.get('pane-cc')).toMatchObject({ modelId: 'pane-actual', modelHarness: '@local/cc' });
+
+    // Healing existing wrong rows on open (written before this fix: observed row with model_planned set).
+    // 1. Observed row with no real report in its log: planned value is cleared.
+    add('stale-none', { t: 'session.bound', nativeId: 'm/s1', observe: obsDecl });
+    add('stale-none', { t: 'turn.started', turnId: 'o:t1', inputIds: [], replyRoute: null, initiator: 'harness', run: { harness: 'default-h', model: 'default-planned', profile: 'restricted' } });
+    db.prepare('UPDATE session_index SET model_id = ?, model_harness = ?, model_planned = ? WHERE session_key = ?').run('default-planned', 'observe', 'default-planned', 'stale-none');
+    // 2. Observed row whose log has a real report followed by a planned turn: healed to the real report.
+    add('stale-reported', { t: 'session.bound', nativeId: 'm/s2', observe: obsDecl });
+    add('stale-reported', { t: 'permission.mode', mode: 'default', previous: '', model: 'claude-actual-1', trigger: 'terminal' });
+    add('stale-reported', { t: 'turn.started', turnId: 'o:t2', inputIds: [], replyRoute: null, initiator: 'harness', run: { harness: 'default-h', model: 'default-planned', profile: 'restricted' } });
+    db.prepare('UPDATE session_index SET model_id = ?, model_harness = ?, model_planned = ? WHERE session_key = ?').run('default-planned', 'observe', 'default-planned', 'stale-reported');
+    // 3. Observed row whose log was trimmed (no report left): poisoned planned value is not kept by KEPT_GROUPS.
+    const trimmed = new MemorySessionLog({ retain: 2 });
+    const tdb = new DatabaseSync(':memory:');
+    const tidx = new SessionIndex(tdb, sources(trimmed));
+    tidx.fold(trimmed.append('t-poison', { ...ev(1, { t: 'session.bound', nativeId: 'm/t1', observe: obsDecl }), harness: 'observe' }));
+    for (let i = 0; i < 4; i++) tidx.fold(trimmed.append('t-poison', { ...ev(2 + i, { t: 'notice', code: 'other', message: 'y' }), harness: 'observe' }));
+    tdb.prepare('UPDATE session_index SET model_id = ?, model_harness = ?, model_planned = ? WHERE session_key = ?').run('default-planned', 'observe', 'default-planned', 't-poison');
+    // 4. Observed row whose log was trimmed after a real report overwrote the plan: real report stays, plan clears.
+    tidx.fold(trimmed.append('t-real', { ...ev(1, { t: 'session.bound', nativeId: 'm/t2', observe: obsDecl }), harness: 'observe' }));
+    for (let i = 0; i < 4; i++) tidx.fold(trimmed.append('t-real', { ...ev(2 + i, { t: 'notice', code: 'other', message: 'y' }), harness: 'observe' }));
+    tdb.prepare('UPDATE session_index SET model_id = ?, model_harness = ?, model_planned = ? WHERE session_key = ?').run('claude-trimmed-real', 'observe', 'default-planned', 't-real');
+
+    const healed = new SessionIndex(db, sources(log));
+    expect(healed.get('stale-none')!.modelId).toBeUndefined();
+    expect(healed.get('stale-reported')).toMatchObject({ modelId: 'claude-actual-1', modelHarness: 'observe' });
+    expect(healed.get('pane-cc')).toMatchObject({ modelId: 'pane-actual', modelHarness: '@local/cc' });
+    expect((db.prepare('SELECT model_planned FROM session_index WHERE session_key = ?').get('stale-none') as { model_planned: string | null }).model_planned).toBeNull();
+    expect((db.prepare('SELECT model_planned FROM session_index WHERE session_key = ?').get('stale-reported') as { model_planned: string | null }).model_planned).toBeNull();
+
+    const healedTrimmed = new SessionIndex(tdb, sources(trimmed));
+    expect(healedTrimmed.get('t-poison')!.modelId).toBeUndefined();
+    expect(healedTrimmed.get('t-real')).toMatchObject({ modelId: 'claude-trimmed-real', modelHarness: 'observe' });
+    expect((tdb.prepare('SELECT model_planned FROM session_index WHERE session_key = ?').get('t-poison') as { model_planned: string | null }).model_planned).toBeNull();
+    expect((tdb.prepare('SELECT model_planned FROM session_index WHERE session_key = ?').get('t-real') as { model_planned: string | null }).model_planned).toBeNull();
+  });
+
   it('a fold that fails marks its row dirty: a later event moving its seq on does not hide the missed one, the next open builds the row again from its log #PL-6', () => {
     const db = new DatabaseSync(':memory:');
     const log = new MemorySessionLog();

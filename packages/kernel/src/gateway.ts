@@ -2865,7 +2865,22 @@ export class Gateway {
 
   /** Configured agents plan their own harness, model, effort and (when set) profile; the policy's profile otherwise. */
   private agentPolicy(agent: AgentConfig): FullPolicy {
-    if (!agent.configured || this.o.policy?.plan) return this.policy;
+    if (this.o.policy?.plan) return this.policy;
+    const provided = this.moduleAgents.get(agent.name);
+    if (provided && provided.agent === agent) {
+      // A module's agent (`agents.provide`, e.g. `observe`) runs on its own adapter, never the
+      // daemon's default harness or model: keep only the policy's profile so its turns do not
+      // claim a planned model they cannot impose.
+      const policy = this.policy;
+      return {
+        ...policy,
+        plan: async (draft) => {
+          const p = await policy.plan(draft);
+          return { harness: agent.harness, model: '', profile: p.profile };
+        },
+      };
+    }
+    if (!agent.configured) return this.policy;
     const policy = this.policy;
     const inst = this.o.config.harnesses[agent.harness]!;
     return {
@@ -5429,6 +5444,19 @@ ${a.summary}` }],
   private sessionRun(key: string, o: RunOverride = this.runOverride(key)): KernelSessionRun {
     const c = this.o.config;
     const agent = this.laneInfo.get(key)?.agent ?? this.pickAgent(key, undefined);
+    const provided = this.moduleAgents.get(agent.name);
+    if (provided && provided.agent === agent) {
+      const a = this.runDeclarations(agent.harness);
+      const place = this.placeFor(key, agent.harness, provided);
+      return {
+        harness: agent.harness,
+        kind: place?.kind ?? agent.harness,
+        ...(a?.compact ? { compact: a.compact.command } : {}),
+        plan: a?.modes?.includes('plan') === true,
+        ownerProfileSwitch: a?.ownerProfileSwitch === true,
+        overridden: false,
+      };
+    }
     const set = this.overridePreset(o);
     const inst = set?.inst ?? c.harnesses[agent.harness] ?? c.harnesses[c.defaultHarness]!;
     // Feature `session.create.place`: where it was created, an `instance:` name.
