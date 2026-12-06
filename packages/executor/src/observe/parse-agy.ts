@@ -405,8 +405,8 @@ interface AgyTurn {
   turnId: string;
   openStep: number;
   hadPlanner: boolean;
-  /** Ordered planner step texts (`stepIdx` → text), so a RUNNING → DONE update replaces in place. */
-  textByStep: Map<number, string>;
+  /** Last emitted text per planner step (`stepIdx` → text), to deduplicate RUNNING → DONE updates without accumulating across steps. */
+  emittedText: Map<number, string>;
   lastWords?: string;
   finalEmitted: boolean;
   emittedThinking: Set<number>;
@@ -527,7 +527,7 @@ export class AgyTranscriptParser {
       turnId,
       openStep: stepIdx,
       hadPlanner: false,
-      textByStep: new Map(),
+      emittedText: new Map(),
       finalEmitted: false,
       emittedThinking: new Set(),
       emittedTools: new Set(),
@@ -590,49 +590,61 @@ export class AgyTranscriptParser {
     }
 
     const calls = Array.isArray(v.tool_calls) ? (v.tool_calls as Line[]).filter((c) => !!c && typeof c === 'object') : [];
-    if (calls.length > 0 && !turn.emittedTools.has(stepIdx)) {
-      turn.emittedTools.add(stepIdx);
-      for (let k = 0; k < calls.length; k++) {
-        const call = calls[k]!;
-        const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
-        const args = decodeAgyArgs(call.args);
-        const info = classifyTool(name, args);
-        const itemId = `ag:${this.o.fileKey}:s${stepIdx}:t${k}`;
-        const item: ItemSummary = {
-          itemId,
-          type: info.type,
-          title: info.title,
-          status: 'running',
-          ...(info.inputSummary ? { inputSummary: info.inputSummary } : {}),
-          ...(info.tool ? { tool: info.tool } : {}),
-        };
-        this.tools.set(itemId, { item, ...(info.readPath ? { readPath: info.readPath } : {}) });
-        this.expectedTools.set(stepIdx + 1 + k, itemId);
-        this.pendingQueue.push(itemId);
-        this.emit({ t: 'item.started', item }, itemId);
-        const steps = agyPlanSteps(name, call.args);
-        if (steps) this.emit({ t: 'plan.updated', steps });
-      }
-    }
-
     const text = typeof v.content === 'string' ? v.content.trim() : '';
     const running = isAgyRunningStatus(v.status);
+
+    if (calls.length > 0) {
+      // Emit this step's interim text before its tool calls (never accumulated across earlier steps).
+      if (text && turn.emittedText.get(stepIdx) !== text) {
+        turn.emittedText.set(stepIdx, text);
+        this.emit({ t: 'text.snapshot', text, final: false });
+      }
+      if (!turn.emittedTools.has(stepIdx)) {
+        turn.emittedTools.add(stepIdx);
+        for (let k = 0; k < calls.length; k++) {
+          const call = calls[k]!;
+          const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
+          const args = decodeAgyArgs(call.args);
+          const info = classifyTool(name, args);
+          const itemId = `ag:${this.o.fileKey}:s${stepIdx}:t${k}`;
+          const item: ItemSummary = {
+            itemId,
+            type: info.type,
+            title: info.title,
+            status: 'running',
+            ...(info.inputSummary ? { inputSummary: info.inputSummary } : {}),
+            ...(info.tool ? { tool: info.tool } : {}),
+          };
+          this.tools.set(itemId, { item, ...(info.readPath ? { readPath: info.readPath } : {}) });
+          this.expectedTools.set(stepIdx + 1 + k, itemId);
+          this.pendingQueue.push(itemId);
+          this.emit({ t: 'item.started', item }, itemId);
+          const steps = agyPlanSteps(name, call.args);
+          if (steps) this.emit({ t: 'plan.updated', steps });
+        }
+      }
+      turn.lastWords = undefined;
+      return;
+    }
+
     if (text) {
-      turn.textByStep.set(stepIdx, text);
       turn.lastWords = text;
-      if (!running && calls.length === 0) {
+      if (!running) {
+        turn.emittedText.set(stepIdx, text);
         this.emit({ t: 'text.snapshot', text, final: true });
         turn.finalEmitted = true;
         this.complete('completed');
         return;
       }
-      const joined = [...turn.textByStep.values()].join('\n\n');
-      this.emit({ t: 'text.snapshot', text: joined, final: false });
+      if (turn.emittedText.get(stepIdx) !== text) {
+        turn.emittedText.set(stepIdx, text);
+        this.emit({ t: 'text.snapshot', text, final: false });
+      }
       return;
     }
 
     // A settled planner step with no tool calls and no pending tools closes the turn cleanly.
-    if (!running && v.status === 'DONE' && calls.length === 0 && this.tools.size === 0) {
+    if (!running && v.status === 'DONE' && this.tools.size === 0) {
       this.complete('completed');
     }
   }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { inputSummary, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
 import type { Body, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
@@ -190,9 +191,7 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
 
 interface Turn {
   turnId: string;
-  /** The text of each closed message, in order. */
-  text: string[];
-  /** The text since the last tool call: the answer so far. */
+  /** The text since the last tool call: the current assistant message so far. */
   lastWords?: string;
   /** `message.id` → its last usage. */
   usage: Map<string, Record<string, unknown>>;
@@ -464,9 +463,8 @@ export class ClaudeTranscriptParser {
     }
     if (p.text.length) {
       const t = p.text.join('\n\n');
-      this.turn.text.push(t);
       this.turn.lastWords = this.turn.lastWords ? `${this.turn.lastWords}\n\n${t}` : t;
-      this.emit({ t: 'text.snapshot', text: this.turn.text.join('\n\n'), final: false });
+      this.emit({ t: 'text.snapshot', text: this.turn.lastWords, final: false });
     }
   }
 
@@ -534,7 +532,7 @@ export class ClaudeTranscriptParser {
     if (this.turn) this.complete('completed');
     else this.flush();
     const turnId = base !== undefined ? `o:${base}` : `o:${this.o.fileKey}:${v.uuid}`;
-    this.turn = { turnId, text: [], usage: new Map() };
+    this.turn = { turnId, usage: new Map() };
     this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
     if (typeof v.permissionMode === 'string') this.mode = v.permissionMode;
     if (this.mode !== undefined) {
@@ -608,8 +606,8 @@ export function onceKey(e: HarnessEvent): string | undefined {
     case 'item.completed':
       return `${b.t}:${b.item.itemId}`;
     case 'text.snapshot':
-      // The turn's text only grows: its length tells two snapshots of one turn apart.
-      return `${b.t}:${turn}:${b.final ? 'final' : b.text.length}`;
+      // Interim snapshots are per assistant message (not cumulative across tool calls): hash the text so equal-length messages do not collide.
+      return `${b.t}:${turn}:${b.final ? 'final' : createHash('sha256').update(b.text).digest('hex').slice(0, 16)}`;
     case 'usage':
       return `${b.t}:${turn}`;
     case 'permission.mode':

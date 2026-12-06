@@ -49,7 +49,13 @@ export function observeAdapter(kernel: KernelContext, host: () => ExecutorHost):
 /** Reopen the adopted sessions' lanes (eagerly: their events flow without a turn), at the feature's start. */
 export function reopenAdopted(kernel: KernelContext, host: ExecutorHost): void {
   for (const row of host.observeRows()) {
-    void kernel.lanes.open(row.session_key, OBSERVE_AGENT, { eager: true }).catch((e: unknown) => kernel.log('warn', `observe: reopening ${row.session_key}: ${(e as Error).message}`));
+    let lastNative: string | undefined;
+    try {
+      const ids = JSON.parse(row.native_ids) as unknown;
+      if (Array.isArray(ids) && typeof ids.at(-1) === 'string') lastNative = ids.at(-1) as string;
+    } catch {}
+    const resume = lastNative ? `${row.machine_id}/${lastNative}` : undefined;
+    void kernel.lanes.open(row.session_key, OBSERVE_AGENT, { eager: true, ...(resume ? { resume } : {}) }).catch((e: unknown) => kernel.log('warn', `observe: reopening ${row.session_key}: ${(e as Error).message}`));
   }
 }
 

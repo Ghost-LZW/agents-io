@@ -89,7 +89,8 @@ function audienceOf(b: Body): HarnessEvent['audience'] {
 
 interface CodexTurn {
   turnId: string;
-  text: string[];
+  /** Interim commentary text since the last tool item (never accumulated across tool calls). */
+  interim?: string;
   lastWords?: string;
   finalEmitted: boolean;
   itemSeq: number;
@@ -216,7 +217,7 @@ export class CodexTranscriptParser {
         const trigger = p.turn_attribution?.turn_trigger;
         const initiator: 'foreign' | 'harness' = trigger === undefined || trigger === null || trigger === 'user' ? 'foreign' : 'harness';
         const turnId = `o:${rawTurn}`;
-        this.turn = { turnId, text: [], finalEmitted: false, itemSeq: 0 };
+        this.turn = { turnId, finalEmitted: false, itemSeq: 0 };
         this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
         return;
       }
@@ -263,7 +264,7 @@ export class CodexTranscriptParser {
   private ensureTurn(ord: string, initiator: 'foreign' | 'harness'): CodexTurn {
     if (!this.turn) {
       const turnId = `o:${this.o.fileKey}:${ord}`;
-      this.turn = { turnId, text: [], finalEmitted: false, itemSeq: 0 };
+      this.turn = { turnId, finalEmitted: false, itemSeq: 0 };
       this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
     }
     return this.turn;
@@ -301,13 +302,15 @@ export class CodexTranscriptParser {
         const text = extractAgentText(item);
         if (!text) return;
         const isFinal = item.phase === 'final_answer';
-        turn.text.push(text);
-        turn.lastWords = text;
         if (isFinal) {
+          turn.interim = undefined;
+          turn.lastWords = text;
           this.emit({ t: 'text.snapshot', text, final: true });
           turn.finalEmitted = true;
         } else {
-          this.emit({ t: 'text.snapshot', text: turn.text.join('\n\n'), final: false });
+          turn.interim = turn.interim ? `${turn.interim}\n\n${text}` : text;
+          turn.lastWords = turn.interim;
+          this.emit({ t: 'text.snapshot', text: turn.interim, final: false });
         }
         return;
       }
@@ -320,7 +323,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'CommandExecution': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const rawCmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : '';
         const cmd = stripShellWrapper(rawCmd);
@@ -340,7 +343,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'FileChange': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const changes = Array.isArray(item.changes) ? (item.changes as Line[]) : [];
         const paths = changes.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
@@ -360,7 +363,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'McpToolCall': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const server = typeof item.server === 'string' ? item.server : typeof item.serverName === 'string' ? item.serverName : 'mcp';
         const name = typeof item.tool === 'string' ? item.tool : typeof item.toolName === 'string' ? item.toolName : 'tool';
@@ -379,7 +382,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'ImageView': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const path = typeof item.path === 'string' ? item.path : typeof item.file_path === 'string' ? item.file_path : undefined;
         const summary: ItemSummary = {
@@ -394,7 +397,7 @@ export class CodexTranscriptParser {
       }
       case 'SubAgentActivity':
       case 'CollabAgentToolCall': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const isError = item.status === 'failed';
         const agentPath = typeof item.agent_path === 'string' ? item.agent_path : '';
@@ -417,7 +420,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'Extension': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness').interim = undefined;
         this.results += 1;
         const name = typeof item.name === 'string' ? item.name : typeof item.extension === 'string' ? item.extension : 'extension';
         const isWeb = name === 'web.search' || name === 'web_search';

@@ -143,7 +143,7 @@ export class SessionIndex {
         'INSERT INTO session_index (session_key, seq, archived_seq) VALUES (?1, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, observe_json, model_planned FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -175,12 +175,13 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; observe_json: string | null; model_planned: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
       const row = have.get(key);
-      const staleObservedModel = row !== undefined && row.model_planned !== null && isObserved(parse<ObserveDeclaration>(row.observe_json));
+      const observedRow = row !== undefined && isObserved(parse<ObserveDeclaration>(row.observe_json));
+      const staleObservedModel = row !== undefined && row.model_planned !== null && observedRow;
       // Each session in its own savepoint: one that fails is left as it was, marked dirty.
       this.db.exec('SAVEPOINT session_index_row');
       try {
@@ -194,6 +195,17 @@ export class SessionIndex {
             const archivedTo = row.archived_seq ?? 0;
             if (archivedTo < row.seq) for (const e of this.src.read(key, archivedTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldArchive(e, true);
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
+            // Backfill `first_line` for observed rows folded before `user_message` items populated it.
+            if (observedRow && this.raw(key)?.first_line == null) {
+              for (const e of this.src.read(key, 0)) {
+                if (e.durability === 'ephemeral') continue;
+                const line = promptFirstLine(e);
+                if (line !== undefined) {
+                  this.update(key, { first_line: line });
+                  break;
+                }
+              }
+            }
           }
         } else this.buildRow(key);
         this.db.exec('RELEASE session_index_row');
@@ -388,12 +400,12 @@ export class SessionIndex {
       // Kept, never replaced: an earlier native id of the session is still its own.
       const bound = parse<string[]>(this.raw(key)?.bound_json) ?? [];
       if (!bound.includes(b.nativeId)) this.update(key, { bound_json: JSON.stringify([...bound, b.nativeId]) });
-    } else if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input) {
-      const r = this.raw(key);
-      if (r?.first_line !== null && r?.first_line !== undefined) return;
-      const text = b.input.content.flatMap((c) => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : [])).join('\n');
-      const line = firstLine(text);
-      if (line !== undefined) this.update(key, { first_line: line });
+    } else {
+      const line = promptFirstLine(e);
+      if (line !== undefined) {
+        const r = this.raw(key);
+        if (r?.first_line === null || r?.first_line === undefined) this.update(key, { first_line: line });
+      }
     }
   }
 
@@ -503,6 +515,21 @@ export function firstLine(text: string): string | undefined {
   if (!line) return undefined;
   const t = line.replace(/\s+/g, ' ');
   return t.length > FIRST_LINE_MAX ? `${t.slice(0, FIRST_LINE_MAX - 1)}…` : t;
+}
+
+/** First-line summary from either a host-admitted input or an observed transcript `user_message` item. */
+function promptFirstLine(e: SessionEvent): string | undefined {
+  const b = e.body;
+  if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input) {
+    const text = b.input.content.flatMap((c) => (c.type === 'text' && typeof c.text === 'string' ? [c.text] : [])).join('\n');
+    return firstLine(text);
+  }
+  if (b.t === 'item.completed' && b.item.type === 'user_message') {
+    const raw = typeof b.item.inputSummary === 'string' && b.item.inputSummary.length > 0 ? b.item.inputSummary : b.item.title;
+    const line = firstLine(raw);
+    return line !== undefined && line !== '(empty)' ? line : undefined;
+  }
+  return undefined;
 }
 
 function parse<T>(v: string | number | null | undefined): T | undefined {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent } from '@agents-io/protocol';
-import { ClaudeTranscriptParser, claudeOpensTurn } from '../../src/observe/parse-claude.js';
+import { ClaudeTranscriptParser, claudeOpensTurn, onceKey } from '../../src/observe/parse-claude.js';
 import { fixture } from './helpers.js';
 
 /** Every event of a fixture, line by line; `after` runs once the lines are read. */
@@ -54,7 +54,7 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
       'plan in_progress:Fix the date parser | pending:Run the tests again',
       'item.completed toolu_todo1 tool completed Todos have been modified successfully.',
       'item.completed reasoning:a-0005:0 reasoning completed The date parser is off by one.',
-      'text: Running the tests.\n\nOne test fails: parses dates.\n\nIt is off by one day.',
+      'text: One test fails: parses dates.\n\nIt is off by one day.',
       'text final: One test fails: parses dates.\n\nIt is off by one day.',
       'usage',
       'turn.completed o:p-0001 completed',
@@ -288,5 +288,30 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
   it('knows which lines open a turn (for the opening window)', () => {
     const all = readFileSync(fixture('queued-background.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     expect(all.filter(claudeOpensTurn).map((v) => v.uuid)).toEqual(['u-0101', 'u-0105', 'u-0106', 'u-0107']);
+  });
+
+  it('interim text.snapshot between tool calls carries only that assistant message, never repeating earlier paragraphs', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'fkrepeat', cwd: '/home/dev/src/app', now: () => 0 });
+    const events = [
+      { type: 'user', uuid: 'u1', promptId: 'p-rep', message: { role: 'user', content: 'Inspect and fix' } },
+      { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'Step one.' }] } },
+      { type: 'assistant', uuid: 'a2', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      { type: 'assistant', uuid: 'a3', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Step two.' }] } },
+      { type: 'assistant', uuid: 'a4', message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'pwd' } }] } },
+      { type: 'user', uuid: 'u3', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: '/app' }] } },
+      { type: 'assistant', uuid: 'a5', message: { id: 'm3', role: 'assistant', content: [{ type: 'text', text: 'All done.' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', durationMs: 1200, uuid: 's1' },
+    ].flatMap((l) => p.line(l));
+
+    const snaps = events.filter((e) => e.body.t === 'text.snapshot');
+    expect(snaps.map((e) => e.body)).toEqual([
+      { t: 'text.snapshot', text: 'Step one.', final: false },
+      { t: 'text.snapshot', text: 'Step two.', final: false },
+      { t: 'text.snapshot', text: 'All done.', final: false },
+      { t: 'text.snapshot', text: 'All done.', final: true },
+    ]);
+    // Equal-length interim messages in the same turn must have distinct onceKeys.
+    expect(onceKey(snaps[0]!)).not.toBe(onceKey(snaps[1]!));
   });
 });

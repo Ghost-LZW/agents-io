@@ -122,4 +122,23 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     ]);
     expect(events.some((e) => e.body.t === 'notice' && e.body.code === 'compacting')).toBe(true);
   });
+
+  it('interim text.snapshot between tool calls carries only that message, never repeating earlier paragraphs', () => {
+    const events = parseLines([
+      { timestamp: '2026-12-05T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-multi' } },
+      { timestamp: '2026-12-05T10:00:01.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-multi', item: { type: 'AgentMessage', id: 'm1', phase: 'commentary', content: [{ type: 'Text', text: 'First step.' }] } } },
+      { timestamp: '2026-12-05T10:00:01.500Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-multi', item: { type: 'CommandExecution', id: 'c1', command: 'ls', status: 'completed', exit_code: 0, aggregated_output: 'a.ts' } } },
+      { timestamp: '2026-12-05T10:00:02.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-multi', item: { type: 'AgentMessage', id: 'm2', phase: 'commentary', content: [{ type: 'Text', text: 'Second step.' }] } } },
+      { timestamp: '2026-12-05T10:00:02.500Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-multi', item: { type: 'CommandExecution', id: 'c2', command: 'pwd', status: 'completed', exit_code: 0, aggregated_output: '/app' } } },
+      { timestamp: '2026-12-05T10:00:03.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 't-multi', item: { type: 'AgentMessage', id: 'm3', phase: 'final_answer', content: [{ type: 'Text', text: 'Finished.' }] } } },
+      { timestamp: '2026-12-05T10:00:03.100Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-multi' } },
+    ]);
+
+    const snaps = events.filter((e) => e.body.t === 'text.snapshot').map((e) => e.body);
+    expect(snaps).toEqual([
+      { t: 'text.snapshot', text: 'First step.', final: false },
+      { t: 'text.snapshot', text: 'Second step.', final: false },
+      { t: 'text.snapshot', text: 'Finished.', final: true },
+    ]);
+  });
 });
