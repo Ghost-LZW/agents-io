@@ -279,10 +279,11 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
     hub.append(key, { ts: 3020, turnId: 't2', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 't2', status: 'completed' } });
     hub.append(key, { ts: 3030, turnId: 't2', level: 'detail', audience: 'status', durability: 'durable', body: { t: 'delivery.settled', operationId: 'op-den', kind: 'reply', turnId: 't2', route, result: 'held', denied: true, attempts: 1 } });
 
-    // Owner sees all three files.
-    const ownerAns = await ctx.sessions.files(key, ownerOrigin);
+    // Owner sees all three files via the gateway; a module without ownerBy cannot spoof a human origin (ID-10).
+    const ownerAns = w.gw.sessionFilesQuery(key, ownerOrigin);
     expect(ownerAns.ok).toBe(true);
     expect((ownerAns as { ok: true; value: SessionFilesAnswer }).value.files.map((f) => f.path).sort()).toEqual(['src/denied.ts', 'src/pending.ts', 'src/public.ts']);
+    await expect(ctx.sessions.files(key, ownerOrigin)).rejects.toThrow(/refused origin/);
 
     // External holder sees ONLY the unchecked turn's file while t1 is pending and t2 is denied.
     const holderPending = await ctx.sessions.files(key, holderOrigin);
@@ -351,10 +352,13 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
     });
     await until(() => w.gw.sessionFilesQuery(key, ownerOrigin).ok && ((w.gw.sessionFilesQuery(key, ownerOrigin) as { ok: true; value: SessionFilesAnswer }).value.files.length > 0));
 
-    // Owner and holder plugin succeed.
-    const asOwner = await ctx.sessions.files(key, ownerOrigin);
+    // Owner via gateway and holder plugin via KernelContext succeed; module spoofing human origin without ownerBy is refused (ID-10).
+    const asOwner = w.gw.sessionFilesQuery(key, ownerOrigin);
     expect(asOwner.ok).toBe(true);
     expect((asOwner as { ok: true; value: SessionFilesAnswer }).value.files).toHaveLength(1);
+    await expect(ctx.sessions.files(key, ownerOrigin)).rejects.toThrow(/refused origin/);
+    await expect(ctx.sessions.info({ sessionKey: key }, ownerOrigin)).rejects.toThrow(/refused origin/);
+    await expect(ctx.sessions.rename(key, 'spoof', ownerOrigin)).rejects.toThrow(/refused origin/);
 
     const asHolder = await ctx.sessions.files(key, holderOrigin);
     expect(asHolder.ok).toBe(true);

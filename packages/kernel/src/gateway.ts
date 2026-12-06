@@ -1572,7 +1572,7 @@ export class Gateway {
     });
     const ref: { gw?: Gateway } = {};
     const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog);
-    await modules.setup((id, ownerBy) => kernelContext(id, backend, ownerBy));
+    await modules.setup((id, ownerBy, builtin) => kernelContext(id, backend, ownerBy, builtin));
     const gw = new Gateway(o, modules);
     ref.gw = gw;
     try {
