@@ -8,8 +8,13 @@ import {
   EXEC_LIMITS,
   EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
   EXEC_OBSERVED_LIMITS,
+  applyScopeAndSecretsToPatches,
   execError,
   filterLaunchFlags,
+  paginateDiffEntries,
+  paginateDiffFiles,
+  type CapturedItemDiff,
+  type DiffFilePatch,
   type ExecAck,
   type ExecBye,
   type ExecCmd,
@@ -23,6 +28,7 @@ import {
   type ExecPaneCloseCmd,
   type ExecPaneTab,
   type ExecQuery,
+  type ExecQueryError,
   type ExecQueryResult,
   type ExecRack,
   type ExecRes,
@@ -33,6 +39,12 @@ import {
   type HarnessDeclares,
   type HarnessEvent,
   type HarnessOpenArgs,
+  type ItemDiffSource,
+  type ItemDiffUnavailableReason,
+  type NativeItemDiffResult,
+  type SessionDiffFileAnswer,
+  type SessionDiffFileEntry,
+  type SessionItemDiffAnswer,
   launchMaterialBody,
   launchMaterialNotice,
   LaunchMaterialSource,
@@ -59,6 +71,8 @@ import { claudeSlug, defaultClaudeConfigDirs, harnessOf, procStartOf, procStat, 
 import { alive as pidAlive, PANE_OPTION, PaneHarness, type PaneDeps, type PaneFollow, type PaneOpenOption, type PaneSession } from './pane/session.js';
 import { aliveNotZombie, closePane, endProcess, launcherRuns, liveOurs, ownCheck, type CloseDeps, type Own } from './pane/close.js';
 import { readScreen } from './observe/screen.js';
+import { ExecutorItemDiffStore } from './item-diff-store.js';
+import { readObservedItemDiff } from './observe/item-diff.js';
 
 /*
  * One host's bindings on this executor (docs/design/host-executor §5, §6, §7.2): the host's
@@ -263,6 +277,8 @@ export class HostRuntime {
   private readonly launchSource: LaunchMaterialSource | undefined;
   /** Per binding: the reason of the last launch material notice (one per reason until it applies again). */
   private readonly launchNoticed = new Map<string, string>();
+  /** Feature `item.diff` (SI-9): bounded per-binding non-streamed item diffs from hosted harnesses. */
+  private readonly itemDiffs = new ExecutorItemDiffStore();
   /** Per binding: the resolution its open used (in memory only, PL-2; re-run at an open, a rebuild and a `place.check` with its `bid`). */
   private readonly resolved = new Map<string, Resolution>();
   /**
@@ -1198,6 +1214,7 @@ export class HostRuntime {
     this.resolved.delete(bid);
     this.checkedModels.delete(bid);
     this.launchNoticed.delete(bid);
+    this.itemDiffs.drop(bid);
     this.checkReplays();
   }
 
@@ -1403,6 +1420,10 @@ export class HostRuntime {
       this.queryModels(),
       (args) => pastList(args, this.cfg, this.boundNatives(), this.log),
       (args) => pastInfoGet(args, this.cfg, this.log),
+      {
+        itemDiff: (args) => this.queryItemDiff(args),
+        diffFile: (args) => this.queryDiffFile(args),
+      },
     )
       // The message may name a file: this machine's home shown as `~` (PL-1).
       .catch((err: unknown) => ({ t: 'qr' as const, qid: q.qid, ok: false, error: { code: 'internal', message: shortenMessage(err), retryable: true } }))
@@ -1484,6 +1505,7 @@ export class HostRuntime {
           EXEC_FEATURES.origin,
           ...(this.paneDeps ? [EXEC_FEATURES.paneTab, EXEC_FEATURES.listenLine] : []),
           EXEC_FEATURES.pastInfo,
+          EXEC_FEATURES.itemDiff,
         ],
       },
       inventory: await this.inventory(),
@@ -2100,6 +2122,7 @@ export class HostRuntime {
         if (b && !this.opening.has(key) && b.nativeId !== nativeId) this.journal.append({ k: 'native', bid: key, nativeId });
       },
       closed: (key) => this.onClosed(inst.name, key),
+      itemDiff: (key, diff: CapturedItemDiff) => this.itemDiffs.put(key, diff),
       log: (level, msg, data) => this.log(level, `${inst.name}: ${msg}`, data),
       fatal: (err) => this.log('error', `${inst.name}: the harness could not be made: ${err instanceof Error ? err.message : String(err)}`),
     });
@@ -2297,6 +2320,191 @@ export class HostRuntime {
     if (!list) return;
     this.turnWaiters.delete(bid);
     for (const cb of list) cb();
+  }
+
+  /** Read on-demand item diff from the executor's transcript or harness adapter (SI-9). */
+  private async readTranscriptDiff(
+    kind: string | undefined,
+    nativeId: string | undefined,
+    q: { itemId?: string; path?: string; cwd?: string },
+  ): Promise<NativeItemDiffResult | undefined> {
+    if (!kind || !nativeId) return undefined;
+    if (this.observer && (kind === 'claude-code' || kind === 'codex' || kind === 'agy')) {
+      const file = this.observer.discovery.findTranscript(nativeId, kind);
+      if (file) return readObservedItemDiff(kind, file, { ...q, nativeId });
+    }
+    for (const inst of this.cfg.instances.values()) {
+      if (inst.kind !== kind) continue;
+      let a;
+      try {
+        a = inst.adapter(this.log);
+      } catch {
+        continue;
+      }
+      if (typeof a.readItemDiff !== 'function') continue;
+      const hit = await a.readItemDiff(nativeId, q).catch(() => undefined);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  /**
+   * Feature `item.diff` (SI-9): answer `session.item.diff` from the executor's bounded
+   * non-streamed store or native transcript on disk. Never returns hunks for secret-shaped files
+   * across the executor link by default.
+   */
+  private async queryItemDiff(
+    args: Record<string, unknown>,
+  ): Promise<{ ok: true; value: SessionItemDiffAnswer } | { ok: false; error: ExecQueryError }> {
+    const itemId = typeof args.itemId === 'string' && args.itemId ? args.itemId : undefined;
+    if (!itemId) return { ok: false, error: { code: 'invalid_args', message: 'itemId is required', retryable: false } };
+    const bid = typeof args.bid === 'string' && args.bid ? args.bid : undefined;
+    const binding = bid ? this.journal.bindings.get(bid) : undefined;
+    const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
+    const nativeId = typeof args.nativeId === 'string' && args.nativeId ? args.nativeId : binding?.nativeId;
+    const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : undefined;
+    const extraDirs = Array.isArray(args.extraDirs) ? args.extraDirs.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+    const filterPath = typeof args.path === 'string' && args.path ? args.path : undefined;
+    const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+    const maxLines = typeof args.maxLines === 'number' ? args.maxLines : undefined;
+    const maxBytes = typeof args.maxBytes === 'number' ? args.maxBytes : undefined;
+    // Secrets never cross the executor link by default (SI-9).
+    const allowSecrets = false;
+
+    let source: ItemDiffSource = 'none';
+    let turnId: string | undefined;
+    let rawFiles: DiffFilePatch[] = [];
+    let reason: ItemDiffUnavailableReason | undefined;
+
+    const stored = bid ? this.itemDiffs.get(bid, itemId) : undefined;
+    if (stored) {
+      source = 'store';
+      turnId = stored.turnId;
+      rawFiles = stored.files;
+      reason = stored.reason;
+    } else {
+      const hit = await this.readTranscriptDiff(kind, nativeId, { itemId, path: filterPath, cwd });
+      if (hit && hit.found) {
+        source = 'transcript';
+        turnId = hit.turnId;
+        rawFiles = hit.files;
+        reason = hit.reason;
+      } else {
+        reason = hit?.reason ?? (bid && this.itemDiffs.wasEvicted(bid) ? 'evicted' : 'not_found');
+      }
+    }
+
+    const scoped = applyScopeAndSecretsToPatches(rawFiles, { cwd, extraDirs, allowSecrets, filterPath });
+    const paged = paginateDiffFiles(scoped.files, { cursor, maxLines, maxBytes });
+    const hasContent = paged.files.some((f) => f.hunks.length > 0 || f.binary || f.oversized || f.redacted === 'secret' || f.op === 'move');
+    const available = hasContent || (rawFiles.length > 0 && scoped.outside > 0 && !filterPath);
+    if (!available && !reason) reason = scoped.outside > 0 ? 'outside_scope' : 'no_content';
+
+    return {
+      ok: true,
+      value: {
+        sessionKey: typeof args.sessionKey === 'string' ? args.sessionKey : '',
+        itemId,
+        ...(turnId ? { turnId } : {}),
+        source,
+        available,
+        ...(!available && reason ? { reason } : {}),
+        files: paged.files,
+        outside: scoped.outside,
+        truncated: paged.truncated || scoped.cut,
+        ...(paged.nextCursor ? { nextCursor: paged.nextCursor } : {}),
+      },
+    };
+  }
+
+  /**
+   * Feature `item.diff` (SI-9): answer `session.diff.file` for one file across the session or a
+   * single turn from the executor's store or native transcript on disk.
+   */
+  private async queryDiffFile(
+    args: Record<string, unknown>,
+  ): Promise<{ ok: true; value: SessionDiffFileAnswer } | { ok: false; error: ExecQueryError }> {
+    const path = typeof args.path === 'string' && args.path ? args.path : undefined;
+    if (!path) return { ok: false, error: { code: 'invalid_args', message: 'path is required', retryable: false } };
+    const bid = typeof args.bid === 'string' && args.bid ? args.bid : undefined;
+    const binding = bid ? this.journal.bindings.get(bid) : undefined;
+    const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
+    const nativeId = typeof args.nativeId === 'string' && args.nativeId ? args.nativeId : binding?.nativeId;
+    const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : undefined;
+    const extraDirs = Array.isArray(args.extraDirs) ? args.extraDirs.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+    const turnId = typeof args.turnId === 'string' && args.turnId ? args.turnId : undefined;
+    const cursor = typeof args.cursor === 'string' ? args.cursor : undefined;
+    const maxLines = typeof args.maxLines === 'number' ? args.maxLines : undefined;
+    const maxBytes = typeof args.maxBytes === 'number' ? args.maxBytes : undefined;
+    const allowSecrets = false;
+
+    const entries: SessionDiffFileEntry[] = [];
+    const seenItems = new Set<string>();
+
+    if (bid) {
+      for (const d of this.itemDiffs.list(bid, turnId)) {
+        const scoped = applyScopeAndSecretsToPatches(d.files, { cwd, extraDirs, allowSecrets, filterPath: path });
+        for (const p of scoped.files) {
+          seenItems.add(d.itemId);
+          entries.push({
+            itemId: d.itemId,
+            ...(d.turnId ? { turnId: d.turnId } : {}),
+            ts: d.ts,
+            source: 'store',
+            available: p.hunks.length > 0 || p.redacted === 'secret' || p.op === 'move',
+            ...(p.hunks.length === 0 && !p.redacted && p.op !== 'move' ? { reason: d.reason ?? 'no_content' } : {}),
+            patch: p,
+          });
+        }
+      }
+    }
+
+    if (entries.length === 0) {
+      const hit = await this.readTranscriptDiff(kind, nativeId, { path, cwd });
+      if (hit?.entries) {
+        for (const e of hit.entries) {
+          if (turnId !== undefined && e.turnId !== turnId) continue;
+          if (e.itemId && seenItems.has(e.itemId)) continue;
+          if (e.patch) {
+            const scoped = applyScopeAndSecretsToPatches([e.patch], { cwd, extraDirs, allowSecrets, filterPath: path });
+            const p = scoped.files[0];
+            if (!p) continue;
+            entries.push({
+              ...(e.itemId ? { itemId: e.itemId } : {}),
+              ...(e.turnId ? { turnId: e.turnId } : {}),
+              ...(e.ts !== undefined ? { ts: e.ts } : {}),
+              source: 'transcript',
+              available: p.hunks.length > 0 || p.redacted === 'secret' || p.op === 'move',
+              ...(p.hunks.length === 0 && !p.redacted && p.op !== 'move' ? { reason: e.reason ?? 'no_content' } : {}),
+              patch: p,
+            });
+          } else {
+            entries.push({
+              ...(e.itemId ? { itemId: e.itemId } : {}),
+              ...(e.turnId ? { turnId: e.turnId } : {}),
+              ...(e.ts !== undefined ? { ts: e.ts } : {}),
+              source: 'transcript',
+              available: false,
+              reason: e.reason ?? 'no_content',
+            });
+          }
+        }
+      }
+    }
+
+    const paged = paginateDiffEntries(entries, { cursor, maxLines, maxBytes });
+    return {
+      ok: true,
+      value: {
+        sessionKey: typeof args.sessionKey === 'string' ? args.sessionKey : '',
+        path,
+        ...(turnId ? { turnId } : {}),
+        source: 'session_record',
+        entries: paged.entries,
+        truncated: paged.truncated,
+        ...(paged.nextCursor ? { nextCursor: paged.nextCursor } : {}),
+      },
+    };
   }
 }
 

@@ -2,7 +2,8 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import { readClaudeItemDiff } from './item-diff.js';
 import { claudeConfigDirOf, claudePastInfo, claudePastSessions } from './past.js';
 import { readClaudeTurns } from './read-turns.js';
 import { blobResolvers } from './media.js';
@@ -237,6 +238,10 @@ export class ClaudeCodeHarness implements HarnessAdapter {
    */
   readTurns(q: { nativeId: string }): Promise<TranscriptRead | undefined> {
     return readClaudeTurns(claudeConfigDirOf(this.config), q.nativeId);
+  }
+
+  readItemDiff(nativeId: string, q: { itemId?: string; path?: string; cwd?: string }): Promise<NativeItemDiffResult | undefined> {
+    return readClaudeItemDiff(claudeConfigDirOf(this.config), nativeId, q);
   }
 
   private claudePath(): string {

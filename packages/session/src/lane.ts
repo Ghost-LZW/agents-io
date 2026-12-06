@@ -4,6 +4,7 @@ import {
   checkLaunchRecord,
   routeKey,
   type BodyOf,
+  type CapturedItemDiff,
   type Command,
   type Decision,
   type HarnessAdapter,
@@ -131,6 +132,8 @@ export interface LaneOptions {
   context?: { maxItems?: number; maxChars?: number };
   /** Tee of raw harness events (conformance checks, debugging). */
   onHarnessEvent?: (e: HarnessEvent) => void;
+  /** Non-streamed captured item diff hook (feature `session.item.diff`, SI-9). */
+  onItemDiff?: (sessionKey: string, diff: CapturedItemDiff) => void;
   /**
    * The session may be an adopted terminal agent (docs/design/observe-only §5.5; a module's agent):
    * admission reads its latest `session.bound.observe` from the log at the first input. Without it
@@ -372,6 +375,7 @@ export class Lane {
   private queue: Queued[] = [];
   private turn: ActiveTurn | undefined;
   private session: HarnessSession | undefined;
+  private unsubItemDiff: (() => void) | undefined;
   private caps: HarnessCaps | undefined;
   /** `caps` are a stand-in until the harness can say (`probe`'s `assumed`): probed again on the next open. */
   private capsAssumed = false;
@@ -944,6 +948,8 @@ export class Lane {
       if (this.turn || this.live) return { ok: false, reason: 'busy' } as const;
       const s = this.session;
       if (!s) return { ok: true } as const;
+      this.unsubItemDiff?.();
+      this.unsubItemDiff = undefined;
       this.session = undefined;
       this.generation++;
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: `harness binding released: ${reason}` } });
@@ -1661,6 +1667,8 @@ export class Lane {
     if (this.session && adapter !== this.adapter) {
       // The turn names another harness (or the same one in a new process: its model changed, PL-4): end this binding, the next one opens below.
       const old = this.session;
+      this.unsubItemDiff?.();
+      this.unsubItemDiff = undefined;
       this.session = undefined;
       const same = adapter.id === this.adapter.id;
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: same ? `reopening harness ${adapter.id} on the same session: its model or effort changed` : `switching harness ${this.adapter.id} → ${adapter.id}` } });
@@ -1689,6 +1697,17 @@ export class Lane {
       ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
     });
     this.session = s;
+    this.unsubItemDiff?.();
+    this.unsubItemDiff =
+      this.o.onItemDiff && typeof s.onItemDiff === 'function'
+        ? s.onItemDiff((diff) => {
+            try {
+              this.o.onItemDiff?.(this.sessionKey, diff);
+            } catch {
+              // never disrupt lane on item diff side-store failure
+            }
+          })
+        : undefined;
     const by = this.queue[0]?.input?.origin?.principal?.id;
     try {
       this.o.onOpened?.({ session: s, adapter, run, ...(by ? { by } : {}) });
@@ -1994,6 +2013,8 @@ export class Lane {
 
   private async onHarnessClosed(s: HarnessSession, gen: number): Promise<boolean> {
     if (this.session !== s || gen !== this.generation) return false;
+    this.unsubItemDiff?.();
+    this.unsubItemDiff = undefined;
     this.session = undefined;
     const t = this.turn;
     if (t && !t.starting) {

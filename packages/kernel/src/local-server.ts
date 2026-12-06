@@ -2,7 +2,7 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionInfoQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -78,7 +78,11 @@ export interface LocalHost {
   /** Feature `session.info` (SI-3): the `session.info` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionInfoQuery?(q: SessionInfoQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.files` (SI-4): the `session.files` frame, as the connection's origin; without it the frame is `unsupported`. */
-  sessionFilesQuery?(sessionKey: string, origin: Origin): Outcome;
+  sessionFilesQuery?(sessionKey: string, origin: Origin, opts?: { turnId?: string }): Outcome;
+  /** Feature `session.item.diff` (SI-9): structured hunks of one completed `file_change` item. */
+  sessionItemDiffQuery?(q: SessionItemDiffQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `session.item.diff` (SI-9): recorded changes to one file across the session or a turn. */
+  sessionDiffFileQuery?(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -499,7 +503,42 @@ export class FrameConn implements Peer {
     if (f.type === 'session.files') {
       if (!this.host.sessionFilesQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.files is not supported by this server' });
       try {
-        return this.result(f.id, this.host.sessionFilesQuery(f.sessionKey, this.origin(f.sessionKey)));
+        return this.result(
+          f.id,
+          this.host.sessionFilesQuery(f.sessionKey, this.origin(f.sessionKey), f.turnId !== undefined ? { turnId: f.turnId } : undefined),
+        );
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.item.diff') {
+      if (!this.host.sessionItemDiffQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.item.diff is not supported by this server' });
+      try {
+        const q: SessionItemDiffQuery = {
+          sessionKey: f.sessionKey,
+          itemId: f.itemId,
+          ...(f.path !== undefined ? { path: f.path } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
+          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
+        };
+        return this.result(f.id, await this.host.sessionItemDiffQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'session.diff.file') {
+      if (!this.host.sessionDiffFileQuery) return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.diff.file is not supported by this server' });
+      try {
+        const q: SessionDiffFileQuery = {
+          sessionKey: f.sessionKey,
+          path: f.path,
+          ...(f.turnId !== undefined ? { turnId: f.turnId } : {}),
+          ...(f.cursor !== undefined ? { cursor: f.cursor } : {}),
+          ...(f.maxLines !== undefined ? { maxLines: f.maxLines } : {}),
+          ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
+        };
+        return this.result(f.id, await this.host.sessionDiffFileQuery(q, this.origin(f.sessionKey)));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

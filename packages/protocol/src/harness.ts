@@ -4,6 +4,7 @@ import type { Decision } from './requests.js';
 import type { HarnessEvent } from './events.js';
 import type { LiveFramesFormat, LiveMedia } from './channel.js';
 import type { ModelArgRule, ModelLaunch } from './model-source.js';
+import type { CapturedItemDiff, NativeItemDiffResult } from './workspace-files.js';
 
 export interface HarnessOpenArgs {
   sessionKey: string;
@@ -302,6 +303,11 @@ export interface HarnessAdapter {
    * in-process instances on its own machine; a bridged or remote adapter has none.
    */
   readTurns?(q: { nativeId: string }): Promise<TranscriptRead | undefined>;
+  /**
+   * Optional on-demand transcript reader for one item's or file's diff on this machine
+   * (feature `session.item.diff`, SI-9). Read-only, bounded, never stored or pushed.
+   */
+  readItemDiff?(nativeId: string, q: { itemId?: string; path?: string; cwd?: string }): Promise<NativeItemDiffResult | undefined>;
   /**
    * How to start the harness's own terminal UI as another client of an open session
    * (decision 15), when the harness has several clients per session (Codex: `--remote` on
@@ -613,6 +619,12 @@ export interface HarnessSession {
   readonly live?: HarnessLive;
   /** Events in emission order. Ends when the session closes. */
   readonly events: AsyncIterable<HarnessEvent>;
+  /**
+   * Optional non-streamed item diff hook (feature `session.item.diff`, SI-9): registers a
+   * listener invoked when a `file_change` item completes so the host or executor can persist
+   * bounded hunks in its side-store without putting hunks into the event stream.
+   */
+  onItemDiff?(cb: (diff: CapturedItemDiff) => void): () => void;
   close(reason: string): Promise<void>;
 }
 

@@ -1,0 +1,233 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ExecutorItemDiffStore } from '../../src/item-diff-store.js';
+import { readAgyItemDiffFile, readObservedItemDiff } from '../../src/observe/item-diff.js';
+
+const temps: string[] = [];
+afterEach(() => {
+  while (temps.length) rmSync(temps.pop()!, { recursive: true, force: true });
+});
+
+function tmp(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'aio-exec-item-diff-'));
+  temps.push(dir);
+  return dir;
+}
+
+describe('executor observe item diff readers (#SI-9)', () => {
+  it('reads Claude Code JSONL structuredPatch, Edit fallback, and Write content by itemId and by path #SI-9', async () => {
+    const dir = tmp();
+    const file = join(dir, 'sess.jsonl');
+    const lines = [
+      JSON.stringify({ type: 'user', uuid: 'u1', cwd: '/work/proj', message: { role: 'user', content: 'edit files' } }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_edit1', name: 'Edit', input: { file_path: '/work/proj/src/a.ts', old_string: 'const x = 1;', new_string: 'const x = 2;' } },
+            { type: 'tool_use', id: 'toolu_write1', name: 'Write', input: { file_path: '/work/proj/src/new.ts', content: 'export const ok = true;\n' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-01-01T00:00:05.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_edit1', content: 'ok' }] },
+        toolUseResult: {
+          filePath: '/work/proj/src/a.ts',
+          structuredPatch: [{ oldStart: 10, oldLines: 1, newStart: 10, newLines: 1, lines: ['-const x = 1;', '+const x = 2;'] }],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-01-01T00:00:06.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_write1', content: 'ok' }] },
+        toolUseResult: {
+          type: 'create',
+          filePath: '/work/proj/src/new.ts',
+          content: 'export const ok = true;\n',
+        },
+      }),
+    ];
+    writeFileSync(file, lines.join('\n') + '\n');
+
+    const editRes = await readObservedItemDiff('claude-code', file, { itemId: 'toolu_edit1', cwd: '/work/proj' });
+    expect(editRes.found).toBe(true);
+    expect(editRes.turnId).toBe('o:u1');
+    expect(editRes.files).toHaveLength(1);
+    expect(editRes.files[0]!.hunks[0]!.oldStart).toBe(10);
+    expect(editRes.files[0]!.hunks[0]!.lines).toEqual([
+      { kind: 'remove', text: 'const x = 1;', oldLine: 10 },
+      { kind: 'add', text: 'const x = 2;', newLine: 10 },
+    ]);
+
+    const writeRes = await readObservedItemDiff('claude-code', file, { itemId: 'toolu_write1', cwd: '/work/proj' });
+    expect(writeRes.found).toBe(true);
+    expect(writeRes.files[0]!.op).toBe('create');
+    expect(writeRes.files[0]!.hunks[0]!.lines[0]).toEqual({ kind: 'add', text: 'export const ok = true;', newLine: 1 });
+
+    const byPath = await readObservedItemDiff('claude-code', file, { path: 'src/a.ts', cwd: '/work/proj' });
+    expect(byPath.found).toBe(true);
+    expect(byPath.entries).toHaveLength(1);
+    expect(byPath.entries![0]!.itemId).toBe('toolu_edit1');
+  });
+
+  it('reads Codex rollout FileChange diffs (unified diff and apply_patch) by itemId and by path #SI-9', async () => {
+    const dir = tmp();
+    const file = join(dir, 'rollout-demo.jsonl');
+    const lines = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'thr_1', cwd: '/work/proj' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'FileChange',
+            id: 'fc_1',
+            changes: [
+              {
+                path: 'src/app.ts',
+                kind: { type: 'update', move_path: null },
+                diff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -2,2 +2,2 @@\n-old\n+new\n ctx\n',
+              },
+            ],
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-01-01T00:01:05.000Z',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'FileChange',
+            id: 'fc_2',
+            patch: '*** Begin Patch\n*** Update File: src/app.ts\n*** Move to: src/main.ts\n@@\n-new\n+newer\n*** End Patch\n',
+          },
+        },
+      }),
+    ];
+    writeFileSync(file, lines.join('\n') + '\n');
+
+    const fc1 = await readObservedItemDiff('codex', file, { itemId: 'fc_1', cwd: '/work/proj' });
+    expect(fc1.found).toBe(true);
+    expect(fc1.turnId).toBe('o:t1');
+    expect(fc1.files[0]!.hunks[0]!.lines[0]).toEqual({ kind: 'remove', text: 'old', oldLine: 2 });
+    expect(fc1.files[0]!.hunks[0]!.lines[1]).toEqual({ kind: 'add', text: 'new', newLine: 2 });
+
+    const fc2 = await readObservedItemDiff('codex', file, { itemId: 'fc_2', cwd: '/work/proj' });
+    expect(fc2.found).toBe(true);
+    expect(fc2.files[0]!.op).toBe('move');
+    expect(fc2.files[0]!.fromPath).toBe('src/app.ts');
+    expect(fc2.files[0]!.path).toBe('src/main.ts');
+
+    const byPath = await readObservedItemDiff('codex', file, { path: 'src/app.ts', cwd: '/work/proj' });
+    expect(byPath.found).toBe(true);
+    expect(byPath.entries).toHaveLength(2);
+  });
+
+  it('reads Agy transcripts preferring transcript_full.jsonl, detecting truncated_in_transcript and rewritten steps #SI-9', async () => {
+    const dir = tmp();
+    const logs = join(dir, 'logs');
+    mkdirSync(logs, { recursive: true });
+    const compact = join(logs, 'transcript.jsonl');
+    const full = join(logs, 'transcript_full.jsonl');
+
+    // Case 1: compact transcript has <truncated N bytes> and no transcript_full.jsonl -> truncated_in_transcript.
+    const compactLines = [
+      JSON.stringify({ step_index: 5, type: 'USER_INPUT', content: 'edit file' }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'edit_file',
+            args: {
+              Path: '"/work/proj/src/big.ts"',
+              Target: '"line1\\n<truncated 500 bytes>',
+              Replacement: '"line2\\n<truncated 500 bytes>',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({ step_index: 7, type: 'GENERIC', content: 'Made 1 replacement' }),
+    ];
+    writeFileSync(compact, compactLines.join('\n') + '\n');
+
+    const truncRes = await readAgyItemDiffFile(compact, { itemId: 'ag:abc:s6:t0', cwd: '/work/proj' });
+    expect(truncRes.found).toBe(true);
+    expect(truncRes.reason).toBe('truncated_in_transcript');
+    expect(truncRes.files).toHaveLength(0);
+
+    // Asking for an earlier step dropped by a rewrite -> rewritten.
+    const rewrittenRes = await readAgyItemDiffFile(compact, { itemId: 'ag:abc:s2:t0', cwd: '/work/proj' });
+    expect(rewrittenRes.found).toBe(false);
+    expect(rewrittenRes.reason).toBe('rewritten');
+
+    // Case 2: transcript_full.jsonl exists alongside transcript.jsonl -> recovers untruncated hunks!
+    const fullLines = [
+      JSON.stringify({ step_index: 5, type: 'USER_INPUT', content: 'edit file' }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'RUNNING',
+        tool_calls: [{ name: 'edit_file', args: { Path: '"/work/proj/src/big.ts"', Target: '"const a = 1;"', Replacement: '"const a = 1;"' } }],
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          {
+            name: 'edit_file',
+            args: {
+              Path: '"/work/proj/src/big.ts"',
+              Target: '"const a = 1;\\nconst b = 2;"',
+              Replacement: '"const a = 1;\\nconst b = 3;"',
+            },
+          },
+          { name: 'read_file', args: { Path: '"/work/proj/src/other.ts"' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 7, type: 'GENERIC', status: 'RUNNING', content: 'running...' }),
+      JSON.stringify({ step_index: 7, type: 'GENERIC', status: 'DONE', content: 'Made 1 replacement' }),
+      JSON.stringify({ step_index: 8, type: 'GENERIC', status: 'DONE', content: 'file content of other.ts' }),
+    ];
+    writeFileSync(full, fullLines.join('\n') + '\n');
+
+    const fullRes = await readAgyItemDiffFile(compact, { itemId: 'ag:abc:s6:t0', cwd: '/work/proj', nativeId: 'conv-1' });
+    expect(fullRes.found).toBe(true);
+    expect(fullRes.files).toHaveLength(1);
+    expect(fullRes.turnId).toMatch(/^o:.+:s5$/);
+    expect(fullRes.files[0]!.hunks[0]!.lines.some((l) => l.kind === 'remove' && l.text === 'const b = 2;')).toBe(true);
+    expect(fullRes.files[0]!.hunks[0]!.lines.some((l) => l.kind === 'add' && l.text === 'const b = 3;')).toBe(true);
+
+    // Asking for a non-file tool on an existing step returns not_found, not rewritten.
+    const nonEdit = await readAgyItemDiffFile(compact, { itemId: 'ag:abc:s6:t1', cwd: '/work/proj' });
+    expect(nonEdit.found).toBe(false);
+    expect(nonEdit.reason).toBe('not_found');
+  });
+
+  it('bounds ExecutorItemDiffStore per binding with FIFO eviction and tracks wasEvicted #SI-9', () => {
+    const store = new ExecutorItemDiffStore();
+    for (let i = 0; i < 510; i++) {
+      store.put('b1', {
+        itemId: `i_${i}`,
+        turnId: 't1',
+        ts: 1000 + i,
+        files: [{ path: `f${i}.ts`, op: 'edit', added: 1, removed: 0, hunks: [] }],
+      });
+    }
+    expect(store.get('b1', 'i_0')).toBeUndefined();
+    expect(store.get('b1', 'i_509')).toBeDefined();
+    expect(store.wasEvicted('b1')).toBe(true);
+    expect(store.list('b1')).toHaveLength(500);
+    store.drop('b1');
+    expect(store.list('b1')).toEqual([]);
+  });
+});

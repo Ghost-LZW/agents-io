@@ -11,7 +11,12 @@ import {
   filterLaunchFlags,
   formatAddress,
   routeKey,
+  sanitizeDiffFileAnswer,
+  sanitizeItemDiffAnswer,
   type AdminQueue,
+  type CapturedItemDiff,
+  type SessionDiffFileQuery,
+  type SessionItemDiffQuery,
   type BackendAccess,
   type DispatchRecord,
   type DispatchState,
@@ -253,6 +258,7 @@ import { runCommand, type CommandHost, type CommandReply, type CommandTable } fr
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
 import { SessionIndex, archiveChange, foldEventsToSessionFiles, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
+import { resolveSessionDiffFile, resolveSessionItemDiff } from './item-diff.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
@@ -1455,7 +1461,9 @@ export class Gateway {
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
       sessionInfoQuery: (q, origin) => gw().sessionInfoQuery(q, origin) as ReturnType<KernelBackend['sessionInfoQuery']>,
-      sessionFiles: async (key, origin) => gw().sessionFilesQuery(key, origin) as Awaited<ReturnType<KernelBackend['sessionFiles']>>,
+      sessionFiles: async (key, origin, opts) => gw().sessionFilesQuery(key, origin, opts) as Awaited<ReturnType<KernelBackend['sessionFiles']>>,
+      sessionItemDiff: (q, origin) => gw().sessionItemDiffQuery(q, origin) as ReturnType<KernelBackend['sessionItemDiff']>,
+      sessionDiffFile: (q, origin) => gw().sessionDiffFileQuery(q, origin) as ReturnType<KernelBackend['sessionDiffFile']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       models: async (q) => {
@@ -2635,6 +2643,7 @@ export class Gateway {
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
       // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
       onOpened: (info) => this.recordSessionStarted(sessionKey, info),
+      onItemDiff: (key, diff: CapturedItemDiff) => this.index.putItemDiff(key, diff),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
@@ -3170,6 +3179,7 @@ export class Gateway {
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
       ...this.causeHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
+      onItemDiff: (key, diff: CapturedItemDiff) => this.index.putItemDiff(key, diff),
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(r.sessionKey, caps, harnessId, assumed, version),
     });
     this.lanes.set(r.sessionKey, lane);
@@ -6903,11 +6913,12 @@ ${a.summary}` }],
   }
 
   /**
-   * Feature `session.files` (SI-4, PL-6): folded file changes and reads for a hosted session.
+   * Feature `session.files` (SI-4, PL-6): folded file changes and reads for a hosted session
+   * (or a single turn when `opts.turnId` is given, feature `session.item.diff`, SI-9).
    * Readers gated like `full` tier: owner, host, console, or the session's sole holder plugin;
    * backend keys receive `forbidden`.
    */
-  sessionFilesQuery(sessionKey: string, origin: Origin): Outcome {
+  sessionFilesQuery(sessionKey: string, origin: Origin, opts?: { turnId?: string }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
       return refusal('forbidden', 'backend keys cannot call session.files', { reason: 'backend_key' });
@@ -6921,21 +6932,290 @@ ${a.summary}` }],
     if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) {
       return refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' });
     }
-    // U20 (DL-7): external callers must not see file activity from checked turns while pending or denied.
-    if (!full && this.hub.log.hasChecked?.(sessionKey)) {
+    const turnId = opts?.turnId;
+    const needsFold = turnId !== undefined || (!full && Boolean(this.hub.log.hasChecked?.(sessionKey)));
+    if (needsFold) {
       const all = this.hub.log.read(sessionKey, 0);
-      const w = withholding(all);
-      if (!w.none) {
+      const w = !full && this.hub.log.hasChecked?.(sessionKey) ? withholding(all) : undefined;
+      if (turnId !== undefined || (w && !w.none)) {
         return {
           ok: true,
           value: foldEventsToSessionFiles(all, {
             initialCwd: this.indexTables(sessionKey).cwd,
-            allow: (e) => w.of(e) === undefined,
+            ...(turnId !== undefined ? { turnId } : {}),
+            ...(w && !w.none ? { allow: (e) => w.of(e) === undefined } : {}),
           }),
         };
       }
     }
     return { ok: true, value: this.index.files(sessionKey) };
+  }
+
+  /** Extra directories declared for a session's harness instance/profile (never arbitrary cwdRoots). */
+  protected sessionExtraDirs(sessionKey: string): string[] {
+    const placement = this.placement(sessionKey);
+    const instName = placement?.harness?.instance ?? this.placeRecord(sessionKey)?.instance ?? this.laneInfo.get(sessionKey)?.agent.harness;
+    const inst = instName ? this.o.config.harnesses[instName] : undefined;
+    const out = new Set<string>();
+    const addFrom = (obj: unknown) => {
+      if (!obj || typeof obj !== 'object') return;
+      const dirs = (obj as { additionalDirectories?: unknown }).additionalDirectories;
+      if (!Array.isArray(dirs)) return;
+      for (const d of dirs) if (typeof d === 'string' && d.trim()) out.add(d.trim());
+    };
+    if (inst) {
+      addFrom(inst.launch);
+      const profiles = (inst.launch as { profiles?: Record<string, unknown> } | undefined)?.profiles;
+      const row = this.index.get(sessionKey);
+      const agentName = this.laneInfo.get(sessionKey)?.agent.name ?? row?.agent;
+      const profileName =
+        this.laneInfo.get(sessionKey)?.agent.profile ??
+        (agentName ? this.o.config.agents[agentName]?.profile : undefined);
+      if (profiles && profileName && profiles[profileName]) addFrom(profiles[profileName]);
+    }
+    return [...out];
+  }
+
+  /** Common `full`-tier authorization and session placement lookup for diff / git / fs queries. */
+  protected authorizeFullSession(
+    sessionKey: string,
+    origin: Origin,
+    opName: string,
+  ):
+    | { ok: false; outcome: Outcome }
+    | {
+        ok: true;
+        full: boolean;
+        machine: string;
+        kind?: string;
+        instance?: string;
+        nativeId?: string;
+        cwd?: string;
+        extraDirs: string[];
+      } {
+    if (this.stopped) return { ok: false, outcome: fail('stopped', 'daemon is stopping') };
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return { ok: false, outcome: refusal('forbidden', `backend keys cannot call ${opName}`, { reason: 'backend_key' }) };
+    }
+    if (!this.isOurSession(sessionKey) || !this.sessionExists(sessionKey)) {
+      return { ok: false, outcome: refusal('not_found', `no session ${sessionKey}`, { sessionKey }) };
+    }
+    const owners = this.ownerPrincipals();
+    const full = this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+    if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) {
+      return { ok: false, outcome: refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' }) };
+    }
+    const row = this.index.get(sessionKey);
+    const placement = this.placement(sessionKey);
+    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    const kind = placement?.harness?.kind ?? row?.kind;
+    const instance = placement?.harness?.instance ?? this.placeRecord(sessionKey)?.instance;
+    const rawNative =
+      placement?.nativeId ??
+      row?.observeNative ??
+      (instance ? row?.natives[instance] : undefined) ??
+      Object.values(row?.natives ?? {})[0];
+    const nativeId = rawNative !== undefined && rawNative.includes('/') ? rawNative.slice(rawNative.indexOf('/') + 1) : rawNative;
+    const cwd = this.laneInfo.get(sessionKey)?.cwd ?? placement?.cwd ?? row?.cwd ?? this.indexTables(sessionKey).cwd;
+    const extraDirs = this.sessionExtraDirs(sessionKey);
+    return { ok: true, full, machine, kind, instance, nativeId, cwd, extraDirs };
+  }
+
+  /**
+   * Feature `session.item.diff` (SI-9): structured hunks of one completed `file_change` item,
+   * read on demand (never pushed in the event stream).
+   */
+  async sessionItemDiffQuery(q: SessionItemDiffQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.item.diff');
+    if (!auth.ok) return auth.outcome;
+    const all = this.hub.log.read(q.sessionKey, 0);
+    const w = !auth.full && this.hub.log.hasChecked?.(q.sessionKey) ? withholding(all) : undefined;
+    const allowSecrets = auth.full && auth.machine === LOCAL_MACHINE;
+    const stored = this.index.getItemDiff(q.sessionKey, q.itemId);
+
+    const answer = await resolveSessionItemDiff({
+      sessionKey: q.sessionKey,
+      itemId: q.itemId,
+      filterPath: q.path,
+      cursor: q.cursor,
+      maxLines: q.maxLines,
+      maxBytes: q.maxBytes,
+      cwd: auth.cwd,
+      extraDirs: auth.extraDirs,
+      allowSecrets,
+      stored,
+      evicted: this.index.hasEvictedItemDiffs(q.sessionKey),
+      logFloor: this.hub.log.floor?.(q.sessionKey) ?? 0,
+      logEvents: all,
+      ...(w && !w.none ? { allowEvent: (e: SessionEvent) => w.of(e) === undefined } : {}),
+      readRemoteOrNative: async () => {
+        const provider = this.modules.placementProvider();
+        const tryExecutor = async (): Promise<
+          | { ok: true; direct: ReturnType<typeof sanitizeItemDiffAnswer> }
+          | { ok: false; reason: 'machine_away' | 'unsupported' | 'not_found' }
+          | undefined
+        > => {
+          if (!provider?.query) return undefined;
+          const m = this.machines().find((x) => x.name === auth.machine);
+          if (!m) return auth.machine === LOCAL_MACHINE ? undefined : { ok: false, reason: 'not_found' };
+          if (m.state === 'away') return { ok: false, reason: 'machine_away' };
+          try {
+            const raw = await provider.query(auth.machine, 'session.item.diff', {
+              sessionKey: q.sessionKey,
+              ...(auth.instance ? { instance: auth.instance } : {}),
+              ...(auth.kind ? { kind: auth.kind } : {}),
+              ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
+              ...(auth.cwd ? { cwd: auth.cwd } : {}),
+              ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+              itemId: q.itemId,
+              ...(q.path ? { path: q.path } : {}),
+              ...(q.cursor ? { cursor: q.cursor } : {}),
+              ...(q.maxLines !== undefined ? { maxLines: q.maxLines } : {}),
+              ...(q.maxBytes !== undefined ? { maxBytes: q.maxBytes } : {}),
+            });
+            return {
+              ok: true,
+              direct: sanitizeItemDiffAnswer(raw, {
+                sessionKey: q.sessionKey,
+                itemId: q.itemId,
+                cwd: auth.cwd,
+                extraDirs: auth.extraDirs,
+                filterPath: q.path,
+                allowSecrets: false,
+                maxLines: q.maxLines,
+                maxBytes: q.maxBytes,
+              }),
+            };
+          } catch (err) {
+            const code = (err as { code?: string }).code;
+            if (code === 'machine_away' || code === 'unreachable') return { ok: false, reason: 'machine_away' };
+            if (code === 'unsupported') return { ok: false, reason: 'unsupported' };
+            if (code === 'machine_unknown' && auth.machine === LOCAL_MACHINE) return undefined;
+            return { ok: false, reason: 'not_found' };
+          }
+        };
+
+        if (auth.machine === LOCAL_MACHINE && auth.kind && auth.nativeId) {
+          const hit = await this.readLocalAdapterItemDiff(auth.kind, auth.nativeId, { itemId: q.itemId, path: q.path, cwd: auth.cwd });
+          if (hit && hit.found) return { ok: true, source: 'transcript', result: hit };
+        }
+        const execHit = await tryExecutor();
+        if (execHit) return execHit;
+        return { ok: false, reason: 'not_found' };
+      },
+    });
+    return { ok: true, value: answer };
+  }
+
+  /**
+   * Feature `session.item.diff` (SI-9): recorded session changes to one file across the whole
+   * session or a single turn (from session record, not live disk).
+   */
+  async sessionDiffFileQuery(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome> {
+    const auth = this.authorizeFullSession(q.sessionKey, origin, 'session.diff.file');
+    if (!auth.ok) return auth.outcome;
+    const all = this.hub.log.read(q.sessionKey, 0);
+    const w = !auth.full && this.hub.log.hasChecked?.(q.sessionKey) ? withholding(all) : undefined;
+    const allowSecrets = auth.full && auth.machine === LOCAL_MACHINE;
+    const storedList = this.index.listItemDiffs(q.sessionKey, q.turnId);
+
+    const res = await resolveSessionDiffFile({
+      sessionKey: q.sessionKey,
+      path: q.path,
+      turnId: q.turnId,
+      cursor: q.cursor,
+      maxLines: q.maxLines,
+      maxBytes: q.maxBytes,
+      cwd: auth.cwd,
+      extraDirs: auth.extraDirs,
+      allowSecrets,
+      storedList,
+      evicted: this.index.hasEvictedItemDiffs(q.sessionKey),
+      logEvents: all,
+      ...(w && !w.none ? { allowEvent: (e: SessionEvent) => w.of(e) === undefined } : {}),
+      readRemoteOrNative: async () => {
+        if (auth.machine === LOCAL_MACHINE && auth.kind && auth.nativeId) {
+          const hit = await this.readLocalAdapterItemDiff(auth.kind, auth.nativeId, { path: q.path, cwd: auth.cwd });
+          if (hit && hit.found) return { ok: true, result: hit };
+        }
+        const provider = this.modules.placementProvider();
+        if (!provider?.query) return { ok: false, reason: 'not_found' };
+        const m = this.machines().find((x) => x.name === auth.machine);
+        if (!m) return { ok: false, reason: 'not_found' };
+        if (m.state === 'away') return { ok: false, reason: 'machine_away' };
+        try {
+          const raw = await provider.query(auth.machine, 'session.diff.file', {
+            sessionKey: q.sessionKey,
+            ...(auth.instance ? { instance: auth.instance } : {}),
+            ...(auth.kind ? { kind: auth.kind } : {}),
+            ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
+            ...(auth.cwd ? { cwd: auth.cwd } : {}),
+            ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+            path: q.path,
+            ...(q.turnId ? { turnId: q.turnId } : {}),
+            ...(q.cursor ? { cursor: q.cursor } : {}),
+            ...(q.maxLines !== undefined ? { maxLines: q.maxLines } : {}),
+            ...(q.maxBytes !== undefined ? { maxBytes: q.maxBytes } : {}),
+          });
+          return {
+            ok: true,
+            direct: sanitizeDiffFileAnswer(raw, {
+              sessionKey: q.sessionKey,
+              path: q.path,
+              turnId: q.turnId,
+              cwd: auth.cwd,
+              extraDirs: auth.extraDirs,
+              allowSecrets: false,
+              maxLines: q.maxLines,
+              maxBytes: q.maxBytes,
+            }),
+          };
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          if (code === 'machine_away' || code === 'unreachable') return { ok: false, reason: 'machine_away' };
+          if (code === 'unsupported') return { ok: false, reason: 'unsupported' };
+          return { ok: false, reason: 'not_found' };
+        }
+      },
+    });
+    if ('outsideScope' in res) {
+      return refusal('outside_scope', `path ${q.path} is outside the session working directory and extra directories`, {
+        sessionKey: q.sessionKey,
+        path: q.path,
+      });
+    }
+    if ('remoteError' in res) {
+      return res.remoteError === 'machine_away'
+        ? refusal('away', `${auth.machine} is offline`, { sessionKey: q.sessionKey, machine: auth.machine })
+        : refusal('unsupported', `${auth.machine}'s executor does not support session.diff.file`, { sessionKey: q.sessionKey, machine: auth.machine });
+    }
+    return { ok: true, value: res };
+  }
+
+  private async readLocalAdapterItemDiff(
+    kind: string,
+    nativeId: string,
+    q: { itemId?: string; path?: string; cwd?: string },
+  ) {
+    const seen = new Set<HarnessAdapter>();
+    const tryAdapter = async (a: HarnessAdapter | undefined) => {
+      if (!a || seen.has(a) || typeof a.readItemDiff !== 'function') return undefined;
+      seen.add(a);
+      return a.readItemDiff(nativeId, q).catch(() => undefined);
+    };
+    if (this.o.harness) {
+      const hit = await tryAdapter(this.o.harness);
+      if (hit && hit.found) return hit;
+    }
+    for (const inst of Object.values(this.o.config.harnesses)) {
+      if (inst.unavailable || (inst.kind !== 'module' && inst.kind !== kind) || this.runsElsewhere(inst.name)) continue;
+      const a = this.declared(inst.name);
+      const inner = a ? innerAdapter(a) : undefined;
+      const hit = await tryAdapter(inner);
+      if (hit && hit.found) return hit;
+    }
+    return undefined;
   }
 
   /** Backward durable event paging for external readers (`KernelContext.historyExternal`, U20 / DL-7). */

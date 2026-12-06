@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionDiffFileAnswer",
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "path",
+    "source",
+    "entries",
+    "truncated"
+  ],
+  "properties": {
+    "sessionKey": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    },
+    "source": {
+      "const": "session_record",
+      "type": "string"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "available"
+        ],
+        "properties": {
+          "itemId": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "const": "store",
+                "type": "string"
+              },
+              {
+                "const": "log",
+                "type": "string"
+              },
+              {
+                "const": "transcript",
+                "type": "string"
+              },
+              {
+                "const": "turn_diff",
+                "type": "string"
+              },
+              {
+                "const": "none",
+                "type": "string"
+              }
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "const": "no_content",
+                "type": "string"
+              },
+              {
+                "const": "truncated_in_transcript",
+                "type": "string"
+              },
+              {
+                "const": "compacted",
+                "type": "string"
+              },
+              {
+                "const": "rewritten",
+                "type": "string"
+              },
+              {
+                "const": "log_trimmed",
+                "type": "string"
+              },
+              {
+                "const": "evicted",
+                "type": "string"
+              },
+              {
+                "const": "machine_away",
+                "type": "string"
+              },
+              {
+                "const": "unsupported",
+                "type": "string"
+              },
+              {
+                "const": "not_found",
+                "type": "string"
+              },
+              {
+                "const": "outside_scope",
+                "type": "string"
+              },
+              {
+                "const": "secret",
+                "type": "string"
+              }
+            ]
+          },
+          "patch": {
+            "type": "object",
+            "required": [
+              "path",
+              "op",
+              "hunks"
+            ],
+            "properties": {
+              "path": {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "op": {
+                "anyOf": [
+                  {
+                    "const": "create",
+                    "type": "string"
+                  },
+                  {
+                    "const": "edit",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delete",
+                    "type": "string"
+                  },
+                  {
+                    "const": "move",
+                    "type": "string"
+                  }
+                ]
+              },
+              "fromPath": {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "added": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "binary": {
+                "const": true,
+                "type": "boolean"
+              },
+              "oversized": {
+                "const": true,
+                "type": "boolean"
+              },
+              "size": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "secret": {
+                "const": true,
+                "type": "boolean"
+              },
+              "redacted": {
+                "const": "secret",
+                "type": "string"
+              },
+              "hunks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "oldStart",
+                    "oldLines",
+                    "newStart",
+                    "newLines",
+                    "lines"
+                  ],
+                  "properties": {
+                    "oldStart": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "oldLines": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "newStart": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "newLines": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "header": {
+                      "type": "string"
+                    },
+                    "lines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "kind",
+                          "text"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "context",
+                                "type": "string"
+                              },
+                              {
+                                "const": "add",
+                                "type": "string"
+                              },
+                              {
+                                "const": "remove",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "oldLine": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "newLine": {
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "nextCursor": {
+      "type": "string"
+    }
+  }
+}

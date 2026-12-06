@@ -33,16 +33,49 @@ export interface QueryModels {
 
 const qerr = (e: ModelSourceError): ExecQueryError => ({ code: e.code, message: e.message, retryable: false, detail: e.detail });
 
+/** Generic async query handler on the executor (returns `{ ok, value | error }`). */
+export type QueryHandler = (args: Record<string, unknown>) => Promise<{ ok: true; value: unknown } | { ok: false; error: ExecQueryError }>;
+
 /**
  * Feature `past` (session-placement §4.5 step 2): `past.list`, this machine's own earlier harness
  * sessions (`past.ts` `pastList`, with the native ids this host's bindings hold).
  */
-export type QueryPast = (args: Record<string, unknown>) => Promise<{ ok: true; value: unknown } | { ok: false; error: ExecQueryError }>;
+export type QueryPast = QueryHandler;
+
+/** Optional extended query handlers passed to `answerQuery`. */
+export interface ExtraQueryHandlers {
+  itemDiff?: QueryHandler;
+  diffFile?: QueryHandler;
+}
 
 /** One query's answer (`qr`). `herdr`: this executor opens panes (feature `pane`); `models`: its resolver (feature `models`); `past`: it lists its sessions (feature `past`); `pastInfo`: one session's metadata (`past.info.get`). */
-export async function answerQuery(q: ExecQuery, cfg: ExecutorConfig, herdr?: PaneHerdr, models?: QueryModels, past?: QueryPast, pastInfo?: QueryPast): Promise<ExecQueryResult> {
-  if (!(q.op in EXEC_QUERY_OPS) || (q.op === 'models.list' && !models) || (q.op === 'past.list' && !past) || (q.op === 'past.info.get' && !pastInfo) || (q.op === 'pane.screen.check' && !herdr))
+export async function answerQuery(
+  q: ExecQuery,
+  cfg: ExecutorConfig,
+  herdr?: PaneHerdr,
+  models?: QueryModels,
+  past?: QueryPast,
+  pastInfo?: QueryPast,
+  extra?: ExtraQueryHandlers,
+): Promise<ExecQueryResult> {
+  if (
+    !(q.op in EXEC_QUERY_OPS) ||
+    (q.op === 'models.list' && !models) ||
+    (q.op === 'past.list' && !past) ||
+    (q.op === 'past.info.get' && !pastInfo) ||
+    (q.op === 'pane.screen.check' && !herdr) ||
+    (q.op === 'session.item.diff' && !extra?.itemDiff) ||
+    (q.op === 'session.diff.file' && !extra?.diffFile)
+  )
     return { t: 'qr', qid: q.qid, ok: false, error: no('unsupported', `this executor does not answer ${q.op}`) };
+  if (q.op === 'session.item.diff') {
+    const r = await extra!.itemDiff!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
+  if (q.op === 'session.diff.file') {
+    const r = await extra!.diffFile!(q.args);
+    return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };
+  }
   if (q.op === 'pane.screen.check') {
     const r = await paneScreenCheck(q.args, cfg, herdr!);
     return r.ok ? { t: 'qr', qid: q.qid, ok: true, value: r.value } : { t: 'qr', qid: q.qid, ok: false, error: r.error };

@@ -2,7 +2,20 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { routeKey, type BodyOf, type ContextUsage, type ObserveDeclaration, type ObservePane, type SessionCounts, type SessionEvent, type SessionFileEntry, type SessionFilesAnswer } from '@agents-io/protocol';
+import {
+  WORKSPACE_LIMITS,
+  paginateDiffFiles,
+  routeKey,
+  type BodyOf,
+  type CapturedItemDiff,
+  type ContextUsage,
+  type ObserveDeclaration,
+  type ObservePane,
+  type SessionCounts,
+  type SessionEvent,
+  type SessionFileEntry,
+  type SessionFilesAnswer,
+} from '@agents-io/protocol';
 
 /*
  * The session index (feature `session.placement`, INVARIANTS PL-6; docs/design/session-placement
@@ -161,6 +174,23 @@ const FILES_OUTSIDE_DDL = `CREATE TABLE IF NOT EXISTS session_files_outside (
   path_hash TEXT NOT NULL,
   PRIMARY KEY (session_key, path_hash)
 ) WITHOUT ROWID`;
+
+const ITEM_DIFFS_DDL = `CREATE TABLE IF NOT EXISTS session_item_diffs (
+  session_key TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  turn_id TEXT,
+  ts INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  ord INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  PRIMARY KEY (session_key, item_id)
+) WITHOUT ROWID`;
+
+const ITEM_DIFFS_META_DDL = `CREATE TABLE IF NOT EXISTS session_item_diffs_meta (
+  session_key TEXT PRIMARY KEY,
+  next_ord INTEGER NOT NULL DEFAULT 0,
+  evicted INTEGER NOT NULL DEFAULT 0
+)`;
 
 const FILES_LIMIT = 500;
 const MAX_LINE_DELTA = 10_000_000;
@@ -363,7 +393,7 @@ export function normalizeSessionPath(
  */
 export function foldEventsToSessionFiles(
   events: readonly SessionEvent[],
-  opts: { initialCwd?: string; home?: string; limit?: number; allow?: (e: SessionEvent) => boolean } = {},
+  opts: { initialCwd?: string; home?: string; limit?: number; turnId?: string; allow?: (e: SessionEvent) => boolean } = {},
 ): SessionFilesAnswer {
   const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(opts.limit ?? FILES_LIMIT)));
   const home = opts.home ?? homedir();
@@ -425,6 +455,7 @@ export function foldEventsToSessionFiles(
       continue;
     }
     if (opts.allow && !opts.allow(e)) continue;
+    if (opts.turnId !== undefined && e.turnId !== opts.turnId) continue;
     if (b.t === 'item.completed' && b.item.status === 'completed' && b.item.detail) {
       const d = b.item.detail;
       if (d.cut === true) producerTruncated = true;
@@ -589,7 +620,17 @@ export class SessionIndex {
     | 'listFiles'
     | 'countOutside'
     | 'dropFiles'
-    | 'dropOutside',
+    | 'dropOutside'
+    | 'putItemDiff'
+    | 'getItemDiff'
+    | 'listItemDiffs'
+    | 'listItemDiffsTurn'
+    | 'itemDiffsStats'
+    | 'oldestItemDiff'
+    | 'delItemDiff'
+    | 'bumpItemDiffOrd'
+    | 'getItemDiffMeta'
+    | 'markItemDiffEvicted',
     StatementSync
   >;
   private readonly setters = new Map<string, StatementSync>();
@@ -602,7 +643,10 @@ export class SessionIndex {
     this.db.exec(DDL);
     this.db.exec(FILES_DDL);
     this.db.exec(FILES_OUTSIDE_DDL);
+    this.db.exec(ITEM_DIFFS_DDL);
+    this.db.exec(ITEM_DIFFS_META_DDL);
     this.db.exec('CREATE INDEX IF NOT EXISTS session_files_recent ON session_files (session_key, last_at DESC, path ASC)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS session_item_diffs_ord ON session_item_diffs (session_key, ord ASC)');
     // A table from before the listing columns: they are added, and filled from the logs below.
     const have = new Set((this.db.prepare('PRAGMA table_info(session_index)').all() as { name: string }[]).map((c) => c.name));
     const missing = LISTING_COLUMNS.filter((c) => !have.has(c.split(' ')[0]!));
@@ -669,6 +713,32 @@ export class SessionIndex {
       countOutside: this.db.prepare('SELECT COUNT(*) AS n FROM session_files_outside WHERE session_key = ?1'),
       dropFiles: this.db.prepare('DELETE FROM session_files WHERE session_key = ?1'),
       dropOutside: this.db.prepare('DELETE FROM session_files_outside WHERE session_key = ?1'),
+      putItemDiff: this.db.prepare(
+        `INSERT INTO session_item_diffs (session_key, item_id, turn_id, ts, bytes, ord, json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(session_key, item_id) DO UPDATE SET
+           turn_id = excluded.turn_id,
+           ts = excluded.ts,
+           bytes = excluded.bytes,
+           ord = excluded.ord,
+           json = excluded.json`,
+      ),
+      getItemDiff: this.db.prepare('SELECT json FROM session_item_diffs WHERE session_key = ?1 AND item_id = ?2'),
+      listItemDiffs: this.db.prepare('SELECT json FROM session_item_diffs WHERE session_key = ?1 ORDER BY ord ASC'),
+      listItemDiffsTurn: this.db.prepare('SELECT json FROM session_item_diffs WHERE session_key = ?1 AND turn_id = ?2 ORDER BY ord ASC'),
+      itemDiffsStats: this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total FROM session_item_diffs WHERE session_key = ?1'),
+      oldestItemDiff: this.db.prepare('SELECT item_id FROM session_item_diffs WHERE session_key = ?1 ORDER BY ord ASC LIMIT 1'),
+      delItemDiff: this.db.prepare('DELETE FROM session_item_diffs WHERE session_key = ?1 AND item_id = ?2'),
+      bumpItemDiffOrd: this.db.prepare(
+        `INSERT INTO session_item_diffs_meta (session_key, next_ord, evicted) VALUES (?1, 1, 0)
+         ON CONFLICT(session_key) DO UPDATE SET next_ord = next_ord + 1
+         RETURNING next_ord`,
+      ),
+      getItemDiffMeta: this.db.prepare('SELECT evicted FROM session_item_diffs_meta WHERE session_key = ?1'),
+      markItemDiffEvicted: this.db.prepare(
+        `INSERT INTO session_item_diffs_meta (session_key, next_ord, evicted) VALUES (?1, 0, 1)
+         ON CONFLICT(session_key) DO UPDATE SET evicted = 1`,
+      ),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
@@ -1328,6 +1398,67 @@ export class SessionIndex {
     }));
     const outside = Number((this.q.countOutside.get(key) as { n?: number } | undefined)?.n ?? 0);
     return { files, outside, truncated };
+  }
+
+  /**
+   * Store captured non-streamed item diff hunks (feature `session.item.diff`, SI-9) with per-item
+   * (256 KiB) and per-session (500 items / 8 MiB) FIFO caps. Never enters the event stream.
+   */
+  putItemDiff(key: string, diff: CapturedItemDiff): void {
+    let payload = diff;
+    let json = JSON.stringify(payload);
+    let bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes > WORKSPACE_LIMITS.maxStoredItemBytes) {
+      const paged = paginateDiffFiles(diff.files, {
+        maxBytes: Math.floor(WORKSPACE_LIMITS.maxStoredItemBytes * 0.8),
+        maxLines: WORKSPACE_LIMITS.maxDiffLines,
+      });
+      payload = { ...diff, files: paged.files };
+      json = JSON.stringify(payload);
+      bytes = Buffer.byteLength(json, 'utf8');
+      if (bytes > WORKSPACE_LIMITS.maxStoredItemBytes) {
+        this.q.markItemDiffEvicted.run(key);
+        return;
+      }
+    }
+    const row = this.q.bumpItemDiffOrd.get(key) as { next_ord?: number } | undefined;
+    const ord = typeof row?.next_ord === 'number' ? row.next_ord : 1;
+    this.q.putItemDiff.run(key, payload.itemId, payload.turnId ?? null, Math.floor(payload.ts), bytes, ord, json);
+    let stats = this.q.itemDiffsStats.get(key) as { n?: number; total?: number } | undefined;
+    let evicted = false;
+    while (
+      stats &&
+      ((stats.n ?? 0) > WORKSPACE_LIMITS.maxStoredItemsPerSession || (stats.total ?? 0) > WORKSPACE_LIMITS.maxStoredBytesPerSession)
+    ) {
+      const old = this.q.oldestItemDiff.get(key) as { item_id?: string } | undefined;
+      if (!old?.item_id) break;
+      this.q.delItemDiff.run(key, old.item_id);
+      evicted = true;
+      stats = this.q.itemDiffsStats.get(key) as { n?: number; total?: number } | undefined;
+    }
+    if (evicted) this.q.markItemDiffEvicted.run(key);
+  }
+
+  getItemDiff(key: string, itemId: string): CapturedItemDiff | undefined {
+    const r = this.q.getItemDiff.get(key, itemId) as { json?: string } | undefined;
+    return parse<CapturedItemDiff>(r?.json);
+  }
+
+  listItemDiffs(key: string, turnId?: string): CapturedItemDiff[] {
+    const rows = (
+      turnId !== undefined ? this.q.listItemDiffsTurn.all(key, turnId) : this.q.listItemDiffs.all(key)
+    ) as Array<{ json: string }>;
+    const out: CapturedItemDiff[] = [];
+    for (const r of rows) {
+      const parsed = parse<CapturedItemDiff>(r.json);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  hasEvictedItemDiffs(key: string): boolean {
+    const r = this.q.getItemDiffMeta.get(key) as { evicted?: number } | undefined;
+    return r?.evicted === 1;
   }
 
   /**

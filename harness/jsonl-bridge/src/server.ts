@@ -1,6 +1,7 @@
 import {
   HARNESS_DECLARATION_KEYS,
   type BlobAccess,
+  type CapturedItemDiff,
   type HarnessAdapter,
   type HarnessDeclares,
   type HarnessEvent,
@@ -44,6 +45,8 @@ export interface HarnessServerSink {
   nativeId(sessionKey: string, nativeId: string, client: NativeClient | undefined): void;
   /** A session ended by itself (not when the host closed or replaced it, nor after a detach). */
   closed(sessionKey: string, generation: number): void;
+  /** Optional non-streamed item diff hook (feature `session.item.diff`, SI-9). */
+  itemDiff?(sessionKey: string, diff: CapturedItemDiff): void;
   log(level: HarnessServerLogLevel, msg: string, data?: unknown): void;
   /** The harness could not be made (its factory threw) at the first `probe`: the transport should end. */
   fatal(err: unknown): void;
@@ -76,6 +79,8 @@ interface Served {
   pump: Promise<void>;
   /** The host closed it: its end is no news (`closed` is not sent). */
   closing: boolean;
+  /** Unsubscribe from `session.onItemDiff` when attached. */
+  unsubDiff?: () => void;
 }
 
 /**
@@ -129,11 +134,13 @@ export class HarnessServer {
         const old = this.sessions.get(f.sessionKey);
         if (old) {
           old.closing = true;
+          old.unsubDiff?.();
           this.sessions.delete(f.sessionKey);
           await old.session.close('replaced by a newer open').catch(() => undefined);
         }
         const session = await a.open(args);
-        const sv: Served = { session, generation: f.generation, native: undefined, closing: false, pump: Promise.resolve() };
+        const unsubDiff = this.sink.itemDiff && typeof session.onItemDiff === 'function' ? session.onItemDiff((diff) => this.sink.itemDiff?.(f.sessionKey, diff)) : undefined;
+        const sv: Served = { session, generation: f.generation, native: undefined, closing: false, pump: Promise.resolve(), ...(unsubDiff ? { unsubDiff } : {}) };
         this.sessions.set(f.sessionKey, sv);
         sv.pump = this.pump(f.sessionKey, sv, a);
         // What the session queued while opening (a `turn.adopted`) goes out before the answer.
@@ -167,6 +174,7 @@ export class HarnessServer {
         const sv = this.sessions.get(f.sessionKey);
         if (!sv) return undefined;
         sv.closing = true;
+        sv.unsubDiff?.();
         this.sessions.delete(f.sessionKey);
         await sv.session.close(f.reason);
         // Its last events go out before the answer.

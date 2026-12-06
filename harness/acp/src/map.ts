@@ -1,5 +1,5 @@
 import { isAbsolute, relative } from 'node:path';
-import { prefaceContext, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
+import { contentToCreateHunks, diffLinesToHunks, prefaceContext, type BlobAccess, type BodyOf, type ContentBlock as AioBlock, type Decision, type DiffFilePatch, type DiffPatchOp, type InputRecord, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemSummary, type PrefaceMemo } from '@agents-io/protocol';
 import type { ContentBlock, PermissionOption, StopReason, ToolCallContent } from '@agentclientprotocol/sdk';
 import type { AcpToolCallView } from './flavors.js';
 
@@ -378,3 +378,31 @@ export function detailOf(
 
 /** A tool call's status as an item's (`pending` and `in_progress` are running). */
 export const itemStatus = (s: string | null | undefined): ItemSummary['status'] => (s === 'completed' ? 'completed' : s === 'failed' ? 'failed' : 'running');
+
+/**
+ * Extract structured `DiffFilePatch[]` from ACP `ToolCallContent` `diff` blocks
+ * (`{ type: 'diff', path, oldText, newText }`, feature `session.item.diff`, SI-9).
+ */
+export function extractAcpFilePatches(callKind: string | undefined, content: readonly ToolCallContent[] | null | undefined): DiffFilePatch[] {
+  if (!content?.length) return [];
+  const out: DiffFilePatch[] = [];
+  for (const c of content) {
+    if (c.type !== 'diff' || !c.path) continue;
+    const op: DiffPatchOp =
+      callKind === 'delete'
+        ? 'delete'
+        : callKind === 'move'
+          ? 'move'
+          : c.oldText == null || c.oldText === ''
+            ? 'create'
+            : 'edit';
+    const res =
+      op === 'create'
+        ? contentToCreateHunks(c.newText ?? '', 'create')
+        : op === 'delete'
+          ? contentToCreateHunks(c.oldText ?? '', 'delete')
+          : diffLinesToHunks(c.oldText ?? '', c.newText ?? '');
+    out.push({ path: c.path, op, added: res.added, removed: res.removed, hunks: res.hunks });
+  }
+  return out;
+}
