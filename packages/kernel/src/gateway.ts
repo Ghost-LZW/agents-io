@@ -1533,6 +1533,7 @@ export class Gateway {
       const left = gw.ingress.resolveDeferred();
       if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
       gw.settleLeftoverInputs();
+      gw.healObservedAgents();
       await gw.loadConfigWatches();
       gw.loadConfigSchedules();
       await gw.startChannels();
@@ -1946,7 +1947,11 @@ export class Gateway {
           if (e.body.t !== 'session.archived') lastEventAt = e.ts;
           if (e.body.t === 'turn.started' && e.body.replyRoute) route = e.body.replyRoute;
         }
-        const agent = this.laneInfo.get(info.sessionKey)?.agent.name ?? this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent);
+        const agent =
+          this.laneInfo.get(info.sessionKey)?.agent.name ??
+          (this.isObservedSession(info.sessionKey)
+            ? this.providedOf(info.sessionKey)?.agent.name
+            : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
         return {
           ...info,
           ...(agent !== undefined ? { agent } : {}),
@@ -2512,7 +2517,8 @@ export class Gateway {
   private agentFor(sessionKey: string, wanted: string | undefined, launch?: SessionLaunch): AgentConfig {
     const agent = this.pickAgent(sessionKey, wanted);
     // The agent and a launch are pinned together (one transaction), or the agent alone.
-    if (agent.configured && this.records.agentOf(sessionKey) === undefined) {
+    // An observed (hand-opened) session never gets pinned to a configured agent.
+    if (agent.configured && !this.isObservedSession(sessionKey) && this.records.agentOf(sessionKey) === undefined) {
       if (launch) this.records.pin(sessionKey, agent.name, launch);
       else this.records.setAgent(sessionKey, agent.name);
     }
@@ -2523,12 +2529,16 @@ export class Gateway {
   private pickAgent(sessionKey: string, wanted: string | undefined): AgentConfig {
     const c = this.o.config;
     const usable = (n: string | undefined) => (n !== undefined && c.agents[n]?.mode === 'interactive' ? c.agents[n] : undefined);
+    const provided = (wanted !== undefined ? this.moduleAgents.get(wanted) : undefined) ?? [...this.moduleAgents.values()].find((m) => sessionKey.startsWith(`${m.agent.name}:`));
+    // An observed (hand-opened) terminal session runs only on its module-provided agent, never falling through
+    // to a configured or default harness (even if a previous daemon left a stale pin or modules have not started yet).
+    if (this.isObservedSession(sessionKey)) {
+      if (provided) return provided.agent;
+      throw new LaneUnavailableError('agent_unavailable', `session ${sessionKey} is an observed terminal session; its observe agent is not available`);
+    }
     const pinned = this.records.agentOf(sessionKey);
     // A module's agent (`agents.provide`): named, or its sessions' key prefix; never pinned (it is not in the config).
-    if (pinned === undefined) {
-      const provided = (wanted !== undefined ? this.moduleAgents.get(wanted) : undefined) ?? [...this.moduleAgents.values()].find((m) => sessionKey.startsWith(`${m.agent.name}:`));
-      if (provided) return provided.agent;
-    }
+    if (pinned === undefined && provided) return provided.agent;
     if (pinned !== undefined) {
       const recorded = usable(pinned);
       if (recorded) return recorded;
@@ -4844,9 +4854,30 @@ ${a.summary}` }],
    * card and finalizes it, without opening a harness session and without waiting for a
    * new input.
    */
+  /**
+   * Clear any stale configured-agent pin left on an observed (hand-opened) session by an earlier
+   * daemon before `adoptRunningTurns` and `modules.start()` run, so the session heals and rebinds
+   * to its observe agent automatically.
+   */
+  private healObservedAgents(): void {
+    for (const key of this.hub.log.sessions()) {
+      if (key.startsWith('run:')) continue;
+      const row = this.index.get(key);
+      if (!row?.observe || row.observe.origin === 'pane') continue;
+      const pinned = this.records.agentOf(key);
+      if (pinned !== undefined && this.records.launchOf(key) === undefined) {
+        this.records.deleteAgent(key);
+        this.log('warn', `${key}: cleared stale configured-agent pin ${JSON.stringify(pinned)} on observed session`);
+      }
+    }
+  }
+
   private async adoptRunningTurns(): Promise<void> {
     for (const key of this.hub.log.sessions()) {
       if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
+      // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
+      // observe adapter once modules start; the kernel never opens a local harness or settles their turns.
+      if (this.isObservedSession(key)) continue;
       const snap = this.hub.snapshot(key);
       // Inputs a previous process left queued on an adapter that keeps its queue (§9.4): the lane takes them
       // back (after the open below adopts or settles the turn the log shows running, when there is one).
@@ -6760,6 +6791,16 @@ ${a.summary}` }],
   }
 
   /**
+   * Whether `sessionKey` is a hand-opened observed terminal session (`session.bound.observe` with
+   * `origin !== 'pane'`, or a module-provided agent session) rather than one agents-io hosts itself.
+   * Works before `modules.start()` (when `moduleAgents` is still empty) via the session index.
+   */
+  private isObservedSession(sessionKey: string, row: IndexRow | undefined = this.index.get(sessionKey)): boolean {
+    if (row?.observe !== undefined && row.observe.origin !== 'pane') return true;
+    return this.providedOf(sessionKey) !== undefined;
+  }
+
+  /**
    * Whether the session's machine is there (`caps.available` and `placement.state`, one function):
    * the open binding's adapter (a launched session's, a terminal's that holds it) wins; else the
    * adapter of the instance its next turn runs on. Undefined: not known (a module agent's without a lane).
@@ -8230,12 +8271,16 @@ ${a.summary}` }],
     // A launched session's own app-server (stdio) ends with it: its lane is closed, not detached.
     const own = new Set([...this.launched].filter(([, x]) => x.owns()).map(([k]) => k));
     const detaches = (a: HarnessAdapter | undefined) => typeof a?.detach === 'function';
-    const detaching = (l: Lane) => !own.has(l.sessionKey) && detaches(this.o.harness ?? this.instances.get(l.harnessId));
+    const detaching = (l: Lane) => !own.has(l.sessionKey) && detaches(this.moduleAgents.get(l.harnessId)?.adapter ?? this.o.harness ?? this.instances.get(l.harnessId));
     const detached = [...this.lanes.values()].filter(detaching);
     const closed = [...this.lanes.values()].filter((l) => !detaching(l));
     for (const l of detached) l.detach('gateway stopping');
     // Every built instance (every module instance from start), each adapter once: two module instances may share one (under two descriptors' declarations too).
-    const adapters = this.o.harness ? [this.o.harness] : [...new Map([...this.instances.values()].map((a) => [innerAdapter(a), a])).values()];
+    const adapters = [
+      ...new Map(
+        [...(this.o.harness ? [this.o.harness] : [...this.instances.values()]), ...[...this.moduleAgents.values()].map((m) => m.adapter)].map((a) => [innerAdapter(a), a]),
+      ).values(),
+    ];
     // Bounded by a timer that holds the event loop: harness close() may wait on unref'd timers only.
     await within(
       Promise.all([

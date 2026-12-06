@@ -354,4 +354,24 @@ describe('session index', () => {
     const again = new SessionIndex(db, sources(trimmed));
     expect(again.natives()[0]!.nativeIds.sort()).toEqual(['n1', 'n2', 'n3']);
   });
+
+  it('fills firstLine for observed sessions from the first user_message item and backfills existing rows on open #PL-6 #PL-10', () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const idx = new SessionIndex(db, sources(log));
+    const add = (key: string, ts: number, body: HarnessEvent['body']) => idx.fold(log.append(key, { ...ev(ts, body), harness: 'observe' }));
+
+    const decl = { input: 'pane' as const, answers: 'screen' as const, interrupt: 'keys' as const, fidelity: 'transcript' as const };
+    add('observe:m1/s1', 100, { t: 'session.bound', nativeId: 'm1/s1', observe: decl });
+    add('observe:m1/s1', 110, { t: 'item.completed', item: { itemId: 'u0', type: 'user_message', title: '(empty)', status: 'completed' } });
+    add('observe:m1/s1', 120, { t: 'item.completed', item: { itemId: 'u1', type: 'user_message', title: 'Fix restart bug', inputSummary: '\n  Fix   restart bug\nwith full details', status: 'completed' } });
+    add('observe:m1/s1', 130, { t: 'item.completed', item: { itemId: 'u2', type: 'user_message', title: 'Second prompt', status: 'completed' } });
+    expect(idx.get('observe:m1/s1')!.firstLine).toBe('Fix restart bug');
+
+    // Existing observed row whose first_line is still NULL (folded by an older daemon): backfilled on open.
+    db.prepare('UPDATE session_index SET first_line = NULL WHERE session_key = ?').run('observe:m1/s1');
+    expect(idx.get('observe:m1/s1')!.firstLine).toBeUndefined();
+    const healed = new SessionIndex(db, sources(log));
+    expect(healed.get('observe:m1/s1')!.firstLine).toBe('Fix restart bug');
+  });
 });

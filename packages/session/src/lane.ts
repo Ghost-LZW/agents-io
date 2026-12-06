@@ -450,7 +450,11 @@ export class Lane {
     const snap = o.hub.snapshot(o.sessionKey);
     this.generation = snap.generation;
     this.lastRun = snap.turn?.run;
-    this.dangling = snap.turn ?? undefined;
+    // An observed (hand-opened) terminal session's turn is owned by that terminal, never settled
+    // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
+    // when the transcript says so (or `process_exited` if the terminal exited).
+    const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
+    this.dangling = observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ?? undefined);
     this.ctxLimits = {
       maxItems: Math.max(0, o.context?.maxItems ?? CONTEXT_DEFAULTS.maxItems),
       maxChars: Math.max(1, o.context?.maxChars ?? CONTEXT_DEFAULTS.maxChars),
@@ -2082,6 +2086,7 @@ export class Lane {
         return;
       }
       case 'turn.completed':
+        if (this.dangling?.turnId === b.turnId) this.dangling = undefined;
         if (t && t.turnId === b.turnId && t.checked) this.checkedPending = t.turnId;
         if (t && t.turnId === b.turnId) {
           this.endTurn(t, b, e, gen);

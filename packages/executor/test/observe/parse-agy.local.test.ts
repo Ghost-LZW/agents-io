@@ -263,4 +263,27 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
     expect(agyKey(running)).not.toBe(agyKey(done));
     expect(agyKey(done)).not.toBe(agyKey(edited));
   });
+
+  it('interim text.snapshot between tool calls carries only that step text, precedes its tool calls, and does not duplicate on RUNNING -> DONE', () => {
+    const events = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nDo two checks\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'agy-model-alpha', content: 'First step.', tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }] },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-alpha', content: 'First step.', tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'a.ts' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-alpha', content: 'Second step.', tool_calls: [{ name: 'run_command', args: { CommandLine: '"pwd"' } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: '/app' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'agy-model-alpha', content: 'All done.' },
+    ]);
+
+    const snaps = events.filter((e) => e.body.t === 'text.snapshot').map((e) => e.body);
+    expect(snaps).toEqual([
+      { t: 'text.snapshot', text: 'First step.', final: false },
+      { t: 'text.snapshot', text: 'Second step.', final: false },
+      { t: 'text.snapshot', text: 'All done.', final: true },
+    ]);
+    const order = events
+      .filter((e) => e.body.t === 'text.snapshot' || e.body.t === 'item.started')
+      .map((e) => (e.body.t === 'text.snapshot' ? `text:${e.body.text}` : `tool:${e.body.item.title}`));
+    expect(order).toEqual(['text:First step.', 'tool:Bash: ls', 'text:Second step.', 'tool:Bash: pwd', 'text:All done.']);
+  });
 });

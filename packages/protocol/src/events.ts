@@ -193,7 +193,7 @@ export const Body = Type.Union([
     delta: Type.String(),
     stream: Type.Union([Type.Literal('answer'), Type.Literal('reasoning'), Type.Literal('command_output')]),
   }),
-  /** Cumulative text; idempotent, safe to drop intermediate ones. */
+  /** Cumulative text of the current assistant message (not across tool calls); idempotent within a message, safe to drop intermediate ones. */
   T('text.snapshot', { text: Type.String(), final: Type.Boolean() }),
   T('item.started', { item: ItemSummary }),
   T('item.completed', {

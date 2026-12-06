@@ -64,7 +64,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private q: Record<
-    | 'inPut' | 'inGet' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'launchGet' | 'launchPut' | 'launchKeys'
+    | 'inPut' | 'inGet' | 'inPrune' | 'outGet' | 'outPut' | 'outPrune' | 'flyPut' | 'flyGet' | 'flyAll' | 'flyDel' | 'agentGet' | 'agentPut' | 'agentDel' | 'launchGet' | 'launchPut' | 'launchKeys'
     | 'flagGet' | 'flagPut' | 'flagDel'
     | 'obPut' | 'obByOp' | 'obByMsg' | 'obAnyMsg' | 'obAnyPart' | 'obBackendMsg' | 'obBackendPart' | 'obPrune' | 'obPartPut' | 'obByPart' | 'obPartPrune' | 'causePut' | 'causeGet' | 'causeAll' | 'causePrune'
     | 'opGet' | 'opPut'
@@ -140,6 +140,7 @@ export class DaemonRecords implements OutboxStore, OpStore {
       flyDel: p('DELETE FROM daemon_outbox_inflight WHERE operation_id = ?'),
       agentGet: p('SELECT agent FROM daemon_session_agents WHERE session_key = ?'),
       agentPut: p('INSERT INTO daemon_session_agents (session_key, agent) VALUES (?, ?) ON CONFLICT DO NOTHING'),
+      agentDel: p('DELETE FROM daemon_session_agents WHERE session_key = ?'),
       launchGet: p('SELECT cwd, env_json FROM daemon_session_launch WHERE session_key = ?'),
       launchKeys: p('SELECT session_key FROM daemon_session_launch'),
       launchPut: p('INSERT INTO daemon_session_launch (session_key, cwd, env_json, at) VALUES (?, ?, ?, ?)'),
@@ -352,6 +353,11 @@ export class DaemonRecords implements OutboxStore, OpStore {
   /** The first agent recorded for a session stays its agent. */
   setAgent(sessionKey: string, agent: string): void {
     this.q.agentPut.run(sessionKey, agent);
+  }
+
+  /** Remove a stale agent pin (e.g. a configured agent mistakenly pinned to an observed session). */
+  deleteAgent(sessionKey: string): void {
+    this.q.agentDel.run(sessionKey);
   }
 
   // ---- flags ----------------------------------------------------------------
