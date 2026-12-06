@@ -1,12 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  boxHolds,
   extractUnrecognizedPrompt,
+  isCollapsed,
   isFeedbackPrompt,
   readAgyMenu,
   readAgyScreen,
   readClaudeMenu,
   readClaudeScreen,
+  readCodexMenu,
+  readCodexScreen,
   readTrustMenu,
 } from '../../src/observe/screen.js';
 import { cardBody, optionOf } from '../../src/observe/cards.js';
@@ -412,5 +416,242 @@ describe('menus as cards: reading the screen (observe-only §6) #OV-5', () => {
     const extracted = extractUnrecognizedPrompt('agy', bordered)!;
     expect(extracted).toContain('Sign in required');
     expect(extracted).toContain('Open the browser to continue');
+  });
+
+  it('Codex screens, overlays, collapsed paste, and menus: idle box, working, command/edit/permission approvals, request_user_input, trust, update, and unrecognised dialogs #OV-4 #OV-5 #OV-10', () => {
+    // 1. Idle input box with ANSI SGR 2 dim placeholder and passive update banner above it.
+    const codexIdleAnsi = [
+      '╭──────────────────────────────────────────────────────╮',
+      '│ ✨ Update available! 0.1.0 -> 0.2.0                  │',
+      '│ Run update command to upgrade.                       │',
+      '╰──────────────────────────────────────────────────────╯',
+      '  >_ OpenAI Codex (v0.1.0)',
+      '     ~/work/sample-app',
+      '\x1b[0m\x1b[1m\x1b[48;2;65;69;76m›\x1b[0m\x1b[48;2;65;69;76m \x1b[0m\x1b[2m\x1b[48;2;65;69;76mAsk Codex to do anything\x1b[0m\x1b[48;2;65;69;76m   \x1b[0m',
+      '  sample-model medium · ~/work/sample-app',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readCodexScreen(codexIdleAnsi)).toEqual({ kind: 'idle', box: '', suggestion: 'Ask Codex to do anything' });
+
+    // Typed text (where `? for shortcuts` disappears from the bottom line) and multiline shaded paste.
+    const codexTyped = [
+      '\x1b[0m\x1b[1m\x1b[48;2;65;69;76m›\x1b[0m\x1b[48;2;65;69;76m line one\x1b[0m',
+      '\x1b[0m\x1b[48;2;65;69;76m  line two\x1b[0m',
+      '  sample-model medium · ~/work/sample-app',
+    ].join('\n');
+    expect(readCodexScreen(codexTyped)).toEqual({ kind: 'idle', box: 'line one\nline two' });
+
+    // Collapsed paste `[Pasted Content N chars]` (ASCII and Unicode codepoints).
+    const codexPasted = [
+      '\x1b[0m\x1b[1m\x1b[48;2;65;69;76m›\x1b[0m\x1b[48;2;65;69;76m \x1b[0m\x1b[38;5;6m\x1b[48;2;65;69;76m[Pasted Content 1200 chars]\x1b[0m',
+      '  sample-model medium · ~/work/sample-app',
+    ].join('\n');
+    expect(readCodexScreen(codexPasted)).toEqual({ kind: 'idle', box: '[Pasted Content 1200 chars]' });
+    expect(isCollapsed('[Pasted Content 1200 chars]')).toBe(true);
+    expect(boxHolds('[Pasted Content 1200 chars]', 'a'.repeat(1200))).toBe(true);
+    expect(boxHolds('[Pasted Content 1200 chars]', 'a'.repeat(1199))).toBe(false);
+    expect(boxHolds('[Pasted Content 3 chars]', 'a😀b')).toBe(true);
+
+    // 2. Working screen: spinner with `esc to interrupt` above visible `› ` input box.
+    const codexWorking = [
+      '› Run the unit tests',
+      '• Working (3s • esc to interrupt)',
+      '› Ask Codex to do anything',
+      '  sample-model medium · ~/work/sample-app',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readCodexScreen(codexWorking)).toEqual({ kind: 'working' });
+
+    // 3. Overlays refused as `dialog` (never empty idle box): Ctrl+T pager, `/model`, `/resume`, `⇧←` async pane.
+    const transcriptOverlay = ['  T R A N S C R I P T', '  Turn 1 output...', '', '  ↑/↓ to scroll · esc to close'].join('\n');
+    expect(readCodexScreen(transcriptOverlay)).toEqual({ kind: 'dialog' });
+    const modelPicker = ['  Select Model and Effort', '› 1. model-alpha (current)', '  2. model-beta', '  enter select · esc back'].join('\n');
+    expect(readCodexScreen(modelPicker)).toEqual({ kind: 'dialog' });
+    const resumeOverlay = ['  Resume a previous session', '  Search sessions...', '  enter select · esc back'].join('\n');
+    expect(readCodexScreen(resumeOverlay)).toEqual({ kind: 'dialog' });
+    const asyncPane = ['› Ask Codex to do anything', '  sample-model medium · ~/work/sample-app · ⇧← pending question'].join('\n');
+    expect(readCodexScreen(asyncPane)).toEqual({ kind: 'dialog' });
+
+    // 4. Shell command approval menu.
+    const cmdApproval = [
+      '• Running npm test',
+      '  Would you like to run the following command?',
+      '  Environment: local',
+      '  Reason: Run project test suite',
+      '  $ npm test',
+      '› 1. Yes, proceed (y)',
+      "  2. Yes, and don't ask again for commands that start with `npm test` (p)",
+      '  3. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const cmdMenu = readCodexMenu(cmdApproval)!;
+    expect(cmdMenu).toMatchObject({ kind: 'permission', target: 'tool', denyKey: 'escape', title: 'Would you like to run the following command?', cursor: 1 });
+    expect(cmdMenu.preview).toContain('$ npm test');
+    expect(cmdMenu.options.map((o) => [o.n, o.role, o.held])).toEqual([
+      [1, 'allow_once', undefined],
+      [2, 'allow_session', 'persists'],
+      [3, 'deny', undefined],
+    ]);
+    const cmdCard = cardBody('m:cx1', cmdMenu, 'herdr w1:p1', 'codex');
+    expect(cmdCard).toMatchObject({ kind: 'tool_approval', title: 'Codex asks in herdr w1:p1: Would you like to run the following command?', allowedDecisions: ['allow_once', 'deny'], allowAlways: false });
+    expect(cmdCard.heldOptions).toEqual([{ label: "Yes, and don't ask again for commands that start with `npm test` (p)", why: 'kept_beyond_session' }]);
+    expect(optionOf(cmdMenu, { kind: 'allow_once' }, 'codex')).toBe(1);
+    expect(optionOf(cmdMenu, { kind: 'deny' }, 'codex')).toBe('escape');
+    expect(() => optionOf(cmdMenu, { kind: 'allow_session' }, 'codex')).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));
+    expect(readTrustMenu('codex', cmdApproval)).toBeUndefined();
+
+    // 5. File edit approval: session-scoped option is offered; persistent "for these files" option is held.
+    const editSession = [
+      '• Added src/app.ts (+2 -0)',
+      '  Would you like to make the following edits?',
+      '  Destination: /work/sample-app/src/app.ts',
+      '› 1. Yes, proceed (y)',
+      '  2. Yes, allow for this session (a)',
+      '  3. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const editSessionMenu = readCodexMenu(editSession)!;
+    expect(editSessionMenu).toMatchObject({ kind: 'permission', target: 'file', denyKey: 'escape' });
+    expect(cardBody('m:cx2', editSessionMenu, 'herdr w1:p1', 'codex')).toMatchObject({
+      kind: 'file_change',
+      risk: { writes: true },
+      allowedDecisions: ['allow_once', 'allow_session', 'deny'],
+      allowAlways: true,
+    });
+
+    const editPersist = [
+      '  Would you like to make the following edits?',
+      '  Destination: /work/sample-app/src/app.ts',
+      '› 1. Yes, proceed (y)',
+      "  2. Yes, and don't ask again for these files (a)",
+      '  3. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const editPersistMenu = readCodexMenu(editPersist)!;
+    expect(editPersistMenu.options[1]).toMatchObject({ role: 'allow_session', held: 'persists' });
+    expect(cardBody('m:cx3', editPersistMenu, 'herdr w1:p1', 'codex').allowedDecisions).toEqual(['allow_once', 'deny']);
+
+    // 6. Permission grant approval.
+    const permGrant = [
+      '  Would you like to grant these permissions?',
+      '  Network access: example.org',
+      '› 1. Yes, proceed (y)',
+      '  2. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const permMenu = readCodexMenu(permGrant)!;
+    expect(permMenu).toMatchObject({ kind: 'permission', target: 'tool', elevated: true, denyKey: 'escape' });
+    expect(cardBody('m:cx4', permMenu, 'herdr w1:p1', 'codex')).toMatchObject({ kind: 'tool_approval', risk: { elevated: true }, allowedDecisions: ['allow_once', 'deny'] });
+
+    // 7. request_user_input (`Question N/M` + `None of the above` held as free_text).
+    const rui = [
+      '  Question 1/2',
+      '  Which storage engine should be used?',
+      '› 1. SQLite',
+      '  2. Memory',
+      '  3. None of the above',
+      '  enter select · esc skip',
+    ].join('\n');
+    const ruiMenu = readCodexMenu(rui)!;
+    expect(ruiMenu).toMatchObject({ kind: 'question', header: 'Question 1/2', title: 'Which storage engine should be used?', denyKey: 'escape' });
+    expect(ruiMenu.options.map((o) => [o.label, o.held])).toEqual([
+      ['SQLite', undefined],
+      ['Memory', undefined],
+      ['None of the above', 'free_text'],
+    ]);
+    expect(optionOf(ruiMenu, { kind: 'answer', answers: { menu: 'Memory' } }, 'codex')).toBe(2);
+    expect(optionOf(ruiMenu, { kind: 'deny' }, 'codex')).toBe('escape');
+    expect(() => optionOf(ruiMenu, { kind: 'answer', answers: { menu: '3' } }, 'codex')).toThrow(expect.objectContaining({ code: 'decision_unavailable' }));
+
+    // 8. Folder trust (both classic and Folder access variants) -> recognised by readTrustMenu, deny uses explicit option.
+    const trustClassic = ['  Do you trust the contents of this directory?', '  /work/sample-app', '', '› 1. Yes, continue', '  2. No, quit'].join('\n');
+    expect(readTrustMenu('codex', trustClassic)).toMatchObject({ acceptOption: 1 });
+    expect(optionOf(readCodexMenu(trustClassic)!, { kind: 'deny' }, 'codex')).toBe(2);
+
+    const trustModern = [
+      '  Folder access',
+      '  /work/sample-app',
+      '',
+      '  Trust this folder? Codex can read, edit, and run files here.',
+      '',
+      '› 1. Trust and continue',
+      '  2. Back to Agent Command Center',
+      '',
+      '  enter continue · esc back',
+    ].join('\n');
+    const tm = readCodexMenu(trustModern)!;
+    expect(tm).toMatchObject({ kind: 'question', trust: true, denyKey: 'option', header: 'Folder access', title: 'Trust this folder?' });
+    expect(readTrustMenu('codex', trustModern)).toMatchObject({ acceptOption: 1 });
+    expect(optionOf(tm, { kind: 'deny' }, 'codex')).toBe(2);
+
+    // 9. Update prompt: surfaced as a question card, NEVER treated as folder trust.
+    const updatePrompt = [
+      '  Update available · 0.1.0 → 0.2.0',
+      '  Release notes: https://example.org/releases',
+      '',
+      '› 1. Update now',
+      '  2. Skip',
+      '  3. Skip until next version',
+      '',
+      '  enter continue · esc skip',
+    ].join('\n');
+    const updMenu = readCodexMenu(updatePrompt)!;
+    expect(updMenu).toMatchObject({ kind: 'question', denyKey: 'escape', title: 'Update available · 0.1.0 → 0.2.0' });
+    expect(updMenu.trust).toBeUndefined();
+    expect(readTrustMenu('codex', updatePrompt)).toBeUndefined();
+
+    // 10. Unrecognised Codex dialog (e.g. checkboxes) -> not a menu, screen is `dialog`, prompt lines extracted after bullet.
+    const unrec = ['• Previous step complete', '  Select tools to enable:', '  • Check permissions', '› 1. [ ] Search', '  2. [ ] Browser', '  space to toggle · enter confirm'].join('\n');
+    expect(readCodexMenu(unrec)).toBeUndefined();
+    expect(readCodexScreen(unrec)).toEqual({ kind: 'dialog' });
+    const lines = extractUnrecognizedPrompt('codex', unrec)!;
+    expect(lines).toContain('Select tools to enable:');
+    expect(lines).toContain('• Check permissions');
+    expect(lines).not.toContain('Previous step complete');
+
+    // 11. Adversarial review regression guards:
+    // - Local pickers (`/model`, `/resume`) are `dialog` for OV-4, NEVER `readCodexMenu` cards for OV-5.
+    expect(readCodexMenu(modelPicker)).toBeUndefined();
+    expect(readCodexMenu(resumeOverlay)).toBeUndefined();
+    // - Scrollback `› 1.` numbered list without a dialog footer or prompt cue is NEVER a menu.
+    const scrollbackList = ['  Summary of steps:', '› 1. First step', '  2. Second step'].join('\n');
+    expect(readCodexMenu(scrollbackList)).toBeUndefined();
+    // - Persistent, mode-changing, always-deny, and free-text options NEVER slip into allow_once or unheld options.
+    const trickyPerms = [
+      '  Would you like to run the following command?',
+      '  $ npm test',
+      '› 1. Yes, proceed (y)',
+      '  2. Yes, allow permanently (p)',
+      '  3. Yes, proceed and switch to full access',
+      '  4. No, and always deny',
+      '  5. No, and tell Codex what to do differently (esc)',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n');
+    const tp = readCodexMenu(trickyPerms)!;
+    expect(tp.kind).toBe('permission');
+    expect(tp.options.map((o) => [o.n, o.role, o.held])).toEqual([
+      [1, 'allow_once', undefined],
+      [2, undefined, 'persists'],
+      [3, undefined, 'mode'],
+      [4, undefined, 'persists'],
+      [5, 'deny', undefined],
+    ]);
+    // - `tab to queue` indicates a working turn even if `esc to interrupt` scrolled >6 lines above composer.
+    const tabQueue = [
+      '• Working (10s • esc to interrupt)',
+      ...Array.from({ length: 8 }, (_, i) => `  step ${i + 1}`),
+      '› Ask Codex to do anything',
+      '  sample-model · ~/work/app',
+      '  tab to queue message',
+    ].join('\n');
+    expect(readCodexScreen(tabQueue)).toEqual({ kind: 'working' });
+    // - Unshaded dim popup rows below a shaded empty composer are rejected (never empty idle box).
+    const dimPopup = [
+      '\x1b[0m\x1b[1m\x1b[48;2;65;69;76m›\x1b[0m\x1b[48;2;65;69;76m \x1b[0m\x1b[2m\x1b[48;2;65;69;76mAsk Codex to do anything\x1b[0m',
+      '\x1b[2m  /model   Switch model\x1b[0m',
+      '\x1b[2m  /resume  Resume session\x1b[0m',
+      '  sample-model · ~/work/app',
+    ].join('\n');
+    expect(readCodexScreen(dimPopup).kind).not.toBe('idle');
   });
 });

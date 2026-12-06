@@ -135,8 +135,11 @@ export function renderInput(inputs: readonly InputRecord[], where: string, kind:
   }
   const text = sanitize(parts.join('\n\n')).trim();
   if (!text) throw coded('input_unavailable', `the message has no text to type into ${where}; nothing was typed`);
-  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode; agy also reserves `!` for shell mode.
-  if (text.startsWith('!')) throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (${kind === 'agy' ? "Antigravity's" : "Claude Code's"} bash mode); nothing was typed: start it with another character`);
+  // Claude Code reads a first `!` as bash mode (the rest runs as a shell command, no permission prompt) and a first `#` as memory mode; agy and Codex also reserve `!` for shell mode.
+  if (text.startsWith('!')) {
+    const whose = kind === 'agy' ? "Antigravity's" : kind === 'codex' ? "Codex's" : "Claude Code's";
+    throw coded('input_unavailable', `a message starting with "!" would run as a shell command in ${where} (${whose} bash mode); nothing was typed: start it with another character`);
+  }
   if (kind === 'claude-code' && text.startsWith('#')) throw coded('input_unavailable', `a message starting with "#" would be saved as a memory in ${where} (Claude Code's memory mode); nothing was typed: start it with another character`);
   if (Buffer.byteLength(text) > INPUT_MAX) throw coded('input_too_long', `the message is longer than ${INPUT_MAX / 1024} KiB; nothing was typed into ${where}: send a shorter one`);
   return text;

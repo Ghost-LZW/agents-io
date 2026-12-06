@@ -20,7 +20,7 @@ import type { Observer } from './observer.js';
 import { herdrPane, type InputPane, type PaneKey } from './pane.js';
 import { AGY_PLAN_HINT, AgyTranscriptParser, agyInputLine, agyIsPlan, agyKey, agyOpensTurn } from './parse-agy.js';
 import { CLAUDE_PLAN_HINT, ClaudeTranscriptParser, claudeInputLine, claudeIsPlan, claudeOpensTurn, onceKey } from './parse-claude.js';
-import { CodexTranscriptParser, codexKey, codexOpensTurn } from './parse-codex.js';
+import { CodexTranscriptParser, codexInputLine, codexKey, codexOpensTurn } from './parse-codex.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, findOpening, JsonlTail, type TailLine } from './tail.js';
 
 /*
@@ -228,7 +228,7 @@ export class ObserveHarness implements HarnessAdapter {
       ...(this.o.historyTurns !== undefined ? { historyTurns: this.o.historyTurns } : {}),
       alive: this.o.alive ?? alive,
       ...(this.o.log ? { log: this.o.log } : {}),
-      ...(this.o.herdr && (kind === 'claude-code' || kind === 'agy') ? { herdr: this.o.herdr } : {}),
+      ...(this.o.herdr ? { herdr: this.o.herdr } : {}),
       ...(this.o.inputPace ? { inputPace: this.o.inputPace } : {}),
       ...(this.o.cardsPace ? { cardsPace: this.o.cardsPace } : {}),
     };
@@ -253,9 +253,10 @@ interface SessionOptions {
   cardsPace?: Partial<CardsPace>;
 }
 
-/** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`). */
+/** Common interface of passive transcript parsers (`ClaudeTranscriptParser`, `CodexTranscriptParser`, `AgyTranscriptParser`). */
 interface TranscriptParser {
   readonly turnOpen: boolean;
+  readonly turnStartPending?: boolean;
   readonly turnId: string | undefined;
   readonly toolResults: number;
   readonly modelId: string | undefined;
@@ -361,6 +362,8 @@ export class ObserveSession implements HarnessSession {
   /** The cursor of the next event: the restart point and how many events came since it. */
   private turnStart = 0;
   private n = 0;
+  /** Offset of a deferred turn start (Codex `task_started` before `UserMessage`) so `turnStart` stays anchored there. */
+  private pendingTurnStart: number | undefined;
   /** A reopen drops every event at or below this cursor. */
   private skipTo: { turnStart: number; n: number } | undefined;
   /** herdr said `blocked`: the choiceless request open for it, and how many blocked periods this turn had (without herdr's seq). */
@@ -404,12 +407,12 @@ export class ObserveSession implements HarnessSession {
     }
     // With the journal port there is input state even where nothing is typed (herdr off, `observe.input: "none"`): a
     // delivery an earlier process journaled is still looked for in the transcript and ends (never typed again).
-    const interactiveKind = o.kind === 'claude-code' || o.kind === 'agy' ? o.kind : undefined;
-    const port = interactiveKind ? o.input : undefined;
-    if (port && interactiveKind)
+    const interactiveKind: ObservedKind = o.kind;
+    const port = o.input;
+    if (port)
       this.input = new PaneInput({
         kind: interactiveKind,
-        inputLine: interactiveKind === 'agy' ? agyInputLine : claudeInputLine,
+        inputLine: interactiveKind === 'agy' ? agyInputLine : interactiveKind === 'codex' ? codexInputLine : claudeInputLine,
         pane: () => this.inputPane(),
         step: (s) => port.step(s),
         emit: (events) => this.signal(events),
@@ -417,7 +420,7 @@ export class ObserveSession implements HarnessSession {
         ...(o.log ? { log: (level, msg) => o.log!(level, `observe ${this.native}: ${msg}`) } : {}),
         ...(o.inputPace ? { pace: o.inputPace } : {}),
       });
-    if (port && interactiveKind)
+    if (port)
       this.cards = new PaneCards({
         kind: interactiveKind,
         pane: () => (this.takesCards() ? this.inputPane() : undefined),
@@ -570,9 +573,12 @@ export class ObserveSession implements HarnessSession {
 
   /** Events of one transcript line: the cursor restarts at a line read between turns and at the line that opens a turn. */
   private line(l: TailLine): void {
-    if (!this.parser.turnOpen) {
+    const prevOpen = this.parser.turnOpen;
+    const prevTurnId = this.parser.turnId;
+    if (!prevOpen) {
       this.turnStart = l.offset;
       this.n = 0;
+      this.pendingTurnStart = undefined;
     }
     const parsed = this.parser.line(l.value);
     const emitModelIfChanged = () => {
@@ -587,8 +593,12 @@ export class ObserveSession implements HarnessSession {
     // The receipt of typed input (§5.3 step 6): a native turn that is a host turn carries its id.
     for (const e of this.input ? this.input.lineEvents(l.value, l.offset, parsed) : parsed) {
       if (e.body.t === 'turn.started') {
-        this.turnStart = l.offset;
-        this.n = 0;
+        if (this.pendingTurnStart !== undefined) {
+          this.pendingTurnStart = undefined;
+        } else {
+          this.turnStart = l.offset;
+          this.n = 0;
+        }
         if (e.body.turnId !== this.sentTurn) {
           this.sent.clear();
           this.sentTurn = e.body.turnId;
@@ -603,6 +613,11 @@ export class ObserveSession implements HarnessSession {
         this.sent.add(key);
       }
       this.out(e, { turnStart: this.turnStart, n: this.n });
+    }
+    if (this.parser.turnStartPending && (!prevOpen || this.parser.turnId !== prevTurnId)) {
+      this.turnStart = l.offset;
+      this.n = 0;
+      this.pendingTurnStart = l.offset;
     }
     emitModelIfChanged();
   }
@@ -725,6 +740,7 @@ export class ObserveSession implements HarnessSession {
           start = findOpening(this.path, this.openingOptions()).start;
         } catch {}
         this.parser = this.newParser();
+        this.pendingTurnStart = undefined;
         this.prime(start);
         this.reportedModel = this.parser.modelId;
         this.tail!.reset(start);
@@ -796,6 +812,7 @@ export class ObserveSession implements HarnessSession {
           this.target = now;
           this.fileKey = fileKeyOf(this.native, this.path);
           this.parser = this.newParser();
+          this.pendingTurnStart = undefined;
           this.reportedModel = undefined;
           this.emittedModel = undefined;
           this.turnStart = 0;
@@ -819,12 +836,12 @@ export class ObserveSession implements HarnessSession {
       }
       if (this.input) await this.input.poll();
       // Menus as cards (increment 5): read while herdr says it is blocked, while a card is open, or
-      // for agy while a turn is open (agy permission prompts do not always flip herdr to `blocked`).
+      // for agy / Codex while a turn is open (some prompts may appear without flipping herdr to `blocked`).
       if (this.cards) {
         const herdrBlocked = this.target?.herdr?.detected === true && this.target.herdr.status === 'blocked';
-        const watch = herdrBlocked || (this.o.kind === 'agy' && this.target?.herdr?.detected === true && (this.parser.turnOpen || this.input?.busy === true || this.blocked !== undefined));
+        const watch = herdrBlocked || ((this.o.kind === 'agy' || this.o.kind === 'codex') && this.target?.herdr?.detected === true && (this.parser.turnOpen || this.input?.busy === true || this.blocked !== undefined));
         await this.cards.poll(watch);
-        if (this.target && this.o.kind === 'agy' && (this.cards.hasUnrecognizedDialog || this.cards.feedbackVisible || this.blocked !== undefined)) this.herdrState(this.target);
+        if (this.target && (this.o.kind === 'agy' || this.o.kind === 'codex') && (this.cards.hasUnrecognizedDialog || this.cards.feedbackVisible || this.blocked !== undefined)) this.herdrState(this.target);
       }
       await this.pause();
     }
@@ -863,7 +880,7 @@ export class ObserveSession implements HarnessSession {
       this.blockedSince = undefined;
       return this.resolveBlocked();
     }
-    const blocked = (now.herdr?.detected === true && now.herdr.status === 'blocked') || (this.o.kind === 'agy' && this.cards?.hasUnrecognizedDialog === true);
+    const blocked = (now.herdr?.detected === true && now.herdr.status === 'blocked') || ((this.o.kind === 'agy' || this.o.kind === 'codex') && this.cards?.hasUnrecognizedDialog === true);
     if (!blocked) {
       this.blockedDone = undefined;
       this.blockedSince = undefined;

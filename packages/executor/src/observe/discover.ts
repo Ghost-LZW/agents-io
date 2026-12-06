@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -27,7 +27,9 @@ import { HerdrClient, type HerdrExec, type HerdrMatch } from './herdr.js';
  *     integration saw there (an explicit id below the registry's). herdr that does not answer leaves
  *     the process in a bare `herdr` pane, with a note.
  *
- * Claude Code only; no tmux panes, no `lsof` (cwd from the registry).
+ * Supports Claude Code, Codex, and Antigravity CLI (`agy`); no tmux panes. For Codex processes
+ * without an explicit id or known cwd, open rollout FDs and cwd are read asynchronously via
+ * `/proc/<pid>` (Linux) or batched `lsof -n -P` (macOS), never touching env or credentials (OV-1).
  */
 
 export interface PsRow {
@@ -223,17 +225,69 @@ export function ancestry(row: PsRow, byPid: ReadonlyMap<number, PsRow>): { agent
 }
 
 const SESSION_FLAGS = new Set(['--resume', '-r', '--session-id']);
+const CODEX_VALUE_FLAGS = new Set([
+  '-m',
+  '--model',
+  '-C',
+  '--cd',
+  '-c',
+  '--config',
+  '-p',
+  '--profile',
+  '-a',
+  '--ask-for-approval',
+  '-s',
+  '--sandbox',
+  '--add-dir',
+  '-i',
+  '--image',
+  '--enable',
+  '--disable',
+  '--local-provider',
+  '--color',
+  '--output-schema',
+  '--output-last-message',
+]);
 const BAD_VALUE = /^-|[/*?[]/;
 
-/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; or Codex `resume <id>`). */
+/** The session id argv names (`--resume X`, `-r X`, `--session-id X`, `=X` forms; or Codex `resume [flags] <id>` subcommand). */
 export function argvSessionId(command: string, kind: ObservedKind = 'claude-code'): string | undefined {
   if (kind === 'agy') return undefined;
   const argv = command.split(/\s+/);
   if (kind === 'codex') {
-    for (let i = 1; i < argv.length - 1; i++) {
-      if (argv[i] !== 'resume') continue;
-      const v = argv[i + 1];
-      return v && !BAD_VALUE.test(v) && SESSION_ID.test(v) ? v : undefined;
+    // Only treat `resume` as the subcommand when it is the first positional argument (after any global flags
+    // and, for node/bun/tsx wrappers, after the codex script path): never match the word `resume` inside a prompt.
+    let start = 1;
+    if (WRAPPERS.test(programOf(command))) {
+      const s = scriptOf(argv);
+      const sIdx = s ? argv.indexOf(s, 1) : -1;
+      if (sIdx < 0) return undefined;
+      start = sIdx + 1;
+    }
+    let resumeIdx = -1;
+    for (let i = start; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === '--') return undefined;
+      if (a.startsWith('-')) {
+        if (!a.includes('=') && CODEX_VALUE_FLAGS.has(a)) i++;
+        continue;
+      }
+      if (a === 'resume') resumeIdx = i;
+      break;
+    }
+    if (resumeIdx < 0) return undefined;
+    for (let i = resumeIdx + 1; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === '--last' || a === '-l') return undefined;
+      if (a === '--') {
+        const v = argv[i + 1];
+        return v && !BAD_VALUE.test(v) && SESSION_ID.test(v) ? v : undefined;
+      }
+      if (a.startsWith('-')) {
+        if (!a.includes('=') && CODEX_VALUE_FLAGS.has(a)) i++;
+        continue;
+      }
+      return !BAD_VALUE.test(a) && SESSION_ID.test(a) ? a : undefined;
     }
     return undefined;
   }
@@ -342,12 +396,20 @@ export interface ObservedLocal {
   herdr?: HerdrMatch;
 }
 
+/** Open-file metadata for a single Codex process (cwd + open rollout paths under `<codexHome>/sessions/`). */
+export interface OpenProcessFiles {
+  cwd?: string;
+  files: string[];
+}
+
 export interface DiscoverOptions {
   claudeConfigDirs?: readonly string[];
   codexHomes?: readonly string[];
   agyHomes?: readonly string[];
   /** The `ps` output (tests); default: run it. */
   ps?: () => string;
+  /** Open files and cwd of a Codex pid (tests); default: `/proc/<pid>` on Linux or `lsof` on macOS. */
+  openFiles?: (pid: number) => OpenProcessFiles | undefined;
   uid?: number;
   home?: string;
   /** Sessions whose cwd is outside these are not listed (the executor's `cwdRoots`). Default `/`. */
@@ -512,11 +574,21 @@ export class Discovery {
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
-    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; herdr?: HerdrMatch; herdrSilent?: boolean }>();
+    const meta = new Map<string, { row: PsRow; where: Where; reg?: ClaudeRegistry; dir?: string; openPath?: string; herdr?: HerdrMatch; herdrSilent?: boolean }>();
     // The terminal agents, and for those in a herdr pane, herdr's word on which pane (§3.2 step 2a).
     const agents = rows.filter((row) => row.tty !== null && harnessOf(row.command) !== undefined).map((row) => ({ row, anc: ancestry(row, byPid) }));
     const inHerdr = agents.filter((a) => !a.anc.parentSame && !a.anc.agentsIo && a.anc.where.mux === 'herdr').map((a) => a.row.pid);
     const herdr = inHerdr.length && this.herdr ? await this.herdr.scan(inHerdr, (pid) => chainOf(pid, byPid)) : undefined;
+    // Batch open-file / cwd lookup once per scan for Codex processes that still need an explicit id or cwd (async, non-blocking).
+    const codexLookupPids: number[] = [];
+    for (const { row, anc } of agents) {
+      if (anc.parentSame || anc.agentsIo || harnessOf(row.command) !== 'codex') continue;
+      const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
+      const herdrId = pane?.session ? this.herdrSessionId(pane.session, 'codex') : undefined;
+      const hint = argvSessionId(row.command, 'codex');
+      if ((!herdrId && !hint) || !pane?.cwd) codexLookupPids.push(row.pid);
+    }
+    const codexOpenMap = codexLookupPids.length ? await this.readCodexOpenFilesBatch(codexLookupPids) : undefined;
     for (const { row, anc } of agents) {
       const kind = harnessOf(row.command)!;
       if (anc.parentSame) continue; // the outermost one only
@@ -531,6 +603,7 @@ export class Discovery {
       const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
       // herdr's integration saw the session in that pane: explicit, below a live registry file (§3.3 rules 1, 5).
       const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
+      let openPath: string | undefined;
       if (kind === 'claude-code') {
         if (reg) {
           if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
@@ -571,7 +644,9 @@ export class Discovery {
           p.blocked = 'herdr did not report a session id for this agy pane: wait for a conversation to start or enable herdr antigravity_cli integration';
         }
       } else {
-        // Codex: explicit id from herdr `agent_session` or argv `resume <id>`; cwd from herdr pane or matched rollout.
+        // Codex: explicit id from herdr `agent_session`, argv `resume <id>`, or a sole open rollout held
+        // by this process (never reading env or credentials, OV-1); cwd from herdr pane, process cwd, or
+        // the open rollout's `session_meta`.
         if (herdrId) p.explicitId = herdrId;
         else if (hint) p.explicitId = hint;
         if (pane?.cwd) {
@@ -580,7 +655,41 @@ export class Discovery {
             p.cwdReal = realpathSync(pane.cwd);
           } catch {}
         }
-        if (!p.explicitId && !p.cwd) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its';
+        if (!anc.agentsIo && (!p.explicitId || !p.cwd)) {
+          const open = codexOpenMap?.get(row.pid);
+          if (open) {
+            if (!p.cwd && open.cwd) {
+              p.cwd = open.cwd;
+              try {
+                p.cwdReal = realpathSync(open.cwd);
+              } catch {}
+            }
+            if (!p.explicitId && open.files.length) {
+              const held = new Map<string, { path: string; cwd?: string }>();
+              for (const f of open.files) {
+                const real = realFile(f);
+                if (!real || !this.isCodexRolloutPath(real)) continue;
+                const m = codexRolloutMeta(real);
+                if (!m?.id || m.subagent || m.notOurs || !SESSION_ID.test(m.id)) continue;
+                if (!held.has(m.id)) held.set(m.id, { path: real, ...(m.cwd ? { cwd: m.cwd } : {}) });
+              }
+              if (held.size === 1) {
+                const [id, info] = [...held.entries()][0]!;
+                p.explicitId = id;
+                openPath = info.path;
+                if (!p.cwd && info.cwd) {
+                  p.cwd = info.cwd;
+                  try {
+                    p.cwdReal = realpathSync(info.cwd);
+                  } catch {}
+                }
+              } else if (held.size > 1) {
+                p.blocked = `this codex process has ${held.size} rollouts open at once: can't tell which conversation is active; reopen with \`codex resume <id>\``;
+              }
+            }
+          }
+        }
+        if (!p.explicitId && !p.cwd && !p.blocked) p.note = 'no explicit session id or known working directory for codex: can\'t tell which conversation is its; start in a herdr pane or with `codex resume <id>`';
       }
       // An unknown cwd (no live registry file) is listed: it can't bind or be followed, and its note says why.
       if (p.cwd && !this.inRoots(p.cwd, p.cwdReal)) {
@@ -591,7 +700,7 @@ export class Discovery {
       procs.push(p);
       const where: Where = pane ? { mux: 'herdr', server: pane.server, pane: pane.pane, ...(anc.where.terminal ? { terminal: anc.where.terminal } : {}) } : anc.where;
       const herdrSilent = anc.where.mux === 'herdr' && this.herdr !== undefined && !pane;
-      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
+      meta.set(owner, { row, where, ...(reg ? { reg } : {}), ...(found && live ? { dir: found.dir } : {}), ...(openPath ? { openPath } : {}), ...(pane ? { herdr: pane } : {}), ...(herdrSilent ? { herdrSilent } : {}) });
     }
     const holders = new Map<string, HeldBy[]>();
     for (const p of procs) {
@@ -635,7 +744,7 @@ export class Discovery {
         ...(p.cwd ? { cwd: this.short(p.cwd) } : {}),
         where: m.where,
         state,
-        input: (p.kind === 'claude-code' || p.kind === 'agy') && this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
+        input: this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
         ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
         ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
@@ -651,6 +760,7 @@ export class Discovery {
   /** herdr's `agent_session`: an id, or a transcript path under one of the config dirs (its file name is the id). */
   private herdrSessionId(s: { kind: 'id' | 'path'; value: string; agent?: string }, kind: ObservedKind = 'claude-code'): string | undefined {
     if (kind === 'agy' && s.agent && s.agent !== 'agy') return undefined;
+    if (kind === 'codex' && s.agent && s.agent !== 'codex') return undefined;
     if (s.kind === 'id') return SESSION_ID.test(s.value) ? s.value : undefined;
     let real: string;
     try {
@@ -671,7 +781,7 @@ export class Discovery {
       return undefined;
     }
     if (kind === 'codex') {
-      if (!this.getCodexDirs().some((d) => real.startsWith(join(d, 'sessions') + sep))) return undefined;
+      if (!codexSessionRoots(this.getCodexDirs()).some((r) => real.startsWith(r))) return undefined;
       const meta = codexRolloutMeta(real);
       return meta?.id && !meta.subagent && SESSION_ID.test(meta.id) ? meta.id : undefined;
     }
@@ -690,6 +800,28 @@ export class Discovery {
       if (full) return full;
     }
     return undefined;
+  }
+
+  /** Whether `real` is a Codex rollout JSONL file under one of the configured Codex homes. */
+  private isCodexRolloutPath(real: string): boolean {
+    if (!real.endsWith('.jsonl') || !basename(real).startsWith('rollout-')) return false;
+    return codexSessionRoots(this.getCodexDirs()).some((r) => real.startsWith(r));
+  }
+
+  /**
+   * Read open rollout paths (under `<codexHome>/sessions/`) and cwd for all listed Codex pids in one
+   * async batch without touching process environments, credentials, or settings (OV-1).
+   */
+  private async readCodexOpenFilesBatch(pids: readonly number[]): Promise<Map<number, OpenProcessFiles>> {
+    if (this.o.openFiles) {
+      const out = new Map<number, OpenProcessFiles>();
+      for (const pid of pids) {
+        const r = this.o.openFiles(pid);
+        if (r) out.set(pid, r);
+      }
+      return out;
+    }
+    return readProcOpenCodexFilesBatch(pids, this.getCodexDirs());
   }
 
   /** Locate the newest non-subagent Codex rollout whose `session_meta.payload.id` equals `id`. */
@@ -821,7 +953,7 @@ export class Discovery {
     return stale;
   }
 
-  private files(meta: Map<string, { dir?: string }>): BindFiles {
+  private files(meta: Map<string, { dir?: string; openPath?: string }>): BindFiles {
     const dirsFor = (p: BindProc) => {
       const d = meta.get(p.owner)?.dir;
       return d ? [d, ...this.dirs.filter((x) => x !== d)] : this.dirs;
@@ -829,7 +961,11 @@ export class Discovery {
     return {
       find: (p, id) => {
         if (!SESSION_ID.test(id)) return undefined;
-        if (p.kind === 'codex') return this.findCodexRollout(id);
+        if (p.kind === 'codex') {
+          const held = meta.get(p.owner)?.openPath;
+          if (held && existsSync(held)) return held;
+          return this.findCodexRollout(id);
+        }
         if (p.kind === 'agy') return this.findAgyTranscript(id);
         for (const dir of dirsFor(p)) {
           const projects = join(dir, 'projects');
@@ -867,10 +1003,11 @@ export class Discovery {
               } catch {}
             }
             if (!(meta.cwd && cwds.has(meta.cwd)) && !(metaCwdReal && cwds.has(metaCwdReal))) continue;
+            const birthSec = meta.metaSec ?? f.birthMs / 1000;
             out.push({
               path: f.path,
               nativeId: meta.id,
-              birthSec: f.birthMs / 1000,
+              birthSec,
               mtimeSec: f.mtimeMs / 1000,
               ...(meta.notOurs ? { notOurs: true } : {}),
               ...(meta.empty ? { empty: true } : {}),
@@ -953,8 +1090,118 @@ function header(path: string): { empty?: boolean; sidechain?: boolean; notOurs?:
   return { ...(empty ? { empty } : {}), ...(sidechain ? { sidechain } : {}), ...(notOurs ? { notOurs } : {}) };
 }
 
-/** First lines of a Codex rollout: `session_meta` id, cwd, subagent flag, originator, and whether any event exists. */
-function codexRolloutMeta(path: string): { id?: string; cwd?: string; subagent?: boolean; notOurs?: boolean; empty?: boolean } | undefined {
+/** All canonical `<codexHome>/sessions/` prefixes (including resolved symlink targets of `sessions/` itself). */
+function codexSessionRoots(codexDirs: readonly string[]): string[] {
+  const roots = new Set<string>();
+  for (const d of codexDirs) {
+    const s = join(d, 'sessions');
+    roots.add(s + sep);
+    try {
+      roots.add(join(realpathSync(d), 'sessions') + sep);
+    } catch {}
+    try {
+      roots.add(realpathSync(s) + sep);
+    } catch {}
+  }
+  return [...roots];
+}
+
+/** Decode `\xNN` UTF-8 byte escapes macOS `lsof -Fn` emits under `LC_ALL=C` for non-ASCII path segments. */
+function decodeLsofPath(raw: string): string {
+  if (!raw.includes('\\x')) return raw;
+  const bytes: number[] = [];
+  for (let i = 0; i < raw.length; ) {
+    if (raw[i] === '\\' && raw[i + 1] === 'x' && i + 3 < raw.length && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 2, i + 4))) {
+      bytes.push(parseInt(raw.slice(i + 2, i + 4), 16));
+      i += 4;
+    } else {
+      const ch = Buffer.from(raw[i]!, 'utf8');
+      for (const b of ch) bytes.push(b);
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * Open rollout paths (under `<codexHome>/sessions/`) and cwd for a batch of Codex processes: Linux
+ * reads `/proc/<pid>/cwd` and `/proc/<pid>/fd/*` symlinks; macOS runs one async
+ * `lsof -n -P -a -p <pids> -d cwd,0-9999 -Fn` with a scrubbed environment (no DNS/port resolution,
+ * non-blocking). Never reads process environment, credentials, or unrelated files (OV-1).
+ */
+export async function readProcOpenCodexFilesBatch(pids: readonly number[], codexDirs: readonly string[]): Promise<Map<number, OpenProcessFiles>> {
+  const out = new Map<number, OpenProcessFiles>();
+  if (!pids.length) return out;
+  const roots = codexSessionRoots(codexDirs);
+  const isRollout = (p: string): boolean => {
+    if (!p.endsWith('.jsonl') || !basename(p).startsWith('rollout-')) return false;
+    return roots.some((r) => p.startsWith(r));
+  };
+  if (process.platform === 'linux') {
+    for (const pid of pids) {
+      let cwd: string | undefined;
+      try {
+        cwd = readlinkSync(`/proc/${pid}/cwd`);
+      } catch {}
+      const files: string[] = [];
+      try {
+        for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+          try {
+            const target = readlinkSync(`/proc/${pid}/fd/${fd}`);
+            if (isRollout(target)) files.push(target);
+          } catch {}
+        }
+      } catch {}
+      if (cwd || files.length) out.set(pid, { ...(cwd ? { cwd } : {}), files });
+    }
+    return out;
+  }
+  if (process.platform === 'darwin') {
+    const text = await new Promise<string | undefined>((done) => {
+      try {
+        const child = execFile(
+          'lsof',
+          ['-n', '-P', '-a', '-p', pids.join(','), '-d', 'cwd,0-9999', '-Fn'],
+          { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/bin' }, timeout: 1500, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout) => done(err && !stdout ? undefined : stdout),
+        );
+        child.stdin?.end();
+      } catch {
+        done(undefined);
+      }
+    });
+    if (!text) return out;
+    let curPid: number | undefined;
+    let fd = '';
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      const tag = line[0];
+      const val = line.slice(1);
+      if (tag === 'p') {
+        const n = Number(val);
+        curPid = Number.isInteger(n) ? n : undefined;
+        fd = '';
+      } else if (tag === 'f') {
+        fd = val;
+      } else if (tag === 'n' && curPid !== undefined) {
+        const path = decodeLsofPath(val);
+        const entry = out.get(curPid) ?? { files: [] };
+        if (fd === 'cwd' && path.startsWith('/')) {
+          entry.cwd = path;
+          out.set(curPid, entry);
+        } else if (/^\d+$/.test(fd) && isRollout(path)) {
+          entry.files.push(path);
+          out.set(curPid, entry);
+        }
+      }
+    }
+    return out;
+  }
+  return out;
+}
+
+/** First lines of a Codex rollout: `session_meta` id, cwd, session creation time, subagent flag, originator, and whether any event exists. */
+function codexRolloutMeta(path: string): { id?: string; cwd?: string; metaSec?: number; subagent?: boolean; notOurs?: boolean; empty?: boolean } | undefined {
   let text: string;
   try {
     const fd = openSync(path, 'r');
@@ -980,6 +1227,8 @@ function codexRolloutMeta(path: string): { id?: string; cwd?: string; subagent?:
   const p = first.payload as Record<string, any>;
   const id = typeof p.id === 'string' ? p.id : undefined;
   const cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
+  const parsedMetaMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
+  const metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
   const subagent = p.thread_source === 'subagent' || (typeof p.source === 'object' && p.source !== null && 'subagent' in p.source);
   const notOurs = p.originator === 'agents_io';
   // A header-only rollout with no turns/messages yet is empty (not claimed by guessing).
@@ -987,13 +1236,13 @@ function codexRolloutMeta(path: string): { id?: string; cwd?: string; subagent?:
   for (const raw of lines.slice(1, HEADER_LINES)) {
     try {
       const v = JSON.parse(raw) as Record<string, any>;
-      if (v.type === 'event_msg' && (v.payload?.type === 'task_started' || v.payload?.type === 'item_completed')) {
+      if (v.type === 'event_msg' && (v.payload?.type === 'task_started' || v.payload?.type === 'item_completed' || v.payload?.type === 'user_message')) {
         empty = false;
         break;
       }
     } catch {}
   }
-  return { ...(id ? { id } : {}), ...(cwd ? { cwd } : {}), ...(subagent ? { subagent } : {}), ...(notOurs ? { notOurs } : {}), ...(empty ? { empty } : {}) };
+  return { ...(id ? { id } : {}), ...(cwd ? { cwd } : {}), ...(metaSec !== undefined ? { metaSec } : {}), ...(subagent ? { subagent } : {}), ...(notOurs ? { notOurs } : {}), ...(empty ? { empty } : {}) };
 }
 
 export type { Binding };
