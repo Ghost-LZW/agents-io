@@ -72,6 +72,23 @@ import {
   type SessionsPastQuery,
   type SessionReadAnswer,
   type SessionReadQuery,
+  type ListenAddRequest,
+  type ListenConsent,
+  type ListenConsentRequest,
+  type ListenListRequest,
+  type ListenListResult,
+  type ListenNextRequest,
+  type ListenNextResult,
+  type ListenStopRequest,
+  type ListenTimer,
+  type ListenTimerAddRequest,
+  type ListenTimerCancelRequest,
+  type ListenTimerListRequest,
+  type Listener,
+  type SessionAskRequest,
+  type SessionAskResult,
+  type SessionTellRequest,
+  type SessionTellResult,
 } from '@agents-io/protocol';
 import { AsyncQueue } from '@agents-io/session';
 import type { ClientCommand, ServerFrame, SessionInfo } from './frames.js';
@@ -323,6 +340,76 @@ export class LocalClient {
     const r = (await this.request({ type: 'session.read', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as SessionReadAnswer;
+  }
+
+  /** Send a fire-and-forget notice (`expect: "none"`) to another session (`session.tell`, feature `reach.tell`). */
+  async tell(req: SessionTellRequest): Promise<SessionTellResult> {
+    const r = (await this.request({ type: 'session.tell', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionTellResult;
+  }
+
+  /** Send a request (`expect: "reply"`) expecting a reply (`session.ask`, feature `reach.tell`). Requires a waiter. */
+  async ask(req: SessionAskRequest): Promise<SessionAskResult> {
+    const r = (await this.request({ type: 'session.ask', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionAskResult;
+  }
+
+  /** Attach or replace a listener (`listen.add`, feature `reach.listen`). */
+  async listenAdd(req: ListenAddRequest): Promise<Listener> {
+    const r = (await this.request({ type: 'listen.add', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as Listener;
+  }
+
+  /** List active listeners and pending counts (`listen.list`, feature `reach.listen`). */
+  async listenList(req: ListenListRequest = {}): Promise<ListenListResult> {
+    const r = (await this.request({ type: 'listen.list', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenListResult;
+  }
+
+  /** Stop a listener and its backing session waits (`listen.stop`, feature `reach.listen`). */
+  async listenStop(req: ListenStopRequest): Promise<Listener> {
+    const r = (await this.request({ type: 'listen.stop', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as Listener;
+  }
+
+  /** Claim (or long-poll for) the next batch of pending items (`listen.next`, feature `reach.listen`). */
+  async listenNext(req: ListenNextRequest): Promise<ListenNextResult> {
+    const r = (await this.request({ type: 'listen.next', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenNextResult;
+  }
+
+  /** Request, echo-verify, revoke, or inspect pane-typing consent (`listen.consent`, feature `reach.listen.line`). */
+  async listenConsent(req: ListenConsentRequest): Promise<ListenConsent> {
+    const r = (await this.request({ type: 'listen.consent', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenConsent;
+  }
+
+  /** Arm a durable follow-up timer (`listen.timer.add`, feature `reach.listen`). */
+  async listenTimerAdd(req: ListenTimerAddRequest): Promise<ListenTimer> {
+    const r = (await this.request({ type: 'listen.timer.add', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenTimer;
+  }
+
+  /** List follow-up timers (`listen.timer.list`, feature `reach.listen`). */
+  async listenTimerList(req: ListenTimerListRequest = {}): Promise<ListenTimer[]> {
+    const r = (await this.request({ type: 'listen.timer.list', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenTimer[];
+  }
+
+  /** Cancel an armed follow-up timer (`listen.timer.cancel`, feature `reach.listen`). */
+  async listenTimerCancel(req: ListenTimerCancelRequest): Promise<ListenTimer> {
+    const r = (await this.request({ type: 'listen.timer.cancel', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as ListenTimer;
   }
 
   /**

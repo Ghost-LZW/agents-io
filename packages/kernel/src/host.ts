@@ -1038,6 +1038,9 @@ export const FEATURES = [
   'session.compacted',
   'session.context',
   'session.state',
+  'reach.tell',
+  'reach.listen',
+  'reach.listen.line',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

@@ -87,6 +87,7 @@ export const codexHarnessModule: HarnessModule<CodexLaunch> = {
   defaults: { model: '', modelEnv: 'AGENTS_IO_LIVE_CODEX_MODEL', configDirEnv: ['CODEX_HOME'] },
   declares: CODEX_DECLARATIONS,
   launchMaterial: CODEX_LAUNCH_MATERIAL,
+  listenExit: false,
   legacy: {
     schema: LegacySection,
     envPrefixes: ['OPENAI_', 'CODEX_'],

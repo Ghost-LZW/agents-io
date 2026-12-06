@@ -1488,6 +1488,581 @@
         "v",
         "type",
         "id",
+        "target",
+        "line"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.tell",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "line": {
+          "minLength": 1,
+          "maxLength": 240,
+          "type": "string"
+        },
+        "body": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "from": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "hop": {
+          "minimum": 0,
+          "maximum": 64,
+          "type": "integer"
+        },
+        "expect": {
+          "const": "none",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target",
+        "line"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.ask",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "line": {
+          "minLength": 1,
+          "maxLength": 240,
+          "type": "string"
+        },
+        "body": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "from": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "hop": {
+          "minimum": 0,
+          "maximum": 64,
+          "type": "integer"
+        },
+        "waiter": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "session"
+              ],
+              "properties": {
+                "session": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "person"
+              ],
+              "properties": {
+                "person": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "route": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "channel",
+                        "account",
+                        "conversationId"
+                      ],
+                      "properties": {
+                        "channel": {
+                          "type": "string"
+                        },
+                        "account": {
+                          "type": "string"
+                        },
+                        "conversationId": {
+                          "type": "string"
+                        },
+                        "threadId": {
+                          "type": "string"
+                        },
+                        "replyToMessageId": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "const": "owner",
+                      "type": "string"
+                    },
+                    {
+                      "const": "none",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "timeoutMs": {
+          "minimum": 1000,
+          "maximum": 3600000,
+          "type": "integer"
+        },
+        "expect": {
+          "const": "reply",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.add",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "channel": {
+          "type": "object",
+          "required": [
+            "via"
+          ],
+          "properties": {
+            "via": {
+              "anyOf": [
+                {
+                  "const": "queue",
+                  "type": "string"
+                },
+                {
+                  "const": "wait",
+                  "type": "string"
+                },
+                {
+                  "const": "exit",
+                  "type": "string"
+                },
+                {
+                  "const": "input",
+                  "type": "string"
+                },
+                {
+                  "const": "line",
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        "kinds": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "tell",
+                "type": "string"
+              },
+              {
+                "const": "session",
+                "type": "string"
+              },
+              {
+                "const": "timer",
+                "type": "string"
+              },
+              {
+                "const": "ask",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              },
+              {
+                "const": "mail",
+                "type": "string"
+              },
+              {
+                "const": "ref.read",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "children": {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "ttlMinutes": {
+          "minimum": 1,
+          "maximum": 1440,
+          "type": "integer"
+        },
+        "note": {
+          "maxLength": 200,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "includeEnded": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "listenerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.stop",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "listenerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.next",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "waitMs": {
+          "minimum": 0,
+          "maximum": 600000,
+          "type": "integer"
+        },
+        "once": {
+          "type": "boolean"
+        },
+        "maxBatch": {
+          "minimum": 1,
+          "maximum": 20,
+          "type": "integer"
+        },
+        "kinds": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "tell",
+                "type": "string"
+              },
+              {
+                "const": "session",
+                "type": "string"
+              },
+              {
+                "const": "timer",
+                "type": "string"
+              },
+              {
+                "const": "ask",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              },
+              {
+                "const": "mail",
+                "type": "string"
+              },
+              {
+                "const": "ref.read",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target",
+        "op"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.consent",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "op": {
+          "anyOf": [
+            {
+              "const": "request",
+              "type": "string"
+            },
+            {
+              "const": "verify",
+              "type": "string"
+            },
+            {
+              "const": "revoke",
+              "type": "string"
+            },
+            {
+              "const": "status",
+              "type": "string"
+            }
+          ]
+        },
+        "code": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "target",
+        "note"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.timer.add",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "delayMs": {
+          "minimum": 100,
+          "maximum": 604800000,
+          "type": "integer"
+        },
+        "fireAt": {
+          "type": "number"
+        },
+        "note": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.timer.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "includeEnded": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.timer.cancel",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
         "watch"
       ],
       "properties": {

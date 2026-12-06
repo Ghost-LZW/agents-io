@@ -1482,7 +1482,7 @@ export class HostRuntime {
           EXEC_FEATURES.past,
           ...(this.paneDeps ? [EXEC_FEATURES.paneClose] : []),
           EXEC_FEATURES.origin,
-          ...(this.paneDeps ? [EXEC_FEATURES.paneTab] : []),
+          ...(this.paneDeps ? [EXEC_FEATURES.paneTab, EXEC_FEATURES.listenLine] : []),
           EXEC_FEATURES.pastInfo,
         ],
       },

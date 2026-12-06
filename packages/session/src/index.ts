@@ -20,4 +20,5 @@ export * from './loop-guard.js';
 export * from './async-queue.js';
 export * from './withhold.js';
 export * from './wait.js';
+export * from './listen.js';
 export * from './brief.js';

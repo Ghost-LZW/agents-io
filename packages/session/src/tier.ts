@@ -43,6 +43,8 @@ const CARD: ReadonlySet<BodyType> = new Set<BodyType>([
   'launch.material',
   // Feature `session.compacted` (HC-10): durable typed compaction boundary (with optional bounded summary), so every client can draw a divider.
   'session.compacted',
+  // Feature `reach.listen.line` (OV-4, RF-17): audit event when a framed line or input is typed into an observed pane (metadata only).
+  'observe.typed',
 ]);
 const HEADLINE: ReadonlySet<BodyType> = new Set<BodyType>(['session.state', 'turn.started', 'turn.completed', 'headline']);
 const FINAL: ReadonlySet<BodyType> = new Set<BodyType>(['turn.started', 'turn.completed', 'text.snapshot']);

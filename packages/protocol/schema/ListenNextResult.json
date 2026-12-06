@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ListenNextResult",
+  "type": "object",
+  "required": [
+    "target",
+    "items",
+    "remaining"
+  ],
+  "properties": {
+    "target": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "seq",
+          "target",
+          "kind",
+          "expect",
+          "from",
+          "summary",
+          "hop",
+          "createdAt",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "seq": {
+            "type": "number"
+          },
+          "target": {
+            "minLength": 1,
+            "maxLength": 512,
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "tell",
+                "type": "string"
+              },
+              {
+                "const": "session",
+                "type": "string"
+              },
+              {
+                "const": "timer",
+                "type": "string"
+              },
+              {
+                "const": "ask",
+                "type": "string"
+              },
+              {
+                "const": "answer",
+                "type": "string"
+              },
+              {
+                "const": "mail",
+                "type": "string"
+              },
+              {
+                "const": "ref.read",
+                "type": "string"
+              }
+            ]
+          },
+          "expect": {
+            "anyOf": [
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "const": "reply",
+                "type": "string"
+              }
+            ]
+          },
+          "from": {
+            "minLength": 1,
+            "maxLength": 512,
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 240,
+            "type": "string"
+          },
+          "body": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "child": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "event": {
+            "maxLength": 64,
+            "type": "string"
+          },
+          "requestId": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timerId": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "clientId": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "hop": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "createdAt": {
+            "type": "number"
+          },
+          "deliveredAt": {
+            "type": "number"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "const": "pending",
+                "type": "string"
+              },
+              {
+                "const": "delivered",
+                "type": "string"
+              },
+              {
+                "const": "dropped",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "remaining": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "timedOut": {
+      "type": "boolean"
+    }
+  }
+}

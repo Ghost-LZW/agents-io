@@ -102,23 +102,36 @@ export const WaitNoticeBlock = Type.Object({
 });
 export type WaitNoticeBlock = Static<typeof WaitNoticeBlock>;
 
+/** A wait-free feed notice block (INVARIANTS WN-9): written directly to a person's feed with no wait row (`wait: null`, `source: "notice"`). */
+export const FeedNoticeBlock = Type.Object({
+  event: Type.Literal('notice'),
+  code: Type.String({ minLength: 1, maxLength: 64 }),
+  text: Type.String({ maxLength: 2000 }),
+  target: Type.Optional(Type.String({ maxLength: 512 })),
+});
+export type FeedNoticeBlock = Static<typeof FeedNoticeBlock>;
+
 /** A row of a person's feed (`notices.read`). */
 export const WaitNotice = Type.Object({
   /** Grows with each row of the deployment's feed; `notices.ack { upTo }` and `after` count in it. */
   seq: Type.Number(),
   at: Type.Number(),
-  wait: Type.String(),
+  /** The wait id, or `null` for a wait-free notice (WN-9). */
+  wait: Type.Union([Type.String(), Type.Null()]),
+  /** `"wait"` for a wait-backed notice, `"notice"` for a wait-free notice (WN-9). */
+  source: Type.Optional(Type.Union([Type.Literal('wait'), Type.Literal('notice')])),
   /**
    * Deterministic: `turn:<child>:<turnId>`, `ended:<child>:<seq>`, `rejected:<child>:<inputId>`,
-   * `needs_you:<child>:<requestId>`, `needs_you:<child>:stalled:<seq>`. One row per (wait, eventId).
+   * `needs_you:<child>:<requestId>`, `needs_you:<child>:stalled:<seq>`, or a wait-free notice id.
+   * One row per (wait, eventId), or per (principal, eventId) when `wait` is `null`.
    */
   eventId: Type.String(),
-  event: WaitEvent,
+  event: Type.Union([WaitEvent, Type.Literal('notice')]),
   child: Type.String(),
   /** The wait ended with this notice. */
   final: Type.Boolean(),
   read: Type.Boolean(),
-  block: WaitNoticeBlock,
+  block: Type.Union([WaitNoticeBlock, FeedNoticeBlock]),
 });
 export type WaitNotice = Static<typeof WaitNotice>;
 

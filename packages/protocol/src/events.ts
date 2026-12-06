@@ -454,6 +454,17 @@ export const Body = Type.Union([
     error: Type.Optional(Type.String({ maxLength: 300 })),
   }),
   /**
+   * Audit record when agents-io types into an observed/adopted terminal pane (INVARIANTS OV-4, RF-17):
+   * records why it typed (`listen.line` or `input`), character count, pane identity, and item ids —
+   * never raw typed content.
+   */
+  T('observe.typed', {
+    reason: Type.Union([Type.Literal('listen.line'), Type.Literal('input')]),
+    chars: Type.Integer({ minimum: 0 }),
+    pane: Type.Optional(ObservePane),
+    itemIds: Type.Optional(Type.Array(Type.String({ maxLength: 128 }), { maxItems: 50 })),
+  }),
+  /**
    * Folded state for late joiners; sent before live events when the requested
    * fromSeq is no longer retained, or is ahead of the log's head. `seq` on this
    * event is the last folded seq.

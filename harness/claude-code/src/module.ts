@@ -86,6 +86,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
       return x.claudePath ? { claudePath: ctx.path(x.claudePath) } : {};
     },
   },
+  listenExit: true,
 
   resolve(entry, ctx) {
     const x = entry as Static<typeof Instance>;

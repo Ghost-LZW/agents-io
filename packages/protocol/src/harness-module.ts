@@ -207,5 +207,7 @@ export interface HarnessModule<L = unknown> {
    * `LAUNCH_MATERIAL_REV`). Absent: a session of this kind is never given any, and nothing is asked.
    */
   readonly launchMaterial?: LaunchMaterialSupport;
+  /** Whether sessions of this harness kind support the `exit` wake channel (`false` refuses `via: "exit"` with `not_yet`). */
+  readonly listenExit?: boolean;
   create(init: HarnessModuleInit<L>): HarnessAdapter;
 }

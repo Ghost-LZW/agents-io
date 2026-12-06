@@ -54,12 +54,10 @@ describe('run.start registers the waiter with the run (WN-1)', () => {
     expect(feed.notices).toEqual([expect.objectContaining({ wait: 'wt_run_r1', event: 'finished', final: true, block: expect.objectContaining({ event: 'agent.finished', status: 'completed', exitCode: 0, lastText: 'echo: fix it' }) })]);
   });
 
-  it('refused with no run at all: a session waiter (not yet), a waiter that is not a Waiter ("me" on the wire) #WN-1', async () => {
+  it('refused with no run at all: a waiter that is not a Waiter ("me" on the wire); a session waiter is accepted for host/owner #WN-1', async () => {
     const w = await world();
     const h = await w.host();
-    await expect(h.runStart({ runId: 'r2', agent: 'exec', input: [{ type: 'text', text: 'x' }], upstream: { session: 'main' } })).rejects.toMatchObject({ code: 'unsupported' });
     await expect(h.call('run.start', { runId: 'r3', agent: 'exec', input: [{ type: 'text', text: 'x' }], upstream: 'me' })).rejects.toMatchObject({ code: 'invalid_frame' });
-    expect(w.gw.hub.log.head('run:r2')).toBe(0);
     expect(w.gw.hub.log.head('run:r3')).toBe(0);
     expect(w.harness.sessions).toHaveLength(0);
     expect(w.gw.waits.dispatcher.list()).toEqual([]);

@@ -52,6 +52,7 @@ import {
   type InfoBasis,
   type InputRecord,
   type InputSource,
+  type ListenItem,
   type ScheduleDraft,
   type LiveEndpoint,
   type LiveSpeaker,
@@ -236,6 +237,7 @@ import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
+import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
@@ -350,6 +352,8 @@ export interface GatewayOptions {
   watches?: WatchRegistry;
   /** Serve the local client socket (default true). */
   listen?: boolean;
+  /** Optional overrides/hooks for `KernelListen` (limits, clock, pane echo/typing test doubles). */
+  reachListen?: Partial<Pick<KernelListenDeps, 'limits' | 'now' | 'checkPaneEcho' | 'deliverPaneLine' | 'deliverExit' | 'isSharedSession' | 'targetInfo'>>;
   /** Every host output-tool call (debugging; e2e checks what harnesses send in `_meta`). */
   onToolCall?: (e: { sessionKey: string; tool: string; meta: Record<string, unknown> | undefined; ok: boolean; error?: string; provenance?: TurnProvenance }) => void;
   /** Tee of raw harness events per session (conformance checks). */
@@ -734,6 +738,8 @@ export class Gateway {
   readonly runs: Runs;
   /** Waits (docs/design/waited-on): who is told how a session goes; a person's feed. */
   readonly waits: KernelWaits;
+  /** Wake, listen, timers, tell/ask, and echo-proved pane consent (docs/design/agent-reach §13–§14). */
+  readonly listen: KernelListen;
   /** Topics of flat conversations (decision 6), in the log's database. */
   readonly topics: TopicRegistry;
   /** Secret a host presents in `host.hello` (written 0600 next to the socket). */
@@ -1163,6 +1169,32 @@ export class Gateway {
       settings: c.waits ?? DEFAULT_WAITS,
       log: (level, msg, data) => this.log(level, msg, data),
     });
+    // Wake/listen/tell/ask/timers live next to waits in the same SQLite DB so state survives restarts.
+    const rl = o.reachListen;
+    this.listen = new KernelListen({
+      ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
+      hub: this.hub,
+      waits: this.waits,
+      knownTarget: (target) => this.knownListenTarget(target),
+      isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
+      targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
+      deliverSystemInput: (target, text, items) => this.deliverListenSystemInput(target, text, items),
+      deliverPaneLine: (target, line, items) => (rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items) : this.deliverListenPaneLine(target, line)),
+      checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
+      mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
+      ...(rl?.limits ? { limits: rl.limits } : {}),
+      ...(rl?.now ? { now: rl.now } : {}),
+      log: (level, msg, data) => this.log(level, msg, data),
+    });
+    // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
+    this.hub.onEvent((e) => {
+      const b = e.body;
+      if (b.t === 'notice' && b.code === 'session_ended') {
+        this.listen.markTargetDead(e.sessionKey);
+      } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
+        this.listen.manager.triggerDelivery(e.sessionKey);
+      }
+    });
     // Schedules live next to the log too: their next times and in-flight firings survive a restart (SC-1).
     this.schedules = new ScheduleDispatcher({
       registry: new ScheduleRegistry({ ...(log instanceof SqliteSessionLog ? { db: log.db } : {}), timeZone: c.timeZone }),
@@ -1557,6 +1589,8 @@ export class Gateway {
       gw.runs.settleAllDangling();
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
+      // Start durable timers and kick any pending wake deliveries after waits are online.
+      gw.listen.start();
       // Sends an earlier process left in flight: unknown, never resent (decision 13).
       for (const r of gw.outbox.recover()) gw.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown, not resent`);
       // PB-8: queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
@@ -1997,6 +2031,11 @@ export class Gateway {
   /** `wait.*` and `notices.*` frames on the local socket (LocalHost; feature `waits`). */
   get waitFrames(): KernelWaits {
     return this.waits;
+  }
+
+  /** `session.tell`, `session.ask`, and `listen.*` frames on the local socket (LocalHost). */
+  get listenFrames(): KernelListen {
+    return this.listen;
   }
 
   /** Host frames on the local socket (LocalHost). */
@@ -6895,6 +6934,136 @@ ${a.summary}` }],
     });
   }
 
+  /** Whether `target` names a known session (or has an active listener / consent record). */
+  private knownListenTarget(target: string): boolean {
+    if (this.listedSession(target) || this.index.get(target) !== undefined) return true;
+    if (this.listen.manager.activeListeners(target).length > 0) return true;
+    return this.listen.manager.getConsent(target).state !== 'none';
+  }
+
+  /**
+   * RF-16: true when `target` is a shared conversation (group/channel or non-owner human participants).
+   * Agent tells, asks, and automatic push delivery are refused for shared conversations.
+   */
+  private isSharedListenSession(target: string): boolean {
+    if (target.includes(':group:') || target.includes(':channel:')) return true;
+    const owners = new Set(this.ownerPrincipals());
+    const lane = this.lanes.get(target);
+    if (lane) {
+      const participants = lane.participants();
+      if (participants.some((p) => !p.isBot && (p.principal === undefined || !owners.has(p.principal)))) return true;
+    }
+    const log = this.hub.log;
+    const head = log.head(target);
+    let cursor = log.floor(target);
+    while (cursor < head) {
+      const batch = log.read(target, cursor, 500);
+      if (!batch.length) break;
+      for (const e of batch) {
+        if (e.body.t !== 'input.admitted') continue;
+        const o = e.body.input?.origin;
+        if (o?.kind === 'human' && (o.principal === null || o.principal === undefined || !owners.has(o.principal.id))) return true;
+      }
+      cursor = batch[batch.length - 1]!.seq;
+    }
+    return false;
+  }
+
+  /** Metadata about `target` for `KernelListen` (observed pane vs hosted, pane identity, harness kind). */
+  private listenTargetInfo(target: string): TargetInfo | undefined {
+    const row = this.index.get(target);
+    const observed = this.isObservedSession(target, row);
+    const bound = this.observeBound(target, row);
+    const snap = this.hub.snapshot(target);
+    const placement = this.placementOf(target, snap.harness, row);
+    const pane = bound?.observe.pane ?? placement.pane;
+    const machine = placement.machine;
+    const harnessKind = placement.harness?.kind;
+    if (!observed && !pane && !harnessKind && !this.listedSession(target)) return undefined;
+    // Derive exit-wake capability from the registered HarnessModule declaration (no vendor names in kernel).
+    const mod = harnessKind ? this.harnessRegistry.get(harnessKind) : undefined;
+    const supportsExit = mod?.listenExit !== false;
+    return {
+      observed,
+      supportsExit,
+      ...(pane ? { pane } : {}),
+      ...(machine ? { machine } : {}),
+      ...(harnessKind ? { harnessKind } : {}),
+    };
+  }
+
+  /** Deliver a batched wake as ONE queued `system` input to a hosted session (WN-3) with `inbox_wake` source and hop propagation. */
+  private async deliverListenSystemInput(target: string, text: string, items: ListenItem[]): Promise<'delivered' | 'deferred' | 'dead'> {
+    if (this.index.get(target)?.endedAt !== undefined) return 'dead';
+    if (target.startsWith('run:') && !this.lanes.has(target)) return 'dead';
+    let lane: Lane;
+    try {
+      lane = this.lanes.get(target) ?? (await this.laneAfterClose(target));
+    } catch {
+      return 'deferred';
+    }
+    const maxHop = items.reduce((m, i) => Math.max(m, i.hop ?? 0), 0);
+    const input: InputRecord = {
+      inputId: `in_${randomUUID()}`,
+      origin: {
+        kind: 'system',
+        principal: { id: 'system:listen', labels: ['system'] },
+        evidence: 'device_only',
+        via: 'listen',
+        adapter: 'listen',
+      },
+      content: [{ type: 'text', text }],
+      replyRoute: this.homeRoute(target) ?? localRoute(target),
+      source: { kind: 'inbox_wake', hop: maxHop + 1 },
+      channelContext: { channel: 'listen' },
+    };
+    const r = await lane.command({ type: 'input', sessionKey: target, input, mode: 'queue' });
+    if (r.ok) return 'delivered';
+    if (r.reason === 'not_found' || r.reason === 'session_ended' || r.reason === 'observe_gone') return 'dead';
+    return 'deferred';
+  }
+
+  /**
+   * Deliver ONE framed single line (≤ 200 chars) to an echo-consented observed pane through the
+   * checked OV-4 pane input path (never raw keystrokes, never queued behind a running turn:
+   * if busy/blocked, returns `'deferred'` so items stay queued until the pane is idle).
+   */
+  private async deliverListenPaneLine(target: string, line: string): Promise<'delivered' | 'deferred' | 'dead'> {
+    if (this.index.get(target)?.endedAt !== undefined) return 'dead';
+    const snap = this.hub.snapshot(target);
+    // OV-4 / RF-17: never queue a pane wake line behind an active turn or queued inputs; retry once idle.
+    if (this.lanes.get(target)?.currentTurn() || snap.turn || snap.queued.length > 0) return 'deferred';
+    const r = await this.command(
+      { type: 'input', sessionKey: target, mode: 'queue', input: { content: [{ type: 'text', text: line }] } },
+      this.localOrigin(target),
+    );
+    if (!r.ok) {
+      if (r.code === 'not_found' || r.code === 'session_ended' || r.code === 'observe_gone') return 'dead';
+      return 'deferred';
+    }
+    const disp = (r.value as { disposition?: string } | undefined)?.disposition;
+    if (disp === 'queued') return 'deferred';
+    return 'delivered';
+  }
+
+  /** Read-only screen echo check for `listen.consent verify` via executor query op `pane.screen.check` (OV-4, RF-17). */
+  private async checkListenPaneEcho(target: string, code: string): Promise<boolean> {
+    const info = this.listenTargetInfo(target);
+    if (!info?.pane || !info.machine) return false;
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return false;
+    try {
+      const v = (await provider.query(info.machine, 'pane.screen.check', {
+        server: info.pane.server,
+        pane: info.pane.id,
+        token: code,
+      })) as { matched?: unknown };
+      return v?.matched === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The owner's own chat with the deployment (the latest routed turn of `ownerSessionKey`), without a reply target. */
   private ownerRoute(): ReplyRoute | null {
     const key = this.o.config.policy.ownerSessionKey;
@@ -8914,6 +9083,7 @@ ${a.summary}` }],
     if (this.consoleFile && this.console) removeTokenFile(this.consoleFile, this.console.url);
     this.watches.stop();
     this.waits.stop();
+    this.listen.stop();
     // A live channel apply in progress finishes (it sees `stopped` and launches nothing more)
     // before the channels are aborted, so none starts after the snapshot below.
     await within(this.applying, 5000);
@@ -8957,9 +9127,11 @@ ${a.summary}` }],
     await within(Promise.all(this.channels.map((c) => c.running)), 3000);
     for (const ch of this.channels) await within(ch.close?.().catch(() => undefined), 3000);
     await within(this.watches.idle(), 3000);
+    await within(this.listen.idle(), 3000);
     await within(this.mcp?.close(), 2000);
     await within(new Promise(() => {}), 50);
     this.watches.registry.close();
+    this.listen.close();
     this.waits.close();
     this.hostQueue.close();
     // Anything still sending keeps its in-flight mark; the next start settles it as unknown.

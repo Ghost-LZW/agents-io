@@ -1,0 +1,424 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { FakeHarness } from '@agents-io/testkit';
+import { FEATURES, Gateway, LocalClient, resolveConfig } from '@agents-io/kernel';
+import { cli } from './cli-helpers.js';
+import { builtinHarnesses, builtinModules } from '../src/bundle.js';
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+function tmpDir(): string {
+  const d = mkdtempSync(join(tmpdir(), 'aio-wake-daemon-'));
+  dirs.push(d);
+  return d;
+}
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+async function runCli(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const r = await cli(argv);
+  return { code: r.code, out: r.out, err: r.err };
+}
+
+async function startWorld(opts: {
+  dir?: string;
+  reachListen?: Parameters<typeof Gateway.start>[0]['reachListen'];
+  harness?: FakeHarness;
+} = {}) {
+  const dir = opts.dir ?? tmpDir();
+  const harness =
+    opts.harness ??
+    new FakeHarness(async (t) => {
+      const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+      t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
+    });
+  const socketPath = join(dir, 'aio.sock');
+  const config = resolveConfig(
+    {
+      dataDir: dir,
+      socketPath,
+      harness: { use: 'claude-code' },
+      agents: {
+        main: { harness: 'claude-code', mode: 'interactive' },
+        exec: { harness: 'claude-code', mode: 'task' },
+      },
+      policy: { owners: ['local:me'] },
+      local: { principal: 'me', session: 'main' },
+    },
+    { env: {}, baseDir: dir, cwd: dir, harnessRegistry: builtinHarnesses, moduleRegistry: builtinModules },
+  );
+  const gw = await Gateway.start({
+    config,
+    harness,
+    harnessRegistry: builtinHarnesses,
+    moduleRegistry: builtinModules,
+    ...(opts.reachListen ? { reachListen: opts.reachListen } : {}),
+    logger: () => {},
+  });
+  cleanups.push(() => gw.stop());
+  const connect = async () => {
+    const c = await LocalClient.connect(socketPath);
+    cleanups.push(() => c.close());
+    return c;
+  };
+  return { dir, socketPath, gw, harness, connect };
+}
+
+describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)', () => {
+  it('advertises reach.tell, reach.listen, reach.listen.line and delivers tell/ask honestly (delivered, queued, unknown_recipient, no_waiter) #RF-16', async () => {
+    expect(FEATURES).toContain('reach.tell');
+    expect(FEATURES).toContain('reach.listen');
+    expect(FEATURES).toContain('reach.listen.line');
+
+    const w = await startWorld();
+    const c = await w.connect();
+    const feats = await c.features();
+    expect(feats).toEqual(expect.arrayContaining(['reach.tell', 'reach.listen', 'reach.listen.line']));
+
+    // Seed a known target session `s:worker`.
+    await c.input('s:worker', 'hello');
+
+    // Unknown recipient -> honest `unknown_recipient` (CLI exits 65).
+    const unk = await c.tell({ target: 's:nobody', line: 'ping' });
+    expect(unk).toMatchObject({ delivery: 'unknown_recipient' });
+    const cliUnk = await runCli(['tell', '--socket', w.socketPath, 's:nobody', 'ping', '--json']);
+    expect(cliUnk.code).toBe(65);
+    expect(JSON.parse(cliUnk.out)).toMatchObject({ delivery: 'unknown_recipient' });
+
+    // `session.tell` is a notice (`expect: none`), never needs a waiter -> queued when no listener.
+    const queued = await c.tell({ target: 's:worker', line: 'build green', from: 's:coord' });
+    expect(queued).toMatchObject({ delivery: 'queued', queued: 1 });
+
+    // `session.ask` without waiter and without active listener on `from` -> refused `no_waiter` (CLI exits 65).
+    await expect(c.ask({ target: 's:worker', line: 'need approval?' })).rejects.toMatchObject({ code: 'no_waiter' });
+    const cliNoWaiter = await runCli(['ask', '--socket', w.socketPath, 's:worker', 'need approval?']);
+    expect(cliNoWaiter.code).toBe(65);
+
+    // `session.ask` WITH waiter -> accepted and queued alongside the notice!
+    const asked = await c.ask({ target: 's:worker', line: 'please review PR', from: 's:coord', waiter: { person: 'me', route: 'none' } });
+    expect(asked).toMatchObject({ delivery: 'queued' });
+    expect(asked.requestId).toMatch(/^ask_/);
+    expect(asked.waitId).toBeTruthy();
+
+    // Pull via `aio listen --once --json` claims both items in one batch.
+    const pulled = await runCli(['listen', '--socket', w.socketPath, '--once', '--target', 's:worker', '--json']);
+    expect(pulled.code).toBe(0);
+    const batch = JSON.parse(pulled.out) as { items: { kind: string; expect: string; summary: string }[]; remaining: number };
+    expect(batch.items.map((i) => [i.kind, i.expect, i.summary])).toEqual([
+      ['tell', 'none', 'build green'],
+      ['ask', 'reply', 'please review PR'],
+    ]);
+    expect(batch.remaining).toBe(0);
+
+    // Pull with `--timeout 150ms` when empty -> exits 124 (timeout).
+    const to = await runCli(['listen', '--socket', w.socketPath, '--once', '--timeout', '150ms', '--target', 's:worker', '--json']);
+    expect(to.code).toBe(124);
+    expect(JSON.parse(to.out)).toMatchObject({ timedOut: true, items: [] });
+  });
+
+  it('delivers batched wake via hosted input channel (inbox_wake source + hop), supports pull-based exit channel, and refuses real codex exit #RF-16', async () => {
+    const dir = tmpDir();
+    const harness = new FakeHarness(async (t) => {
+      const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+      t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
+    });
+    const socketPath = join(dir, 'aio.sock');
+    const config = resolveConfig(
+      {
+        dataDir: dir,
+        socketPath,
+        harnesses: {
+          cc: { use: 'claude-code' },
+          cx: { use: 'codex' },
+        },
+        agents: {
+          main: { harness: 'cc', mode: 'interactive' },
+          cxagent: { harness: 'cx', mode: 'interactive' },
+        },
+        policy: { owners: ['local:me'] },
+        local: { principal: 'me', session: 'main' },
+      },
+      { env: {}, baseDir: dir, cwd: dir, harnessRegistry: builtinHarnesses, moduleRegistry: builtinModules },
+    );
+    const gw = await Gateway.start({
+      config,
+      harness,
+      harnessRegistry: builtinHarnesses,
+      moduleRegistry: builtinModules,
+      logger: () => {},
+    });
+    cleanups.push(() => gw.stop());
+    const c = await LocalClient.connect(socketPath);
+    cleanups.push(() => c.close());
+
+    await c.input('s:hosted', 'init');
+    // Create a real Codex-backed session (no targetInfo mock!): real HarnessModule.listenExit === false refuses `exit` with `not_yet`.
+    const createdCx = await c.createSession({ agent: 'cxagent', opId: 'op_cx_1' });
+    await expect(c.listenAdd({ target: createdCx.sessionKey, channel: { via: 'exit' } })).rejects.toMatchObject({ code: 'not_yet' });
+
+    // Attach hosted `input` listener on `s:hosted`.
+    const listener = await c.listenAdd({ target: 's:hosted', channel: { via: 'input' }, kinds: ['tell', 'timer'] });
+    expect(listener).toMatchObject({ target: 's:hosted', channel: { via: 'input' }, state: 'active' });
+
+    // Tell `s:hosted` -> delivered immediately as a queued `system` input with `inbox_wake` provenance & hop!
+    const res = await c.tell({ target: 's:hosted', line: 'tests passed', body: 'all 42 green', from: 's:ci', hop: 2 });
+    expect(res).toMatchObject({ delivery: 'delivered', listenerId: listener.id, channel: 'input' });
+
+    const admitted = gw.hub.log.read('s:hosted', 0).filter((e) => e.body.t === 'input.admitted');
+    const lastInput = admitted.at(-1)!.body as {
+      t: 'input.admitted';
+      input: { origin: { kind: string }; source?: { kind: string; hop?: number }; content: { type: string; text?: string }[] };
+    };
+    expect(lastInput.input.origin.kind).toBe('system');
+    expect(lastInput.input.source).toMatchObject({ kind: 'inbox_wake', hop: 3 });
+    expect(lastInput.input.content[0]?.text).toContain('[NOTICE (tell, expect=none)] from=s:ci: tests passed');
+    expect(lastInput.input.content[0]?.text).toContain('| all 42 green');
+
+    // Attach `exit` listener on `s:hosted` (real Claude Code module -> listenExit: true): pull-based, does NOT swallow items!
+    await c.listenStop({ listenerId: listener.id });
+    const exitListener = await c.listenAdd({ target: 's:hosted', channel: { via: 'exit' }, kinds: ['tell'] });
+    expect(exitListener.channel.via).toBe('exit');
+    const waiting = c.listenNext({ target: 's:hosted', waitMs: 5000, once: true });
+    const exitRes = await c.tell({ target: 's:hosted', line: 'wake via exit', from: 's:ci' });
+    expect(exitRes).toMatchObject({ delivery: 'delivered', channel: 'exit' });
+    const claimed = await waiting;
+    expect(claimed.items.map((i) => i.summary)).toEqual(['wake via exit']);
+  });
+
+  it('refuses shared_session tells, asks, and auto-wake listeners (including past 100 log events & unmapped humans) #RF-16', async () => {
+    const w = await startWorld();
+    const c = await w.connect();
+    await c.input('chat:group:team', 'hello');
+    await expect(c.tell({ target: 'chat:group:team', line: 'hi' })).rejects.toMatchObject({ code: 'shared_session' });
+    await expect(c.ask({ target: 'chat:group:team', line: 'q?', waiter: { person: 'me', route: 'none' } })).rejects.toMatchObject({ code: 'shared_session' });
+    await expect(c.listenAdd({ target: 'chat:group:team', channel: { via: 'input' } })).rejects.toMatchObject({ code: 'shared_session' });
+    await expect(c.listenAdd({ target: 'chat:group:team', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'shared_session' });
+    await expect(c.listenAdd({ target: 'chat:group:team', channel: { via: 'exit' } })).rejects.toMatchObject({ code: 'shared_session' });
+
+    // Session with > 100 prior events followed by an unmapped external human (principal: null) -> still detected as shared_session!
+    for (let i = 0; i < 110; i++) {
+      w.gw.hub.append('s:late-shared', {
+        ts: Date.now(),
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        visibility: 'operators',
+        body: { t: 'notice', code: 'other', message: `filler ${i}` },
+      });
+    }
+    w.gw.hub.append('s:late-shared', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: {
+        t: 'input.admitted',
+        input: {
+          inputId: 'in_stranger',
+          origin: { kind: 'human', principal: null, evidence: 'none', via: 'chat', adapter: 'chat' },
+          content: [{ type: 'text', text: 'hello from stranger' }],
+        },
+        mode: 'queue',
+      },
+    });
+    await expect(c.tell({ target: 's:late-shared', line: 'should refuse' })).rejects.toMatchObject({ code: 'shared_session' });
+  });
+
+  it('supports --for session listeners, deduplicates session.ask retries, and marks listeners dead on session_ended #RF-16', async () => {
+    const w = await startWorld();
+    const c = await w.connect();
+    await c.input('s:parent', 'start');
+    await c.input('s:child', 'work');
+
+    const listener = await c.listenAdd({
+      target: 's:parent',
+      channel: { via: 'queue' },
+      kinds: ['session'],
+      children: ['s:child'],
+    });
+    expect(listener.waitIds).toHaveLength(1);
+
+    // Emit a failed turn on s:child -> s:parent receives a `session` listen item!
+    w.gw.hub.append('s:child', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      turnId: 't_fail',
+      body: { t: 'turn.completed', turnId: 't_fail', status: 'failed', error: { code: 'err', message: 'compile error' } },
+    });
+    w.gw.waits.dispatcher.pumpChild('s:child');
+
+    const next = await c.listenNext({ target: 's:parent', once: true });
+    expect(next.items).toHaveLength(1);
+    expect(next.items[0]).toMatchObject({ kind: 'session', child: 's:child', event: 'failed' });
+
+    // `session.ask` clientId retry must NOT leak a second wait!
+    const beforeWaits = w.gw.waits.dispatcher.list().length;
+    const ask1 = await c.ask({ target: 's:child', line: 'status?', from: 's:parent', clientId: 'dup-ask-1', waiter: { person: 'me', route: 'none' } });
+    const ask2 = await c.ask({ target: 's:child', line: 'status?', from: 's:parent', clientId: 'dup-ask-1', waiter: { person: 'me', route: 'none' } });
+    expect(ask1.itemId).toBe(ask2.itemId);
+    expect(w.gw.waits.dispatcher.list().length).toBe(beforeWaits + 1);
+
+    // When `s:parent` ends (`session_ended`), its active listener is marked `dead` and its backing wait is stopped!
+    w.gw.hub.append('s:parent', {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      body: { t: 'notice', code: 'session_ended', message: 'closed' },
+    });
+    const endedListener = w.gw.listen.manager.getListener(listener.id);
+    expect(endedListener?.state).toBe('dead');
+    const wait = w.gw.waits.dispatcher.registry.get(listener.waitIds![0]!);
+    expect(wait?.state).toBe('stopped');
+  });
+
+  it('persists durable follow-up timers across daemon restart #RF-16', async () => {
+    const dir = tmpDir();
+    let clock = 500_000;
+    const w1 = await startWorld({ dir, reachListen: { now: () => clock } });
+    const c1 = await w1.connect();
+    await c1.input('s:later', 'init');
+    const timer = await c1.listenTimerAdd({ target: 's:later', delayMs: 60_000, note: 'follow up on deploy' });
+    expect(timer).toMatchObject({ target: 's:later', state: 'armed', fireAt: 560_000 });
+    c1.close();
+    await w1.gw.stop();
+
+    // Restart daemon after fireAt -> timer fires automatically and queues item for `s:later`.
+    clock = 600_000;
+    const w2 = await startWorld({ dir, reachListen: { now: () => clock } });
+    const c2 = await w2.connect();
+    const pulled = await c2.listenNext({ target: 's:later', once: true });
+    expect(pulled.items).toHaveLength(1);
+    expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: timer.id, summary: 'follow up on deploy' });
+  });
+
+  it('enforces echo-proved consent bound to pane identity, does not burn linePerHour on deferral, retries on idle, logs observe.typed, writes wait-free owner feed row, and revokes immediately #RF-17 #WN-9', async () => {
+    const dir = tmpDir();
+    const screenContents = new Map<string, string>();
+    const typedLines: { target: string; line: string }[] = [];
+    let paneBusy = false;
+    let currentPaneId = 'p1';
+    let echoChecks = 0;
+
+    const makeWorld = () =>
+      startWorld({
+        dir,
+        reachListen: {
+          targetInfo: (target) =>
+            target === 'observe:p1'
+              ? { observed: true, pane: { mux: 'herdr', server: 'default', id: currentPaneId }, machine: 'local', harnessKind: 'claude-code' }
+              : { observed: false, harnessKind: 'claude-code' },
+          checkPaneEcho: async (target, code) => {
+            echoChecks++;
+            return (screenContents.get(target) ?? '').includes(code);
+          },
+          deliverPaneLine: async (target, line) => {
+            if (paneBusy) return 'deferred';
+            typedLines.push({ target, line });
+            return 'delivered';
+          },
+        },
+      });
+
+    const w = await makeWorld();
+    const c = await w.connect();
+    // Seed session log so `observe:p1` is a known target.
+    w.gw.hub.append('observe:p1', {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      body: { t: 'notice', code: 'other', message: 'adopted pane' },
+    });
+
+    // Without consent: BOTH `line` AND `input` on observed pane are refused `consent_required`!
+    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'input' } })).rejects.toMatchObject({ code: 'consent_required' });
+
+    // Verifying with no pending challenge must NOT call checkPaneEcho!
+    await expect(c.listenConsent({ target: 'observe:p1', op: 'verify', code: 'aio-consent-aaaaaaaaaaaa' })).rejects.toMatchObject({ code: 'consent_invalid' });
+    expect(echoChecks).toBe(0);
+
+    // Tells still queue cleanly while unconsented so `aio listen --once --json` can pull them.
+    const q = await c.tell({ target: 'observe:p1', line: 'queued before consent', from: 's:coord' });
+    expect(q).toMatchObject({ delivery: 'queued' });
+    const pulled = await c.listenNext({ target: 'observe:p1', once: true });
+    expect(pulled.items.map((i) => i.summary)).toEqual(['queued before consent']);
+
+    // Request echo challenge.
+    const req = await c.listenConsent({ target: 'observe:p1', op: 'request' });
+    expect(req.state).toBe('pending');
+    expect(req.code).toMatch(/^aio-consent-/);
+
+    // Verify before code appears on pane screen -> refused `consent_not_echoed`.
+    await expect(c.listenConsent({ target: 'observe:p1', op: 'verify', code: req.code! })).rejects.toMatchObject({ code: 'consent_not_echoed' });
+    expect(echoChecks).toBe(1);
+
+    // Echo code inside pane -> verify succeeds (`evidence: 'echo'`) and writes a wait-free owner feed row (WN-9).
+    screenContents.set('observe:p1', `$ echo ${req.code}\n${req.code}\n`);
+    const granted = await c.listenConsent({ target: 'observe:p1', op: 'verify', code: req.code! });
+    expect(granted).toMatchObject({ state: 'granted', evidence: 'echo' });
+
+    const feed = await c.noticesRead();
+    expect(feed.notices.some((n) => n.wait === null && n.source === 'notice' && n.block.event === 'notice' && n.block.code === 'listen.consent.granted')).toBe(true);
+
+    // Now `line` listener attaches and types a framed <=200-char line (no body) and records `observe.typed`.
+    const lineListener = await c.listenAdd({ target: 'observe:p1', channel: { via: 'line' }, kinds: ['tell'] });
+    const t1 = await c.tell({ target: 'observe:p1', line: 'ci passed', body: 'SECRET_BODY_MUST_NOT_BE_TYPED', from: 's:ci' });
+    expect(t1).toMatchObject({ delivery: 'delivered', channel: 'line', listenerId: lineListener.id });
+    expect(typedLines).toHaveLength(1);
+    expect(typedLines[0]!.line.length).toBeLessThanOrEqual(200);
+    expect(typedLines[0]!.line).toContain('ci passed');
+    expect(typedLines[0]!.line).not.toContain('SECRET_BODY_MUST_NOT_BE_TYPED');
+
+    const typedEvents = w.gw.hub.log.read('observe:p1', 0).filter((e) => e.body.t === 'observe.typed');
+    expect(typedEvents).toHaveLength(1);
+    expect(typedEvents[0]!.body).toMatchObject({ t: 'observe.typed', reason: 'listen.line', chars: typedLines[0]!.line.length, pane: { mux: 'herdr', server: 'default', id: 'p1' } });
+
+    // OV-4 busy deferral: when pane is busy, nothing is typed, linePerHour is NOT burned, and going idle retries delivery!
+    paneBusy = true;
+    const t2 = await c.tell({ target: 'observe:p1', line: 'while busy', from: 's:ci' });
+    expect(t2).toMatchObject({ delivery: 'queued', queued: 1 });
+    expect(typedLines).toHaveLength(1);
+    paneBusy = false;
+    // Session emits `session.state idle` -> deferred item auto-delivers!
+    w.gw.hub.append('observe:p1', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'participants',
+      body: { t: 'session.state', state: 'idle' },
+    });
+    await w.gw.listen.idle();
+    expect(typedLines).toHaveLength(2);
+    expect(typedLines[1]!.line).toContain('while busy');
+
+    // Pane identity change invalidates consent (never types into a moved/different pane!).
+    currentPaneId = 'p2-moved';
+    const tMoved = await c.tell({ target: 'observe:p1', line: 'pane moved', from: 's:ci' });
+    expect(tMoved).toMatchObject({ delivery: 'queued' });
+    expect(typedLines).toHaveLength(2);
+    currentPaneId = 'p1';
+
+    // Immediate revocation stops pane typing and prevents re-attaching `line`.
+    const revoked = await c.listenConsent({ target: 'observe:p1', op: 'revoke' });
+    expect(revoked.state).toBe('revoked');
+    const t3 = await c.tell({ target: 'observe:p1', line: 'after revoke', from: 's:ci' });
+    expect(t3).toMatchObject({ delivery: 'queued' });
+    expect(typedLines).toHaveLength(2);
+    await expect(c.listenAdd({ target: 'observe:p1', channel: { via: 'line' } })).rejects.toMatchObject({ code: 'consent_required' });
+  });
+});

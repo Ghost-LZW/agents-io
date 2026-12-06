@@ -278,7 +278,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close', 'origin', 'pane.tab', 'past.info']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -1329,7 +1329,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 
   it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
     const t = await up();
-    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close', 'origin', 'pane.tab', 'past.info']);
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info']);
     const ask = async (qid: string) => {
       t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
       return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;
