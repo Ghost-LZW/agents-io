@@ -33,6 +33,16 @@ import {
   type SessionDiffFileAnswer,
   type SessionDiffFileQuery,
   type RequestsListAnswer,
+  type SessionGitStatusAnswer,
+  type SessionGitStatusQuery,
+  type SessionGitDiffAnswer,
+  type SessionGitDiffQuery,
+  type SessionFsListAnswer,
+  type SessionFsListQuery,
+  type SessionFsReadAnswer,
+  type SessionFsReadQuery,
+  type SessionFsFindAnswer,
+  type SessionFsFindQuery,
   type SessionAdoptAnswer,
   type SessionAdoptArgs,
   type SessionHistoryAnswer,
@@ -479,6 +489,41 @@ export class LocalClient {
     const r = (await this.request({ type: 'requests.list', ...(opts.sessionKey !== undefined ? { sessionKey: opts.sessionKey } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as RequestsListAnswer;
+  }
+
+  /** Live working-tree git status (`session.git.status`, feature `session.git`, SI-10). */
+  async sessionGitStatus(q: SessionGitStatusQuery): Promise<SessionGitStatusAnswer> {
+    const r = (await this.request({ type: 'session.git.status', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionGitStatusAnswer;
+  }
+
+  /** Live uncommitted git diff for one file (`session.git.diff`, feature `session.git`, SI-10). */
+  async sessionGitDiff(q: SessionGitDiffQuery): Promise<SessionGitDiffAnswer> {
+    const r = (await this.request({ type: 'session.git.diff', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionGitDiffAnswer;
+  }
+
+  /** Read-only single-directory listing (`session.fs.list`, feature `session.fs`, SI-10). */
+  async sessionFsList(q: SessionFsListQuery): Promise<SessionFsListAnswer> {
+    const r = (await this.request({ type: 'session.fs.list', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionFsListAnswer;
+  }
+
+  /** Bounded text file read (`session.fs.read`, feature `session.fs`, SI-10). */
+  async sessionFsRead(q: SessionFsReadQuery): Promise<SessionFsReadAnswer> {
+    const r = (await this.request({ type: 'session.fs.read', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionFsReadAnswer;
+  }
+
+  /** Bounded read-only file search (`session.fs.find`, feature `session.fs`, SI-10). */
+  async sessionFsFind(q: SessionFsFindQuery): Promise<SessionFsFindAnswer> {
+    const r = (await this.request({ type: 'session.fs.find', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as SessionFsFindAnswer;
   }
 
   /**

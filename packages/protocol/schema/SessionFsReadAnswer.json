@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionFsReadAnswer",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "path",
+        "kind",
+        "size",
+        "mtimeMs",
+        "startLine",
+        "endLine",
+        "content",
+        "truncated"
+      ],
+      "properties": {
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "kind": {
+          "const": "text",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mtimeMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startLine": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "endLine": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "content": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "nextStartLine": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "secret": {
+          "const": true,
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "path",
+        "kind",
+        "size",
+        "mtimeMs"
+      ],
+      "properties": {
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "kind": {
+          "const": "binary",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mtimeMs": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "path",
+        "kind",
+        "size",
+        "mtimeMs",
+        "maxBytes"
+      ],
+      "properties": {
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "kind": {
+          "const": "oversized",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mtimeMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxBytes": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "path",
+        "kind",
+        "size",
+        "mtimeMs",
+        "secret"
+      ],
+      "properties": {
+        "path": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "kind": {
+          "const": "secret",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mtimeMs": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "secret": {
+          "const": true,
+          "type": "boolean"
+        }
+      }
+    }
+  ]
+}

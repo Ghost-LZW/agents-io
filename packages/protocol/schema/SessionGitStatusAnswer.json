@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SessionGitStatusAnswer",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "isGit",
+        "reason"
+      ],
+      "properties": {
+        "isGit": {
+          "const": false,
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "const": "not_a_git_repo",
+              "type": "string"
+            },
+            {
+              "const": "git_unavailable",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "isGit",
+        "entries",
+        "total",
+        "truncated"
+      ],
+      "properties": {
+        "isGit": {
+          "const": true,
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "ahead": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "behind": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "index",
+              "worktree",
+              "status",
+              "changed"
+            ],
+            "properties": {
+              "path": {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "fromPath": {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              "index": {
+                "maxLength": 4,
+                "type": "string"
+              },
+              "worktree": {
+                "maxLength": 4,
+                "type": "string"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "const": "added",
+                    "type": "string"
+                  },
+                  {
+                    "const": "modified",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deleted",
+                    "type": "string"
+                  },
+                  {
+                    "const": "renamed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "copied",
+                    "type": "string"
+                  },
+                  {
+                    "const": "untracked",
+                    "type": "string"
+                  },
+                  {
+                    "const": "conflicted",
+                    "type": "string"
+                  }
+                ]
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "secret": {
+                "const": true,
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "total": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "type": "string"
+        }
+      }
+    }
+  ]
+}

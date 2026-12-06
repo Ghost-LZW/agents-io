@@ -1358,6 +1358,19 @@ Any session can subscribe to wakes (`listen.add` / `listen.list` / `listen.stop`
 - **Module API**: `KernelContext.sessions.itemDiff(q, origin)`, `KernelContext.sessions.diffFile(q, origin)`.
 - **CLI**: `aio diff <sessionKey> --item <itemId> [--path <p>] [--cursor <c>] [--max-lines <n>] [--max-bytes <n>] [--json]` and `aio diff <sessionKey> <path> [--turn <turnId>] […] [--json]` (exit codes 0, 2 usage, 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 forbidden).
 
+### 4.39 On-demand working tree git status/diff and read-only workspace browse (features `session.git`, `session.fs`; INVARIANTS SI-10)
+
+`docs/design/session-files-content/` §2, §3, §5. Live disk reads on the session's machine (executor feature `workspace`, ops `workspace.git.status`, `workspace.git.diff`, `workspace.fs.list`, `workspace.fs.read`, `workspace.fs.find`), strictly read-only.
+
+- **`session.git.status`**: `{ sessionKey, limit?, cursor? }` → `{ isGit: false, reason }` outside git checkouts, or `{ isGit: true, branch?, head?, ahead?, behind?, entries: [{ path, fromPath?, index, worktree, status, changed, secret? }], total, truncated, nextCursor? }` (default 200 / max 1000 entries).
+- **`session.git.diff`**: `{ sessionKey, path, scope?: 'head' | 'staged' | 'unstaged', cursor?, maxLines?, maxBytes? }` → uncommitted diff of one file against `HEAD` (or staged/unstaged) with `--no-ext-diff --no-textconv --no-color -M`, handling renames, deletions, untracked files, unborn `HEAD`, binary files (`binary: true`, never bytes), oversized untracked files (`oversized: true`, never bytes), and non-git checkouts (`isGit: false`).
+- **`session.fs.list`**: `{ sessionKey, path?, includeIgnored?, limit?, cursor? }` → lists one directory inside session `cwd` + declared `extraDirs` (`name`, `path`, `kind`, `size?`, `mtimeMs?`, `ignored`, `changed`, `secret?`, `symlinkTargetOutside?`; default 200 / max 500 entries). Never follows escaping symlinks.
+- **`session.fs.read`**: `{ sessionKey, path, startLine?, maxLines?, maxBytes? }` → bounded text range read (default 200 / max 1000 lines; default 64 KiB / max 256 KiB; `truncated` + `nextStartLine`). Binary, oversized (>4 MiB), and blocked secret files return `{ kind: 'binary' | 'oversized' | 'secret', size, mtimeMs }` only — never bytes.
+- **`session.fs.find`**: `{ sessionKey, query?, glob?, path?, maxDepth?, includeIgnored?, limit?, cursor? }` → bounded search by substring/glob (default depth 8 / max 16, max 20,000 visited, default 100 / max 500 entries, never follows symlinks, respects `.gitignore` by default).
+- **Scope, secrets & auth**: strictly confined to session `cwd` + declared `extraDirs` (`..` and escaping symlinks refused `outside_scope`); executor also checks `cwdRoots`. Local owners at `full` tier may read secret-shaped files (`secret: true`); non-owner holders and remote executors return `secret` metadata / `redacted: "secret"` with zero bytes; `card` tier and backend keys receive `forbidden`. Remote answers are strictly sanitized on the host.
+- **Module API**: `KernelContext.sessions.{gitStatus,gitDiff,fsList,fsRead,fsFind}` (ID-10 `moduleOriginRefusal` enforced).
+- **CLI**: `aio git status|diff … [--json]`, `aio fs ls|read|find … [--json]`, and `aio diff <key> --git <path> | --git-status` (exit codes 0, 2 usage, 65 `not_found`/`outside_scope`/`not_a_file`/`not_a_directory`, 69 older daemon, 75 away, 77 forbidden).
+
 ### 4.37 Durable dispatch records & harness-spawned subagents (feature `dispatches`; INVARIANTS EX-9)
 
 Every dispatch through agents-io — a task run (`run.start`), a session created for another (`session.create` with `dispatchedBy` or from an `agent` origin), or a `request` dispatch (`session.ask`) — writes a durable `DispatchRecord` in the daemon's shared SQLite database (`dispatches` table), recording who dispatched whom, who waits on it, and how it ended. Harness-spawned subagents (`agy` subagents & workflow workers, `claude-code` Task/Agent subagent transcripts, `codex` subagent rollouts — never user-forked standalone sessions) are children of their parent session — never standalone observed agents, never auto-adopted, and never taking a binding — and are queryable through the same `dispatched.list` frame.
@@ -1432,7 +1445,9 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
 | `aio rename <sessionKey> (<title…> \| --clear) [--op-id <id>] [--json]` | `session.rename` (§4.32); exits 65 refused, 69 older daemon, 77 not allowed |
 | `aio info (<sessionKey> \| --native <machine> <kind> <nativeId>) [--json]` | `session.info` (§4.33); exits 65 refused, 69 older daemon, 75 machine away, 77 not allowed |
 | `aio files <sessionKey> [--turn <turnId>] [--json]` | `session.files` (§4.36, §4.37); exits 65 `not_found`, 69 older daemon, 77 not allowed |
-| `aio diff <sessionKey> (--item <itemId> \| <path> [--turn <turnId>]) […] [--json]` | `session.item.diff` / `session.diff.file` (§4.37); exits 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 not allowed |
+| `aio diff <sessionKey> (--item <itemId> \| <path> [--turn <turnId>] \| --git <path> \| --git-status) […] [--json]` | `session.item.diff` / `session.diff.file` / `session.git.*` (§4.37, §4.38); exits 65 `not_found`/`outside_scope`, 69 older daemon, 75 away, 77 not allowed |
+| `aio git (status <sessionKey> \| diff <sessionKey> <path>) […] [--json]` | `session.git.status` / `session.git.diff` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
+| `aio fs (ls <sessionKey> [<path>] \| read <sessionKey> <path> \| find <sessionKey>) […] [--json]` | `session.fs.list` / `session.fs.read` / `session.fs.find` (§4.38); exits 65 refused, 69 older daemon, 75 away, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |

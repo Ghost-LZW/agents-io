@@ -977,7 +977,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', workspace: 'workspace' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1001,7 +1001,7 @@ export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.
  * §2.3): `models.list`, and `place.check` with `namedModel` (and `bid`). `past` (§4.5 step 2):
  * `past.list`. `pane.close` (§5.7): `pane.tabs` `{}` answers `{ tabs: ExecPaneTab[] }`, read only.
  */
-export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff } as const;
+export const EXEC_QUERY_OPS = { 'place.check': EXEC_FEATURES.query, 'models.list': EXEC_FEATURES.models, 'past.list': EXEC_FEATURES.past, 'past.info.get': EXEC_FEATURES.pastInfo, 'pane.tabs': EXEC_FEATURES.paneClose, 'pane.screen.check': EXEC_FEATURES.listenLine, 'session.item.diff': EXEC_FEATURES.itemDiff, 'session.diff.file': EXEC_FEATURES.itemDiff, 'workspace.git.status': EXEC_FEATURES.workspace, 'workspace.git.diff': EXEC_FEATURES.workspace, 'workspace.fs.list': EXEC_FEATURES.workspace, 'workspace.fs.read': EXEC_FEATURES.workspace, 'workspace.fs.find': EXEC_FEATURES.workspace } as const;
 export type ExecQueryOp = keyof typeof EXEC_QUERY_OPS;
 
 /**

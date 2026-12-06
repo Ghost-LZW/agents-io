@@ -1382,6 +1382,259 @@
       }
     },
     {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.git.status",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 1000,
+          "type": "integer"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "path"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.git.diff",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "const": "head",
+              "type": "string"
+            },
+            {
+              "const": "staged",
+              "type": "string"
+            },
+            {
+              "const": "unstaged",
+              "type": "string"
+            }
+          ]
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxLines": {
+          "minimum": 1,
+          "maximum": 2000,
+          "type": "integer"
+        },
+        "maxBytes": {
+          "minimum": 1024,
+          "maximum": 524288,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.fs.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "includeIgnored": {
+          "type": "boolean"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "path"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.fs.read",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "startLine": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maxLines": {
+          "minimum": 1,
+          "maximum": 1000,
+          "type": "integer"
+        },
+        "maxBytes": {
+          "minimum": 1024,
+          "maximum": 262144,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.fs.find",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "query": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "glob": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "path": {
+          "minLength": 1,
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "maxDepth": {
+          "minimum": 1,
+          "maximum": 16,
+          "type": "integer"
+        },
+        "includeIgnored": {
+          "type": "boolean"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        },
+        "cursor": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
       "type": "object",
       "required": [
         "v",

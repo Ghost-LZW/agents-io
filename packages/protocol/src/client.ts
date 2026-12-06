@@ -1,6 +1,14 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { Attention } from './attention.js';
 import { SessionDiffFileAnswer, SessionItemDiffAnswer, WORKSPACE_LIMITS } from './workspace-files.js';
+import {
+  GitDiffScope,
+  SessionFsFindAnswer,
+  SessionFsListAnswer,
+  SessionFsReadAnswer,
+  SessionGitDiffAnswer,
+  SessionGitStatusAnswer,
+} from './workspace-fs.js';
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
@@ -504,6 +512,94 @@ export const ClientFrame = Type.Union([
    * Value: `RequestsListAnswer`.
    */
   Type.Object({ v: V, type: Type.Literal('requests.list'), id: Type.String(), sessionKey: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+  /**
+   * Read live working-tree git status inside session `cwd` (feature `session.git`, docs/HOSTS.md
+   * §4.39; INVARIANTS SI-10). Non-git directories return `{ isGit: false }`. Value: `SessionGitStatusAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.git.status'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxGitStatusLimit })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read the live uncommitted git diff of one file against HEAD (or staged/unstaged) inside
+   * session `cwd` (feature `session.git`, docs/HOSTS.md §4.38; INVARIANTS SI-10). Value: `SessionGitDiffAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.git.diff'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
+      scope: Type.Optional(GitDiffScope),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxDiffLines })),
+      maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxDiffBytes })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * List one directory in the session's working directory or declared extra directories
+   * (feature `session.fs`, docs/HOSTS.md §4.38; INVARIANTS SI-10). Read-only. Value: `SessionFsListAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.fs.list'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
+      includeIgnored: Type.Optional(Type.Boolean()),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxListLimit })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Read one text file in bounded line ranges inside session scope (feature `session.fs`,
+   * docs/HOSTS.md §4.38; INVARIANTS SI-10). Binary/oversized/blocked secret files return metadata
+   * only, never bytes. Value: `SessionFsReadAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.fs.read'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      path: Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars }),
+      startLine: Type.Optional(Type.Integer({ minimum: 1 })),
+      maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxReadLines })),
+      maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: WORKSPACE_LIMITS.maxReadBytes })),
+    },
+    { additionalProperties: false },
+  ),
+  /**
+   * Find files by name/glob inside session scope (feature `session.fs`, docs/HOSTS.md §4.38;
+   * INVARIANTS SI-10). Read-only, bounded depth and entries, never follows symlinks. Value: `SessionFsFindAnswer`.
+   */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('session.fs.find'),
+      id: Type.String(),
+      sessionKey: Type.String({ minLength: 1 }),
+      query: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxQueryChars })),
+      glob: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxQueryChars })),
+      path: Type.Optional(Type.String({ minLength: 1, maxLength: WORKSPACE_LIMITS.maxPathChars })),
+      maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxFindDepth })),
+      includeIgnored: Type.Optional(Type.Boolean()),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: WORKSPACE_LIMITS.maxFindLimit })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  ),
   /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
    * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
@@ -1525,6 +1621,6 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export { SessionDiffFileAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
