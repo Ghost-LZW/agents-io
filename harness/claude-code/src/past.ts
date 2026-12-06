@@ -25,7 +25,7 @@ const YIELD_EVERY = 64;
 /** How long, and how many, pages' continuations are remembered. */
 const CONTINUE_MS = 60_000;
 const CONTINUE_MAX = 16;
-const SESSION_FILE = /^([A-Za-z0-9][A-Za-z0-9-]{0,127})\.jsonl$/;
+const SESSION_FILE = /^([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.jsonl$/;
 const PASTED = /<\/?pasted_content\b[^>]*>/g;
 
 /** How the listing reads a file's bytes (tests count them). */

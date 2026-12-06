@@ -77,6 +77,8 @@ export interface KernelListenDeps {
     waitId?: string;
     waiter?: Waiter;
   }): void;
+  /** Feature `dispatches` (EX-9): called when a session no longer has any active `answer` listener. */
+  onAnswerListenerGone?(sessionKey: string): void;
   limits?: Partial<ListenLimits>;
   now?: () => number;
   log: LogFn;
@@ -224,12 +226,16 @@ export class KernelListen {
 
     let waitId: string | undefined;
     if (f.waiter) {
-      const wr = await this.d.waits.add(origin, {
-        child: { sessionKey: f.target },
-        waiter: f.waiter,
-        events: ['needs_you', 'turn', 'finished'],
-        until: 'turn',
-      });
+      const wr = await this.d.waits.add(
+        origin,
+        {
+          child: { sessionKey: f.target },
+          waiter: f.waiter,
+          events: ['needs_you', 'turn', 'finished'],
+          until: 'turn',
+        },
+        { internal: true },
+      );
       if (!wr.ok) return wr;
       waitId = (wr.value as Wait).id;
     }
@@ -542,6 +548,9 @@ export class KernelListen {
 
   private handleListenerEnded(listener: Listener): void {
     if (listener.waitIds?.length) this.stopWaitIds(listener.waitIds);
+    if (listener.kinds.includes('answer') && this.manager.activeListeners(listener.target, 'answer').length === 0) {
+      this.d.onAnswerListenerGone?.(listener.target);
+    }
   }
 
   private stopWaitIds(waitIds: readonly string[]): void {

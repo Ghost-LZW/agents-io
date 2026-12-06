@@ -387,10 +387,12 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
           payload: {
             id: forkChildId,
             cwd: CWD,
+            source: 'cli',
             timestamp: new Date((T + 6) * 1000).toISOString(),
             forked_from_id: parentId,
           },
         },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'User forked this session' } },
         { type: 'event_msg', payload: { type: 'task_complete' } },
       ],
       T + 12,
@@ -415,7 +417,8 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
     );
 
     expect(codexRolloutMeta(spawnRollout)).toMatchObject({ id: spawnChildId, subagent: true, parentId, role: 'explorer' });
-    expect(codexRolloutMeta(forkRollout)).toMatchObject({ id: forkChildId, subagent: true, parentId });
+    // User-initiated `codex fork` (source: "cli" + forked_from_id, no subagent marker) stays a standalone session!
+    expect(codexRolloutMeta(forkRollout)?.subagent).toBeUndefined();
     expect(codexRolloutMeta(threadSrcRollout)).toMatchObject({ id: threadSourceChildId, subagent: true, parentId, role: 'worker' });
 
     const procs: FakeProc[] = [
@@ -443,7 +446,7 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
     const list = await observer.scan();
 
     expect(observer.discovery.findTranscript(spawnChildId, 'codex')).toBeUndefined();
-    expect(observer.discovery.findTranscript(forkChildId, 'codex')).toBeUndefined();
+    expect(observer.discovery.findTranscript(forkChildId, 'codex')).toBe(forkRollout);
     expect(observer.discovery.findTranscript(threadSourceChildId, 'codex')).toBeUndefined();
     expect(observer.discovery.findTranscript(parentId, 'codex')).toBe(parentRollout);
 
@@ -455,15 +458,14 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
     expect(parent.children).toEqual([
       { id: threadSourceChildId, kind: 'subagent', parent: parentId, state: 'running', role: 'worker', startedAt: (T + 7) * 1000 },
       { id: spawnChildId, kind: 'subagent', parent: parentId, state: 'running', role: 'explorer', startedAt: (T + 5) * 1000 },
-      { id: forkChildId, kind: 'subagent', parent: parentId, state: 'completed', startedAt: (T + 6) * 1000 },
     ]);
     const wire = observer.entries();
     expect(errors(ExecObserved, wire[0])).toEqual([]);
     expect(JSON.stringify(wire)).not.toContain('CODEX SECRET CHILD PROMPT');
 
-    // codexPastSessions: omits subagent & forked rollouts by default; includes them with parent + sessionKind on includeChildren: true.
+    // codexPastSessions: omits subagent rollouts by default, keeps user-forked standalone sessions, and includes subagents on includeChildren: true.
     const pastDefault = await codexPastSessions(codexHome, { cwd: CWD, limit: 20 });
-    expect(pastDefault.sessions.map((s) => s.nativeId)).toEqual([parentId]);
+    expect(pastDefault.sessions.map((s) => s.nativeId)).toEqual([forkChildId, parentId]);
 
     const pastWithChildren = await codexPastSessions(codexHome, { cwd: CWD, limit: 20, includeChildren: true });
     expect(pastWithChildren.sessions.map((s) => s.nativeId)).toEqual([threadSourceChildId, spawnChildId, forkChildId, parentId]);
@@ -472,16 +474,50 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
       parent: parentId,
       sessionKind: 'subagent',
     });
-    expect(pastWithChildren.sessions.find((s) => s.nativeId === forkChildId)).toMatchObject({
-      kind: 'codex',
-      parent: parentId,
-      sessionKind: 'subagent',
-    });
+    expect(pastWithChildren.sessions.find((s) => s.nativeId === forkChildId)?.sessionKind).toBeUndefined();
     expect(pastWithChildren.sessions.find((s) => s.nativeId === threadSourceChildId)).toMatchObject({
       kind: 'codex',
       parent: parentId,
       sessionKind: 'subagent',
     });
     expect(pastWithChildren.sessions.find((s) => s.nativeId === parentId)?.sessionKind).toBeUndefined();
+  });
+
+  it('detects agy and codex subagents even when line 0 exceeds 64 KiB, and checks exact subagents parent dir #EX-9', () => {
+    const dir = workDir();
+    const bigPad = 'x'.repeat(70 * 1024);
+
+    // 1. Oversized (>64 KiB) agy SYSTEM_MESSAGE line 0
+    const agyBig = writeJsonl(join(dir, 'agy-big.jsonl'), [
+      {
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-06T12:00:00Z',
+        content: `[Message] timestamp=2026-12-06T12:00:00Z sender=parent-big-1 content=${bigPad}`,
+      },
+    ]);
+    expect(agyTranscriptMeta(agyBig)).toMatchObject({ subagent: true, parentId: 'parent-big-1' });
+
+    // 2. Oversized (>64 KiB) codex session_meta line 0
+    const codexBig = writeJsonl(join(dir, 'codex-big.jsonl'), [
+      {
+        type: 'session_meta',
+        payload: {
+          id: 'child-big-codex',
+          cwd: '/tmp/work',
+          source: { subagent: { thread_spawn: { parent_thread_id: 'parent-big-codex', agent_role: 'reviewer' } } },
+          base_instructions: bigPad,
+        },
+      },
+    ]);
+    expect(codexRolloutMeta(codexBig)).toMatchObject({
+      id: 'child-big-codex',
+      subagent: true,
+      parentId: 'parent-big-codex',
+      role: 'reviewer',
+    });
+
+    // 3. isClaudeSubagentPath checks immediate parent dir (`subagents`), not arbitrary ancestor dirs
+    expect(isClaudeSubagentPath('/tmp/subagents/claude-home/projects/demo/parent-uuid.jsonl', 'parent-uuid')).toBe(false);
+    expect(isClaudeSubagentPath('/tmp/claude-home/projects/demo/parent-uuid/subagents/agent-aprompt_suggestion-1.jsonl')).toBe(true);
   });
 });

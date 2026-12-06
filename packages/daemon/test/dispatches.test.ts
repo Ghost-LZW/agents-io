@@ -779,12 +779,52 @@ describe('durable dispatch records (EX-9)', () => {
     w.gw.waits.dispatcher.pumpChild(worker.sessionKey);
 
     const all = await c.dispatched({ by: asker.sessionKey });
+    const first = all.dispatches.find((d) => d.target.label === 'check build output');
     const settled = all.dispatches.find((d) => d.target.label === 'confirm tests');
+    // First ask's stopped wait must NOT have been hijacked by asked2!
+    expect(first).toMatchObject({
+      kind: 'request',
+      state: 'orphaned',
+      orphaned: true,
+      waiter: null,
+    });
     expect(settled).toMatchObject({
       kind: 'request',
       state: 'completed',
       orphaned: false,
       outcome: { status: 'completed' },
     });
+
+    // 4. Listener-only ask (no explicit waitId) orphans when the asking session stops its answer listener
+    const listener = await c.listenAdd({ target: asker.sessionKey, kinds: ['answer'], channel: { via: 'queue' } });
+    await c.ask({
+      target: worker.sessionKey,
+      line: 'listener-only question',
+      from: asker.sessionKey,
+    });
+    expect((await c.dispatched({ by: asker.sessionKey, active: true })).dispatches.find((d) => d.target.label === 'listener-only question')).toMatchObject({
+      kind: 'request',
+      state: 'active',
+      orphaned: false,
+      waiter: { session: asker.sessionKey },
+    });
+    await c.listenStop({ listenerId: listener.id });
+    expect((await c.dispatched({ by: asker.sessionKey, orphaned: true })).dispatches.find((d) => d.target.label === 'listener-only question')).toMatchObject({
+      kind: 'request',
+      state: 'orphaned',
+      orphaned: true,
+      waiter: null,
+    });
+
+    // 5. Non-owner cannot spoof dispatchedBy for a session they do not hold
+    const strangerOrigin: Origin = {
+      kind: 'human',
+      adapter: 'chat',
+      via: 'stranger',
+      principal: { id: 'p_stranger', labels: [] },
+    };
+    const spoofed = await w.gw.createSession({ agent: 'coder', opId: 'op_spoof_1', dispatchedBy: asker.sessionKey }, strangerOrigin);
+    expect(spoofed.ok).toBe(false);
+    if (!spoofed.ok) expect(spoofed.code).toBe('forbidden');
   });
 });

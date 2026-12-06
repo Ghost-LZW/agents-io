@@ -979,7 +979,7 @@ export class HostService implements HostFrames {
  * `.model` / `.effort`. `session.running` (SI-7; docs/HOSTS.md §4.29): `Placement.running` and `PastSession.running` say
  * whether a harness process holds the session now, left out where that cannot be told. `session.rename` (SI-2;
  * docs/HOSTS.md §4.30): the client frame `session.rename`, `SessionInfo.title` / `.titleSource`, `session.titled` in the
- * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `dispatches` (EX-9; docs/HOSTS.md §4.35):
+ * log, `KernelContext.sessions.rename`, `aio rename`, and `/rename`. `dispatches` (EX-9; docs/HOSTS.md §4.37):
  * durable dispatch records (`dispatched.list`, `RunStart.dispatchedBy`, `SessionCreateArgs.dispatchedBy`,
  * `KernelContext.dispatches.list`, `aio dispatched`) recording who dispatched whom, who waits, and the outcome. These are the
  * kernel's own; `host.hello` adds the features of the modules that run (`ModuleManifest.features`) after them.

@@ -1059,9 +1059,6 @@
             "type": "string"
           }
         },
-        "dispatchedBy": {
-          "type": "string"
-        },
         "includeChildren": {
           "type": "boolean"
         }

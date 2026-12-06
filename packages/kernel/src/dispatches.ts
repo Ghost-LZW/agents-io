@@ -15,7 +15,7 @@ import {
 } from '@agents-io/protocol';
 
 /*
- * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9):
+ * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.37, INVARIANTS EX-9):
  * who dispatched whom, who waits on it, and how it ended. Lives in the daemon's shared SQLite
  * database alongside `DaemonRecords` and `WaitRegistry`, so records survive restarts.
  */
@@ -101,11 +101,18 @@ export class DispatchStore {
   private readonly q: Record<
     | 'insert'
     | 'get'
-    | 'settle'
-    | 'markWaitGone'
-    | 'attachWait'
+    | 'settleById'
+    | 'settleByTarget'
+    | 'settleWaitRequest'
+    | 'settleDanglingRuns'
+    | 'markWaitStopped'
+    | 'markWaitDeleted'
+    | 'resumeWait'
+    | 'findActiveForTarget'
+    | 'attachWaitById'
     | 'settleTargetOnEnd'
     | 'findActiveForEnded'
+    | 'findListenerRequests'
     | 'markOrphanedById'
     | 'findActiveRequests',
     StatementSync
@@ -145,20 +152,49 @@ export class DispatchStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
       ),
       get: this.db.prepare('SELECT * FROM dispatches WHERE id = ?'),
-      settle: this.db.prepare(
+      settleById: this.db.prepare(
         `UPDATE dispatches
          SET state = ?, outcome_json = ?, ended_at = ?
-         WHERE (id = ? OR target_session = ?) AND state IN ('active', 'orphaned')`,
+         WHERE id = ? AND state IN ('active', 'orphaned')`,
       ),
-      markWaitGone: this.db.prepare(
+      settleByTarget: this.db.prepare(
+        `UPDATE dispatches
+         SET state = ?, outcome_json = ?, ended_at = ?
+         WHERE target_session = ? AND state IN ('active', 'orphaned')`,
+      ),
+      settleWaitRequest: this.db.prepare(
+        `UPDATE dispatches
+         SET state = ?, outcome_json = ?, ended_at = ?
+         WHERE kind = 'request' AND wait_id = ? AND state IN ('active', 'orphaned')`,
+      ),
+      settleDanglingRuns: this.db.prepare(
+        `UPDATE dispatches
+         SET state = 'failed', outcome_json = ?, ended_at = ?
+         WHERE kind = 'run' AND state IN ('active', 'orphaned')`,
+      ),
+      markWaitStopped: this.db.prepare(
+        `UPDATE dispatches
+         SET state = 'orphaned'
+         WHERE wait_id = ? AND state = 'active'`,
+      ),
+      markWaitDeleted: this.db.prepare(
         `UPDATE dispatches
          SET wait_id = NULL, waiter_json = NULL, state = 'orphaned'
          WHERE wait_id = ? AND state IN ('active', 'orphaned')`,
       ),
-      attachWait: this.db.prepare(
+      resumeWait: this.db.prepare(
+        `UPDATE dispatches
+         SET waiter_json = ?, state = 'active'
+         WHERE wait_id = ? AND state IN ('active', 'orphaned')`,
+      ),
+      findActiveForTarget: this.db.prepare(
+        `SELECT * FROM dispatches
+         WHERE target_session = ? AND kind IN ('run', 'session') AND state IN ('active', 'orphaned')`,
+      ),
+      attachWaitById: this.db.prepare(
         `UPDATE dispatches
          SET wait_id = ?, waiter_json = ?, state = 'active'
-         WHERE target_session = ? AND state IN ('active', 'orphaned') AND waiter_json IS NULL`,
+         WHERE id = ? AND state IN ('active', 'orphaned')`,
       ),
       settleTargetOnEnd: this.db.prepare(
         `UPDATE dispatches
@@ -169,6 +205,11 @@ export class DispatchStore {
         `SELECT id, by_session, wait_id, waiter_json, state
          FROM dispatches
          WHERE state IN ('active', 'orphaned') AND (by_session = ? OR waiter_json LIKE '%"session"%')`,
+      ),
+      findListenerRequests: this.db.prepare(
+        `SELECT id, waiter_json
+         FROM dispatches
+         WHERE kind = 'request' AND wait_id IS NULL AND state IN ('active', 'orphaned') AND waiter_json LIKE '%"session"%'`,
       ),
       markOrphanedById: this.db.prepare(
         `UPDATE dispatches
@@ -239,9 +280,9 @@ export class DispatchStore {
     return row ? toRecord(row, isWaitAlive, isSessionEnded) : undefined;
   }
 
-  /** Settle active/orphaned dispatches matching an id or target session key. */
-  settle(
-    targetSessionOrId: string,
+  /** Settle one active/orphaned dispatch by id. */
+  settleById(
+    id: string,
     state: SettledDispatchState,
     outcome: DispatchOutcome,
     endedAt: number = this.now(),
@@ -251,20 +292,103 @@ export class DispatchStore {
       ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
     };
-    const r = this.q.settle.run(state, JSON.stringify(cleanOutcome), endedAt, targetSessionOrId, targetSessionOrId) as { changes?: number };
+    const r = this.q.settleById.run(state, JSON.stringify(cleanOutcome), endedAt, id) as { changes?: number };
     return Number(r.changes ?? 0);
   }
 
-  /** Clear wait_id and mark waiter gone on active dispatches referencing `waitId`. */
-  markWaitGone(waitId: string): number {
-    const r = this.q.markWaitGone.run(waitId) as { changes?: number };
+  /** Settle active/orphaned dispatches targeting `targetSession`. */
+  settleByTarget(
+    targetSession: string,
+    state: SettledDispatchState,
+    outcome: DispatchOutcome,
+    endedAt: number = this.now(),
+  ): number {
+    const cleanOutcome: DispatchOutcome = {
+      status: outcome.status,
+      ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    };
+    const r = this.q.settleByTarget.run(state, JSON.stringify(cleanOutcome), endedAt, targetSession) as { changes?: number };
     return Number(r.changes ?? 0);
   }
 
-  /** Attach an active wait to an active/orphaned dispatch that currently has no waiter. */
-  attachWait(targetSession: string, waitId: string, waiter: DispatchWaiter): number {
-    const r = this.q.attachWait.run(waitId, JSON.stringify(waiter), targetSession) as { changes?: number };
+  /** Settle active/orphaned `request` dispatches bound to a finished wait (`state === "done"`). */
+  settleWaitRequest(
+    waitId: string,
+    state: SettledDispatchState,
+    outcome: DispatchOutcome,
+    endedAt: number = this.now(),
+  ): number {
+    const cleanOutcome: DispatchOutcome = {
+      status: outcome.status,
+      ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    };
+    const r = this.q.settleWaitRequest.run(state, JSON.stringify(cleanOutcome), endedAt, waitId) as { changes?: number };
     return Number(r.changes ?? 0);
+  }
+
+  /** Startup recovery: settle any pre-turn.started dangling `kind = 'run'` dispatches left by a crashed daemon. */
+  settleDanglingRuns(endedAt: number = this.now()): number {
+    const outcome: DispatchOutcome = { status: 'ambiguous', error: 'host_restarted' };
+    const r = this.q.settleDanglingRuns.run(JSON.stringify(outcome), endedAt) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /** Mark active dispatches referencing a stopped wait as orphaned while keeping `wait_id` for targeted `wait.resume`. */
+  markWaitStopped(waitId: string): number {
+    const r = this.q.markWaitStopped.run(waitId) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /** Clear `wait_id` and mark waiter gone on active dispatches whose wait was deleted (`drop`). */
+  markWaitDeleted(waitId: string): number {
+    const r = this.q.markWaitDeleted.run(waitId) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /** Reactivate only the dispatches previously linked to `waitId` when that wait is resumed. */
+  resumeWait(waitId: string, waiter: DispatchWaiter): number {
+    const r = this.q.resumeWait.run(JSON.stringify(waiter), waitId) as { changes?: number };
+    return Number(r.changes ?? 0);
+  }
+
+  /**
+   * Attach an explicit `wait.add` to orphaned `run`/`session` dispatches targeting `targetSession`
+   * (checking effective orphan status, including dynamically-orphaned rows, and never hijacking
+   * `request` dispatches).
+   */
+  attachWaitToOrphaned(
+    targetSession: string,
+    waitId: string,
+    waiter: DispatchWaiter,
+    isWaitAlive?: (waitId: string) => boolean,
+    isSessionEnded?: (sessionKey: string) => boolean,
+  ): number {
+    const rows = this.q.findActiveForTarget.all(targetSession) as unknown as DispatchRow[];
+    let count = 0;
+    const encoded = JSON.stringify(waiter);
+    for (const row of rows) {
+      if (toRecord(row, isWaitAlive, isSessionEnded).orphaned) {
+        const r = this.q.attachWaitById.run(waitId, encoded, row.id) as { changes?: number };
+        count += Number(r.changes ?? 0);
+      }
+    }
+    return count;
+  }
+
+  /** Mark listener-only `request` dispatches orphaned when the asking session has no remaining `answer` listeners. */
+  markAnswerListenerGone(sessionKey: string): number {
+    const rows = this.q.findListenerRequests.all() as Array<{ id: string; waiter_json: string | null }>;
+    let count = 0;
+    for (const row of rows) {
+      const w = parseWaiter(row.waiter_json);
+      if (w !== null && 'session' in w && w.session === sessionKey) {
+        const r = this.q.markOrphanedById.run(row.id) as { changes?: number };
+        count += Number(r.changes ?? 0);
+      }
+    }
+    return count;
   }
 
   /** Settle active `request` dispatches whose linked `until: "turn"` wait finished (`state === "done"`). */
@@ -273,24 +397,17 @@ export class DispatchStore {
     let count = 0;
     for (const row of rows) {
       if (row.wait_id !== null && isWaitDone(row.wait_id)) {
-        count += this.settle(row.id, 'completed', { status: 'completed' }, endedAt);
+        count += this.settleById(row.id, 'completed', { status: 'completed' }, endedAt);
       }
     }
     return count;
   }
 
-  /**
-   * Handle a session ending:
-   * 1. Settle any still-active dispatch targeting `sessionKey` as `completed`.
-   * 2. For active dispatches whose dispatcher or session waiter is `sessionKey`, mark them
-   *    orphaned (`waiter = null`) when no live waiter remains.
-   */
-  markSessionEnded(
+  /** Propagate orphan state to active dispatches whose dispatcher or `{ session }` waiter is `sessionKey`. */
+  orphanForEndedSession(
     sessionKey: string,
-    endedAt: number = this.now(),
     isWaitAlive?: (waitId: string) => boolean,
   ): void {
-    this.q.settleTargetOnEnd.run(JSON.stringify({ status: 'completed' } satisfies DispatchOutcome), endedAt, sessionKey);
     const rows = this.q.findActiveForEnded.all(sessionKey) as Array<{
       id: string;
       by_session: string | null;
@@ -310,6 +427,21 @@ export class DispatchStore {
         }
       }
     }
+  }
+
+  /**
+   * Handle a session ending:
+   * 1. Settle any still-active dispatch targeting `sessionKey` as `completed`.
+   * 2. For active dispatches whose dispatcher or session waiter is `sessionKey`, mark them
+   *    orphaned (`waiter = null`) when no live waiter remains.
+   */
+  markSessionEnded(
+    sessionKey: string,
+    endedAt: number = this.now(),
+    isWaitAlive?: (waitId: string) => boolean,
+  ): void {
+    this.q.settleTargetOnEnd.run(JSON.stringify({ status: 'completed' } satisfies DispatchOutcome), endedAt, sessionKey);
+    this.orphanForEndedSession(sessionKey, isWaitAlive);
   }
 
   /**

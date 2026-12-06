@@ -163,7 +163,7 @@ function typedText(v: Record<string, unknown>): string | undefined {
 }
 
 /** A `session_meta` line's `source` or `thread_source` is a subagent's (in a line cut by the read: as far as it goes). */
-const SUBAGENT_SOURCE = /"source"\s*:\s*\{[^}]*"subagent"\s*:/;
+const SUBAGENT_SOURCE = /"source"\s*:\s*(?:"subagent"|\{[^}]*"sub[Aa]gent"\s*:)/;
 const THREAD_SOURCE_SUBAGENT = /"thread_source"\s*:\s*"subagent"/;
 
 /** What a listed rollout says, from its start only (and the index's name). Undefined: not a session to list (a subagent/forked thread when `!includeChildren`, or not a rollout). `start`: its first bytes, already read. */
@@ -192,10 +192,11 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
       if (i === 0) {
         // A first line longer than the read: its leading fields are enough.
         if (fieldIn(l, 'type') !== 'session_meta') return undefined;
+        const explicitParent = fieldIn(l, 'parent_thread_id') ?? fieldIn(l, 'parentThreadId');
         const forkedFrom = fieldIn(l, 'forked_from_id');
-        if (SUBAGENT_SOURCE.test(l) || THREAD_SOURCE_SUBAGENT.test(l) || (forkedFrom !== undefined && forkedFrom.length > 0)) {
+        if (SUBAGENT_SOURCE.test(l) || THREAD_SOURCE_SUBAGENT.test(l) || (explicitParent !== undefined && explicitParent.length > 0)) {
           isSubagent = true;
-          parent = fieldIn(l, 'parent_thread_id') ?? forkedFrom;
+          parent = explicitParent ?? (forkedFrom && forkedFrom.length > 0 ? forkedFrom : undefined);
           if (!includeChildren) return undefined;
         }
         cwd = fieldIn(l, 'cwd');
@@ -219,19 +220,29 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
     if (!meta) {
       if (v.type !== 'session_meta' || !v.payload || typeof v.payload !== 'object') return undefined;
       meta = v.payload as Record<string, unknown>;
-      // A subagent or forked thread belongs to the session that spawned it.
+      // A subagent thread belongs to the session that spawned it; user-initiated forks (`forked_from_id` alone) remain standalone.
       const source = meta.source as Record<string, unknown> | string | undefined;
-      const hasSourceSub = source !== undefined && source !== null && typeof source === 'object' && 'subagent' in source;
+      const hasSourceSub =
+        source === 'subagent' ||
+        (source !== undefined && source !== null && typeof source === 'object' && ('subagent' in source || 'subAgent' in source));
+      const subObj =
+        source !== undefined && source !== null && typeof source === 'object'
+          ? (((source as Record<string, unknown>).subagent ?? (source as Record<string, unknown>).subAgent) as Record<string, unknown> | undefined)
+          : undefined;
+      const threadSpawn =
+        subObj && typeof subObj === 'object'
+          ? ((subObj.thread_spawn ?? subObj.threadSpawn) as Record<string, unknown> | undefined)
+          : undefined;
+      const explicitParent =
+        (typeof threadSpawn?.parent_thread_id === 'string' ? threadSpawn.parent_thread_id : undefined) ??
+        (typeof threadSpawn?.parentThreadId === 'string' ? threadSpawn.parentThreadId : undefined) ??
+        (typeof subObj?.parent_thread_id === 'string' ? subObj.parent_thread_id : undefined) ??
+        (typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id : undefined) ??
+        (typeof meta.parentThreadId === 'string' ? meta.parentThreadId : undefined);
       const forkedFrom = typeof meta.forked_from_id === 'string' && meta.forked_from_id.length > 0 ? meta.forked_from_id : undefined;
-      if (hasSourceSub || meta.thread_source === 'subagent' || forkedFrom !== undefined) {
+      if (hasSourceSub || meta.thread_source === 'subagent' || (explicitParent !== undefined && explicitParent.length > 0)) {
         isSubagent = true;
-        const subObj = hasSourceSub ? ((source as Record<string, unknown>).subagent as Record<string, unknown> | undefined) : undefined;
-        const threadSpawn = subObj && typeof subObj === 'object' ? (subObj.thread_spawn as Record<string, unknown> | undefined) : undefined;
-        const rawParent =
-          (typeof threadSpawn?.parent_thread_id === 'string' ? threadSpawn.parent_thread_id : undefined) ??
-          (typeof subObj?.parent_thread_id === 'string' ? subObj.parent_thread_id : undefined) ??
-          (typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id : undefined) ??
-          forkedFrom;
+        const rawParent = explicitParent ?? forkedFrom;
         if (rawParent) parent = rawParent;
         if (!includeChildren) return undefined;
       }

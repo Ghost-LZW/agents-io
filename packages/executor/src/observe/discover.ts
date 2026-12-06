@@ -626,7 +626,7 @@ export class Discovery {
       const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
       let openPath: string | undefined;
       if (kind === 'claude-code') {
-        const subInfo = this.detectClaudeSubagent(reg?.sessionId, pane?.session, found?.dir);
+        const subInfo = this.detectClaudeSubagent(reg?.sessionId, pane?.session, hint, found?.dir);
         if (subInfo) {
           p.notOurs = 'subagent';
           if (subInfo.parentId) {
@@ -922,7 +922,18 @@ export class Discovery {
         for (const childId of ids) {
           if (!SESSION_ID.test(childId) || agyParents.has(childId)) continue;
           const logs = join(brain, childId, '.system_generated', 'logs');
-          const f = realFile(join(logs, 'transcript.jsonl')) ?? realFile(join(logs, 'transcript_full.jsonl'));
+          let logNames: string[] = [];
+          try {
+            logNames = readdirSync(logs);
+          } catch {
+            continue;
+          }
+          const pick = logNames.includes('transcript.jsonl')
+            ? join(logs, 'transcript.jsonl')
+            : logNames.includes('transcript_full.jsonl')
+              ? join(logs, 'transcript_full.jsonl')
+              : undefined;
+          const f = pick ? realFile(pick) : undefined;
           if (!f) continue;
           let st;
           try {
@@ -1109,10 +1120,11 @@ export class Discovery {
     return id;
   }
 
-  /** Detect whether a Claude process's registry/herdr session refers to a subagent transcript. */
+  /** Detect whether a Claude process's registry/herdr/argv session refers to a subagent transcript. */
   private detectClaudeSubagent(
     regId: string | undefined,
     session: { kind: 'id' | 'path'; value: string; agent?: string } | undefined,
+    argvId?: string,
     regDir?: string,
   ): { id: string; parentId?: string; role?: string; startedAt?: number } | undefined {
     const checkPath = (p: string, fallbackId?: string) => {
@@ -1167,6 +1179,23 @@ export class Discovery {
           const sub = checkPath(f, session.value);
           if (sub) return sub;
         }
+      }
+    }
+    if (argvId) {
+      if (argvId.startsWith('agent-')) {
+        const f = this.findClaudeTranscriptRaw(argvId, regDir);
+        const h = f ? safeClaudeHeader(f) : undefined;
+        return {
+          id: argvId,
+          ...(h?.parentId ? { parentId: h.parentId } : {}),
+          ...(h?.role ? { role: h.role } : {}),
+          ...(h?.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+        };
+      }
+      const f = this.findClaudeTranscriptRaw(argvId, regDir);
+      if (f) {
+        const sub = checkPath(f, argvId);
+        if (sub) return sub;
       }
     }
     return undefined;
@@ -1550,11 +1579,11 @@ function realFile(p: string): string | undefined {
   }
 }
 
-/** Whether a Claude transcript path or id belongs to a subagent (`/subagents/` or `agent-*.jsonl`). */
+/** Whether a Claude transcript path or id belongs to a subagent (`<parentId>/subagents/*.jsonl` or `agent-*.jsonl`). */
 export function isClaudeSubagentPath(path: string, id?: string): boolean {
   if (id !== undefined && id.startsWith('agent-')) return true;
   if (basename(path).startsWith('agent-')) return true;
-  return path.includes(`${sep}subagents${sep}`) || path.includes('/subagents/');
+  return basename(dirname(path)) === 'subagents';
 }
 
 /** Extract parent session id from `<project>/<parentId>/subagents/agent-*.jsonl`. */
@@ -1612,6 +1641,20 @@ export interface AgyTranscriptMeta {
   state?: ExecObservedChild['state'];
 }
 
+function jsonStringField(raw: string, key: string): string | undefined {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const m = re.exec(raw);
+  if (!m) return undefined;
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return m[1];
+  }
+}
+
+const CODEX_SUBAGENT_SOURCE = /"source"\s*:\s*(?:"subagent"|\{\s*"sub[Aa]gent"\s*:)/;
+const CODEX_THREAD_SOURCE_SUBAGENT = /"thread_source"\s*:\s*"subagent"/;
+
 /**
  * Inspect an `agy` transcript's line 0 (and tail for state): detects subagents / workflow workers
  * spawned from another session via `SYSTEM_MESSAGE` carrying `[Message] ... sender=<parentId>` or
@@ -1619,11 +1662,13 @@ export interface AgyTranscriptMeta {
  */
 export function agyTranscriptMeta(path: string, mtimeMs?: number, now = Date.now()): AgyTranscriptMeta | undefined {
   let text: string;
+  let truncated = false;
   try {
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.allocUnsafe(HEADER_BYTES);
       const n = readSync(fd, buf, 0, HEADER_BYTES, 0);
+      truncated = n === HEADER_BYTES;
       text = buf.subarray(0, n).toString('utf8');
     } finally {
       closeSync(fd);
@@ -1633,52 +1678,93 @@ export function agyTranscriptMeta(path: string, mtimeMs?: number, now = Date.now
   }
   const firstLine = text.split('\n').find((l) => l.trim().length > 0);
   if (!firstLine) return undefined;
-  let v: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(firstLine) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    v = parsed as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
   let subagent = false;
   let parentId: string | undefined;
   let role: string | undefined;
-  const pickId = (x: unknown) => (typeof x === 'string' && SUBAGENT_ID.test(x) ? x : undefined);
-  const explicitParent = pickId(v.parentConversationId) ?? pickId(v.parent_conversation_id) ?? pickId(v.parentId) ?? pickId(v.parent_id);
-  if (explicitParent) {
-    subagent = true;
-    parentId = explicitParent;
-  }
-  if (v.isSubagent === true || v.is_subagent === true || v.source === 'SUBAGENT') {
-    subagent = true;
-  }
-  if (v.type === 'SYSTEM_MESSAGE' && typeof v.content === 'string') {
-    const m = AGY_SENDER.exec(v.content);
-    if (m) {
-      subagent = true;
-      parentId ??= m[1];
-    }
-  }
-  for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
-    const r = v[k];
-    if (typeof r === 'string' && r.trim()) {
-      role = r.trim().slice(0, 128);
-      break;
-    }
-  }
   let startedAt: number | undefined;
-  const rawTs = typeof v.created_at === 'string' ? v.created_at : typeof v.timestamp === 'string' ? v.timestamp : undefined;
-  if (rawTs !== undefined) {
-    const ms = Date.parse(rawTs);
-    if (Number.isFinite(ms)) startedAt = ms;
+  const pickId = (x: unknown) => (typeof x === 'string' && SUBAGENT_ID.test(x) ? x : undefined);
+
+  let parsedOk = false;
+  let v: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(firstLine) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      v = parsed as Record<string, unknown>;
+      parsedOk = true;
+    }
+  } catch {
+    // Line 0 may exceed HEADER_BYTES (e.g. a subagent invoked with a large prompt/diff): fall back to prefix scan.
+  }
+
+  if (parsedOk && v) {
+    const explicitParent = pickId(v.parentConversationId) ?? pickId(v.parent_conversation_id) ?? pickId(v.parentId) ?? pickId(v.parent_id);
+    if (explicitParent) {
+      subagent = true;
+      parentId = explicitParent;
+    }
+    if (v.isSubagent === true || v.is_subagent === true || v.source === 'SUBAGENT') {
+      subagent = true;
+    }
+    if (v.type === 'SYSTEM_MESSAGE' && typeof v.content === 'string') {
+      const m = AGY_SENDER.exec(v.content);
+      if (m) {
+        subagent = true;
+        parentId ??= m[1];
+      }
+    }
+    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+      const r = v[k];
+      if (typeof r === 'string' && r.trim()) {
+        role = r.trim().slice(0, 128);
+        break;
+      }
+    }
+    const rawTs = typeof v.created_at === 'string' ? v.created_at : typeof v.timestamp === 'string' ? v.timestamp : undefined;
+    if (rawTs !== undefined) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) startedAt = ms;
+    }
+  } else if (truncated) {
+    const explicitParent =
+      pickId(jsonStringField(firstLine, 'parentConversationId')) ??
+      pickId(jsonStringField(firstLine, 'parent_conversation_id')) ??
+      pickId(jsonStringField(firstLine, 'parentId')) ??
+      pickId(jsonStringField(firstLine, 'parent_id'));
+    if (explicitParent) {
+      subagent = true;
+      parentId = explicitParent;
+    }
+    if (/"isSubagent"\s*:\s*true/.test(firstLine) || /"is_subagent"\s*:\s*true/.test(firstLine) || /"source"\s*:\s*"SUBAGENT"/.test(firstLine)) {
+      subagent = true;
+    }
+    if (jsonStringField(firstLine, 'type') === 'SYSTEM_MESSAGE') {
+      const m = AGY_SENDER.exec(firstLine);
+      if (m) {
+        subagent = true;
+        parentId ??= m[1];
+      }
+    }
+    for (const k of ['role', 'subagentRole', 'agentRole', 'agent_role'] as const) {
+      const r = jsonStringField(firstLine, k);
+      if (r && r.trim()) {
+        role = r.trim().slice(0, 128);
+        break;
+      }
+    }
+    const rawTs = jsonStringField(firstLine, 'created_at') ?? jsonStringField(firstLine, 'timestamp');
+    if (rawTs !== undefined) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) startedAt = ms;
+    }
+  } else {
+    return undefined;
   }
   let state: ExecObservedChild['state'] | undefined;
   if (subagent) {
     const tail = lastJsonLine(readTailText(path)) ?? v;
-    const status = typeof tail.status === 'string' ? tail.status : undefined;
-    const type = typeof tail.type === 'string' ? tail.type : undefined;
-    const hasTools = Array.isArray(tail.tool_calls) && tail.tool_calls.length > 0;
+    const status = typeof tail?.status === 'string' ? tail.status : undefined;
+    const type = typeof tail?.type === 'string' ? tail.type : undefined;
+    const hasTools = Array.isArray(tail?.tool_calls) && tail.tool_calls.length > 0;
     if (status === 'RUNNING') state = 'running';
     else if (type === 'ERROR_MESSAGE') state = status === 'CANCELLED' ? 'ended' : 'failed';
     else if (type === 'PLANNER_RESPONSE' && status === 'DONE' && !hasTools) state = 'completed';
@@ -1901,14 +1987,16 @@ export interface CodexRolloutMeta {
   empty?: boolean;
 }
 
-/** First lines of a Codex rollout: `session_meta` id, cwd, session creation time, subagent/fork flags + parentId + role, originator, and whether any event exists. */
+/** First lines of a Codex rollout: `session_meta` id, cwd, session creation time, subagent flags + parentId + role, originator, and whether any event exists. */
 export function codexRolloutMeta(path: string): CodexRolloutMeta | undefined {
   let text: string;
+  let truncated = false;
   try {
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.allocUnsafe(HEADER_BYTES);
       const n = readSync(fd, buf, 0, HEADER_BYTES, 0);
+      truncated = n === HEADER_BYTES;
       text = buf.subarray(0, n).toString('utf8');
     } finally {
       closeSync(fd);
@@ -1918,30 +2006,70 @@ export function codexRolloutMeta(path: string): CodexRolloutMeta | undefined {
   }
   const lines = text.split('\n').filter(Boolean);
   if (!lines.length) return undefined;
-  let first: Record<string, any>;
+  let first: Record<string, any> | undefined;
   try {
-    first = JSON.parse(lines[0]!);
+    const parsed = JSON.parse(lines[0]!) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) first = parsed as Record<string, any>;
   } catch {
+    // Line 0 may exceed HEADER_BYTES (e.g. large base_instructions): fall back to prefix scan when truncated.
+  }
+
+  let id: string | undefined;
+  let cwd: string | undefined;
+  let metaSec: number | undefined;
+  let subagent = false;
+  let parentId: string | undefined;
+  let role: string | undefined;
+  let notOurs = false;
+
+  if (first) {
+    if (first.type !== 'session_meta' || !first.payload || typeof first.payload !== 'object') return undefined;
+    const p = first.payload as Record<string, any>;
+    id = typeof p.id === 'string' ? p.id : undefined;
+    cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
+    const parsedMetaMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
+    metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
+    const hasSourceSubagent =
+      p.source === 'subagent' ||
+      (typeof p.source === 'object' && p.source !== null && ('subagent' in p.source || 'subAgent' in p.source));
+    const subObj = typeof p.source === 'object' && p.source !== null ? (p.source.subagent ?? p.source.subAgent) : undefined;
+    const explicitParent =
+      subObj?.thread_spawn?.parent_thread_id ??
+      subObj?.threadSpawn?.parentThreadId ??
+      subObj?.parent_thread_id ??
+      p.parent_thread_id ??
+      p.parentThreadId;
+    const hasExplicitParent = typeof explicitParent === 'string' && explicitParent.length > 0;
+    // User-initiated `codex fork` sets `forked_from_id` with `source: "cli"` — never classify a user fork as a subagent.
+    subagent = p.thread_source === 'subagent' || hasSourceSubagent || hasExplicitParent;
+    const forkedFrom = typeof p.forked_from_id === 'string' && p.forked_from_id.length > 0 ? p.forked_from_id : undefined;
+    const rawParent = subagent ? (explicitParent ?? forkedFrom) : undefined;
+    parentId = typeof rawParent === 'string' && SUBAGENT_ID.test(rawParent) ? rawParent : undefined;
+    const rawRole = p.agent_role ?? subObj?.thread_spawn?.agent_role ?? subObj?.threadSpawn?.agentRole ?? subObj?.agent_role;
+    role = typeof rawRole === 'string' && rawRole.trim() ? rawRole.trim().slice(0, 128) : undefined;
+    notOurs = p.originator === 'agents_io';
+  } else if (truncated) {
+    const l0 = lines[0]!;
+    if (jsonStringField(l0, 'type') !== 'session_meta') return undefined;
+    id = jsonStringField(l0, 'id');
+    cwd = jsonStringField(l0, 'cwd');
+    const ts = jsonStringField(l0, 'timestamp');
+    const parsedMetaMs = ts !== undefined ? Date.parse(ts) : NaN;
+    metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
+    const explicitParent = jsonStringField(l0, 'parent_thread_id') ?? jsonStringField(l0, 'parentThreadId');
+    subagent =
+      CODEX_SUBAGENT_SOURCE.test(l0) ||
+      CODEX_THREAD_SOURCE_SUBAGENT.test(l0) ||
+      (explicitParent !== undefined && explicitParent.length > 0);
+    const forkedFrom = jsonStringField(l0, 'forked_from_id');
+    const rawParent = subagent ? (explicitParent ?? (forkedFrom && forkedFrom.length > 0 ? forkedFrom : undefined)) : undefined;
+    parentId = rawParent !== undefined && SUBAGENT_ID.test(rawParent) ? rawParent : undefined;
+    const rawRole = jsonStringField(l0, 'agent_role') ?? jsonStringField(l0, 'agentRole');
+    role = rawRole && rawRole.trim() ? rawRole.trim().slice(0, 128) : undefined;
+    notOurs = jsonStringField(l0, 'originator') === 'agents_io';
+  } else {
     return undefined;
   }
-  if (first.type !== 'session_meta' || !first.payload || typeof first.payload !== 'object') return undefined;
-  const p = first.payload as Record<string, any>;
-  const id = typeof p.id === 'string' ? p.id : undefined;
-  const cwd = typeof p.cwd === 'string' ? p.cwd : undefined;
-  const parsedMetaMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
-  const metaSec = Number.isFinite(parsedMetaMs) ? parsedMetaMs / 1000 : undefined;
-  const hasSourceSubagent = typeof p.source === 'object' && p.source !== null && 'subagent' in p.source;
-  const forkedFrom = typeof p.forked_from_id === 'string' && p.forked_from_id.length > 0 ? p.forked_from_id : undefined;
-  const subagent = p.thread_source === 'subagent' || hasSourceSubagent || forkedFrom !== undefined;
-  const rawParent =
-    p.source?.subagent?.thread_spawn?.parent_thread_id ??
-    p.source?.subagent?.parent_thread_id ??
-    p.parent_thread_id ??
-    forkedFrom;
-  const parentId = typeof rawParent === 'string' && SUBAGENT_ID.test(rawParent) ? rawParent : undefined;
-  const rawRole = p.agent_role ?? p.source?.subagent?.thread_spawn?.agent_role ?? p.source?.subagent?.agent_role;
-  const role = typeof rawRole === 'string' && rawRole.trim() ? rawRole.trim().slice(0, 128) : undefined;
-  const notOurs = p.originator === 'agents_io';
   // A header-only rollout with no turns/messages yet is empty (not claimed by guessing).
   let empty = true;
   for (const raw of lines.slice(1, HEADER_LINES)) {

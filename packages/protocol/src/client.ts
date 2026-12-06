@@ -291,8 +291,6 @@ const SessionsPastFields = {
    * `session.rename`; without it, an explicit rename carries its `title` with `titleSource: "session"`.
    */
   declares: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 16 })),
-  /** Session key of the dispatcher creating this session (feature `dispatches`, EX-9). */
-  dispatchedBy: Type.Optional(Type.String()),
   /** Feature `dispatches` (EX-9): include harness-spawned subagent children (default false — omitted). */
   includeChildren: Type.Optional(Type.Boolean()),
 };

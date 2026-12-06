@@ -1,7 +1,7 @@
 import { Type, type Static } from '@sinclair/typebox';
 
 /*
- * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9):
+ * Durable dispatch records (feature `dispatches`, docs/HOSTS.md §4.37, INVARIANTS EX-9):
  * who dispatched whom, who waits on it, and how it ended. Queryable forward (`by`), reverse (`of`),
  * and by orphan state (`orphaned`: active dispatches waited on by nobody).
  */

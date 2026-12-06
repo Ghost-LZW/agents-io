@@ -1190,18 +1190,41 @@ export class Gateway {
       mirror: (child, turnId, route) => this.mirrorForWait(child, turnId, route),
       send: (route, l) => this.sendWaitLine(route, l),
       mayOperate: async (child, origin) => (await this.policy.control({ sessionKey: child, op: 'interrupt', origin })) === 'allow',
-      onWaitStopped: (waitId) => {
+      onWaitStopped: (waitId, deleted) => {
         try {
-          this.dispatches.markWaitGone(waitId);
+          if (deleted) this.dispatches.markWaitDeleted(waitId);
+          else this.dispatches.markWaitStopped(waitId);
         } catch (err) {
-          this.log('warn', `dispatches: markWaitGone(${waitId}) failed: ${(err as Error).message}`);
+          this.log('warn', `dispatches: markWaitStopped(${waitId}) failed: ${(err as Error).message}`);
         }
       },
-      onWaitActive: (wait) => {
+      onWaitAdded: (wait) => {
         try {
-          this.dispatches.attachWait(wait.child.sessionKey, wait.id, toDispatchWaiter(wait.waiter));
+          this.dispatches.attachWaitToOrphaned(
+            wait.child.sessionKey,
+            wait.id,
+            toDispatchWaiter(wait.waiter),
+            (id) => this.isWaitAlive(id),
+            (key) => this.isSessionEnded(key),
+          );
         } catch (err) {
-          this.log('warn', `dispatches: attachWait(${wait.child.sessionKey}) failed: ${(err as Error).message}`);
+          this.log('warn', `dispatches: attachWaitToOrphaned(${wait.child.sessionKey}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitResumed: (wait) => {
+        try {
+          this.dispatches.resumeWait(wait.id, toDispatchWaiter(wait.waiter));
+        } catch (err) {
+          this.log('warn', `dispatches: resumeWait(${wait.id}) failed: ${(err as Error).message}`);
+        }
+      },
+      onWaitDone: (wait, delivery) => {
+        try {
+          const status = delivery.block.status ?? 'completed';
+          const state = status === 'failed' ? 'failed' : status === 'cancelled' || status === 'interrupted' ? 'cancelled' : status === 'timeout' ? 'timeout' : 'completed';
+          this.dispatches.settleWaitRequest(wait.id, state, { status });
+        } catch (err) {
+          this.log('warn', `dispatches: settleWaitRequest(${wait.id}) failed: ${(err as Error).message}`);
         }
       },
       settings: c.waits ?? DEFAULT_WAITS,
@@ -1234,6 +1257,13 @@ export class Gateway {
           ...(info.waitId !== undefined ? { waitId: info.waitId } : {}),
           waiter: info.waiter !== undefined ? toDispatchWaiter(info.waiter) : null,
         });
+      },
+      onAnswerListenerGone: (sessionKey) => {
+        try {
+          this.dispatches.markAnswerListenerGone(sessionKey);
+        } catch (err) {
+          this.log('warn', `dispatches: markAnswerListenerGone(${sessionKey}) failed: ${(err as Error).message}`);
+        }
       },
       ...(rl?.limits ? { limits: rl.limits } : {}),
       ...(rl?.now ? { now: rl.now } : {}),
@@ -1649,6 +1679,8 @@ export class Gateway {
       }
       gw.watches.start();
       gw.runs.settleAllDangling();
+      // Settle any pre-turn.started dangling run dispatches left active by a crashed daemon.
+      gw.dispatches.settleDanglingRuns();
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
       // Start durable timers and kick any pending wake deliveries after waits are online.
@@ -2069,10 +2101,12 @@ export class Gateway {
         const row = this.index.get(info.sessionKey);
         const topic = this.topics.bySession(info.sessionKey);
         const agent =
-          this.laneInfo.get(info.sessionKey)?.agent.name ??
-          (this.isObservedSession(info.sessionKey, row)
-            ? this.providedOf(info.sessionKey)?.agent.name
-            : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent));
+          info.sessionKind === 'subagent'
+            ? (info.parent !== undefined ? this.records.agentOf(info.parent) : undefined)
+            : (this.laneInfo.get(info.sessionKey)?.agent.name ??
+              (this.isObservedSession(info.sessionKey, row)
+                ? this.providedOf(info.sessionKey)?.agent.name
+                : this.records.agentOf(info.sessionKey) ?? (info.sessionKey.startsWith('run:') ? undefined : c.defaultAgent)));
         return {
           ...info,
           ...(agent !== undefined ? { agent } : {}),
@@ -7440,11 +7474,12 @@ ${a.summary}` }],
 
   private settleRunDispatch(frame: RunEnded): void {
     const error = frame.error ? (frame.error.message ?? frame.error.code) : undefined;
-    this.dispatches.settle(frame.sessionKey, dispatchStateOfRun(frame.status), {
+    this.dispatches.settleByTarget(frame.sessionKey, dispatchStateOfRun(frame.status), {
       status: frame.status,
       exitCode: frame.exitCode,
       ...(error !== undefined ? { error } : {}),
     });
+    this.dispatches.orphanForEndedSession(frame.sessionKey, (id) => this.isWaitAlive(id));
   }
 
   private isWaitAlive(waitId: string): boolean {
@@ -7458,11 +7493,11 @@ ${a.summary}` }],
   }
 
   /**
-   * Feature `dispatches` (EX-9; docs/HOSTS.md §4.35): list durable dispatch records merged with
+   * Feature `dispatches` (EX-9; docs/HOSTS.md §4.37): list durable dispatch records merged with
    * live harness-spawned subagent records (from observed parents' `children` and open `subagent`
    * items on parent sessions), visible to `origin`.
-   * Owner and host see all; non-owner sees only dispatches involving sessions they hold or dispatched;
-   * backend keys receive `forbidden`.
+   * Owner and host see all; non-owner sees only dispatches involving sessions they hold, dispatched,
+   * or wait on; backend keys receive `forbidden`.
    */
   dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
     if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
@@ -7478,8 +7513,10 @@ ${a.summary}` }],
           if (principal === undefined) return false;
           if (d.by.principal === principal) return true;
           if (d.waiter !== null && 'person' in d.waiter && d.waiter.person === principal) return true;
+          if (d.waiter !== null && 'session' in d.waiter && this.sessionHolder(d.waiter.session, owners) === principal) return true;
           if (this.sessionHolder(d.target.sessionKey, owners) === principal) return true;
           if (d.by.sessionKey !== undefined && this.sessionHolder(d.by.sessionKey, owners) === principal) return true;
+          if (d.parent !== undefined && this.sessionHolder(d.parent, owners) === principal) return true;
           return false;
         };
     const limit = Math.max(1, Math.min(q.limit ?? DISPATCH_LIMIT_DEFAULT, DISPATCH_LIMIT_MAX));
@@ -7512,7 +7549,6 @@ ${a.summary}` }],
     seenKeys: Set<string>,
   ): DispatchRecord[] {
     const out: DispatchRecord[] = [];
-    const coveredSessions = new Set<string>();
     const accept = (rec: DispatchRecord, parentAliases: readonly string[], hostedParentKey?: string): void => {
       const dedupKey = `${rec.by.sessionKey ?? rec.parent ?? ''}\n${rec.target.sessionKey}`;
       if (seenKeys.has(dedupKey)) return;
@@ -7536,7 +7572,6 @@ ${a.summary}` }],
       for (const obs of m.observed ?? []) {
         if (!obs.children?.length) continue;
         const parentKey = obs.sessionKey ?? obs.nativeId ?? obs.ref;
-        if (obs.sessionKey) coveredSessions.add(obs.sessionKey);
         const aliases = [parentKey, ...(obs.nativeId ? [obs.nativeId] : []), obs.ref];
         const parentEnded = obs.sessionKey !== undefined && this.isSessionEnded(obs.sessionKey);
         for (const child of obs.children) {
@@ -7563,10 +7598,9 @@ ${a.summary}` }],
       }
     }
 
-    // 2. Open `subagent` items on hosted/driven sessions not already covered by observed `children`.
+    // 2. Open `subagent` items on hosted/driven sessions (deduplicated per child id by `seenKeys`).
     const sessionKeys = new Set([...this.lanes.keys(), ...this.hub.log.sessions()]);
     for (const sessionKey of sessionKeys) {
-      if (coveredSessions.has(sessionKey)) continue;
       const snap = this.hub.snapshot(sessionKey);
       const subItems = snap.activeItems.filter((i) => i.type === 'subagent');
       if (!subItems.length) continue;
@@ -7821,7 +7855,6 @@ ${a.summary}` }],
           present.add(child.id);
           out.push(this.subagentSessionInfo(parent, child));
         }
-        continue;
       }
       const snap = this.hub.snapshot(parent.sessionKey);
       for (const item of snap.activeItems) {
@@ -7851,6 +7884,7 @@ ${a.summary}` }],
     obsBySession: Map<string, PlacementObserved>;
     obsByMachineNative: Map<string, PlacementObserved>;
   } {
+    this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done');
     const obsBySession = new Map<string, PlacementObserved>();
     const obsByMachineNative = new Map<string, PlacementObserved>();
     for (const m of this.machines()) {
@@ -8313,13 +8347,29 @@ ${a.summary}` }],
       // Someone else's (a named key, or the key this create mints opened by another caller): never placed over, never sent into.
       if (this.isOurSession(sessionKey)) return refusal('session_exists', `${sessionKey} is already a session; ${named !== undefined ? 'name another key, or leave sessionKey out for a new one' : 'use another opId'}`, { sessionKey });
     }
+    // Authorize `dispatchedBy` before creating or placing any session (EX-9: prevent spoofing another session).
+    const explicitBy = typeof args.dispatchedBy === 'string' && args.dispatchedBy.trim() ? args.dispatchedBy.trim() : undefined;
+    const agentBy = origin.kind === 'agent' ? agentSessionKeyOf(origin) : undefined;
+    if (explicitBy !== undefined) {
+      if (origin.kind === 'agent') {
+        if (agentBy !== undefined && explicitBy !== agentBy) {
+          return fail('forbidden', `agent session ${agentBy} cannot attribute session.create to ${explicitBy}`);
+        }
+      } else {
+        const owners = this.ownerPrincipals();
+        if (!this.ownerOrHost(origin, owners)) {
+          const caller = origin.principal?.id;
+          if (caller === undefined || this.sessionHolder(explicitBy, owners) !== caller) {
+            return fail('forbidden', `cannot attribute session.create to ${explicitBy}: caller does not hold that session`);
+          }
+        }
+      }
+    }
     const created = plan !== undefined && !this.sessionExists(sessionKey);
     // Who created it is kept with its place (`PlaceRecord.creator`): it holds the session (`ControlArgs.holder`) while every turn there is its own.
     const creator = origin.principal?.id;
     if (created) {
       this.applyPlace(sessionKey, { ...plan!, place: { ...plan!.place, ...(by !== undefined ? { by } : {}), ...(creator !== undefined ? { creator } : {}) } }, args.title, principal);
-      const explicitBy = typeof args.dispatchedBy === 'string' && args.dispatchedBy.trim() ? args.dispatchedBy.trim() : undefined;
-      const agentBy = origin.kind === 'agent' ? agentSessionKeyOf(origin) : undefined;
       const bySession = explicitBy ?? agentBy;
       if (bySession !== undefined || origin.kind === 'agent') {
         const byPrincipal = origin.principal?.id;

@@ -2412,7 +2412,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
 
 /**
  * `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]`
- * (feature `dispatches`, docs/HOSTS.md §4.35, INVARIANTS EX-9).
+ * (feature `dispatches`, docs/HOSTS.md §4.37, INVARIANTS EX-9).
  */
 async function dispatchedCmd(a: CliArgs): Promise<number> {
   if (a.rest.length) throw new ConfigError('usage: aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]');
