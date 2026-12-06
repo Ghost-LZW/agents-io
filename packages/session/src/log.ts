@@ -56,6 +56,8 @@ export interface SessionSnapshot {
   partialText: string;
   activeItems: ItemSummary[];
   pendingRequests: BodyOf<'request.opened'>[];
+  /** Per-pending-request metadata (`openedAt` epoch ms and `turnId`), maintained alongside `pendingRequests`. */
+  pendingMeta?: Record<string, { openedAt: number; turnId?: string }>;
   plan: BodyOf<'plan.updated'>['steps'] | null;
   headline: string | null;
   /** Inputs admitted but not yet started, consumed, cancelled or rejected. */
@@ -156,7 +158,22 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
       if (s.turn?.turnId === b.turnId || !s.turn) {
         s.turn = null;
         s.activeItems = [];
-        s.pendingRequests = [];
+        if (s.pendingMeta) {
+          const kept: BodyOf<'request.opened'>[] = [];
+          const nextMeta: Record<string, { openedAt: number; turnId?: string }> = {};
+          for (const r of s.pendingRequests) {
+            const m = s.pendingMeta[r.requestId];
+            if (m && m.turnId !== b.turnId) {
+              kept.push(r);
+              nextMeta[r.requestId] = m;
+            }
+          }
+          s.pendingRequests = kept;
+          if (Object.keys(nextMeta).length) s.pendingMeta = nextMeta;
+          else delete s.pendingMeta;
+        } else {
+          s.pendingRequests = [];
+        }
         if (s.state !== 'error') s.state = 'idle';
       }
       break;
@@ -175,9 +192,17 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
       break;
     case 'request.opened':
       s.pendingRequests = [...s.pendingRequests.filter((r) => r.requestId !== b.requestId), b];
+      s.pendingMeta = {
+        ...(s.pendingMeta ?? {}),
+        [b.requestId]: { openedAt: typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : Date.now(), ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) },
+      };
       break;
     case 'request.resolved':
       s.pendingRequests = s.pendingRequests.filter((r) => r.requestId !== b.requestId);
+      if (s.pendingMeta) {
+        delete s.pendingMeta[b.requestId];
+        if (!Object.keys(s.pendingMeta).length) delete s.pendingMeta;
+      }
       break;
     case 'plan.updated':
       s.plan = b.steps;

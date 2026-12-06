@@ -83,6 +83,8 @@ export interface LocalHost {
   sessionItemDiffQuery?(q: SessionItemDiffQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.item.diff` (SI-9): recorded changes to one file across the session or a turn. */
   sessionDiffFileQuery?(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome>;
+  /** Feature `requests.list`: open pending requests across sessions (or one session), as the connection's origin; without it the frame is `unsupported`. */
+  requestsList?(origin: Origin, opts?: { sessionKey?: string }): Outcome;
   /** Feature `session.close`: the `session.close` frame, as the connection's origin; without it the frame is `unsupported`. */
   sessionClose?(args: { sessionKey: string; force?: boolean }, origin: Origin): Promise<Outcome>;
   /** Feature `session.adopt`: the `session.adopt` frame, as the connection's origin; without it the frame is `unsupported`. */
@@ -539,6 +541,14 @@ export class FrameConn implements Peer {
           ...(f.maxBytes !== undefined ? { maxBytes: f.maxBytes } : {}),
         };
         return this.result(f.id, await this.host.sessionDiffFileQuery(q, this.origin(f.sessionKey)));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'requests.list') {
+      if (!this.host.requestsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.list is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.requestsList(this.origin(f.sessionKey ?? ''), f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : undefined));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

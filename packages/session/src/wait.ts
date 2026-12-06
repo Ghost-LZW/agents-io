@@ -552,10 +552,22 @@ export class WaitDispatcher {
     return this.registry.list(f);
   }
 
+  /** Live subscribers notified whenever a new row is stored in a person's feed. */
+  private readonly noticeListeners = new Set<(person: string, notice: WaitNotice) => void>();
+
+  /** Subscribe to new rows appended to any person's feed (both wait-backed and wait-free WN-9). */
+  onNotice(fn: (person: string, notice: WaitNotice) => void): () => void {
+    this.noticeListeners.add(fn);
+    return () => void this.noticeListeners.delete(fn);
+  }
+
   /** Write a wait-free feed row (WN-9) for `person` and wake any long-poll on their feed. */
   addNotice(person: string, eventId: string, block: Omit<FeedNoticeBlock, 'event'>, child = ''): number | undefined {
     const seq = this.registry.putNotice(person, eventId, block, child);
-    if (seq !== undefined) this.wakeFeed(person);
+    if (seq !== undefined) {
+      this.wakeFeed(person);
+      this.notifyFeed(person, seq);
+    }
     return seq;
   }
 
@@ -660,7 +672,9 @@ export class WaitDispatcher {
         w = this.registry.get(w.id)!;
         if (advance) cursor = seq;
         if (told !== undefined) {
-          this.wakeFeed((w.waiter as { person: string }).person);
+          const person = (w.waiter as { person: string }).person;
+          this.wakeFeed(person);
+          this.notifyFeed(person, told);
           this.onTold(w, d);
         }
       } else {
@@ -864,6 +878,19 @@ export class WaitDispatcher {
 
   private wakeFeed(person: string): void {
     for (const wake of [...(this.feedWaiters.get(person) ?? [])]) wake();
+  }
+
+  private notifyFeed(person: string, seq: number): void {
+    if (!this.noticeListeners.size) return;
+    const row = this.registry.notices(person, { after: seq - 1, all: true, limit: 1 })[0];
+    if (!row || row.seq !== seq) return;
+    for (const fn of [...this.noticeListeners]) {
+      try {
+        fn(person, row);
+      } catch (err) {
+        this.o.onError?.(err, `feed:${person}:${seq}`);
+      }
+    }
   }
 }
 

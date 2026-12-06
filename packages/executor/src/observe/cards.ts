@@ -379,7 +379,7 @@ export class PaneCards {
   }
 
   private resolve(c: OpenCard): void {
-    this.o.emit([{ ts: Date.now(), ...(c.turnId !== undefined ? { turnId: c.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: c.requestId, decision: null, by: { kind: 'harness' } } } as HarnessEvent]);
+    this.o.emit([{ ts: Date.now(), ...(c.turnId !== undefined ? { turnId: c.turnId } : {}), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'request.resolved', requestId: c.requestId, decision: null, by: { kind: 'harness', where: 'terminal' } } } as HarnessEvent]);
   }
 
   /** The session ended or moved to another conversation: the open card closes (nothing is pressed). */

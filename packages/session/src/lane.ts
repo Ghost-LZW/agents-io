@@ -1252,6 +1252,11 @@ export class Lane {
    */
   private observeDecl: ObserveDeclaration | null | undefined;
 
+  /** Whether `requestId` is currently live and awaiting resolution in this lane. */
+  hasPendingRequest(requestId: string): boolean {
+    return this.requests.has(requestId);
+  }
+
   private observeDeclaration(): ObserveDeclaration | null {
     if (this.observeDecl === undefined) {
       this.observeDecl = null;
@@ -2115,7 +2120,18 @@ export class Lane {
         const p = this.requests.get(b.requestId);
         if (p) this.dropPending(b.requestId, p);
         this.resolved.add(b.requestId);
-        this.emitHarness(e, gen, p ? { audience: p.audience } : {});
+        // Secret question answers must never enter the durable log or external streams, even if resolved harness-side.
+        const decision = p?.body.questions?.some((q) => q.secret) && b.decision?.kind === 'answer' ? null : b.decision;
+        let by = b.by;
+        if (typeof b.by === 'object') {
+          const cleanWhere = sanitizeWhere(b.by.where) ?? (b.by.kind === 'harness' && Boolean(this.observeDecl) ? 'terminal' : undefined);
+          if (cleanWhere !== b.by.where) {
+            const { where: _w, ...rest } = b.by;
+            by = cleanWhere !== undefined ? { ...rest, where: cleanWhere } : rest;
+          }
+        }
+        const body = by === b.by && decision === b.decision ? b : { ...b, decision, by };
+        this.emitHarness(e, gen, { ...(p ? { audience: p.audience } : {}), ...(body === b ? {} : { body }) });
         this.refreshState();
         return;
       }
@@ -2562,6 +2578,8 @@ export class Lane {
     const p = this.requests.get(requestId);
     if (!p) return { ok: false, reason: this.resolved.has(requestId) ? 'already_resolved' : 'unknown_request' };
     let by: ResolvedBy;
+    const whereRaw = sanitizeWhere(origin.adapter);
+    const whereObj = whereRaw ? { where: whereRaw } : {};
     // A host relays a principal's answer: only a host connection may (system origin through the host adapter;
     // the gateway checks this too), and a human request still checks the principal.
     if (onBehalfOf !== undefined) {
@@ -2569,23 +2587,29 @@ export class Lane {
       const via = origin.principal?.id ?? origin.via;
       if (p.resolver.kind === 'human') {
         if (!p.resolver.principals.includes(onBehalfOf)) return { ok: false, reason: 'not_eligible' };
-        by = { kind: 'human', id: onBehalfOf, via };
-      } else if (p.resolver.kind === 'host') by = { kind: 'host', id: onBehalfOf, via };
+        by = { kind: 'human', id: onBehalfOf, via, ...whereObj };
+      } else if (p.resolver.kind === 'host') by = { kind: 'host', id: onBehalfOf, via, ...whereObj };
       else return { ok: false, reason: 'not_awaiting_resolve' };
     } else if (p.resolver.kind === 'human') {
       const id = origin.principal?.id;
       if (!id || (!p.resolver.principals.includes(id) && !(p.screen && (await this.canAnswerScreen(origin))))) return { ok: false, reason: 'not_eligible' };
-      by = { kind: 'human', id };
+      by = { kind: 'human', id, ...whereObj };
     } else if (p.resolver.kind === 'host') {
       if (origin.kind !== 'system') return { ok: false, reason: 'not_eligible' };
       // A pane's card is pressed into someone's terminal: the host answers it only on a named person's behalf (`onBehalfOf`).
       if (p.screen) return { ok: false, reason: 'not_eligible' };
-      by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}) };
+      by = { kind: 'host', ...(origin.principal ? { id: origin.principal.id } : {}), ...whereObj };
     } else return { ok: false, reason: 'not_awaiting_resolve' };
     if (!decisionAllowed(p.body, decision)) return { ok: false, reason: 'decision_not_allowed' };
     await this.settle(requestId, decision, by);
     return { ok: true };
   }
+}
+
+function sanitizeWhere(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._:@/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function decisionAllowed(b: BodyOf<'request.opened'>, d: Decision): boolean {

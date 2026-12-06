@@ -1,6 +1,7 @@
 import type { Static, TSchema } from '@sinclair/typebox';
 import type { AdminSession, AdminStatus } from './admin.js';
 import type { AdminContribution } from './admin-module.js';
+import type { Attention } from './attention.js';
 import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
@@ -10,11 +11,12 @@ import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
 import type { IdentifyArgs, Identity, Policy, TurnContext, TurnDraft } from './policy.js';
-import type { Resolver } from './requests.js';
+import type { RequestChangeEvent, RequestsListAnswer, Resolver } from './requests.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
+import type { NoticesReadResult, WaitNotice } from './wait.js';
 import type { Watch } from './watch.js';
 
 /*
@@ -989,6 +991,32 @@ export interface KernelContext {
   readonly placement: {
     of(sessionKey: string): Placement | undefined;
     machines(): PlacementMachine[];
+  };
+  /**
+   * Open requests across sessions and live request lifecycle updates (feature `requests.list`,
+   * docs/HOSTS.md §4.38). Enforces ID-10 origin checks for external modules: owners matching
+   * `ownerBy` see all sessions; peers see only sessions they hold.
+   */
+  readonly requests?: {
+    list(origin: Origin, opts?: { sessionKey?: string }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    onChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
+  };
+  /**
+   * Live attention state transitions across sessions visible to `origin` (LN-11, feature
+   * `attention`): fires once per committed change to a visible session's folded `Attention`
+   * (`needs_you` | `working` | `failed` | `idle`). Enforces ID-10 origin checks for external modules.
+   */
+  readonly attention?: {
+    onChange(origin: Origin, fn: (sessionKey: string, attention: Attention) => void): () => void;
+  };
+  /**
+   * Owner's durable feed (`WaitNotice[]`, feature `waits`): read, ack, or subscribe to new feed
+   * notices. Enforces ID-10 origin checks for external modules (requires owner standing via `ownerBy`).
+   */
+  readonly notices?: {
+    read(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    ack(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    onChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
   };
   /**
    * The features this daemon speaks now, as `host.hello` and `client.features` list them (the

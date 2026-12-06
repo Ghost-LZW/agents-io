@@ -361,7 +361,7 @@ const KERNEL_HELLO = [
   'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
   'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
   'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'requests.list',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -371,7 +371,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
       'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
       'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff',
+      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'requests.list',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);

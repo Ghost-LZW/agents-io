@@ -138,10 +138,32 @@ export class KernelListen {
   /**
    * `session.tell`: send a fire-and-forget notice (`expect: "none"`). Never requires a waiter.
    * Reports `{ delivery: "delivered" | "queued" | "unknown_recipient" }`.
+   * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
+
+    if (f.target === 'owner') {
+      const from = f.from ?? madeBy(origin);
+      if (f.from !== undefined) {
+        const fromErr = await this.checkAccess(origin, f.from);
+        if (fromErr) return fromErr;
+      }
+      const id = f.clientId ? `tell:owner:${from ?? ''}:${f.clientId}` : `tell:owner:${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const text = f.body ? `${f.line}\n\n${f.body}` : f.line;
+      const seqs = this.d.waits.addOwnerNotice(
+        id,
+        { code: 'tell', text: text.slice(0, 2000), ...(from ? { target: from.slice(0, 512) } : {}) },
+        from && from.includes(':') ? from : '',
+      );
+      if (!seqs.length) {
+        const res: SessionTellResult = { delivery: 'unknown_recipient', reason: 'no owner feed configured' };
+        return ok(res);
+      }
+      const res: SessionTellResult = { delivery: 'delivered', itemId: id };
+      return ok(res);
+    }
 
     if (!this.d.knownTarget(f.target)) {
       const res: SessionTellResult = { delivery: 'unknown_recipient', reason: `unknown target ${f.target}` };

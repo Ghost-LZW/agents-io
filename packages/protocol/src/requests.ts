@@ -79,6 +79,8 @@ export const ResolvedBy = Type.Union([
     id: Type.Optional(Type.String()),
     /** Relayed by this host connection on `id`'s behalf (`resolve { onBehalfOf }`), e.g. `host:<name>`. */
     via: Type.Optional(Type.String()),
+    /** Surface/adapter where the request was answered (e.g. `terminal`, `local`, `console`, `host`, channel/module adapter name). */
+    where: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   }),
   Type.Literal('timeout'),
   Type.Literal('runtime_cancelled'),
@@ -97,3 +99,75 @@ export const RequestQuestion = Type.Object({
 });
 export type RequestQuestion = Static<typeof RequestQuestion>;
 export type ResolvedBy = Static<typeof ResolvedBy>;
+
+/** Kind of a harness request (`request.opened.kind`). */
+export const RequestKind = Type.Union([
+  Type.Literal('tool_approval'),
+  Type.Literal('file_change'),
+  Type.Literal('permissions'),
+  Type.Literal('question'),
+  Type.Literal('elicitation'),
+]);
+export type RequestKind = Static<typeof RequestKind>;
+
+/** One open pending request across any session (`requests.list`, feature `requests.list`). */
+export const OpenRequest = Type.Object(
+  {
+    sessionKey: Type.String({ minLength: 1 }),
+    requestId: Type.String({ minLength: 1 }),
+    kind: RequestKind,
+    title: Type.String(),
+    turnId: Type.Optional(Type.String()),
+    /** When `request.opened` was logged (epoch ms). */
+    openedAt: Type.Number(),
+    expiresAt: Type.Optional(Type.Number()),
+    risk: Type.Object({
+      writes: Type.Optional(Type.Boolean()),
+      network: Type.Optional(Type.Boolean()),
+      elevated: Type.Optional(Type.Boolean()),
+    }),
+    /** Full-tier request details (command line, path/diff preview, plan); omitted at card tier. */
+    inputPreview: Type.Optional(Type.String()),
+    heldOptions: Type.Optional(
+      Type.Array(
+        Type.Object({
+          label: Type.String(),
+          why: Type.Union([Type.Literal('kept_beyond_session'), Type.Literal('free_text'), Type.Literal('permission_mode')]),
+        }),
+      ),
+    ),
+    questions: Type.Optional(Type.Array(RequestQuestion)),
+    allowedDecisions: Type.Array(Type.String()),
+    allowAlways: Type.Boolean(),
+    defaultDeny: Type.Boolean(),
+    resolverKind: Type.Optional(Type.Union([Type.Literal('human'), Type.Literal('host'), Type.Literal('auto'), Type.Literal('model')])),
+    /** True when the asking caller may resolve this request (`command { type: "resolve" }`). */
+    answerable: Type.Boolean(),
+    agent: Type.Optional(Type.String()),
+    harness: Type.Optional(
+      Type.Object({
+        kind: Type.String(),
+        instance: Type.Optional(Type.String()),
+        model: Type.Optional(Type.String()),
+      }),
+    ),
+    machine: Type.Optional(Type.String()),
+    cwd: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type OpenRequest = Static<typeof OpenRequest>;
+
+/** Answer to `requests.list` (feature `requests.list`). */
+export const RequestsListAnswer = Type.Object(
+  {
+    requests: Type.Array(OpenRequest),
+  },
+  { additionalProperties: true },
+);
+export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
+
+/** Live request lifecycle notification for modules (`KernelContext.requests.onChange`). */
+export type RequestChangeEvent =
+  | { type: 'opened'; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
+  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy };

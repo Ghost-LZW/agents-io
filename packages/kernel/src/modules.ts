@@ -2,12 +2,17 @@ import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol
 import type {
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
+  Attention,
+  NoticesReadResult,
+  RequestChangeEvent,
+  RequestsListAnswer,
   SessionFilesAnswer,
   SessionHistoryPage,
   SessionInfoAnswer,
   SessionInfoQuery,
   SessionItemDiffAnswer,
   SessionItemDiffQuery,
+  WaitNotice,
   AdminModule,
   AdminSession,
   AdminStatus,
@@ -1098,6 +1103,18 @@ export interface KernelBackend {
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.requests.list`: open pending requests visible to `origin` (feature `requests.list`). */
+  requestsList(origin: Origin, opts?: { sessionKey?: string }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
+  onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
+  /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
+  onAttentionChange(origin: Origin, fn: (sessionKey: string, attention: Attention) => void): () => void;
+  /** `KernelContext.notices.read`: read the owner's durable feed (`WaitNotice[]`). */
+  noticesRead(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.notices.ack`: ack rows in the owner's durable feed. */
+  noticesAck(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.notices.onChange`: subscribe to new rows in the owner's durable feed. */
+  onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1192,6 +1209,8 @@ export interface KernelBackend {
   hold(route: ReplyRoute, a: { operationId: string; sessionKey: string; external?: ExternalSender; reason?: string }): KernelSendResult;
   /** The owner's principals and fixed session (`KernelContext.owner`). */
   owner(): { principals: string[]; sessionKey?: string };
+  /** All principals with owner standing (configured `policy.owners` plus local owner principal when labelled `owner`). */
+  allOwners?(): string[];
   ownerRoute(): ReplyRoute | null;
   redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
   /** `KernelContext.causeOf`: the cause the outbox gives a send of that turn; undefined for a turn the session's lane does not know. */
@@ -1370,6 +1389,88 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
     placement: {
       of: (sessionKey) => live().placementOf(text(sessionKey, 'placement.of: sessionKey')),
       machines: () => live().machines(),
+    },
+    requests: {
+      list: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: requests.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: requests.list refused origin (${refused})`);
+        }
+        const o = isObject(opts) ? opts : {};
+        return live().requestsList(origin, typeof o.sessionKey === 'string' && o.sessionKey ? { sessionKey: o.sessionKey } : undefined);
+      },
+      onChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: requests.onChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: requests.onChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: requests.onChange refused origin (${refused})`);
+        }
+        return live().onRequestChange(origin, fn);
+      },
+    },
+    attention: {
+      onChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: attention.onChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: attention.onChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: attention.onChange refused origin (${refused})`);
+        }
+        return live().onAttentionChange(origin, fn);
+      },
+    },
+    notices: {
+      read: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: notices.read takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: notices.read refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: notices.read requires an owner origin`);
+        }
+        const o = isObject(opts) ? opts : {};
+        if (o.after !== undefined && (typeof o.after !== 'number' || !Number.isInteger(o.after) || o.after < 0)) {
+          throw new Error(`module ${id}: notices.read: after must be a non-negative integer`);
+        }
+        if (o.limit !== undefined && (typeof o.limit !== 'number' || !Number.isInteger(o.limit) || o.limit < 1)) {
+          throw new Error(`module ${id}: notices.read: limit must be a positive integer`);
+        }
+        return live().noticesRead(origin, {
+          ...(o.all === true ? { all: true } : {}),
+          ...(o.after !== undefined ? { after: o.after } : {}),
+          ...(o.limit !== undefined ? { limit: Math.min(o.limit, 1000) } : {}),
+        });
+      },
+      ack: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: notices.ack takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: notices.ack refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: notices.ack requires an owner origin`);
+        }
+        const o = isObject(opts) ? opts : {};
+        if (o.upTo !== undefined && (typeof o.upTo !== 'number' || !Number.isInteger(o.upTo) || o.upTo < 0)) {
+          throw new Error(`module ${id}: notices.ack: upTo must be a non-negative integer`);
+        }
+        if (o.seq !== undefined && (typeof o.seq !== 'number' || !Number.isInteger(o.seq) || o.seq < 0)) {
+          throw new Error(`module ${id}: notices.ack: seq must be a non-negative integer`);
+        }
+        return live().noticesAck(origin, {
+          ...(o.upTo !== undefined ? { upTo: o.upTo } : {}),
+          ...(o.seq !== undefined ? { seq: o.seq } : {}),
+        });
+      },
+      onChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: notices.onChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: notices.onChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: notices.onChange refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onChange requires an owner origin`);
+        }
+        return live().onNoticeChange(origin, fn);
+      },
     },
     features: () => live().features(),
     status: () => live().status(),
@@ -1563,7 +1664,12 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
  *   through a link (`via` or `user` starting with `link:`), and `origin.principal` is an owner.
  * - Any other origin kind is refused.
  */
-function moduleOriginRefusal(origin: Origin | undefined, owners: readonly string[], ownerBy: readonly OwnerByRule[] | undefined): string | undefined {
+function moduleOriginRefusal(
+  origin: Origin | undefined,
+  owners: readonly string[],
+  ownerBy: readonly OwnerByRule[] | undefined,
+  allOwners?: readonly string[],
+): string | undefined {
   if (origin?.kind === 'human') {
     if (!ownerBy || ownerBy.length === 0) return 'origin.kind "peer", not "human"';
     const by = origin.by as RequestBy | undefined;
@@ -1580,7 +1686,7 @@ function moduleOriginRefusal(origin: Origin | undefined, owners: readonly string
     if (owners.length > 0 && !owners.includes(p.id)) return `${p.id} is not one of policy.owners`;
     return undefined;
   }
-  return peerRefusal(origin, owners);
+  return peerRefusal(origin, allOwners && allOwners.length > 0 ? allOwners : owners);
 }
 
 /**

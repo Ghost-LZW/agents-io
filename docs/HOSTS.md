@@ -1398,13 +1398,28 @@ Every dispatch through agents-io — a task run (`run.start`), a session created
 - **Visibility & plugin seam**: `KernelContext.dispatches.list(query, origin)` exposes the same query to in-process feature modules. Owner and host connections see all dispatches; non-owner callers see only dispatches involving sessions they hold or dispatched; backend keys receive `forbidden`.
 - **CLI**: `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]` prints a table (or `{ dispatches }` with `--json`; exits 69 on an older daemon, 77 on `forbidden`). `aio sessions [--include-children]` and `aio sessions --past [--include-children]` show `runningChildren` on parents and include subagents on request.
 
+### 4.38 Open requests query, resolution surface, and module feed/attention hooks (feature `requests.list`)
+
+Any authorized client, CLI user, agent, or module can inspect all currently open pending requests across every session without opening session logs, observe where a request was answered, and tail the owner's durable feed or attention transitions:
+
+- **Client frame `requests.list`**: `{ v: 1, type: "requests.list", id, sessionKey?: string }` → `RequestsListAnswer` (`{ requests: OpenRequest[] }`), ordered oldest-first (`openedAt ASC`). Built from in-memory `SessionSnapshot.pendingRequests` + `pendingMeta` (`openedAt`, `turnId`) with zero log reads. Each `OpenRequest` carries `sessionKey`, `requestId`, `kind`, `title`, `turnId?`, `openedAt`, `expiresAt?`, `risk`, `inputPreview?` (full-tier only), `heldOptions?`, `questions?`, `allowedDecisions`, `allowAlways`, `defaultDeny`, `resolverKind?`, `answerable`, `agent?`, `harness? { kind, instance?, model? }`, `machine?`, and `cwd?`.
+- **Authorization**: Readers gated as `full` tier — owner, host, and console connections see all sessions; holder plugins see only sessions they hold; backend keys receive `forbidden` (`reason: "backend_key"`).
+- **Resolution surface (`ResolvedBy.where`)**: Additive optional `where` (1–64 chars) on the object form of `ResolvedBy` records the surface/adapter that answered the request (`terminal` for observed/pane prompts cleared in the terminal, `local` for CLI/attach, `console`, `host`, or the channel/module adapter name).
+- **Owner feed `tell`**: `session.tell` with `target: "owner"` (for authorized callers) writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed and returns `{ delivery: "delivered", itemId }`.
+- **Module API (`KernelContext`)**:
+  - `requests.list(origin, opts?)` and `requests.onChange(origin, fn)` (live committed `request.opened` / `request.resolved` events visible to `origin`; ID-10 `moduleOriginRefusal` enforced for external modules).
+  - `attention.onChange(origin, fn)` (live committed `Attention` updates visible to `origin` per LN-11; ID-10 `moduleOriginRefusal` enforced for external modules).
+  - `notices.read(origin, opts?)`, `notices.ack(origin, opts)`, and `notices.onChange(origin, fn)` (owner feed access across owner principals; ID-10 `moduleOriginRefusal` and `origin.kind === "human"` enforced for external modules).
+- **CLI**: `aio requests [--session <key>] [--json]` (exits 0, 2 usage, 65 `not_found`, 69 older daemon, 77 not allowed). `aio notify [--all] [--follow] [--json] [--no-ack]` adds `--no-ack` for non-destructive feed reads.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
 |---|---|
 | `aio run --agent <name> --run-id <id> --cwd <dir> [--env K=V…] [--preset/--model/--effort/--profile …] [--input-id <id>] [--correlation <id>] -- <指令>` | `run.start`，阻塞到 `run.ended`，以 `exitCode` 退出；有 feature `waits` 时带只记 feed 的人等待者（`upstream: { person: <本地的人>, route: "none" }`），打印结局后把那一行标为已读；这个人的活跃等待已满（`limit`）时不带等待照常运行，多一行提示（§4.15） |
 | `aio run … --detach -- <指令>` | `run.start` 带 `upstream: { person: <本地的人> }`，马上返回；`aio wait <runId>`、`aio notify` 告诉你结果。运行已经在跑、你还不是它的等待者时，另发 `wait.add` 给你登记一个。没有 feature `waits` 的守护进程上拒绝（退出码 69），等待已满退出码 75 |
-| `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner]` / `aio wait list \| remove <id> \| resume <id>` / `aio notify [--all] [--follow]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15）；`aio wait` 遇到 `needs_you` 退出 10 |
+| `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner]` / `aio wait list \| remove <id> \| resume <id>` / `aio notify [--all] [--follow] [--json] [--no-ack]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15、§4.38）；`aio wait` 遇到 `needs_you` 退出 10 |
+| `aio requests [--session <key>] [--json]` | `requests.list` (§4.38); lists open pending requests across sessions (exits 65 `not_found`, 69 older daemon, 77 not allowed) |
 | `aio tell <target> <line…> [--body …] [--from …] [--id …] [--json]` / `aio ask <target> <line…> [--waiter …] [--json]` | `session.tell`（notice, `expect: "none"`, never needs a waiter; exits 0 delivered/queued, 65 unknown_recipient/self, 75 rate/loop, 77 shared_session） / `session.ask`（request, `expect: "reply"`, requires waiter else 65 `no_waiter`）（§4.35） |
 | `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]` / `aio listen add\|status\|stop\|next\|consent\|timer …` | `listen.*`（§4.35）：attach/inspect/stop listeners, claim/long-poll batches (exit 124 on timeout), manage echo-proved pane consent, and arm/list/cancel durable follow-up timers |
 | `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]` | `dispatched.list` (§4.37, EX-9); lists durable dispatch records (`--by` forward, `--of` reverse, `--orphaned` waited on by nobody); `aio run --by` and `aio new --by` default to `$AIO_SESSION_KEY` |
