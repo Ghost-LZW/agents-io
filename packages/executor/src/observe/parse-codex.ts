@@ -1,4 +1,5 @@
 import type { Body, HarnessEvent, ItemMedia, ItemSummary } from '@agents-io/protocol';
+import type { ClaudeInputLine } from './parse-claude.js';
 
 /*
  * Codex rollout lines → session events, passively (docs/design/observe-only §4.4, §15.4).
@@ -65,6 +66,64 @@ export function codexOpensTurn(value: unknown): boolean {
   return p?.type === 'task_started';
 }
 
+const SLASH_CMD = /^(\/[A-Za-z0-9][\w:.-]*)(?:\s|$)/;
+
+/**
+ * A Codex rollout line as a typed-input receipt (observe-only §5.3 step 6): matches `event_msg`
+ * `item_completed` with `item.type === "UserMessage"` (and legacy `event_msg` `user_message`), plus
+ * compaction records for `/compact`.
+ */
+export function codexInputLine(value: unknown): ClaudeInputLine | undefined {
+  const v = value as Line | null;
+  if (!v || typeof v !== 'object') return undefined;
+  if (v.type === 'compacted') return { k: 'compact' };
+  if (v.type !== 'event_msg') return undefined;
+  const p = v.payload as Line | undefined;
+  if (!p || typeof p !== 'object') return undefined;
+  if (p.type === 'item_completed') {
+    const item = p.item as Line | undefined;
+    if (!item || typeof item !== 'object') return undefined;
+    if (item.type === 'ContextCompaction') return { k: 'compact' };
+    if (item.type !== 'UserMessage') return undefined;
+    const text = extractUserPlainText(item);
+    if (!text) return undefined;
+    const slash = SLASH_CMD.exec(text)?.[1];
+    return slash ? { k: 'command', name: slash } : { k: 'prompt', text };
+  }
+  if (p.type === 'user_message') {
+    const raw =
+      typeof p.message === 'string' && p.message.trim()
+        ? p.message
+        : typeof p.text === 'string' && p.text.trim()
+          ? p.text
+          : Array.isArray(p.content)
+            ? extractUserPlainText(p)
+            : '';
+    const cleaned = raw.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+    if (!cleaned || CODEX_NOISE_RE.test(cleaned) || CODEX_WAKE_RE.test(cleaned)) return undefined;
+    const slash = SLASH_CMD.exec(cleaned)?.[1];
+    return slash ? { k: 'command', name: slash } : { k: 'prompt', text: cleaned };
+  }
+  return undefined;
+}
+
+function extractUserPlainText(item: Line): string {
+  const texts: string[] = [];
+  if (typeof item.text === 'string') {
+    const cleaned = item.text.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+    if (cleaned && !CODEX_NOISE_RE.test(cleaned)) texts.push(cleaned);
+  }
+  const content = Array.isArray(item.content) ? (item.content as Line[]) : [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object' || typeof part.text !== 'string') continue;
+    const cleaned = part.text.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+    if (cleaned && !CODEX_NOISE_RE.test(cleaned)) texts.push(cleaned);
+  }
+  const plain = texts.join('\n').trim();
+  if (!plain || CODEX_WAKE_RE.test(plain)) return '';
+  return plain;
+}
+
 function levelOf(b: Body): HarnessEvent['level'] {
   switch (b.t) {
     case 'item.started':
@@ -97,6 +156,11 @@ interface CodexTurn {
   interim?: string;
   lastWords?: string;
   finalEmitted: boolean;
+  /** `turn.started` is deferred until the first turn item (so `UserMessage` carries it for OV-4 receipt mapping). */
+  startedEmitted: boolean;
+  startTs: number;
+  /** First user prompt text emitted on this turn (deduplicates rollouts that emit both `user_message` and `item_completed(UserMessage)`). */
+  emittedUserText?: string;
   itemSeq: number;
 }
 
@@ -156,6 +220,11 @@ export class CodexTranscriptParser {
     return this.turn !== undefined;
   }
 
+  /** True while `task_started` opened a turn whose `turn.started` is deferred until its first item. */
+  get turnStartPending(): boolean {
+    return this.turn !== undefined && !this.turn.startedEmitted;
+  }
+
   get turnId(): string | undefined {
     return this.turn?.turnId;
   }
@@ -174,6 +243,10 @@ export class CodexTranscriptParser {
     if (!v || typeof v !== 'object') return;
     if (v.type === 'turn_context' && typeof v.payload?.model === 'string' && v.payload.model) this.model = v.payload.model;
     else if (v.type === 'thread_settings_applied' && typeof v.payload?.model === 'string' && v.payload.model) this.model = v.payload.model;
+    else if (v.type === 'event_msg' && v.payload?.type === 'thread_settings_applied') {
+      const m = v.payload?.thread_settings?.model ?? v.payload?.model;
+      if (typeof m === 'string' && m) this.model = m;
+    }
   }
 
   /** No separate pre-opening plan scan needed for Codex rollouts yet. */
@@ -229,12 +302,29 @@ export class CodexTranscriptParser {
         const trigger = p.turn_attribution?.turn_trigger;
         const initiator: 'foreign' | 'harness' = trigger === undefined || trigger === null || trigger === 'user' ? 'foreign' : 'harness';
         const turnId = `o:${rawTurn}`;
-        this.turn = { turnId, initiator, finalEmitted: false, itemSeq: 0 };
-        this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
+        // Defer emitting `turn.started` until the first turn item (typically `UserMessage`) so `PaneInput.lineEvents`
+        // sees `turn.started` alongside the prompt receipt on the same line.
+        this.turn = { turnId, initiator, finalEmitted: false, startedEmitted: false, startTs: this.ts, itemSeq: 0 };
+        return;
+      }
+      case 'thread_settings_applied': {
+        const m = p.thread_settings?.model ?? p.model;
+        if (typeof m === 'string' && m) this.model = m;
+        return;
+      }
+      case 'user_message': {
+        const text =
+          typeof p.message === 'string' && p.message.trim()
+            ? p.message
+            : typeof p.text === 'string' && p.text.trim()
+              ? p.text
+              : '';
+        const synthetic: Line = text ? { content: [{ type: 'text', text }] } : Array.isArray(p.content) ? { content: p.content } : { content: [] };
+        this.onItemCompleted({ type: 'UserMessage', id: typeof p.id === 'string' ? p.id : undefined, ...synthetic }, ord, typeof p.turn_id === 'string' ? p.turn_id : undefined);
         return;
       }
       case 'item_completed':
-        this.onItemCompleted(p.item as Line | undefined, ord);
+        this.onItemCompleted(p.item as Line | undefined, ord, typeof p.turn_id === 'string' ? p.turn_id : undefined);
         return;
       case 'task_complete': {
         if (!this.turn) return;
@@ -260,6 +350,9 @@ export class CodexTranscriptParser {
         return;
       }
       case 'token_count': {
+        // Do not flush a deferred `task_started` on pre-turn `token_count` accounting lines, or `UserMessage`
+        // on the next line would lose `turn.started` for OV-4 host receipt mapping.
+        if (this.turn && !this.turn.startedEmitted) return;
         const info = p.info?.last_token_usage ?? p.info?.total_token_usage;
         if (info && typeof info === 'object') {
           const usage: Record<string, number> = {};
@@ -273,16 +366,30 @@ export class CodexTranscriptParser {
     }
   }
 
-  private ensureTurn(ord: string, initiator: 'foreign' | 'harness'): CodexTurn {
+  private flushStart(): void {
+    const t = this.turn;
+    if (!t || t.startedEmitted) return;
+    t.startedEmitted = true;
+    this.out.push({
+      ts: t.startTs,
+      turnId: t.turnId,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'turn.started', turnId: t.turnId, inputIds: [], replyRoute: null, initiator: t.initiator },
+    });
+  }
+
+  private ensureTurn(ord: string, initiator: 'foreign' | 'harness', rawTurnId?: string): CodexTurn {
     if (!this.turn) {
-      const turnId = `o:${this.o.fileKey}:${ord}`;
-      this.turn = { turnId, initiator, finalEmitted: false, itemSeq: 0 };
-      this.emit({ t: 'turn.started', turnId, inputIds: [], replyRoute: null, initiator });
+      const turnId = `o:${rawTurnId && rawTurnId.length > 0 ? rawTurnId : `${this.o.fileKey}:${ord}`}`;
+      this.turn = { turnId, initiator, finalEmitted: false, startedEmitted: false, startTs: this.ts, itemSeq: 0 };
     }
+    this.flushStart();
     return this.turn;
   }
 
-  private onItemCompleted(item: Line | undefined, ord: string): void {
+  private onItemCompleted(item: Line | undefined, ord: string, rawTurnId?: string): void {
     if (!item || typeof item !== 'object' || typeof item.type !== 'string') return;
     const maxPreview = this.o.previewChars ?? 400;
     const nextSeq = this.turn ? ++this.turn.itemSeq : ++this.seq;
@@ -292,7 +399,10 @@ export class CodexTranscriptParser {
       case 'UserMessage': {
         const u = parseUserMessage(item);
         if (u.kind === 'none') return;
-        const turn = this.ensureTurn(ord, u.kind === 'wake' ? 'harness' : 'foreign');
+        const userSig = u.fullText ?? u.title;
+        if (this.turn?.emittedUserText !== undefined && this.turn.emittedUserText === userSig) return;
+        const turn = this.ensureTurn(ord, u.kind === 'wake' ? 'harness' : 'foreign', rawTurnId);
+        turn.emittedUserText = userSig;
         if (u.kind === 'wake' || turn.initiator === 'harness') {
           this.out.push({
             ts: this.ts,
@@ -322,7 +432,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'AgentMessage': {
-        const turn = this.ensureTurn(ord, 'harness');
+        const turn = this.ensureTurn(ord, 'harness', rawTurnId);
         const text = extractAgentText(item);
         if (!text) return;
         const isFinal = item.phase === 'final_answer';
@@ -339,7 +449,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'Reasoning': {
-        this.ensureTurn(ord, 'harness');
+        this.ensureTurn(ord, 'harness', rawTurnId);
         const parts = Array.isArray(item.summary_text) ? (item.summary_text as unknown[]).filter((s): s is string => typeof s === 'string') : [];
         const said = parts.join('\n\n') || (typeof item.text === 'string' ? item.text : '');
         const summary: ItemSummary = { itemId, type: 'reasoning', title: oneLine(said, 120) || 'thinking', status: 'completed' };
@@ -347,7 +457,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'CommandExecution': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const rawCmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : '';
         const cmd = stripShellWrapper(rawCmd);
@@ -367,7 +477,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'FileChange': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const changes = Array.isArray(item.changes) ? (item.changes as Line[]) : [];
         const paths = changes.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
@@ -387,7 +497,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'McpToolCall': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const server = typeof item.server === 'string' ? item.server : typeof item.serverName === 'string' ? item.serverName : 'mcp';
         const name = typeof item.tool === 'string' ? item.tool : typeof item.toolName === 'string' ? item.toolName : 'tool';
@@ -406,7 +516,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'ImageView': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const path = typeof item.path === 'string' ? item.path : typeof item.file_path === 'string' ? item.file_path : undefined;
         const summary: ItemSummary = {
@@ -421,7 +531,7 @@ export class CodexTranscriptParser {
       }
       case 'SubAgentActivity':
       case 'CollabAgentToolCall': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const isError = item.status === 'failed';
         const agentPath = typeof item.agent_path === 'string' ? item.agent_path : '';
@@ -444,7 +554,7 @@ export class CodexTranscriptParser {
         return;
       }
       case 'Extension': {
-        this.ensureTurn(ord, 'harness').interim = undefined;
+        this.ensureTurn(ord, 'harness', rawTurnId).interim = undefined;
         this.results += 1;
         const name = typeof item.name === 'string' ? item.name : typeof item.extension === 'string' ? item.extension : 'extension';
         const isWeb = name === 'web.search' || name === 'web_search';
@@ -478,6 +588,7 @@ export class CodexTranscriptParser {
   private complete(status: 'completed' | 'interrupted' | 'failed' | 'ambiguous', error?: { code: string; retryable: boolean; message?: string }, durationMs?: number): void {
     const t = this.turn;
     if (!t) return;
+    this.flushStart();
     if (t.lastWords && !t.finalEmitted && status !== 'ambiguous') {
       this.emit({ t: 'text.snapshot', text: t.lastWords, final: true });
       t.finalEmitted = true;
@@ -488,6 +599,7 @@ export class CodexTranscriptParser {
   }
 
   private emit(body: Body, itemId?: string): void {
+    if (this.turn && !this.turn.startedEmitted && body.t !== 'turn.started') this.flushStart();
     const turnId = body.t === 'turn.started' || body.t === 'turn.completed' ? body.turnId : this.turn?.turnId;
     this.out.push({
       ts: this.ts,

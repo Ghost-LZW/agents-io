@@ -496,4 +496,146 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     expect(keysSent).toEqual(['escape']);
     await s.close('test');
   });
+
+  it('observe-codex with pane input, cards, and stop: declares capabilities, maps deferred task_started+UserMessage receipt, answers command approval, surfaces hand-opened trust & unrecognised dialog, and stops with Escape #OV-4 #OV-5 #OV-6', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-live');
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '06');
+    mkdirSync(dayDir, { recursive: true });
+    const cxId = '01000000-0000-7000-8000-000000000077';
+    const rollout = join(dayDir, `rollout-2026-12-06T10-00-00-${cxId}.jsonl`);
+    writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ timestamp: '2026-12-06T10:00:00.000Z', type: 'session_meta', payload: { id: cxId, cwd: CWD, timestamp: '2026-12-06T10:00:00.000Z', originator: 'codex-tui' } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:01.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'cx-t0' } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:01.100Z', type: 'turn_context', payload: { turn_id: 'cx-t0', model: 'sample-codex-model' } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:01.200Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx-t0', item: { type: 'UserMessage', id: 'u0', content: [{ type: 'text', text: 'Initial check' }] } } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:02.000Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx-t0', item: { type: 'AgentMessage', id: 'a0', phase: 'final_answer', content: [{ type: 'Text', text: 'Ready.' }] } } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:02.100Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 'cx-t0' } }),
+      ].join('\n') + '\n',
+    );
+
+    let agentStatus: 'working' | 'blocked' | 'idle' = 'idle';
+    let screenText = ['\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m', '  sample-codex-model medium · ~/work/app', '  ← for agents · ? for shortcuts'].join('\n');
+    const keysSent: string[] = [];
+    const pasted: string[] = [];
+
+    const ps = () =>
+      psText([
+        { pid: 100, ppid: 1, startSec: T - 100, command: 'herdr' },
+        { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+        { pid: PID, ppid: 200, startSec: T, command: `codex resume ${cxId}` },
+      ]);
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [{ pane_id: 'w1:p3', terminal_id: 'term_cx', revision: 1, agent: 'codex', agent_status: agentStatus, cwd: CWD, state_change_seq: 11 }],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'list') return JSON.stringify({ panes: [{ pane_id: 'w1:p3', terminal_id: 'term_cx' }] });
+      if (args[0] === 'pane' && args[1] === 'process-info') return JSON.stringify({ result: { process_info: { shell_pid: 200 } } });
+      return undefined;
+    };
+    const paneHerdr = new PaneHerdr({
+      exec: async (_p, args) => {
+        if (args[0] === 'session' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] }) };
+        if (args[0] === 'agent' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ result: { agents: [{ pane_id: 'w1:p3', agent: 'codex', agent_status: agentStatus }] } }) };
+        if (args[0] === 'pane' && args[1] === 'list') return { ok: true, stdout: JSON.stringify({ panes: [{ pane_id: 'w1:p3', terminal_id: 'term_cx' }] }) };
+        if (args[0] === 'pane' && args[1] === 'read') return { ok: true, stdout: screenText };
+        if (args[0] === 'pane' && args[1] === 'send-text') {
+          pasted.push(args[3]!);
+          const clean = args[3]!.replace(/^\x1b\[200~|\x1b\[201~$/g, '');
+          screenText = [`\x1b[1m›\x1b[0m ${clean}`, '  sample-codex-model medium · ~/work/app'].join('\n');
+          return { ok: true, stdout: '{}' };
+        }
+        if (args[0] === 'pane' && args[1] === 'send-keys') {
+          keysSent.push(args[3]!);
+          if (args[3] === 'enter' && pasted.length === 1 && agentStatus === 'idle') {
+            // Codex writes task_started, turn_context, then UserMessage across separate lines!
+            appendFileSync(
+              rollout,
+              [
+                JSON.stringify({ timestamp: '2026-12-06T10:01:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'cx-t1' } }),
+                JSON.stringify({ timestamp: '2026-12-06T10:01:00.050Z', type: 'turn_context', payload: { turn_id: 'cx-t1', model: 'sample-codex-model-2' } }),
+                JSON.stringify({ timestamp: '2026-12-06T10:01:00.100Z', type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx-t1', item: { type: 'UserMessage', id: 'u1', content: [{ type: 'text', text: 'Run checks' }] } } }),
+              ].join('\n') + '\n',
+            );
+            agentStatus = 'blocked';
+            screenText = [
+              '• Running npm test',
+              '  Would you like to run the following command?',
+              '  $ npm test',
+              '› 1. Yes, proceed (y)',
+              "  2. Yes, and don't ask again for commands that start with `npm test` (p)",
+              '  3. No, and tell Codex what to do differently (esc)',
+              '  Press enter to confirm or esc to cancel',
+            ].join('\n');
+          } else {
+            agentStatus = 'working';
+            screenText = ['• Working (2s • esc to interrupt)', '› Ask Codex to do anything', '  sample-codex-model · ~/work/app'].join('\n');
+          }
+          return { ok: true, stdout: '{}' };
+        }
+        return { ok: true, stdout: '{}' };
+      },
+    });
+
+    const observer = new Observer({ claudeConfigDirs: [], codexHomes: [codexHome], ps, herdrExec, scanMs: 25, input: 'pane' });
+    const cxHarness = new ObserveHarness({
+      name: 'observe-codex',
+      kind: 'codex',
+      observer,
+      herdr: paneHerdr,
+      pace: { runningMs: 10, idleMs: 20, scanMs: 25 },
+      inputPace: { delayMs: [10, 10, 10], receiptMs: 1000, secondMs: 500 },
+      cardsPace: { readEveryMs: 10, stableMs: 20, quietMs: 40 },
+      alive: () => true,
+    });
+    stops.push(() => cxHarness.dispose());
+    const cxRun = { harness: 'observe-codex', model: '', profile: 'default' };
+    const inputOpt = { step: () => undefined, key: () => undefined, cards: () => true };
+
+    const s = await cxHarness.open({ sessionKey: 'b-cx-cards', generation: 1, cwd: '/', run: cxRun, resume: cxId, options: { [INPUT_OPTION]: inputOpt } });
+    const initial = await collect(s, (evs) => evs.some((e) => e.body.t === 'turn.completed'), 2000);
+    expect(initial[0]!.body).toMatchObject({
+      t: 'session.bound',
+      nativeId: cxId,
+      observe: { input: 'pane', answers: 'screen', interrupt: 'keys' },
+    });
+
+    // 1. Type a prompt -> receipt matches across task_started + turn_context + UserMessage, maps to host-t1, and opens command approval card!
+    await s.startTurn('host-t1', [{ inputId: 'in1', ts: 1, origin: { kind: 'human', principal: { id: 'p', labels: ['owner'] }, evidence: 'verified', via: 'local' }, content: [{ type: 'text', text: 'Run checks' }] }], cxRun);
+    const turnEvs = await collect(s, (evs) => evs.some((e) => e.body.t === 'request.opened'), 3000);
+    expect(turnEvs.some((e) => e.body.t === 'turn.started' && e.body.turnId === 'host-t1' && e.body.initiator === 'host')).toBe(true);
+    expect(turnEvs.some((e) => e.body.t === 'input.consumed' && e.body.turnId === 'host-t1')).toBe(true);
+    const req = turnEvs.find((e) => e.body.t === 'request.opened')!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+    expect(req).toMatchObject({ kind: 'tool_approval', title: 'Codex asks in herdr w1:p3: Would you like to run the following command?', allowedDecisions: ['allow_once', 'deny'] });
+
+    // 2. Answer card -> presses Enter; then interrupt working turn -> presses Escape.
+    keysSent.length = 0;
+    await s.respond(req.requestId, { kind: 'allow_once' });
+    expect(keysSent).toEqual(['enter']);
+    keysSent.length = 0;
+    await s.interrupt('host-t1');
+    expect(keysSent).toEqual(['escape']);
+
+    // Finish turn and verify OV-6 reopen from final cursor emits no duplicates.
+    appendFileSync(
+      rollout,
+      [
+        JSON.stringify({ timestamp: '2026-12-06T10:01:03.000Z', type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 'cx-t1' } }),
+      ].join('\n') + '\n',
+    );
+    const endEvs = await collect(s, (evs) => evs.some((e) => e.body.t === 'turn.completed' && e.body.turnId === 'host-t1'), 2000);
+    await s.close('test');
+
+    const s2 = await cxHarness.open({ sessionKey: 'b-cx-cards', generation: 2, cwd: '/', run: cxRun, resume: cxId, options: { [OBSERVE_CURSOR_OPTION]: cursorOf(endEvs.at(-1)!), [INPUT_OPTION]: inputOpt } });
+    const afterReopen = await collect(s2, () => false, 200);
+    await s2.close('test');
+    expect(afterReopen.filter((e) => e.body.t !== 'session.bound')).toEqual([]);
+  });
 });

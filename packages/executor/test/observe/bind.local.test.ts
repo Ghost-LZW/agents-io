@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Binder, type BindCandidate, type BindFiles, type BindProc, type Binding } from '../../src/observe/bind.js';
@@ -180,6 +180,14 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
     expect(argvSessionId('claude --resume --verbose')).toBeUndefined();
     expect(argvSessionId('claude --resume ../x')).toBeUndefined();
     expect(argvSessionId('claude --continue')).toBeUndefined();
+    // Codex resume forms (including flags before/after resume, rejecting --last and the word `resume` inside prompts).
+    expect(argvSessionId('codex resume 01000000-0000-7000-8000-000000000001', 'codex')).toBe('01000000-0000-7000-8000-000000000001');
+    expect(argvSessionId('codex --yolo resume -m sample-model 01000000-0000-7000-8000-000000000002', 'codex')).toBe('01000000-0000-7000-8000-000000000002');
+    expect(argvSessionId('codex resume --enable flag-x 01000000-0000-7000-8000-000000000003', 'codex')).toBe('01000000-0000-7000-8000-000000000003');
+    expect(argvSessionId('codex please resume fix-login', 'codex')).toBeUndefined();
+    expect(argvSessionId('codex -m sample-model "help me resume task-1"', 'codex')).toBeUndefined();
+    expect(argvSessionId('codex resume --last', 'codex')).toBeUndefined();
+    expect(argvSessionId('codex resume --last follow-up', 'codex')).toBeUndefined();
   });
 
   it('where it runs: the first multiplexer and the first terminal up the chain; an agents-io ancestor', () => {
@@ -338,5 +346,92 @@ describe('discovery (observe-only §3.1, §3.2)', () => {
       [203, 'pane'],
       [204, 'none'],
     ]);
+  });
+
+  it('Codex disambiguation: binds by open rollout fd, resume argv, or sole startup-matched session_meta active after later rollouts; stays unbound with actionable note when ambiguous', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-home');
+    const app = join(base, 'app');
+    const app2 = join(base, 'app2');
+    mkdirSync(app, { recursive: true });
+    mkdirSync(app2, { recursive: true });
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '05');
+    mkdirSync(dayDir, { recursive: true });
+    const writeRollout = (name: string, id: string, cwd: string, metaSec: number, mtimeSec: number) => {
+      const p = join(dayDir, name);
+      const lines = [
+        { timestamp: new Date((metaSec + 300) * 1000).toISOString(), type: 'session_meta', payload: { id, cwd, timestamp: new Date(metaSec * 1000).toISOString(), originator: 'codex-tui', thread_source: 'user' } },
+        { timestamp: new Date((metaSec + 301) * 1000).toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      ];
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      utimesSync(p, new Date(mtimeSec * 1000), new Date(mtimeSec * 1000));
+      return p;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const startA = nowSec - 7200;
+    const idA1 = '01000000-0000-7000-8000-000000000011';
+    const idA2 = '01000000-0000-7000-8000-000000000012';
+    const idB1 = '01000000-0000-7000-8000-000000000021';
+    const idB2 = '01000000-0000-7000-8000-000000000022';
+    const idOpen = '01000000-0000-7000-8000-000000000031';
+
+    // In `app`: idA1 started +1.4s after pid 301 and was updated strictly AFTER idA2 (which started 1h later and stopped).
+    writeRollout(`rollout-a1-${idA1}.jsonl`, idA1, app, startA + 1.4, nowSec - 10);
+    writeRollout(`rollout-a2-${idA2}.jsonl`, idA2, app, startA + 3600, nowSec - 600);
+
+    // In `app2`: idB1 started +1s after pid 302, but idB2 (started 1h later) was modified MORE recently -> ambiguous!
+    writeRollout(`rollout-b1-${idB1}.jsonl`, idB1, app2, startA + 1, nowSec - 1000);
+    writeRollout(`rollout-b2-${idB2}.jsonl`, idB2, app2, startA + 3600, nowSec - 5);
+
+    // For pid 303: holds idOpen open directly via openFiles (even with other rollouts in app2).
+    const openFile = writeRollout(`rollout-open-${idOpen}.jsonl`, idOpen, app2, startA - 500, nowSec - 2);
+
+    const fakes: FakeProc[] = [
+      { pid: 10, ppid: 1, startSec: startA - 100, command: 'herdr' },
+      { pid: 20, ppid: 10, startSec: startA - 90, command: '-zsh' },
+      { pid: 21, ppid: 10, startSec: startA - 90, command: '-zsh' },
+      { pid: 22, ppid: 10, startSec: startA - 90, command: '-zsh' },
+      { pid: 301, ppid: 20, startSec: startA, command: 'codex' },
+      { pid: 302, ppid: 21, startSec: startA, command: 'codex' },
+      { pid: 303, ppid: 22, startSec: startA + 50, command: 'codex' },
+    ];
+    const herdrExec = async (_p: string, args: readonly string[]) => {
+      if (args[0] === 'session' && args[1] === 'list') return JSON.stringify({ sessions: [{ name: 'default', default: true, running: true }] });
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return JSON.stringify({
+          result: {
+            agents: [
+              { pane_id: 'w1:p1', terminal_id: 't1', revision: 1, agent: 'codex', agent_status: 'idle', cwd: app },
+              { pane_id: 'w1:p2', terminal_id: 't2', revision: 1, agent: 'codex', agent_status: 'idle', cwd: app2 },
+              { pane_id: 'w1:p3', terminal_id: 't3', revision: 1, agent: 'codex', agent_status: 'idle', cwd: app2 },
+            ],
+          },
+        });
+      }
+      if (args[0] === 'pane' && args[1] === 'process-info') {
+        const pane = args[args.indexOf('--pane') + 1];
+        const shell_pid = pane === 'w1:p1' ? 20 : pane === 'w1:p2' ? 21 : 22;
+        return JSON.stringify({ result: { process_info: { shell_pid } } });
+      }
+      return undefined;
+    };
+
+    const list = await new Discovery({
+      claudeConfigDirs: [],
+      codexHomes: [codexHome],
+      ps: () => psText(fakes),
+      herdrExec,
+      home: base,
+      cwdRoots: [base],
+      input: 'pane',
+      now: () => nowSec * 1000,
+      openFiles: (pid) => (pid === 303 ? { cwd: app2, files: [openFile] } : { cwd: pid === 301 ? app : app2, files: [] }),
+    }).scan();
+
+    const byPid = new Map(list.map((l) => [l.pid, l.entry]));
+    expect(byPid.get(301)).toMatchObject({ bound: true, nativeId: idA1, input: 'pane' });
+    expect(byPid.get(302)).toMatchObject({ bound: false, input: 'pane', note: expect.stringMatching(/can't tell them apart.*codex resume <id>/) });
+    expect(byPid.get(303)).toMatchObject({ bound: true, nativeId: idOpen, input: 'pane' });
   });
 });

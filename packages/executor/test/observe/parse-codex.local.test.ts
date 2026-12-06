@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HarnessEvent, ItemSummary } from '@agents-io/protocol';
-import { CodexTranscriptParser, codexOpensTurn } from '../../src/observe/parse-codex.js';
+import { CodexTranscriptParser, codexInputLine, codexOpensTurn } from '../../src/observe/parse-codex.js';
 
 function parseLines(lines: unknown[], after?: (p: CodexTranscriptParser) => HarnessEvent[]): HarnessEvent[] {
   const p = new CodexTranscriptParser({ fileKey: 'cx123456', cwd: '/home/dev/src/app', now: () => 0 });
@@ -159,5 +159,61 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!.turnId).toBe('o:t-wake');
     expect((wakes[0]!.body as { message: string }).message).toBe('a background task finished');
+  });
+
+  it('codexInputLine recognises UserMessage, legacy user_message, slash commands, and compaction receipts while ignoring wake/context noise', () => {
+    expect(
+      codexInputLine({
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'UserMessage', content: [{ type: 'text', text: 'Run all tests' }] } },
+      }),
+    ).toEqual({ k: 'prompt', text: 'Run all tests' });
+    expect(
+      codexInputLine({
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't1', item: { type: 'UserMessage', content: [{ type: 'text', text: '/compact now' }] } },
+      }),
+    ).toEqual({ k: 'command', name: '/compact' });
+    expect(codexInputLine({ type: 'event_msg', payload: { type: 'user_message', message: 'Legacy prompt' } })).toEqual({ k: 'prompt', text: 'Legacy prompt' });
+    expect(codexInputLine({ type: 'compacted', payload: {} })).toEqual({ k: 'compact' });
+    expect(codexInputLine({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'ContextCompaction' } } })).toEqual({ k: 'compact' });
+    expect(
+      codexInputLine({
+        type: 'event_msg',
+        payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '<task-notification>bg done</task-notification>' }] } },
+      }),
+    ).toBeUndefined();
+    expect(
+      codexInputLine({
+        type: 'event_msg',
+        payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: '<environment_context><cwd>/app</cwd></environment_context>' }] } },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('defers turn.started from task_started onto the first turn item (UserMessage) even across token_count, and deduplicates user_message + item_completed(UserMessage)', () => {
+    const p = new CodexTranscriptParser({ fileKey: 'cx123456', now: () => 0 });
+    expect(p.line({ timestamp: '2026-12-06T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't-defer' } })).toEqual([]);
+    expect(p.turnOpen).toBe(true);
+    expect(p.turnStartPending).toBe(true);
+    expect(p.turnId).toBe('o:t-defer');
+    // Pre-turn token_count must not flush turn.started early before UserMessage.
+    expect(p.line({ timestamp: '2026-12-06T10:00:00.050Z', type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10 } } } })).toEqual([]);
+    expect(p.turnStartPending).toBe(true);
+    const onUser = p.line({
+      timestamp: '2026-12-06T10:00:00.100Z',
+      type: 'event_msg',
+      payload: { type: 'user_message', turn_id: 't-defer', message: 'Hello Codex' },
+    });
+    expect(p.turnStartPending).toBe(false);
+    expect(onUser.map((e) => e.body.t)).toEqual(['turn.started', 'item.completed']);
+    expect(onUser[0]!.body).toMatchObject({ t: 'turn.started', turnId: 'o:t-defer', initiator: 'foreign' });
+    // Matching item_completed(UserMessage) on the same turn is deduplicated.
+    const dup = p.line({
+      timestamp: '2026-12-06T10:00:00.120Z',
+      type: 'event_msg',
+      payload: { type: 'item_completed', turn_id: 't-defer', item: { type: 'UserMessage', id: 'u1', content: [{ type: 'text', text: 'Hello Codex' }] } },
+    });
+    expect(dup).toEqual([]);
   });
 });

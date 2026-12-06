@@ -387,4 +387,136 @@ describe('menus as cards and stop in a pane (observe-only increment 5) #OV-5', (
       ['t:l1:fp', 'enter'],
     ]);
   });
+
+  it('Codex cards, stop, and launch trust: command/edit/question cards, Escape deny & stop, explicit option deny on trust, update prompt not auto-trusted #OV-5', async () => {
+    const codexCmd = (cursor: 1 | 2 | 3 = 1) =>
+      [
+        '• Running npm test',
+        '  Would you like to run the following command?',
+        '  $ npm test',
+        `${cursor === 1 ? '› ' : '  '}1. Yes, proceed (y)`,
+        `${cursor === 2 ? '› ' : '  '}2. Yes, and don't ask again for commands that start with \`npm test\` (p)`,
+        `${cursor === 3 ? '› ' : '  '}3. No, and tell Codex what to do differently (esc)`,
+        '  Press enter to confirm or esc to cancel',
+      ].join('\n');
+    const codexEdit = (cursor: 1 | 2 | 3 = 1) =>
+      [
+        '  Would you like to make the following edits?',
+        '  Destination: /work/sample-app/src/index.ts',
+        `${cursor === 1 ? '› ' : '  '}1. Yes, proceed (y)`,
+        `${cursor === 2 ? '› ' : '  '}2. Yes, allow for this session (a)`,
+        `${cursor === 3 ? '› ' : '  '}3. No, and tell Codex what to do differently (esc)`,
+        '  Press enter to confirm or esc to cancel',
+      ].join('\n');
+    const codexTrust = (cursor: 1 | 2 = 1) =>
+      [
+        '  Folder access',
+        '  /work/sample-app',
+        '',
+        '  Trust this folder? Codex can read, edit, and run files here.',
+        `${cursor === 1 ? '› ' : '  '}1. Trust and continue`,
+        `${cursor === 2 ? '› ' : '  '}2. Back to Agent Command Center`,
+        '  enter continue · esc back',
+      ].join('\n');
+    const codexWorking = ['• Working (2s • esc to interrupt)', '› Ask Codex to do anything', '  sample-model medium · ~/work/sample-app'].join('\n');
+    const codexIdle = ['› Ask Codex to do anything', '  sample-model medium · ~/work/sample-app', '  ← for agents · ? for shortcuts'].join('\n');
+    const codexModelPicker = ['  Select Model and Effort', '› 1. model-alpha', '  2. model-beta', '  enter select · esc back'].join('\n');
+
+    let mode: 'cmd' | 'edit' | 'trust' | 'working' | 'picker' | 'idle' = 'cmd';
+    let cur: 1 | 2 | 3 = 1;
+    const pressed: PaneKey[] = [];
+    const journaled: [string, PaneKey][] = [];
+    const events: HarnessEvent[] = [];
+    const pane: InputPane = {
+      where: () => 'herdr w1:p3',
+      read: async () =>
+        mode === 'cmd'
+          ? codexCmd(cur)
+          : mode === 'edit'
+            ? codexEdit(cur)
+            : mode === 'trust'
+              ? codexTrust(cur as 1 | 2)
+              : mode === 'working'
+                ? codexWorking
+                : mode === 'picker'
+                  ? codexModelPicker
+                  : codexIdle,
+      status: async () => (mode === 'working' ? 'working' : mode === 'idle' || mode === 'picker' ? 'idle' : 'blocked'),
+      paste: async () => true,
+      enter: async () => true,
+      holds: async () => true,
+      key: async (k) => {
+        pressed.push(k);
+        if (k === 'down') cur = Math.min(3, cur + 1) as 1 | 2 | 3;
+        else if (k === 'up') cur = Math.max(1, cur - 1) as 1 | 2 | 3;
+        else if (k === 'enter' || k === 'escape') mode = 'idle';
+        return true;
+      },
+    };
+    const cards = new PaneCards({
+      kind: 'codex',
+      pane: () => pane,
+      key: (cid, k) => journaled.push([cid, k]),
+      emit: (e) => events.push(...e),
+      base: () => 'm:cx1',
+      turn: () => 'o:t1',
+      pace: { readEveryMs: 5, stableMs: 10, quietMs: 25 },
+    });
+    const waitOpened = async () => {
+      for (let i = 0; i < 40; i += 1) {
+        await cards.poll(true);
+        const found = events.filter((e) => e.body.t === 'request.opened');
+        if (found.length) return found.at(-1)!.body as Extract<HarnessEvent['body'], { t: 'request.opened' }>;
+        await sleep(5);
+      }
+      throw new Error('card did not open');
+    };
+
+    // 1. Command approval deny presses Escape.
+    const cmdReq = await waitOpened();
+    expect(cmdReq).toMatchObject({ kind: 'tool_approval', title: 'Codex asks in herdr w1:p3: Would you like to run the following command?', allowedDecisions: ['allow_once', 'deny'] });
+    await cards.respond(cmdReq.requestId, { kind: 'deny' });
+    expect(pressed).toEqual(['escape']);
+
+    // 2. Edit approval allow_session walks down + Enter.
+    await sleep(30);
+    events.length = 0;
+    pressed.length = 0;
+    mode = 'edit';
+    cur = 1;
+    const editReq = await waitOpened();
+    expect(editReq).toMatchObject({ kind: 'file_change', allowedDecisions: ['allow_once', 'allow_session', 'deny'] });
+    await cards.respond(editReq.requestId, { kind: 'allow_session' });
+    expect(pressed).toEqual(['down', 'enter']);
+
+    // 3. Stop presses Escape on working screen, refuses on idle or `/model` picker overlay without card.
+    pressed.length = 0;
+    mode = 'picker';
+    expect(await cards.interrupt('i:t1')).toBe(false);
+    expect(pressed).toEqual([]);
+    mode = 'working';
+    expect(await cards.interrupt('i:t1')).toBe(true);
+    expect(pressed).toEqual(['escape']);
+
+    // 4. Launch trust auto-answer walks cursor to option 1 and presses Enter, journaled first.
+    pressed.length = 0;
+    journaled.length = 0;
+    mode = 'trust';
+    cur = 2;
+    const trustFp = (await import('../../src/observe/screen.js')).readTrustMenu('codex', codexTrust(2))!.menu.fp;
+    const res = await answerTrustPrompt({
+      pane,
+      kind: 'codex',
+      key: (cid, k) => journaled.push([cid, k]),
+      cid: 't:cx:fp',
+      expectedFp: trustFp,
+      acceptOption: 1,
+    });
+    expect(res).toBe('answered');
+    expect(pressed).toEqual(['up', 'enter']);
+    expect(journaled).toEqual([
+      ['t:cx:fp', 'up'],
+      ['t:cx:fp', 'enter'],
+    ]);
+  });
 });

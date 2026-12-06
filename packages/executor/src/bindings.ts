@@ -924,7 +924,7 @@ export class HostRuntime {
     const inst = this.cfg.instances.get(b.harness);
     if (inst && HostRuntime.registryOf(this.paneDirs(inst), t.pid)?.status === 'busy') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };
     const text = await this.paneDeps!.herdr.read(own.server, own.pane);
-    const screenKind = inst?.kind === 'agy' ? 'agy' : 'claude-code';
+    const screenKind = inst?.kind === 'agy' ? 'agy' : inst?.kind === 'codex' ? 'codex' : 'claude-code';
     const sc = text === undefined ? undefined : readScreen(screenKind, text);
     if (sc?.kind === 'idle' && sc.box === '') return undefined;
     if (sc?.kind === 'working') return { code: 'session_busy', message: `a turn is running in ${where}; stop it, or close with --force` };

@@ -191,9 +191,28 @@ export class Binder {
         c.mtimeSec > p.startSec,
     );
     const where = p.cwd;
-    if (fits.length === 0) return unbound(p.note ?? 'no conversation of its own yet');
-    if (fits.length > 1) return unbound(`${fits.length} conversations in ${where} could be its: can't tell them apart`);
-    const c = fits[0]!;
+    const isCodex = p.kind === 'codex';
+    if (fits.length === 0) return unbound(p.note ?? (isCodex ? 'no conversation of its own yet (Codex writes its rollout after the first message)' : 'no conversation of its own yet'));
+    let c: BindCandidate;
+    if (fits.length > 1) {
+      // Among multiple candidates written after `p` started, if exactly one was born in `p`'s startup
+      // window AND was modified strictly after every other candidate's creation and last write, it is
+      // still `p`'s active conversation (later files belonged to other processes).
+      const bornWith = fits.filter((x) => x.birthSec >= p.startSec && x.birthSec <= p.startSec + WINDOW_SEC);
+      const sole = bornWith.length === 1 ? bornWith[0]! : undefined;
+      const proved = sole !== undefined && fits.every((o) => o === sole || (sole.mtimeSec > o.mtimeSec && sole.mtimeSec > o.birthSec));
+      if (!proved) {
+        const settle = isCodex
+          ? sole !== undefined
+            ? '; another conversation was active more recently — send a message in its terminal or reopen with `codex resume <id>`'
+            : '; reopen with `codex resume <id>` or wait for herdr to report its session id'
+          : '';
+        return unbound(`${fits.length} conversations in ${where} could be its: can't tell them apart${settle}`);
+      }
+      c = sole;
+    } else {
+      c = fits[0]!;
+    }
     const same = (q: BindProc) => q.cwd === p.cwd || (q.cwdReal !== undefined && q.cwdReal === p.cwdReal);
     // Processes of that kind there that could have written it: started just before it was born, without a file of their own.
     const rivals = procs.filter(
@@ -206,7 +225,14 @@ export class Binder {
         !(this.bound.get(q.owner) && this.claims.get(this.bound.get(q.owner)!.path) === q.owner),
     );
     if (rivals.length !== 1 || rivals[0] !== p) {
-      return unbound(rivals.length > 1 ? `${rivals.length} agents in ${where} started within ${WINDOW_SEC} s: can't tell them apart` : `its conversation did not start with it: can't tell whose it is`);
+      if (rivals.length > 1) {
+        return unbound(`${rivals.length} agents in ${where} started within ${WINDOW_SEC} s: can't tell them apart${isCodex ? '; reopen one with `codex resume <id>`' : ''}`);
+      }
+      return unbound(
+        isCodex
+          ? `its conversation did not start within ${WINDOW_SEC} s of the process (paused at a startup prompt, or switched with /new or /resume): can't tell whose it is; reopen with \`codex resume <id>\``
+          : `its conversation did not start with it: can't tell whose it is`,
+      );
     }
     this.claim(p.owner, c.path, { kind: p.kind, nativeId: c.nativeId, path: c.path });
     return { owner: p.owner, listed: true, bound: true, kind: p.kind, nativeId: c.nativeId, path: c.path };

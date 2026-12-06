@@ -143,6 +143,44 @@ describe('observe-only invariants', () => {
     expect(spy.paths.filter((p) => p.endsWith('.key'))).toEqual([]);
     expect(spy.paths.filter((p) => p.includes('900001'))).toEqual([]);
   });
+
+  it('discovery never reads Codex auth.json or config.toml when scanning Codex processes #OV-1', async () => {
+    const base = tmp();
+    const codexHome = join(base, 'codex-home');
+    const app = join(base, 'app');
+    const dayDir = join(codexHome, 'sessions', '2026', '12', '06');
+    mkdirSync(app, { recursive: true });
+    mkdirSync(dayDir, { recursive: true });
+    const id = '01000000-0000-7000-8000-000000000099';
+    const rollout = join(dayDir, `rollout-2026-12-06T10-00-00-${id}.jsonl`);
+    writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ timestamp: '2026-12-06T10:00:01.000Z', type: 'session_meta', payload: { id, cwd: app, timestamp: '2026-12-06T10:00:00.500Z', originator: 'codex-tui' } }),
+        JSON.stringify({ timestamp: '2026-12-06T10:00:02.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+      ].join('\n') + '\n',
+    );
+    const authFile = join(codexHome, 'auth.json');
+    const cfgFile = join(codexHome, 'config.toml');
+    writeFileSync(authFile, '{"token":"never-read"}');
+    writeFileSync(cfgFile, 'model = "never-read"\n');
+    spy.ps = psText([
+      { pid: 900001, ppid: 1, startSec: T - 60, command: '-zsh' },
+      { pid: process.pid, ppid: 900001, startSec: T, command: `codex resume ${id}` },
+    ]);
+    spy.paths.length = 0;
+    const list = await new Discovery({
+      claudeConfigDirs: [],
+      codexHomes: [codexHome],
+      uid: 501,
+      cwdRoots: [base],
+      openFiles: () => ({ cwd: app, files: [rollout] }),
+    }).scan();
+    expect(list).toHaveLength(1);
+    expect(list[0]!.entry).toMatchObject({ kind: 'codex', bound: true, nativeId: id });
+    expect(spy.paths).not.toContain(authFile);
+    expect(spy.paths).not.toContain(cfgFile);
+  });
 });
 
 describe('binding without cross-session guessing', () => {
@@ -203,5 +241,19 @@ describe('binding without cross-session guessing', () => {
     // An explicit id still may: `claude --resume Y` in a new process.
     const again = proc(20, { explicitId: 'Y' });
     expect(view(b.round([guesser, again], files({ Y: '/w/Y.jsonl' }, [])), again)).toBe('bound Y');
+  });
+
+  it('multiple rollouts in one cwd: binds only when one started with the process and stayed active after all later ones; stays unbound otherwise #OV-2', () => {
+    const p: BindProc = { owner: `pid:10:${T0}`, kind: 'codex', startSec: T0, cwd: '/w' };
+    const own: BindCandidate = { path: '/w/own.jsonl', nativeId: 'own', birthSec: T0 + 1.5, mtimeSec: T0 + 5000 };
+    const laterDone: BindCandidate = { path: '/w/later.jsonl', nativeId: 'later', birthSec: T0 + 2000, mtimeSec: T0 + 3000 };
+    const laterNewer: BindCandidate = { path: '/w/newer.jsonl', nativeId: 'newer', birthSec: T0 + 2000, mtimeSec: T0 + 6000 };
+    // Sole startup match still written after later rollout finished -> bound.
+    const r1 = new Binder().round([p], files({}, [own, laterDone]));
+    expect(view(r1, p)).toBe('bound own');
+    // Later rollout modified more recently -> ambiguous, stays unbound.
+    const r2 = new Binder().round([p], files({}, [own, laterNewer]));
+    expect(view(r2, p)).toBe('unbound');
+    expect(r2.get(p.owner)).toMatchObject({ bound: false, note: expect.stringMatching(/can't tell them apart/) });
   });
 });

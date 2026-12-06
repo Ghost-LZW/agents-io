@@ -23,7 +23,9 @@ import { answerTrustPrompt, PaneCards, type CardsPace } from '../observe/cards.j
 import { fingerprint, PaneInput, type InputPace, type InputState } from '../observe/input.js';
 import { extractUnrecognizedPrompt, isFeedbackPrompt, readMenu, readScreen, readTrustMenu, SCREEN_LINES, type ScreenKind } from '../observe/screen.js';
 import { herdrPane, type InputPane } from '../observe/pane.js';
-import { ClaudeTranscriptParser } from '../observe/parse-claude.js';
+import { agyInputLine } from '../observe/parse-agy.js';
+import { ClaudeTranscriptParser, claudeInputLine } from '../observe/parse-claude.js';
+import { codexInputLine } from '../observe/parse-codex.js';
 import { OBSERVE_CAPS, primeClaude, type InputOption, type ObsCursor } from '../observe/session.js';
 import { CLAUDE_SKIP_PREFIXES, claudeKey, JsonlTail, type TailLine } from '../observe/tail.js';
 import { claudePaneCommand, PANE_PROMPT_MAX, promptOf, type PaneCommand } from './command.js';
@@ -382,7 +384,7 @@ export class PaneSession implements HarnessSession {
   /** Resolves when the start settles: up, at a startup screen, or gone before it was ready. */
   private readonly settledP: Promise<'started' | 'waiting' | 'failed'>;
   private settle!: (s: 'started' | 'waiting' | 'failed') => void;
-  /** Which terminal UI screen grammar this session reads (`claude-code` or `agy`). */
+  /** Which terminal UI screen grammar this session reads (`claude-code`, `agy`, or `codex`). */
   private readonly kind: ScreenKind;
   /** Folder-trust fingerprint already answered at launch (`origin: "pane"`), so the same screen is never answered twice. */
   private trustedFp: string | undefined;
@@ -430,7 +432,7 @@ export class PaneSession implements HarnessSession {
     } catch {}
     this.realCwd = real;
     this.configDirs = [];
-    this.kind = o.opt.instance.kind === 'agy' ? 'agy' : 'claude-code';
+    this.kind = o.opt.instance.kind === 'agy' ? 'agy' : o.opt.instance.kind === 'codex' ? 'codex' : 'claude-code';
     const port = o.opt.input;
     // It must still hold the terminal UI this session launched: its process, its tab's terminal under this pane id (PL-9).
     const paneHandle = (): InputPane | undefined =>
@@ -439,6 +441,7 @@ export class PaneSession implements HarnessSession {
     const paneNow = (): InputPane | undefined => (this.phase === 'ready' ? paneHandle() : undefined);
     this.input = new PaneInput({
       kind: this.kind,
+      inputLine: this.kind === 'agy' ? agyInputLine : this.kind === 'codex' ? codexInputLine : claudeInputLine,
       pane: paneNow,
       step: (st) => port!.step(st),
       emit: (events) => this.signal(events),
@@ -1023,7 +1026,7 @@ export class PaneSession implements HarnessSession {
           if (!hasCardMenu) {
             const lines = startupScreen !== undefined ? extractUnrecognizedPrompt(this.kind, startupScreen) : undefined;
             const text = lines ? `${lines}\n\nAnswer it in its terminal, ${this.where}.` : `Answer it in its terminal, ${this.where}.`;
-            const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+            const name = this.kind === 'agy' ? 'Antigravity' : this.kind === 'codex' ? 'Codex' : 'Claude Code';
             this.openBlocked(`${name} is waiting at a startup screen in its terminal`, text);
           }
           this.settle('waiting');
@@ -1034,7 +1037,7 @@ export class PaneSession implements HarnessSession {
         if (!this.blocked && !this.cards.busy && !this.cards.feedbackVisible && this.takesCards() && Date.now() - waitingSince >= this.cards.graceMs) {
           const lines = this.cards.unrecognizedText;
           const text = lines ? `${lines}\n\nAnswer it in its terminal, ${this.where}.` : `Answer it in its terminal, ${this.where}.`;
-          const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+          const name = this.kind === 'agy' ? 'Antigravity' : this.kind === 'codex' ? 'Codex' : 'Claude Code';
           this.openBlocked(`${name} is waiting at a startup screen in its terminal`, text);
         }
       }
@@ -1084,7 +1087,7 @@ export class PaneSession implements HarnessSession {
           // A card shows what it waits for: no choiceless request beside it, nor one a card would replace at once (a card that closed: it opens again, a new id).
           const grace = this.takesCards() && Date.now() - this.blockedSince < this.cards.graceMs;
           if (!this.blocked && !this.cards.busy && !grace) {
-            const name = this.kind === 'agy' ? 'Antigravity' : 'Claude Code';
+            const name = this.kind === 'agy' ? 'Antigravity' : this.kind === 'codex' ? 'Codex' : 'Claude Code';
             const lines = this.cards.unrecognizedText;
             const text = lines ? `${lines}\n\nWaiting for an answer in its terminal (${this.where}).` : `Waiting for an answer in its terminal (${this.where}).`;
             this.openBlocked(`${name} is waiting for an answer in its terminal`, text);

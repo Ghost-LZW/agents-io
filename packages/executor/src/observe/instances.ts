@@ -51,7 +51,7 @@ export function observeInstance(
         log: (level, msg) => log(level, `${name}: ${msg}`),
         ...(o.pace ? { pace: o.pace } : {}),
         ...(o.alive ? { alive: o.alive } : {}),
-        ...(o.herdr && (kind === 'claude-code' || kind === 'agy') ? { herdr: o.herdr } : {}),
+        ...(o.herdr ? { herdr: o.herdr } : {}),
         ...(o.inputPace ? { inputPace: o.inputPace } : {}),
         ...(o.cardsPace ? { cardsPace: o.cardsPace } : {}),
       })),

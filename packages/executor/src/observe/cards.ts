@@ -86,7 +86,7 @@ const HELD_WHY: Record<MenuHeld, 'kept_beyond_session' | 'free_text' | 'permissi
   mode: 'permission_mode',
 };
 
-const harnessLabel = (kind: ScreenKind): string => (kind === 'agy' ? 'Antigravity' : 'Claude Code');
+const harnessLabel = (kind: ScreenKind): string => (kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity' : 'Claude Code');
 
 const heldNote = (why: MenuHeld, kind: ScreenKind): string => {
   const name = harnessLabel(kind);

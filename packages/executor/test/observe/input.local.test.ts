@@ -5,6 +5,7 @@ import { delayFor, fingerprint, PaneInput, renderInput, sanitize, slashOf, type 
 import { agyInputLine } from '../../src/observe/parse-agy.js';
 import { herdrPane, type InputPane } from '../../src/observe/pane.js';
 import { ClaudeTranscriptParser } from '../../src/observe/parse-claude.js';
+import { codexInputLine } from '../../src/observe/parse-codex.js';
 import { boxHolds, readClaudeScreen } from '../../src/observe/screen.js';
 import { allowed, PaneHerdr, type PaneHerdrResult } from '../../src/pane/herdr.js';
 
@@ -509,6 +510,73 @@ describe('typed input into a pane (observe-only §5.3) #OV-4', () => {
     expect(rewritten.map((e) => [e.body.t, e.turnId])).toEqual([
       ['turn.started', 't-ag-1'],
       ['input.consumed', 't-ag-1'],
+    ]);
+    input.close();
+  });
+
+  it('Codex typed input: recognises dim placeholder, verifies `[Pasted Content N chars]`, blocks `!`, refuses working/overlay screens, and matches UserMessage receipt #OV-4', async () => {
+    const codexEmpty = [
+      '\x1b[0m\x1b[1m\x1b[48;2;65;69;76m›\x1b[0m\x1b[48;2;65;69;76m \x1b[0m\x1b[2m\x1b[48;2;65;69;76mAsk Codex to do anything\x1b[0m',
+      '  sample-model medium · ~/work/app',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    let currentScreen = codexEmpty;
+    const steps: InputStep[] = [];
+    const emitted: HarnessEvent[] = [];
+    let enters = 0;
+    const pane: InputPane = {
+      where: () => 'herdr w1:p3',
+      read: async () => currentScreen,
+      status: async () => 'idle',
+      holds: async () => true,
+      paste: async (t) => {
+        const display = t.length > 500 ? `[Pasted Content ${[...t].length} chars]` : t;
+        currentScreen = [`\x1b[1m›\x1b[0m ${display}`, '  sample-model medium · ~/work/app'].join('\n');
+        return true;
+      },
+      enter: async () => {
+        enters += 1;
+        return true;
+      },
+      key: async () => true,
+    };
+    const input = new PaneInput({
+      kind: 'codex',
+      inputLine: codexInputLine,
+      pane: () => pane,
+      step: (s) => steps.push(s),
+      emit: (e) => emitted.push(...e),
+      pace: { delayMs: [10, 10, 10], receiptMs: 200, secondMs: 100 },
+    });
+    const textInput = (id: string, text: string): InputRecord => ({
+      inputId: id,
+      ts: 1,
+      origin: { kind: 'human', principal: { id: 'p', labels: ['owner'] }, evidence: 'verified', via: 'local' },
+      content: [{ type: 'text', text }],
+    });
+
+    // Leading `!` is Codex bash shortcut -> refused without typing.
+    await expect(input.start('t-bang', [textInput('i-bang', '!ls')], 0)).rejects.toMatchObject({ code: 'input_unavailable' });
+
+    // Working screen (`esc to interrupt`) and overlays (`Ctrl+T`, `/model`) are refused.
+    currentScreen = ['• Working (2s • esc to interrupt)', '› Ask Codex to do anything', '  sample-model · ~/work/app'].join('\n');
+    await expect(input.start('t-work', [textInput('i-w', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+    currentScreen = ['  Select Model and Effort', '› 1. model-a', '  2. model-b', '  enter select · esc back'].join('\n');
+    await expect(input.start('t-ov', [textInput('i-o', 'hi')], 0)).rejects.toMatchObject({ code: 'agent_blocked' });
+
+    // Long paste collapsed as `[Pasted Content N chars]`: verified via boxHolds, pressed Enter, matched by UserMessage receipt.
+    currentScreen = codexEmpty;
+    const longPrompt = 'Explain this module in detail: ' + 'x'.repeat(600);
+    await input.start('t-cx-1', [textInput('i-cx1', longPrompt)], 100);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(enters).toBe(1);
+    expect(steps.map((s) => s.step)).toEqual(['intent', 'pasted', 'entered']);
+    const line = { type: 'event_msg', payload: { type: 'item_completed', turn_id: 'cx-t1', item: { type: 'UserMessage', content: [{ type: 'text', text: longPrompt }] } } };
+    const parsed: HarnessEvent[] = [{ ts: 1, turnId: 'o:cx-t1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 'o:cx-t1', inputIds: [], replyRoute: null, initiator: 'foreign' } }];
+    const rewritten = input.lineEvents(line, 120, parsed);
+    expect(rewritten.map((e) => [e.body.t, e.turnId])).toEqual([
+      ['turn.started', 't-cx-1'],
+      ['input.consumed', 't-cx-1'],
     ]);
     input.close();
   });
