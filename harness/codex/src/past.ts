@@ -176,6 +176,11 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
   let cwd: string | undefined;
   let createdAt: number | undefined;
   let first: string | undefined;
+  let version: string | undefined;
+  let client: string | undefined;
+  let model: string | undefined;
+  let effort: string | undefined;
+  let gitBranch: string | undefined;
   for (let i = 0; i < parts.length; i++) {
     const l = parts[i]!;
     if (!l.trim()) continue;
@@ -187,6 +192,11 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
         cwd = fieldIn(l, 'cwd');
         const ts = fieldIn(l, 'timestamp');
         if (ts !== undefined && Number.isFinite(Date.parse(ts))) createdAt = Date.parse(ts);
+        version = fieldIn(l, 'cli_version');
+        const orig = fieldIn(l, 'originator');
+        const src = fieldIn(l, 'source');
+        client = src && orig && src !== orig ? `${orig}/${src}` : (src ?? orig);
+        gitBranch = fieldIn(l, 'branch');
         meta = {};
       }
       break;
@@ -206,7 +216,19 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
       if (typeof meta.cwd === 'string' && meta.cwd) cwd = meta.cwd;
       const ts = typeof meta.timestamp === 'string' ? meta.timestamp : typeof v.timestamp === 'string' ? v.timestamp : undefined;
       if (ts !== undefined && Number.isFinite(Date.parse(ts))) createdAt = Date.parse(ts);
+      if (typeof meta.cli_version === 'string' && meta.cli_version) version = meta.cli_version;
+      const orig = typeof meta.originator === 'string' && meta.originator ? meta.originator : undefined;
+      const src = typeof source === 'string' && source ? source : undefined;
+      client = src && orig && src !== orig ? `${orig}/${src}` : (src ?? orig);
+      const git = meta.git as { branch?: unknown } | undefined;
+      if (typeof git?.branch === 'string' && git.branch) gitBranch = git.branch;
       continue;
+    }
+    if (v.type === 'turn_context' && v.payload && typeof v.payload === 'object') {
+      const tc = v.payload as Record<string, unknown>;
+      if (model === undefined && typeof tc.model === 'string' && tc.model) model = tc.model;
+      const eff = tc.effort ?? (tc.collaboration_mode as { settings?: { reasoning_effort?: unknown } } | undefined)?.settings?.reasoning_effort;
+      if (effort === undefined && typeof eff === 'string' && eff) effort = eff;
     }
     if (first === undefined && !names.has(c.id)) {
       const typed = typedText(v);
@@ -223,6 +245,11 @@ export function readCodexPast(c: Candidate, names: Map<string, string>, io: Code
     ...(createdAt !== undefined ? { createdAt } : {}),
     lastAt: c.lastAt,
     bytes: c.bytes,
+    ...(version !== undefined ? { version } : {}),
+    ...(client !== undefined ? { client } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(gitBranch !== undefined ? { gitBranch } : {}),
   };
 }
 
@@ -322,4 +349,18 @@ export async function codexPastSessions(home: string, q: PastQuery, io: CodexPas
   if (continued.size >= CONTINUE_MAX) continued.delete(continued.keys().next().value!);
   continued.set(continueKey(home, q, next), { at: now, files: rest, names });
   return { sessions, next };
+}
+
+/** One Codex native session's metadata (PL-10: first 64 KiB only, no tail added, never stored). */
+export async function codexPastInfo(home: string, nativeId: string, io: CodexPastIo = codexFileIo): Promise<NativePast | undefined> {
+  const want = nativeId.toLowerCase();
+  const hit = rollouts(home).find((c) => c.id === want);
+  if (!hit) return undefined;
+  try {
+    // Skip session_index.jsonl (up to 8 MiB of titles): session.info does not use titles and must stay within 64 KiB head bounds.
+    const e = readCodexPast(hit, new Map(), io);
+    return e ? { ...e, kind: 'codex' } : undefined;
+  } catch {
+    return undefined;
+  }
 }

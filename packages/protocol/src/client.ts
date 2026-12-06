@@ -401,6 +401,27 @@ export const ClientFrame = Type.Union([
     opId: Type.Optional(OpId),
   }),
   /**
+   * What a session was started with and how it stands now (feature `session.info`, docs/HOSTS.md
+   * §4.33; INVARIANTS SI-3, SI-6). Targets either a hosted session (`sessionKey`) or a native
+   * earlier session (`machine`, `kind`, `nativeId`). Value: `SessionInfoAnswer`. Readers: for a
+   * hosted session as `sessions` (owner, host, or holder); for a native session owner and host
+   * only (PL-10; else `not_allowed` without querying any executor); backend key `forbidden`.
+   */
+  Type.Union([
+    Type.Object({ v: V, type: Type.Literal('session.info'), id: Type.String(), sessionKey: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    Type.Object(
+      {
+        v: V,
+        type: Type.Literal('session.info'),
+        id: Type.String(),
+        machine: Type.String({ minLength: 1, maxLength: 128 }),
+        kind: Type.String({ minLength: 1, maxLength: 64 }),
+        nativeId: Type.String({ minLength: 1, maxLength: 256 }),
+      },
+      { additionalProperties: false },
+    ),
+  ]),
+  /**
    * End the agent agents-io started in a herdr tab for this session and close that tab, without
    * archiving (feature `session.close`, docs/HOSTS.md §4.26; INVARIANTS PL-9): only a tab agents-io
    * opened itself, proven by its machine's executor journal; never a terminal it adopted or a process
@@ -729,6 +750,9 @@ export const PlacementObserved = Type.Object(
     bound: Type.Boolean(),
     sessionKey: Type.Optional(Type.String()),
     note: Type.Optional(Type.String()),
+    /** Feature `session.info` (SI-3, OV-8): registry metadata only, never titles or content. */
+    version: Type.Optional(Type.String()),
+    client: Type.Optional(Type.String()),
   },
   { additionalProperties: true },
 );
@@ -1011,6 +1035,155 @@ export const SessionRenameAnswer = Type.Object(
 );
 export type SessionRenameAnswer = Static<typeof SessionRenameAnswer>;
 
+const UnknownValue = Type.Literal('unknown');
+
+/** How a `LaunchRecord` field is known (`recorded`, `reported`, `transcript`, `asked`, `probe`, `inferred`, `not_yet`, `unknown`). */
+export const InfoBasis = Type.Union([
+  Type.Literal('recorded'),
+  Type.Literal('reported'),
+  Type.Literal('transcript'),
+  Type.Literal('asked'),
+  Type.Literal('probe'),
+  Type.Literal('inferred'),
+  Type.Literal('not_yet'),
+  Type.Literal('unknown'),
+]);
+export type InfoBasis = Static<typeof InfoBasis>;
+
+/** Allowlisted CLI/launch flag names that may be recorded in `session.started.flags` / `LaunchRecord.flags` (never arbitrary argv or values). */
+export const ALLOWED_LAUNCH_FLAGS: ReadonlySet<string> = new Set([
+  '--permission-mode',
+  '--setting-sources',
+  '--dangerously-skip-permissions',
+  '--allow-dangerously-skip-permissions',
+  '--sandbox',
+  '--ask-for-approval',
+  '--full-auto',
+  '--model',
+  '--effort',
+  '--resume',
+  '--continue',
+  '--cwd',
+  '--add-dir',
+  '--strict-mcp-config',
+  '--mcp-config',
+  '--verbose',
+  '--output-format',
+  '--input-format',
+  '--include-partial-messages',
+  '--max-turns',
+  '--plan',
+  '--bypass',
+]);
+
+/** Filter harness-reported flags through `ALLOWED_LAUNCH_FLAGS` (deduplicated, bounded to 32 items). */
+export function filterLaunchFlags(flags: readonly string[] | undefined): string[] {
+  if (!flags?.length) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const f of flags) {
+    if (typeof f !== 'string' || !ALLOWED_LAUNCH_FLAGS.has(f) || seen.has(f)) continue;
+    seen.add(f);
+    out.push(f);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+/**
+ * What a session was started with (feature `session.info`, INVARIANTS SI-3, SI-6). Every field is
+ * present unless explicitly omitted (`agent`, `harness.instance`, `harness.target`, `model`,
+ * `modelSource`, `profile`); any unknown value is the literal `"unknown"` with its `basis` entry.
+ */
+export const LaunchRecord = Type.Object(
+  {
+    at: Type.Union([Type.Number(), UnknownValue]),
+    by: Type.String(),
+    agent: Type.Optional(Type.String()),
+    machine: Type.String(),
+    cwd: Type.String(),
+    harness: Type.Object({
+      kind: Type.String(),
+      instance: Type.Optional(Type.String()),
+      target: Type.Optional(Type.String()),
+      version: Type.String(),
+      client: Type.Union([Type.String(), UnknownValue]),
+    }),
+    hosting: Type.Union([Type.Literal('headless'), Type.Literal('pane'), Type.Literal('terminal'), UnknownValue]),
+    adopted: Type.Union([Type.Boolean(), UnknownValue]),
+    tab: Type.Union([
+      Type.Object({ mux: Type.Literal('herdr'), server: Type.String(), id: Type.String(), pane: Type.Optional(Type.String()) }),
+      Type.Literal('none'),
+      UnknownValue,
+    ]),
+    model: Type.Optional(Type.String()),
+    modelSource: Type.Optional(Type.String()),
+    profile: Type.Optional(Type.String()),
+    modelId: Type.String(),
+    effort: Type.String(),
+    mode: Type.String(),
+    permissionMode: Type.String(),
+    flags: Type.Union([Type.Array(Type.String({ maxLength: 64 }), { maxItems: 32 }), UnknownValue]),
+    envKeys: Type.Union([Type.Array(Type.String({ maxLength: 128 }), { maxItems: 64 }), UnknownValue]),
+    catalog: Type.Union([
+      Type.Object({ model: Type.String(), rev: Type.Optional(Type.String()), profile: Type.Optional(Type.String()), profileRev: Type.Optional(Type.String()) }),
+      Type.Literal('none'),
+      UnknownValue,
+    ]),
+    launchMaterial: Type.Union([Type.Object({ v: Type.Number(), rev: Type.String() }), Type.Literal('none'), UnknownValue]),
+    startedAt: Type.Union([Type.Number(), UnknownValue]),
+    lastActiveAt: Type.Union([Type.Number(), UnknownValue]),
+    basis: Type.Record(Type.String(), InfoBasis),
+  },
+  { additionalProperties: true },
+);
+export type LaunchRecord = Static<typeof LaunchRecord>;
+
+export const SessionCounts = Type.Object({
+  messages: Type.Number(),
+  turns: Type.Number(),
+  steps: Type.Number(),
+  requests: Type.Number(),
+  subagents: Type.Number(),
+});
+export type SessionCounts = Static<typeof SessionCounts>;
+
+export const SessionInfoNow = Type.Object(
+  {
+    harness: Type.Optional(Type.Object({ version: Type.Optional(Type.String()) })),
+    model: Type.Optional(Type.String()),
+    modelId: Type.Optional(Type.String()),
+    effort: Type.Optional(Type.String()),
+    mode: Type.Optional(Type.String()),
+    permissionMode: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type SessionInfoNow = Static<typeof SessionInfoNow>;
+
+export type SessionInfoQuery =
+  | { sessionKey: string }
+  | { machine: string; kind: string; nativeId: string };
+
+/** Answer to `session.info` (feature `session.info`, SI-3). */
+export const SessionInfoAnswer = Type.Object(
+  {
+    sessionKey: Type.Optional(Type.String()),
+    nativeId: Type.Optional(Type.String()),
+    machine: Type.String(),
+    createdAt: Type.Union([Type.Number(), UnknownValue]),
+    lastAt: Type.Union([Type.Number(), UnknownValue]),
+    launch: LaunchRecord,
+    now: Type.Optional(SessionInfoNow),
+    counts: Type.Union([SessionCounts, UnknownValue]),
+    gitBranch: Type.String(),
+    running: Type.Optional(Type.Boolean()),
+    placement: Type.Optional(Placement),
+  },
+  { additionalProperties: true },
+);
+export type SessionInfoAnswer = Static<typeof SessionInfoAnswer>;
+
 /** When a run-config change applies: from the next turn; after reopening the harness on the same native session; on a new native session of another kind. */
 export const RunConfigApplies = Type.Union([Type.Literal('next_turn'), Type.Literal('next_turn_reopen'), Type.Literal('next_turn_new_context')]);
 export type RunConfigApplies = Static<typeof RunConfigApplies>;
@@ -1142,5 +1315,5 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.close', 'session.adopt', 'session.history', 'session.read', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

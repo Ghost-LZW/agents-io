@@ -778,6 +778,8 @@ function observedEntry(e: ObservedView): PlacementObserved {
     bound: e.bound,
     ...(e.session ? { sessionKey: e.session } : {}),
     ...(e.note !== undefined ? { note: e.note } : {}),
+    ...(typeof (e as { version?: unknown }).version === 'string' ? { version: (e as { version: string }).version } : {}),
+    ...(typeof (e as { client?: unknown }).client === 'string' ? { client: (e as { client: string }).client } : {}),
   };
 }
 

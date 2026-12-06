@@ -5,7 +5,7 @@
     "> /status",
     "session fake:default:c-alice · topic tp_<id>\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\nWhere: local <dir> · codex (cx)\nstate idle",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\nWhere: local <dir> · codex (cx) · running gpt-x\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
+    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low\nPlan mode off · bypass default (agent policy)\nWhere: local <dir> · codex (cx) · running gpt-x\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /agent",
     "This chat talks to helper. Agents: helper, coder",
     "> /agent nobody",
@@ -27,7 +27,7 @@
     "> /effort",
     "effort high on cx (set here)",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass default (agent policy)\nWhere: local <dir> · codex (cx) · running gpt-x\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
+    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass default (agent policy)\nWhere: local <dir> · codex (cx) · running gpt-x\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /plan",
     "Plan mode off for this session.",
     "> /plan on",
@@ -51,7 +51,7 @@
     "> /bypass off",
     "Bypass off for owner turns from the next turn.",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass restricted\nWhere: local <dir> · codex (cx) · running gpt-x\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
+    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-y · effort high (set here)\nPlan mode off · bypass restricted\nWhere: local <dir> · codex (cx) · running gpt-x\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle\ncan: stop, approvals, questions, plan mode; cannot: steer (queued instead)",
     "> /compact",
     "/compact is not available on codex yet.",
     "> /preset claude",
@@ -59,7 +59,7 @@
     "> /preset",
     "This session: preset claude, cc (claude-code) · model opus · effort high (set here)\n- fast: cx (codex) · model gpt-x · effort low\n- claude: cc (claude-code) · model opus · effort high — Claude on the gateway\n/preset <name> switches this session from the next turn; /preset default goes back to the agent’s own.",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset claude · cc (claude-code) · model opus · effort high (set here)\nPlan mode unavailable · bypass restricted\nWhere: local <dir> · claude-code (cc)\nstate idle",
+    "session fake:default:c-alice · topic hi\nagent helper · preset claude · cc (claude-code) · model opus · effort high (set here)\nPlan mode unavailable · bypass restricted\nWhere: local <dir> · claude-code (cc)\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle",
     "> /plan on",
     "/plan is available only on Codex (this session runs claude-code).",
     "> /bypass on",
@@ -75,7 +75,7 @@
     "> /plan on",
     "Plan mode on from the next turn.",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low (set here)\nPlan mode on · bypass restricted\nWhere: local <dir> · codex (cx)\nstate idle",
+    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low (set here)\nPlan mode on · bypass restricted\nWhere: local <dir> · codex (cx)\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle",
     "> /agent coder",
     "This chat talks to coder now (its current topic, or a new one).",
     "> /status",
@@ -85,7 +85,7 @@
     "> /agent helper",
     "This chat talks to helper now (its current topic, or a new one).",
     "> /status",
-    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low (set here)\nPlan mode on · bypass restricted\nWhere: local <dir> · codex (cx)\nstate idle"
+    "session fake:default:c-alice · topic hi\nagent helper · preset fast · cx (codex) · model gpt-x · effort low (set here)\nPlan mode on · bypass restricted\nWhere: local <dir> · codex (cx)\nStarted: codex 0.0.0 · model gpt-x · effort low (asked) · headless · <date> · active <time>\nstate idle"
   ],
   "default": [
     "> /help",
@@ -109,7 +109,7 @@
     "> /compact",
     "Compacting (queued behind anything running).",
     "> /status",
-    "session fake:default:c-alice · topic /compact\nagent helper · claude-code (claude-code) · model haiku\nPlan mode unavailable · bypass default (agent policy)\nWhere: local <dir> · claude-code (claude-code) · running haiku\nstate idle\ncan: stop, approvals, questions, compact; cannot: steer (queued instead)"
+    "session fake:default:c-alice · topic /compact\nagent helper · claude-code (claude-code) · model haiku\nPlan mode unavailable · bypass default (agent policy)\nWhere: local <dir> · claude-code (claude-code) · running haiku\nStarted: claude-code 0.0.0 · model haiku · effort unknown · headless · <date> · active <time>\nstate idle\ncan: stop, approvals, questions, compact; cannot: steer (queued instead)"
   ],
   "fixed": [
     "> /agent",

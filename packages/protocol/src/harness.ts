@@ -192,6 +192,12 @@ export interface NativePast {
   createdAt?: number;
   lastAt: number;
   bytes?: number;
+  /** Feature `session.info` (SI-3): metadata read within the listing's 64 KiB head/tail bounds (PL-10), never stored. */
+  version?: string;
+  model?: string;
+  effort?: string;
+  client?: string;
+  gitBranch?: string;
 }
 
 /**
@@ -271,6 +277,12 @@ export interface HarnessAdapter {
    * adapter has none.
    */
   pastSessions?(q: PastQuery): Promise<{ sessions: NativePast[]; next?: PastCursor }>;
+  /**
+   * One earlier native session's metadata on this machine, read within the same 64 KiB head/tail
+   * bounds as `pastSessions` (feature `session.info`, PL-10, OV-8; never stored). Undefined when
+   * no such native session exists here.
+   */
+  pastInfo?(nativeId: string): Promise<NativePast | undefined>;
   /**
    * One of the harness's own sessions on this machine, as turns (docs/design/session-references
    * §3.1, §4.1; INVARIANTS RF-1): from its transcript in its config dir or home, oldest first; each
@@ -540,9 +552,30 @@ export interface HarnessTakeover {
   end(reason: string): void;
 }
 
+/** What a harness open learned about its start (feature `session.info`, SI-3). */
+export interface HarnessSessionStarted {
+  /** Version of the harness process running now. */
+  version?: string;
+  /** Version that originally created the native session, when it differs from `version` (e.g. Codex `thread.cliVersion`). */
+  createdBy?: string;
+  model?: string;
+  effort?: string;
+  client?: string;
+  /** When the harness's own session began (epoch ms). */
+  startedAt?: number;
+  /** Herdr tab opened by agents-io for a pane-hosted session. */
+  tab?: { server: string; id: string; pane?: string };
+  /** Allowlisted flag names agents-io passed (never resolver args, paths, or values). */
+  flags?: string[];
+  /** Permission mode at start (e.g. Claude `permissionMode`, Codex `approvalPolicy`). */
+  permissionMode?: string;
+}
+
 export interface HarnessSession {
   /** Native session/thread id once known; the host persists it for resume. */
   nativeId(): string | undefined;
+  /** What this open learned about the harness start (feature `session.info`, SI-3). */
+  readonly started?: HarnessSessionStarted;
   /** OS PID of the dedicated child process running this session, when applicable. */
   workerPid?(): number | undefined;
   /** Start a turn. Must only be called when idle; the session layer owns the queue. */

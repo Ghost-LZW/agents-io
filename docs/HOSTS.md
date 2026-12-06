@@ -1218,6 +1218,45 @@ $ aio exec models clear      # 去掉
 - **U20 (`outbound.scoped`)**: An explicit title set outside a scoped conversation is checked once per `(conversation, title)` per process (`kind: "title"`) before appearing on cards, `/status`, or `/topics`; `/rename` typed in that conversation bypasses the check.
 - **CLI & chat**: `aio rename <sessionKey> (<title…> | --clear) [--op-id <id>] [--json]` (exit codes 0, 2 usage, 65 refused, 69 older daemon without `session.rename`, 77 not allowed); chat `/rename <title> | --clear`.
 
+### 4.33 Session start record and info (feature `session.info`; INVARIANTS SI-3, SI-6)
+
+`docs/design/session-info/` §3. Returns what a hosted or native session was started with (`LaunchRecord`, every unknown field explicitly `"unknown"` with a per-field `basis`), what currently differs (`now`), five log counters (`messages`, `turns`, `steps`, `requests`, `subagents`), `gitBranch`, `running`, and `placement`. Display-only: never injected into any agent's context (SI-6).
+
+```jsonc
+// Hosted session request
+{ "v": 1, "type": "session.info", "id": "i1", "sessionKey": "s:coder:abc" }
+// Native session request (owners and hosts only; PL-10, OV-8)
+{ "v": 1, "type": "session.info", "id": "i2", "machine": "local", "kind": "claude-code", "nativeId": "nat-1" }
+// Answer (SessionInfoAnswer)
+{
+  "v": 1, "type": "result", "id": "i1", "ok": true,
+  "value": {
+    "sessionKey": "s:coder:abc",
+    "machine": "local",
+    "createdAt": 1700000000000,
+    "lastAt": 1700000010000,
+    "launch": {
+      "at": 1700000000000, "by": "owner", "agent": "coder", "machine": "local", "cwd": "~/work",
+      "harness": { "kind": "claude-code", "instance": "cc", "version": "2.1.0", "client": "sdk-ts" },
+      "hosting": "headless", "adopted": false, "tab": "none",
+      "modelId": "claude-sonnet-demo", "effort": "high", "mode": "default", "permissionMode": "default",
+      "flags": [], "envKeys": ["DEMO_KEY"], "catalog": "none", "launchMaterial": "none",
+      "startedAt": 1700000000000, "lastActiveAt": 1700000010000,
+      "basis": { "harness.version": "reported", "modelId": "reported" }
+    },
+    "counts": { "messages": 1, "turns": 1, "steps": 2, "requests": 0, "subagents": 0 },
+    "gitBranch": "unknown",
+    "running": true
+  }
+}
+```
+
+- **Durability**: On hosted sessions, the daemon writes one card-tier `session.started` event on first harness open and again (`restart: true`) only when launch parameters change, never advancing `lastAt`. `session.ready.version` and `permission.mode` backfill unknown start fields in `session_index`. `envKeys` lists names only (never values); `flags` lists allowlisted flags only.
+- **Native sessions & remote executors**: On-demand reads stay within existing 64 KiB head/tail bounds (`HarnessAdapter.pastInfo` locally; executor feature `past.info` / query op `past.info.get` remotely) and are never stored (PL-10, OV-8). Older executors without `past.info` yield `basis.*: "not_yet"`.
+- **Authorization & errors**: Hosted sessions follow `sessions` visibility (owner/host or holder); native sessions require owner or host (`not_allowed` without querying executors); backend keys get `forbidden` (PB-1). Other errors: `not_found`, `machine_unknown`, `machine_away`, `invalid_frame`.
+- **Module API**: `KernelContext.sessions.info(query, origin)`.
+- **CLI & chat**: `aio info (<sessionKey> | --native <machine> <kind> <nativeId>) [--json]` (exit codes 0, 2 usage, 65 refused, 69 older daemon, 75 machine away, 77 not allowed); chat `/status` appends a `Started:` line after `Where:` once a session has opened.
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1232,6 +1271,7 @@ $ aio exec models clear      # 去掉
 | `aio topic list [--conversation <c> \| --session <键>]` / `aio topic switch <c> (<topicId> \| --new [--title <t>]) [--op-id <id>]` | `topic.list` / `topic.switch` |
 | `aio events [--session <键>] [--tier …] [--from <seq>] [--follow]` | `subscribe`：事件逐行打成 JSON（`SessionEvent`），不带 `--follow` 到日志头为止 |
 | `aio rename <sessionKey> (<title…> \| --clear) [--op-id <id>] [--json]` | `session.rename` (§4.32); exits 65 refused, 69 older daemon, 77 not allowed |
+| `aio info (<sessionKey> \| --native <machine> <kind> <nativeId>) [--json]` | `session.info` (§4.33); exits 65 refused, 69 older daemon, 75 machine away, 77 not allowed |
 | `aio machines` / `aio features` | `machines` / `client.features`（§4.18） |
 | `aio send --route <json> --operation-id <id> < message.json` | `deliver` |
 | `aio send --update --route <json> --operation-id <id> --provider-message-id <id> --sequence <n> [--final]` | `deliver.update` |

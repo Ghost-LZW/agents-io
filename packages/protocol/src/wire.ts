@@ -245,6 +245,22 @@ export const OpenResult = Type.Object({
   nativeId: Type.Optional(Type.String()),
   /** How a terminal joins `nativeId` (as the `nativeId` frame's `client`). */
   client: Type.Optional(NativeClientSpec),
+  /** Feature `origin` (SI-3): what the bridged harness open learned about its start. */
+  started: Type.Optional(
+    Type.Object(
+      {
+        version: Type.Optional(Type.String()),
+        createdBy: Type.Optional(Type.String()),
+        model: Type.Optional(Type.String()),
+        effort: Type.Optional(Type.String()),
+        client: Type.Optional(Type.String()),
+        startedAt: Type.Optional(Type.Number()),
+        flags: Type.Optional(Type.Array(Type.String())),
+        permissionMode: Type.Optional(Type.String()),
+      },
+      { additionalProperties: true },
+    ),
+  ),
 });
 
 /** The host's answer to `blob.stat` (`BlobAccess.stat`), or `null`. */
@@ -264,7 +280,7 @@ export const BLOB_FRAME_MAX_BYTES = 1024 * 1024;
  * `declares` (the probe answer's `declares` and `methods`), `detach`, `inject`, `closed`,
  * `nativeClient` (`nativeId.client`, `OpenResult`) and `blobs` (`blob.stat`, `blob.get`).
  */
-export const HARNESS_BRIDGE_FEATURES = ['declares', 'detach', 'inject', 'closed', 'nativeClient', 'blobs'] as const;
+export const HARNESS_BRIDGE_FEATURES = ['declares', 'detach', 'inject', 'closed', 'nativeClient', 'blobs', 'origin'] as const;
 
 /** Frame types each side may send. Anything else must be ignored by the receiver. */
 export const CHANNEL_HOST_FRAME_TYPES = ['hello', 'send', 'edit', 'finalize', 'retract', 'speak', 'typing', 'reconcile', 'result', 'shutdown'] as const;

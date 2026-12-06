@@ -1,6 +1,6 @@
 export * from './adapter.js';
 export { CREDENTIAL_HELPERS, settingsOverlay, settingsOverlayRefused, type SettingsOverlay } from './overlay.js';
-export { PAST_HEAD_BYTES, PAST_SCAN_MAX, PAST_TAIL_BYTES, claudeConfigDirOf, claudePastSessions, claudeProjectSlug, fileIo, type PastIo } from './past.js';
+export { PAST_HEAD_BYTES, PAST_SCAN_MAX, PAST_TAIL_BYTES, claudeConfigDirOf, claudePastInfo, claudePastSessions, claudeProjectSlug, fileIo, type PastIo } from './past.js';
 export { findTranscript, promptsOf, readClaudeTurns, readClaudeTurnsFile } from './read-turns.js';
 export * from './module.js';
 export { ClaudeCodeSession, defaultProfile, isBypassModel, isEffort, mapAnswers, permissionModeFor } from './session.js';

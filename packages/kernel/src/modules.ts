@@ -1,6 +1,8 @@
 import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
   SessionHistoryPage,
+  SessionInfoAnswer,
+  SessionInfoQuery,
   AdminModule,
   AdminSession,
   AdminStatus,
@@ -1077,6 +1079,8 @@ export interface KernelBackend {
   archiveSession(sessionKey: string, archived: boolean, origin: Origin, opts?: { close?: boolean; force?: boolean }): Promise<{ ok: true; value: SessionArchiveAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.rename`: the `session.rename` frame, as `origin`. */
   renameSession(sessionKey: string, title: string | null, origin: Origin, opts?: { opId?: string }): Promise<{ ok: true; value: SessionRenameAnswer; seq?: number; replayed?: true } | { ok: false; code: string; message: string; detail?: Record<string, unknown>; replayed?: true }>;
+  /** `KernelContext.sessions.info`: the `session.info` frame, as `origin`. */
+  sessionInfoQuery(q: SessionInfoQuery, origin: Origin): Promise<{ ok: true; value: SessionInfoAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.close`: the `session.close` frame, as `origin`. */
   closeSession(sessionKey: string, opts: { force?: boolean }, origin: Origin): Promise<{ ok: true; value: SessionCloseAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
@@ -1287,6 +1291,11 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.rename takes the caller's origin`);
         const o = isObject(opts) ? opts : {};
         return live().renameSession(text(sessionKey, 'sessions.rename: sessionKey'), title, origin, { ...(typeof o.opId === 'string' ? { opId: o.opId } : {}) });
+      },
+      info: (q, origin) => {
+        if (!isObject(q)) throw new Error(`module ${id}: sessions.info takes ({ sessionKey } | { machine, kind, nativeId }, origin)`);
+        if (!isObject(origin)) throw new Error(`module ${id}: sessions.info takes the caller's origin`);
+        return live().sessionInfoQuery(q as SessionInfoQuery, origin);
       },
       close: (sessionKey, opts, origin) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.close takes (sessionKey, { force? }, origin)`);

@@ -6,6 +6,7 @@ import {
   InboundEnvelope,
   PROTOCOL_VERSION,
   errors,
+  filterLaunchFlags,
   formatAddress,
   routeKey,
   type AdminQueue,
@@ -28,6 +29,7 @@ import {
   type AdminContext,
   type AdminStatus,
   type BlobAccess,
+  type BodyOf,
   type BuiltChannel as CreatedChannel,
   type ChainExplanation,
   type ChainLink,
@@ -47,6 +49,7 @@ import {
   type ModuleConnection,
   type HostRequestFrame,
   type IdentityEntry,
+  type InfoBasis,
   type InputRecord,
   type InputSource,
   type ScheduleDraft,
@@ -81,6 +84,11 @@ import {
   type SessionArchiveClose,
   type SessionRenameAnswer,
   type SessionTitleSource,
+  type LaunchRecord,
+  type SessionInfoAnswer,
+  type SessionInfoNow,
+  type SessionInfoQuery,
+  type NativePast,
   type SessionCloseAnswer,
   type ArchivedFilter,
   type SessionsPastQuery,
@@ -231,7 +239,7 @@ import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, shortenHome, whereLine } from './placement.js';
-import { SessionIndex, archiveChange, type IndexPosition, type IndexRow } from './session-index.js';
+import { SessionIndex, archiveChange, type IndexPosition, type IndexRow, type IndexedStart } from './session-index.js';
 import { RefHandles } from './refs.js';
 import { PAST_LIMIT_DEFAULT, PAST_LIMIT_MAX, PAST_REMOTE_BUDGET, decodePastCursor, encodePastCursor, expandHome, hostedPastId, inPastDir, mergePast, nativeBefore, nativePastId, pastAfter, type PastItem, type PastPos, type PastSource } from './sessions-past.js';
 import {
@@ -887,7 +895,7 @@ export class Gateway {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
       // A lane's first recorded event places its session (after this append, never inside it); topic bookkeeping and session metadata do not.
-      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' ? this.unplaced.get(e.sessionKey) : undefined;
+      const agent = e.body.t !== 'session.placed' && e.body.t !== 'topic.changed' && e.body.t !== 'config.changed' && e.body.t !== 'session.archived' && e.body.t !== 'session.titled' && e.body.t !== 'session.started' ? this.unplaced.get(e.sessionKey) : undefined;
       if (agent) {
         this.unplaced.delete(e.sessionKey);
         queueMicrotask(() => this.placeOnFirstOpen(e.sessionKey, agent));
@@ -1321,6 +1329,7 @@ export class Gateway {
       },
       renameSession: (key, title, origin, opts) =>
         gw().sessionRename({ sessionKey: key, title, ...(opts?.opId !== undefined ? { opId: opts.opId } : {}) }, origin) as ReturnType<KernelBackend['renameSession']>,
+      sessionInfoQuery: (q, origin) => gw().sessionInfoQuery(q, origin) as ReturnType<KernelBackend['sessionInfoQuery']>,
       closeSession: (key, opts, origin) => gw().closeSession(key, opts, origin) as ReturnType<KernelBackend['closeSession']>,
       adoptSession: (args, origin) => gw().adoptSession(args, origin) as ReturnType<KernelBackend['adoptSession']>,
       models: async (q) => {
@@ -2487,6 +2496,8 @@ export class Gateway {
       resumeFor: (id) => this.nativeIdOf(sessionKey, id) ?? this.moduleResume.get(sessionKey),
       // Feature `session.caps`: kept per session, so a session whose lane closed still says what it can do.
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(sessionKey, caps, harnessId, assumed, version),
+      // Feature `session.info` (SI-3): record `session.started` when this open differs from the last.
+      onOpened: (info) => this.recordSessionStarted(sessionKey, info),
       hub: this.hub,
       policy: this.withRunOverride(this.agentPolicy(agent), sessionKey),
       modelReviewer: this.modelReviewer,
@@ -5404,7 +5415,12 @@ ${a.summary}` }],
           // The modules' lines (the owner commands': Plan mode and bypass), after what the session runs.
           ...this.modules.statusLines(key),
           // Feature `session.placement`: where it runs, in one line (the machine, directory, harness, what it reported running); the directory alone without it.
-          ...((where) => (where ? [whereLine(where)] : [`cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`]))(info ? info.placement : this.placement(key)),
+          ...((where) => {
+            const lines = where ? [whereLine(where)] : [`cwd ${this.laneInfo.get(key)?.cwd ?? agentOf(key).cwd ?? c.cwd}`];
+            const row = this.index.get(key);
+            if (row?.origin) lines.push(formatStartedLine(row, where));
+            return lines;
+          })(info ? info.placement : this.placement(key)),
           `state ${info?.state ?? 'not open'}${info?.turnId ? ` · turn ${info.turnId}` : ''}${info?.queued ? ` · ${info.queued} queued` : ''}${info?.pendingRequests.length ? ` · waiting on ${info.pendingRequests.length} approval(s)` : ''}`,
           // Feature `session.caps`: what the session can do, in the words `aio attach` uses; none while unknown.
           ...(caps ? [capsLine(caps, info?.observed?.note)] : []),
@@ -6282,6 +6298,288 @@ ${a.summary}` }],
   }
 
   /**
+   * Feature `session.info` (SI-3): record `session.started` after a harness open whenever the
+   * start differs from the session's last recorded `start_json` (ignoring `restart` and
+   * `nativeStartedAt`, so idle lane eviction+reopen writes nothing). Never moves `lastAt`.
+   */
+  private recordSessionStarted(sessionKey: string, info: { session: HarnessSession; adapter: HarnessAdapter; run: { harness: string; model: string; effort?: string; mode?: string; profile: string }; by?: string }): void {
+    if (this.stopped || sessionKey.startsWith('run:')) return;
+    const row = this.index.get(sessionKey);
+    let placement: Placement | undefined;
+    try {
+      placement = this.placement(sessionKey);
+    } catch {
+      placement = undefined;
+    }
+    const observed = placement?.observed === true || (row?.observe !== undefined && row.observe.origin !== 'pane');
+    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    const place = this.placeRecord(sessionKey);
+    const parsedPlaced = parsePlacedInstance(info.adapter.id);
+    const kind = placement?.harness?.kind ?? row?.kind ?? this.instanceOf(info.adapter.id)?.kind;
+    const target = placement?.harness?.target ?? parsedPlaced?.target;
+    const started = info.session.started;
+    const obsMatch = observed
+      ? this.machines()
+          .find((m) => m.name === machine)
+          ?.observed?.find((o) => o.sessionKey === sessionKey || (row?.observeNative !== undefined && o.nativeId === row.observeNative))
+      : undefined;
+    const probeVersion = this.instanceVersion.get(info.adapter.id);
+    const hadPriorRun = row !== undefined && ((row.counts?.turns ?? 0) > 0 || Object.keys(row.natives).length > 0);
+    const isFirst = row?.origin === undefined && row?.start === undefined && !hadPriorRun;
+
+    let version: string | undefined;
+    let versionFrom: 'reported' | 'probe' | 'transcript' | undefined;
+    if (started?.version) {
+      version = started.version;
+      versionFrom = observed ? 'transcript' : 'reported';
+    } else if (isFirst && started?.createdBy) {
+      version = started.createdBy;
+      versionFrom = 'reported';
+    } else if (obsMatch?.version) {
+      version = obsMatch.version;
+      versionFrom = 'transcript';
+    } else if (probeVersion) {
+      version = probeVersion;
+      versionFrom = 'probe';
+    }
+
+    const client = started?.client ?? obsMatch?.client;
+    const hosting: 'headless' | 'pane' | 'terminal' = observed ? 'terminal' : placement?.hosting === 'pane' || place?.pane !== undefined ? 'pane' : 'headless';
+    const adopted = observed;
+    const tab = started?.tab ? { mux: 'herdr' as const, server: started.tab.server, id: started.tab.id, ...(started.tab.pane ? { pane: started.tab.pane } : {}) } : undefined;
+    const cwd = placement?.cwd ?? (row?.cwd ? shortenHome(row.cwd) : undefined);
+
+    let model: string | undefined;
+    let modelFrom: 'reported' | 'asked' | undefined;
+    if (started?.model) {
+      model = started.model;
+      modelFrom = 'reported';
+    } else if (!observed && info.run.model) {
+      model = info.run.model;
+      modelFrom = 'asked';
+    }
+
+    let effort: string | undefined;
+    let effortFrom: 'reported' | 'asked' | undefined;
+    if (started?.effort) {
+      effort = started.effort;
+      effortFrom = 'reported';
+    } else if (!observed && info.run.effort) {
+      effort = info.run.effort;
+      effortFrom = 'asked';
+    }
+
+    const launch = this.records.launchOf(sessionKey);
+    const localModel = this.localModels.get(sessionKey);
+    const envKeySet = new Set<string>([
+      ...Object.keys(launch?.env ?? {}),
+      ...(localModel?.settings?.env ? Object.keys(localModel.settings.env) : []),
+    ]);
+    const envKeys = observed ? undefined : [...envKeySet].sort();
+    const flags = observed ? undefined : filterLaunchFlags(started?.flags);
+    const launchMaterial = row?.launch?.state === 'applied' && row.launch.rev !== undefined ? { v: 1, rev: row.launch.rev } : undefined;
+    const nativeStartedAt = started?.startedAt ?? obsMatch?.startedAt;
+    const agent = this.agentOfSession(sessionKey) ?? row?.agent;
+    const permissionMode = started?.permissionMode ?? (observed ? undefined : info.run.profile);
+    const machineId = this.placeFor(sessionKey, info.adapter.id)?.machineId ?? row?.origin?.machineId;
+
+    const body: Omit<BodyOf<'session.started'>, 't'> = {
+      machine,
+      ...(machineId !== undefined ? { machineId } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      instance: info.adapter.id,
+      ...(version !== undefined ? { version, versionFrom } : {}),
+      ...(client !== undefined ? { client } : {}),
+      hosting,
+      adopted,
+      ...(tab !== undefined ? { tab } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(placement?.model !== undefined ? { modelName: placement.model } : {}),
+      ...(model !== undefined ? { model, modelFrom } : {}),
+      ...(effort !== undefined ? { effort, effortFrom } : {}),
+      ...(nativeStartedAt !== undefined ? { nativeStartedAt } : {}),
+      ...(info.by !== undefined ? { by: info.by } : {}),
+      ...(agent !== undefined ? { agent } : {}),
+      ...(target !== undefined ? { target } : {}),
+      ...(placement?.modelSource !== undefined ? { modelSource: placement.modelSource } : {}),
+      ...(placement?.profile !== undefined ? { profile: placement.profile } : info.run.profile ? { profile: info.run.profile } : {}),
+      ...(info.run.mode !== undefined ? { mode: info.run.mode } : { mode: 'default' }),
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
+      ...(flags !== undefined ? { flags } : {}),
+      ...(envKeys !== undefined ? { envKeys } : {}),
+      ...(launchMaterial !== undefined ? { launchMaterial } : {}),
+      ...(!isFirst ? { restart: true } : {}),
+    };
+
+    if (row?.start && !startedBodyDiffers(row.start, body)) return;
+    this.hub.append(sessionKey, {
+      ts: Date.now(),
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      harness: info.adapter.id,
+      body: { t: 'session.started', ...body },
+    });
+  }
+
+  /**
+   * Feature `session.info` (SI-3, SI-6, PL-10, OV-8): what a hosted or native session was started
+   * with (`launch`), what differs now (`now`), counts, git branch, running state, and placement.
+   * Never stores native file reads; never injects into agent context.
+   */
+  async sessionInfoQuery(q: SessionInfoQuery, origin: Origin): Promise<Outcome> {
+    if (this.stopped) return fail('stopped', 'daemon is stopping');
+    if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
+      return refusal('forbidden', 'backend keys cannot call session.info', { reason: 'backend_key' });
+    }
+    const owners = this.ownerPrincipals();
+    const full = this.ownerOrHost(origin, owners);
+    const principal = origin.principal?.id;
+
+    if ('sessionKey' in q) {
+      const key = q.sessionKey;
+      if (key.startsWith('run:')) return refusal('unsupported', `${key} is a task run's session; session.info covers interactive sessions`, { sessionKey: key });
+      if (!this.isOurSession(key) || !this.sessionExists(key)) return refusal('not_found', `no session ${key}`, { sessionKey: key });
+      if (!full && (principal === undefined || this.sessionHolder(key, owners) !== principal)) {
+        return refusal('forbidden', `reading ${key} is not allowed for ${principal ?? 'this caller'}`, { sessionKey: key, reason: 'not_holder' });
+      }
+      const row = this.index.get(key);
+      const placement = this.placement(key);
+      const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+      const kind = placement?.harness?.kind ?? row?.kind;
+      const nativeId = placement?.nativeId ?? row?.observeNative ?? (placement?.harness?.instance ? row?.natives[placement.harness.instance] : undefined) ?? Object.values(row?.natives ?? {})[0];
+      const strippedNativeId = nativeId !== undefined && nativeId.includes('/') ? nativeId.slice(nativeId.indexOf('/') + 1) : nativeId;
+
+      // On-demand read of bound native file for gitBranch & any unknown launch fields (never stored; owners/hosts only per SI-3/PL-10).
+      let nativeMeta: NativePast | undefined;
+      let pastInfoNotYet = false;
+      if (full && kind && strippedNativeId) {
+        const read = await this.readPastInfo(machine, kind, strippedNativeId);
+        if (read.ok) nativeMeta = read.value;
+        else if (read.notYet) pastInfoNotYet = true;
+      }
+
+      const place = this.placeRecord(key);
+      const launchRecord = buildHostedLaunchRecord({
+        row,
+        placement,
+        place,
+        launchEnvKeys: Object.keys(this.records.launchOf(key)?.env ?? {}).sort(),
+        nativeMeta,
+        pastInfoNotYet,
+        owners,
+        cwdFallback: this.laneInfo.get(key)?.cwd,
+      });
+
+      const now: SessionInfoNow = {};
+      const curVersion = placement?.harness?.version ?? row?.start?.version;
+      if (curVersion && curVersion !== launchRecord.harness.version) {
+        now.harness = { version: curVersion };
+      }
+      if (placement?.model && placement.model !== launchRecord.model) now.model = placement.model;
+      const curModelId = placement?.modelId ?? row?.modelId;
+      if (curModelId && curModelId !== launchRecord.modelId) now.modelId = curModelId;
+      if (placement?.effort && placement.effort !== launchRecord.effort) now.effort = placement.effort;
+      const curRun = (() => {
+        try {
+          return this.sessionRun(key);
+        } catch {
+          return undefined;
+        }
+      })();
+      if (curRun?.mode && launchRecord.mode !== 'unknown' && curRun.mode !== launchRecord.mode) now.mode = curRun.mode;
+      const curPerm = row?.permissionMode;
+      if (curPerm && curPerm !== launchRecord.permissionMode) now.permissionMode = curPerm;
+
+      const value: SessionInfoAnswer = {
+        sessionKey: key,
+        ...(strippedNativeId !== undefined ? { nativeId: strippedNativeId } : {}),
+        machine,
+        createdAt: row?.createdAt ?? 'unknown',
+        lastAt: row?.lastAt ?? 'unknown',
+        launch: launchRecord,
+        ...(Object.keys(now).length ? { now } : {}),
+        counts: row?.counts ?? { messages: 0, turns: 0, steps: 0, requests: 0, subagents: 0 },
+        gitBranch: nativeMeta?.gitBranch ?? 'unknown',
+        ...(placement?.running !== undefined ? { running: placement.running } : {}),
+        ...(placement ? { placement } : {}),
+      };
+      return { ok: true, value };
+    }
+
+    // Native earlier session: owner and host connections only (PL-10), never query any executor for unauthorized callers.
+    if (!full) return refusal('not_allowed', 'native session info is only for the owner or a host connection', { reason: 'not_allowed' });
+    const machine = q.machine;
+    const machines = this.machines();
+    const m = machines.find((x) => x.name === machine);
+    if (machine !== LOCAL_MACHINE && !m) return refusal('machine_unknown', `no machine ${machine}`, { machine, machines: machines.map((x) => x.name) });
+    if (machine !== LOCAL_MACHINE && m?.state === 'away') return refusal('away', `${machine} is offline`, { machine });
+
+    const read = await this.readPastInfo(machine, q.kind, q.nativeId);
+    if (!read.ok) {
+      if (read.notYet) return refusal('not_yet', `${machine}'s executor is older: it has no past.info`, { machine, reason: 'not_yet' });
+      return refusal(read.code, read.message, { machine, kind: q.kind, nativeId: q.nativeId });
+    }
+    const meta = read.value;
+    const obsList = m?.observed;
+    const obsHit = obsList?.find((o) => o.kind === q.kind && o.nativeId === q.nativeId);
+    const running = obsHit ? true : obsList !== undefined ? false : undefined;
+    const launchRecord = buildNativeLaunchRecord(machine, meta, obsHit !== undefined);
+    const value: SessionInfoAnswer = {
+      nativeId: meta.nativeId,
+      machine,
+      createdAt: meta.createdAt ?? 'unknown',
+      lastAt: meta.lastAt,
+      launch: launchRecord,
+      counts: 'unknown',
+      gitBranch: meta.gitBranch ?? 'unknown',
+      ...(running !== undefined ? { running } : {}),
+    };
+    return { ok: true, value };
+  }
+
+  /**
+   * Read one native session's metadata (PL-10, OV-8: 64 KiB head/tail bounds, never stored), on
+   * `local` via `HarnessAdapter.pastInfo` or on a remote machine via `past.info.get`.
+   */
+  private async readPastInfo(machine: string, kind: string, nativeId: string): Promise<{ ok: true; value: NativePast } | { ok: false; code: string; message: string; notYet?: boolean }> {
+    if (machine === LOCAL_MACHINE) {
+      const seenAdapters = new Set<HarnessAdapter>();
+      const tryAdapter = async (a: HarnessAdapter | undefined): Promise<NativePast | undefined> => {
+        if (!a || seenAdapters.has(a) || typeof a.pastInfo !== 'function') return undefined;
+        seenAdapters.add(a);
+        return a.pastInfo(nativeId).catch(() => undefined);
+      };
+      if (this.o.harness) {
+        const hit = await tryAdapter(this.o.harness);
+        if (hit && hit.kind === kind) return { ok: true, value: hit };
+      }
+      for (const inst of Object.values(this.o.config.harnesses)) {
+        if (inst.unavailable || (inst.kind !== 'module' && inst.kind !== kind) || this.runsElsewhere(inst.name)) continue;
+        const a = this.declared(inst.name);
+        const inner = a ? innerAdapter(a) : undefined;
+        const hit = await tryAdapter(inner);
+        if (hit && hit.kind === kind) return { ok: true, value: hit };
+      }
+      return { ok: false, code: 'not_found', message: `no ${kind} session ${nativeId} on ${machine}` };
+    }
+    const provider = this.modules.placementProvider();
+    if (!provider?.query) return { ok: false, code: 'not_yet', message: `${machine} cannot be queried`, notYet: true };
+    const m = this.machines().find((x) => x.name === machine);
+    if (!m) return { ok: false, code: 'machine_unknown', message: `no machine ${machine}` };
+    if (m.state === 'away') return { ok: false, code: 'machine_away', message: `${machine} is offline` };
+    if (!(m.features ?? []).includes('past.info')) return { ok: false, code: 'not_yet', message: `${machine}'s executor has no past.info`, notYet: true };
+    try {
+      const v = (await provider.query(machine, 'past.info.get', { kind, nativeId })) as Record<string, unknown>;
+      if (!v || typeof v.nativeId !== 'string' || typeof v.lastAt !== 'number') return { ok: false, code: 'not_found', message: `no ${kind} session ${nativeId} on ${machine}` };
+      return { ok: true, value: v as unknown as NativePast };
+    } catch (e) {
+      const code = (e as { code?: string }).code ?? 'not_found';
+      return { ok: false, code: code === 'unsupported' ? 'not_yet' : code, message: (e as Error).message, ...(code === 'unsupported' ? { notYet: true } : {}) };
+    }
+  }
+
+  /**
    * Feature `session.close` (PL-11 with PL-9, docs/HOSTS.md §4.26): an archive done, the session's
    * herdr tab is closed (`close`, default true with `archived: true`), and the answer says how in
    * `close`; the archive never fails because of it: a session never created in a tab has no
@@ -7148,7 +7446,12 @@ ${a.summary}` }],
     // PL-1: the pane agents-io started is said only while its binding is live (open on this host); one that exited or never
     // started is not shown (herdr may have given its id to another tab since).
     const paneShown = row?.pane && (!panePlaced || this.lanes.get(sessionKey)?.harnessOpen() === true) ? row.pane : undefined;
-    const version = instance !== undefined ? this.instanceVersion.get(instance) : undefined;
+    const version = row?.start?.version ?? (instance !== undefined ? this.instanceVersion.get(instance) : undefined);
+    const running = this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative });
+    const tabShown =
+      hosting === 'pane' && running === true && row?.start?.tab && (paneShown === undefined || row.start.tab.pane === undefined || row.start.tab.pane === paneShown.id)
+        ? { mux: 'herdr' as const, server: row.start.tab.server, id: row.start.tab.id }
+        : undefined;
     return {
       machine,
       self,
@@ -7156,9 +7459,10 @@ ${a.summary}` }],
       ...(state !== undefined ? { state } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       ...(paneShown ? { pane: paneShown } : {}),
+      ...(tabShown ? { tab: tabShown } : {}),
       hosting,
       // Feature `session.running` (SI-7): derived here, beside `state` and `caps.available`; left out when it cannot be told.
-      ...((r) => (r === undefined ? {} : { running: r }))(this.runningOf(sessionKey, { observed, state, fallback, machine, observeNative: row?.observeNative })),
+      ...(running === undefined ? {} : { running }),
       ...(instance !== undefined ? { harness: { ...(kind ? { kind } : {}), instance, ...(place?.target ? { target: place.target } : {}), ...(version !== undefined ? { version } : {}) } } : {}),
       ...(chosen.modelName !== undefined ? { model: chosen.modelName } : {}),
       ...(chosen.modelSource !== undefined ? { modelSource: chosen.modelSource } : {}),
@@ -8215,6 +8519,9 @@ ${a.summary}` }],
           const titleSource = raw.titleSource === 'native' || raw.titleSource === 'first_message' ? raw.titleSource : undefined;
           const createdAt = num(raw.createdAt);
           const bytes = num(raw.bytes);
+          const version = str(raw.version, 64);
+          const model = str(raw.model, 128);
+          const effort = str(raw.effort, 64);
           items.push({
             pos,
             entry: {
@@ -8227,6 +8534,9 @@ ${a.summary}` }],
               ...(createdAt !== undefined ? { createdAt } : {}),
               lastAt,
               ...(bytes !== undefined ? { bytes } : {}),
+              ...(version !== undefined ? { version } : {}),
+              ...(model !== undefined ? { model } : {}),
+              ...(effort !== undefined ? { effort } : {}),
             },
           });
         }
@@ -8350,6 +8660,9 @@ ${a.summary}` }],
               ...(n.createdAt !== undefined ? { createdAt: n.createdAt } : {}),
               lastAt: n.lastAt,
               ...(n.bytes !== undefined ? { bytes: n.bytes } : {}),
+              ...(n.version !== undefined ? { version: n.version } : {}),
+              ...(n.model !== undefined ? { model: n.model } : {}),
+              ...(n.effort !== undefined ? { effort: n.effort } : {}),
             },
           });
         }
@@ -9199,4 +9512,264 @@ function cleanRenameTitle(raw: string): { ok: true; title: string } | { ok: fals
   if (!cleaned.length) return { ok: false, message: 'title is empty after removing control characters', detail: { reason: 'empty', max: MAX_RENAME_TITLE } };
   if (cleaned.length > MAX_RENAME_TITLE) return { ok: false, message: `title is too long (${cleaned.length} > ${MAX_RENAME_TITLE})`, detail: { reason: 'too_long', max: MAX_RENAME_TITLE } };
   return { ok: true, title: cleaned };
+}
+
+/** Compare two `session.started` payloads ignoring `restart`, `nativeStartedAt`, `at`, `by`, and `synthesized`. */
+function startedBodyDiffers(prev: IndexedStart, next: Omit<BodyOf<'session.started'>, 't'>): boolean {
+  const skipVersion = prev.versionFrom === 'reported' && next.versionFrom === 'probe';
+  const norm = (x: Record<string, unknown>) => {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(x).sort()) {
+      if (k === 'restart' || k === 'nativeStartedAt' || k === 'at' || k === 'by' || k === 'synthesized') continue;
+      if (skipVersion && (k === 'version' || k === 'versionFrom')) continue;
+      if (x[k] !== undefined) out[k] = x[k];
+    }
+    return JSON.stringify(out);
+  };
+  return norm(prev as Record<string, unknown>) !== norm(next as Record<string, unknown>);
+}
+
+/** Reduce a recorded principal string to its `LaunchRecord.by` kind (`owner`, `host`, `agent`, `external`, `person`, `unknown`). */
+function principalKind(by: string | undefined, owners: readonly string[], observed: boolean): string {
+  if (observed) return 'person';
+  if (!by) return 'unknown';
+  if (by === 'me' || by === 'local' || owners.includes(by)) return 'owner';
+  if (by.startsWith('host:')) return 'host';
+  if (by.startsWith('agent:')) return 'agent';
+  if (by.startsWith('external:')) return 'external';
+  return 'holder';
+}
+
+/** Infer `hosting` for a never-hosted native session from its live flag and `client` (`entrypoint`/`source`). */
+function inferNativeHosting(live: boolean, _kind: string, client: string | undefined): { hosting: 'headless' | 'pane' | 'terminal' | 'unknown'; basis: InfoBasis } {
+  if (live) return { hosting: 'terminal', basis: 'recorded' };
+  if (client) {
+    if (client === 'cli' || client.endsWith('/cli')) return { hosting: 'terminal', basis: 'inferred' };
+    if (client.startsWith('sdk-') || client === 'exec' || client.endsWith('/exec') || client === 'app-server') {
+      return { hosting: 'headless', basis: 'inferred' };
+    }
+  }
+  return { hosting: 'unknown', basis: 'unknown' };
+}
+
+/** Build a `LaunchRecord` for a hosted session from its index origin, placement, and optional on-demand native metadata. */
+function buildHostedLaunchRecord(args: {
+  row: IndexRow | undefined;
+  placement: Placement | undefined;
+  place: { pane?: { label?: string } } | undefined;
+  launchEnvKeys: string[];
+  nativeMeta: NativePast | undefined;
+  pastInfoNotYet: boolean;
+  owners: readonly string[];
+  cwdFallback: string | undefined;
+}): LaunchRecord {
+  const { row, placement, place, launchEnvKeys, nativeMeta, pastInfoNotYet, owners, cwdFallback } = args;
+  const o = row?.origin;
+  const synthesized = !o || o.synthesized === true;
+  const observed = o?.adopted === true || placement?.observed === true || (row?.observe !== undefined && row.observe.origin !== 'pane');
+  const basis: Record<string, InfoBasis> = {};
+  const notYetOrUnknown: InfoBasis = pastInfoNotYet ? 'not_yet' : 'unknown';
+
+  const at: number | 'unknown' = o?.at ?? row?.createdAt ?? 'unknown';
+  basis.at = o?.at !== undefined ? 'recorded' : row?.createdAt !== undefined ? 'recorded' : 'unknown';
+
+  const by = principalKind(o?.by, owners, observed);
+  basis.by = observed ? 'recorded' : o?.by ? 'recorded' : 'unknown';
+
+  const machine = o?.machine ?? placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+  basis.machine = 'recorded';
+
+  const rawCwd = o?.cwd ?? placement?.cwd ?? row?.cwd ?? cwdFallback ?? nativeMeta?.cwd;
+  const cwd = rawCwd ? shortenHome(rawCwd) : 'unknown';
+  basis.cwd = o?.cwd || placement?.cwd || row?.cwd || cwdFallback ? 'recorded' : nativeMeta?.cwd ? 'transcript' : 'unknown';
+
+  const kind = o?.kind ?? placement?.harness?.kind ?? row?.kind ?? nativeMeta?.kind ?? 'unknown';
+  basis['harness.kind'] = o?.kind || placement?.harness?.kind || row?.kind ? 'recorded' : nativeMeta?.kind ? 'transcript' : 'unknown';
+
+  let version = o?.version;
+  let versionBasis: InfoBasis | undefined = o?.versionFrom ?? (o?.version ? 'recorded' : undefined);
+  if (!version && nativeMeta?.version) {
+    version = nativeMeta.version;
+    versionBasis = 'transcript';
+  }
+  basis['harness.version'] = version ? (versionBasis ?? 'recorded') : notYetOrUnknown;
+
+  const client = o?.client ?? nativeMeta?.client ?? 'unknown';
+  basis['harness.client'] = o?.client ? 'recorded' : nativeMeta?.client ? 'transcript' : notYetOrUnknown;
+
+  let hosting: 'headless' | 'pane' | 'terminal' | 'unknown' = o?.hosting ?? (place?.pane ? 'pane' : placement?.hosting ?? 'unknown');
+  if (synthesized && place?.pane && hosting === 'headless') hosting = 'pane';
+  basis.hosting = hosting !== 'unknown' ? 'recorded' : 'unknown';
+
+  const adopted: boolean | 'unknown' = o?.adopted !== undefined ? o.adopted : hosting !== 'unknown' ? observed : 'unknown';
+  basis.adopted = adopted !== 'unknown' ? 'recorded' : 'unknown';
+
+  const tab: LaunchRecord['tab'] = hosting !== 'pane' ? 'none' : o?.tab ? o.tab : 'unknown';
+  basis.tab = hosting !== 'pane' ? 'recorded' : o?.tab ? 'recorded' : notYetOrUnknown;
+
+  let modelId = o?.model;
+  let modelBasis: InfoBasis | undefined = o?.modelFrom ?? (o?.model ? 'recorded' : undefined);
+  if (!modelId && nativeMeta?.model) {
+    modelId = nativeMeta.model;
+    modelBasis = 'transcript';
+  }
+  basis.modelId = modelId ? (modelBasis ?? 'recorded') : notYetOrUnknown;
+
+  let effort = o?.effort;
+  let effortBasis: InfoBasis | undefined = o?.effortFrom ?? (o?.effort ? 'asked' : undefined);
+  if (!effort && nativeMeta?.effort) {
+    effort = nativeMeta.effort;
+    effortBasis = 'transcript';
+  }
+  basis.effort = effort ? (effortBasis ?? 'asked') : 'unknown';
+
+  const mode = o?.mode ?? (observed ? 'unknown' : 'default');
+  basis.mode = o?.mode ? 'asked' : observed ? 'unknown' : 'asked';
+
+  const permissionMode = o?.permissionMode ?? 'unknown';
+  basis.permissionMode = o?.permissionMode ? (synthesized ? 'reported' : 'asked') : 'unknown';
+
+  const flags: LaunchRecord['flags'] = observed ? 'unknown' : o?.flags !== undefined ? o.flags : synthesized ? 'unknown' : [];
+  basis.flags = observed || (o?.flags === undefined && synthesized) ? 'unknown' : 'recorded';
+
+  const envKeys: LaunchRecord['envKeys'] = observed ? 'unknown' : o?.envKeys !== undefined ? o.envKeys : synthesized ? 'unknown' : launchEnvKeys;
+  basis.envKeys = observed || (o?.envKeys === undefined && synthesized) ? 'unknown' : 'recorded';
+
+  const catalog: LaunchRecord['catalog'] = o?.catalog ? o.catalog : o && !synthesized ? 'none' : 'unknown';
+  basis.catalog = catalog === 'unknown' ? 'unknown' : 'recorded';
+
+  const lm = o?.launchMaterial ?? (row?.launch?.state === 'applied' && row.launch.rev ? { v: 1, rev: row.launch.rev } : undefined);
+  const launchMaterial: LaunchRecord['launchMaterial'] = lm ? lm : observed ? 'none' : o && !synthesized ? 'none' : 'unknown';
+  basis.launchMaterial = launchMaterial === 'unknown' ? 'unknown' : 'recorded';
+
+  const startedAt: number | 'unknown' = o?.nativeStartedAt ?? nativeMeta?.createdAt ?? o?.at ?? row?.createdAt ?? 'unknown';
+  basis.startedAt = o?.nativeStartedAt !== undefined ? 'reported' : nativeMeta?.createdAt !== undefined ? 'transcript' : startedAt !== 'unknown' ? 'recorded' : 'unknown';
+
+  const lastActiveAt: number | 'unknown' = row?.lastAt ?? nativeMeta?.lastAt ?? 'unknown';
+  basis.lastActiveAt = row?.lastAt !== undefined ? 'recorded' : nativeMeta?.lastAt !== undefined ? 'transcript' : 'unknown';
+
+  const instance = o?.instance ?? placement?.harness?.instance;
+  const target = o?.target ?? placement?.harness?.target;
+  const agent = o?.agent ?? row?.agent;
+  const model = o?.modelName ?? placement?.model;
+  const modelSource = o?.modelSource ?? placement?.modelSource;
+  const profile = o?.profile ?? placement?.profile;
+
+  return {
+    at,
+    by,
+    ...(agent !== undefined ? { agent } : {}),
+    machine,
+    cwd,
+    harness: {
+      kind,
+      ...(instance !== undefined ? { instance } : {}),
+      ...(target !== undefined ? { target } : {}),
+      version: version ?? 'unknown',
+      client,
+    },
+    hosting,
+    adopted,
+    tab,
+    ...(model !== undefined ? { model } : {}),
+    ...(modelSource !== undefined ? { modelSource } : {}),
+    ...(profile !== undefined ? { profile } : {}),
+    modelId: modelId ?? 'unknown',
+    effort: effort ?? 'unknown',
+    mode,
+    permissionMode,
+    flags,
+    envKeys,
+    catalog,
+    launchMaterial,
+    startedAt,
+    lastActiveAt,
+    basis,
+  };
+}
+
+/** Build a `LaunchRecord` for a never-hosted native session from `NativePast` (PL-10, OV-8). */
+function buildNativeLaunchRecord(machine: string, n: NativePast, live: boolean): LaunchRecord {
+  const { hosting, basis: hostingBasis } = inferNativeHosting(live, n.kind, n.client);
+  const cwd = n.cwd ? shortenHome(n.cwd) : 'unknown';
+  const basis: Record<string, InfoBasis> = {
+    at: n.createdAt !== undefined ? 'transcript' : 'unknown',
+    by: 'unknown',
+    machine: 'recorded',
+    cwd: n.cwd ? 'transcript' : 'unknown',
+    'harness.kind': 'transcript',
+    'harness.version': n.version ? 'transcript' : 'unknown',
+    'harness.client': n.client ? 'transcript' : 'unknown',
+    hosting: hostingBasis,
+    adopted: 'recorded',
+    tab: 'recorded',
+    modelId: n.model ? 'transcript' : 'unknown',
+    effort: n.effort ? 'transcript' : 'unknown',
+    mode: 'unknown',
+    permissionMode: 'unknown',
+    flags: 'unknown',
+    envKeys: 'unknown',
+    catalog: 'recorded',
+    launchMaterial: 'recorded',
+    startedAt: n.createdAt !== undefined ? 'transcript' : 'unknown',
+    lastActiveAt: 'transcript',
+  };
+  return {
+    at: n.createdAt ?? 'unknown',
+    by: 'unknown',
+    machine,
+    cwd,
+    harness: {
+      kind: n.kind,
+      version: n.version ?? 'unknown',
+      client: n.client ?? 'unknown',
+    },
+    hosting,
+    adopted: false,
+    tab: 'none',
+    modelId: n.model ?? 'unknown',
+    effort: n.effort ?? 'unknown',
+    mode: 'unknown',
+    permissionMode: 'unknown',
+    flags: 'unknown',
+    envKeys: 'unknown',
+    catalog: 'none',
+    launchMaterial: 'none',
+    startedAt: n.createdAt ?? 'unknown',
+    lastActiveAt: n.lastAt,
+    basis,
+  };
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+function fmtShortDateTime(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getDate()} ${MONTHS[d.getMonth()]!} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function fmtShortTime(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** `/status` `"Started: …"` line (SI-3, §3.7): never injected into agent context (SI-6). */
+function formatStartedLine(row: IndexRow, placement: Placement | undefined): string {
+  const o = row.origin!;
+  const parts: string[] = [];
+  const kind = o.kind ?? placement?.harness?.kind ?? 'unknown';
+  const ver = o.version ?? 'unknown';
+  parts.push(`${kind} ${ver}`);
+  parts.push(`model ${o.model ?? 'unknown'}`);
+  parts.push(`effort ${o.effort ?? 'unknown'}${o.effort && o.effortFrom ? ` (${o.effortFrom})` : ''}`);
+  if (o.hosting === 'pane') parts.push(o.tab ? `in a tab (herdr ${o.tab.server}, ${o.tab.id})` : 'in a tab');
+  else if (o.hosting === 'terminal') parts.push('in a terminal');
+  else parts.push('headless');
+  const startAt = o.nativeStartedAt ?? o.at ?? row.createdAt;
+  if (startAt !== undefined) parts.push(fmtShortDateTime(startAt));
+  if (row.lastAt !== undefined) parts.push(`active ${fmtShortTime(row.lastAt)}`);
+  const lm = o.launchMaterial ?? (row.launch?.state === 'applied' && row.launch.rev ? { v: 1, rev: row.launch.rev } : undefined);
+  if (lm) parts.push(`launch material ${lm.rev}`);
+  return `Started: ${parts.join(' · ')}`;
 }

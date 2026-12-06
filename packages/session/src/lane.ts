@@ -94,6 +94,8 @@ export interface LaneOptions {
    * `placement.harness.version`; the host keeps it per instance.
    */
   onCaps?: (caps: HarnessCaps, harnessId: string, assumed: boolean, version?: string) => void;
+  /** Feature `session.info` (SI-3): called once after `adapter.open(...)` resolves, so the host can record `session.started` when the start differs from the last. */
+  onOpened?: (info: { session: HarnessSession; adapter: HarnessAdapter; run: RunSpec; by?: string }) => void;
   /**
    * Host MCP endpoint mounted into the harness. A function is called on every open
    * (each harness binding), so the host can mint one token per run.
@@ -1684,6 +1686,12 @@ export class Lane {
       ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
     });
     this.session = s;
+    const by = this.queue[0]?.input?.origin?.principal?.id;
+    try {
+      this.o.onOpened?.({ session: s, adapter, run, ...(by ? { by } : {}) });
+    } catch {
+      // never fail a session open on an info hook
+    }
     void this.consume(s, gen);
     return s;
   }
@@ -2116,7 +2124,8 @@ export class Lane {
       case 'config.changed':
       case 'session.archived':
       case 'session.titled':
-        // The daemon's own records of where it placed the session (PL-6), of a run-config change (PL-4), of putting it away (PL-11) and of renaming it (SI-2): an adapter (a bridge, an executor's relay) never writes them.
+      case 'session.started':
+        // The daemon's own records of where it placed the session (PL-6), of a run-config change (PL-4), of putting it away (PL-11), of renaming it (SI-2), and of start metadata (SI-3): an adapter never writes them.
         return;
       default:
         this.emitHarness(e, gen);

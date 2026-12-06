@@ -439,6 +439,7 @@ export class AcpHarness implements HarnessAdapter {
         return withDefaults(self.flavor);
       },
       ...(this.o.blobs ? { blobs: this.o.blobs } : {}),
+      ...(p.init.agentInfo?.version ? { agentVersion: p.init.agentInfo.version } : {}),
       support: a.promptCapabilities ?? {},
       closes: !!a.sessionCapabilities?.close,
       loads: a.loadSession === true,

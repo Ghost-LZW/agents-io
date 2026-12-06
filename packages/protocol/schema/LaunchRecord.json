@@ -1,0 +1,326 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/LaunchRecord",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "at",
+    "by",
+    "machine",
+    "cwd",
+    "harness",
+    "hosting",
+    "adopted",
+    "tab",
+    "modelId",
+    "effort",
+    "mode",
+    "permissionMode",
+    "flags",
+    "envKeys",
+    "catalog",
+    "launchMaterial",
+    "startedAt",
+    "lastActiveAt",
+    "basis"
+  ],
+  "properties": {
+    "at": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "by": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "machine": {
+      "type": "string"
+    },
+    "cwd": {
+      "type": "string"
+    },
+    "harness": {
+      "type": "object",
+      "required": [
+        "kind",
+        "version",
+        "client"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "client": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "hosting": {
+      "anyOf": [
+        {
+          "const": "headless",
+          "type": "string"
+        },
+        {
+          "const": "pane",
+          "type": "string"
+        },
+        {
+          "const": "terminal",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "adopted": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "tab": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "mux",
+            "server",
+            "id"
+          ],
+          "properties": {
+            "mux": {
+              "const": "herdr",
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "pane": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "const": "none",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "model": {
+      "type": "string"
+    },
+    "modelSource": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "modelId": {
+      "type": "string"
+    },
+    "effort": {
+      "type": "string"
+    },
+    "mode": {
+      "type": "string"
+    },
+    "permissionMode": {
+      "type": "string"
+    },
+    "flags": {
+      "anyOf": [
+        {
+          "maxItems": 32,
+          "type": "array",
+          "items": {
+            "maxLength": 64,
+            "type": "string"
+          }
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "envKeys": {
+      "anyOf": [
+        {
+          "maxItems": 64,
+          "type": "array",
+          "items": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "catalog": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "model"
+          ],
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "profileRev": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "const": "none",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "launchMaterial": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "v",
+            "rev"
+          ],
+          "properties": {
+            "v": {
+              "type": "number"
+            },
+            "rev": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "const": "none",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "startedAt": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "lastActiveAt": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        }
+      ]
+    },
+    "basis": {
+      "type": "object",
+      "patternProperties": {
+        "^(.*)$": {
+          "anyOf": [
+            {
+              "const": "recorded",
+              "type": "string"
+            },
+            {
+              "const": "reported",
+              "type": "string"
+            },
+            {
+              "const": "transcript",
+              "type": "string"
+            },
+            {
+              "const": "asked",
+              "type": "string"
+            },
+            {
+              "const": "probe",
+              "type": "string"
+            },
+            {
+              "const": "inferred",
+              "type": "string"
+            },
+            {
+              "const": "not_yet",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

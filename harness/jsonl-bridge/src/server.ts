@@ -139,10 +139,11 @@ export class HarnessServer {
         // What the session queued while opening (a `turn.adopted`) goes out before the answer.
         await new Promise((r) => setImmediate(r));
         const nativeId = session.nativeId();
-        if (nativeId === undefined) return {};
+        const started = session.started;
+        if (nativeId === undefined) return started ? { started } : {};
         sv.native = nativeId;
         const client = a.nativeClient?.(nativeId);
-        return { nativeId, ...(client ? { client } : {}) };
+        return { nativeId, ...(client ? { client } : {}), ...(started ? { started } : {}) };
       }
       case 'startTurn':
         return this.served(f.sessionKey).session.startTurn(f.turnId, f.inputs, f.run);

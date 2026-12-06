@@ -1138,6 +1138,77 @@
       }
     },
     {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "v",
+            "type",
+            "id",
+            "sessionKey"
+          ],
+          "properties": {
+            "v": {
+              "const": 1,
+              "type": "number"
+            },
+            "type": {
+              "const": "session.info",
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "v",
+            "type",
+            "id",
+            "machine",
+            "kind",
+            "nativeId"
+          ],
+          "properties": {
+            "v": {
+              "const": 1,
+              "type": "number"
+            },
+            "type": {
+              "const": "session.info",
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "machine": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "kind": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            },
+            "nativeId": {
+              "minLength": 1,
+              "maxLength": 256,
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    {
       "type": "object",
       "required": [
         "v",

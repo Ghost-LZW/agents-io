@@ -324,6 +324,9 @@ export interface ObservedEntry {
   /** `pane`: in a herdr pane herdr answered for, with `observe.input: "pane"` (typed input, increment 4); else `none`. */
   input: 'none' | 'pane';
   note?: string;
+  /** Feature `origin` (SI-3, OV-8): registry metadata only, never titles or content. */
+  version?: string;
+  client?: string;
 }
 
 /** What `--follow` needs beside the entry; never sent anywhere. */
@@ -634,6 +637,8 @@ export class Discovery {
         state,
         input: (p.kind === 'claude-code' || p.kind === 'agy') && this.o.input === 'pane' && m.herdr ? 'pane' : 'none',
         ...(note ? { note } : {}),
+        ...(m.reg?.version ? { version: m.reg.version.slice(0, 64) } : {}),
+        ...(m.reg?.entrypoint ? { client: m.reg.entrypoint.slice(0, 64) } : {}),
       };
       list.push({ entry, pid: m.row.pid, startSec: p.startSec, owner: p.owner, ...(b.bound ? { path: b.path } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(m.herdr ? { herdr: m.herdr } : {}) });
     }

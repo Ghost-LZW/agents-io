@@ -37,6 +37,18 @@ function randomEvent(r: () => number, ts: number): { harness: string; e: Harness
     { t: 'notice', code: 'other', message: 'y' },
     { t: 'session.archived', archived: r() < 0.6, by: 'x' },
     { t: 'session.titled', title: r() < 0.6 ? pick(['Alpha', 'Beta']) : null, ...(r() < 0.6 ? { titleSource: 'explicit' } : {}), by: 'x' },
+    {
+      t: 'session.started',
+      machine: pick(['local', 'box-a']),
+      kind: pick(['claude-code', 'codex']),
+      instance: harness,
+      hosting: pick(['headless', 'pane', 'terminal'] as const),
+      adopted: r() < 0.3,
+      ...(r() < 0.6 ? { version: pick(['1.0.0', '2.0.0']), versionFrom: pick(['reported', 'probe'] as const) } : {}),
+      ...(r() < 0.7 ? { model: pick(['m1', 'm2']), modelFrom: pick(['reported', 'asked'] as const) } : {}),
+      ...(r() < 0.5 ? { effort: pick(['low', 'high']), effortFrom: 'asked' as const } : {}),
+      ...(r() < 0.5 ? { permissionMode: pick(['default', 'plan']) } : {}),
+    },
     { t: 'launch.material', state: pick(['applied', 'skipped'] as const), source: 'file', ...(r() < 0.5 ? { rev: pick(['r1', 'r2']), ignored: ['plugins'] } : { reason: 'file' }) },
     { t: 'input.admitted', inputId: `i${ts}`, disposition: pick(['new_turn', 'queued', 'observe_only']), ...(r() < 0.7 ? { input: { inputId: `i${ts}`, origin: { kind: 'human', principal: null, evidence: 'device_only', via: 'x', adapter: 'x' }, content: [{ type: 'text', text: 'x' }], replyRoute: null } } : {}) },
   ] as HarnessEvent['body'][]);
@@ -221,6 +233,25 @@ describe('session index', () => {
     // Events appended while it was not listening are caught up from where the row stopped.
     log.append('s', { ...ev(40, { t: 'session.ready', model: 'm9' }), harness: 'cc' });
     const third = new SessionIndex(db, sources(log));
+    expect(third.get('s')!.modelId).toBe('m9');
+
+    // Dirty-row rebuild after log trim preserves original origin and cumulative counts (#SI-3 #PL-6).
+    const db2 = new DatabaseSync(':memory:');
+    const log2 = new MemorySessionLog({ retain: 4 });
+    const idx2 = new SessionIndex(db2, sources(log2));
+    idx2.fold(log2.append('t', { ...ev(100, { t: 'session.started', machine: 'local', kind: 'claude-code', hosting: 'headless', model: 'first-model', version: '1.0.0' }), harness: 'cc' }));
+    idx2.fold(log2.append('t', { ...ev(101, { t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: null }), harness: 'cc' }));
+    idx2.fold(log2.append('t', { ...ev(102, { t: 'notice', code: 'other', message: 'pad1' }), harness: 'cc' }));
+    idx2.fold(log2.append('t', { ...ev(103, { t: 'notice', code: 'other', message: 'pad2' }), harness: 'cc' }));
+    idx2.fold(log2.append('t', { ...ev(104, { t: 'session.started', machine: 'local', kind: 'claude-code', hosting: 'headless', model: 'second-model', version: '2.0.0', restart: true }), harness: 'cc' }));
+    idx2.fold(log2.append('t', { ...ev(105, { t: 'turn.started', turnId: 't2', inputIds: [], replyRoute: null }), harness: 'cc' }));
+    expect(log2.floor('t')).toBeGreaterThanOrEqual(2);
+    db2.prepare('UPDATE session_index SET dirty = 1 WHERE session_key = ?').run('t');
+    const rebuilt2 = new SessionIndex(db2, sources(log2));
+    expect(rebuilt2.get('t')?.origin?.model).toBe('first-model');
+    expect(rebuilt2.get('t')?.start?.model).toBe('second-model');
+    expect(rebuilt2.get('t')?.counts?.turns).toBe(2);
+    expect(rebuilt2.get('t')?.lastAt).toBe(105);
     expect(third.get('s')).toMatchObject({ modelId: 'm9', modelHarness: 'cc', seq: 13 });
     // A dirty row of a trimmed log: built again from what is left, keeping what only the row still knows.
     db.prepare('UPDATE session_index SET dirty = 1').run();

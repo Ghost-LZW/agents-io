@@ -43,8 +43,8 @@ describe('Codex past sessions', () => {
     const r = await codexPastSessions(f.home, { cwd: '/w/app', limit: 10 });
     expect(r.next).toBeUndefined();
     expect(r.sessions).toEqual([
-      { kind: 'codex', nativeId: b.id, cwd: '/w/app', title: 'Retry policy', titleSource: 'native', createdAt: Date.parse('2026-12-01T10:00:00.000Z'), lastAt: 2_000_000, bytes: expect.any(Number) },
-      { kind: 'codex', nativeId: a.id, cwd: '/w/app', title: 'Add retries', titleSource: 'first_message', createdAt: expect.any(Number), lastAt: 1_000_000, bytes: expect.any(Number) },
+      { kind: 'codex', nativeId: b.id, cwd: '/w/app', title: 'Retry policy', titleSource: 'native', client: 'codex_cli_rs/cli', createdAt: Date.parse('2026-12-01T10:00:00.000Z'), lastAt: 2_000_000, bytes: expect.any(Number) },
+      { kind: 'codex', nativeId: a.id, cwd: '/w/app', title: 'Add retries', titleSource: 'first_message', client: 'codex_cli_rs/cli', createdAt: expect.any(Number), lastAt: 1_000_000, bytes: expect.any(Number) },
     ]);
     expect((await codexPastSessions(f.home, { cwd: '/w/app', under: true, limit: 10 })).sessions.map((s) => s.nativeId)).toEqual([c.id, b.id, a.id]);
     expect((await codexPastSessions(f.home, { cwd: '/w/app', under: true, limit: 10 })).sessions[0]).toMatchObject({ title: 'In the subdirectory', titleSource: 'first_message' });

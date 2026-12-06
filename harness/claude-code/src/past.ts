@@ -141,10 +141,15 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
   let createdAt: number | undefined;
   let first: string | undefined;
   let said = false;
+  let version: string | undefined;
+  let client: string | undefined;
+  let model: string | undefined;
+  let gitBranch: string | undefined;
   let best: { rank: number; title: string } | undefined;
   const titled = (v: Record<string, unknown>) => {
     const t = nativeTitle(v);
     if (t && (!best || t.rank >= best.rank)) best = t;
+    if (typeof v.gitBranch === 'string' && v.gitBranch) gitBranch = v.gitBranch;
   };
   for (const v of head) {
     if (v.type === 'user' || v.type === 'assistant') {
@@ -153,6 +158,12 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
       said = true;
     }
     if (cwd === undefined && typeof v.cwd === 'string' && v.cwd) cwd = v.cwd;
+    if (version === undefined && typeof v.version === 'string' && v.version) version = v.version;
+    if (client === undefined && typeof v.entrypoint === 'string' && v.entrypoint) client = v.entrypoint;
+    if (model === undefined && v.type === 'assistant' && v.isSidechain !== true) {
+      const m = (v.message as { model?: unknown } | undefined)?.model;
+      if (typeof m === 'string' && m && m !== '<synthetic>') model = m;
+    }
     if (createdAt === undefined && typeof v.timestamp === 'string') {
       const t = Date.parse(v.timestamp);
       if (Number.isFinite(t)) createdAt = t;
@@ -178,6 +189,10 @@ export function readClaudePast(c: Candidate, io: PastIo = fileIo): Omit<NativePa
     ...(createdAt !== undefined ? { createdAt } : {}),
     lastAt: c.lastAt,
     bytes: c.bytes,
+    ...(version !== undefined ? { version } : {}),
+    ...(client !== undefined ? { client } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(gitBranch !== undefined ? { gitBranch } : {}),
   };
 }
 
@@ -281,4 +296,33 @@ export async function claudePastSessions(configDir: string, q: PastQuery, io: Pa
   if (continued.size >= CONTINUE_MAX) continued.delete(continued.keys().next().value!);
   continued.set(continueKey(configDir, q, next), { at: now, files: rest });
   return { sessions, next };
+}
+
+/** One Claude Code native session's metadata (PL-10: at most 64 KiB head + 64 KiB tail, never stored). */
+export async function claudePastInfo(configDir: string, nativeId: string, io: PastIo = fileIo): Promise<NativePast | undefined> {
+  if (!SESSION_FILE.test(`${nativeId}.jsonl`) || nativeId.startsWith('agent-')) return undefined;
+  const projects = join(configDir, 'projects');
+  let folders: string[];
+  try {
+    folders = readdirSync(projects);
+  } catch {
+    return undefined;
+  }
+  for (const folder of folders) {
+    const path = join(projects, folder, `${nativeId}.jsonl`);
+    let st;
+    try {
+      st = statSync(path);
+      if (!st.isFile()) continue;
+    } catch {
+      continue;
+    }
+    try {
+      const e = readClaudePast({ path, id: nativeId, lastAt: Math.floor(st.mtimeMs), bytes: st.size }, io);
+      if (e) return { ...e, kind: 'claude-code' };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
