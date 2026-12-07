@@ -15,6 +15,8 @@ import type {
 import { clipCompactionSummary, parseModelContextWindow, PrefaceMemo, type ContextUsage } from '@agents-io/protocol';
 import type { CanUseTool, EffortLevel, PermissionMode, PermissionUpdate, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { toTurnMessage } from './content.js';
+import { removeHoldTurnSnapshot, saveHoldTurnSnapshot, type HoldProcessClient } from './hold-client.js';
+import { addBoundedId, type HoldTurnSnapshot } from './hold-protocol.js';
 import { AsyncQueue } from './queue.js';
 import {
   QUESTION_TOOLS,
@@ -37,6 +39,7 @@ import {
 import type {
   ClaudeCodeOptions,
   ClaudeProfile,
+  Options,
   PermissionResult,
   QueryLike,
   SDKMessage,
@@ -121,6 +124,11 @@ interface ActiveTurn {
   thinkingTokens?: number;
   /** Files this turn changed so far, path → +/- lines (`diff.updated` sends the whole set each time). */
   diff?: Map<string, { added: number; removed: number }>;
+  /** Adopted from an earlier host process via `aio-hold` (`RS-3`). */
+  adopted?: boolean;
+  /** Input IDs carried by the adopted turn (fallback consumption when CLI omits `user_message_uuids`). */
+  adoptedInputIds?: string[];
+  adoptedConsumed?: boolean;
 }
 
 interface OpenRequest {
@@ -211,6 +219,15 @@ export interface SessionInit {
   stall?: { timeoutMs: number; notice: string; fallbackModels: () => string[] };
   /** The permission mode the CLI was launched in (default: the profile's for `run.model`). */
   permissionMode?: PermissionMode;
+  /** Reattached turn snapshot from `aio-hold`, constructed before `attach()` (`RS-3`). */
+  adopt?: HoldTurnSnapshot;
+  /** Detached `aio-hold` persistence & MCP refresh metadata (`RS-3`). */
+  hold?: {
+    holdId: string;
+    stateDir: string;
+    /** MCP servers map to push via `query.setMcpServers()` once `initialize` resolves on reattach. */
+    refreshMcpServers?: Options['mcpServers'];
+  };
 }
 
 /**
@@ -286,10 +303,19 @@ export class ClaudeCodeSession implements HarnessSession {
     | { compactionId?: string; trigger?: 'auto' | 'manual'; preTokens?: number; postTokens?: number; durationMs?: number }
     | undefined;
   private closing = false;
+  private detached = false;
   private exited = false;
   private pumpDone: Promise<void> = Promise.resolve();
   private idleWaiters: (() => void)[] = [];
   private readonly itemDiffListeners = new Set<(diff: CapturedItemDiff) => void>();
+  private holdClient: HoldProcessClient | undefined;
+  private holdSeq = 0;
+  private readonly seenMessageUuids = new Set<string>();
+  private readonly seenToolUseIds = new Set<string>();
+  private readonly seenToolResultIds = new Set<string>();
+  /** Open request IDs from a pre-restart `HoldTurnSnapshot` awaiting confirmation from `initialize`. */
+  private readonly adoptedOpenRequestIds = new Set<string>();
+  private turnInputIds: string[] = [];
 
   onItemDiff(cb: (diff: CapturedItemDiff) => void): () => void {
     this.itemDiffListeners.add(cb);
@@ -313,6 +339,30 @@ export class ClaudeCodeSession implements HarnessSession {
       ...(this.mode ? { permissionMode: this.mode } : {}),
       flags,
     };
+    if (init.adopt) {
+      this.holdSeq = init.adopt.lastSeq;
+      for (const u of init.adopt.seenMessageUuids) addBoundedId(this.seenMessageUuids, u);
+      for (const id of init.adopt.seenToolUseIds) addBoundedId(this.seenToolUseIds, id);
+      for (const id of init.adopt.seenToolResultIds ?? []) addBoundedId(this.seenToolResultIds, id);
+      for (const reqId of init.adopt.openRequestIds ?? []) {
+        if (reqId) this.adoptedOpenRequestIds.add(reqId);
+      }
+      const pending = new Map<string, string[]>();
+      for (const [u, ids] of Object.entries(init.adopt.pendingMessages ?? {})) {
+        pending.set(u, [...ids]);
+      }
+      this.turnInputIds = [...init.adopt.inputIds];
+      this.turn = {
+        turnId: init.adopt.turnId,
+        run: init.adopt.run ?? init.args.run,
+        pending,
+        interrupting: false,
+        sawActivity: true,
+        sent: new Map(),
+        adopted: true,
+        adoptedInputIds: [...init.adopt.inputIds],
+      };
+    }
   }
 
   private readonly endHooks: (() => void)[] = [];
@@ -323,16 +373,90 @@ export class ClaudeCodeSession implements HarnessSession {
     else this.endHooks.push(f);
   }
 
+  setHoldClient(client: HoldProcessClient): void {
+    this.holdClient = client;
+  }
+
+  /** In-process mid-session reconnect helper (`Query.reinitialize`). Never called right after `new Query()`. */
+  reinitialize(): Promise<unknown> {
+    return this.q?.reinitialize ? this.q.reinitialize() : Promise.resolve(undefined);
+  }
+
+  /**
+   * Detach this session from `aio-hold` during graceful daemon shutdown (`RS-3`).
+   * - Active turn or open requests: flushes `HoldTurnSnapshot`, flips `HoldProcessClient` into
+   *   detached mode BEFORE closing `Query` (preventing SDK `ProcessTransport.close()` and
+   *   `i_.killAll()` from EOFing or killing the held CLI), and keeps the held CLI alive.
+   * - Idle session (`!turn && requests.size === 0`): terminates the idle worker so graceful
+   *   stops never orphan idle CLIs inside `aio-hold`.
+   */
+  detach(): void {
+    if (this.detached) return;
+    this.detached = true;
+    const idle = !this.turn && this.requests.size === 0 && this.adoptedOpenRequestIds.size === 0;
+    if (idle) {
+      this.clearHoldSnapshot();
+      this.holdClient?.killAndDetach('SIGTERM');
+    } else {
+      if (this.turn) {
+        this.disarm(this.turn);
+        this.idleClear(this.turn);
+        this.persistHoldSnapshot();
+      }
+      this.holdClient?.detach();
+    }
+    this.init.prompt.close();
+    try {
+      this.q?.close();
+    } catch {
+      // already closed
+    }
+  }
+
   /** Called once by the adapter after `query()` returned. */
   attach(q: QueryLike): void {
     this.q = q;
     this.emit({ t: 'session.bound', nativeId: this.sessionId });
+    if (this.init.adopt && this.turn) {
+      this.emit(
+        {
+          t: 'turn.adopted',
+          turnId: this.init.adopt.turnId,
+          nativeTurnId: this.init.adopt.holdId,
+          inputIds: [...this.init.adopt.inputIds],
+          ...(this.init.adopt.run ? { run: this.init.adopt.run } : {}),
+        },
+        { turnId: this.init.adopt.turnId },
+      );
+    }
     if (this.effort !== undefined && !isEffort(this.effort))
       this.emit({ t: 'notice', code: 'other', message: `effort "${this.effort}" is not supported by Claude Code; ignored` });
     this.pumpDone = this.pump();
+    // On reattach, once SDK `Query`'s initial `initialize({ first: true })` resolves (after any live
+    // pending permission/dialog requests have been synchronously redelivered to `canUseTool`),
+    // withdraw any previously open requests the CLI did not confirm, then refresh `agents_io` MCP
+    // endpoint + freshly minted bearer token over the 0600 Unix socket.
+    if (this.init.adopt) {
+      const servers = this.init.hold?.refreshMcpServers;
+      const needMcp = !!servers && typeof q.setMcpServers === 'function';
+      if (this.adoptedOpenRequestIds.size > 0 || needMcp) {
+        const waitInit = typeof q.initializationResult === 'function' ? q.initializationResult() : Promise.resolve();
+        void waitInit
+          .then(async () => {
+            if (this.closing || this.exited || this.detached) return;
+            this.withdrawUnconfirmedRequests();
+            if (needMcp) await q.setMcpServers!(servers!);
+          })
+          .catch(() => {
+            // If worker exited before initialize completed (e.g. alive: false drain),
+            // `finish()` / `pump()` withdraws any remaining unconfirmed requests.
+          });
+      }
+    }
   }
 
   readonly canUseTool: CanUseTool = (toolName, input, opts) => {
+    this.adoptedOpenRequestIds.delete(opts.requestId);
     const existing = this.requests.get(opts.requestId);
     if (existing) return existing.promise; // redelivered after reinitialize: never open a second prompt
 
@@ -410,6 +534,7 @@ export class ClaudeCodeSession implements HarnessSession {
     const onAbort = () => this.cancelRequest(req, 'runtime_cancelled');
     if (opts.signal.aborted) onAbort();
     else opts.signal.addEventListener('abort', onAbort, { once: true });
+    this.persistHoldSnapshot();
     return promise;
   };
 
@@ -455,7 +580,12 @@ export class ClaudeCodeSession implements HarnessSession {
       this.unownedActivity = false;
       this.msgText = undefined;
       this.lastWords = undefined;
+      this.seenMessageUuids.clear();
+      this.seenToolUseIds.clear();
+      this.seenToolResultIds.clear();
+      this.turnInputIds = inputs.map((i) => i.inputId);
       this.write(t, msgs);
+      this.persistHoldSnapshot();
       // A harness command (`/compact`) runs in the CLI with no model stream to wait for.
       t.command = inputs.some((i) => i.channelContext.nativeCommand === true);
       if (!t.command) this.arm(t);
@@ -491,6 +621,10 @@ export class ClaudeCodeSession implements HarnessSession {
     if (t.interrupting) return 'not_steerable';
     if (t.retry?.switching) this.hold(t, t.retry, msgs);
     else this.write(t, msgs);
+    for (const i of inputs) {
+      if (!this.turnInputIds.includes(i.inputId)) this.turnInputIds.push(i.inputId);
+    }
+    this.persistHoldSnapshot();
     return 'steered';
   }
 
@@ -552,10 +686,12 @@ export class ClaudeCodeSession implements HarnessSession {
       { t: 'request.resolved', requestId, decision, by: { kind: 'host' } },
       req.turnId && this.turn?.turnId === req.turnId ? { turnId: req.turnId } : { turnId: undefined },
     );
+    this.persistHoldSnapshot();
     if (this.turn) this.idleArm(this.turn);
   }
 
   async close(_reason: string): Promise<void> {
+    if (this.detached) return this.pumpDone;
     if (this.closing) return this.pumpDone;
     this.closing = true;
     if (this.carried.size) this.giveUpCarried();
@@ -565,12 +701,18 @@ export class ClaudeCodeSession implements HarnessSession {
       await Promise.race([this.whenIdle(), delay(3000)]);
     }
     this.init.prompt.close();
-    await Promise.race([this.pumpDone, delay(3000)]);
+    if (!this.holdClient) {
+      await Promise.race([this.pumpDone, delay(3000)]);
+    }
     try {
       this.q.close();
     } catch {
       // already gone
     }
+    if (this.holdClient && !this.holdClient.detached) {
+      this.holdClient.kill('SIGTERM');
+    }
+    this.clearHoldSnapshot();
     await this.pumpDone;
   }
 
@@ -865,6 +1007,12 @@ export class ClaudeCodeSession implements HarnessSession {
       failure = err;
     }
     this.exited = true;
+    if (this.detached) {
+      // Held CLI continues running across the daemon restart: do not cancel requests,
+      // fail the turn, delete the hold snapshot, or remove session overlay files.
+      this.out.close();
+      return;
+    }
     for (const f of this.endHooks.splice(0)) {
       try {
         f();
@@ -873,6 +1021,7 @@ export class ClaudeCodeSession implements HarnessSession {
       }
     }
     if (this.carried.size) this.giveUpCarried();
+    this.withdrawUnconfirmedRequests();
     for (const req of [...this.requests.values()]) this.cancelRequest(req, 'runtime_cancelled');
     const t = this.turn;
     if (t) {
@@ -880,6 +1029,7 @@ export class ClaudeCodeSession implements HarnessSession {
       const message = [failure ? String((failure as Error).message ?? failure) : 'claude process exited', tail].filter(Boolean).join('\n');
       this.finish(t, 'ambiguous', { code: 'harness_exited', retryable: false, message });
     }
+    this.clearHoldSnapshot();
     if (!this.closing) {
       this.emit({ t: 'notice', code: 'other', message: `claude process ended${failure ? `: ${(failure as Error).message}` : ''}` });
     }
@@ -902,6 +1052,7 @@ export class ClaudeCodeSession implements HarnessSession {
       return;
     }
     this.dispatch(m);
+    this.commitHoldSeqFor(m);
   }
 
   private dispatch(m: SDKMessage): void {
@@ -975,8 +1126,13 @@ export class ClaudeCodeSession implements HarnessSession {
     switch (m.subtype) {
       case 'init':
         if (m.session_id && m.session_id !== this.sessionId) {
+          const prevId = this.sessionId;
           this.sessionId = m.session_id;
           this.emit({ t: 'session.bound', nativeId: m.session_id });
+          if (this.turn && this.init.hold) {
+            this.clearHoldSnapshot(prevId);
+            this.persistHoldSnapshot();
+          }
         }
         this.native('system/init', m);
         // HC-6: the same, for hosts (a native event is internal: a `full` subscriber does not get it).
@@ -1107,6 +1263,8 @@ export class ClaudeCodeSession implements HarnessSession {
   }
 
   private onAssistant(m: Extract<SDKMessage, { type: 'assistant' }>): void {
+    const msgUuid = typeof m.uuid === 'string' && m.uuid ? m.uuid : undefined;
+    if (msgUuid && this.seenMessageUuids.has(msgUuid)) return;
     const parentItemId = m.parent_tool_use_id ?? undefined;
     // A request of the main thread that failed (model not found, auth, overloaded…): the CLI writes
     // its own message for it (`<synthetic>` model, `is_api_error_message`), then fails the turn with
@@ -1171,10 +1329,15 @@ export class ClaudeCodeSession implements HarnessSession {
           ...(tool ? { tool } : {}),
           ...(detail ? { detail } : {}),
         };
-        this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
-        this.emit({ t: 'item.started', item }, { itemId: id, ...(parentItemId ? { parentItemId } : {}) });
-        const steps = planSteps(name, block.input);
-        if (steps && !parentItemId) this.emit({ t: 'plan.updated', steps });
+        if (!this.seenToolResultIds.has(id)) {
+          this.items.set(id, { item, name, input: block.input, ...(parentItemId ? { parentItemId } : {}), turnId: this.turn?.turnId });
+        }
+        if (!this.seenToolUseIds.has(id)) {
+          addBoundedId(this.seenToolUseIds, id);
+          this.emit({ t: 'item.started', item }, { itemId: id, ...(parentItemId ? { parentItemId } : {}) });
+          const steps = planSteps(name, block.input);
+          if (steps && !parentItemId) this.emit({ t: 'plan.updated', steps });
+        }
       } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
         // streamed as reasoning deltas
       } else if (block.type.endsWith('_tool_result')) {
@@ -1183,6 +1346,9 @@ export class ClaudeCodeSession implements HarnessSession {
         this.native(`assistant/${block.type}`, { ...m, message: { ...m.message, content: [block] } });
       }
     }
+    if (msgUuid) addBoundedId(this.seenMessageUuids, msgUuid);
+    this.commitHoldSeqFor(m);
+    this.persistHoldSnapshot();
   }
 
   private onUser(m: Extract<SDKMessage, { type: 'user' }>): void {
@@ -1240,6 +1406,8 @@ export class ClaudeCodeSession implements HarnessSession {
   private completeItem(id: string, content: unknown, isError: boolean, m: SDKMessage): void {
     const known = this.items.get(id);
     this.items.delete(id);
+    if (this.seenToolResultIds.has(id)) return;
+    addBoundedId(this.seenToolResultIds, id);
     const structured = 'tool_use_result' in m ? (m as { tool_use_result?: unknown }).tool_use_result : undefined;
     const name = known?.name ?? '';
     const cwd = this.init.args.cwd;
@@ -1293,6 +1461,8 @@ export class ClaudeCodeSession implements HarnessSession {
       // The whole set each time (as Codex sends it), so not again when it reads as the last one did.
       if (!was || change.added || change.removed) this.emit({ t: 'diff.updated', files: [...diff].slice(0, 500).map(([p, c]) => ({ path: p, ...c })) });
     }
+    this.commitHoldSeqFor(m);
+    this.persistHoldSnapshot();
   }
 
   private progress(itemId: string, p: { text?: string; elapsedMs?: number }, m: SDKMessage): void {
@@ -1356,7 +1526,13 @@ export class ClaudeCodeSession implements HarnessSession {
       consumed.push(...[...t.pending.values()].flat());
       t.pending.clear();
     }
-    if (consumed.length) this.emit({ t: 'input.consumed', inputIds: consumed, turnId: t.turnId });
+    if (consumed.length) {
+      t.adoptedConsumed = true;
+      this.emit({ t: 'input.consumed', inputIds: consumed, turnId: t.turnId });
+    } else if (t.adopted && !t.adoptedConsumed && m.subtype === 'success' && !t.pending.size && t.adoptedInputIds?.length) {
+      t.adoptedConsumed = true;
+      this.emit({ t: 'input.consumed', inputIds: [...t.adoptedInputIds], turnId: t.turnId });
+    }
     const ctx = buildClaudeContext(t.lastContextUsed, t.lastContextModel ?? this.model, m.modelUsage);
     this.emit({ t: 'usage', usage, ...(ctx ? { context: ctx } : {}) }, { native: m });
     t.usage = usage;
@@ -1424,6 +1600,7 @@ export class ClaudeCodeSession implements HarnessSession {
         this.carryTimer.unref?.();
       }
     }
+    this.withdrawUnconfirmedRequests();
     for (const req of [...this.requests.values()]) if (req.turnId === t.turnId) this.cancelRequest(req, 'runtime_cancelled');
     if (status === 'completed') {
       for (const [id, rec] of this.items) {
@@ -1455,8 +1632,10 @@ export class ClaudeCodeSession implements HarnessSession {
     const leftovers = [...t.pending.keys()];
     t.pending.clear();
     this.turn = undefined;
+    this.turnInputIds = [];
     this.msgText = undefined;
     this.lastWords = undefined;
+    if (!this.detached) this.clearHoldSnapshot();
     // Held after the stalled turn's result, and no follow-up carried for a turn to adopt: unowned, as it came.
     if (!this.carried.size && this.held.length) this.replayHeld();
     for (const w of this.idleWaiters.splice(0)) w();
@@ -1882,12 +2061,38 @@ export class ClaudeCodeSession implements HarnessSession {
 
   private cancelRequest(req: OpenRequest, by: 'runtime_cancelled' | 'timeout'): void {
     if (!this.requests.delete(req.requestId)) return;
+    this.adoptedOpenRequestIds.delete(req.requestId);
     req.resolve({ behavior: 'deny', message: 'Permission request was cancelled.' });
     this.emit(
       { t: 'request.resolved', requestId: req.requestId, decision: null, by },
       req.turnId && this.turn?.turnId === req.turnId ? { turnId: req.turnId } : { turnId: undefined },
     );
+    this.persistHoldSnapshot();
     if (this.turn && !this.exited) this.idleArm(this.turn);
+  }
+
+  /** Withdraw pre-restart open requests that were not confirmed live by `initialize` (or when `alive: false`). */
+  private withdrawUnconfirmedRequests(): void {
+    if (!this.adoptedOpenRequestIds.size) return;
+    const turnId = this.turn?.turnId;
+    for (const requestId of [...this.adoptedOpenRequestIds]) {
+      this.adoptedOpenRequestIds.delete(requestId);
+      if (this.requests.has(requestId)) continue;
+      this.emit(
+        { t: 'request.resolved', requestId, decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+        turnId ? { turnId } : { turnId: undefined },
+      );
+    }
+    this.persistHoldSnapshot();
+  }
+
+  /** Advance `holdSeq` strictly to the seq of `m` AFTER `ClaudeCodeSession` finishes processing `m`. */
+  private commitHoldSeqFor(m: SDKMessage): void {
+    if (!this.holdClient) return;
+    const uuid = (m as { uuid?: unknown }).uuid;
+    if (typeof uuid === 'string' && uuid) {
+      this.holdSeq = this.holdClient.commitMessageUuid(uuid);
+    }
   }
 
   private toPermissionResult(req: OpenRequest, d: Decision): PermissionResult {
@@ -1930,6 +2135,41 @@ export class ClaudeCodeSession implements HarnessSession {
     if (extra.parentItemId !== undefined) e.parentItemId = extra.parentItemId;
     if (extra.native !== undefined) e.native = extra.native;
     this.out.push(e);
+  }
+
+  private persistHoldSnapshot(): void {
+    const h = this.init.hold;
+    const t = this.turn;
+    if (!h || !t || this.closing) return;
+    try {
+      const pendingMessages: Record<string, string[]> = {};
+      for (const [u, ids] of t.pending) pendingMessages[u] = [...ids];
+      const openRequestIds = [...new Set([...this.requests.keys(), ...this.adoptedOpenRequestIds])];
+      saveHoldTurnSnapshot(h.stateDir, {
+        version: 1,
+        holdId: h.holdId,
+        sessionKey: this.init.args.sessionKey,
+        nativeSessionId: this.sessionId,
+        turnId: t.turnId,
+        inputIds: [...this.turnInputIds],
+        ...(Object.keys(pendingMessages).length ? { pendingMessages } : {}),
+        ...(openRequestIds.length ? { openRequestIds } : {}),
+        run: t.run,
+        lastSeq: this.holdSeq,
+        seenMessageUuids: [...this.seenMessageUuids],
+        seenToolUseIds: [...this.seenToolUseIds],
+        ...(this.seenToolResultIds.size ? { seenToolResultIds: [...this.seenToolResultIds] } : {}),
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Snapshot persistence must never crash the session stream.
+    }
+  }
+
+  private clearHoldSnapshot(nativeId = this.sessionId): void {
+    const h = this.init.hold;
+    if (!h) return;
+    removeHoldTurnSnapshot(h.stateDir, nativeId);
   }
 
   private whenIdle(): Promise<void> {

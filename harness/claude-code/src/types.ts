@@ -1,4 +1,5 @@
 import type {
+  McpServerConfig,
   Options,
   PermissionMode,
   PermissionResult,
@@ -6,6 +7,7 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
+import type { HoldOptions, HoldTurnSnapshot } from './hold-protocol.js';
 
 /** Harness-native permission settings a profile name maps to (deployment config). */
 export interface ClaudeProfile {
@@ -116,8 +118,11 @@ export interface ClaudeCodeOptions {
 export type QueryLike = AsyncIterable<SDKMessage> &
   Pick<Query, 'interrupt' | 'setModel' | 'setPermissionMode' | 'applyFlagSettings' | 'close'> & {
     cancelAsyncMessage?(uuid: string): Promise<boolean>;
+    reinitialize?: Query['reinitialize'];
+    setMcpServers?: (servers: Record<string, McpServerConfig>) => ReturnType<Query['setMcpServers']>;
+    initializationResult?: Query['initializationResult'];
   };
 
 export type QueryFn = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => QueryLike;
 
-export type { PermissionResult, SDKMessage, SDKUserMessage, Options };
+export type { HoldOptions, HoldTurnSnapshot, McpServerConfig, PermissionResult, SDKMessage, SDKUserMessage, Options };
