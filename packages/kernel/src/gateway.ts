@@ -951,6 +951,7 @@ export class Gateway {
       const back = archiveChange(e) === false && b.t === 'input.admitted' && this.index.archivedAt(e.sessionKey) !== undefined;
       try {
         this.index.fold(e);
+        this.recordLearnedFromUsage(e);
       } catch (err) {
         this.log('warn', `session index: ${e.sessionKey}: ${(err as Error).message} (the row is built again from its log at the next start)`);
       }
@@ -6797,11 +6798,19 @@ ${a.summary}` }],
         lastAt: row?.lastAt,
       });
 
+      const learnedHit = (() => {
+        const k = placement?.harness?.kind ?? row?.kind;
+        const mId = placement?.modelId ?? row?.modelId;
+        if (!row?.context || !k || !mId) return false;
+        const l = this.index.learnedContextWindow(machine, k, mId);
+        return l !== undefined && row.context.used <= l.window;
+      })();
       if (
         row?.context &&
         row.context.limit === undefined &&
         parseModelContextWindow(placement?.modelId ?? row?.modelId) === undefined &&
-        parseModelContextWindow(placement?.model) === undefined
+        parseModelContextWindow(placement?.model) === undefined &&
+        !learnedHit
       ) {
         // Warm the session's machine catalog with a cooldown so `aio info` can report `limitSource: "model"` without hammering failing/none resolvers.
         const nowMs = Date.now();
@@ -9759,14 +9768,50 @@ ${a.summary}` }],
   }
 
   /**
+   * Feature `session.context.limit` (SI-8): learn `(machine, kind, exact confirmed modelId) -> window`
+   * from a genuine `"harness"` report even when `session.placed` has not been written yet (e.g.
+   * in-process default sessions), or to capture the live probed harness version.
+   */
+  private recordLearnedFromUsage(e: SessionEvent): void {
+    if (e.durability === 'ephemeral' || e.body.t !== 'usage') return;
+    const ctx = e.body.context;
+    if (!ctx || typeof ctx.limit !== 'number' || !Number.isInteger(ctx.limit) || ctx.limit < 1) return;
+    if (ctx.limitSource !== undefined && ctx.limitSource !== 'harness') return;
+    const modelId = this.index.confirmedModelId(e.sessionKey);
+    if (!modelId) return;
+    const row = this.index.get(e.sessionKey);
+    const placement = this.placement(e.sessionKey);
+    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
+    const kind = placement?.harness?.kind ?? row?.kind;
+    if (!machine || !kind) return;
+    const reportedAt =
+      typeof ctx.updatedAt === 'number' && Number.isFinite(ctx.updatedAt)
+        ? Math.floor(ctx.updatedAt)
+        : typeof e.ts === 'number' && Number.isFinite(e.ts)
+          ? Math.floor(e.ts)
+          : Date.now();
+    const harnessVersion = placement?.harness?.version ?? row?.start?.version ?? row?.origin?.version;
+    this.index.recordLearnedContextWindow({
+      machine,
+      kind,
+      modelId,
+      window: ctx.limit,
+      reportedAt,
+      ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+    });
+  }
+
+  /**
    * Feature `session.context.limit` (SI-8): resolve `context.limit` and `context.limitSource` in
    * strict provenance order without ever guessing from `used` or a compiled model-name table:
-   * 1. `"harness"`: explicitly reported by the harness / SDK / transcript on `usage.context`.
-   * 2. `"model"`: explicit bracketed window suffix on `modelId`/`model` (`[1m]`, `[200k]`) OR
-   *    `contextWindow` from the session's machine's model resolver (`models.resolve` / `models.list`).
-   * 3. `"config"`: explicit operator config (`contextWindows` by `<kind>:<modelId>` or `<modelId>`,
+   * 1. `"harness"`: explicitly reported by this session's harness / SDK / transcript on `usage.context`.
+   * 2. `"model"` (marker): explicit bracketed window suffix on `modelId`/`model` (`[1m]`, `[200k]`).
+   * 3. `"learned"`: durably learned from an earlier `"harness"` report for the exact
+   *    `(machine, harness kind, modelId)` on this machine (skipped if `used > learned.window`).
+   * 4. `"model"` (resolver): `contextWindow` from the session's machine's model resolver (`models.resolve` / `models.list`).
+   * 5. `"config"`: explicit operator config (`contextWindows` by `<kind>:<modelId>` or `<modelId>`,
    *    or `harnesses.<instance>.contextWindow` for non-observed sessions on that instance).
-   * 4. Omitted when no entitled source knows the window.
+   * 6. Omitted when no entitled source knows the window.
    */
   private resolveContextUsage(
     sessionKey: string,
@@ -9795,7 +9840,15 @@ ${a.summary}` }],
       return { ...base, limit: fromMarker, limitSource: 'model' };
     }
 
-    // 2b. Model resolver metadata (`models.resolve` for this session's active catalog model, or cached `models.list` on its machine).
+    // 2b. Durably learned harness report for this exact `(machine, kind, modelId)` (never across machines/kinds/variants, never when `used > window`).
+    if (machine && kind && modelId) {
+      const learned = this.index.learnedContextWindow(machine, kind, modelId);
+      if (learned !== undefined && raw.used <= learned.window) {
+        return { ...base, limit: learned.window, limitSource: 'learned' };
+      }
+    }
+
+    // 2c. Model resolver metadata (`models.resolve` for this session's active catalog model, or cached `models.list` on its machine).
     if (modelSource === 'catalog' && modelName !== undefined) {
       const localRes = this.localModels.get(sessionKey);
       const named = this.runOverride(sessionKey)?.named;

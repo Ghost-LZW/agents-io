@@ -58,6 +58,20 @@ export type IndexedStart = Omit<BodyOf<'session.started'>, 't'> & {
   synthesized?: true;
 };
 
+/**
+ * Durable per-machine harness context-window report (feature `session.context.limit`, INVARIANTS SI-8):
+ * keyed strictly by `(machine, kind, exact modelId)` — never shared across machines, harness kinds,
+ * or distinct model strings (such as `[1m]` variants).
+ */
+export interface LearnedContextWindow {
+  machine: string;
+  kind: string;
+  modelId: string;
+  window: number;
+  reportedAt: number;
+  harnessVersion?: string;
+}
+
 /** One row of the index. */
 export interface IndexRow {
   sessionKey: string;
@@ -191,6 +205,16 @@ const ITEM_DIFFS_META_DDL = `CREATE TABLE IF NOT EXISTS session_item_diffs_meta 
   next_ord INTEGER NOT NULL DEFAULT 0,
   evicted INTEGER NOT NULL DEFAULT 0
 )`;
+
+const LEARNED_WINDOWS_DDL = `CREATE TABLE IF NOT EXISTS learned_context_windows (
+  machine TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  context_window INTEGER NOT NULL,
+  reported_at INTEGER NOT NULL,
+  harness_version TEXT,
+  PRIMARY KEY (machine, kind, model_id)
+) WITHOUT ROWID`;
 
 const FILES_LIMIT = 500;
 const MAX_LINE_DELTA = 10_000_000;
@@ -630,7 +654,11 @@ export class SessionIndex {
     | 'delItemDiff'
     | 'bumpItemDiffOrd'
     | 'getItemDiffMeta'
-    | 'markItemDiffEvicted',
+    | 'markItemDiffEvicted'
+    | 'upsertLearnedWindow'
+    | 'getLearnedWindow'
+    | 'listLearnedWindows'
+    | 'contextRows',
     StatementSync
   >;
   private readonly setters = new Map<string, StatementSync>();
@@ -640,11 +668,13 @@ export class SessionIndex {
     private readonly src: IndexSources,
   ) {
     const existed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_index'").get() !== undefined;
+    const learnedExisted = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'learned_context_windows'").get() !== undefined;
     this.db.exec(DDL);
     this.db.exec(FILES_DDL);
     this.db.exec(FILES_OUTSIDE_DDL);
     this.db.exec(ITEM_DIFFS_DDL);
     this.db.exec(ITEM_DIFFS_META_DDL);
+    this.db.exec(LEARNED_WINDOWS_DDL);
     this.db.exec('CREATE INDEX IF NOT EXISTS session_files_recent ON session_files (session_key, last_at DESC, path ASC)');
     this.db.exec('CREATE INDEX IF NOT EXISTS session_item_diffs_ord ON session_item_diffs (session_key, ord ASC)');
     // A table from before the listing columns: they are added, and filled from the logs below.
@@ -739,12 +769,31 @@ export class SessionIndex {
         `INSERT INTO session_item_diffs_meta (session_key, next_ord, evicted) VALUES (?1, 0, 1)
          ON CONFLICT(session_key) DO UPDATE SET evicted = 1`,
       ),
+      upsertLearnedWindow: this.db.prepare(
+        `INSERT INTO learned_context_windows (machine, kind, model_id, context_window, reported_at, harness_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(machine, kind, model_id) DO UPDATE SET
+           context_window = excluded.context_window,
+           reported_at = excluded.reported_at,
+           harness_version = excluded.harness_version
+         WHERE excluded.reported_at >= learned_context_windows.reported_at`,
+      ),
+      getLearnedWindow: this.db.prepare(
+        'SELECT machine, kind, model_id, context_window, reported_at, harness_version FROM learned_context_windows WHERE machine = ?1 AND kind = ?2 AND model_id = ?3',
+      ),
+      listLearnedWindows: this.db.prepare(
+        'SELECT machine, kind, model_id, context_window, reported_at, harness_version FROM learned_context_windows ORDER BY machine ASC, kind ASC, model_id ASC',
+      ),
+      contextRows: this.db.prepare(
+        'SELECT machine, kind, model_id, model_planned, start_json, origin_json, context_json, last_at FROM session_index WHERE context_json IS NOT NULL',
+      ),
     };
     // One transaction (a first build folds every event of every log); inside one already open, part of it.
     const own = !this.db.isTransaction;
     if (own) this.db.exec('BEGIN IMMEDIATE');
     try {
       this.build(!existed);
+      if (existed && !learnedExisted) this.seedLearnedContextWindows();
       if (own) this.db.exec('COMMIT');
     } catch (e) {
       if (own && this.db.isTransaction) this.db.exec('ROLLBACK');
@@ -1263,8 +1312,124 @@ export class SessionIndex {
             : Date.now();
       const ctx: ContextUsage = { used: b.context.used, ...(limit !== undefined ? { limit, limitSource } : {}), updatedAt };
       this.update(e.sessionKey, { context_json: JSON.stringify(ctx) });
+      if (limit !== undefined && limitSource === 'harness') {
+        const raw = this.raw(e.sessionKey);
+        const machine = typeof raw?.machine === 'string' && raw.machine ? raw.machine : undefined;
+        const kind = typeof raw?.kind === 'string' && raw.kind ? raw.kind : undefined;
+        const modelId = confirmedModelOf(raw);
+        if (machine && kind && modelId) {
+          const harnessVersion = cleanHarnessVersion(
+            parse<IndexedStart>(raw?.start_json)?.version ?? parse<IndexedStart>(raw?.origin_json)?.version,
+          );
+          this.recordLearnedContextWindow({
+            machine,
+            kind,
+            modelId,
+            window: limit,
+            reportedAt: updatedAt,
+            ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+          });
+        }
+      }
     }
     if (catchUp) this.q.contexted.run(e.seq, e.sessionKey);
+  }
+
+  /**
+   * Durably record a harness-reported context window for `(machine, kind, exact modelId)` (SI-8).
+   * Newer reports replace older ones (`reportedAt >= existing.reportedAt`).
+   */
+  recordLearnedContextWindow(entry: LearnedContextWindow): void {
+    const machine = entry.machine.trim();
+    const kind = entry.kind.trim();
+    const modelId = entry.modelId;
+    if (!machine || machine.length > 128 || !kind || kind.length > 64 || !modelId || modelId.length > 256) return;
+    if (!Number.isInteger(entry.window) || entry.window < 1) return;
+    if (!Number.isFinite(entry.reportedAt) || entry.reportedAt < 0) return;
+    const ver = cleanHarnessVersion(entry.harnessVersion);
+    this.q.upsertLearnedWindow.run(machine, kind, modelId, entry.window, Math.floor(entry.reportedAt), ver ?? null);
+  }
+
+  /** Look up a durably learned harness context window for the exact `(machine, kind, modelId)` triple. */
+  learnedContextWindow(machine: string, kind: string, modelId: string): LearnedContextWindow | undefined {
+    if (!machine || !kind || !modelId) return undefined;
+    const r = this.q.getLearnedWindow.get(machine, kind, modelId) as
+      | { machine: string; kind: string; model_id: string; context_window: number; reported_at: number; harness_version: string | null }
+      | undefined;
+    if (!r || !Number.isInteger(r.context_window) || r.context_window < 1) return undefined;
+    return {
+      machine: r.machine,
+      kind: r.kind,
+      modelId: r.model_id,
+      window: r.context_window,
+      reportedAt: r.reported_at,
+      ...(r.harness_version ? { harnessVersion: r.harness_version } : {}),
+    };
+  }
+
+  /** List all durably learned harness context windows. */
+  listLearnedContextWindows(): LearnedContextWindow[] {
+    const rows = this.q.listLearnedWindows.all() as Array<{
+      machine: string;
+      kind: string;
+      model_id: string;
+      context_window: number;
+      reported_at: number;
+      harness_version: string | null;
+    }>;
+    return rows.map((r) => ({
+      machine: r.machine,
+      kind: r.kind,
+      modelId: r.model_id,
+      window: r.context_window,
+      reportedAt: r.reported_at,
+      ...(r.harness_version ? { harnessVersion: r.harness_version } : {}),
+    }));
+  }
+
+  /** Harness-confirmed model id of a session (excludes unconfirmed planned aliases from `turn.started.run.model`). */
+  confirmedModelId(key: string): string | undefined {
+    return confirmedModelOf(this.raw(key));
+  }
+
+  /** One-time upgrade backfill: seed `learned_context_windows` from previously folded harness-reported `session_index` rows. */
+  private seedLearnedContextWindows(): void {
+    const rows = this.q.contextRows.all() as Array<{
+      machine: string | null;
+      kind: string | null;
+      model_id: string | null;
+      model_planned: string | null;
+      start_json: string | null;
+      origin_json: string | null;
+      context_json: string;
+      last_at: number | null;
+    }>;
+    for (const r of rows) {
+      const ctx = parse<ContextUsage>(r.context_json);
+      if (!ctx || typeof ctx.limit !== 'number' || !Number.isInteger(ctx.limit) || ctx.limit < 1) continue;
+      if (ctx.limitSource !== undefined && ctx.limitSource !== 'harness') continue;
+      const machine = typeof r.machine === 'string' && r.machine ? r.machine : undefined;
+      const kind = typeof r.kind === 'string' && r.kind ? r.kind : undefined;
+      const modelId = confirmedModelOf(r);
+      if (!machine || !kind || !modelId) continue;
+      const reportedAt =
+        typeof ctx.updatedAt === 'number' && Number.isFinite(ctx.updatedAt)
+          ? Math.floor(ctx.updatedAt)
+          : typeof r.last_at === 'number' && Number.isFinite(r.last_at)
+            ? Math.floor(r.last_at)
+            : 0;
+      const harnessVersion = cleanHarnessVersion(
+        parse<IndexedStart>(r.start_json)?.version ?? parse<IndexedStart>(r.origin_json)?.version,
+      );
+      this.recordLearnedContextWindow({
+        machine,
+        kind,
+        modelId,
+        window: ctx.limit,
+        reportedAt,
+        ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+      });
+    }
   }
 
   /**
@@ -1585,6 +1750,19 @@ function promptFirstLine(e: SessionEvent): string | undefined {
     return line !== undefined && line !== '(empty)' ? line : undefined;
   }
   return undefined;
+}
+
+function confirmedModelOf(raw: Record<string, string | number | null> | undefined): string | undefined {
+  if (!raw || typeof raw.model_id !== 'string' || !raw.model_id) return undefined;
+  if (typeof raw.model_planned === 'string' && raw.model_planned === raw.model_id) return undefined;
+  return raw.model_id;
+}
+
+function cleanHarnessVersion(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  if (!s || s === 'observe' || s === 'unknown' || s.length > 128) return undefined;
+  return s;
 }
 
 function parse<T>(v: string | number | null | undefined): T | undefined {

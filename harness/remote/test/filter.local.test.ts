@@ -84,7 +84,13 @@ describe('proxy filter (host-executor §6.7)', () => {
       usage: { input: 3, reportedBy: `executor:${MACHINE}` },
       context: { used: 1200, limit: 200000 },
     });
-    expect(filterExecutorEvent(ev(13, { body: { t: 'usage', usage: { input: 3 }, context: { used: -5 } as never } }), JID, c).event!.body).toEqual({
+    // `"learned"` is host-derived only — a remote executor cannot forge it on the wire.
+    expect(filterExecutorEvent(ev(13, { body: { t: 'usage', usage: { input: 3 }, context: { used: 1200, limit: 200000, limitSource: 'learned' } as never } }), JID, c).event!.body).toEqual({
+      t: 'usage',
+      usage: { input: 3, reportedBy: `executor:${MACHINE}` },
+      context: { used: 1200, limit: 200000 },
+    });
+    expect(filterExecutorEvent(ev(14, { body: { t: 'usage', usage: { input: 3 }, context: { used: -5 } as never } }), JID, c).event!.body).toEqual({
       t: 'usage',
       usage: { input: 3, reportedBy: `executor:${MACHINE}` },
     });

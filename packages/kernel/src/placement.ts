@@ -90,11 +90,11 @@ function compactTokens(n: number): string {
   return String(n);
 }
 
-/** Human-readable context fullness (`42.3k / 200k (21%)` when harness-reported, `42.3k / 200k (21%, model)` / `(21%, config)` when from model/config, else `42.3k tokens`). */
+/** Human-readable context fullness (`42.3k / 200k (21%)` when harness-reported, `42.3k / 200k (21%, learned|model|config)` for secondary sources, else `42.3k tokens`). */
 export function formatContextUsage(c: ContextUsage): string {
   if (c.limit !== undefined && c.limit > 0) {
     const pct = Math.round((c.used / c.limit) * 100);
-    const src = c.limitSource === 'model' || c.limitSource === 'config' ? `, ${c.limitSource}` : '';
+    const src = c.limitSource === 'learned' || c.limitSource === 'model' || c.limitSource === 'config' ? `, ${c.limitSource}` : '';
     return `${compactTokens(c.used)} / ${compactTokens(c.limit)} (${pct}%${src})`;
   }
   return `${compactTokens(c.used)} tokens`;
