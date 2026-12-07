@@ -16,6 +16,7 @@ const alias = [
   { find: /^@agents-io\/persona-runtime$/, replacement: src('packages/persona-runtime') },
   { find: /^@agents-io\/testkit$/, replacement: src('packages/testkit') },
   { find: /^@agents-io\/session$/, replacement: src('packages/session') },
+  { find: /^@agents-io\/keeper$/, replacement: src('packages/keeper') },
   { find: /^@agents-io\/host-mcp$/, replacement: src('packages/host-mcp') },
   { find: /^@agents-io\/kernel$/, replacement: src('packages/kernel') },
   { find: /^@agents-io\/console$/, replacement: src('packages/console') },

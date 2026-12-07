@@ -1,0 +1,1213 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  accessSync,
+  constants as fsConstants,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import type { SlotId } from '@agents-io/protocol';
+import {
+  ensureSlotsDir,
+  readCurrentSlot,
+  readKeeperState,
+  readSlotMeta,
+  setCurrentSlot,
+  slotDir,
+  writeKeeperState,
+  writeSlotMeta,
+  type SlotMetadata,
+} from './slots.js';
+
+export type StageErrorCode =
+  | 'invalid_source'
+  | 'sha256_mismatch'
+  | 'unsafe_archive'
+  | 'download_failed'
+  | 'version_probe_failed'
+  | 'version_mismatch'
+  | 'check_failed'
+  | 'incompatible_rollback_schema';
+
+export class StageError extends Error {
+  readonly code: StageErrorCode;
+  readonly exitCode: number;
+  constructor(code: StageErrorCode, message: string, exitCode = 2) {
+    super(message);
+    this.name = 'StageError';
+    this.code = code;
+    this.exitCode = exitCode;
+  }
+}
+
+export interface CommandRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Injectable command runner used for `host version --json` and `host check ...`. */
+export type CommandRunner = (
+  command: string,
+  args: string[],
+  opts?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv },
+) => Promise<CommandRunResult>;
+
+/** Injectable fetch function for downloading `https://` tarballs and manifests. */
+export type FetchFn = (url: string) => Promise<{ ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> }>;
+
+export interface VersionProbeResult {
+  version: string;
+  schemaVersion: number;
+  minReaderVersion: number;
+  protocol?: number;
+  keeperProtocol?: number;
+}
+
+export interface StageSlotOptions {
+  /** Use per-entry symlinks instead of copying for local directory sources (dev/tests). */
+  link?: boolean;
+  /** Expected SHA-256 hex digest for tarball verification before unpacking. */
+  sha256?: string;
+  /** Allow `http://` URLs (disabled by default; only `https://` is accepted). */
+  allowInsecureHttp?: boolean;
+  /** Override clock for tests. */
+  now?: () => number;
+  /** Injectable command runner for `host version --json` and `tar`. */
+  runCommand?: CommandRunner;
+  /** Injectable fetch implementation for tests. */
+  fetch?: FetchFn;
+  /** Timeout for probing version (default 15_000 ms). */
+  probeTimeoutMs?: number;
+}
+
+export interface PreflightCheckOptions {
+  configPath?: string;
+  againstSchema: number;
+  timeoutMs?: number;
+  runCommand?: CommandRunner;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PreflightCheckResult {
+  ok: boolean;
+  exitCode: number;
+  code?: string;
+  reason?: string;
+  version?: string;
+  schemaVersion?: number;
+  minReaderVersion?: number;
+  raw?: unknown;
+}
+
+export interface SeedSlotOptions extends StageSlotOptions {
+  /** Force slot target (defaults to `'a'`). */
+  targetSlot?: SlotId;
+}
+
+export type SeedSlotResult =
+  | {
+      seeded: true;
+      slot: SlotId;
+      meta: SlotMetadata;
+      reason: 'initial_seed' | 'seed_is_newer' | 'repaired_missing_meta';
+      previousVersion?: string;
+    }
+  | {
+      seeded: false;
+      slot: SlotId;
+      currentVersion: string;
+      seedVersion: string;
+      reason: 'current_is_same_or_newer';
+    };
+
+export function defaultCommandRunner(
+  command: string,
+  args: string[],
+  opts?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv },
+): Promise<CommandRunResult> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: opts?.cwd,
+        timeout: opts?.timeoutMs ?? 30_000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: opts?.env ?? process.env,
+        encoding: 'utf8',
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolvePromise({ exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '' });
+          return;
+        }
+        const execErr = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
+        if (typeof execErr.code === 'number') {
+          resolvePromise({ exitCode: execErr.code, stdout: stdout ?? '', stderr: stderr ?? '' });
+          return;
+        }
+        if (execErr.killed) {
+          resolvePromise({ exitCode: 124, stdout: stdout ?? '', stderr: stderr || 'command timed out' });
+          return;
+        }
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
+function defaultFetch(url: string): Promise<{ ok: boolean; status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> }> {
+  return globalThis.fetch(url);
+}
+
+// ---- Semver comparison ----------------------------------------------------
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemver(input: string): ParsedSemver | null {
+  const cleaned = input.trim().replace(/^v/, '').split('+')[0] ?? '';
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : [],
+  };
+}
+
+/**
+ * Compare two SemVer strings per SemVer 2.0.0.
+ * Returns `< 0` if `a < b`, `0` if equal, `> 0` if `a > b`.
+ */
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) {
+    return a === b ? 0 : a < b ? -1 : 1;
+  }
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+// ---- Entrypoint discovery & command invocation ----------------------------
+
+/**
+ * Resolve the daemon CLI entrypoint relative to `dir`:
+ * 1. `packages/daemon/dist/cli.js`
+ * 2. `bin/aio`
+ * 3. `package.json` `bin.aio` (or string `bin`)
+ */
+export function resolveSlotEntry(dir: string): string {
+  const root = resolve(dir);
+  const candidates: string[] = ['packages/daemon/dist/cli.js', 'bin/aio'];
+
+  const pkgPath = join(root, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const bin = (parsed as Record<string, unknown>).bin;
+        if (typeof bin === 'string' && bin.length > 0) {
+          candidates.push(bin);
+        } else if (bin && typeof bin === 'object' && !Array.isArray(bin)) {
+          const aioBin = (bin as Record<string, unknown>).aio;
+          if (typeof aioBin === 'string' && aioBin.length > 0) {
+            candidates.push(aioBin);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed package.json; fall back to standard paths.
+    }
+  }
+
+  for (const relCandidate of candidates) {
+    const abs = resolve(root, relCandidate);
+    const rel = relative(root, abs);
+    if (rel.startsWith('..') || isAbsolute(rel)) continue;
+    try {
+      const st = statSync(abs);
+      if (st.isFile()) return rel.split('\\').join('/');
+    } catch {
+      // Candidate does not exist.
+    }
+  }
+
+  throw new StageError(
+    'invalid_source',
+    `no valid daemon entrypoint found in ${dir} (expected packages/daemon/dist/cli.js, bin/aio, or package.json bin.aio)`,
+    2,
+  );
+}
+
+/** Build `[command, baseArgs]` to execute a slot entrypoint. */
+export function buildEntryInvocation(slotRoot: string, entryRel: string): { command: string; prefixArgs: string[] } {
+  const entryAbs = resolve(slotRoot, entryRel);
+  if (/\.(?:m?js|cjs)$/.test(entryAbs)) {
+    return { command: process.execPath, prefixArgs: [entryAbs] };
+  }
+  try {
+    accessSync(entryAbs, fsConstants.X_OK);
+    return { command: entryAbs, prefixArgs: [] };
+  } catch {
+    return { command: process.execPath, prefixArgs: [entryAbs] };
+  }
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    // Try last non-empty JSON line in case of leading log output.
+    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const parsed: unknown = JSON.parse(lines[i]!);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Keep scanning.
+      }
+    }
+    return null;
+  }
+}
+
+/** Probe a staged slot directory via `host version --json`. */
+export async function probeSlotVersion(
+  slotRoot: string,
+  entryRel: string,
+  opts: { runCommand?: CommandRunner; timeoutMs?: number } = {},
+): Promise<VersionProbeResult> {
+  const run = opts.runCommand ?? defaultCommandRunner;
+  const { command, prefixArgs } = buildEntryInvocation(slotRoot, entryRel);
+  let res: CommandRunResult;
+  try {
+    res = await run(command, [...prefixArgs, 'host', 'version', '--json'], {
+      cwd: slotRoot,
+      timeoutMs: opts.timeoutMs ?? 15_000,
+    });
+  } catch (err) {
+    throw new StageError(
+      'version_probe_failed',
+      `failed to run host version --json for ${slotRoot}: ${(err as Error).message}`,
+      1,
+    );
+  }
+  if (res.exitCode !== 0) {
+    throw new StageError(
+      'version_probe_failed',
+      `host version --json exited ${res.exitCode}: ${(res.stderr || res.stdout).trim()}`,
+      1,
+    );
+  }
+  const obj = parseJsonObject(res.stdout);
+  if (!obj) {
+    throw new StageError('version_probe_failed', `host version --json returned invalid JSON`, 1);
+  }
+  const version = typeof obj.version === 'string' && obj.version.length > 0 ? obj.version : null;
+  const schemaVersion =
+    typeof obj.schemaVersion === 'number' && Number.isInteger(obj.schemaVersion) && obj.schemaVersion >= 1
+      ? obj.schemaVersion
+      : null;
+  const minReaderVersion =
+    typeof obj.minReaderVersion === 'number' && Number.isInteger(obj.minReaderVersion) && obj.minReaderVersion >= 1
+      ? obj.minReaderVersion
+      : null;
+
+  if (!version || schemaVersion === null || minReaderVersion === null) {
+    throw new StageError(
+      'version_probe_failed',
+      `host version --json missing required fields (version, schemaVersion, minReaderVersion)`,
+      1,
+    );
+  }
+
+  return {
+    version,
+    schemaVersion,
+    minReaderVersion,
+    protocol: typeof obj.protocol === 'number' ? obj.protocol : undefined,
+    keeperProtocol: typeof obj.keeperProtocol === 'number' ? obj.keeperProtocol : undefined,
+  };
+}
+
+// ---- Archive verification & extraction ------------------------------------
+
+function isRemoteUrl(source: string): boolean {
+  return /^https?:\/\//i.test(source);
+}
+
+function assertAllowedUrl(url: string, allowInsecureHttp: boolean): void {
+  if (/^https:\/\//i.test(url)) return;
+  if (allowInsecureHttp && /^http:\/\//i.test(url)) return;
+  throw new StageError('invalid_source', `remote source URL must use https:// (got: ${url})`, 2);
+}
+
+function isTarballPath(source: string): boolean {
+  const pathPart = source.split('?')[0]?.split('#')[0] ?? source;
+  return /\.(?:tar\.gz|tgz)$/i.test(pathPart);
+}
+
+function isManifestPath(source: string): boolean {
+  const pathPart = source.split('?')[0]?.split('#')[0] ?? source;
+  return /\.json$/i.test(pathPart);
+}
+
+export function sha256Buffer(buf: Uint8Array): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+export function sha256File(filePath: string): string {
+  return sha256Buffer(readFileSync(filePath));
+}
+
+function assertTarEntrySafe(entry: string): string {
+  const trimmed = entry.replace(/\r$/, '');
+  if (!trimmed) return '';
+  if (trimmed.includes('\0')) {
+    throw new StageError('unsafe_archive', `archive contains null byte in path`, 2);
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
+    throw new StageError('unsafe_archive', `archive contains absolute path entry: ${trimmed}`, 2);
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (seg === '..') {
+      throw new StageError('unsafe_archive', `archive contains path traversal entry: ${trimmed}`, 2);
+    }
+  }
+  const cleaned = segments.filter((s) => s.length > 0 && s !== '.').join('/');
+  return cleaned;
+}
+
+function readTarString(buf: Buffer, offset: number, length: number): string {
+  const slice = buf.subarray(offset, offset + length);
+  const nul = slice.indexOf(0);
+  const end = nul >= 0 ? nul : slice.length;
+  return slice.subarray(0, end).toString('utf8');
+}
+
+function parseTarSize(field: Buffer): number {
+  if (field.length > 0 && (field[0]! & 0x80) !== 0) {
+    // GNU base-256 size encoding.
+    let val = BigInt(field[0]! & 0x7f);
+    for (let i = 1; i < field.length; i++) {
+      val = (val << 8n) | BigInt(field[i]!);
+    }
+    return Number(val);
+  }
+  const text = field
+    .toString('ascii')
+    .replace(/\0.*$/, '')
+    .trim();
+  if (!text) return 0;
+  const parsed = Number.parseInt(text, 8);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new StageError('invalid_source', `corrupt tar header size field: ${text}`, 2);
+  }
+  return parsed;
+}
+
+function parsePaxHeaders(payload: Buffer): Record<string, string> {
+  const result: Record<string, string> = {};
+  let offset = 0;
+  while (offset < payload.length) {
+    const space = payload.indexOf(0x20, offset);
+    if (space < 0) break;
+    const lenStr = payload.subarray(offset, space).toString('ascii');
+    const recLen = Number.parseInt(lenStr, 10);
+    if (!Number.isFinite(recLen) || recLen <= 0 || offset + recLen > payload.length) break;
+    const record = payload.subarray(space + 1, offset + recLen - 1).toString('utf8');
+    const eq = record.indexOf('=');
+    if (eq > 0) {
+      result[record.slice(0, eq)] = record.slice(eq + 1);
+    }
+    offset += recLen;
+  }
+  return result;
+}
+
+function isZeroBlock(buf: Buffer, offset: number): boolean {
+  const end = Math.min(buf.length, offset + 512);
+  for (let i = offset; i < end; i++) {
+    if (buf[i] !== 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Inspect gzipped tar headers BEFORE extracting a single byte:
+ * - Rejects hardlinks (`'1'`), devices (`'3'`, `'4'`), FIFOs (`'6'`), and unknown special types.
+ * - Rejects path traversal (`..`), absolute paths, and null bytes.
+ * - Rejects absolute symlink targets, symlinks escaping the archive root, and entries written
+ *   through an earlier symlink directory in the archive.
+ */
+function inspectGzipTarHeaders(tarballPath: string): void {
+  let tarBuf: Buffer;
+  try {
+    tarBuf = gunzipSync(readFileSync(tarballPath));
+  } catch (err) {
+    throw new StageError(
+      'invalid_source',
+      `failed to decompress tarball ${tarballPath}: ${(err as Error).message}`,
+      2,
+    );
+  }
+
+  let offset = 0;
+  let entryCount = 0;
+  let globalPax: Record<string, string> = {};
+  let nextPax: Record<string, string> | null = null;
+  let nextLongName: string | null = null;
+  let nextLongLink: string | null = null;
+  const seenSymlinks = new Set<string>();
+
+  while (offset + 512 <= tarBuf.length) {
+    if (isZeroBlock(tarBuf, offset)) break;
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+
+    const rawType = header[156]!;
+    const typeflag = rawType === 0 ? '0' : String.fromCharCode(rawType);
+    const rawSize = parseTarSize(header.subarray(124, 136));
+    const effectiveSize =
+      nextPax?.size !== undefined ? Number.parseInt(nextPax.size, 10) : rawSize;
+    if (!Number.isFinite(effectiveSize) || effectiveSize < 0) {
+      throw new StageError('invalid_source', `corrupt tar entry size`, 2);
+    }
+    const dataBlocks = Math.ceil(effectiveSize / 512) * 512;
+    const dataSlice = tarBuf.subarray(offset, Math.min(tarBuf.length, offset + effectiveSize));
+    offset += dataBlocks;
+
+    // Metadata pseudo-entries (PAX and GNU long path/link).
+    if (typeflag === 'x') {
+      nextPax = parsePaxHeaders(dataSlice);
+      continue;
+    }
+    if (typeflag === 'g') {
+      globalPax = { ...globalPax, ...parsePaxHeaders(dataSlice) };
+      continue;
+    }
+    if (typeflag === 'L') {
+      nextLongName = dataSlice.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+    if (typeflag === 'K') {
+      nextLongLink = dataSlice.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+
+    const pax = { ...globalPax, ...(nextPax ?? {}) };
+    const rawName = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 155);
+    const rawLink = readTarString(header, 157, 100);
+
+    const entryPath = pax.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    const linkTarget = pax.linkpath ?? nextLongLink ?? rawLink;
+
+    nextPax = null;
+    nextLongName = null;
+    nextLongLink = null;
+
+    // Only allow regular files ('0'), directories ('5'), and symlinks ('2').
+    if (typeflag !== '0' && typeflag !== '5' && typeflag !== '2') {
+      const kind =
+        typeflag === '1'
+          ? 'hardlink'
+          : typeflag === '3' || typeflag === '4'
+            ? 'device'
+            : typeflag === '6'
+              ? 'fifo'
+              : `typeflag "${typeflag}"`;
+      throw new StageError(
+        'unsafe_archive',
+        `archive contains disallowed ${kind} entry: ${entryPath}`,
+        2,
+      );
+    }
+
+    entryCount++;
+    const normPath = assertTarEntrySafe(entryPath);
+
+    // Reject entries whose ancestor path passes through a symlink already created by the archive.
+    if (normPath) {
+      const parts = normPath.split('/');
+      let cur = '';
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = cur ? `${cur}/${parts[i]}` : parts[i]!;
+        if (seenSymlinks.has(cur)) {
+          throw new StageError(
+            'unsafe_archive',
+            `archive writes through symlink directory "${cur}": ${entryPath}`,
+            2,
+          );
+        }
+      }
+    }
+
+    if (typeflag === '2') {
+      if (!linkTarget || linkTarget.includes('\0')) {
+        throw new StageError('unsafe_archive', `archive contains invalid symlink target at ${entryPath}`, 2);
+      }
+      if (linkTarget.startsWith('/') || linkTarget.startsWith('\\') || /^[A-Za-z]:/.test(linkTarget)) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains absolute symlink target: ${entryPath} -> ${linkTarget}`,
+          2,
+        );
+      }
+      const parentDir = normPath.includes('/') ? posix.dirname(normPath) : '.';
+      const resolvedLex = posix.normalize(posix.join('/', parentDir, linkTarget));
+      if (!resolvedLex.startsWith('/') || resolvedLex === '/..' || resolvedLex.startsWith('/../')) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains symlink escaping archive root: ${entryPath} -> ${linkTarget}`,
+          2,
+        );
+      }
+      // Lexical check relative to root: posix.join('root', parentDir, linkTarget) cannot traverse above 'root'.
+      const relCheck = posix.relative('/__archive_root__', posix.resolve('/__archive_root__', parentDir, linkTarget));
+      if (relCheck.startsWith('..') || relCheck.startsWith('/')) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains symlink escaping archive root: ${entryPath} -> ${linkTarget}`,
+          2,
+        );
+      }
+      if (normPath) seenSymlinks.add(normPath);
+    }
+  }
+
+  if (entryCount === 0) {
+    throw new StageError('invalid_source', `tarball ${tarballPath} is empty`, 2);
+  }
+}
+
+/**
+ * Iteratively resolve a symlink target hop-by-hop inside `rootReal`, rejecting any
+ * intermediate or final hop that escapes `rootReal` (including multi-hop chained symlinks
+ * and symlink loops).
+ */
+function assertSymlinkWithinRootIterative(
+  rootReal: string,
+  linkFullPath: string,
+  rawTarget: string,
+  maxHops = 40,
+): void {
+  if (!rawTarget || rawTarget.includes('\0')) {
+    throw new StageError('unsafe_archive', `archive contains invalid symlink at ${relative(rootReal, linkFullPath)}`, 2);
+  }
+  if (rawTarget.startsWith('/') || rawTarget.startsWith('\\') || /^[A-Za-z]:/.test(rawTarget)) {
+    throw new StageError(
+      'unsafe_archive',
+      `archive contains absolute symlink target: ${relative(rootReal, linkFullPath)} -> ${rawTarget}`,
+      2,
+    );
+  }
+
+  let hops = 0;
+  let curDir = dirname(linkFullPath);
+  const queue = rawTarget.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    const nextPath = resolve(curDir, seg);
+    const relToRoot = relative(rootReal, nextPath);
+    if (relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
+      throw new StageError(
+        'unsafe_archive',
+        `archive contains symlink escaping slot root: ${relative(rootReal, linkFullPath)} -> ${rawTarget}`,
+        2,
+      );
+    }
+
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(nextPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    if (st && st.isSymbolicLink()) {
+      if (++hops > maxHops) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains symlink loop (> ${maxHops} hops): ${relative(rootReal, linkFullPath)}`,
+          2,
+        );
+      }
+      const nextTarget = readlinkSync(nextPath);
+      if (nextTarget.startsWith('/') || nextTarget.startsWith('\\') || /^[A-Za-z]:/.test(nextTarget)) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains chained absolute symlink target: ${relative(rootReal, linkFullPath)} -> ${nextTarget}`,
+          2,
+        );
+      }
+      curDir = dirname(nextPath);
+      const nextSegs = nextTarget.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
+      queue.unshift(...nextSegs);
+      continue;
+    }
+
+    curDir = nextPath;
+  }
+}
+
+/**
+ * Verify every entry inside the FINAL unwrapped slot directory:
+ * - Only regular files (no hardlinks `nlink > 1`), directories, and symlinks are allowed.
+ * - Every symlink is iteratively resolved hop-by-hop and confined strictly within `realpathSync(rootDir)`.
+ */
+function verifyExtractedTree(rootDir: string, currentDir?: string, rootReal?: string): void {
+  const realRoot = rootReal ?? realpathSync(rootDir);
+  const cur = currentDir ?? realRoot;
+  for (const name of readdirSync(cur)) {
+    const full = join(cur, name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(full);
+      assertSymlinkWithinRootIterative(realRoot, full, target);
+    } else if (st.isDirectory()) {
+      verifyExtractedTree(realRoot, full, realRoot);
+    } else if (st.isFile()) {
+      if (st.nlink > 1) {
+        throw new StageError(
+          'unsafe_archive',
+          `archive contains hardlinked file: ${relative(realRoot, full)}`,
+          2,
+        );
+      }
+    } else {
+      throw new StageError(
+        'unsafe_archive',
+        `archive contains disallowed special file: ${relative(realRoot, full)}`,
+        2,
+      );
+    }
+  }
+}
+
+async function extractTarballSafely(
+  tarballPath: string,
+  destDir: string,
+  run: CommandRunner,
+): Promise<void> {
+  // 1. Inspect every tar header (types, paths, link targets) BEFORE unpacking a single byte.
+  inspectGzipTarHeaders(tarballPath);
+
+  // 2. Extract into isolated temp directory.
+  mkdirSync(destDir, { recursive: true, mode: 0o700 });
+  const extractRes = await run('tar', ['-xzf', tarballPath, '-C', destDir], { timeoutMs: 60_000 });
+  if (extractRes.exitCode !== 0) {
+    throw new StageError(
+      'invalid_source',
+      `failed to extract tarball ${tarballPath}: ${(extractRes.stderr || extractRes.stdout).trim()}`,
+      2,
+    );
+  }
+}
+
+/**
+ * If an archive unpacks to a single top-level wrapper folder (e.g. `release-0.2.0/...`)
+ * and the entrypoint lives inside it, unwrap it so the slot root has the entrypoint directly.
+ */
+function maybeUnwrapSingleTopDir(extractDir: string): string {
+  try {
+    resolveSlotEntry(extractDir);
+    return extractDir;
+  } catch {
+    // Check if there is exactly one non-hidden subdirectory containing the entrypoint.
+  }
+  const items = readdirSync(extractDir).filter((n) => n !== '.' && n !== '..' && n !== '__MACOSX');
+  if (items.length === 1) {
+    const inner = join(extractDir, items[0]!);
+    if (statSync(inner).isDirectory()) {
+      resolveSlotEntry(inner);
+      return inner;
+    }
+  }
+  // Re-run to throw the standard invalid_source error.
+  resolveSlotEntry(extractDir);
+  return extractDir;
+}
+
+async function downloadToFile(url: string, destFile: string, fetchFn: FetchFn): Promise<void> {
+  let resp: Awaited<ReturnType<FetchFn>>;
+  try {
+    resp = await fetchFn(url);
+  } catch (err) {
+    throw new StageError('download_failed', `failed to fetch ${url}: ${(err as Error).message}`, 2);
+  }
+  if (!resp.ok) {
+    throw new StageError('download_failed', `HTTP ${resp.status} while fetching ${url}`, 2);
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  writeFileSync(destFile, buf, { mode: 0o600 });
+}
+
+interface ParsedManifest {
+  version: string;
+  url: string;
+  sha256?: string;
+}
+
+async function loadManifest(
+  source: string,
+  allowInsecureHttp: boolean,
+  fetchFn: FetchFn,
+): Promise<ParsedManifest> {
+  let rawText: string;
+  if (isRemoteUrl(source)) {
+    assertAllowedUrl(source, allowInsecureHttp);
+    let resp: Awaited<ReturnType<FetchFn>>;
+    try {
+      resp = await fetchFn(source);
+    } catch (err) {
+      throw new StageError('download_failed', `failed to fetch manifest ${source}: ${(err as Error).message}`, 2);
+    }
+    if (!resp.ok) {
+      throw new StageError('download_failed', `HTTP ${resp.status} while fetching manifest ${source}`, 2);
+    }
+    rawText = await resp.text();
+  } else {
+    try {
+      rawText = readFileSync(source, 'utf8');
+    } catch (err) {
+      throw new StageError('invalid_source', `cannot read manifest ${source}: ${(err as Error).message}`, 2);
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new StageError('invalid_source', `invalid manifest JSON in ${source}: ${(err as Error).message}`, 2);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new StageError('invalid_source', `manifest ${source} must be a JSON object`, 2);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.version !== 'string' || obj.version.length === 0) {
+    throw new StageError('invalid_source', `manifest ${source} missing non-empty "version"`, 2);
+  }
+  if (typeof obj.url !== 'string' || obj.url.length === 0) {
+    throw new StageError('invalid_source', `manifest ${source} missing non-empty "url"`, 2);
+  }
+
+  let resolvedUrl = obj.url;
+  if (isRemoteUrl(source)) {
+    resolvedUrl = new URL(obj.url, source).toString();
+    assertAllowedUrl(resolvedUrl, allowInsecureHttp);
+  } else if (!isRemoteUrl(obj.url) && !isAbsolute(obj.url)) {
+    resolvedUrl = resolve(dirname(resolve(source)), obj.url);
+  }
+
+  let sha256: string | undefined;
+  if (obj.sha256 !== undefined) {
+    if (typeof obj.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(obj.sha256)) {
+      throw new StageError('invalid_source', `manifest ${source} has invalid "sha256" hex digest`, 2);
+    }
+    sha256 = obj.sha256.toLowerCase();
+  }
+
+  return { version: obj.version, url: resolvedUrl, sha256 };
+}
+
+function linkDirectoryEntries(sourceDir: string, targetDir: string): void {
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  for (const name of readdirSync(sourceDir)) {
+    if (name === 'slot.json') continue;
+    symlinkSync(join(sourceDir, name), join(targetDir, name));
+  }
+}
+
+function swapDirectoryIntoSlot(slotsDir: string, slot: SlotId, stagedDir: string): void {
+  const target = slotDir(slotsDir, slot);
+  const oldBackup = join(slotsDir, `.old.${slot}.${process.pid}.${randomBytes(4).toString('hex')}`);
+  const hadOld = existsSync(target);
+  if (hadOld) {
+    renameSync(target, oldBackup);
+  }
+  try {
+    renameSync(stagedDir, target);
+  } catch (err) {
+    if (hadOld && !existsSync(target) && existsSync(oldBackup)) {
+      try {
+        renameSync(oldBackup, target);
+      } catch {
+        // Best-effort restore.
+      }
+    }
+    throw err;
+  }
+  if (hadOld) {
+    rmSync(oldBackup, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Stage `<source>` (local dir, `.tar.gz`/`.tgz` file/URL, or manifest `.json` file/URL)
+ * into `<slotsDir>/<targetSlot>/` without touching the other slot, and write `slot.json`.
+ */
+export async function stageSlot(
+  slotsDir: string,
+  targetSlot: SlotId,
+  source: string,
+  opts: StageSlotOptions = {},
+): Promise<SlotMetadata> {
+  ensureSlotsDir(slotsDir);
+  const nowFn = opts.now ?? Date.now;
+  const run = opts.runCommand ?? defaultCommandRunner;
+  const fetchFn = opts.fetch ?? defaultFetch;
+  const allowInsecureHttp = opts.allowInsecureHttp === true;
+
+  let expectedSha = opts.sha256 ? opts.sha256.toLowerCase() : undefined;
+  if (expectedSha && !/^[0-9a-f]{64}$/.test(expectedSha)) {
+    throw new StageError('invalid_source', `invalid --sha256 digest: expected 64 hex chars`, 2);
+  }
+
+  let effectiveSource = source;
+  let manifestVersion: string | undefined;
+
+  if (isManifestPath(source)) {
+    const manifest = await loadManifest(source, allowInsecureHttp, fetchFn);
+    manifestVersion = manifest.version;
+    effectiveSource = manifest.url;
+    if (manifest.sha256) {
+      if (expectedSha && expectedSha !== manifest.sha256) {
+        throw new StageError(
+          'sha256_mismatch',
+          `manifest sha256 (${manifest.sha256}) does not match requested --sha256 (${expectedSha})`,
+          2,
+        );
+      }
+      expectedSha = manifest.sha256;
+    }
+  }
+
+  const workDir = join(slotsDir, `.stage.${targetSlot}.${process.pid}.${randomBytes(4).toString('hex')}`);
+  let computedSha: string | undefined;
+
+  try {
+    let contentDir: string;
+
+    if (isRemoteUrl(effectiveSource) || isTarballPath(effectiveSource)) {
+      mkdirSync(workDir, { recursive: true, mode: 0o700 });
+      let tarballPath: string;
+      if (isRemoteUrl(effectiveSource)) {
+        assertAllowedUrl(effectiveSource, allowInsecureHttp);
+        tarballPath = join(workDir, 'release.tar.gz');
+        await downloadToFile(effectiveSource, tarballPath, fetchFn);
+      } else {
+        tarballPath = resolve(effectiveSource);
+        if (!existsSync(tarballPath) || !statSync(tarballPath).isFile()) {
+          throw new StageError('invalid_source', `tarball not found: ${effectiveSource}`, 2);
+        }
+      }
+
+      computedSha = sha256File(tarballPath);
+      if (expectedSha && computedSha !== expectedSha) {
+        throw new StageError(
+          'sha256_mismatch',
+          `sha256 mismatch for ${effectiveSource}: expected ${expectedSha}, got ${computedSha}`,
+          2,
+        );
+      }
+
+      const extractDir = join(workDir, 'unpacked');
+      // Always use real `tar` command for safe extraction; probeSlotVersion uses `run`.
+      await extractTarballSafely(tarballPath, extractDir, defaultCommandRunner);
+      contentDir = maybeUnwrapSingleTopDir(extractDir);
+      // Verify symlinks (iteratively) and file types against the FINAL unwrapped slot root!
+      verifyExtractedTree(contentDir);
+    } else {
+      const localDir = resolve(effectiveSource);
+      if (!existsSync(localDir) || !statSync(localDir).isDirectory()) {
+        throw new StageError('invalid_source', `source directory not found: ${effectiveSource}`, 2);
+      }
+      // Verify entrypoint on source before copying/linking.
+      resolveSlotEntry(localDir);
+      contentDir = join(workDir, 'content');
+      if (opts.link) {
+        linkDirectoryEntries(localDir, contentDir);
+      } else {
+        mkdirSync(workDir, { recursive: true, mode: 0o700 });
+        cpSync(localDir, contentDir, { recursive: true, verbatimSymlinks: true });
+      }
+    }
+
+    const entry = resolveSlotEntry(contentDir);
+    const probed = await probeSlotVersion(contentDir, entry, {
+      runCommand: run,
+      timeoutMs: opts.probeTimeoutMs,
+    });
+
+    if (manifestVersion && probed.version !== manifestVersion) {
+      throw new StageError(
+        'version_mismatch',
+        `manifest declared version ${manifestVersion}, but staged binary reported ${probed.version}`,
+        2,
+      );
+    }
+
+    const meta: SlotMetadata = {
+      version: probed.version,
+      schemaVersion: probed.schemaVersion,
+      minReaderVersion: probed.minReaderVersion,
+      source,
+      stagedAt: nowFn(),
+      entry,
+      ...(computedSha ? { sha256: computedSha } : {}),
+    };
+
+    // Write `slot.json` inside the staged directory before swapping into `<slotsDir>/<targetSlot>`.
+    const slotJsonTmp = join(contentDir, 'slot.json');
+    writeFileSync(slotJsonTmp, JSON.stringify(meta, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+
+    swapDirectoryIntoSlot(slotsDir, targetSlot, contentDir);
+    // Ensure `slot.json` is written cleanly (and in case link/swap needed normalization).
+    writeSlotMeta(slotsDir, targetSlot, meta);
+    return meta;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Seed `<slotsDir>` from `<seedDir>` into slot `a` + `slots/current -> a` ONLY when:
+ * - `slots/current` is absent, OR
+ * - `<seedDir>` reports a SemVer strictly newer than the current active slot's version.
+ * Never overwrites a newer in-place updated slot on a persistent volume.
+ */
+export async function seedSlot(
+  slotsDir: string,
+  seedDir: string,
+  opts: SeedSlotOptions = {},
+): Promise<SeedSlotResult> {
+  ensureSlotsDir(slotsDir);
+  const resolvedSeed = resolve(seedDir);
+  if (!existsSync(resolvedSeed) || !statSync(resolvedSeed).isDirectory()) {
+    throw new StageError('invalid_source', `seed directory not found: ${seedDir}`, 2);
+  }
+  const seedEntry = resolveSlotEntry(resolvedSeed);
+  const seedProbe = await probeSlotVersion(resolvedSeed, seedEntry, {
+    runCommand: opts.runCommand,
+    timeoutMs: opts.probeTimeoutMs,
+  });
+
+  const currentSlot = readCurrentSlot(slotsDir);
+  const targetSlot = opts.targetSlot ?? 'a';
+
+  if (currentSlot !== null) {
+    const currentMeta = readSlotMeta(slotsDir, currentSlot);
+    if (currentMeta) {
+      if (compareSemver(seedProbe.version, currentMeta.version) <= 0) {
+        return {
+          seeded: false,
+          slot: currentSlot,
+          currentVersion: currentMeta.version,
+          seedVersion: seedProbe.version,
+          reason: 'current_is_same_or_newer',
+        };
+      }
+      const meta = await stageSlot(slotsDir, targetSlot, resolvedSeed, opts);
+      setCurrentSlot(slotsDir, targetSlot);
+      const state = readKeeperState(slotsDir);
+      state.active = targetSlot;
+      writeKeeperState(slotsDir, state);
+      return {
+        seeded: true,
+        slot: targetSlot,
+        meta,
+        previousVersion: currentMeta.version,
+        reason: 'seed_is_newer',
+      };
+    }
+    // `slots/current` existed but its metadata was missing; repair via seed.
+    const meta = await stageSlot(slotsDir, targetSlot, resolvedSeed, opts);
+    setCurrentSlot(slotsDir, targetSlot);
+    const state = readKeeperState(slotsDir);
+    state.active = targetSlot;
+    writeKeeperState(slotsDir, state);
+    return {
+      seeded: true,
+      slot: targetSlot,
+      meta,
+      reason: 'repaired_missing_meta',
+    };
+  }
+
+  const meta = await stageSlot(slotsDir, targetSlot, resolvedSeed, opts);
+  setCurrentSlot(slotsDir, targetSlot);
+  const state = readKeeperState(slotsDir);
+  state.active = targetSlot;
+  writeKeeperState(slotsDir, state);
+  return {
+    seeded: true,
+    slot: targetSlot,
+    meta,
+    reason: 'initial_seed',
+  };
+}
+
+/**
+ * Run read-only pre-flight check (`TS-5`) against a staged slot:
+ * `<slot> host check [--config <cfg>] --against-schema <activeSchema> --json`.
+ */
+export async function runPreflightCheck(
+  slotsDir: string,
+  slot: SlotId,
+  opts: PreflightCheckOptions,
+): Promise<PreflightCheckResult> {
+  const dir = slotDir(slotsDir, slot);
+  const meta = readSlotMeta(slotsDir, slot);
+  const entry = meta?.entry ?? resolveSlotEntry(dir);
+  const run = opts.runCommand ?? defaultCommandRunner;
+  const { command, prefixArgs } = buildEntryInvocation(dir, entry);
+
+  const args = [...prefixArgs, 'host', 'check'];
+  if (opts.configPath) {
+    args.push('--config', opts.configPath);
+  }
+  args.push('--against-schema', String(opts.againstSchema), '--json');
+
+  let res: CommandRunResult;
+  try {
+    res = await run(command, args, {
+      cwd: dir,
+      timeoutMs: opts.timeoutMs ?? 30_000,
+      env: opts.env,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: 'check_failed',
+      reason: `pre-flight check invocation failed: ${(err as Error).message}`,
+    };
+  }
+
+  const parsed = parseJsonObject(res.stdout) ?? parseJsonObject(res.stderr);
+  const parsedMinReader =
+    parsed && typeof parsed.minReaderVersion === 'number' ? parsed.minReaderVersion : meta?.minReaderVersion;
+  const parsedSchema =
+    parsed && typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : meta?.schemaVersion;
+  const parsedVersion =
+    parsed && typeof parsed.version === 'string' ? parsed.version : meta?.version;
+  const parsedCode = parsed && typeof parsed.code === 'string' ? parsed.code : undefined;
+  const parsedReason =
+    parsed && typeof parsed.reason === 'string'
+      ? parsed.reason
+      : parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : undefined;
+
+  // Check non-schema check failures (e.g., broken config/module with exitCode 1) BEFORE
+  // static schema mismatch so `--allow-irreversible-migration` never bypasses a broken config!
+  if (res.exitCode !== 0 && res.exitCode !== 65 && parsedCode !== 'incompatible_rollback_schema') {
+    return {
+      ok: false,
+      exitCode: res.exitCode,
+      code: parsedCode ?? 'check_failed',
+      reason: parsedReason ?? ((res.stderr || res.stdout).trim() || `host check exited ${res.exitCode}`),
+      version: parsedVersion,
+      schemaVersion: parsedSchema,
+      minReaderVersion: parsedMinReader,
+      raw: parsed ?? undefined,
+    };
+  }
+
+  if (
+    res.exitCode === 65 ||
+    parsedCode === 'incompatible_rollback_schema' ||
+    (typeof parsedMinReader === 'number' && parsedMinReader > opts.againstSchema)
+  ) {
+    return {
+      ok: false,
+      exitCode: 65,
+      code: 'incompatible_rollback_schema',
+      reason:
+        parsedReason ??
+        `target ${parsedVersion ?? slot} requires schema reader >= ${parsedMinReader ?? '?'}, but active slot supports up to ${opts.againstSchema}`,
+      version: parsedVersion,
+      schemaVersion: parsedSchema,
+      minReaderVersion: parsedMinReader,
+      raw: parsed ?? undefined,
+    };
+  }
+
+  if (parsed && parsed.ok === false) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: parsedCode ?? 'check_failed',
+      reason: parsedReason ?? ((res.stderr || res.stdout).trim() || 'host check reported ok=false'),
+      version: parsedVersion,
+      schemaVersion: parsedSchema,
+      minReaderVersion: parsedMinReader,
+      raw: parsed ?? undefined,
+    };
+  }
+
+  return {
+    ok: true,
+    exitCode: 0,
+    version: parsedVersion,
+    schemaVersion: parsedSchema,
+    minReaderVersion: parsedMinReader,
+    raw: parsed ?? undefined,
+  };
+}
