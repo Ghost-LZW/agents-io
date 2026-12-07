@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Type, type TSchema } from '@sinclair/typebox';
-import type { ContentBlock, InputRecord, KernelContext, KernelInputResult, ModuleResolveContext, Origin, Principal } from '@agents-io/protocol';
-import { LaneUnavailableError, OWNER_LABEL } from '@agents-io/session';
+import type { ContentBlock, IdentityEntry, InputRecord, KernelContext, KernelInputResult, ModuleResolveContext, Origin, Principal } from '@agents-io/protocol';
+import { LaneUnavailableError, OWNER_LABEL, ownerIdentities, ownerPrincipalsOf } from '@agents-io/session';
 import { globMatch, isLoopback } from '@agents-io/host-mcp';
 import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
 
@@ -75,6 +75,22 @@ export function resolveListen(section: string, listen: string, ctx: Pick<ModuleR
   return { host, port: Number(m![2]) };
 }
 
+/** Effective owner principals from raw config (`policy.owners` overridden by `identities`, plus `local.principal` when labelled `owner`). */
+export function configuredOwnerPrincipals(ctx: Pick<ModuleResolveContext, 'valueAt'>): string[] {
+  const rawOwners = ((ctx.valueAt('policy.owners') as string[] | undefined) ?? []).filter((o) => {
+    const cut = typeof o === 'string' ? o.indexOf(':') : -1;
+    return cut > 0 && cut < o.length - 1;
+  });
+  const rawIdentities = ((ctx.valueAt('identities') as IdentityEntry[] | undefined) ?? []).filter(
+    (e): e is IdentityEntry => !!e && typeof e === 'object' && typeof e.channel === 'string' && typeof e.channelUserId === 'string' && typeof e.principal === 'string' && Array.isArray(e.labels),
+  );
+  const fromIds = ownerPrincipalsOf([ownerIdentities(rawOwners), rawIdentities]);
+  const local = ctx.valueAt('local') as { principal?: unknown; labels?: unknown } | undefined;
+  const localLabels = Array.isArray(local?.labels) ? local.labels : [OWNER_LABEL];
+  const localId = typeof local?.principal === 'string' ? local.principal : fromIds[0] ?? 'local:owner';
+  return [...new Set([...fromIds, ...(localLabels.includes(OWNER_LABEL) ? [localId] : [])])];
+}
+
 /** The section's clients, resolved; errors name keys, never values (the rules of `resolveExternalMcp`). */
 export function resolvePeerClients(
   section: string,
@@ -82,7 +98,7 @@ export function resolvePeerClients(
   ctx: Pick<ModuleResolveContext, 'substitute' | 'path' | 'valueAt' | 'fail'>,
 ): PeerClient[] {
   const fail = (msg: string): never => ctx.fail(msg);
-  const owners = (ctx.valueAt('policy.owners') as string[] | undefined) ?? [];
+  const owners = configuredOwnerPrincipals(ctx);
   const agents = ctx.valueAt('agents') as Record<string, { mode?: string }> | undefined;
   const clients = Object.entries(raw).map(([name, e]): PeerClient => {
     const at = `${section}.clients.${name}`;

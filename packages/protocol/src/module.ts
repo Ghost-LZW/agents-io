@@ -1391,7 +1391,8 @@ export interface KernelContext {
    */
   hold(route: ReplyRoute, a: { operationId: string; sessionKey: string; external?: ExternalSender; reason?: string }): KernelSendResult;
   /**
-   * The deployment's owner: the principals that are it (`policy.owners`, and `AGENTS_IO_OWNERS`),
+   * The deployment's owner: the configured and active-host owner principals (from `policy.owners`,
+   * `AGENTS_IO_OWNERS`, `identities`, and any active host binding table carrying the `owner` label),
    * and the one session every owner DM goes to (`policy.ownerSessionKey`), when the deployment fixes one.
    */
   owner(): { principals: string[]; sessionKey?: string };
