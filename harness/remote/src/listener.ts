@@ -47,20 +47,41 @@ export class ExecutorListener {
     private readonly o: ListenerOptions,
   ) {}
 
-  /** Listen; answers the bound address (`port: 0` picks one). */
+  /** Listen; answers the bound address (`port: 0` picks one). Retries transient `EADDRINUSE` up to 2 s across handovers. */
   async listen(): Promise<AddressInfo> {
-    const server = createServer((req, res) => void this.request(req, res));
-    server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => this.upgrade(req, socket, head));
-    server.headersTimeout = EXEC_LIMITS.handshakeMs;
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(this.o.port, this.o.host, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
-    this.server = server;
-    return server.address() as AddressInfo;
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
+      const server = createServer((req, res) => void this.request(req, res));
+      server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => this.upgrade(req, socket, head));
+      server.headersTimeout = EXEC_LIMITS.handshakeMs;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(this.o.port, this.o.host, () => {
+            server.off('error', reject);
+            resolve();
+          });
+        });
+        this.server = server;
+        return server.address() as AddressInfo;
+      } catch (err) {
+        try {
+          server.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && this.o.port > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
   async close(): Promise<void> {

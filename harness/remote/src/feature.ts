@@ -19,6 +19,7 @@ import {
   type ModuleActionResult,
   type ModuleCliArgs,
   type ModuleManifest,
+  type ModuleStopOptions,
   type Origin,
   type PlacementMachine,
   type PlacementObserved,
@@ -461,11 +462,15 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
         kernel.log('warn', `executors: terminal agents cannot be followed here: ${(e as Error).message}`);
       }
     },
-    stop: async () => {
+    prepareHandover: async () => {
+      await local?.stop();
+      local = undefined;
+    },
+    stop: async (o?: ModuleStopOptions) => {
       running.delete(kernel);
       await local?.stop();
       local = undefined;
-      host?.stop();
+      await host?.stop(o);
       if (host) {
         host.publicUrl = undefined;
         host.joinWaiting = () => {};

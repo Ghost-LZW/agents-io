@@ -61,21 +61,43 @@ export class McpHttpEndpoint<A> {
     if (this.base) return this.base;
     const bind = this.o.host ?? '127.0.0.1';
     if (!isLoopback(bind)) throw new Error(`MCP endpoint: host ${JSON.stringify(bind)} is not a loopback address (use 127.0.0.1 or ::1)`);
-    const http = createServer((req, res) => void this.handle(req, res));
-    http.on('clientError', (_e, socket) => socket.destroy());
-    await new Promise<void>((resolve, reject) => {
-      http.once('error', reject);
-      http.listen(this.o.port ?? 0, bind, () => {
-        http.off('error', reject);
-        resolve();
-      });
-    });
-    http.unref();
-    this.http = http;
-    const a = http.address() as AddressInfo;
-    const host = a.family === 'IPv6' ? `[${a.address}]` : a.address;
-    this.base = `http://${host}:${a.port}${this.o.path ?? '/mcp'}`;
-    return this.base;
+    const port = this.o.port ?? 0;
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
+      const http = createServer((req, res) => void this.handle(req, res));
+      http.on('clientError', (_e, socket) => socket.destroy());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          http.once('error', reject);
+          http.listen(port, bind, () => {
+            http.off('error', reject);
+            resolve();
+          });
+        });
+        http.unref();
+        this.http = http;
+        const a = http.address() as AddressInfo;
+        const host = a.family === 'IPv6' ? `[${a.address}]` : a.address;
+        this.base = `http://${host}:${a.port}${this.o.path ?? '/mcp'}`;
+        return this.base;
+      } catch (err) {
+        try {
+          http.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && port > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
   /** The endpoint URL (after `listen`). */

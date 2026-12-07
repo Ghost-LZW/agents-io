@@ -163,6 +163,10 @@ export class LocalServer {
     readonly path: string,
   ) {}
 
+  get listening(): boolean {
+    return this.server?.listening === true;
+  }
+
   async listen(): Promise<void> {
     // sun_path is 104 bytes on macOS, 108 on Linux.
     if (Buffer.byteLength(this.path) > 103) throw new Error(`socket path is too long for a Unix socket (${Buffer.byteLength(this.path)} bytes): ${this.path}; set socketPath`);
@@ -171,40 +175,78 @@ export class LocalServer {
     // is never chmodded, but it must already be private, or anyone could reach the socket.
     if (mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined) chmodSync(dir, 0o700);
     else assertPrivate(statSync(dir), `socket directory ${dir}`);
-    const old = lstatOrUndefined(this.path);
-    if (old) {
-      if (!old.isSocket()) throw new Error(`${this.path} exists and is not a socket; refusing to remove it (set socketPath to a dedicated path)`);
-      if (await canConnect(this.path)) throw new ConfigError(`another gateway is listening on ${this.path} (stop it, or give this one its own dataDir or socketPath)`);
-      assertOwned(old, `stale socket ${this.path}`);
-      unlinkSync(this.path); // stale socket from a crashed process
-    }
-    const server = createServer((socket) => {
-      const c = new FrameConn(socketTransport(socket), this.host, () => this.conns.delete(c));
-      const decoder = new FrameDecoder(() => c.badLine('line is not JSON'));
-      socket.on('data', (chunk: Buffer) => {
-        // Line by line (a newline byte is never inside a UTF-8 character): a bad line is answered
-        // in its place, after the lines before it (a `module.connect` among them takes what follows).
-        let start = 0;
-        for (let nl = chunk.indexOf(10); nl >= 0; nl = chunk.indexOf(10, start)) {
-          for (const raw of decoder.push(chunk.subarray(start, nl + 1))) c.receive(raw);
-          start = nl + 1;
+
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
+      const old = lstatOrUndefined(this.path);
+      if (old) {
+        if (!old.isSocket()) throw new Error(`${this.path} exists and is not a socket; refusing to remove it (set socketPath to a dedicated path)`);
+        if (await canConnect(this.path)) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await sleep(Math.min(delay, remaining));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+          throw new ConfigError(`another gateway is listening on ${this.path} (stop it, or give this one its own dataDir or socketPath)`);
         }
-        if (start < chunk.length) for (const raw of decoder.push(chunk.subarray(start))) c.receive(raw);
+        assertOwned(old, `stale socket ${this.path}`);
+        try {
+          unlinkSync(this.path); // stale socket from a crashed process
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      }
+      const server = createServer((socket) => {
+        const c = new FrameConn(socketTransport(socket), this.host, () => this.conns.delete(c));
+        const decoder = new FrameDecoder(() => c.badLine('line is not JSON'));
+        socket.on('data', (chunk: Buffer) => {
+          // Line by line (a newline byte is never inside a UTF-8 character): a bad line is answered
+          // in its place, after the lines before it (a `module.connect` among them takes what follows).
+          let start = 0;
+          for (let nl = chunk.indexOf(10); nl >= 0; nl = chunk.indexOf(10, start)) {
+            for (const raw of decoder.push(chunk.subarray(start, nl + 1))) c.receive(raw);
+            start = nl + 1;
+          }
+          if (start < chunk.length) for (const raw of decoder.push(chunk.subarray(start))) c.receive(raw);
+        });
+        socket.on('close', () => c.drop());
+        socket.on('error', () => c.drop());
+        this.conns.add(c);
       });
-      socket.on('close', () => c.drop());
-      socket.on('error', () => c.drop());
-      this.conns.add(c);
-    });
-    this.server = server;
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(this.path, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
-    chmodSync(this.path, 0o600);
-    this.ino = lstatSync(this.path).ino;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(this.path, () => {
+            server.off('error', reject);
+            resolve();
+          });
+        });
+      } catch (err) {
+        try {
+          server.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await sleep(Math.min(delay, remaining));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+          if (await canConnect(this.path)) {
+            throw new ConfigError(`another gateway is listening on ${this.path} (stop it, or give this one its own dataDir or socketPath)`);
+          }
+        }
+        throw err;
+      }
+      this.server = server;
+      chmodSync(this.path, 0o600);
+      this.ino = lstatSync(this.path).ino;
+      return;
+    }
   }
 
   close(reason: string): void {
@@ -246,6 +288,10 @@ function canConnect(path: string): Promise<boolean> {
     });
     s.once('error', () => resolve(false));
   });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**

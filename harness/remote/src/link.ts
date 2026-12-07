@@ -79,6 +79,13 @@ export class HostLink implements LinkHandle {
     this.ws.send(encoded);
   }
 
+  whenClosed(): Promise<void> {
+    if (this.ws.readyState === this.ws.CLOSED) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.ws.once('close', () => resolve());
+    });
+  }
+
   close(code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;

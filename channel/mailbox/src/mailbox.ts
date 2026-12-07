@@ -104,6 +104,7 @@ export class Mailbox implements MailboxCore {
   private readonly pollWaitS: number;
   private listener: MailboxListener | undefined;
   private port: number | undefined;
+  private listenError: string | undefined;
   private running = false;
   private stopped = false;
   private readonly pollers = new Map<string, AbortController>();
@@ -183,10 +184,12 @@ export class Mailbox implements MailboxCore {
       });
       try {
         this.port = await this.listener.listen(l.host, l.port);
+        this.listenError = undefined;
         this.kernel.log('info', `mailbox: listening on ${l.host}:${this.port}; links use ${this.publicUrl()}`);
       } catch (e) {
         this.listener = undefined;
-        this.kernel.log('warn', `mailbox: cannot listen on ${l.host}:${l.port} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); letters arrive by polling only`);
+        this.listenError = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+        this.kernel.log('warn', `mailbox: cannot listen on ${l.host}:${l.port} (${this.listenError}); letters arrive by polling only`);
       }
     }
     // A new port or publicUrl reaches every pal without re-pairing (§3.2): pushed, or taken by their next poll.
@@ -235,7 +238,15 @@ export class Mailbox implements MailboxCore {
   }
 
   status(): unknown {
-    return { on: this.isOn(), ...(this.port !== undefined ? { port: this.port } : {}), ...(this.publicUrl() ? { url: this.publicUrl() } : {}), pals: this.store.pals().filter((p) => p.state === 'approved').length };
+    const on = this.isOn();
+    return {
+      on,
+      ...(on ? { listening: this.listener?.listening === true } : {}),
+      ...(this.listenError !== undefined ? { listenError: this.listenError } : {}),
+      ...(this.port !== undefined ? { port: this.port } : {}),
+      ...(this.publicUrl() ? { url: this.publicUrl() } : {}),
+      pals: this.store.pals().filter((p) => p.state === 'approved').length,
+    };
   }
 
   // ---- operations (aio mail, module.connect) ------------------------------------------------

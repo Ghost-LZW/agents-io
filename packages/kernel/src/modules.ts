@@ -70,6 +70,7 @@ import type {
   ModuleInstance,
   ModuleManifest,
   ModuleOrigin,
+  ModuleStopOptions,
   ModuleToolDef,
   ModuleTopicHandover,
   ModuleTurnStatus,
@@ -114,7 +115,7 @@ import { FinalFiringError, OWNER_LABEL } from '@agents-io/session';
 import { CommandTable, KERNEL_COMMAND_NAMES, type ModuleCommand } from './commands.js';
 import { ConfigError } from './config-error.js';
 import { badAdmin } from './admin-contributions.js';
-import { BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE, BLOBS_READ_FEATURE, FEATURES, TENANTS_FEATURE } from './host.js';
+import { BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE, BLOBS_READ_FEATURE, FEATURES, SLOTS_FEATURE, TENANTS_FEATURE } from './host.js';
 import type { RunDefaultsProvider } from './run-defaults.js';
 import { TokenError } from './token.js';
 
@@ -278,7 +279,7 @@ function badManifest(m: ModuleManifest<any>): string | undefined {
   }
   if (m.features !== undefined) {
     if (!Array.isArray(m.features) || m.features.some((f) => !nonEmpty(f))) return 'features must be non-empty strings';
-    const own = m.features.find((f) => FEATURES.includes(f) || f === BACKENDS_FEATURE || f === BACKEND_ACCESS_FEATURE || f === BLOBS_READ_FEATURE || f === TENANTS_FEATURE);
+    const own = m.features.find((f) => FEATURES.includes(f) || f === BACKENDS_FEATURE || f === BACKEND_ACCESS_FEATURE || f === BLOBS_READ_FEATURE || f === TENANTS_FEATURE || f === SLOTS_FEATURE);
     if (own !== undefined) return `feature ${JSON.stringify(own)} is the kernel's`;
   }
   if (m.mcpTools !== undefined) {
@@ -590,18 +591,31 @@ function badInstance(m: ModuleManifest<any>, i: ModuleInstance): string | undefi
     }
   }
   if (i.localFrames !== undefined && (!isObject(i.localFrames) || Object.keys(i.localFrames).length)) return 'localFrames are not served yet';
-  for (const k of ['offeredTools', 'features', 'status', 'connect', 'start', 'stop'] as const) if (i[k] !== undefined && !isFn(i[k])) return `${k} must be a function`;
+  for (const k of ['offeredTools', 'features', 'status', 'connect', 'start', 'prepareHandover', 'stop'] as const) if (i[k] !== undefined && !isFn(i[k])) return `${k} must be a function`;
   if (i.placement !== undefined && (!isObject(i.placement) || !isFn(i.placement.machines))) return 'placement must be { machines: a function }';
   for (const k of ['adapterFor', 'query', 'adopt'] as const) if (i.placement?.[k] !== undefined && !isFn(i.placement[k])) return `placement.${k} must be a function`;
   return undefined;
 }
 
-/** Wait for `p`, at most `ms` (the timer holds the event loop and is cleared when `p` wins). */
-async function within(p: Promise<unknown>, ms: number): Promise<void> {
+/** Wait for `p`, at most `ms` (the timer holds the event loop and is cleared when `p` wins). Returns true if settled before `ms`. */
+async function withinTracked(p: Promise<unknown>, ms: number): Promise<boolean> {
   let t: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([p, new Promise((r) => (t = setTimeout(r, ms)))]);
+  let settled = false;
+  const wrapped = p.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await Promise.race([wrapped, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
   clearTimeout(t);
+  return settled;
 }
+
+/** How long one module's `prepareHandover` may take during Phase A of a handover stop. */
+export const MODULE_PREPARE_HANDOVER_MS = 5000;
 
 /** How long one module's `stop` may take before the daemon goes on stopping. */
 export const MODULE_STOP_MS = 2000;
@@ -1036,18 +1050,51 @@ export class ModuleHost {
     }
   }
 
+  /**
+   * Phase A handover hook: run `prepareHandover()` concurrently on started modules that define it
+   * (bounded by `MODULE_PREPARE_HANDOVER_MS` each) so slow child teardown (e.g. `executors.local`)
+   * runs while channels and listeners are still open.
+   */
+  async prepareHandover(): Promise<{ timedOut: string[] }> {
+    const timedOut: string[] = [];
+    const tasks: Promise<void>[] = [];
+    for (const m of [...this.all].reverse()) {
+      if (!m.started || !m.instance?.prepareHandover) continue;
+      const id = m.r.manifest.id;
+      const run = Promise.resolve()
+        .then(() => m.instance!.prepareHandover!())
+        .catch((e: Error) => this.o.log('warn', `module ${id}: prepareHandover failed: ${e.message}`));
+      tasks.push(
+        withinTracked(run, MODULE_PREPARE_HANDOVER_MS).then((settled) => {
+          if (!settled) {
+            timedOut.push(id);
+            this.o.log('warn', `module ${id}: prepareHandover timed out after ${MODULE_PREPARE_HANDOVER_MS} ms`);
+          }
+        }),
+      );
+    }
+    await Promise.all(tasks);
+    return { timedOut };
+  }
+
   /** Step 4: stop the started modules in reverse order, each bounded (`MODULE_STOP_MS`); failures are logged. Their hooks are no longer called. */
-  async stop(): Promise<void> {
+  async stop(o?: ModuleStopOptions): Promise<{ timedOut: string[] }> {
     this.stopping = true;
+    const timedOut: string[] = [];
     for (const m of [...this.all].reverse()) {
       if (!m.started) continue;
       m.started = false;
       const id = m.r.manifest.id;
       const stopping = Promise.resolve()
-        .then(() => m.instance!.stop?.())
+        .then(() => m.instance!.stop?.(o))
         .catch((e: Error) => this.o.log('warn', `module ${id}: stop failed: ${e.message}`));
-      await within(stopping, MODULE_STOP_MS);
+      const settled = await withinTracked(stopping, MODULE_STOP_MS);
+      if (!settled) {
+        timedOut.push(id);
+        this.o.log('warn', `module ${id}: stop timed out after ${MODULE_STOP_MS} ms`);
+      }
     }
+    return { timedOut };
   }
 
   private active(): Running[] {

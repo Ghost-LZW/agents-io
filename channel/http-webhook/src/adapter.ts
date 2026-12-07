@@ -95,6 +95,7 @@ export interface HttpWebhookAdapterDeps {
   store?: WebhookStore;
   now?: () => number;
   onListening?: (addr: { host: string; port: number }) => void;
+  onState?: (s: { connected: boolean; error?: string }) => void;
 }
 
 export interface ListenAddress {
@@ -330,6 +331,7 @@ export class HttpWebhookAdapter implements ChannelAdapter {
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private readonly onListening: ((addr: ListenAddress) => void) | undefined;
+  private readonly onState: ((s: { connected: boolean; error?: string }) => void) | undefined;
 
   private readonly byName = new Map<string, ResolvedEndpoint>();
   private readonly byId = new Map<string, ResolvedEndpoint>();
@@ -350,6 +352,7 @@ export class HttpWebhookAdapter implements ChannelAdapter {
     this.retryBaseDelayMs = cfg.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     this.retryMaxDelayMs = cfg.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
     this.onListening = deps.onListening;
+    this.onState = deps.onState;
 
     if (deps.store) {
       this.store = deps.store;
@@ -441,27 +444,53 @@ export class HttpWebhookAdapter implements ChannelAdapter {
 
     if (ctx.signal.aborted) return;
 
-    const server = createServer((req, res) => {
-      void this.handleRequest(req, res).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        ctx.log('error', `http-webhook: unhandled request error: ${message}`);
-        sendJson(res, 500, { error: 'internal_error' });
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    let server: Server;
+    for (;;) {
+      const candidate = createServer((req, res) => {
+        void this.handleRequest(req, res).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          ctx.log('error', `http-webhook: unhandled request error: ${message}`);
+          sendJson(res, 500, { error: 'internal_error' });
+        });
       });
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off('listening', onListen);
-        reject(err);
-      };
-      const onListen = () => {
-        server.off('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListen);
-      server.listen(this.listen.port, this.listen.host);
-    });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => {
+            candidate.off('listening', onListen);
+            reject(err);
+          };
+          const onListen = () => {
+            candidate.off('error', onError);
+            resolve();
+          };
+          candidate.once('error', onError);
+          candidate.once('listening', onListen);
+          candidate.listen(this.listen.port, this.listen.host);
+        });
+        server = candidate;
+        break;
+      } catch (err) {
+        try {
+          candidate.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && this.listen.port > 0 && !ctx.signal.aborted) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        if (!ctx.signal.aborted) {
+          this.onState?.({ connected: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        throw err;
+      }
+    }
 
     this.server = server;
     const rawAddr = server.address() as AddressInfo | null;
@@ -473,6 +502,7 @@ export class HttpWebhookAdapter implements ChannelAdapter {
       endpoints: [...this.byName.keys()],
     });
     this.onListening?.(this.boundAddress);
+    this.onState?.({ connected: true });
 
     // Resume any undelivered rows persisted before restart.
     this.wakeDispatcher();
@@ -512,7 +542,7 @@ export class HttpWebhookAdapter implements ChannelAdapter {
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
-        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
       });
     }
 

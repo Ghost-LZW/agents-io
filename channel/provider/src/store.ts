@@ -59,6 +59,7 @@ export class ProviderStore {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS provider_state (
         provider_id TEXT PRIMARY KEY,
         cursor TEXT,

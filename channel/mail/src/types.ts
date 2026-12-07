@@ -127,6 +127,7 @@ export interface MailSource {
     baseline(cp: MailCheckpoint): Promise<void>;
     onMessage(mail: FetchedMail & { uidValidity: string }): Promise<void>;
     log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, data?: unknown): void;
+    onState?(s: { connected: boolean; error?: string }): void;
   }): Promise<void>;
 }
 

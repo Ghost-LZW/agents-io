@@ -84,6 +84,8 @@ export interface LarkBotOptions {
   log?: ChannelContext['log'];
   /** Blob store outbound attachments are read from (default: `ChannelContext.blobs` from `start`). */
   blobs?: BlobStore;
+  /** Live connection state callback (`ChannelInit.onState`, TS-2 / TS-6). */
+  onState?: (s: { connected: boolean; error?: string }) => void;
 }
 
 type MsgKind = 'card' | 'text' | 'post' | 'cardkit';
@@ -183,6 +185,7 @@ export class LarkBotAdapter implements ChannelAdapter {
   private readonly cotTasks = new Set<Promise<void>>();
   private blobs: BlobStore | undefined;
   private readonly stateDir: string | undefined;
+  private readonly onState: ((s: { connected: boolean; error?: string }) => void) | undefined;
   /** union_id / user_id → open_id, learned from inbound events (at tags need an open_id). */
   private readonly openIds = new Map<string, string>();
   /** open_id → union_id, learned from inbound events (history lists users by open_id; inbound ids are union_ids). */
@@ -218,6 +221,7 @@ export class LarkBotAdapter implements ChannelAdapter {
     this.logFn = opts.log;
     this.blobs = opts.blobs;
     this.stateDir = opts.stateDir;
+    this.onState = opts.onState;
     this.enricher = new InboundEnricher({ client: () => this.client, store: this.store, cfg: this.cfg, now: this.now, log: (l, m) => this.log(l, m) });
     this.historyFetcher = new HistoryFetcher({
       client: () => this.client,
@@ -309,6 +313,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       try {
         await ws.start({ eventDispatcher: dispatcher });
         ctx.log('info', 'lark ws connected');
+        this.onState?.({ connected: true });
         await aborted;
         ws.close();
         return;
@@ -318,6 +323,8 @@ export class LarkBotAdapter implements ChannelAdapter {
         } catch {
           /* already closed */
         }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!ctx.signal.aborted) this.onState?.({ connected: false, error: msg });
         ctx.log('warn', `lark ws start failed, retrying: ${String(err)}`);
         await Promise.race([this.sleep(this.cfg.reconnectDelayMs), aborted]);
       }

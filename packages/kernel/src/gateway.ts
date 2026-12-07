@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { homedir, hostname as osHostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
@@ -104,6 +105,7 @@ import {
   type KernelSubscription,
   type ModuleConnection,
   type HostRequestFrame,
+  type HostSlotsStatus,
   type IdentityEntry,
   type InfoBasis,
   type InputRecord,
@@ -214,6 +216,7 @@ import {
   sanitizeOutboxPreview,
   Router,
   SqliteSessionLog,
+  MIN_READER_VERSION,
   SOURCE_MISMATCH,
   TOPIC_ALREADY_HERE,
   TOPIC_HANDED_ALREADY,
@@ -289,6 +292,7 @@ import type { ClientCommand, SessionInfo } from './frames.js';
 import { ClientOps, type Op, type OpFrame, type OpOutcome } from './client-ops.js';
 import { HostService, isHostOrigin, type CalloutHook, type TenantFrames } from './host.js';
 import { HostBlobs, MAX_ATTACHMENTS, type HostBlobsLimits } from './host-blobs.js';
+import { HostLock } from './host-lock.js';
 import { historyExternal, historyPage } from './external-view.js';
 import { LocalServer, type Peer } from './local-server.js';
 import { privateDb, privateDir } from './private.js';
@@ -484,6 +488,52 @@ export interface GatewayOptions {
    * composition root's (`@agents-io/daemon` gives its `aio`). Without it a takeover is refused.
    */
   cli?: string;
+  /**
+   * Two-slot keeper status (TS-10): provided only when this daemon runs under `aio host keep`.
+   * Presence advertises feature `host.slots`, serves `host.slots.status` and `AdminStatus.slots`,
+   * and enables host-role `optIn: ['slots']` (`slots.changed`).
+   */
+  slotsStatus?: () => HostSlotsStatus | undefined;
+}
+
+/** Options for {@link Gateway.stop}. */
+export interface GatewayStopOptions {
+  /** Planned two-slot handover stop: runs Phase A (quiesce & drain while listeners stay open) then Phase B (cutover close). */
+  handover?: boolean;
+  /** Override outbox drain budget in ms (defaults to `2000` on handover, `5000` on normal stop). */
+  outboxDrainMs?: number;
+}
+
+/** Outcome returned by {@link Gateway.stop}. */
+export interface GatewayStopResult {
+  /** True when every bounded stop/drain wait settled within its deadline. */
+  clean: boolean;
+  /** Labels of any phases, channels, or modules that exceeded their stop deadline. */
+  timedOut: string[];
+  /** Wall-clock timestamp (ms) recorded right after all channels aborted and closed. */
+  channelsClosedAt?: number;
+}
+
+/** Live per-channel health snapshot returned by {@link Gateway.healthProbe}. */
+export interface GatewayChannelHealth {
+  id: string;
+  account: string;
+  state: 'starting' | 'running' | 'failed' | 'stopped';
+  connected: boolean;
+  disconnectedSince?: number;
+  error?: string;
+}
+
+/** Liveness and readiness snapshot returned by {@link Gateway.healthProbe}. */
+export interface GatewayHealthProbe {
+  ok: boolean;
+  reason?: string;
+  eventLoopLagMs: number;
+  sqliteOk: boolean;
+  channelsFailed: number;
+  channelsDisconnected: number;
+  channelsTotal: number;
+  channels: GatewayChannelHealth[];
 }
 
 /** Outcome of a local command, mapped 1:1 onto a `result` frame. */
@@ -595,6 +645,14 @@ interface RunningChannel {
   ended?: boolean;
   /** It reported its connection state (`ChannelInit.onState`: a bridge has connected or failed a first connect). */
   reported?: boolean;
+  /** The channel module wired `ChannelInit.onState` during `create()`, so it stays disconnected until `onState({ connected: true })` fires. */
+  reportsState?: boolean;
+  /** Wall-clock timestamp when this channel entry started (initial `disconnectedSince` before first connect). */
+  startedAt: number;
+  /** Latest connection state reported via `onState` (initialized false until `onState({ connected: true })`). */
+  connected: boolean;
+  /** Wall-clock timestamp since this channel has been disconnected (undefined while connected). */
+  disconnectedSince?: number;
   /** Which adapter its channel id belongs to (channel-stamping F4, {@link ChannelOwner}). */
   owner: ChannelOwner;
   /** What it gives without an `evidence` grant on its entry (E3): its type's registration, `caps` for an embedder's adapter. */
@@ -679,9 +737,28 @@ const conversationRoute = (conversation: string): ReplyRoute | undefined => {
 
 /** Wait for `p`, at most `ms`; the timer holds the event loop and is cleared when `p` wins. */
 async function within(p: Promise<unknown> | undefined, ms: number): Promise<void> {
+  if (!p) return;
   let t: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([p, new Promise((r) => (t = setTimeout(r, ms)))]);
   clearTimeout(t);
+}
+
+/** Wait for `p`, at most `ms`; returns `true` when `p` settles before `ms`, `false` on timeout. */
+async function withinTracked(p: Promise<unknown> | undefined, ms: number): Promise<boolean> {
+  if (!p) return true;
+  let t: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  const wrapped = p.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await Promise.race([wrapped, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
+  clearTimeout(t);
+  return settled;
 }
 
 /** A name `agents.provide` takes: as an agent name in the config. */
@@ -888,6 +965,9 @@ export class Gateway {
   readonly startedAt = Date.now();
   private readonly log: LogFn;
   private stopped = false;
+  private storesClosed = false;
+  private hostLock: HostLock | undefined;
+  private latestSlotsStatus: HostSlotsStatus | undefined;
   /** Feature `feed.turns`: start timestamp (ms) of live turns seen since daemon startup (`sessionKey\0turnId -> ts`). */
   /** Live active turns observed in this daemon process (`sessionKey` -> turn tracking for feature `feed.turns`). */
   private readonly liveTurns = new Map<
@@ -900,7 +980,9 @@ export class Gateway {
   protected constructor(
     private readonly o: GatewayOptions,
     modules: ModuleHost,
+    hostLock?: HostLock,
   ) {
+    this.hostLock = hostLock;
     const c = o.config;
     // Launch material (PL-12): before any instance is built (each takes it at its build).
     const lm = c.launchMaterial;
@@ -1207,6 +1289,7 @@ export class Gateway {
       onScope: () => this.leaveScopedLives(),
       ...(c.tenant ? { tenant: c.tenant.name } : {}),
       ...(o.tenantFrames ? { tenants: o.tenantFrames } : {}),
+      ...(o.slotsStatus ? { slotsStatus: () => this.currentSlotsStatus() } : {}),
       ...(o.hostPush?.timeoutMs !== undefined ? { pushTimeoutMs: o.hostPush.timeoutMs } : {}),
       ...(o.hostPush?.retryMs !== undefined ? { pushRetryMs: o.hostPush.retryMs } : {}),
     });
@@ -1871,8 +1954,17 @@ export class Gateway {
     });
     const ref: { gw?: Gateway } = {};
     const backend = Gateway.kernelBackend(ref, o.logger ?? defaultLog);
-    await modules.setup((id, ownerBy, builtin) => kernelContext(id, backend, ownerBy, builtin));
-    const gw = new Gateway(o, modules);
+    // TS-1: acquire the kernel-reclaimed data-dir lock before modules.setup() and new Gateway()
+    // open SQLite RW; release on any setup or construction failure.
+    const hostLock = !o.log && o.config.logPath !== ':memory:' ? await HostLock.acquire(o.config.logPath) : undefined;
+    let gw: Gateway;
+    try {
+      await modules.setup((id, ownerBy, builtin) => kernelContext(id, backend, ownerBy, builtin));
+      gw = new Gateway(o, modules, hostLock);
+    } catch (e) {
+      await hostLock?.release().catch(() => undefined);
+      throw e;
+    }
     ref.gw = gw;
     try {
       // The modules' identities (the stranger approval's guests) before any input is identified.
@@ -1946,6 +2038,133 @@ export class Gateway {
 
   get config(): Config {
     return this.o.config;
+  }
+
+  /** Authoritative `min_reader_version` from `aio_schema_meta` (TS-7). */
+  get dbMinReaderVersion(): number {
+    return this.hub.log instanceof SqliteSessionLog ? this.hub.log.getSchemaMeta().minReaderVersion : MIN_READER_VERSION;
+  }
+
+  private currentSlotsStatus(): HostSlotsStatus | undefined {
+    return this.latestSlotsStatus ?? this.o.slotsStatus?.();
+  }
+
+  /** Push a fresh keeper slot status snapshot (TS-10) to `AdminStatus.slots`, `host.slots.status`, and opted-in host connections. */
+  updateSlotsStatus(status: HostSlotsStatus): void {
+    this.latestSlotsStatus = status;
+    this.host.slotsChanged(status);
+  }
+
+  /**
+   * Liveness and readiness probe for two-slot probation and steady-state monitoring (TS-6).
+   * Measures event-loop lag, checks SQLite readability, verifies core listener state, and reports
+   * per-channel live connectivity.
+   */
+  async healthProbe(): Promise<GatewayHealthProbe> {
+    const t0 = performance.now();
+    await new Promise<void>((r) => setTimeout(r, 0));
+    const eventLoopLagMs = Math.max(0, Math.round(performance.now() - t0));
+
+    let sqliteOk = true;
+    let sqliteErr: string | undefined;
+    if (this.hub.log instanceof SqliteSessionLog) {
+      try {
+        this.hub.log.db.prepare('SELECT 1').get();
+      } catch (err) {
+        sqliteOk = false;
+        sqliteErr = (err as Error).message;
+      }
+    }
+
+    const channels: GatewayChannelHealth[] = this.channels.map((ch) => {
+      const tracksState = ch.reported === true || ch.reportsState === true;
+      const connected = tracksState ? ch.connected && !ch.ended : ch.state === 'running' && !ch.ended;
+      const disconnectedSince = connected ? undefined : (ch.disconnectedSince ?? ch.startedAt);
+      return {
+        id: ch.adapter.id,
+        account: ch.account,
+        state: ch.state,
+        connected,
+        ...(disconnectedSince !== undefined ? { disconnectedSince } : {}),
+        ...(ch.error !== undefined ? { error: ch.error } : {}),
+      };
+    });
+
+    const channelsFailed = this.channels.filter((ch) => ch.state === 'failed' && ch.ended === true).length;
+    const channelsDisconnected = channels.filter((ch) => ch.state !== 'stopped' && !ch.connected).length;
+    const channelsTotal = channels.length;
+
+    let ok = true;
+    let reason: string | undefined;
+    if (this.stopped) {
+      ok = false;
+      reason = 'gateway stopped';
+    } else if (!sqliteOk) {
+      ok = false;
+      reason = `sqlite probe failed: ${sqliteErr ?? 'unknown error'}`;
+    } else if (eventLoopLagMs >= 5000) {
+      ok = false;
+      reason = `event loop lag ${eventLoopLagMs}ms >= 5000ms`;
+    } else if (this.o.listen !== false && this.server && !this.server.listening) {
+      ok = false;
+      reason = 'local server is not listening';
+    } else if (channelsFailed > 0) {
+      ok = false;
+      reason = `${channelsFailed} channel(s) failed`;
+    }
+
+    return {
+      ok,
+      ...(reason !== undefined ? { reason } : {}),
+      eventLoopLagMs,
+      sqliteOk,
+      channelsFailed,
+      channelsDisconnected,
+      channelsTotal,
+      channels,
+    };
+  }
+
+  /**
+   * Run online `VACUUM INTO` backups (`0700` directory, `0600` files) of `log.sqlite` and any
+   * present per-channel SQLite databases (`webhooks.sqlite`, `persona-webhooks.sqlite`,
+   * `provider.db` under `<dataDir>/channels/`) into `destDir` (TS-7).
+   */
+  backupTo(destDir: string): string[] {
+    if (typeof destDir !== 'string' || destDir.trim().length === 0) {
+      throw new RangeError('backup destination directory must be a non-empty string');
+    }
+    if (destDir.includes('\0')) {
+      throw new RangeError('backup destination directory must not contain NUL bytes');
+    }
+    const root = resolvePath(destDir);
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(root, 0o700);
+    } catch {
+      // ignore chmod failure on non-owned root
+    }
+    const files: string[] = [];
+    if (this.hub.log instanceof SqliteSessionLog) {
+      const logDest = join(root, 'log.sqlite');
+      this.hub.log.backupTo(logDest);
+      files.push(logDest);
+    }
+    const channelsDir = join(this.o.config.dataDir, 'channels');
+    if (existsSync(channelsDir)) {
+      const channelDbNames = ['webhooks.sqlite', 'persona-webhooks.sqlite', 'provider.db'] as const;
+      for (const entry of readdirSync(channelsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        for (const dbName of channelDbNames) {
+          const srcPath = join(channelsDir, entry.name, dbName);
+          if (!existsSync(srcPath)) continue;
+          const target = join(root, 'channels', entry.name, dbName);
+          backupStandaloneSqlite(srcPath, target);
+          files.push(target);
+        }
+      }
+    }
+    return files;
   }
 
   /**
@@ -2115,6 +2334,7 @@ export class Gateway {
     const sessions = this.sessions();
     // The modules' entries, and the external MCP endpoint's block where it always was (`ModuleFields.status`).
     const modules = this.modules.report();
+    const slots = this.currentSlotsStatus();
     return {
       version: DAEMON_VERSION,
       protocol: PROTOCOL_VERSION,
@@ -2147,6 +2367,7 @@ export class Gateway {
       loopGuard: this.loopGuardStats(),
       ...(modules.fields as Partial<AdminStatus>),
       modules: modules.modules,
+      ...(slots !== undefined ? { slots } : {}),
     };
   }
 
@@ -4862,6 +5083,7 @@ ${a.summary}` }],
   private async buildConfigChannel(cfg: ResolvedChannel, index: number, registry: ChannelRegistry = this.channelRegistry): Promise<BuiltChannel> {
     let entry: RunningChannel | undefined;
     let early: ChannelState | undefined;
+    let readsOnState = false;
     const onState = (st: ChannelState) => {
       if (!entry) return void (early = st);
       this.channelState(entry, st);
@@ -4887,7 +5109,10 @@ ${a.summary}` }],
         // Its own directory under the data directory, e.g. a Lark bot's open thinking bubbles (closed after a restart).
         stateDir: join(this.o.config.dataDir, 'channels', `${cfg.type}.${encodeURIComponent(cfg.account)}`),
         acceptId,
-        onState,
+        get onState() {
+          readsOnState = true;
+          return onState;
+        },
       });
       // A third party's module is untyped code: the shape of what it built is checked here (not what its adapter does once started).
       const bad = badBuiltChannel(built);
@@ -4910,6 +5135,7 @@ ${a.summary}` }],
       source: cfg,
       bind: (e) => {
         entry = e;
+        if (readsOnState) e.reportsState = true;
         if (early) this.channelState(e, early);
       },
     };
@@ -5001,13 +5227,18 @@ ${a.summary}` }],
   private channelState(entry: RunningChannel, st: ChannelState): void {
     if (entry.ac.signal.aborted || entry.state === 'stopped') return;
     entry.reported = true;
+    entry.reportsState = true;
     const was = entry.state;
     if (st.connected) {
+      entry.connected = true;
+      delete entry.disconnectedSince;
       entry.state = 'running';
       delete entry.error;
       if (was === 'failed') this.log('info', `channel ${entry.adapter.id} (${entry.account}) connected`);
       this.checkGrant(entry);
     } else {
+      if (entry.connected || entry.disconnectedSince === undefined) entry.disconnectedSince = Date.now();
+      entry.connected = false;
       entry.state = 'failed';
       entry.error = `${st.error ?? 'not connected'}; retrying`;
       if (was !== 'failed') this.log('warn', `channel ${entry.adapter.id} (${entry.account}): ${entry.error}`);
@@ -5172,8 +5403,24 @@ ${a.summary}` }],
 
   private startChannel(ch: { adapter: ChannelAdapter; account: string; owner: ChannelOwner; defaultEvidence: DefaultEvidence; tier?: Tier; config?: unknown; close?: () => Promise<void> }): RunningChannel {
     const ac = new AbortController();
+    const now = Date.now();
     // Built before start(): an adapter may emit synchronously, before its first await.
-    const entry: RunningChannel = { adapter: ch.adapter, account: ch.account, ...(ch.tier ? { tier: ch.tier } : {}), ac, running: Promise.resolve(), state: 'running', owner: ch.owner, defaultEvidence: ch.defaultEvidence, rejected: 0, evidenceCapped: 0, ...(ch.close ? { close: ch.close } : {}) };
+    const entry: RunningChannel = {
+      adapter: ch.adapter,
+      account: ch.account,
+      ...(ch.tier ? { tier: ch.tier } : {}),
+      ac,
+      running: Promise.resolve(),
+      state: 'running',
+      startedAt: now,
+      connected: false,
+      disconnectedSince: now,
+      owner: ch.owner,
+      defaultEvidence: ch.defaultEvidence,
+      rejected: 0,
+      evidenceCapped: 0,
+      ...(ch.close ? { close: ch.close } : {}),
+    };
     // Test hooks on: `test.fault drop-response` applies to this adapter's sends (no change without an injection).
     this.testHooks?.wrap(ch.adapter);
     entry.running = ch.adapter
@@ -5203,11 +5450,15 @@ ${a.summary}` }],
         () => {
           entry.ended = true;
           entry.state = 'stopped';
+          entry.connected = false;
+          entry.disconnectedSince ??= Date.now();
           delete entry.error;
         },
         (err: Error) => {
           entry.ended = true;
           entry.state = 'failed';
+          entry.connected = false;
+          entry.disconnectedSince ??= Date.now();
           entry.error = err.message;
           this.log('error', `channel ${ch.adapter.id} stopped: ${err.message}`);
         },
@@ -11550,50 +11801,169 @@ ${a.summary}` }],
   private refusingInbound = false;
   private refusingInboundReason: string = GATEWAY_STOPPING;
 
-  async stop(): Promise<void> {
-    if (this.stopped) return;
+  async stop(o?: GatewayStopOptions): Promise<GatewayStopResult> {
+    if (this.stopped) return { clean: true, timedOut: [] };
     this.stopped = true;
-    for (const t of this.parkedTimers.values()) clearTimeout(t);
-    this.parkedTimers.clear();
-    // No firing from here (SC-1): one due now waits for the next start; one running ends before the modules stop.
-    this.schedules.stop();
-    await within(this.schedules.idle(), 3000);
-    if (this.catalogWarmInFlight.size > 0) await within(Promise.allSettled([...this.catalogWarmInFlight.values()]), 1000);
-    this.host.close();
-    this.hostBlobs.close();
-    // Step 4: then the modules stop, in reverse order (each bounded), while what they use still runs.
-    // The external MCP endpoint is the last registered: it closes first, so no new external write comes in.
-    await this.modules.stop();
-    // Terminals holding sessions leave: the sessions go on headless (their lanes close below).
-    for (const hold of [...this.takeovers.values()]) this.endTakeover(hold, 'daemon stopping');
-    // Lives end first: the voice runs in the harness and the media peer in a channel, both about to go.
-    await within(Promise.all([...this.lives.keys()].map((k) => this.leaveLive(k, 'gateway stopping'))), 5000);
-    // Runs end (interrupted) while their connections can still hear run.ended.
-    await within(this.runs.stop(), 10_000);
-    this.server?.close('gateway stopping');
-    this.console?.close('gateway stopping');
-    this.closeAdmin();
-    if (this.tokenFile) removeTokenFile(this.tokenFile, this.token);
-    if (this.consoleFile && this.console) removeTokenFile(this.consoleFile, this.console.url);
-    this.watches.stop();
-    this.waits.stop();
-    this.listen.stop();
-    // A live channel apply in progress finishes (it sees `stopped` and launches nothing more)
-    // before the channels are aborted, so none starts after the snapshot below.
-    await within(this.applying, 5000);
-    // Inbound is refused from here; channels stay connected until the last sends (rejection
-    // notices, finals) are out: a bridge's start() closes its peer as soon as it is aborted.
-    this.refusingInboundReason = GATEWAY_STOPPING;
-    this.refusingInbound = true;
-    // An inbound waiting for a backend deliver (`settling`) stops waiting, and is not taken.
-    for (const d of this.delivering) d.release?.();
+    const handover = o?.handover === true;
+    const timedOut: string[] = [];
+    const track = async (p: Promise<unknown> | undefined, ms: number, label: string): Promise<boolean> => {
+      if (!p) return true;
+      const settled = await withinTracked(p, ms);
+      if (!settled) timedOut.push(label);
+      return settled;
+    };
+    const runSafe = (label: string, fn: () => void): void => {
+      try {
+        fn();
+      } catch (err) {
+        this.log('warn', `${label} failed during stop: ${(err as Error)?.message ?? String(err)}`);
+      }
+    };
+    const closeChannelsConcurrently = async (): Promise<number> => {
+      for (const ch of this.channels) ch.ac.abort();
+      await Promise.all(
+        this.channels.map((c) => track(c.running, 3000, `channel.run:${c.adapter.id}:${c.account}`)),
+      );
+      await Promise.allSettled(
+        this.channels.map((c) =>
+          c.close
+            ? track(
+                Promise.resolve()
+                  .then(() => c.close!())
+                  .catch((err: unknown) =>
+                    this.log('warn', `channel ${c.adapter.id} (${c.account}) close failed: ${(err as Error)?.message ?? String(err)}`),
+                  ),
+                3000,
+                `channel.close:${c.adapter.id}:${c.account}`,
+              )
+            : Promise.resolve(true),
+        ),
+      );
+      return Date.now();
+    };
+    const closeConsole = async (reason: string, opts?: { handover?: boolean }): Promise<void> => {
+      if (!this.console) return;
+      const p = Promise.resolve()
+        .then(() => this.console!.close(reason, opts))
+        .catch((err: unknown) => this.log('warn', `console close failed: ${(err as Error)?.message ?? String(err)}`));
+      await track(p, 2000, 'console.close');
+    };
+
+    const stopReason = handover ? 'host handover' : 'gateway stopping';
+
+    try {
+      for (const t of this.parkedTimers.values()) clearTimeout(t);
+      this.parkedTimers.clear();
+      // No firing from here (SC-1): one due now waits for the next start; one running ends before modules/stores stop.
+      this.schedules.stop();
+      await track(this.schedules.idle(), 3000, 'schedules.idle');
+      if (this.catalogWarmInFlight.size > 0) await within(Promise.allSettled([...this.catalogWarmInFlight.values()]), 1000);
+
+      if (handover) {
+        // Phase A (Quiesce & Drain — listeners still open; TS-2, TS-4):
+        // Wait for any in-flight live channel apply before refusing inbound and draining lanes/outbox.
+        await track(this.applying, 5000, 'channels.applying');
+        this.refusingInboundReason = GATEWAY_STOPPING;
+        this.refusingInbound = true;
+        for (const d of this.delivering) d.release?.();
+        for (const hold of [...this.takeovers.values()]) this.endTakeover(hold, stopReason);
+        await track(Promise.all([...this.lives.keys()].map((k) => this.leaveLive(k, stopReason))), 5000, 'lives.leave');
+        // Run task runs teardown and module Phase A handover (e.g. stopping `executors.local`) in parallel
+        // while LocalServer and ConsoleServer remain open so callers receive `run.ended`.
+        const [, prep] = await Promise.all([
+          track(this.runs.stop(), 10_000, 'runs.stop'),
+          this.modules.prepareHandover(),
+        ]);
+        for (const id of prep.timedOut) timedOut.push(`module.prepareHandover:${id}`);
+        await this.drainLanesAndHarnesses(stopReason, track);
+        await track(Promise.all(this.compositors.map((c) => c.stop())), 5000, 'compositors.stop');
+        await track(this.feedDeliverer.stop(), 1500, 'feedDeliverer.stop');
+        await this.outbox.drain(o?.outboxDrainMs ?? 2000).catch((err: unknown) =>
+          this.log('warn', `outbox.drain failed during handover stop: ${(err as Error)?.message ?? String(err)}`),
+        );
+
+        // Phase B (Cutover Boundary — channels, modules, listeners, SQLite checkpoint/close, host.lock release):
+        const channelsClosedAt = await closeChannelsConcurrently();
+
+        const modStop = await this.modules.stop({ handover: true });
+        for (const id of modStop.timedOut) timedOut.push(`module.stop:${id}`);
+
+        runSafe('host.close', () => this.host.close());
+        runSafe('hostBlobs.close', () => this.hostBlobs.close());
+        runSafe('server.close', () => this.server?.close(stopReason));
+        await closeConsole(stopReason, { handover: true });
+        runSafe('closeAdmin', () => this.closeAdmin());
+        if (this.tokenFile) runSafe('removeTokenFile', () => removeTokenFile(this.tokenFile!, this.token));
+        if (this.consoleFile && this.console) runSafe('removeConsoleTokenFile', () => removeTokenFile(this.consoleFile!, this.console!.url));
+        runSafe('watches.stop', () => this.watches.stop());
+        runSafe('waits.stop', () => this.waits.stop());
+        runSafe('listen.stop', () => this.listen.stop());
+        await track(this.watches.idle(), 3000, 'watches.idle');
+        await track(this.listen.idle(), 3000, 'listen.idle');
+        await track(
+          this.mcp ? Promise.resolve().then(() => this.mcp!.close()).catch(() => undefined) : undefined,
+          2000,
+          'mcp.close',
+        );
+        return { clean: timedOut.length === 0, timedOut, channelsClosedAt };
+      }
+
+      // Standard non-handover stop: preserve existing shutdown order while also tracking timeouts,
+      // closing channels concurrently, checkpointing WAL, and releasing host.lock at the end.
+      runSafe('host.close', () => this.host.close());
+      runSafe('hostBlobs.close', () => this.hostBlobs.close());
+      const modStop = await this.modules.stop();
+      for (const id of modStop.timedOut) timedOut.push(`module.stop:${id}`);
+      for (const hold of [...this.takeovers.values()]) this.endTakeover(hold, 'daemon stopping');
+      await track(Promise.all([...this.lives.keys()].map((k) => this.leaveLive(k, stopReason))), 5000, 'lives.leave');
+      await track(this.runs.stop(), 10_000, 'runs.stop');
+      runSafe('server.close', () => this.server?.close(stopReason));
+      await closeConsole(stopReason);
+      runSafe('closeAdmin', () => this.closeAdmin());
+      if (this.tokenFile) runSafe('removeTokenFile', () => removeTokenFile(this.tokenFile!, this.token));
+      if (this.consoleFile && this.console) runSafe('removeConsoleTokenFile', () => removeTokenFile(this.consoleFile!, this.console!.url));
+      runSafe('watches.stop', () => this.watches.stop());
+      runSafe('waits.stop', () => this.waits.stop());
+      runSafe('listen.stop', () => this.listen.stop());
+      await track(this.applying, 5000, 'channels.applying');
+      this.refusingInboundReason = GATEWAY_STOPPING;
+      this.refusingInbound = true;
+      for (const d of this.delivering) d.release?.();
+      await this.drainLanesAndHarnesses(stopReason, track);
+      await track(Promise.all(this.compositors.map((c) => c.stop())), 5000, 'compositors.stop');
+      await track(this.feedDeliverer.stop(), 3000, 'feedDeliverer.stop');
+      await this.outbox.drain(o?.outboxDrainMs ?? 5000).catch((err: unknown) =>
+        this.log('warn', `outbox.drain failed during stop: ${(err as Error)?.message ?? String(err)}`),
+      );
+      const channelsClosedAt = await closeChannelsConcurrently();
+      await track(this.watches.idle(), 3000, 'watches.idle');
+      await track(this.listen.idle(), 3000, 'listen.idle');
+      await track(
+        this.mcp ? Promise.resolve().then(() => this.mcp!.close()).catch(() => undefined) : undefined,
+        2000,
+        'mcp.close',
+      );
+      await within(new Promise(() => {}), 50);
+      return { clean: timedOut.length === 0, timedOut, channelsClosedAt };
+    } finally {
+      this.closeStoresAndCheckpoint();
+      await this.hostLock?.release().catch((err: unknown) =>
+        this.log('warn', `host.lock release failed: ${(err as Error)?.message ?? String(err)}`),
+      );
+    }
+  }
+
+  private async drainLanesAndHarnesses(
+    reason: string,
+    track: (p: Promise<unknown> | undefined, ms: number, label: string) => Promise<boolean>,
+  ): Promise<void> {
     // A launched session's own app-server (stdio) ends with it: its lane is closed, not detached.
     const own = new Set([...this.launched].filter(([, x]) => x.owns()).map(([k]) => k));
     const detaches = (a: HarnessAdapter | undefined) => typeof a?.detach === 'function';
     const detaching = (l: Lane) => !own.has(l.sessionKey) && detaches(this.moduleAgents.get(l.harnessId)?.adapter ?? this.o.harness ?? this.instances.get(l.harnessId));
     const detached = [...this.lanes.values()].filter(detaching);
     const closed = [...this.lanes.values()].filter((l) => !detaching(l));
-    for (const l of detached) l.detach('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:') });
+    for (const l of detached) l.detach(reason, { preserveQueue: !l.sessionKey.startsWith('run:') });
     // Every built instance (every module instance from start), each adapter once: two module instances may share one (under two descriptors' declarations too).
     const adapters = [
       ...new Map(
@@ -11601,43 +11971,82 @@ ${a.summary}` }],
       ).values(),
     ];
     // Bounded by a timer that holds the event loop: harness close() may wait on unref'd timers only.
-    await within(
+    await track(
       Promise.all([
         ...adapters.map((a) => this.harnessCall(a, 'detach')),
-        ...closed.map((l) => l.close('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:'), withdrawReason: HOST_RESTARTED }).catch(() => undefined)),
+        ...closed.map((l) => l.close(reason, { preserveQueue: !l.sessionKey.startsWith('run:'), withdrawReason: HOST_RESTARTED }).catch(() => undefined)),
       ]),
       8000,
+      'lanes.close',
     );
     // Let the last events (interrupted turn, consumed inputs) reach the log before it closes.
-    await within(Promise.all(closed.map((l) => l.whenIdle())), 3000);
+    await track(Promise.all(closed.map((l) => l.whenIdle())), 3000, 'lanes.idle');
     // Then the processes of launched sessions, and of adapters that do not detach, end.
-    await within(
+    await track(
       Promise.all([...[...this.launched.values()].map((x) => x.dispose()), ...adapters.filter((a) => !detaches(a)).map((a) => this.harnessCall(a, 'dispose'))]),
       3000,
+      'harnesses.dispose',
     );
-    await within(Promise.all(this.compositors.map((c) => c.stop())), 5000);
-    // Close any feed receipts for requests cancelled as lanes shut down, while channels and DB are open.
-    await within(this.feedDeliverer.stop(), 3000);
-    // Sends still running settle while their channel and the records are open; no more retries.
-    await this.outbox.drain(5000);
-    for (const ch of this.channels) ch.ac.abort();
-    await within(Promise.all(this.channels.map((c) => c.running)), 3000);
-    for (const ch of this.channels) await within(ch.close?.().catch(() => undefined), 3000);
-    await within(this.watches.idle(), 3000);
-    await within(this.listen.idle(), 3000);
-    await within(this.mcp?.close(), 2000);
-    await within(new Promise(() => {}), 50);
-    this.watches.registry.close();
-    this.listen.close();
-    this.sessionTokens.close();
-    this.waits.close();
-    this.hostQueue.close();
+  }
+
+  private closeStoresAndCheckpoint(): void {
+    if (this.storesClosed) return;
+    this.storesClosed = true;
+    const closeSafe = (name: string, fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        this.log('warn', `${name} close failed: ${(err as Error)?.message ?? String(err)}`);
+      }
+    };
+    closeSafe('watches.registry', () => this.watches.registry.close());
+    closeSafe('listen', () => this.listen.close());
+    closeSafe('sessionTokens', () => this.sessionTokens.close());
+    closeSafe('waits', () => this.waits.close());
+    closeSafe('hostQueue', () => this.hostQueue.close());
     // Anything still sending keeps its in-flight mark; the next start settles it as unknown.
-    this.outbox.close();
-    this.records.close();
-    this.router.close();
-    this.topics.close();
-    this.hub.log.close?.();
+    closeSafe('outbox', () => this.outbox.close());
+    closeSafe('records', () => this.records.close());
+    closeSafe('router', () => this.router.close());
+    closeSafe('topics', () => this.topics.close());
+    const log = this.hub.log;
+    if (log instanceof SqliteSessionLog) {
+      closeSafe('wal_checkpoint(PASSIVE)', () => log.checkpoint('PASSIVE'));
+    }
+    closeSafe('hub.log', () => log.close?.());
+  }
+}
+
+function backupStandaloneSqlite(srcPath: string, destPath: string): void {
+  const target = resolvePath(destPath);
+  const parentDir = dirname(target);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(parentDir, 0o700);
+  } catch {
+    // ignore chmod failure on non-owned parent
+  }
+  const tmpTarget = join(parentDir, `.aio-backup-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.tmp`);
+  const escaped = tmpTarget.replaceAll("'", "''");
+  const db = new DatabaseSync(srcPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec(`VACUUM INTO '${escaped}';`);
+    chmodSync(tmpTarget, 0o600);
+    renameSync(tmpTarget, target);
+  } catch (err) {
+    try {
+      rmSync(tmpTarget, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
   }
 }
 

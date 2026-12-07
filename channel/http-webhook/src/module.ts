@@ -250,6 +250,7 @@ export const httpWebhookChannelModule: ChannelModule<HttpWebhookChannelEntry, Ht
       {
         account: entry.account,
         stateDir: init.stateDir,
+        onState: init.onState,
       },
     );
     return { adapter, close: () => adapter.close() };

@@ -48,6 +48,9 @@ export function keepAlive(res: { socket?: { setKeepAlive(enable: boolean, delayM
   res.socket?.setKeepAlive(true, 15_000);
 }
 
+/** 3-step fast reconnect schedule (ms, ±20% jitter) on WS `1012` / `host_handover` before standard backoff (TS-4). */
+export const HANDOVER_RECONNECT_SCHEDULE_MS = [200, 400, 700] as const;
+
 export interface DialerOptions {
   url: string;
   /** The machine token, or how to read it (at every dial). */
@@ -57,7 +60,7 @@ export interface DialerOptions {
   /** Called when the host revokes this machine (HTTP 403 or close 4403). */
   onRevoked?: () => void;
   /** Tests: shorter timers. */
-  timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number }>;
+  timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number; handoverScheduleMs: readonly number[] }>;
 }
 
 export type ExecRpcAnswer = { ok: true; value?: unknown } | { ok: false; error: ExecRpcError };
@@ -75,12 +78,14 @@ export class Dialer {
   private ws: WebSocket | undefined;
   private retry: NodeJS.Timeout | undefined;
   private failures = 0;
+  private handoverRetryStep: number | undefined;
+  private sawHandoverBye = false;
   private refusedLogged = false;
   private connectedAt = 0;
   /** What was last said about the connection: connected, or the last reason it failed. */
   private said: string | undefined;
   private readonly inFlight = new Map<string, PendingRpc>();
-  private readonly t: Required<NonNullable<DialerOptions['timers']>>;
+  private readonly t: Required<Omit<NonNullable<DialerOptions['timers']>, 'handoverScheduleMs'>> & { handoverScheduleMs: readonly number[] };
 
   constructor(private readonly o: DialerOptions) {
     this.t = {
@@ -91,6 +96,7 @@ export class Dialer {
       silenceMs: EXEC_LIMITS.silenceMs,
       pingMs: EXEC_LIMITS.pingMs,
       appPingMs: EXEC_LIMITS.appPingMs,
+      handoverScheduleMs: HANDOVER_RECONNECT_SCHEDULE_MS,
       ...o.timers,
     };
   }
@@ -213,6 +219,7 @@ export class Dialer {
 
   private dial(): void {
     this.state = 'auth';
+    this.sawHandoverBye = false;
     let token: string;
     try {
       token = typeof this.o.token === 'function' ? this.o.token() : this.o.token;
@@ -305,13 +312,29 @@ export class Dialer {
       if (refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked) this.o.onRevoked?.();
       const tokenRefused = refused === EXEC_UPGRADE_STATUS.tokenRefused || refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked;
       if (tokenRefused) {
+        this.handoverRetryStep = undefined;
         if (!this.refusedLogged) this.o.log('error', 'the host refused this machine\'s token: join again with a new invite link (`aio exec join <link>`)');
         this.refusedLogged = true;
         return this.schedule(this.t.refusedMs);
       }
       this.refusedLogged = false;
-      if (this.connectedAt && Date.now() - this.connectedAt >= this.t.stableMs) this.failures = 0;
-      this.connectedAt = 0;
+      const handoverClose = code === EXEC_CLOSE.handover || this.sawHandoverBye;
+      this.sawHandoverBye = false;
+      if (handoverClose) {
+        this.failures = 0;
+        this.handoverRetryStep = 0;
+        this.connectedAt = 0;
+      } else {
+        if (this.connectedAt && Date.now() - this.connectedAt >= this.t.stableMs) this.failures = 0;
+        this.connectedAt = 0;
+      }
+      if (this.handoverRetryStep !== undefined && this.handoverRetryStep < this.t.handoverScheduleMs.length) {
+        const fastBase = this.t.handoverScheduleMs[this.handoverRetryStep]!;
+        this.handoverRetryStep += 1;
+        this.schedule(fastBase * (0.8 + Math.random() * 0.4));
+        return;
+      }
+      this.handoverRetryStep = undefined;
       const base = Math.min(this.t.backoffMaxMs, this.t.backoffMinMs * 2 ** this.failures);
       this.failures += 1;
       this.schedule(base * (0.8 + Math.random() * 0.4));
@@ -337,6 +360,7 @@ export class Dialer {
         if (this.state !== 'sync' || !check(ExecResume, f)) return void ws.close(EXEC_CLOSE.protocol, 'bad resume');
         await rt.resume(f);
         this.state = 'live';
+        this.handoverRetryStep = undefined;
         this.say('info', `connected to ${this.o.url}`);
         return;
       case 'cmd': {
@@ -375,7 +399,10 @@ export class Dialer {
         if (check(ExecPing, f)) port.send({ t: 'pong', ts: f.ts });
         return;
       case 'bye':
-        if (check(ExecBye, f)) this.o.log('info', `the host ends the link: ${f.reason}`);
+        if (check(ExecBye, f)) {
+          if (f.reason === 'host_handover') this.sawHandoverBye = true;
+          this.o.log('info', `the host ends the link: ${f.reason}`);
+        }
         return;
       default:
         // Unknown frames (and `pong`) are ignored, so the host can be newer.

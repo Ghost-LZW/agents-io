@@ -19,6 +19,7 @@ import {
   type Decision,
   type HostHelloResult,
   type HostRequestFrame,
+  type HostSlotsStatus,
   type InboundReadResult,
   type InboundEnvelope,
   type InputRecord,
@@ -27,6 +28,7 @@ import {
   type OutboundScopeRoute,
   type RenderedMessage,
   type ReplyRoute,
+  type SlotsChanged,
   type TurnContext,
 } from '@agents-io/protocol';
 import { RouterError, type CalloutAnswer, type FrontAnswer, type FrontRequest, type HostQueue, type PushSubscription, type Router } from '@agents-io/session';
@@ -149,6 +151,12 @@ export interface HostServiceDeps {
    * `tenants` is advertised while `enabled()` says so (a host with a `tenants` section).
    */
   tenants?: TenantFrames;
+  /**
+   * Two-slot keeper status (TS-10): provided only when this daemon runs under `aio host keep`.
+   * Presence advertises feature `host.slots`, serves `host.slots.status`, and enables host-role
+   * `optIn: ['slots']` (`slots.changed`).
+   */
+  slotsStatus?: () => HostSlotsStatus | undefined;
 }
 
 /** What a supervisor of tenants answers on the host's own socket (`HostServiceDeps.tenants`). */
@@ -159,6 +167,9 @@ export interface TenantFrames {
 
 /** The feature `tenant.*` frames come with (docs/design/tenants §9). */
 export const TENANTS_FEATURE = 'tenants';
+
+/** The feature two-slot keeper status frames come with (TS-10, advertised only under a keeper). */
+export const SLOTS_FEATURE = 'host.slots';
 
 /** Origin of what a host connection sends (client frames, run inputs). */
 export function hostOrigin(name: string): Origin {
@@ -171,7 +182,7 @@ export const isHostOrigin = (o: Origin) => o.kind === 'system' && o.adapter === 
 const TAKEOVER_FLAP_MS = 60_000;
 
 export class HostService implements HostFrames {
-  private host: { peer: Peer; name: string; consumer?: string; hooks: Set<CalloutHook>; push?: PushSubscription; attention?: true } | undefined;
+  private host: { peer: Peer; name: string; consumer?: string; hooks: Set<CalloutHook>; push?: PushSubscription; attention?: true; slots?: true } | undefined;
   private scopeCache: { raw: string; scope: StoredScope } | undefined;
   /** When the last host takeover happened (repeated ones within TAKEOVER_FLAP_MS are logged as errors). */
   private lastTakeover: number | undefined;
@@ -434,8 +445,12 @@ export class HostService implements HostFrames {
       case 'tenant.stop':
       case 'tenant.remove':
         return this.d.tenants ? this.d.tenants.handle(f) : fail('unsupported', 'this daemon serves no tenants (a tenant\'s own kernel, or not `aio serve`)');
-      case 'host.slots.status':
-        return fail('unsupported', 'this daemon is not running under a two-slot keeper');
+      case 'host.slots.status': {
+        if (!this.d.slotsStatus) return fail('unsupported', 'this daemon is not running under a two-slot keeper');
+        const status = this.d.slotsStatus();
+        if (!status) return fail('unsupported', 'two-slot keeper status is not available yet');
+        return ok(status);
+      }
       case 'overview.read': {
         if (this.d.overview) return this.d.overview();
         const scopes = this.d.router.listAgentScopes();
@@ -685,7 +700,9 @@ export class HostService implements HostFrames {
       if (stray) return stray;
     }
     const hooks = calloutHooks(f.callouts);
-    const optIn = new Set(OPT_INS.filter((x) => Array.isArray(f.optIn) && f.optIn.includes(x)));
+    const optIn = new Set(
+      OPT_INS.filter((x) => Array.isArray(f.optIn) && f.optIn.includes(x) && (x !== 'slots' || this.d.slotsStatus !== undefined)),
+    );
     // `outbound.content` adds to `outbound` (`outbound.scoped` has the content anyway): alone it names nothing.
     if (hooks.has('outbound.content') && !hooks.has('outbound') && !hooks.has('outbound.scoped')) hooks.delete('outbound.content');
     const role = f.consumer !== undefined || hooks.size > 0;
@@ -711,7 +728,14 @@ export class HostService implements HostFrames {
     }
     peer.auth = { name, origin: () => hostOrigin(name) };
     if (role) {
-      this.host = { peer, name, hooks, ...(f.consumer !== undefined ? { consumer: f.consumer } : {}), ...(optIn.has('attention') ? { attention: true as const } : {}) };
+      this.host = {
+        peer,
+        name,
+        hooks,
+        ...(f.consumer !== undefined ? { consumer: f.consumer } : {}),
+        ...(optIn.has('attention') ? { attention: true as const } : {}),
+        ...(optIn.has('slots') ? { slots: true as const } : {}),
+      };
       this.d.records.setFlag(OUTBOUND_FLAG, hooks.has('outbound') ? name : undefined);
       this.d.records.setFlag(CONTENT_FLAG, hooks.has('outbound') && hooks.has('outbound.content') ? name : undefined);
       this.d.records.setFlag(EXTERNAL_FLAG, hooks.has('external') ? name : undefined);
@@ -747,6 +771,16 @@ export class HostService implements HostFrames {
     const h = this.host;
     if (!h?.attention || h.peer.signal.aborted) return;
     h.peer.send({ v: PROTOCOL_VERSION, type: 'attention.changed', sessionKey, attention } satisfies AttentionChanged);
+  }
+
+  /**
+   * Two-slot keeper status changed (TS-10): a `slots.changed` frame to the host-role connection
+   * when its hello asked `optIn: ["slots"]`. No answer; nothing kept while no host listens.
+   */
+  slotsChanged(status: HostSlotsStatus): void {
+    const h = this.host;
+    if (!h?.slots || h.peer.signal.aborted) return;
+    h.peer.send({ v: PROTOCOL_VERSION, type: 'slots.changed', status } satisfies SlotsChanged);
   }
 
   /** Push-consume: one `inbound` at a time; the cursor moves when the host answers `{ accepted: true }`. */
@@ -925,6 +959,7 @@ export class HostService implements HostFrames {
       ...FEATURES.filter((x) => (x !== 'resolve.onBehalfOf' || this.d.answerOnBehalf) && (x !== 'test.hooks' || this.d.testHooks?.() === true) && (x !== 'blobs' || this.d.blobs !== undefined)),
       ...(backends ? [BACKENDS_FEATURE, BACKEND_ACCESS_FEATURE] : []),
       ...(this.d.tenants?.enabled() ? [TENANTS_FEATURE] : []),
+      ...(this.d.slotsStatus ? [SLOTS_FEATURE] : []),
       ...(this.d.moduleFeatures?.() ?? []),
     ];
   }
@@ -1122,7 +1157,7 @@ const CONTENT_FLAG = 'host.outbound.content';
 const ITEM_TOOL_FLAG = 'host.item.tool';
 
 /** `host.hello.optIn` names a host may ask for. */
-const OPT_INS = ['item.tool', 'attention'] as const;
+const OPT_INS = ['item.tool', 'attention', 'slots'] as const;
 
 /** The stored scope of an `outbound.scoped` host. */
 export interface StoredScope {

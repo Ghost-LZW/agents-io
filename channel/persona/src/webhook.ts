@@ -244,7 +244,7 @@ export class WebhookStore {
     }
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS webhook_events (
@@ -788,21 +788,43 @@ export class PersonaWebhookReceiver {
     }
   }
 
-  private listen(host: string, port: number): Promise<void> {
-    return new Promise((resolve, reject) => {
+  private async listen(host: string, port: number): Promise<void> {
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
       const server = createServer((req, res) => {
         void this.handleWebhookRequest(req, res).catch((err) => {
           this.ctx?.log('error', `persona webhook handler error: ${(err as Error).message}`);
           sendJson(res, 500, { ok: false, error: 'internal_error' });
         });
       });
-      server.once('error', reject);
-      server.listen(port, host, () => {
-        server.off('error', reject);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(port, host, () => {
+            server.off('error', reject);
+            resolve();
+          });
+        });
         this.server = server;
-        resolve();
-      });
-    });
+        return;
+      } catch (err) {
+        try {
+          server.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && port > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
   private stopServer(): Promise<void> {
@@ -811,6 +833,7 @@ export class PersonaWebhookReceiver {
     if (!server) return Promise.resolve();
     return new Promise((resolve) => {
       server.close(() => resolve());
+      server.closeAllConnections?.();
     });
   }
 }
