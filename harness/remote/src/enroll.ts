@@ -82,12 +82,25 @@ export interface WaitingJoin {
 export class Enrollment {
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly now: () => number;
+  /** Cached `list()` view: the machines list is read on every placement and poll, and each
+   *  rebuild issues a query (plus an invite query) per machine. Dropped on every enrollment
+   *  write; host-side last-seen/link writes call {@link invalidateList} too. A short TTL also
+   *  revalidates time-based invite expiry without a write. */
+  private listCache: MachineView[] | undefined;
+  private listCacheAt = 0;
+  private static readonly LIST_TTL_MS = 5_000;
 
   constructor(
     private readonly db: KernelDatabase,
     private readonly o: EnrollOptions,
   ) {
     this.now = o.now ?? Date.now;
+  }
+
+  /** Drop the cached machine list after a write that changes machine rows or invites. */
+  invalidateList(): void {
+    this.listCache = undefined;
+    this.listCacheAt = 0;
   }
 
   machineByName(name: string): MachineRow | undefined {
@@ -123,6 +136,7 @@ export class Enrollment {
       )
       .run(sha256(code), TENANT, m.machine_id, name, o.by ?? null, now, expiresAt, o.approved ? 1 : 0, o.approved ? now : null, o.approved ? (o.by ?? null) : null);
     this.o.audit?.(m.machine_id, 'invited', { name, by: o.by ?? null, preapproved: o.approved === true, rejoin });
+    this.invalidateList();
     return { link: execInviteLink(publicUrl, code), machineId: m.machine_id, expiresAt, rejoin };
   }
 
@@ -147,6 +161,7 @@ export class Enrollment {
     this.db
       .prepare('INSERT INTO module_executors_tokens (machine_id, token_hash, dial_token, issued_at) VALUES (?, ?, ?, ?) ON CONFLICT (machine_id) DO UPDATE SET token_hash = excluded.token_hash, dial_token = excluded.dial_token, issued_at = excluded.issued_at')
       .run(m.machine_id, sha256(token), `aiod_${newSecret()}`, now);
+    this.invalidateList();
     return { machineId: m.machine_id, token };
   }
 
@@ -161,6 +176,7 @@ export class Enrollment {
     const now = this.now();
     this.db.prepare("UPDATE module_executors_machines SET state = 'approved', approved_at = ?, approved_by = ?, hostname = ?, revoked_at = NULL WHERE tenant = ? AND machine_id = ?").run(now, by ?? null, hostname, TENANT, m.machine_id);
     this.o.audit?.(m.machine_id, 'approved', { name, by: by ?? null, hostname, local: true });
+    this.invalidateList();
     return { machineId: m.machine_id, hostname };
   }
 
@@ -172,6 +188,7 @@ export class Enrollment {
     this.db.prepare("UPDATE module_executors_machines SET state = 'approved', approved_at = ?, approved_by = ?, hostname = ?, revoked_at = NULL WHERE tenant = ? AND machine_id = ?").run(now, by ?? null, inv.hostname, TENANT, m.machine_id);
     this.o.audit?.(m.machine_id, 'approved', { name, by: by ?? null, hostname: inv.hostname, address: inv.address });
     this.wake(inv.code_hash);
+    this.invalidateList();
     return { machineId: m.machine_id, ...(inv.hostname ? { hostname: inv.hostname } : {}), ...(inv.address ? { address: inv.address } : {}) };
   }
 
@@ -185,6 +202,7 @@ export class Enrollment {
     if (m.state === 'pending') this.db.prepare("UPDATE module_executors_machines SET state = 'invited' WHERE tenant = ? AND machine_id = ?").run(TENANT, m.machine_id);
     this.o.audit?.(m.machine_id, 'rejected', { name, by: by ?? null, hostname: inv.hostname, address: inv.address });
     this.wake(inv.code_hash);
+    this.invalidateList();
     return { machineId: m.machine_id };
   }
 
@@ -201,6 +219,7 @@ export class Enrollment {
     this.db.prepare('DELETE FROM module_executors_tokens WHERE machine_id = ?').run(m.machine_id);
     this.db.prepare('UPDATE module_executors_invites SET expires_at = ? WHERE tenant = ? AND machine_id = ? AND used_at IS NULL AND expires_at > ?').run(now, TENANT, m.machine_id, now);
     this.o.audit?.(m.machine_id, 'revoked', { name, by: by ?? null });
+    this.invalidateList();
     return { machineId: m.machine_id };
   }
 
@@ -214,8 +233,9 @@ export class Enrollment {
 
   /** Every machine, by name, with the join that waits for the owner (any of its open invites), else its newest invite. */
   list(): MachineView[] {
+    if (this.listCache && this.now() - this.listCacheAt < Enrollment.LIST_TTL_MS) return this.listCache;
     const rows = this.db.prepare('SELECT * FROM module_executors_machines WHERE tenant = ? ORDER BY name').all(TENANT) as unknown as MachineRow[];
-    return rows.map((m) => {
+    const out = rows.map((m) => {
       const pending = this.waitingInvite(m.machine_id);
       const inv = pending ?? (this.db.prepare('SELECT * FROM module_executors_invites WHERE tenant = ? AND machine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(TENANT, m.machine_id) as InviteRow | undefined);
       return {
@@ -229,6 +249,9 @@ export class Enrollment {
         ...(m.last_seen !== null ? { lastSeen: m.last_seen } : {}),
       };
     });
+    this.listCache = out;
+    this.listCacheAt = this.now();
+    return out;
   }
 
   /**
@@ -275,6 +298,7 @@ export class Enrollment {
     this.db
       .prepare('UPDATE module_executors_invites SET used_at = ? WHERE tenant = ? AND machine_id = ? AND used_at IS NULL AND join_nonce IS NOT NULL AND approved_at IS NOT NULL AND approved_at <= ?')
       .run(this.now(), TENANT, m.machine_id, t.issued_at);
+    this.invalidateList();
     return { ok: true, machine: m };
   }
 
@@ -303,6 +327,7 @@ export class Enrollment {
           // the card is extra: the join waits all the same (aio executor list shows it)
         }
       }
+      this.invalidateList();
     } else if (inv.join_nonce !== req.joinNonce) {
       return refused('code_used', 'another machine is joining with this invite link');
     }
@@ -320,6 +345,7 @@ export class Enrollment {
     this.db
       .prepare("UPDATE module_executors_machines SET state = 'approved', approved_at = COALESCE(approved_at, ?), approved_by = COALESCE(approved_by, ?), hostname = ?, revoked_at = NULL WHERE tenant = ? AND machine_id = ?")
       .run(now, inv.approved_by, req.hostname, TENANT, inv.machine_id);
+    this.invalidateList();
     return { status: 200, body: { machineId: inv.machine_id, hostId, wsUrl: wsUrlOf(publicUrl), token, dialToken } };
   }
 
