@@ -44,6 +44,22 @@ export function ownerIdentities(owners: string[], evidence?: Evidence[]): Identi
   return out;
 }
 
+/**
+ * Principal ids carrying `OWNER_LABEL` after applying `layers` in order: later layers replace
+ * earlier entries for the same `channel:channelUserId` (matching `IdentityMap`).
+ */
+export function ownerPrincipalsOf(layers: readonly (readonly IdentityEntry[])[]): string[] {
+  const byKey = new Map<string, IdentityEntry>();
+  for (const layer of layers) {
+    for (const e of layer) byKey.set(identityKey(e.channel, e.channelUserId), e);
+  }
+  const out = new Set<string>();
+  for (const e of byKey.values()) {
+    if (e.labels.includes(OWNER_LABEL)) out.add(e.principal);
+  }
+  return [...out];
+}
+
 /** Throws `IdentityError('conflict')` when one channel identity is mapped twice. */
 export function checkIdentities(entries: IdentityEntry[]): void {
   const seen = new Map<string, string>();

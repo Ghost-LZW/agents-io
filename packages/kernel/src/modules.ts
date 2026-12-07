@@ -1240,7 +1240,7 @@ export interface KernelBackend {
   hold(route: ReplyRoute, a: { operationId: string; sessionKey: string; external?: ExternalSender; reason?: string }): KernelSendResult;
   /** The owner's principals and fixed session (`KernelContext.owner`). */
   owner(): { principals: string[]; sessionKey?: string };
-  /** All principals with owner standing (configured `policy.owners` plus local owner principal when labelled `owner`). */
+  /** All principals with owner standing (effective configured/active-host owner identities plus local owner principal when labelled `owner`). */
   allOwners?(): string[];
   ownerRoute(): ReplyRoute | null;
   redispatch(item: InboundItem, o: { by: string; session?: SessionScope; agent?: string; on?: 'dispatch' | 'context' }): Promise<{ ok: true; sessionKey: string; inputId: string } | { ok: false; code: string; message: string }>;
@@ -1360,7 +1360,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (title !== null && typeof title !== 'string') throw new Error(`module ${id}: sessions.rename takes (sessionKey, title: string | null, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.rename takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.rename refused origin (${refused})`);
         }
         const o = isObject(opts) ? opts : {};
@@ -1454,7 +1454,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       adopt: async (args, origin) => {
         if (!isObject(args)) throw new Error(`module ${id}: sessions.adopt takes ({ ref?, machine?, pane?, nativeId? }, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.adopt takes the caller's origin`);
-        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: sessions.adopt refused origin (${refused})`);
         return live().adoptSession(args as SessionAdoptArgs, origin);
       },
@@ -1659,12 +1659,12 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       list: (sessionKey) => live().listSchedules(sessionKey),
       // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
       addAs: async (origin, draft) => {
-        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: schedules.addAs takes a peer's origin (${refused})`);
         return live().addScheduleAs(origin, draft, id);
       },
       removeAs: async (origin, sid) => {
-        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: schedules.removeAs takes a peer's origin (${refused})`);
         return live().removeScheduleAs(origin, sid);
       },
@@ -1711,13 +1711,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       command: async (cmd, origin) => {
         // As lanes.input: a module acts as a peer, or as the owner only when `ownerBy` matches `origin.by` (ID-10).
-        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: lanes.command takes a peer's origin (${refused})`);
         return live().command(cmd, origin);
       },
       input: async (sessionKey, input, mode) => {
         // ID-10: a module stamps peers, or the owner only for a request whose `origin.by` matches its configured `ownerBy`.
-        const refused = moduleOriginRefusal(input?.origin, live().owner().principals, ownerBy);
+        const refused = moduleOriginRefusal(input?.origin, live().owner().principals, ownerBy, live().allOwners?.());
         if (refused) throw new Error(`module ${id}: lanes.input takes a peer's input (${refused})`);
         // Only the kernel marks a harness's native command (CT-2), and the loop guard's label is the lane's.
         const { nativeCommand: _n, loopGuard: _l, ...channelContext } = input.channelContext ?? {};
@@ -1733,7 +1733,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       withdraw: async (sessionKey, inputIds, origin) => {
         // As lanes.input: a module takes back only its own queued inputs (CT-1), as a peer or owner matching `ownerBy` (ID-10).
-        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy) ?? (typeof origin.principal?.id === 'string' ? undefined : 'a peer with a principal');
+        const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.()) ?? (typeof origin.principal?.id === 'string' ? undefined : 'a peer with a principal');
         if (refused) throw new Error(`module ${id}: lanes.withdraw takes a peer's origin (${refused})`);
         const principal = origin.principal!.id;
         if (!Array.isArray(inputIds) || !inputIds.every((x) => typeof x === 'string')) throw new Error(`module ${id}: lanes.withdraw: inputIds must be strings`);

@@ -27,7 +27,7 @@ import {
   type Watch,
   type WatchSource,
 } from '@agents-io/protocol';
-import { IdentityError, IdentityMap, OWNER_LABEL, checkIdentities, ownerIdentities, type IdentityRules } from './identity.js';
+import { IdentityError, IdentityMap, OWNER_LABEL, checkIdentities, ownerIdentities, ownerPrincipalsOf, type IdentityRules } from './identity.js';
 import { conversationRouteKey } from './policy.js';
 import { titleFrom, type TopicCreateOptions, type TopicDraft, type TopicRecord, type TopicRegistry } from './topics.js';
 import { contentText, matchesAgentEvent, matchesProvider, matchesSchedule, matchesWebhook } from './watch.js';
@@ -414,6 +414,15 @@ export class Router {
     // Later maps win for the same channel identity: extra < config < host.
     this.identities = new IdentityMap([this.extraIdentities, this.config?.identities ?? [], host?.identities ?? []], rules);
     this.identitiesExpireAt = host?.expiresAt;
+  }
+
+  /**
+   * Principal ids carrying `OWNER_LABEL` in the active config and host identity maps
+   * (host entries replace config entries for the same channel identity; module extra
+   * identities are excluded so a module never grants owner standing).
+   */
+  ownerPrincipals(): string[] {
+    return ownerPrincipalsOf([this.config?.identities ?? [], this.activeHost()?.identities ?? []]);
   }
 
   private identitiesExpireAt: number | undefined;

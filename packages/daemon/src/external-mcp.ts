@@ -22,6 +22,7 @@ import {
 import { LaneUnavailableError, OWNER_LABEL, passes, project, withholding } from '@agents-io/session';
 import { ExternalMcpServer, ToolError, globMatch, isLoopback, parseScope, type ExternalBackend, type ExternalCaller, type ExternalClient, type ExternalScopes } from '@agents-io/host-mcp';
 import { TokenError, loadOrCreateTokenFile } from '@agents-io/kernel';
+import { configuredOwnerPrincipals } from './peers.js';
 
 /*
  * The external MCP endpoint (docs/design/external-mcp) as a built-in feature module
@@ -149,7 +150,7 @@ const EXTERNAL_PRINCIPAL = /^external:[^\s]{1,128}$/;
 /** The section's value (without `enabled`) as the endpoint's settings; errors name keys, never values. */
 export function resolveExternalMcp(c: Omit<ExternalMcpSection, 'enabled'>, ctx: Pick<ModuleResolveContext, 'substitute' | 'path' | 'valueAt' | 'fail'>): ExternalMcpConfig {
   const fail = (msg: string): never => ctx.fail(msg);
-  const owners = (ctx.valueAt('policy.owners') as string[] | undefined) ?? [];
+  const owners = configuredOwnerPrincipals(ctx);
   const listen = c.listen ?? `127.0.0.1:${DEFAULT_EXTERNAL_MCP_PORT}`;
   const m = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(listen);
   if (!m || Number(m[2]) > 65535) fail(`externalMcp.listen ${JSON.stringify(listen)} is not host:port`);

@@ -215,6 +215,7 @@ import {
   WatchRegistry,
   defaultPolicy,
   OWNER_LABEL,
+  ownerPrincipalsOf,
   parseQuestionActionId,
   questionTextAnswer,
   type AddWatchResult,
@@ -1536,6 +1537,15 @@ export class Gateway {
 
   /** One owner's extra identity map entries (`module:<id>`: a module's, such as the stranger approval's guests), replacing its earlier ones. */
   private setExtraIdentities(owner: string, entries: IdentityEntry[]): void {
+    const owners = new Set(this.ownerPrincipals());
+    for (const e of entries) {
+      if (e.labels.includes(OWNER_LABEL)) {
+        throw new Error(`${owner}: extra identities never carry the ${OWNER_LABEL} label`);
+      }
+      if (owners.has(e.principal)) {
+        throw new Error(`${owner}: extra identities cannot map to owner principal ${e.principal}`);
+      }
+    }
     this.extraIdentities.set(owner, entries);
     this.router.setExtraIdentities([...this.extraIdentities.values()].flat());
   }
@@ -1756,7 +1766,7 @@ export class Gateway {
       },
       owner: () => {
         const p = gw().config.policy;
-        return { principals: p.owners, ...(p.ownerSessionKey !== undefined ? { sessionKey: p.ownerSessionKey } : {}) };
+        return { principals: gw().configuredOwnerPrincipals(), ...(p.ownerSessionKey !== undefined ? { sessionKey: p.ownerSessionKey } : {}) };
       },
       allOwners: () => gw().ownerPrincipals(),
       ownerRoute: () => gw().ownerRoute(),
@@ -8176,11 +8186,20 @@ ${a.summary}` }],
     return this.waits.routesOf(sessionKey).find((r) => routeKey(r) === key);
   }
 
-  /** Principal ids that are owners: the config's owners and the local person when labelled owner. */
+  /** Effective configured and active-host owner principal ids (excluding `local.principal`). */
+  private configuredOwnerPrincipals(): string[] {
+    if (this.o.policy?.admit) {
+      const base = configTable(this.o.config)?.identities ?? [];
+      const host = this.router.hostTable();
+      return ownerPrincipalsOf([base, host?.active ? host.table.identities : []]);
+    }
+    return this.router.ownerPrincipals();
+  }
+
+  /** Principal ids that are owners: effective owner identities (config + active host table) and the local person when labelled owner. */
   private ownerPrincipals(): string[] {
-    const c = this.o.config;
-    const local = c.local.principal;
-    return [...new Set([...c.policy.owners, ...(local.labels.includes(OWNER_LABEL) ? [local.id] : [])])];
+    const local = this.o.config.local.principal;
+    return [...new Set([...this.configuredOwnerPrincipals(), ...(local.labels.includes(OWNER_LABEL) ? [local.id] : [])])];
   }
 
   /**

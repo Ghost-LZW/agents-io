@@ -28,7 +28,7 @@ import {
   LaunchMaterialSection,
   launchMaterialSection,
 } from '@agents-io/protocol';
-import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
+import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownerPrincipalsOf, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
 import { CORE_CHANNEL_IDS, type ChannelRegistry } from './channel-registry.js';
@@ -1459,6 +1459,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const table: BindingTable | undefined = c.bindings ? { version: 'config', bindings: c.bindings, identities: [] } : undefined;
   const backends = resolveBackends(c.backends);
   checkTable({ agents, defaultAgent, owners, identities, table, ownerSessionKey, localSession, backends: Object.keys(backends) });
+  const effectiveOwners = ownerPrincipalsOf([ownerIdentities(owners), identities]);
 
   const config: Config = {
     dataDir,
@@ -1508,7 +1509,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     schedules: c.schedules ?? [],
     timeZone: c.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     local: {
-      principal: { id: c.local?.principal ?? owners[0] ?? 'local:owner', labels: c.local?.labels ?? ['owner'] },
+      principal: { id: c.local?.principal ?? effectiveOwners[0] ?? 'local:owner', labels: c.local?.labels ?? ['owner'] },
       session: localSession,
     },
     console: resolveConsole(c.console, registry, channelRegistry),
