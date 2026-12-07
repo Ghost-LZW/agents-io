@@ -258,6 +258,9 @@ export class LarkBotAdapter implements ChannelAdapter {
       defaultTier: 'card',
       evidence: ['platform_signed'],
       declaresSender: true,
+      // Message sends carry a deterministic 50-char uuid (`uuidFor(account, operationId, part)`)
+      // deduplicated by the platform for 1 hour; advertise 45 min for a 15 min safety margin.
+      outboundDedup: { windowMs: 45 * 60_000 },
       // The thinking bubble shows progress first; the reply card opens at the first tool call (or once
       // the delay passed with something to show) and lists the steps, and carries no Stop control (the bubble has it).
       pacing: { openDelayMs: 5000, previewDelayMs: 2000, holdAnswerUntilOpen: true, openOnProcess: true, interruptButton: false },
@@ -1160,6 +1163,10 @@ export class LarkBotAdapter implements ChannelAdapter {
     let level = prior?.level ?? this.floorOf(route);
     const st = prior?.st ?? preview ?? this.newState(route, p, level);
     const pending = prior ?? { st };
+    if (op.replay) {
+      // Recovery replay: never open a second non-deduplicated thinking bubble.
+      st.cot = undefined;
+    }
     if (!prior) {
       bounded(this.pendingProcs, op.operationId, pending);
       // Without an earlier preview, open the bubble before the card. A preview is already
@@ -1215,13 +1222,33 @@ export class LarkBotAdapter implements ChannelAdapter {
       return {};
     }
     if (op.as) await this.store.set(id, op.as);
-    bounded(this.procs, id, st);
+    let cacheProc = true;
+    if (op.replay && st.card && this.client.cardkit?.v1) {
+      // A uuid-deduplicated replay may return a pre-crash message_id bound to an earlier card_id.
+      // Verify the attached card_id via idConvert before caching, or omit caching so edit/finalize adopts via recover().
+      try {
+        const res = await this.api('cardkit.card.idConvert', () => this.client.cardkit!.v1.card.idConvert({ data: { message_id: id! } }));
+        const boundCardId = res.data?.card_id;
+        if (boundCardId && boundCardId !== st.card.cardId) {
+          st.card = CardKitCard.adopt(this.client.cardkit.v1, boundCardId, { timeoutMs: this.cfg.processRequestTimeoutMs, sleep: this.sleep });
+          st.level = 'update';
+        } else if (!boundCardId) {
+          cacheProc = false;
+        }
+      } catch {
+        cacheProc = false;
+      }
+    } else if (op.replay && level === 'patch') {
+      // Do not assume patch-level if the pre-crash message was a CardKit card; let edit/finalize adopt via recover().
+      cacheProc = false;
+    }
+    if (cacheProc) bounded(this.procs, id, st);
     this.previews.delete(previewKey);
     // Sent already done (no edit or finalize will follow): the bubble settles now, and an answer too long for the card goes on in more messages.
     const first = (st.card && st.card === pending.card && pending.shown) || this.model(msg, p, st);
     if (first.done) {
       this.feedCot(st, p, true);
-      await this.sendOverflow(route, id, first);
+      await this.sendOverflow(route, id, first, `${op.operationId}:overflow`);
     }
     // A reused card shows what it was created with, so the first edit sends the differences from that.
     this.initSent(st, first);
@@ -1281,11 +1308,11 @@ export class LarkBotAdapter implements ChannelAdapter {
   }
 
   /** The answer did not fit the card: the rest follows as plain cards, each within the message limit. */
-  private async sendOverflow(route: ReplyRoute, id: string, m: ProcessModel): Promise<void> {
+  private async sendOverflow(route: ReplyRoute, id: string, m: ProcessModel, dedupKey = `${id}:more`): Promise<void> {
     if (!m.overflow.length) return;
     const pages = m.overflow.flatMap((page) => splitMarkdown(page, this.cfg.maxCardBytes - 2000));
     for (const [i, page] of pages.entries()) {
-      await this.sendOne(route, cardMessage({ schema: '2.0', config: { width_mode: 'fill' }, body: { elements: [{ tag: 'markdown', content: page }] } }), uuidFor(this.account, `${id}:more`, i));
+      await this.sendOne(route, cardMessage({ schema: '2.0', config: { width_mode: 'fill' }, body: { elements: [{ tag: 'markdown', content: page }] } }), uuidFor(this.account, dedupKey, i));
     }
   }
 

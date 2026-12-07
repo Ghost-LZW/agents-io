@@ -470,6 +470,9 @@
                   "type": "string"
                 }
               }
+            },
+            "replay": {
+              "type": "boolean"
             }
           }
         }
@@ -922,6 +925,9 @@
                   "type": "string"
                 }
               }
+            },
+            "replay": {
+              "type": "boolean"
             },
             "sequence": {
               "type": "number"

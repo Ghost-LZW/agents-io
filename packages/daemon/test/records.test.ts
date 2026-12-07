@@ -287,4 +287,63 @@ describe('daemon records in an atomic settlement', () => {
     expect(db.prepare(OLD_SELECT).all()).toEqual([{ backend: 'alpha', hash: rw, created_at: 112 }]);
     expect(Number(db.prepare(OLD_DELETE).run('alpha').changes)).toBe(1);
   });
+
+  it('daemon_outbox_inflight persists additive recovery fields across SQLite reopens and loads legacy rows cleanly #DL-1 #DL-2 #RS-1', () => {
+    const path = join(tmp('aio-rec-fly-'), 'log.db');
+    const db1 = new DatabaseSync(path);
+    cleanups.push(() => { if (db1.isOpen) db1.close(); });
+    const rec1 = new DaemonRecords({ db: db1 });
+    // Legacy row lacking recovery fields
+    rec1.begin({
+      operationId: 'op-legacy',
+      sessionKey: 's:1',
+      route,
+      attempts: 1,
+      startedAt: 1000,
+    });
+    // New row with full additive recovery metadata
+    rec1.begin({
+      operationId: 'op-rich',
+      sessionKey: 's:2',
+      turnId: 't-9',
+      route,
+      kind: 'notice',
+      msg: { text: 'hello world' },
+      as: 'session:s:2',
+      cause: { hop: 2, chain: 'chain-1' },
+      preview: 'hello world',
+      edit: { providerMessageId: 'pm-7', kind: 'finalize' },
+      suppressUncertainNotice: true,
+      attempts: 1,
+      startedAt: 2000,
+    });
+    db1.close();
+
+    const db2 = new DatabaseSync(path);
+    cleanups.push(() => { if (db2.isOpen) db2.close(); });
+    const rec2 = new DaemonRecords({ db: db2 });
+    expect(rec2.inFlight('op-legacy')).toEqual({
+      operationId: 'op-legacy',
+      sessionKey: 's:1',
+      route,
+      attempts: 1,
+      startedAt: 1000,
+    });
+    expect(rec2.inFlight('op-rich')).toEqual({
+      operationId: 'op-rich',
+      sessionKey: 's:2',
+      turnId: 't-9',
+      route,
+      kind: 'notice',
+      msg: { text: 'hello world' },
+      as: 'session:s:2',
+      cause: { hop: 2, chain: 'chain-1' },
+      preview: 'hello world',
+      edit: { providerMessageId: 'pm-7', kind: 'finalize' },
+      suppressUncertainNotice: true,
+      attempts: 1,
+      startedAt: 2000,
+    });
+    expect(rec2.allInFlight().map((x) => x.operationId)).toEqual(['op-legacy', 'op-rich']);
+  });
 });

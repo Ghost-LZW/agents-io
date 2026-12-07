@@ -202,6 +202,16 @@ function ruleMatchesCategory(when: readonly FeedRouteCategory[], category: FeedD
   return false;
 }
 
+function isCriticalRecoveryNotice(notice: WaitNotice): boolean {
+  if (notice.eventId.startsWith('delivery_uncertain:') || notice.eventId.startsWith('turn_cut:')) return true;
+  return notice.block.event === 'notice' && (notice.block.code === 'delivery_uncertain' || notice.block.code === 'turn_cut');
+}
+
+function isDeliveryUncertainNotice(notice: WaitNotice): boolean {
+  if (notice.eventId.startsWith('delivery_uncertain:')) return true;
+  return notice.block.event === 'notice' && notice.block.code === 'delivery_uncertain';
+}
+
 function sameConversation(a: ReplyRoute, channel: string, account: string, convId: string, canonicalConvId?: string | null, threadId?: string | null): boolean {
   if (a.channel !== channel || a.account !== account) return false;
   const convMatch = a.conversationId === convId || (canonicalConvId ? a.conversationId === canonicalConvId : false);
@@ -429,6 +439,7 @@ export class FeedDeliverer {
     }
     this.reconcileSending();
     this.drainStartupBuffer();
+    this.backfillCriticalNotices();
     this.trackOp(this.reconcileOpenRequests());
   }
 
@@ -617,9 +628,11 @@ export class FeedDeliverer {
     const turnRoutes = this.turnRoutesForNotice(notice, sessionKey);
     const text = this.renderNoticeText(notice, sessionKey);
     const ts = notice.at || this.now();
+    const critical = isCriticalRecoveryNotice(notice);
+    const suppressUncertainNotice = isDeliveryUncertainNotice(notice);
 
     for (const rule of this.d.rules) {
-      if (!this.ruleMatches(rule, sessionKey, category)) continue;
+      if (!this.ruleMatches(rule, sessionKey, category, critical)) continue;
       const resolved = this.resolveDestination(rule);
       if (!resolved) continue;
       const { adapter, dest, target } = resolved;
@@ -661,6 +674,7 @@ export class FeedDeliverer {
 
       if (
         category !== 'letter' &&
+        !critical &&
         turnRoutes.some((tr) => sameConversation(tr, dest.channel, dest.account, dest.conversationId, canonical, dest.threadId))
       ) {
         const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -725,7 +739,17 @@ export class FeedDeliverer {
 
       const rec = this.getById(id);
       if (rec) this.emitChange(rec);
-      this.trackOp(this.sendNoticeReceipt(id, operationId, sessionKey, adapter, dest, text));
+      this.trackOp(
+        this.sendNoticeReceipt(
+          id,
+          operationId,
+          sessionKey,
+          adapter,
+          dest,
+          text,
+          suppressUncertainNotice ? { suppressUncertainNotice: true } : undefined,
+        ),
+      );
     }
   }
 
@@ -963,6 +987,7 @@ export class FeedDeliverer {
         sessionKey,
         route: dest,
         msg,
+        preview: msg.text,
         kind: 'notice',
         exitChecked: true,
       });
@@ -1000,6 +1025,7 @@ export class FeedDeliverer {
     adapter: ChannelAdapter,
     dest: ReplyRoute,
     text: string,
+    opts?: { suppressUncertainNotice?: true },
   ): Promise<void> {
     try {
       const rec = await this.d.outbox.send(adapter, {
@@ -1007,8 +1033,10 @@ export class FeedDeliverer {
         sessionKey: sessionKey || 'owner:feed',
         route: dest,
         msg: { text },
+        preview: text,
         kind: 'notice',
         exitChecked: true,
+        ...(opts?.suppressUncertainNotice ? { suppressUncertainNotice: true as const } : {}),
       });
       if (rec.status === 'delivered') {
         const canonical = rec.providerConversationId ?? this.knownCanonical(dest.channel, dest.account, dest.conversationId) ?? null;
@@ -1098,10 +1126,73 @@ export class FeedDeliverer {
         const updated = this.getById(cur.id);
         if (updated) this.emitChange(updated);
       } else {
-        this.q.markFailed.run(rec?.error ?? 'in flight when the previous process stopped', cur.id);
+        const errText = rec?.error ?? (rec ? `outbox status: ${rec.status}` : 'in flight when the previous process stopped');
+        this.q.markFailed.run(errText, cur.id);
         const updated = this.getById(cur.id);
         if (updated) this.emitChange(updated);
       }
+    }
+  }
+
+  /**
+   * Backfill recent wait-free `delivery_uncertain:` / `turn_cut:` rows in `wait_notices` that do not
+   * yet have a `feed_deliveries` entry, closing the crash window between `addOwnerNotice` and
+   * `startupBuffer` drain. Deduplicated by `hasDestination` and `feed_deliveries_dedupe`.
+   */
+  private backfillCriticalNotices(): void {
+    const waitsDb = this.d.waits?.dispatcher?.registry?.db ?? this.d.db;
+    let rows: Array<{
+      seq: number;
+      principal: string;
+      at: number;
+      event_id: string;
+      child: string;
+      block: string;
+      read_at: number | null;
+    }>;
+    try {
+      const hasTable = waitsDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wait_notices'").get();
+      if (!hasTable) return;
+      const cutoff = this.now() - (this.d.retainMs ?? 30 * DAY);
+      rows = waitsDb
+        .prepare(
+          `SELECT seq, principal, at, event_id, child, block, read_at
+           FROM wait_notices
+           WHERE wait_id IS NULL
+             AND (event_id LIKE 'delivery_uncertain:%' OR event_id LIKE 'turn_cut:%')
+             AND at >= ?
+           ORDER BY seq ASC`,
+        )
+        .all(cutoff) as typeof rows;
+    } catch {
+      return;
+    }
+    const owners = this.ownersSet();
+    const seen = new Set<string>();
+    for (const r of rows) {
+      if (this.stopped) return;
+      if (owners.size > 0 && !owners.has(r.principal)) continue;
+      if (seen.has(r.event_id)) continue;
+      seen.add(r.event_id);
+      let block: FeedNoticeBlock;
+      try {
+        block = JSON.parse(r.block) as FeedNoticeBlock;
+      } catch {
+        continue;
+      }
+      const notice: WaitNotice = {
+        seq: Number(r.seq),
+        at: Number(r.at),
+        wait: null,
+        source: 'notice',
+        eventId: r.event_id,
+        event: 'notice',
+        child: r.child,
+        final: false,
+        read: r.read_at !== null,
+        block,
+      };
+      this.onOwnerNotice(notice);
     }
   }
 
@@ -1310,7 +1401,7 @@ export class FeedDeliverer {
     const b = notice.block;
     if (b.event === 'notice') {
       if (b.code === 'tell') return 'letter';
-      if (b.code === 'turn.failed') return 'failed';
+      if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') return 'failed';
       if (b.code === 'turn.completed') {
         if (this.d.turnNoticeAfterMs() <= 0) return undefined;
         return 'finished';
@@ -1383,9 +1474,9 @@ export class FeedDeliverer {
     return false;
   }
 
-  private ruleMatches(rule: FeedRouteRule, sessionKey: string, category: FeedDeliveryCategory): boolean {
+  private ruleMatches(rule: FeedRouteRule, sessionKey: string, category: FeedDeliveryCategory, alsoNotice = false): boolean {
     if (!rule.enabled) return false;
-    if (!ruleMatchesCategory(rule.when, category)) return false;
+    if (!ruleMatchesCategory(rule.when, category) && !(alsoNotice && rule.when.includes('notice'))) return false;
     if (rule.agents && rule.agents.length > 0) {
       const agent = sessionKey ? this.d.agentOf(sessionKey) : undefined;
       if (!agent || !rule.agents.includes(agent)) return false;

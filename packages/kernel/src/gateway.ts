@@ -211,6 +211,7 @@ import {
   LiveTransportError,
   type LiveSpeakerOrigin,
   Outbox,
+  sanitizeOutboxPreview,
   Router,
   SqliteSessionLog,
   SOURCE_MISMATCH,
@@ -628,8 +629,7 @@ const DAEMON_VERSION: string = (() => {
 })();
 
 /** Local ends post to this route; no adapter renders it, they read the stream instead. */
-/** `Gateway.accept`'s refusal while stopping: "not now", never `permanent` (IN-7). */
-/** Error returned by `Gateway.accept` while starting up; channels treat it as retryable (IN-7). */
+/** `Gateway.accept`'s refusal while starting or stopping: "not now", never `permanent` (IN-7). */
 const GATEWAY_STARTING = 'gateway starting';
 const GATEWAY_STOPPING = 'gateway stopping';
 
@@ -1899,8 +1899,9 @@ export class Gateway {
       gw.loadConfigSchedules();
       // Step 3: channels initialize for outbound use while inbound remains gated (IN-7).
       await gw.startChannels();
-      // Step 4: sends an earlier process left in flight: unknown, never resent (decision 13).
-      for (const r of gw.outbox.recover()) gw.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown, not resent`);
+      // Step 4: sends an earlier process left in flight: replay once when safe (`outboundDedup` / `edit`),
+      // else settle `unknown` and emit a `delivery_uncertain` owner notice (DL-1, DL-2).
+      await gw.recoverOutbox();
       // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
       const left = gw.ingress.resolveDeferred();
       if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
@@ -3935,11 +3936,24 @@ export class Gateway {
       if (settled) return answer(settled, true);
       if (backend !== undefined) this.backendSends.set(operationId, backend);
       try {
-        const rec = await this.outbox.deliver({ operationId, sessionKey: `host:${hostName}`, route, kind: 'host', exitChecked: true }, async () => {
-          if (adapter.finalize) await adapter.finalize(route, id, message);
-          else await adapter.edit!(route, id, message, { operationId, sequence: f.sequence });
-          return { providerMessageId: id };
-        });
+        const preview = sanitizeOutboxPreview(message.text);
+        const rec = await this.outbox.deliver(
+          {
+            operationId,
+            sessionKey: `host:${hostName}`,
+            route,
+            kind: 'host',
+            exitChecked: true,
+            msg: message,
+            edit: { providerMessageId: id, kind: adapter.finalize ? 'finalize' : 'edit' },
+            ...(preview !== undefined ? { preview } : {}),
+          },
+          async () => {
+            if (adapter.finalize) await adapter.finalize(route, id, message);
+            else await adapter.edit!(route, id, message, { operationId, sequence: f.sequence });
+            return { providerMessageId: id };
+          },
+        );
         return answer(rec, false);
       } finally {
         if (backend !== undefined) this.backendSends.delete(operationId);
@@ -5228,6 +5242,42 @@ ${a.summary}` }],
     if (!ch) return undefined;
     const caps = ch.adapter.caps(account);
     return { caps, tier: ch.tier ?? caps.defaultTier };
+  }
+
+  private async recoverOutbox(): Promise<void> {
+    const recovered = await this.outbox.recoverAsync({
+      // DL-4: exact (channel, account) match only; never replay an offline or removed account through another account.
+      resolveChannel: (route) => {
+        const ch = this.channels.find((x) => x.adapter.id === route.channel && x.account === route.account && !x.ended);
+        return ch?.adapter;
+      },
+      onUncertain: (rec) => {
+        const dest = `${rec.route.channel}/${rec.route.account} (${rec.route.conversationId})`;
+        const ref = rec.turnId ? `session ${rec.sessionKey}, turn ${rec.turnId}` : `session ${rec.sessionKey}`;
+        const preview = sanitizeOutboxPreview(rec.preview);
+        const raw = `A message to ${dest} (${ref}) was in flight during a restart and may not have arrived.${preview ? ` Preview: ${preview}` : ''}`;
+        const text = Gateway.truncateHeadUtf16(raw, 2000);
+        const target = Gateway.truncateHeadUtf16(rec.sessionKey, 512);
+        this.waits.addOwnerNotice(
+          `delivery_uncertain:${rec.operationId}`,
+          {
+            code: 'delivery_uncertain',
+            text,
+            target,
+          },
+          rec.sessionKey,
+        );
+      },
+    });
+    for (const r of recovered) {
+      if (r.status === 'delivered') {
+        this.log('info', `delivery ${r.operationId} was in flight when the previous daemon stopped; replayed once and settled delivered`);
+      } else if (r.status === 'rejected') {
+        this.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; replay rejected (${r.error ?? 'rejected'})`);
+      } else {
+        this.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown (${r.error ?? 'not resent'})`);
+      }
+    }
   }
 
   /**

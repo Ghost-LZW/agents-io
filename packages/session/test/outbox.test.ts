@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { FakeChannel } from '@agents-io/testkit';
-import type { RenderedMessage, ReplyRoute, SendOp } from '@agents-io/protocol';
-import { DeliveryRejected, Hub, MemoryOutboxStore, MemorySessionLog, Outbox, SqliteSessionLog, defaultPolicy, type OutboxStore, type SessionLog } from '../src/index.js';
+import { FakeChannel, defaultChannelCaps } from '@agents-io/testkit';
+import type { ChannelCaps, RenderedMessage, ReplyRoute, SendOp } from '@agents-io/protocol';
+import { DeliveryRejected, Hub, MemoryOutboxStore, MemorySessionLog, Outbox, SqliteSessionLog, defaultPolicy, sanitizeOutboxPreview, type OutboxStore, type SessionLog } from '../src/index.js';
 import { bodies, route, take } from './helpers.js';
 
 class FlakyChannel extends FakeChannel {
@@ -327,5 +327,245 @@ describe('Outbox', () => {
     expect(store.get('stuck')).toBeUndefined();
     expect(await ob.send(new FlakyChannel(0), d('late'))).toMatchObject({ status: 'rejected', error: 'outbox closed' });
     expect(new Outbox({ store }).recover()).toMatchObject([{ operationId: 'stuck', status: 'unknown' }]);
+  });
+
+  it('recoverAsync replays once within outboundDedup window, joins concurrent callers, and preserves as/cause #DL-1 #DL-2', async () => {
+    const store = new MemoryOutboxStore();
+    const dedupCaps: ChannelCaps = { ...defaultChannelCaps, outboundDedup: { windowMs: 60_000 } };
+    const hanging = new HangingChannel('dedup', dedupCaps);
+    const ob1 = new Outbox({ store, causeOf: () => ({ hop: 2, chain: 'ch-1' }), sleep: noSleep });
+    const r = { channel: 'dedup', account: 'acct-a', conversationId: 'c1' };
+    void ob1.send(hanging, {
+      operationId: 'op-dedup',
+      sessionKey: 's',
+      turnId: 't1',
+      route: r,
+      msg: { text: 'hello Bearer sk-secret-9999999999999999' },
+      as: 'session:s',
+    });
+    await tick();
+    const mark = store.inFlight('op-dedup');
+    expect(mark).toMatchObject({
+      operationId: 'op-dedup',
+      as: 'session:s',
+      cause: { hop: 2, chain: 'ch-1' },
+      msg: { text: 'hello Bearer sk-secret-9999999999999999' },
+    });
+    expect(mark?.preview).toBeDefined();
+    expect(mark!.preview!.length).toBeLessThanOrEqual(240);
+    expect(mark!.preview).not.toContain('sk-secret-9999999999999999');
+
+    // Crash and restart with a fresh Outbox + dedup-capable channel that holds the replay briefly
+    const replayOps: SendOp[] = [];
+    let releaseReplay!: () => void;
+    class ReplayChannel extends FakeChannel {
+      calls = 0;
+      constructor() {
+        super('dedup', dedupCaps);
+      }
+      override async send(routeArg: ReplyRoute, msg: RenderedMessage, op: SendOp) {
+        this.calls++;
+        replayOps.push(op);
+        await new Promise<void>((res) => (releaseReplay = res));
+        return super.send(routeArg, msg, op);
+      }
+    }
+    const replayCh = new ReplayChannel();
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const settledEvents: string[] = [];
+    const ob2 = new Outbox({
+      hub,
+      store,
+      onSettled: (_d, rec) => settledEvents.push(`${rec.operationId}:${rec.status}`),
+      sleep: noSleep,
+    });
+    const uncertain: string[] = [];
+
+    const recoveryPromise = ob2.recoverAsync({
+      resolveChannel: (rt) => (rt.channel === 'dedup' && rt.account === 'acct-a' ? replayCh : undefined),
+      onUncertain: (rec) => { uncertain.push(rec.operationId); },
+    });
+    // Concurrent send for the same operationId MUST join the synchronously registered recovery promise.
+    const concurrentPromise = ob2.send(replayCh, {
+      operationId: 'op-dedup',
+      sessionKey: 's',
+      route: r,
+      msg: { text: 'hello Bearer sk-secret-9999999999999999' },
+    });
+    await tick();
+    expect(replayCh.calls).toBe(1);
+    releaseReplay();
+
+    const [recovered, concurrent] = await Promise.all([recoveryPromise, concurrentPromise]);
+    expect(replayCh.calls).toBe(1);
+    expect(replayOps).toEqual([{ operationId: 'op-dedup', as: 'session:s', cause: { hop: 2, chain: 'ch-1' }, replay: true }]);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toMatchObject({ operationId: 'op-dedup', status: 'delivered', attempts: 2, providerMessageId: 'm1' });
+    expect(concurrent).toEqual(recovered[0]);
+    expect(uncertain).toEqual([]);
+    expect(settledEvents).toEqual(['op-dedup:delivered']);
+    expect(bodies(hub.log.read('s', 0))).toEqual([
+      { t: 'delivery.settled', operationId: 'op-dedup', route: r, result: 'delivered', providerMessageId: 'm1' },
+    ]);
+  });
+
+  it('recoverAsync replays idempotent edit/finalize when caps.edit is true and settles rejected on non-retryable errors #DL-1 #DL-2', async () => {
+    const store = new MemoryOutboxStore();
+    const editCaps: ChannelCaps = { ...defaultChannelCaps, edit: true };
+    const r = { channel: 'ed', account: 'default', conversationId: 'c1' };
+    store.begin({
+      operationId: 'op-fin',
+      sessionKey: 's',
+      route: r,
+      msg: { text: 'final text' },
+      edit: { providerMessageId: 'pm-1', kind: 'finalize' },
+      preview: 'final text',
+      attempts: 1,
+      startedAt: Date.now() - 10_000_000, // edit replay does not require outboundDedup window
+    });
+    store.begin({
+      operationId: 'op-rej',
+      sessionKey: 's',
+      route: r,
+      msg: { text: 'bad' },
+      edit: { providerMessageId: 'pm-gone', kind: 'edit' },
+      preview: 'bad',
+      attempts: 1,
+      startedAt: Date.now(),
+    });
+
+    const finalized: string[] = [];
+    class EditCh extends FakeChannel {
+      constructor() {
+        super('ed', editCaps);
+      }
+      override async finalize(_route: ReplyRoute, id: string, msg: RenderedMessage) {
+        finalized.push(`${id}:${msg.text}`);
+      }
+      override async edit(_route: ReplyRoute, id: string) {
+        if (id === 'pm-gone') throw new DeliveryRejected('message deleted');
+      }
+    }
+    const ch = new EditCh();
+    const ob = new Outbox({ store, sleep: noSleep });
+    const uncertain: string[] = [];
+    const results = await ob.recoverAsync({
+      resolveChannel: () => ch,
+      onUncertain: (rec) => { uncertain.push(rec.operationId); },
+    });
+    expect(finalized).toEqual(['pm-1:final text']);
+    expect(results.find((x) => x.operationId === 'op-fin')).toMatchObject({ status: 'delivered', providerMessageId: 'pm-1', attempts: 2 });
+    expect(results.find((x) => x.operationId === 'op-rej')).toMatchObject({ status: 'rejected', error: 'message deleted', attempts: 2 });
+    expect(uncertain).toEqual([]);
+  });
+
+  it('recoverAsync never resends on non-dedup, expired window, offline/wrong-account channel, or missing msg, and respects suppressUncertainNotice #DL-1 #DL-2 #DL-4', async () => {
+    const store = new MemoryOutboxStore();
+    const t0 = 1_000_000;
+    const dedupCaps: ChannelCaps = { ...defaultChannelCaps, outboundDedup: { windowMs: 1000 } };
+    const plainCaps: ChannelCaps = { ...defaultChannelCaps };
+    let plainCalls = 0;
+    let dedupCalls = 0;
+    const plainCh = new FakeChannel('plain', plainCaps);
+    const origPlain = plainCh.send.bind(plainCh);
+    plainCh.send = (rt, m, op) => { plainCalls++; return origPlain(rt, m, op); };
+    const dedupCh = new FakeChannel('dedup', dedupCaps);
+    const origDedup = dedupCh.send.bind(dedupCh);
+    dedupCh.send = (rt, m, op) => { dedupCalls++; return origDedup(rt, m, op); };
+    const timeoutCh = new HangingChannel('slow-dedup', dedupCaps);
+
+    // 1. Non-dedup channel
+    store.begin({ operationId: 'op-plain', sessionKey: 's', route: { channel: 'plain', account: 'a', conversationId: 'c1' }, msg: { text: 'plain msg' }, preview: 'plain msg', attempts: 1, startedAt: t0 });
+    // 2. Expired dedup window
+    store.begin({ operationId: 'op-expired', sessionKey: 's', route: { channel: 'dedup', account: 'a', conversationId: 'c1' }, msg: { text: 'late msg' }, preview: 'late msg', attempts: 1, startedAt: t0 });
+    // 3. Wrong account / offline (DL-4)
+    store.begin({ operationId: 'op-wrong-acct', sessionKey: 's', route: { channel: 'dedup', account: 'b', conversationId: 'c1' }, msg: { text: 'bot b msg' }, preview: 'bot b msg', attempts: 1, startedAt: t0 + 1500 });
+    // 4. Legacy row missing msg
+    store.begin({ operationId: 'op-legacy', sessionKey: 's', route: { channel: 'dedup', account: 'a', conversationId: 'c1' }, attempts: 1, startedAt: t0 + 1500 });
+    // 5. Replay timeout
+    store.begin({ operationId: 'op-timeout', sessionKey: 's', route: { channel: 'slow-dedup', account: 'a', conversationId: 'c1' }, msg: { text: 'slow' }, preview: 'slow', attempts: 1, startedAt: t0 + 1500 });
+    // 6. Suppressed uncertain notice (e.g. a delivery_uncertain feed send)
+    store.begin({ operationId: 'op-suppressed', sessionKey: 's', route: { channel: 'plain', account: 'a', conversationId: 'c1' }, msg: { text: 'notice' }, preview: 'notice', suppressUncertainNotice: true, attempts: 1, startedAt: t0 + 1500 });
+
+    const ob = new Outbox({ store, sleep: noSleep, attemptTimeoutMs: 25 });
+    const uncertainIds: string[] = [];
+    const results = await ob.recoverAsync({
+      now: () => t0 + 2000, // 2000ms past t0 (expired for windowMs=1000), 500ms past t0+1500 (within window)
+      resolveChannel: (rt) => {
+        if (rt.channel === 'plain' && rt.account === 'a') return plainCh;
+        if (rt.channel === 'dedup' && rt.account === 'a') return dedupCh;
+        if (rt.channel === 'slow-dedup' && rt.account === 'a') return timeoutCh;
+        return undefined;
+      },
+      onUncertain: (rec) => { uncertainIds.push(rec.operationId); },
+    });
+
+    expect(plainCalls).toBe(0);
+    expect(dedupCalls).toBe(0);
+    expect(timeoutCh.calls).toBe(1);
+    expect(results.every((r) => r.status === 'unknown')).toBe(true);
+    expect(uncertainIds.sort()).toEqual(['op-expired', 'op-legacy', 'op-plain', 'op-timeout', 'op-wrong-acct']);
+    expect(uncertainIds).not.toContain('op-suppressed');
+    expect(sanitizeOutboxPreview('a'.repeat(300))!.length).toBeLessThanOrEqual(240);
+  });
+
+  it('recoverAsync skips notifyUncertain if outbox closes mid-replay and bounds finalize replay by outboundDedup windowMs #DL-1 #DL-2', async () => {
+    // 1. Outbox closed while replay is in flight -> no onUncertain call and in-flight mark remains intact.
+    const store1 = new MemoryOutboxStore();
+    const dedupCaps: ChannelCaps = { ...defaultChannelCaps, edit: true, outboundDedup: { windowMs: 1000 } };
+    const r = { channel: 'dedup', account: 'a', conversationId: 'c1' };
+    store1.begin({
+      operationId: 'op-close-mid',
+      sessionKey: 's',
+      route: r,
+      msg: { text: 'mid-close' },
+      preview: 'mid-close',
+      attempts: 1,
+      startedAt: Date.now(),
+    });
+    let rejectSend!: (e: Error) => void;
+    const slowCh = new FakeChannel('dedup', dedupCaps);
+    slowCh.send = () => new Promise((_, rej) => (rejectSend = rej));
+    const ob1 = new Outbox({ store: store1, sleep: noSleep });
+    const uncertain1: string[] = [];
+    const p1 = ob1.recoverAsync({
+      resolveChannel: () => slowCh,
+      onUncertain: (rec) => { uncertain1.push(rec.operationId); },
+    });
+    await tick();
+    ob1.close();
+    rejectSend(new Error('network reset'));
+    await p1;
+    expect(uncertain1).toEqual([]);
+    expect(store1.inFlight('op-close-mid')).toBeDefined();
+    expect(store1.get('op-close-mid')).toBeUndefined();
+
+    // 2. Finalize on an outboundDedup channel past windowMs is NOT replayed (avoids un-deduplicable overflow).
+    const store2 = new MemoryOutboxStore();
+    const t0 = 5_000_000;
+    store2.begin({
+      operationId: 'op-fin-expired',
+      sessionKey: 's',
+      route: r,
+      msg: { text: 'late finalize' },
+      edit: { providerMessageId: 'pm-1', kind: 'finalize' },
+      preview: 'late finalize',
+      attempts: 1,
+      startedAt: t0,
+    });
+    let finCalls = 0;
+    const finCh = new FakeChannel('dedup', dedupCaps);
+    finCh.finalize = async () => { finCalls++; };
+    const ob2 = new Outbox({ store: store2, sleep: noSleep });
+    const uncertain2: string[] = [];
+    const res2 = await ob2.recoverAsync({
+      now: () => t0 + 2000, // past windowMs = 1000
+      resolveChannel: () => finCh,
+      onUncertain: (rec) => { uncertain2.push(rec.operationId); },
+    });
+    expect(finCalls).toBe(0);
+    expect(res2).toMatchObject([{ operationId: 'op-fin-expired', status: 'unknown' }]);
+    expect(uncertain2).toEqual(['op-fin-expired']);
   });
 });

@@ -1,4 +1,5 @@
 import {
+  redactLine,
   routeKey,
   type OutboundKind,
   type ChannelAdapter,
@@ -10,6 +11,31 @@ import {
   type TurnContext,
 } from '@agents-io/protocol';
 import type { Hub } from './hub.js';
+
+/** Maximum UTF-16 length of a persisted outbox recovery preview. */
+export const OUTBOX_PREVIEW_MAX_CHARS = 240;
+
+/**
+ * Sanitize and bound outbound text for crash-recovery notices: collapses whitespace,
+ * strips credential-like tokens via `redactLine`, and truncates to `<= 240` UTF-16 units.
+ */
+export function sanitizeOutboxPreview(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const collapsed = raw.replace(/[\r\n\t]+/g, ' ');
+  const cleaned = redactLine(collapsed).trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= OUTBOX_PREVIEW_MAX_CHARS) return cleaned;
+  let end = OUTBOX_PREVIEW_MAX_CHARS - 1;
+  const cu = cleaned.charCodeAt(end - 1);
+  if (cu >= 0xd800 && cu <= 0xdbff) end -= 1;
+  return `${cleaned.slice(0, end)}…`;
+}
+
+/** Idempotent edit/finalize target persisted in an in-flight mark for crash recovery. */
+export interface OutboxEditRecovery {
+  providerMessageId: string;
+  kind: 'edit' | 'finalize';
+}
 
 /** `held`: the host's exit check took it (U20); never sent, final. */
 export type DeliveryStatus = 'delivered' | 'rejected' | 'unknown' | 'held';
@@ -42,8 +68,10 @@ export interface ExitVerdict {
 
 /**
  * An attempt that has started and not settled yet. Written before the adapter is
- * called, so a process that dies mid-send leaves it behind: the next process
- * settles it as `unknown` and never sends it again (decision 13).
+ * called, so a process that dies mid-send leaves it behind: on restart `recoverAsync`
+ * replays once only when the channel declares `outboundDedup` within its window (or for
+ * an idempotent `edit`/`finalize` on an edit-capable channel), and otherwise settles it
+ * as `unknown` without resending.
  */
 export interface InFlightDelivery {
   operationId: string;
@@ -61,6 +89,18 @@ export interface InFlightDelivery {
   kind?: OutboundKind;
   requestId?: string;
   checked?: true;
+  /** Message payload kept for crash-recovery replay (dedup-capable `send` or `edit`/`finalize`). */
+  msg?: RenderedMessage;
+  /** Sender identity (`SendOp.as`) kept for crash-recovery replay. */
+  as?: string;
+  /** Out-of-band cause chain (`SendOp.cause`) kept for crash-recovery replay. */
+  cause?: SendOp['cause'];
+  /** Sanitized, bounded (<= 240 chars) summary included in uncertain-delivery notices. */
+  preview?: string;
+  /** Idempotent edit/finalize target for crash-recovery replay when `caps.edit === true`. */
+  edit?: OutboxEditRecovery;
+  /** Internal flag: suppress emitting an uncertain-delivery notice if this send settles `unknown` after a crash. */
+  suppressUncertainNotice?: true;
   /** The attempt that was started (1-based). */
   attempts: number;
   startedAt: number;
@@ -191,6 +231,35 @@ export interface Delivery {
   checked?: boolean;
   /** `kind` is only for the settlement: the exit check already ran (or does not apply, e.g. closing a card). */
   exitChecked?: boolean;
+  /** Optional message payload persisted in the in-flight mark for crash-recovery replay. */
+  msg?: RenderedMessage;
+  /** Optional sender identity (`SendOp.as`) persisted in the in-flight mark for crash-recovery replay. */
+  as?: string;
+  /** Optional cause chain (`SendOp.cause`) persisted in the in-flight mark for crash-recovery replay. */
+  cause?: SendOp['cause'];
+  /** Optional preview text (sanitized and bounded to <= 240 chars before persistence). */
+  preview?: string;
+  /** Optional idempotent edit/finalize target for crash-recovery replay when `caps.edit === true`. */
+  edit?: OutboxEditRecovery;
+  /** Internal flag: suppress emitting an uncertain-delivery notice if this send settles `unknown` after a crash. */
+  suppressUncertainNotice?: true;
+}
+
+export interface OutboxRecoverOptions {
+  /**
+   * Resolve the exact running channel adapter for `(route.channel, route.account)`.
+   * Must enforce `DL-4` multi-account isolation (never fall back to another account).
+   */
+  resolveChannel: (route: ReplyRoute) => ChannelAdapter | undefined;
+  /**
+   * Called when an interrupted delivery settles as `'unknown'` after a crash, unless
+   * `record.suppressUncertainNotice === true`.
+   */
+  onUncertain?: (record: InFlightDelivery, settled: DeliveryRecord) => void | Promise<void>;
+  /** Clock override for checking `outboundDedup.windowMs` expiration (default `Date.now`). */
+  now?: () => number;
+  /** Per-replay timeout in ms (default `OutboxOptions.attemptTimeoutMs ?? 60_000`). */
+  attemptTimeoutMs?: number;
 }
 
 /**
@@ -226,7 +295,7 @@ export class Outbox {
     return this.store.get(operationId);
   }
 
-  deliver(d: Delivery, attempt: (n: number) => Promise<SendResult | void>): Promise<DeliveryRecord> {
+  deliver(d: Delivery, attempt: (n: number, cause?: SendOp['cause']) => Promise<SendResult | void>): Promise<DeliveryRecord> {
     const done = this.store.get(d.operationId);
     if (done) return Promise.resolve(done);
     const running = this.inflight.get(d.operationId);
@@ -243,22 +312,55 @@ export class Outbox {
 
   /** `deliver` around `adapter.send`. The adapter also gets the operationId for its own dedup. */
   send(adapter: ChannelAdapter, d: Delivery & { msg: RenderedMessage; as?: string }): Promise<DeliveryRecord> {
-    return this.deliver(d.kind !== undefined && d.content === undefined ? { ...d, content: d.msg } : d, () => {
-      const cause = d.as !== undefined ? this.o.causeOf?.(d) : undefined;
-      return adapter.send(d.route, d.msg, { operationId: d.operationId, ...(d.as !== undefined ? { as: d.as } : {}), ...(cause ? { cause } : {}) });
-    });
+    const delivery: Delivery = {
+      ...d,
+      ...(d.kind !== undefined && d.content === undefined ? { content: d.msg } : {}),
+      ...(d.preview === undefined ? { preview: d.msg.text } : {}),
+    };
+    return this.deliver(delivery, (_n, cause) =>
+      adapter.send(d.route, d.msg, { operationId: d.operationId, ...(d.as !== undefined ? { as: d.as } : {}), ...(cause ? { cause } : {}) }),
+    );
   }
 
   /**
    * Settle every in-flight mark an earlier process left (the platform may or may
    * not have received it) as `unknown`, with `delivery.settled` in its session.
-   * Nothing is resent. Call once at start.
+   * Nothing is resent. Synchronous fallback for callers without async recovery.
    */
   recover(): DeliveryRecord[] {
     return this.store
       .allInFlight()
       .filter((r) => !this.inflight.has(r.operationId))
       .map((r) => this.settleStale(r));
+  }
+
+  /**
+   * Crash-recovery pass at daemon startup (after channels initialize for outbound use).
+   * Registers every stale `operationId` in `this.inflight` synchronously before awaiting so
+   * concurrent `deliver`/`send` calls join the same outcome instead of duplicating work.
+   *
+   * Replays **once** (guarded by `attemptTimeoutMs`, respecting exact `(channel, account)`
+   * isolation via `resolveChannel`) only when:
+   * - `edit` + `providerMessageId` + `msg` are present and `caps.edit === true`, OR
+   * - `msg` is present and `caps.outboundDedup.windowMs > 0` with `now - startedAt <= windowMs`.
+   *
+   * Otherwise settles `'unknown'` without resending and invokes `onUncertain(record, settled)`
+   * unless `record.suppressUncertainNotice === true`.
+   */
+  async recoverAsync(opts: OutboxRecoverOptions): Promise<DeliveryRecord[]> {
+    if (this.closed) return [];
+    const stale = this.store.allInFlight().filter((r) => !this.inflight.has(r.operationId));
+    if (!stale.length) return [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const tasks: Promise<DeliveryRecord>[] = [];
+    for (const r of stale) {
+      const p = gate.then(() => this.recoverOne(r, opts)).finally(() => this.inflight.delete(r.operationId));
+      this.inflight.set(r.operationId, p);
+      tasks.push(p);
+    }
+    release();
+    return Promise.all(tasks);
   }
 
   /**
@@ -286,24 +388,20 @@ export class Outbox {
    * An in-flight mark nobody is running: left by an earlier process, or by a settlement that
    * failed in this one. Unknown either way (the platform may have it), never resent.
    */
-  private settleStale(r: InFlightDelivery): DeliveryRecord {
+  private settleStale(r: InFlightDelivery, detail?: string): DeliveryRecord {
     const failed = this.unrecorded.get(r.operationId);
     const rec = this.settle(
-      {
-        sessionKey: r.sessionKey,
-        ...(r.turnId !== undefined ? { turnId: r.turnId } : {}),
-        ...(r.inputIds?.length ? { inputIds: r.inputIds } : {}),
-        ...(r.kind !== undefined ? { kind: r.kind } : {}),
-        ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
-        ...(r.checked ? { checked: true } : {}),
-      },
+      deliveryMetaOf(r),
       {
         operationId: r.operationId,
         sessionKey: r.sessionKey,
         route: r.route,
         status: 'unknown',
         attempts: r.attempts,
-        error: failed !== undefined ? `recording its outcome failed in this process (${failed}); not resent` : 'in flight when the previous process stopped; not resent',
+        error:
+          failed !== undefined
+            ? `recording its outcome failed in this process (${failed}); not resent`
+            : detail ?? 'in flight when the previous process stopped; not resent',
       },
       r.atSend,
     );
@@ -311,7 +409,203 @@ export class Outbox {
     return rec;
   }
 
-  private async run(d: Delivery, attempt: (n: number) => Promise<SendResult | void>): Promise<DeliveryRecord> {
+  private async notifyUncertain(opts: OutboxRecoverOptions, r: InFlightDelivery, settled: DeliveryRecord): Promise<void> {
+    if (this.closed || r.suppressUncertainNotice || !opts.onUncertain) return;
+    try {
+      await opts.onUncertain(r, settled);
+    } catch {
+      // best effort: recovery must still complete for all remaining in-flight records
+    }
+  }
+
+  private async recoverOne(r: InFlightDelivery, opts: OutboxRecoverOptions): Promise<DeliveryRecord> {
+    if (this.closed) {
+      return { operationId: r.operationId, sessionKey: r.sessionKey, route: r.route, status: 'rejected', attempts: r.attempts, error: 'outbox closed' };
+    }
+    const already = this.store.get(r.operationId);
+    if (already) return already;
+    // A settlement that failed in THIS process already finished its adapter attempt: never replay (DL-1).
+    if (this.unrecorded.has(r.operationId)) {
+      const failed = this.unrecorded.get(r.operationId)!;
+      const candidate: DeliveryRecord = {
+        operationId: r.operationId,
+        sessionKey: r.sessionKey,
+        route: r.route,
+        status: 'unknown',
+        attempts: r.attempts,
+        error: `recording its outcome failed in this process (${failed}); not resent`,
+      };
+      await this.notifyUncertain(opts, r, candidate);
+      return this.settleStale(r);
+    }
+
+    const now = opts.now ?? Date.now;
+    const timeout = opts.attemptTimeoutMs ?? this.o.attemptTimeoutMs ?? 60_000;
+    const adapter = opts.resolveChannel(r.route);
+    let caps: ReturnType<ChannelAdapter['caps']> | undefined;
+    if (adapter) {
+      try {
+        caps = adapter.caps(r.route.account);
+      } catch {
+        caps = undefined;
+      }
+    }
+
+    let replay: (() => Promise<SendResult | void>) | undefined;
+    let skipReason: string | undefined;
+
+    if (!adapter || !caps) {
+      skipReason = 'in flight when the previous process stopped (channel unavailable); not resent';
+    } else if (r.edit !== undefined) {
+      if (r.edit.providerMessageId && r.msg !== undefined && caps.edit === true) {
+        // Bound `finalize` replays by `outboundDedup.windowMs` when declared so a channel that emits
+        // overflow messages on finalize cannot send un-deduplicable overflow past its platform dedup TTL.
+        const finalizeExpired =
+          r.edit.kind === 'finalize' &&
+          caps.outboundDedup !== undefined &&
+          caps.outboundDedup.windowMs > 0 &&
+          (!Number.isFinite(r.startedAt) || now() - r.startedAt > caps.outboundDedup.windowMs);
+        if (finalizeExpired) {
+          skipReason = 'in flight when the previous process stopped (dedup window expired); not resent';
+        } else if (r.edit.kind === 'finalize' && typeof adapter.finalize === 'function') {
+          const msg = r.msg;
+          const id = r.edit.providerMessageId;
+          replay = async () => {
+            await adapter.finalize!(r.route, id, msg);
+            return { providerMessageId: id };
+          };
+        } else if (typeof adapter.edit === 'function') {
+          const msg = r.msg;
+          const id = r.edit.providerMessageId;
+          replay = async () => {
+            await adapter.edit!(r.route, id, msg, {
+              operationId: r.operationId,
+              sequence: now(),
+              ...(r.as !== undefined ? { as: r.as } : {}),
+              ...(r.cause ? { cause: r.cause } : {}),
+              replay: true,
+            });
+            return { providerMessageId: id };
+          };
+        } else {
+          skipReason = 'in flight when the previous process stopped (channel cannot edit); not resent';
+        }
+      } else {
+        skipReason = 'in flight when the previous process stopped (edit payload unavailable or channel cannot edit); not resent';
+      }
+    } else if (r.msg === undefined) {
+      skipReason = 'in flight when the previous process stopped; not resent';
+    } else if (!caps.outboundDedup || !(caps.outboundDedup.windowMs > 0)) {
+      skipReason = 'in flight when the previous process stopped (channel does not support outbound dedup); not resent';
+    } else if (!Number.isFinite(r.startedAt) || now() - r.startedAt > caps.outboundDedup.windowMs) {
+      skipReason = 'in flight when the previous process stopped (dedup window expired); not resent';
+    } else {
+      const msg = r.msg;
+      replay = () =>
+        adapter.send(r.route, msg, {
+          operationId: r.operationId,
+          ...(r.as !== undefined ? { as: r.as } : {}),
+          ...(r.cause ? { cause: r.cause } : {}),
+          replay: true,
+        });
+    }
+
+    if (!replay) {
+      const candidate: DeliveryRecord = {
+        operationId: r.operationId,
+        sessionKey: r.sessionKey,
+        route: r.route,
+        status: 'unknown',
+        attempts: r.attempts,
+        error: skipReason ?? 'in flight when the previous process stopped; not resent',
+      };
+      // Notify before deleting the in-flight mark so a crash between the two cannot lose the notice
+      // (callers such as `addOwnerNotice` are idempotent by operationId).
+      await this.notifyUncertain(opts, r, candidate);
+      return this.settleStale(r, skipReason);
+    }
+
+    let res: SendResult | void | typeof TIMED_OUT = undefined;
+    let replayErr: unknown;
+    let threw = false;
+    try {
+      res = await withTimeout(Promise.resolve().then(replay), timeout);
+    } catch (err) {
+      replayErr = err;
+      threw = true;
+    }
+
+    // Settlement stays outside the replay try/catch (DL-1).
+    const meta = deliveryMetaOf(r);
+    const attempts = r.attempts + 1;
+    const settleRecovered = (rec: DeliveryRecord): DeliveryRecord => {
+      try {
+        return this.settle(meta, rec, r.atSend);
+      } catch (err) {
+        let marked = true;
+        try {
+          marked = this.store.inFlight(r.operationId) !== undefined;
+        } catch {
+          // keep reason
+        }
+        if (marked) this.unrecorded.set(r.operationId, err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    };
+
+    if (threw) {
+      const errMsg = replayErr instanceof Error ? replayErr.message : String(replayErr);
+      if ((replayErr as { retryable?: unknown })?.retryable === false) {
+        return settleRecovered({
+          operationId: r.operationId,
+          sessionKey: r.sessionKey,
+          route: r.route,
+          status: 'rejected',
+          attempts,
+          error: errMsg,
+        });
+      }
+      const settled = settleRecovered({
+        operationId: r.operationId,
+        sessionKey: r.sessionKey,
+        route: r.route,
+        status: 'unknown',
+        attempts,
+        error: `recovery replay failed: ${errMsg}`,
+      });
+      if (this.closed) return settled;
+      await this.notifyUncertain(opts, r, settled);
+      return settled;
+    }
+
+    if (res === TIMED_OUT) {
+      const settled = settleRecovered({
+        operationId: r.operationId,
+        sessionKey: r.sessionKey,
+        route: r.route,
+        status: 'unknown',
+        attempts,
+        error: `recovery replay timed out after ${timeout} ms`,
+      });
+      if (this.closed) return settled;
+      await this.notifyUncertain(opts, r, settled);
+      return settled;
+    }
+
+    return settleRecovered({
+      operationId: r.operationId,
+      sessionKey: r.sessionKey,
+      route: r.route,
+      status: 'delivered',
+      attempts,
+      ...(res && res.providerMessageId !== undefined ? { providerMessageId: res.providerMessageId } : {}),
+      ...(res && res.providerMessageIds?.length ? { providerMessageIds: [...res.providerMessageIds] } : {}),
+      ...(res && res.providerThreadId !== undefined ? { providerThreadId: res.providerThreadId } : {}),
+      ...(res && res.providerConversationId !== undefined ? { providerConversationId: res.providerConversationId } : {}),
+    });
+  }
+
+  private async run(d: Delivery, attempt: (n: number, cause?: SendOp['cause']) => Promise<SendResult | void>): Promise<DeliveryRecord> {
     const max = this.o.maxAttempts ?? 5;
     const base = this.o.baseDelayMs ?? 200;
     const cap = this.o.maxDelayMs ?? 10_000;
@@ -365,6 +659,11 @@ export class Outbox {
       if (v && v.verdict !== 'allow') return settle({ ...rec, status: 'rejected', error: `outbound denied: ${routeKey(d.route)}`, denied: true, ...(v.reason !== undefined ? { reason: v.reason } : {}) });
     }
 
+    const cause = d.cause ?? (d.as !== undefined ? this.o.causeOf?.(d) : undefined);
+    const persistedMsg = d.msg ?? (d.edit ? d.content : undefined);
+    const preview = sanitizeOutboxPreview(d.preview ?? persistedMsg?.text ?? d.content?.text);
+    const firstStartedAt = Date.now();
+
     for (let n = 1; n <= max; n++) {
       // Closed while waiting (policy check): never sent, and there is no store to mark in.
       if (this.closed) return { ...rec, status: 'rejected', error: 'outbox closed' };
@@ -379,12 +678,18 @@ export class Outbox {
         ...(d.kind !== undefined ? { kind: d.kind } : {}),
         ...(d.requestId !== undefined ? { requestId: d.requestId } : {}),
         ...(d.checked === true ? { checked: true } : {}),
+        ...(persistedMsg !== undefined ? { msg: persistedMsg } : {}),
+        ...(d.as !== undefined ? { as: d.as } : {}),
+        ...(cause !== undefined ? { cause } : {}),
+        ...(preview !== undefined ? { preview } : {}),
+        ...(d.edit !== undefined ? { edit: d.edit } : {}),
+        ...(d.suppressUncertainNotice ? { suppressUncertainNotice: true } : {}),
         attempts: n,
-        startedAt: Date.now(),
+        startedAt: firstStartedAt,
       });
       let r: SendResult | void | typeof TIMED_OUT;
       try {
-        r = await withTimeout(Promise.resolve().then(() => attempt(n)), timeout);
+        r = await withTimeout(Promise.resolve().then(() => attempt(n, cause)), timeout);
       } catch (err) {
         rec.error = err instanceof Error ? err.message : String(err);
         if ((err as { retryable?: unknown })?.retryable === false) return settle({ ...rec, status: 'rejected' });
@@ -479,6 +784,17 @@ export class Outbox {
 }
 
 const TIMED_OUT = Symbol('timed out');
+
+function deliveryMetaOf(r: InFlightDelivery): Pick<Delivery, 'sessionKey' | 'turnId' | 'inputIds' | 'kind' | 'requestId' | 'checked'> {
+  return {
+    sessionKey: r.sessionKey,
+    ...(r.turnId !== undefined ? { turnId: r.turnId } : {}),
+    ...(r.inputIds?.length ? { inputIds: r.inputIds } : {}),
+    ...(r.kind !== undefined ? { kind: r.kind } : {}),
+    ...(r.requestId !== undefined ? { requestId: r.requestId } : {}),
+    ...(r.checked ? { checked: true } : {}),
+  };
+}
 
 /** `p`, or `TIMED_OUT` after `ms`. A late outcome of `p` is ignored (a late rejection too). */
 async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {

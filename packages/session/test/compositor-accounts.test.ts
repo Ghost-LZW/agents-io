@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { FakeChannel, defaultChannelCaps } from '@agents-io/testkit';
-import { Compositor, Hub, MemorySessionLog, Outbox } from '../src/index.js';
+import { Compositor, Hub, MemoryOutboxStore, MemorySessionLog, Outbox, type InFlightDelivery } from '../src/index.js';
 import { bodies, until } from './helpers.js';
 
 /*
@@ -69,5 +69,63 @@ describe('compositor accounts', () => {
     expect(b.sent).toHaveLength(1);
     expect(a.sent).toEqual([]);
     expect(touched).toEqual([]);
+  });
+
+  it('restore falls back to outbox.get(:open) when render.anchor was not written before crash, finalizing in place with preview/edit metadata #DL-1 #DL-2', async () => {
+    const log = new MemorySessionLog();
+    const store = new MemoryOutboxStore();
+    const dedupCaps = { ...defaultChannelCaps, outboundDedup: { windowMs: 45 * 60_000 } };
+
+    // Simulate crash during `:open` send: turn.started is logged, :open is in-flight, render.anchor is absent.
+    const hub1 = new Hub(log);
+    hub1.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: R } });
+    const base = `${SESSION}:t1:${R.channel}:${R.account}:${R.conversationId}`;
+    store.begin({
+      operationId: `${base}:open`,
+      sessionKey: SESSION,
+      turnId: 't1',
+      route: R,
+      kind: 'reply',
+      msg: { text: 'Working…' },
+      as: `session:${SESSION}`,
+      preview: 'Working…',
+      attempts: 1,
+      startedAt: Date.now(),
+    });
+    expect(bodies(log.read(SESSION, 0), 'render.anchor')).toEqual([]);
+
+    // Restart: recoverAsync replays `:open`, settling delivered with providerMessageId 'm1'.
+    const hub2 = new Hub(log);
+    const b = new FakeChannel('lark-bot', dedupCaps);
+    const capturedInFlight: InFlightDelivery[] = [];
+    const origBegin = store.begin.bind(store);
+    store.begin = (rec) => {
+      capturedInFlight.push(rec);
+      origBegin(rec);
+    };
+    const outbox2 = new Outbox({ hub: hub2, store, sleep: async () => {} });
+    const recovered = await outbox2.recoverAsync({
+      resolveChannel: (rt) => (rt.channel === 'lark-bot' && rt.account === 'b' ? b : undefined),
+    });
+    expect(recovered).toMatchObject([{ operationId: `${base}:open`, status: 'delivered', providerMessageId: 'm1' }]);
+    expect(b.sent).toHaveLength(1);
+
+    // Compositor.restore() adopts 'm1' via outbox.get(`${base}:open`) even without render.anchor.
+    const comp = new Compositor({ hub: hub2, sessionKey: SESSION, adapter: b, outbox: outbox2, account: 'b', throttleMs: 1 });
+    comp.start();
+    cleanups.push(() => comp.stop());
+
+    hub2.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'text.snapshot', text: 'Final answer token=sk-secret-1234567890abcdef', final: true }, audience: 'answer' });
+    hub2.append(SESSION, { ts: Date.now(), ...ev, body: { t: 'turn.completed', turnId: 't1', status: 'completed' } });
+    await until(() => !!b.sent[0]?.finalized);
+
+    // Finalized in place: still only 1 platform message sent (no duplicate `:final` send).
+    expect(b.sent).toHaveLength(1);
+    expect(b.sent[0]!.finalized).toBe(true);
+    expect(b.sent[0]!.edits.at(-1)?.text).toContain('Final answer');
+    const finalMark = capturedInFlight.find((x) => x.operationId === `${base}:final`);
+    expect(finalMark?.edit).toEqual({ providerMessageId: 'm1', kind: 'finalize' });
+    expect(finalMark?.preview).toBeDefined();
+    expect(finalMark!.preview).not.toContain('sk-secret-1234567890abcdef');
   });
 });

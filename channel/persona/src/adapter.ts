@@ -65,6 +65,12 @@ export interface PersonaChannelConfig {
   stateDir?: string;
   dedupWindowMs?: number;
   dedupMaxEntries?: number;
+  /**
+   * Opt-in cross-restart outbound deduplication window in ms (default 0: disabled).
+   * Enable only when the backing hub is verified to enforce idempotency on `client_msg_id`
+   * and `X-Persona-Op-Id` across all configured outbound endpoints.
+   */
+  outboundDedupWindowMs?: number;
 }
 
 export interface PersonaAdapterDeps {
@@ -169,6 +175,7 @@ export class PersonaChannelAdapter implements ChannelAdapter {
 
   caps(_account: string): ChannelCaps {
     const hasCards = Boolean(this.cfg.cardEndpoint);
+    const dedupWindowMs = this.cfg.outboundDedupWindowMs ?? 0;
     return {
       text: { maxChars: 32_000, markdown: 'full' },
       edit: hasCards,
@@ -180,6 +187,7 @@ export class PersonaChannelAdapter implements ChannelAdapter {
       defaultTier: 'final',
       evidence: ['platform_signed', 'device_only', 'none'],
       declaresSender: false,
+      ...(dedupWindowMs > 0 ? { outboundDedup: { windowMs: dedupWindowMs } } : {}),
     };
   }
 

@@ -78,6 +78,18 @@ export const ChannelCaps = Type.Object({
       interruptButton: Type.Optional(Type.Boolean()),
     }),
   ),
+  /**
+   * Platform-enforced outbound deduplication by `SendOp.operationId` across process restarts.
+   * When present with `windowMs > 0`, the host outbox may safely replay an in-flight `send()` once
+   * after a crash under the exact same `operationId` while `now - startedAt <= windowMs`.
+   * Absent: the channel cannot guarantee cross-restart deduplication; interrupted sends settle as
+   * `unknown` without resending.
+   */
+  outboundDedup: Type.Optional(
+    Type.Object({
+      windowMs: Type.Number(),
+    }),
+  ),
 });
 export type ChannelCaps = Static<typeof ChannelCaps>;
 
@@ -189,6 +201,13 @@ export const SendOp = Type.Object({
    * out-of-band (mail: `X-Agents-IO-Hop`) may; never in the text. Others ignore it.
    */
   cause: Type.Optional(Type.Object({ hop: Type.Integer({ minimum: 1 }), chain: Type.String() })),
+  /**
+   * True when the host's outbox is replaying an in-flight delivery after a restart (`Outbox.recoverAsync`).
+   * Adapters with non-deduplicated auxiliary side effects (e.g. separate thinking bubbles or caching a
+   * newly created card entity under a deduplicated `message_id`) must suppress those side effects and
+   * verify or defer entity adoption so subsequent `edit`/`finalize` targets the platform's real entity.
+   */
+  replay: Type.Optional(Type.Boolean()),
 });
 export type SendOp = Static<typeof SendOp>;
 

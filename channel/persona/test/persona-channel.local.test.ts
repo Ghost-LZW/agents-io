@@ -1106,7 +1106,35 @@ describe('Persona channel adapter (@agents-io/channel-persona)', () => {
       expect('adapter' in built).toBe(true);
       if ('adapter' in built) {
         expect(built.adapter.id).toBe('persona');
+        expect(built.adapter.caps('prod').outboundDedup).toBeUndefined();
         cleanups.push(() => built.close?.());
+      }
+
+      // Opt-in outboundDedupWindowMs advertises caps.outboundDedup only when > 0
+      const zeroAdapter = new PersonaChannelAdapter({
+        account: 'default',
+        hubUrl: 'https://hub.example.test',
+        token: 'tok',
+        outboundDedupWindowMs: 0,
+      });
+      cleanups.push(() => zeroAdapter.close());
+      expect(zeroAdapter.caps('default').outboundDedup).toBeUndefined();
+
+      const optInBuilt = personaChannelModule.create(
+        { ...resolved, account: 'dedup', outboundDedupWindowMs: 300_000 },
+        {
+          index: 1,
+          account: 'dedup',
+          config: undefined,
+          stateDir: ':memory:',
+          log: () => {},
+          acceptId: () => undefined,
+          onState: () => {},
+        },
+      );
+      if ('adapter' in optInBuilt) {
+        expect(optInBuilt.adapter.caps('dedup').outboundDedup).toEqual({ windowMs: 300_000 });
+        cleanups.push(() => optInBuilt.close?.());
       }
     });
   });
