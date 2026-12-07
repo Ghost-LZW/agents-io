@@ -1879,12 +1879,20 @@ export class HostRuntime {
     const live = b && this.live.get(b.bid);
     // The live compute binding, named by its esid: rebind it to the new generation (§5.3).
     // A pane binding is live on its instance's pane harness (`pane:<instance>`), never on the instance itself;
-    // one with a resolved model on a process of its own, on that (`<instance>#<bid>#<n>`), for the same name only.
-    const own = b ? this.ownServed.get(b.bid) : undefined;
-    const liveOn = c.pane ? `pane:${plan.value.instance.name}` : own !== undefined && this.resolved.get(b!.bid)?.name === c.namedModel ? own : plan.value.instance.name;
+    // one with a resolved model on a process of its own, on that (`<instance>#<bid>#<n>`).
+    // Rebind rule: strict on binding identity (`esid`, base `harness`, pane vs headless, isolated posture,
+    // and any explicitly supplied `namedModel` — never rebinding a live harness under a different model or
+    // binding a plain harness under a catalog model), tolerant when `c.namedModel` is omitted (`undefined`
+    // means "unchanged", never tearing down a live harness on a "something vs nothing" mismatch).
+    const sameHarness = b !== undefined && b.harness === plan.value.instance.name;
+    const curNamed = b ? this.resolved.get(b.bid)?.name : undefined;
+    const namedMatches = c.namedModel === undefined || curNamed === c.namedModel;
+    const isolatedSafe = !(c.isolatedPosture === true && !b?.open.isolatedPosture);
+    const own = b && sameHarness ? this.ownServed.get(b.bid) : undefined;
+    const liveOn = c.pane ? `pane:${plan.value.instance.name}` : own !== undefined && namedMatches ? own : plan.value.instance.name;
     // A pane binding followed here is rebound whatever esid or model name the host has (its terminal UI keeps its settings; step 1c).
-    const paneLive = c.pane !== undefined && live !== undefined && live.instance === liveOn && !this.paneAgainOf.has(b!.bid);
-    if (b && live && (paneLive || (c.esid === b.esid && live.instance === liveOn && this.resolved.get(b.bid)?.name === c.namedModel))) {
+    const paneLive = c.pane !== undefined && live !== undefined && sameHarness && live.instance === liveOn && !this.paneAgainOf.has(b!.bid);
+    if (b && live && sameHarness && isolatedSafe && (paneLive || (c.esid === b.esid && live.instance === liveOn && namedMatches))) {
       // P0-6: NEVER overwrite an existing persisted session token on rebind.
       if (c.reachToken && !this.isObserve(b.harness) && !this.loadSessionToken(b.bid)) {
         this.saveSessionToken(b.bid, c.reachToken);

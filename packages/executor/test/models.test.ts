@@ -328,6 +328,98 @@ describe('a model resolver on an executor', () => {
     // A command that does not start.
     expect(await runModelCommand(['/nonexistent/resolver'], { env: {}, timeoutMs: 1000 })).toMatchObject({ ok: false, error: { code: 'model_source_failed', detail: { reason: 'spawn' } } });
   });
+
+  it('rebind rule: omitted namedModel on same esid+harness rebinds live harness (open and own-process) keeping open requests; explicit mismatched namedModel or wrong esid/harness never rebinds #HX-9 #HX-11 #PL-2 #RS-7', async () => {
+    const secretA = 'gw-key-rebind-a-0000';
+    const secretB = 'gw-key-rebind-b-0000';
+    const stub = stubResolver({
+      list: [
+        { name: 'fast', harness: 'bridge' },
+        { name: 'other', harness: 'bridge' },
+      ],
+      resolve: {
+        fast: { harness: 'bridge', env: { GW_KEY: secretA }, args: ['--model', 'gw-model-1'] },
+        other: { harness: 'bridge', env: { GW_KEY: secretB }, args: ['--model', 'gw-model-2'] },
+      },
+    });
+    const host = new FakeHost();
+    cleanup.push(() => host.close());
+    const url = await host.ready();
+    const OWN = { modelLaunch: 'own-process', modelArgs: [{ flag: '--model', to: 'model' }] };
+    const s = setup(url, {
+      harnesses: {
+        fake: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: '', DECLARES: JSON.stringify(OPEN) } },
+        fakeOwn: { use: 'bridge', command: process.execPath, args: [...loader, fakeHarness], env: { RECORD: '', DECLARES: JSON.stringify(OWN) } },
+      },
+      models: stub.models,
+    });
+    const cfg = JSON.parse(readFileSync(s.configPath, 'utf8')) as { harnesses: Record<string, { env: Record<string, string> }> };
+    cfg.harnesses.fake!.env.RECORD = s.record;
+    cfg.harnesses.fakeOwn!.env.RECORD = s.record;
+    writeFileSync(s.configPath, JSON.stringify(cfg));
+    const exec: RunningExecutor = await runExecutor({ stateDir: s.stateDir, configPath: s.configPath, log: quietLog(), timers: { backoffMinMs: 50, backoffMaxMs: 200, refusedMs: 400 } });
+    cleanup.push(() => exec.stop());
+    await host.hello();
+    host.send({ t: 'resume', acks: {}, racks: {}, bindings: {}, jidKnown: true, syncN: 1 });
+
+    // (1) Both `open` and `own-process` live bindings with `namedModel: 'fast'` and an open request:
+    for (const [tag, harness] of [
+      ['o', 'fake'],
+      ['p', 'fakeOwn'],
+    ] as const) {
+      const B = bid(tag);
+      const reqId = `req_${tag}_1`;
+      const opened = await host.cmd({ cid: execCid.open(B, 1, 1), n: 1, op: 'open', bid: B, gen: 1, he: 1, harness, run: { harness: 'h', model: '', profile: 'default' }, namedModel: 'fast' });
+      expect(opened).toMatchObject({ ok: true, value: { mode: 'opened' } });
+      const esid = (opened.value as { esid: string }).esid;
+      const opensAfterFirst = calls(s.record).filter((c) => c.call === 'open' && c.sessionKey === B).length;
+      expect(opensAfterFirst).toBe(1);
+
+      expect(await host.cmd({ cid: execCid.startTurn(`t_${tag}`), n: 2, op: 'startTurn', bid: B, gen: 1, he: 1, turnId: `t_${tag}`, inputs: [input(`in_${tag}`, `approve ${reqId}`)], namedModel: 'fast' })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+      await host.waitFor(() => host.evs(B).find((e) => e.e.body.t === 'request.opened' && e.e.body.requestId === reqId));
+
+      // Rebind with omitted `namedModel` (same esid + same harness): tolerant ("unchanged"), does NOT tear down live harness!
+      const reboundOmitted = await host.cmd({ cid: execCid.open(B, 1, 2), n: 3, op: 'open', bid: B, gen: 2, he: 1, esid, harness, run: { harness: 'h', model: '', profile: 'default' } });
+      expect(reboundOmitted).toMatchObject({ ok: true, value: { esid, mode: 'rebound', openRequests: [reqId] } });
+      expect(calls(s.record).filter((c) => c.call === 'open' && c.sessionKey === B)).toHaveLength(1);
+
+      // Rebind with matching `namedModel: 'fast'`: still rebound!
+      const reboundSame = await host.cmd({ cid: execCid.open(B, 1, 3), n: 4, op: 'open', bid: B, gen: 3, he: 1, esid, harness, run: { harness: 'h', model: '', profile: 'default' }, namedModel: 'fast' });
+      expect(reboundSame).toMatchObject({ ok: true, value: { esid, mode: 'rebound', openRequests: [reqId] } });
+      expect(calls(s.record).filter((c) => c.call === 'open' && c.sessionKey === B)).toHaveLength(1);
+
+      // Answer the preserved request -> turn finishes cleanly.
+      expect(await host.cmd({ cid: execCid.respond(reqId, `t_${tag}`), n: 5, op: 'respond', bid: B, gen: 3, he: 1, esid, requestId: reqId, decision: { kind: 'allow_once' } })).toMatchObject({ ok: true, value: { state: 'applied' } });
+      await host.waitFor(() => host.evs(B).find((e) => e.e.body.t === 'turn.completed' && e.e.body.turnId === `t_${tag}` && e.e.body.status === 'completed'));
+
+      // Explicit DIFFERENT `namedModel: 'other'` MUST NOT rebind (strict protection against reopening under another model).
+      const rebuiltOther = await host.cmd({ cid: execCid.open(B, 1, 4), n: 6, op: 'open', bid: B, gen: 4, he: 1, esid, harness, run: { harness: 'h', model: '', profile: 'default' }, namedModel: 'other' });
+      expect(rebuiltOther).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
+      const esidOther = (rebuiltOther.value as { esid: string }).esid;
+      expect(esidOther).not.toBe(esid);
+
+      // Wrong `esid` with omitted `namedModel` MUST NOT rebind.
+      const wrongEsid = `e_${'z'.repeat(26)}`;
+      const rebuiltWrongEsid = await host.cmd({ cid: execCid.open(B, 1, 5), n: 7, op: 'open', bid: B, gen: 5, he: 1, esid: wrongEsid, harness, run: { harness: 'h', model: '', profile: 'default' } });
+      expect(rebuiltWrongEsid).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
+      expect((rebuiltWrongEsid.value as { esid: string }).esid).not.toBe(esidOther);
+    }
+
+    // (2) Plain binding (`namedModel: undefined`): explicit `namedModel: 'fast'` MUST NOT rebind!
+    const P = bid('q');
+    const plainOpen = await host.cmd({ cid: execCid.open(P, 1, 1), n: 1, op: 'open', bid: P, gen: 1, he: 1, harness: 'fake', run: { harness: 'h', model: 'm', profile: 'default' } });
+    expect(plainOpen).toMatchObject({ ok: true, value: { mode: 'opened' } });
+    const plainEsid = (plainOpen.value as { esid: string }).esid;
+    const upgradedToNamed = await host.cmd({ cid: execCid.open(P, 1, 2), n: 2, op: 'open', bid: P, gen: 2, he: 1, esid: plainEsid, harness: 'fake', run: { harness: 'h', model: '', profile: 'default' }, namedModel: 'fast' });
+    expect(upgradedToNamed).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
+    expect((upgradedToNamed.value as { esid: string }).esid).not.toBe(plainEsid);
+
+    // (3) Different `harness` with same `esid` and omitted `namedModel` MUST NOT rebind!
+    const esidFast = (upgradedToNamed.value as { esid: string }).esid;
+    const switchedHarness = await host.cmd({ cid: execCid.open(P, 1, 3), n: 3, op: 'open', bid: P, gen: 3, he: 1, esid: esidFast, harness: 'fakeOwn', run: { harness: 'h', model: '', profile: 'default' } });
+    expect(switchedHarness).toMatchObject({ ok: true, value: { mode: 'rebuilt' } });
+    expect((switchedHarness.value as { esid: string }).esid).not.toBe(esidFast);
+  });
 });
 
 /** Point the config's fake harness at this test's record file. */
