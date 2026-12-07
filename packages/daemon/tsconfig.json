@@ -6,6 +6,7 @@
     { "path": "../protocol" },
     { "path": "../session" },
     { "path": "../host-mcp" },
+    { "path": "../keeper" },
     { "path": "../kernel" },
     { "path": "../console" },
     { "path": "../native-dispatch" },

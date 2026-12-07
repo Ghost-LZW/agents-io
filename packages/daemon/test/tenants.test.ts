@@ -377,7 +377,12 @@ describe('TN-5: without tenants nothing changes', () => {
     expect(plain.gw.config).not.toHaveProperty('tenant');
     expect(plain.gw.config).not.toHaveProperty('tenants');
     // The same features as a gateway started without a supervisor at all.
-    const bare = await Gateway.start({ config: { ...loadConfig({ path: plain.configPath }), socketPath: join(plain.dir, 'bare.sock') }, harness: new FakeHarness() as HarnessAdapter, channelAdapter: () => new FakeChannel('lark-bot'), logger: () => {} });
+    const bare = await Gateway.start({
+      config: { ...loadConfig({ path: plain.configPath }), dataDir: join(plain.dir, 'bare'), logPath: join(plain.dir, 'bare', 'log.sqlite'), socketPath: join(plain.dir, 'bare.sock') },
+      harness: new FakeHarness() as HarnessAdapter,
+      channelAdapter: () => new FakeChannel('lark-bot'),
+      logger: () => {},
+    });
     cleanups.push(() => bare.stop());
     const b = await LocalClient.connect(join(plain.dir, 'bare.sock'));
     cleanups.push(() => b.close());

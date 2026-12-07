@@ -312,6 +312,9 @@ importers:
       '@agents-io/host-mcp':
         specifier: workspace:*
         version: link:../host-mcp
+      '@agents-io/keeper':
+        specifier: workspace:*
+        version: link:../keeper
       '@agents-io/kernel':
         specifier: workspace:*
         version: link:../kernel

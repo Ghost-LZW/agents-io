@@ -503,6 +503,10 @@ export interface GatewayOptions {
    * and enables host-role `optIn: ['slots']` (`slots.changed`).
    */
   slotsStatus?: () => HostSlotsStatus | undefined;
+  /** Override `SCHEMA_VERSION` for SQLite log metadata (testing only; defaults to `SCHEMA_VERSION`). */
+  schemaVersion?: number;
+  /** Override `MIN_READER_VERSION` for SQLite log metadata (testing only; defaults to `MIN_READER_VERSION`). */
+  minReaderVersion?: number;
 }
 
 /** Options for {@link Gateway.stop}. */
@@ -1027,7 +1031,13 @@ export class Gateway {
       privateDb(c.logPath, warn);
     }
 
-    const log = o.log ?? new SqliteSessionLog({ path: c.logPath });
+    const log =
+      o.log ??
+      new SqliteSessionLog({
+        path: c.logPath,
+        ...(o.schemaVersion !== undefined ? { schemaVersion: o.schemaVersion } : {}),
+        ...(o.minReaderVersion !== undefined ? { minReaderVersion: o.minReaderVersion } : {}),
+      });
     const db = log instanceof SqliteSessionLog ? { db: log.db } : {};
     // RS-9: the host queue, outbox, launch records and host table share the log's database.
     if (!(log instanceof SqliteSessionLog) || (!o.log && c.logPath === ':memory:')) {

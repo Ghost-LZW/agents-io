@@ -31,6 +31,7 @@
     "@agents-io/harness-jsonl-bridge": "workspace:*",
     "@agents-io/harness-persona": "workspace:*",
     "@agents-io/harness-remote": "workspace:*",
+    "@agents-io/keeper": "workspace:*",
     "@agents-io/kernel": "workspace:*",
     "@agents-io/native-dispatch": "workspace:*",
     "@agents-io/persona-runtime": "workspace:*",
