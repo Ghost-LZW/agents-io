@@ -44,6 +44,8 @@ import { Gateway, loadConfig, loadConfigModules } from './defaults.js';
 import { formatNotice, formatWait, noticeExitCode, parseWaitEvents } from './wait-format.js';
 import { ACCOUNTS_FILE, AccountRegistry, Tenants, checkTenantName, createTenant, fileView, readMeta, removeTenantDir, tenantConfigPath, tenantDir, tenantNames, writeFileAtomic, writeMeta } from './tenants.js';
 import { WATCH_SPEC_HELP, WatchSpecError, formatWatch, parseDuration, parseWatchSpec } from './watch-spec.js';
+import { HOST_USAGE, printHostVersion, runHostCommand } from './host-cmd.js';
+import { applyServeOverrides, serveUnderKeeper } from './serve-keeper.js';
 
 /**
  * The CLI's exit codes, one table for every command (a command uses the ones its usage line names).
@@ -289,6 +291,11 @@ test hooks (fault injection; only when \`aio serve\` runs with AIO_TEST_HOOKS=1,
 console (HTTP + WebSocket API for web UIs, on 127.0.0.1:7464 by default; config \`console\`)
   aio console-link                                                    (prints a one-time login URL, valid 5 min)
 
+two-slot host updates (keeper supervisor, updates, probation & rollback; docs/DEPLOY.md)
+  aio host      keep | status | check | update <source> | rollback | restore-backup | version | keeper-reload
+                                                                      (aio host --help: all subcommands and exit codes)
+  aio --version                                                       (also -V: print version, protocol & schema versions)
+
 tenants (one host serving several people, each a home of their own; docs/design/tenants)
   aio tenant    add <name> [--title T] [--owner <channel>:<id> …] [--machine <name>]
                                                                       (makes <tenants dir>/<name>/; starts it when the daemon runs)
@@ -371,6 +378,7 @@ const HELP_ALIASES: Record<string, string> = { topics: 'topic', console: 'consol
  * either name prints the whole entry. A header after description lines starts a new entry.
  */
 export function commandHelp(name: string): string | undefined {
+  if (name === 'host') return HOST_USAGE;
   const want = HELP_ALIASES[name] ?? name;
   /** Its line says everything: it opened a parenthesis and closed it again. */
   const saysItAll = (line: string) => line.includes('(') && [...line].reduce((d, c) => d + (c === '(' ? 1 : c === ')' ? -1 : 0), 0) === 0;
@@ -466,6 +474,9 @@ export function parseCli(argv: string[]): CliArgs {
         missed: { type: 'string' },
         'to-host': { type: 'boolean' },
         verbose: { type: 'boolean', short: 'v' },
+        version: { type: 'boolean', short: 'V' },
+        console: { type: 'boolean' },
+        listen: { type: 'string' },
         'no-color': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         agent: { type: 'string' },
@@ -713,9 +724,22 @@ function json<T>(text: string, what: string): T {
 const print = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
 async function serve(a: CliArgs): Promise<number> {
+  const overrides = {
+    ...(str(a, 'data-dir') ? { dataDir: str(a, 'data-dir') } : {}),
+    ...(str(a, 'socket') ? { socket: str(a, 'socket') } : {}),
+    ...(a.values.console === true ? { console: true } : {}),
+    ...(str(a, 'listen') ? { listen: str(a, 'listen') } : {}),
+  };
+  if (process.env.AIO_KEEPER_CONTROL === '1') {
+    return serveUnderKeeper({
+      loadOpts: loadOptions(a),
+      ...(str(a, 'token-file') ? { tokenFile: str(a, 'token-file') } : {}),
+      overrides,
+    });
+  }
   // The modules the config names (`modules`, module channel files) first: what they say about the config is read as it resolves.
   const registries = await loadConfigModules(loadOptions(a));
-  const c = config(a, registries);
+  const c = applyServeOverrides(config(a, registries), overrides);
   const tokenFile = str(a, 'token-file');
   // The tenants of this host (docs/design/tenants): none without a `tenants` section, and then nothing changes (TN-5).
   const tenants = new Tenants({ configPath: c.source!.path, registries, ...(testHooksFromEnv(process.env) ? { testHooks: true } : {}) });
@@ -5241,9 +5265,21 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   argv = taken.argv;
   cliTenant = undefined;
   const first = commandName(argv);
-  const hostOnly = first === 'serve' || first === 'tenant';
+  // `aio --version` / `aio -V` (without shadowing `-v` / `--verbose`).
+  if (first === undefined && (argv.includes('--version') || argv.includes('-V'))) {
+    return printHostVersion(argv.includes('--json'), env);
+  }
+  const hostOnly = first === 'serve' || first === 'tenant' || first === 'host';
   if (taken.tenant !== undefined && hostOnly && taken.tenant !== 'default')
-    throw new ConfigError(first === 'serve' ? 'aio serve runs the host with all its tenants; to serve one tenant directory alone: aio serve --config <tenant dir>/aio.config.json' : 'aio tenant acts on the host\'s tenants; drop --tenant');
+    throw new ConfigError(
+      first === 'serve'
+        ? 'aio serve runs the host with all its tenants; to serve one tenant directory alone: aio serve --config <tenant dir>/aio.config.json'
+        : first === 'host'
+          ? 'aio host acts on the host itself; drop --tenant'
+          : 'aio tenant acts on the host\'s tenants; drop --tenant',
+    );
+  // `aio host ...` parses its own options (keeping `--wait` and `--wait-probation` as booleans) and never uses `$AIO_TENANT`.
+  if (first === 'host') return runHostCommand(argv, env);
   // The help needs no tenant.
   const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
   if (wanted !== undefined) cliTenant = findTenant(wanted, argv, env);

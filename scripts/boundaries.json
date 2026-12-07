@@ -12,7 +12,7 @@
     "packages/daemon": {
       "role": "core",
       "root": true,
-      "may": ["packages/protocol", "packages/session", "packages/host-mcp", "packages/kernel", "packages/console"],
+      "may": ["packages/protocol", "packages/session", "packages/host-mcp", "packages/kernel", "packages/console", "packages/keeper"],
       "bundle": ["src/bundle.ts"]
     },
     "packages/testkit": { "role": "test", "may": ["packages/protocol"] },

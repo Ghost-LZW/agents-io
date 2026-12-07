@@ -164,20 +164,41 @@ export class AgUiEndpoint {
   }
 
   async listen(): Promise<string> {
-    const http = createServer((req, res) => void this.handle(req, res));
-    http.on('clientError', (_e, socket) => socket.destroy());
-    await new Promise<void>((resolve, reject) => {
-      http.once('error', reject);
-      http.listen(this.cfg.port, this.cfg.host, () => {
-        http.off('error', reject);
-        resolve();
-      });
-    });
-    http.unref();
-    this.http = http;
-    const a = http.address() as AddressInfo;
-    this.base = `http://${a.family === 'IPv6' ? `[${a.address}]` : a.address}:${a.port}${PATH}`;
-    return this.base;
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
+      const http = createServer((req, res) => void this.handle(req, res));
+      http.on('clientError', (_e, socket) => socket.destroy());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          http.once('error', reject);
+          http.listen(this.cfg.port, this.cfg.host, () => {
+            http.off('error', reject);
+            resolve();
+          });
+        });
+        http.unref();
+        this.http = http;
+        const a = http.address() as AddressInfo;
+        this.base = `http://${a.family === 'IPv6' ? `[${a.address}]` : a.address}:${a.port}${PATH}`;
+        return this.base;
+      } catch (err) {
+        try {
+          http.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && this.cfg.port > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
   async close(): Promise<void> {

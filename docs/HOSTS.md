@@ -1505,6 +1505,29 @@ When `FEATURES` advertises `timers.wake`:
   - `aio timer (set|add|list|ls|cancel|rm|pause|resume) …` — primary agent/local command (works over both local sockets and remote executor `reach.sock` without needing a session key in session-token mode; `aio listen timer …` remains a compatible alias).
   - `aio timers [list] [--session <key>] [--all] [--json]` and `aio timers (pause|resume|cancel) <id> [--kind timer|schedule] [--json]` — owner unified view & controls over the host protocol (`65` for `self_wake_limit` / `expired` / `ambiguous` / `bad_request`, `75` for `limit`, `77` for `forbidden` / `shared_session`).
 
+### 4.44 Two-Slot Host Updates (feature `host.slots`; INVARIANTS TS-1–TS-10)
+
+When the daemon runs under `aio host keep`, a lightweight supervisor (`@agents-io/keeper`) manages two versioned installation slots (`slots/a`, `slots/b`, atomic `slots/current` symlink) sharing one `<dataDir>`. Deployment and operator runbooks are in [DEPLOY.md](DEPLOY.md); design details are in `docs/design/two-slot/README.md`.
+
+- **Feature advertisement (`host.slots`)**: `host.hello` lists `"host.slots"` whenever the daemon runs under `aio host keep` (`AIO_KEEPER_CONTROL=1`). Daemons started directly via `aio serve` omit `"host.slots"`.
+- **Host request `host.slots.status`** (read-only, host-token & Console only; default-denied for backend keys): `{ v: 1, type: "host.slots.status", id }` → `HostSlotsStatus`:
+  - `keeperVersion`, `keeperProtocol` (`1`), `keeperPid`, `keeperRestartNeeded` (`true` when `slots/current` holds a different version than the running keeper process)
+  - `state`: `"steady" | "prewarming" | "handing_over" | "probation" | "stepping_back" | "rescuing" | "degraded"`
+  - `activeSlot` (`"a" | "b" | null`), `currentSymlink` (`"a" | "b" | null`), `dbMinReaderVersion` (authoritative `aio_schema_meta.min_reader_version`)
+  - `slots`: `{ a?: SlotEntry, b?: SlotEntry }` (`version`, `schemaVersion`, `minReaderVersion`, `stagedAt`, `lastServedAt?`, `pid?`, `source?`, `sha256?`, `entry?`)
+  - `probation?`: `{ version, fromVersion, irreversible, startedAt, endsAt, remainingMs, healthyProbes, consecutiveMisses }`
+  - `failed`: `FailedVersion[]` (`{ version, at, stage, reason }`) — quarantined versions refused without `--retry`
+  - `lastHandover?`: `{ at, from, to, outcome, handoverMs, consumerGapMs?, reason? }`
+  - `degradedReason?`, `backupPath?`
+- **Admin status (`AdminStatus.slots`)**: `GET /api/status` on the Console HTTP API includes the same `slots?: HostSlotsStatus` object when running under a keeper.
+- **Host-role opt-in event `slots.changed`**: A host-role connection (`consumer` / `callouts`) passing `optIn: ["slots"]` in `host.hello` receives `{ v: 1, type: "slots.changed", status: HostSlotsStatus }` on every keeper state transition without polling. Mutations (`update`, `rollback`, `keeper-reload`, `restore-backup`) remain local-only over `<slotsDir>/keeper.sock` (`0600`).
+- **Handover & probation guarantees (`TS-1`–`TS-9`)**:
+  - Cold Node.js boot, ESM loading, and config/tenant validation run in `prewarm` with zero SQLite opens, zero channel connects, zero socket binds, and zero harness probes.
+  - Strict single-writer fencing (`host.lock` keyed to `dirname(logPath)`) and strict process-exit serialization (process-group `-pid` `SIGKILL` fallback on hung drain) guarantee zero DB or channel-consumer overlap.
+  - Console `/ws` and remote `aio-exec` links close with WS `1012` (`bye{reason: "host_handover"}`) and a 100 ms flush grace; `aio-exec` fast-reconnects on `[200, 400, 700]` ms jittered steps, and `LocalClient.connect()` retries transient `ENOENT`/`ECONNREFUSED` up to 3.5 s.
+  - Every reversible promotion must pass live health probes (event loop lag, SQLite `SELECT 1`, core listeners, live channel connectivity past `channelGraceMs`, and non-stopped tenants) for `probationMs` (default `10m`) before `slots/current` flips; failure automatically steps back to the previous slot with all live probation rows intact and quarantines the failed version.
+  - **Migration contract (`TS-7`)**: `aio_schema_meta` updates monotonically via `MAX()`. Additive releases keep `MIN_READER_VERSION` unchanged so step-back reopens the live DB cleanly. Breaking migrations (`minReaderVersion > activeSchemaVersion`) are refused by pre-flight `aio host check` with exit `65` (`incompatible_rollback_schema`) unless `--allow-irreversible-migration` is passed (which runs an online `0600` `VACUUM INTO` backup under `<dataDir>/backups/`, flips `slots/current` at cutover, disables automatic step-back to the incompatible slot, and supports manual recovery via `aio host restore-backup <dir> --to-slot <a|b> --yes`).
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1551,6 +1574,14 @@ When `FEATURES` advertises `timers.wake`:
 | `aio replay --input <inputId> [--times N]` | `test.replay`（测试入口，§4.3；只在 `AIO_TEST_HOOKS=1` 时可用） |
 | `aio fault [list] \| drop-response --channel <id> [--account <a>] [--conversation <c>] --next <N> \| clear` | `test.fault`（同上） |
 | `aio tenant list [--json]` / `aio tenant add\|stop\|start\|remove <name>` | `tenant.list` / `tenant.apply`、`tenant.stop`、`tenant.remove`（§4.16）；`add` 先建目录 |
+| `aio host keep [--slots-dir <dir>] [--config <path>] [--token-file <path>] [--probation <dur>] [--seed <dir>] [--link]` | Run the two-slot keeper supervisor (`systemd`/`launchd`/container entrypoint; §4.43, [DEPLOY.md](DEPLOY.md)); host-only (ignores `$AIO_TENANT`); exits `0` clean stop, `1` fatal, `2` usage/config, `75` already running, `130` `SIGINT` |
+| `aio host status [--slots-dir <dir>] [--socket <path>] [--json]` | Queries `keeper.sock` (`status`) or falls back to `host.slots.status` over `aio.sock`; returns `HostSlotsStatus` (§4.43); exits `0` ok, `69` unavailable |
+| `aio host check [<source>] [--config <path>] [--against-schema <n>] [--json]` | Strictly read-only pre-flight check (config, modules, tenants, static schema rollback compatibility) with zero SQLite opens; exits `0` pass, `1` check failed, `2` usage, `65` `incompatible_rollback_schema` |
+| `aio host update <source> [--wait] [--wait-probation] [--timeout <dur>] [--retry] [--probation <dur>] [--allow-irreversible-migration] [--link] [--sha256 <hex>] [--slots-dir <dir>] [--json]` | Stage into spare slot, check, prewarm, hand over, and start probation (`--wait`: until `serving`; `--wait-probation`: until confirmed); exits `0`, `1`, `2`, `65`, `69`, `75`, `124` |
+| `aio host rollback [--wait] [--wait-probation] [--timeout <dur>] [--slots-dir <dir>] [--json]` | Abort probation or roll back from `steady` to the standby slot (schema-gated); exits `0`, `1`, `65`, `69`, `75`, `124` |
+| `aio host restore-backup <dir> --to-slot <a\|b> [--yes] [--slots-dir <dir>] [--json]` | Manual disaster recovery after a failed `--allow-irreversible-migration` (stops daemon, restores `VACUUM INTO` DBs, switches `slots/current` to `--to-slot`; requires `--yes`) |
+| `aio host keeper-reload [--timeout <dur>] [--slots-dir <dir>] [--json]` | Drain active daemon, close & unlink `keeper.sock`, `process.execve` keeper from `slots/current`, and poll until `steady` with `keeperRestartNeeded: false` |
+| `aio host version [--json]` / `aio --version` (`-V`) | Print binary `version`, `protocolVersion`, `schemaVersion`, `minReaderVersion`, and `keeperProtocol` (`-v` remains `--verbose`) |
 | `aio acp --client <名> [--token-file <路径>] [--session <键>]` | 不是宿主命令：编辑器或 t3code 起它当 ACP agent（§4.11），以 `acpServer` 的一个客户端的身份经 `module.connect` 连 socket |
 
 管理员看、清某个后端的积压：`aio tail --consumer backend:<id>`、`aio ack --consumer backend:<id> <cursor>`（用宿主 token；§4.12）。

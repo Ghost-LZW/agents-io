@@ -1,0 +1,385 @@
+# Deploying `agents-io` with Two-Slot Host Updates
+
+`agents-io` supports in-place, sub-second-gap host updates via a built-in two-slot supervisor (`aio host keep`). The keeper manages two versioned installation directories (`slots/a` and `slots/b`) sharing a single `<dataDir>`, prewarming the new version before draining the active daemon so Node.js cold boot, ESM module loading, and config validation happen outside the cutover window.
+
+Both deployment surroundings — **single machines with a service manager (`systemd` / `launchd`)** and **container orchestrators (Docker / Kubernetes)** — run the exact same keeper architecture with zero native addons and zero orchestrator-specific APIs.
+
+---
+
+## 1. Directory Layout, Permissions & Filesystem Requirements
+
+Default `<slotsDir>` is `<dataDir>/slots` (overridable via `--slots-dir <dir>` or `$AIO_SLOTS_DIR`).
+
+```text
+<slotsDir>/                    (mode 0700, owned by service user)
+├── a/                         Slot A installation (self-contained release dir)
+│   ├── slot.json              { version, schemaVersion, minReaderVersion, stagedAt, entry, ... }
+│   └── ...                    packages/daemon/dist/cli.js (or bin/aio) + node_modules/
+├── b/                         Slot B installation
+├── current -> a               Atomic symlink (flipped after probation, or at cutover if irreversible)
+├── keeper.json                (0600) Active slot, PIDs, dbMinReaderVersion, pending, served, failed[]
+├── keeper.sock                (0600) Local control socket & single-keeper liveness lock
+└── .lock                      (0600) Staging/promotion lock with stale-PID recovery
+
+<dataDir>/                     (mode 0700, shared across slots)
+├── log.sqlite                 Primary SQLite WAL database (+ -wal, -shm)
+├── host.lock                  (0600) Kernel-reclaimed data-dir writer lock socket
+├── backups/                   Pre-migration online VACUUM INTO snapshots (0700 dirs, 0600 files, keep last 3)
+├── run/
+│   ├── aio.sock               (0600) Active daemon LocalServer socket
+│   ├── aio.sock.token         (0600) Active host token copy
+│   └── host.token             (0600) Stable auto-provisioned host token (preserved across handovers)
+├── channels/                  Per-channel state directories & SQLite DBs
+├── blobs/                     Blob store
+└── session-files/             Per-PID session overlays
+```
+
+**Important filesystem notes:**
+- **Permissions**: `<dataDir>` and `<slotsDir>` must be `0700` owned by the service user. All lock files, sockets, tokens, `keeper.json`, and SQLite backups are created `0600`.
+- **Unix socket path length**: On macOS (`sun_path` limit 103 bytes) and Linux (107 bytes), keep `<slotsDir>/keeper.sock` and `<dataDir>/run/aio.sock` short. (`host.lock` automatically falls back to a short hashed path under `<tmpdir>/aio-lock-<uid>/` when `<dataDir>/host.lock` exceeds 103 bytes.)
+- **`noexec` mounts**: Pure JavaScript runs via `node <path>` even on `noexec` volumes, **however** if a release bundles native `.node` addons or standalone `aio-exec` binaries, mount `<slotsDir>` **without `noexec`**.
+- **Single-host writer lock**: Never mount the same `<dataDir>` over NFS/SMB or share it across two simultaneous pods/hosts — SQLite WAL requires local POSIX block storage (`ext4`, `xfs`, `apfs`, or a cloud ReadWriteOnce volume).
+
+---
+
+## 2. Single Machine Deployment (`systemd` & `launchd`)
+
+### 2.1 Initial Bootstrap
+
+Seed slot `a` from an unpacked release directory (or built workspace) on first boot:
+
+```bash
+sudo install -d -o aio -g aio -m 0700 /var/lib/agents-io /var/lib/agents-io/slots
+sudo -u aio node /opt/agents-io-seed/packages/daemon/dist/cli.js \
+  host keep \
+  --config /etc/agents-io/aio.config.json \
+  --data-dir /var/lib/agents-io \
+  --slots-dir /var/lib/agents-io/slots \
+  --seed /opt/agents-io-seed
+```
+
+`--seed <dir>` populates `slots/a` and `slots/current -> a` only when `slots/current` is absent or `<seed>` is strictly newer by SemVer, so it never overwrites a newer in-place updated slot on restart.
+
+### 2.2 Linux (`systemd`)
+
+Create `/etc/systemd/system/agents-io.service`:
+
+```ini
+[Unit]
+Description=agents-io Two-Slot Host Keeper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aio
+Group=aio
+WorkingDirectory=/var/lib/agents-io
+Environment=NODE_ENV=production
+Environment=AIO_SLOTS_DIR=/var/lib/agents-io/slots
+# Launches the keeper from slots/current so restarts automatically pick up promoted versions.
+ExecStart=/usr/bin/node /var/lib/agents-io/slots/current/packages/daemon/dist/cli.js \
+  host keep \
+  --config /etc/agents-io/aio.config.json \
+  --data-dir /var/lib/agents-io \
+  --slots-dir /var/lib/agents-io/slots \
+  --probation 10m
+Restart=always
+RestartSec=2
+# Allow full handover/shutdown drain (outbox + lanes + WAL checkpoint, ~15s max).
+TimeoutStopSec=30
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> **Why `KillMode=process`?** The keeper spawns the daemon child in its own process group (`detached: true`) and forwards `SIGTERM` as a structured IPC `drain` before exiting. `KillMode=process` ensures `systemd` sends `SIGTERM` to the keeper (letting it drain the daemon cleanly and preserving detached `aio-hold` / `codex` unix harness daemons across restarts) rather than immediately terminating detached harness workers.
+
+Enable and start:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now agents-io.service
+```
+
+### 2.3 macOS (`launchd`)
+
+Create `~/Library/LaunchAgents/io.agents.host.plist` (or `/Library/LaunchDaemons/io.agents.host.plist` for a system service):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.agents.host</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/var/lib/agents-io/slots/current/packages/daemon/dist/cli.js</string>
+    <string>host</string>
+    <string>keep</string>
+    <string>--config</string>
+    <string>/etc/agents-io/aio.config.json</string>
+    <string>--data-dir</string>
+    <string>/var/lib/agents-io</string>
+    <string>--slots-dir</string>
+    <string>/var/lib/agents-io/slots</string>
+    <string>--probation</string>
+    <string>10m</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/var/lib/agents-io</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AIO_SLOTS_DIR</key>
+    <string>/var/lib/agents-io/slots</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Allow full graceful drain before launchd escalates to SIGKILL. -->
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>/var/lib/agents-io/keeper.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/lib/agents-io/keeper.err.log</string>
+</dict>
+</plist>
+```
+
+Load the service:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.agents.host.plist
+```
+
+---
+
+## 3. Container Orchestrator Deployment (Docker & Kubernetes)
+
+### 3.1 Why One Pod / Container with Keeper Inside Beats Two Pods
+
+`agents-io` owns single-writer SQLite WAL databases (`log.sqlite`, channel DBs, tenant DBs), single-consumer outbound channel connections, and detached local harness daemons (`aio-hold`, `codex` unix).
+
+Running **one pod/container with `aio host keep` inside on a single ReadWriteOnce (RWO) volume** is the recommended container architecture:
+
+| Concern | One Pod with Keeper Inside (RWO Volume) | Two Pods (`RollingUpdate`, `maxSurge: 1`) |
+|---|---|---|
+| **SQLite WAL storage** | 100% POSIX-safe on standard RWO block volumes (`ext4`/`xfs`/cloud disk/Docker volume). | Broken on RWO (`Multi-Attach`); requires unsafe RWX NFS or complex same-node affinity. |
+| **Orchestrator requirements** | Minimal: `docker run`, Compose, `StatefulSet`, or `Deployment` (`strategy: Recreate`). Zero K8s RBAC or custom controllers. | Requires Leases, pod-to-pod drain RPC, custom readiness gates, and scheduling constraints. |
+| **Cutover gap** | Sub-second in-place `aio host update` (no pod scheduling or volume detach/attach). | 15–60 s cloud volume detach/attach + pod boot. |
+| **Detached harnesses (`aio-hold`, `codex`)** | Survive in-place `aio host update` inside the same container PID namespace. | Terminated on every pod replacement. |
+| **Probation & quarantine** | Full 10-minute probation, version quarantine, and automatic step-back built in. | Orchestrator deletes old pod as soon as new pod is Ready. |
+
+Use **in-place `aio host update`** for routine `agents-io` version upgrades, and normal container restarts (`SIGTERM` → keeper drains → volume reattaches → new container starts) for base-image / Node.js runtime upgrades.
+
+### 3.2 Container Entrypoint Pattern (`--seed`)
+
+Bundle the release inside the image at `/opt/agents-io-seed`, mount persistent storage at `/data`, and start `aio host keep` with `--seed /opt/agents-io-seed`:
+
+```dockerfile
+FROM node:24-slim
+WORKDIR /opt/agents-io-seed
+COPY . /opt/agents-io-seed
+
+RUN useradd -r -u 10001 -m aio \
+ && mkdir -p /data /data/slots \
+ && chown -R aio:aio /data /opt/agents-io-seed
+
+USER aio
+ENV AIO_SLOTS_DIR=/data/slots
+VOLUME ["/data"]
+
+ENTRYPOINT ["node", "/opt/agents-io-seed/packages/daemon/dist/cli.js", "host", "keep"]
+CMD ["--config", "/data/aio.config.json", "--data-dir", "/data", "--slots-dir", "/data/slots", "--seed", "/opt/agents-io-seed", "--probation", "10m"]
+```
+
+- On first boot (empty `/data/slots`), `--seed` populates `slots/a` and `slots/current -> a`.
+- On subsequent container restarts, if you already pushed a newer version via `aio host update`, `--seed` sees the active slot is same or newer and leaves it untouched.
+- When you build a newer base image with a newer `agents-io` SemVer, `--seed` upgrades the slot automatically on container startup.
+
+### 3.3 Docker Compose Example
+
+```yaml
+services:
+  agents-io:
+    image: agents-io:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - aio-data:/data
+    ports:
+      - "127.0.0.1:7464:7464"
+      - "7443:7443"
+
+volumes:
+  aio-data:
+```
+
+### 3.4 Kubernetes (`Deployment` with `Recreate` or `StatefulSet` on RWO PVC)
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agents-io-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agents-io-host
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agents-io-host
+  template:
+    metadata:
+      labels:
+        app: agents-io-host
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: host
+          image: registry.example.com/agents-io:0.1.0
+          args:
+            - --config=/data/aio.config.json
+            - --data-dir=/data
+            - --slots-dir=/data/slots
+            - --seed=/opt/agents-io-seed
+            - --probation=10m
+          env:
+            - name: AIO_SLOTS_DIR
+              value: /data/slots
+          ports:
+            - name: console
+              containerPort: 7464
+            - name: executors
+              containerPort: 7443
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: agents-io-data
+```
+
+Trigger an in-place two-slot update inside the running pod without pod replacement or volume detach:
+
+```bash
+kubectl exec deploy/agents-io-host -- \
+  node /data/slots/current/packages/daemon/dist/cli.js \
+  host update https://releases.example.com/agents-io-0.2.0.tar.gz \
+  --sha256 <64-hex-sha256> \
+  --slots-dir /data/slots \
+  --wait-probation \
+  --json
+```
+
+---
+
+## 4. Day-2 Operations Runbook
+
+### Inspect Status
+
+```bash
+aio host status --slots-dir /var/lib/agents-io/slots
+aio host status --slots-dir /var/lib/agents-io/slots --json
+```
+
+Check binary / protocol / schema versions:
+
+```bash
+aio --version
+aio host version --json
+```
+
+### Pre-Flight Validation (Read-Only)
+
+Validate a candidate release directory against your live config and current schema without touching SQLite or interrupting the running daemon:
+
+```bash
+aio host check /path/to/release-0.2.0 --config /etc/agents-io/aio.config.json --against-schema 1 --json
+```
+
+### Standard (Reversible) Update
+
+`<source>` accepts a local directory, a `.tar.gz` / `.tgz` file or `https://` URL (with optional `--sha256 <hex>`), or a JSON manifest (`{ "version", "url", "sha256" }`):
+
+```bash
+# Wait until the new slot is serving (enters 10m probation)
+aio host update https://releases.example.com/agents-io-0.2.0.tar.gz --sha256 <hex> --wait
+
+# Or wait all the way through probation confirmation
+aio host update https://releases.example.com/agents-io-0.2.0.tar.gz --sha256 <hex> --wait-probation --timeout 15m
+```
+
+If a version previously failed probation, it is quarantined in `keeper.json` (`failed[]`) and refused with exit `65` (`version_failed`). After fixing the issue, pass `--retry`:
+
+```bash
+aio host update <source> --retry --wait
+```
+
+### Manual Rollback
+
+Abort an active probation immediately or roll back from `steady` to the standby slot:
+
+```bash
+aio host rollback --wait
+```
+
+### Reloading the Keeper Process (`keeper-reload`)
+
+After a promoted version confirms and flips `slots/current`, the running keeper stays up with zero extra downtime and reports `keeperRestartNeeded: true` if its binary version differs from `slots/current`. Upgrade the keeper process in place via `process.execve` (POSIX / Node 24+):
+
+```bash
+aio host keeper-reload --slots-dir /var/lib/agents-io/slots --timeout 30s
+```
+
+Or simply let your next planned service/container restart launch the keeper from `slots/current`.
+
+### Irreversible Schema Migrations & Backup Recovery
+
+Normal releases are additive-only (`MIN_READER_VERSION` unchanged), so automatic step-back always reopens the live `log.sqlite` preserving all probation-window traffic.
+
+If a release bumps `MIN_READER_VERSION > active.SCHEMA_VERSION`, `aio host update` refuses with exit `65` (`incompatible_rollback_schema`). To proceed intentionally:
+
+1. Run with `--allow-irreversible-migration`:
+   ```bash
+   aio host update <source> --allow-irreversible-migration --wait-probation
+   ```
+   - Before cutover, the active daemon creates an online `VACUUM INTO` backup (`0700` dir, `0600` files) of `log.sqlite`, per-channel SQLite DBs, and all tenant DBs under `<dataDir>/backups/pre-<version>-<timestamp>/` (retaining the last 3 backups).
+   - `slots/current` flips at cutover so a mid-probation crash resumes the new slot rather than boot-looping the incompatible old slot.
+   - Automatic step-back and `aio host rollback` to the incompatible slot are disabled.
+
+2. If disaster recovery to the older slot is ever required (e.g., keeper entered `degraded`), inspect `backupPath` in `aio host status --json` and restore explicitly:
+   ```bash
+   # Dry warning (exits 2 explaining that rows written after the backup will be discarded):
+   aio host restore-backup /var/lib/agents-io/backups/pre-0.3.0-1733600000000 --to-slot a
+
+   # Confirm restoration:
+   aio host restore-backup /var/lib/agents-io/backups/pre-0.3.0-1733600000000 --to-slot a --yes
+   ```
+   `restore-backup` drains any running daemon, atomically replaces the SQLite files (`0600`, removing stale `-wal`/`-shm` sidecars), resets `slots/current` to `--to-slot`, and boots the restored slot.

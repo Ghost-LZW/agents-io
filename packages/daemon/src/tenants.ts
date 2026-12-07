@@ -6,7 +6,9 @@ import {
   canonical,
   readConfigFile,
   tenantsSettings,
+  type ChannelRegistry,
   type GatewayOptions,
+  type GatewayStopOptions,
   type LogFn,
   type Outcome,
   type Registries,
@@ -15,7 +17,7 @@ import {
   type TenantsSettings,
 } from '@agents-io/kernel';
 import type { HostRequestFrame, TenantApplyResult, TenantListResult, TenantRemoveResult, TenantView } from '@agents-io/protocol';
-import { DEFAULT_REMOTE_TARGET } from './bundle.js';
+import { DEFAULT_REMOTE_TARGET, builtinChannels } from './bundle.js';
 import { Gateway, loadConfig, loadConfigModules, type Config } from './defaults.js';
 
 /*
@@ -279,6 +281,20 @@ export interface TenantsOptions {
   testHooks?: boolean;
   /** Start one kernel (default `Gateway.start`; tests). */
   start?: (o: GatewayOptions) => Promise<Gateway>;
+  /** Do not create directories or touch `accounts.json` on disk (used by `aio host check` and `prewarm`). */
+  readOnly?: boolean;
+}
+
+/** Result of `Tenants.prepareAll()` during prewarm / pre-flight check. */
+export interface TenantsPrepareResult {
+  tenants: string[];
+  failed: Array<{ name: string; error: string }>;
+}
+
+/** Result of `Tenants.healthProbe()` during probation / steady monitoring. */
+export interface TenantsHealthProbe {
+  tenantsFailed: number;
+  tenants: Array<{ name: string; state: string; ok: boolean; error?: string }>;
 }
 
 /**
@@ -317,7 +333,7 @@ export class Tenants implements TenantFrames {
     const first = next !== undefined && this.registry === undefined;
     this.settings = next;
     if (next) this.known = next;
-    if (!next) return;
+    if (!next || this.o.readOnly) return;
     if (first || this.registry?.file !== join(next.dir, ACCOUNTS_FILE)) {
       mkdirSync(next.dir, { recursive: true, mode: 0o700 });
       this.registry = new AccountRegistry(join(next.dir, ACCOUNTS_FILE));
@@ -344,9 +360,35 @@ export class Tenants implements TenantFrames {
   }
 
   /**
-   * The default tenant's gateway is running: start every tenant not stopped, in name order. Its
-   * socket already answers, so this runs in the `tenant.*` queue: an `aio tenant start` sent now
-   * waits for it and finds the kernel running, never starts a second one.
+   * Load and validate all enabled tenant configs without opening SQLite, channels, or listeners
+   * (used by two-slot `prewarm` and read-only `aio host check`).
+   */
+  async prepareAll(): Promise<TenantsPrepareResult> {
+    this.refresh();
+    const s = this.settings;
+    if (!s) return { tenants: [], failed: [] };
+    const names = tenantNames(s);
+    const enabled: string[] = [];
+    for (const name of names) {
+      if (!readMeta(tenantDir(s, name)).stopped) enabled.push(name);
+    }
+    const failed: Array<{ name: string; error: string }> = [];
+    await runBounded(enabled, 4, async (name) => {
+      try {
+        await this.prepare(name);
+      } catch (e) {
+        failed.push({ name, error: (e as Error).message });
+      }
+    });
+    failed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return { tenants: enabled, failed };
+  }
+
+  /**
+   * The default tenant's gateway is running: start every tenant not stopped, with bounded
+   * parallelism (concurrency 4) and deterministic name-order account claiming. Its socket already
+   * answers, so this runs in the `tenant.*` queue: an `aio tenant start` sent now waits for it
+   * and finds the kernel running, never starts a second one.
    */
   attach(host: Gateway): Promise<void> {
     this.host = host;
@@ -356,13 +398,67 @@ export class Tenants implements TenantFrames {
   private async attachNow(): Promise<void> {
     const s = this.settings;
     if (!s) return;
-    for (const name of tenantNames(s)) {
+    const names = tenantNames(s);
+    const toStart: string[] = [];
+    for (const name of names) {
       if (this.stopping) break;
       if (readMeta(tenantDir(s, name)).stopped) this.kernels.set(name, { name, state: 'stopped' });
-      else await this.startKernel(name);
+      else toStart.push(name);
+    }
+
+    // Prepare configs with bounded parallelism, preserving deterministic name order for account claims.
+    const preparedMap = new Map<string, Prepared>();
+    const prepErrors = new Map<string, Error>();
+    await runBounded(toStart, 4, async (name) => {
+      if (this.stopping) return;
+      try {
+        preparedMap.set(name, await this.prepare(name));
+      } catch (e) {
+        prepErrors.set(name, e as Error);
+      }
+    });
+
+    // Claim accounts in sorted name order before starting kernels concurrently so TN-6 order is deterministic.
+    const preClaimed = new Set<string>();
+    if (this.registry) {
+      let existingTenants: Set<string>;
+      try {
+        existingTenants = new Set(this.registry.claims().map((c) => c.tenant));
+      } catch {
+        existingTenants = new Set();
+      }
+      for (const name of toStart) {
+        if (this.stopping) break;
+        const prep = preparedMap.get(name);
+        if (!prep) continue;
+        const reg = prep.registries.channelRegistry ?? builtinChannels;
+        this.registry.claim(name, accountsOfConfig(reg, prep.config.channels));
+        if (!existingTenants.has(name)) preClaimed.add(name);
+      }
+    }
+
+    await runBounded(toStart, 4, async (name) => {
+      if (this.stopping) return;
+      const err = prepErrors.get(name);
+      if (err) {
+        const log: LogFn = (level, msg) => this.print(`[aio ${name}] ${level}: ${msg}`);
+        const k: Kernel = { name, state: 'failed', reason: err.message };
+        log('error', `not started: ${k.reason}`);
+        this.kernels.set(name, k);
+        return;
+      }
+      const k = await this.startKernel(name, preparedMap.get(name));
+      if (k.state !== 'running' && preClaimed.has(name)) {
+        try {
+          this.registry?.release(name);
+        } catch {
+          // ignore if registry is unreadable
+        }
+      }
       // Stopped (SIGTERM) while it started: it stops too.
       if (this.stopping) await this.stopKernel(name);
-    }
+    });
+
     const states = [...this.kernels.values()].map((k) => `${k.name} ${k.state}${k.reason ? ` (${k.reason})` : ''}`);
     this.print(`[aio] tenants: ${states.join(', ') || 'none'} (${s.dir})`);
   }
@@ -411,17 +507,88 @@ export class Tenants implements TenantFrames {
     return k;
   }
 
-  private async stopKernel(name: string): Promise<void> {
+  private async stopKernel(name: string, o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[] }> {
     const k = this.kernels.get(name);
-    if (k?.gw) await k.gw.stop().catch((e: Error) => this.print(`[aio ${name}] error: stop: ${e.message}`));
+    let res: { clean: boolean; timedOut: string[] } = { clean: true, timedOut: [] };
+    if (k?.gw) {
+      try {
+        const r = await k.gw.stop(o);
+        res = {
+          clean: r.clean,
+          timedOut: r.timedOut.map((t) => `tenant:${name}:${t}`),
+        };
+      } catch (e) {
+        this.print(`[aio ${name}] error: stop: ${(e as Error).message}`);
+        res = { clean: false, timedOut: [`tenant:${name}:stop_error`] };
+      }
+    }
     this.kernels.set(name, { name, state: 'stopped' });
+    return res;
   }
 
-  /** Every tenant's kernel (SIGTERM; in parallel, each bounded by its own stop, RS-8). */
-  async stopAll(): Promise<void> {
+  /** Every tenant's kernel (SIGTERM or handover drain; in parallel, each bounded by its own stop, RS-8). */
+  async stopAll(o?: GatewayStopOptions): Promise<{ clean: boolean; timedOut: string[] }> {
     this.stopping = true;
     await this.queue.catch(() => undefined);
-    await Promise.all([...this.kernels.keys()].map((n) => this.stopKernel(n)));
+    const results = await Promise.all([...this.kernels.keys()].map((n) => this.stopKernel(n, o)));
+    const timedOut = results.flatMap((r) => r.timedOut);
+    return { clean: results.every((r) => r.clean) && timedOut.length === 0, timedOut };
+  }
+
+  /** Health probe across all non-stopped tenants for two-slot probation / steady monitoring (TS-6). */
+  async healthProbe(): Promise<TenantsHealthProbe> {
+    const names = [...this.kernels.keys()].sort();
+    const tenants: Array<{ name: string; state: string; ok: boolean; error?: string }> = [];
+    let tenantsFailed = 0;
+    for (const name of names) {
+      const k = this.kernels.get(name)!;
+      if (k.state === 'stopped') {
+        tenants.push({ name, state: 'stopped', ok: true });
+        continue;
+      }
+      if (k.state === 'failed' || !k.gw) {
+        tenantsFailed++;
+        tenants.push({ name, state: 'failed', ok: false, ...(k.reason ? { error: k.reason } : {}) });
+        continue;
+      }
+      try {
+        const probe = await k.gw.healthProbe();
+        if (!probe.ok) {
+          tenantsFailed++;
+          tenants.push({ name, state: 'running', ok: false, ...(probe.reason ? { error: probe.reason } : {}) });
+        } else {
+          tenants.push({ name, state: 'running', ok: true });
+        }
+      } catch (e) {
+        tenantsFailed++;
+        tenants.push({ name, state: 'running', ok: false, error: (e as Error).message });
+      }
+    }
+    return { tenantsFailed, tenants };
+  }
+
+  /**
+   * Back up each running tenant's SQLite DBs (`log.sqlite` + channel DBs) into
+   * `join(destDir, 'tenants', tenantName)` (`0700` dirs, `0600` files) (TS-7).
+   */
+  async backupAll(destDir: string): Promise<string[]> {
+    const files: string[] = [];
+    const running = [...this.kernels.values()]
+      .filter((k): k is Kernel & { gw: Gateway } => k.state === 'running' && k.gw !== undefined)
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    if (running.length === 0) return files;
+    const tenantsBackupRoot = join(destDir, 'tenants');
+    mkdirSync(tenantsBackupRoot, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(tenantsBackupRoot, 0o700);
+    } catch {
+      // ignore chmod failure on unsupported filesystems
+    }
+    for (const k of running) {
+      const tenantDest = join(tenantsBackupRoot, k.name);
+      files.push(...k.gw.backupTo(tenantDest));
+    }
+    return files;
   }
 
   /** A tenant's kernel, when it runs (tests, embedding). */
@@ -546,10 +713,26 @@ export class Tenants implements TenantFrames {
 
 /** The platform accounts of a gateway's channels (`ChannelModule.platformAccount`), for the registry. */
 function accountsOf(gw: Gateway, channels: Config['channels']): ({ type: string; account: string } | undefined)[] {
+  return accountsOfConfig(gw.channelRegistry, channels);
+}
+
+function accountsOfConfig(registry: ChannelRegistry, channels: Config['channels']): ({ type: string; account: string } | undefined)[] {
   return channels.map((ch) => {
-    const account = gw.channelRegistry.get(ch.type)?.platformAccount?.(ch);
+    const account = registry.get(ch.type)?.platformAccount?.(ch);
     return account !== undefined ? { type: ch.type, account } : undefined;
   });
+}
+
+async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (index < items.length) {
+      const i = index++;
+      await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
 }
 
 /** A config as written without `channels`: what a live apply cannot change. */
