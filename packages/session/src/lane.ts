@@ -112,6 +112,8 @@ export interface LaneOptions {
   routeOf?: (routeKey: string) => ReplyRoute | undefined;
   /** Human/host requests without `expiresAt` (or a human resolver's `timeoutMs`) are denied after this long (default 10 min). */
   requestTimeoutMs?: number;
+  /** Grace window (ms) after local adopting harness reopen before withdrawing unconfirmed hydrated requests (default 2000). */
+  requestConfirmGraceMs?: number;
   /** How many times an admitted-but-unconsumed input is re-queued before it is rejected (default 1). */
   requeueLimit?: number;
   /**
@@ -338,6 +340,22 @@ interface PendingRequest {
    * may answer, as an owner may type there), never an automatic, model or timeout decision.
    */
   screen?: boolean;
+  /**
+   * Hydrated from `SessionSnapshot.pendingRequests` across a restart (`RS-7`): `false` until the
+   * adopting harness re-offers / confirms `requestId`. Timeout timers are deferred while `false`.
+   */
+  confirmed?: boolean;
+  /** Original `request.opened` timestamp (epoch ms) on hydrated requests, for remaining-timeout arming on confirm. */
+  openedAt?: number;
+}
+
+/** Durable resolution record kept in memory (rebuilt from the session log at construction, RQ-1 / RS-7). */
+interface ResolvedRecord {
+  decision: Decision | null;
+  allowSessionAs?: 'allow_once';
+  secret?: boolean;
+  /** Binding generation in which we already forwarded this decision on a harness re-offer. */
+  replayedGen?: number;
 }
 
 const principalId = (i: InputRecord) => i.origin.principal?.id;
@@ -385,16 +403,18 @@ export class Lane {
   private lastRun: RunSpec | undefined;
   private state: SessionState = 'idle';
   private requests = new Map<string, PendingRequest>();
-  private resolved = new Set<string>();
+  private resolved = new Map<string, ResolvedRecord>();
   private known = new Set<string>();
   private observedInputs = new Map<string, InputRecord>();
   private chain: Promise<unknown> = Promise.resolve();
   private idleWaiters: (() => void)[] = [];
   private closed = false;
   private closeReason = 'lane closed';
+  private withdrawReason: string = LANE_CLOSED;
   private detached = false;
   private preserveQueue = false;
   private adoptionBarrier: { gen: number; promise: Promise<void>; resolve: () => void } | undefined;
+  private confirmTimer: ReturnType<typeof setTimeout> | undefined;
   private dangling: Dangling | undefined;
   /** U20: the last checked turn, whose answer must settle before the next turn starts. */
   private checkedPending: string | undefined;
@@ -798,8 +818,8 @@ export class Lane {
    * revoked executor, `run:*`), queued inputs are rejected right away (`lane_closed: <reason>`,
    * with their reply route so renderers tell the sender).
    */
-  async close(reason = 'lane closed', opts?: { preserveQueue?: boolean }): Promise<void> {
-    this.stopTimers(reason, opts?.preserveQueue);
+  async close(reason = 'lane closed', opts?: { preserveQueue?: boolean; withdrawReason?: string }): Promise<void> {
+    this.stopTimers(reason, opts?.preserveQueue, opts?.withdrawReason);
     await this.session?.close(reason);
   }
 
@@ -885,18 +905,80 @@ export class Lane {
   }
 
   /**
+   * Hydrate durable `snapshot.pendingRequests` into `this.requests` for adoptable harnesses across
+   * a restart (`RS-7`): each entry starts with `confirmed: false` and NO timeout timer armed so a
+   * dead harness's request can never expire as `Denied (timeout)`. When the harness re-offers /
+   * confirms `requestId`, `openRequest()` marks `confirmed = true` without duplicating
+   * `request.opened` and arms the remaining timeout from `openedAt`.
+   */
+  hydratePendingRequests(): string[] {
+    if (this.closed) return [];
+    const snap = this.o.hub.snapshot(this.sessionKey);
+    if (!snap.pendingRequests.length) return [];
+    const observed = this.observeDeclaration();
+    const hydrated: string[] = [];
+    for (const req of snap.pendingRequests) {
+      if (this.requests.has(req.requestId) || this.resolved.has(req.requestId)) continue;
+      const resolver = req.resolver;
+      if (!resolver) continue;
+      const meta = snap.pendingMeta?.[req.requestId];
+      const screen = observed?.answers === 'screen' && req.allowedDecisions.length > 0;
+      const p: PendingRequest = {
+        body: req,
+        resolver,
+        turnId: meta?.turnId,
+        audience: audienceFor(resolver, 'approval'),
+        confirmed: false,
+        ...(meta?.openedAt !== undefined ? { openedAt: meta.openedAt } : {}),
+        ...(screen ? { screen: true } : {}),
+      };
+      this.requests.set(req.requestId, p);
+      hydrated.push(req.requestId);
+    }
+    return hydrated;
+  }
+
+  /**
+   * Drop in-memory unconfirmed hydrated requests without writing `request.resolved` (used when
+   * reopening a temporarily unavailable adopting instance so the durable log stays intact while
+   * `hasPendingRequest` does not report an unopened lane as answerable).
+   */
+  dropUnconfirmedRequests(): void {
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = undefined;
+    for (const [id, p] of [...this.requests]) {
+      if (p.confirmed === false) this.dropPending(id, p);
+    }
+  }
+
+  /**
+   * Withdraw open pending requests left in the log (e.g. idle session on a non-adopting harness
+   * after restart, or a dead adopting harness) by emitting explicit `request.resolved`
+   * (`decision: null, by: 'runtime_cancelled', reason`) for each (`RS-7`, `RQ-2`).
+   */
+  withdrawLeftoverRequests(reason: string = HOST_RESTARTED): Promise<string[]> {
+    return this.serial(async () => {
+      if (this.closed || this.detached) return [];
+      return this.withdrawPending(reason, () => true);
+    });
+  }
+
+  /**
    * Open the harness now instead of on the first input, e.g. so a resumed session
    * can adopt a turn that is still running natively. `run` defaults to the last turn's.
    * Awaits `adoptionBarrier` so initial events queued on open (`session.bound`,
-   * `turn.adopted`) drain through `consume()` before callers proceed to `restoreQueued()`.
-   * When `opts.settleNow` is true (daemon startup recovery), awaits `settleLeftover()`
-   * before returning if `this.dangling` was not adopted.
+   * `turn.adopted`, re-offered `request.opened`) drain through `consume()` before callers
+   * proceed to `restoreQueued()`. When `opts.settleNow` is true (daemon startup recovery),
+   * awaits `settleLeftover()` before returning if `this.dangling` was not adopted.
    */
-  async open(run?: RunSpec, opts?: { settleNow?: boolean }): Promise<void> {
+  async open(run?: RunSpec, opts?: { settleNow?: boolean; confirmGraceMs?: number }): Promise<void> {
     let barrier: Promise<void> | undefined;
     await this.serial(async () => {
       if (this.closed) return;
-      await this.ensureSession(run ?? this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] })));
+      const targetRun = run ?? this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] }));
+      const targetAdapter = this.o.harnessFor ? this.o.harnessFor(targetRun.harness, targetRun) : this.o.harness;
+      if (targetAdapter.adopts === true) this.hydratePendingRequests();
+      await this.ensureSession(targetRun);
       barrier = this.adoptionBarrier?.promise;
     });
     if (barrier) await barrier;
@@ -906,6 +988,23 @@ export class Lane {
       this.adoptionChecked = true;
       if (opts?.settleNow) await this.settleLeftover();
       else setTimeout(() => void this.settleLeftover().catch(() => undefined), 0);
+    }
+    // RS-7: for local adopting harnesses (not durable/remote bindings whose rebind is async),
+    // schedule withdrawal of any hydrated unconfirmed or unhydrated legacy requests within grace.
+    if (!this.closed && !this.detached && !this.dangling && !this.isDurableBinding()) {
+      const hasUnconfirmed =
+        [...this.requests.values()].some((p) => p.confirmed === false) ||
+        this.o.hub.snapshot(this.sessionKey).pendingRequests.some((r) => !this.requests.has(r.requestId));
+      if (hasUnconfirmed) {
+        const graceMs = opts?.confirmGraceMs ?? this.o.requestConfirmGraceMs ?? UNCONFIRMED_REQUEST_GRACE_MS;
+        if (graceMs <= 0) {
+          await this.serial(async () => {
+            if (!this.closed && !this.detached) this.withdrawUnconfirmed(HOST_RESTARTED);
+          });
+        } else {
+          this.scheduleUnconfirmedWithdrawal(graceMs);
+        }
+      }
     }
   }
 
@@ -996,10 +1095,10 @@ export class Lane {
    * adopt (its process died with the previous host). No-op when there is none or one runs.
    * If restored queued inputs were waiting behind `dangling`, pumps them now.
    */
-  settleLeftover(): Promise<void> {
+  settleLeftover(reason: string = HOST_RESTARTED): Promise<void> {
     return this.serial(async () => {
       if (!this.turn && !this.closed && !this.detached) {
-        this.settleDangling();
+        this.settleDangling(reason);
         if (this.queue.length && !this.turn && !this.closed) await this.pump();
       }
     });
@@ -1018,12 +1117,30 @@ export class Lane {
     this.stopTimers(reason, opts?.preserveQueue);
   }
 
-  private stopTimers(reason: string, preserveQueue?: boolean): void {
+  private stopTimers(reason: string, preserveQueue?: boolean, withdrawReason?: string): void {
     this.closed = true;
     this.closeReason = reason;
     this.preserveQueue = preserveQueue ?? (this.detached && this.keepsQueue());
+    this.withdrawReason = withdrawReason ?? (this.preserveQueue ? HOST_RESTARTED : LANE_CLOSED);
     this.adoptionBarrier?.resolve();
     this.adoptionBarrier = undefined;
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = undefined;
+    if (!this.detached) {
+      // On clean non-detach close, withdraw idle open requests immediately (and any open requests
+      // with no live session to end a turn) so no dead request stays open in the log (RS-7).
+      for (const [id, p] of [...this.requests]) {
+        const ownedByActiveTurn = this.turn !== undefined && p.turnId === this.turn.turnId && this.session !== undefined;
+        if (ownedByActiveTurn) continue;
+        this.dropPending(id, p);
+        this.resolved.set(id, { decision: null });
+        this.emit({
+          ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+          audience: p.audience,
+          body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason: this.withdrawReason },
+        });
+      }
+    }
     for (const p of this.requests.values()) {
       if (p.timer) clearTimeout(p.timer);
       p.abort?.abort();
@@ -1262,6 +1379,23 @@ export class Lane {
   /** Whether `requestId` is currently live and awaiting resolution in this lane. */
   hasPendingRequest(requestId: string): boolean {
     return this.requests.has(requestId);
+  }
+
+  /**
+   * Whether `requestId` may be answered right now (`RS-7`, `RQ-1`): true for confirmed requests
+   * and for durable/remote bindings (which commit `request.resolved` + `prepareRespond` atomically
+   * even while offline); false for unconfirmed hydrated requests on local adopting harnesses until
+   * the harness confirms the request is still live.
+   */
+  isRequestAnswerable(requestId: string): boolean {
+    const p = this.requests.get(requestId);
+    if (!p) return false;
+    if (p.confirmed === false && !this.isDurableBinding()) return false;
+    return true;
+  }
+
+  private isDurableBinding(): boolean {
+    return this.adapter.dispatch === 'durable' || this.session?.prepareRespond !== undefined;
   }
 
   private observeDeclaration(): ObserveDeclaration | null {
@@ -1618,10 +1752,24 @@ export class Lane {
    */
   private rebuildContext(events: SessionEvent[]): void {
     const records = new Map<string, InputRecord>();
+    const reqAllowSessionAs = new Map<string, 'allow_once'>();
+    const reqSecret = new Map<string, boolean>();
     for (const e of events) {
       const b = e.body;
       // Admitted by an earlier host: the same input id again is a duplicate (IN-5 across restarts).
       if (b.t === 'input.admitted' && b.disposition !== 'observe_only') this.known.add(b.inputId);
+      if (b.t === 'request.opened') {
+        if (b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once') reqAllowSessionAs.set(b.requestId, 'allow_once');
+        if (b.questions?.some((q) => q.secret)) reqSecret.set(b.requestId, true);
+      } else if (b.t === 'request.resolved' && !this.resolved.has(b.requestId)) {
+        const allowSessionAs = reqAllowSessionAs.get(b.requestId);
+        const secret = reqSecret.get(b.requestId);
+        this.resolved.set(b.requestId, {
+          decision: b.decision,
+          ...(allowSessionAs ? { allowSessionAs } : {}),
+          ...(secret ? { secret: true } : {}),
+        });
+      }
       if (b.t === 'input.admitted' && b.input) {
         records.set(b.inputId, b.input);
         this.notePerson(b.input);
@@ -1740,20 +1888,87 @@ export class Lane {
   }
 
   /**
-   * A turn left open by an earlier host that no harness adopted: its outcome is unknown,
-   * and its inputs the harness did not report consumed are rejected (`host_restarted`,
-   * no route: the turn's card, finalized as ambiguous, already tells the sender).
+   * A turn left open by an earlier host that no harness adopted: withdraw every open request
+   * belonging to it (`decision: null, by: 'runtime_cancelled', reason`) BEFORE `turn.completed`,
+   * settle the turn `ambiguous`, and reject its unconsumed inputs (`host_restarted`, no route:
+   * the turn's card, finalized as ambiguous, already tells the sender).
    */
-  private settleDangling(): void {
+  private settleDangling(reason: string = HOST_RESTARTED): void {
     const d = this.dangling;
     if (!d) return;
     this.dangling = undefined;
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = undefined;
+    this.withdrawPending(
+      reason,
+      (_id, p, meta) => {
+        const tid = p?.turnId ?? meta?.turnId;
+        return tid === undefined || tid === d.turnId;
+      },
+      d.turnId,
+    );
     this.emit({
       turnId: d.turnId,
       body: { t: 'turn.completed', turnId: d.turnId, status: 'ambiguous', error: { code: 'host_restarted', retryable: false, message: 'turn was running when the previous host stopped' } },
     });
     const left = unsettledInputsOf(this.o.hub.log.read(this.sessionKey, 0), d.turnId, d.inputIds);
     if (left.length) this.emit({ body: { t: 'input.rejected', inputIds: left, reason: HOST_RESTARTED } });
+  }
+
+  private scheduleUnconfirmedWithdrawal(ms: number): void {
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = undefined;
+      void this.serial(async () => {
+        if (!this.closed && !this.detached) this.withdrawUnconfirmed(HOST_RESTARTED);
+      }).catch(() => undefined);
+    }, ms);
+    this.confirmTimer.unref?.();
+  }
+
+  private withdrawUnconfirmed(reason: string): string[] {
+    return this.withdrawPending(reason, (_id, p) => p === undefined || p.confirmed === false);
+  }
+
+  private withdrawPending(
+    reason: string,
+    predicate: (requestId: string, p: PendingRequest | undefined, meta?: { openedAt: number; turnId?: string }) => boolean,
+    fallbackTurnId?: string,
+  ): string[] {
+    const snap = this.o.hub.snapshot(this.sessionKey);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const [id, p] of [...this.requests]) {
+      seen.add(id);
+      const meta = snap.pendingMeta?.[id];
+      if (!predicate(id, p, meta)) continue;
+      this.dropPending(id, p);
+      this.resolved.set(id, { decision: null });
+      out.push(id);
+      const turnId = p.turnId ?? meta?.turnId ?? fallbackTurnId;
+      this.emit({
+        ...(turnId !== undefined ? { turnId } : {}),
+        audience: p.audience,
+        body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason },
+      });
+    }
+    for (const req of snap.pendingRequests) {
+      if (seen.has(req.requestId) || this.resolved.has(req.requestId)) continue;
+      const meta = snap.pendingMeta?.[req.requestId];
+      if (!predicate(req.requestId, undefined, meta)) continue;
+      this.resolved.set(req.requestId, { decision: null });
+      seen.add(req.requestId);
+      out.push(req.requestId);
+      const turnId = meta?.turnId ?? fallbackTurnId;
+      const audience = req.resolver ? audienceFor(req.resolver, 'approval') : 'approval';
+      this.emit({
+        ...(turnId !== undefined ? { turnId } : {}),
+        audience,
+        body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled', reason },
+      });
+    }
+    if (out.length && !this.closed) this.refreshState();
+    return out;
   }
 
   /**
@@ -2081,10 +2296,12 @@ export class Lane {
               settled = true;
             },
           );
+          // Keep this 0ms timer ref'd: during daemon startup Step 6 (before LocalServer/modules
+          // listen in Step 9), an unref'd timer allows Node.js to exit cleanly with 0 ref'd handles
+          // while `Lane.open()` is still awaiting `adoptionBarrier`. Always cleared in `finally`.
           const timer = setTimeout(() => {
             if (!settled) markDrained();
           }, 0);
-          timer.unref?.();
           try {
             step = await nextP;
           } finally {
@@ -2132,10 +2349,25 @@ export class Lane {
     this.unsubItemDiff?.();
     this.unsubItemDiff = undefined;
     this.session = undefined;
+    clearTimeout(this.confirmTimer);
+    this.confirmTimer = undefined;
     const t = this.turn;
     if (t && !t.starting) {
       // The harness died mid-turn: outcome unknown, never auto-retried.
       await this.finishTurn(t, { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'harness_closed', retryable: false } }, undefined, gen);
+    }
+    if (!this.detached && this.requests.size > 0) {
+      const reason = this.closed ? this.withdrawReason : 'harness_closed';
+      for (const [id, p] of [...this.requests]) {
+        this.dropPending(id, p);
+        this.resolved.set(id, { decision: null });
+        this.emit({
+          ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+          audience: p.audience,
+          body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason },
+        });
+      }
+      if (!this.closed) this.refreshState();
     }
     return true;
   }
@@ -2231,9 +2463,11 @@ export class Lane {
         if (this.resolved.has(b.requestId)) return; // we already answered it (first wins)
         const p = this.requests.get(b.requestId);
         if (p) this.dropPending(b.requestId, p);
-        this.resolved.add(b.requestId);
         // Secret question answers must never enter the durable log or external streams, even if resolved harness-side.
-        const decision = p?.body.questions?.some((q) => q.secret) && b.decision?.kind === 'answer' ? null : b.decision;
+        const secret = p?.body.questions?.some((q) => q.secret) ? true : undefined;
+        const decision = secret && b.decision?.kind === 'answer' ? null : b.decision;
+        const allowSessionAs = p?.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
+        this.resolved.set(b.requestId, { decision, ...(allowSessionAs ? { allowSessionAs } : {}), ...(secret ? { secret } : {}) });
         let by = b.by;
         if (typeof b.by === 'object') {
           const cleanWhere = sanitizeWhere(b.by.where) ?? (b.by.kind === 'harness' && Boolean(this.observeDecl) ? 'terminal' : undefined);
@@ -2242,7 +2476,14 @@ export class Lane {
             by = cleanWhere !== undefined ? { ...rest, where: cleanWhere } : rest;
           }
         }
-        const body = by === b.by && decision === b.decision ? b : { ...b, decision, by };
+        const reason =
+          b.reason === undefined && this.closed && !this.detached && decision === null && by === 'runtime_cancelled'
+            ? this.withdrawReason
+            : b.reason;
+        const body =
+          by === b.by && decision === b.decision && reason === b.reason
+            ? b
+            : { ...b, decision, by, ...(reason !== undefined ? { reason } : {}) };
         this.emitHarness(e, gen, { ...(p ? { audience: p.audience } : {}), ...(body === b ? {} : { body }) });
         this.refreshState();
         return;
@@ -2425,11 +2666,16 @@ export class Lane {
 
   /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
   private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
+    const cancelReason = this.closed ? this.withdrawReason : b.error?.code === 'harness_closed' ? 'harness_closed' : undefined;
     for (const [id, p] of [...this.requests]) {
       if (p.turnId !== t.turnId) continue;
       this.dropPending(id, p);
-      this.resolved.add(id);
-      this.emit({ turnId: t.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled' } });
+      this.resolved.set(id, { decision: null });
+      this.emit({
+        turnId: t.turnId,
+        audience: p.audience,
+        body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', ...(cancelReason ? { reason: cancelReason } : {}) },
+      });
     }
     // admitted ≠ consumed: consuming inputs we never gave this turn means the harness merged on its own.
     const status = b.status === 'completed' && t.foreignConsumed ? 'ambiguous' : b.status;
@@ -2492,21 +2738,86 @@ export class Lane {
   // ---- requests -----------------------------------------------------------
 
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
-    // Harnesses replay pending requests after a reconnect; the original is still waiting on its resolver.
-    if (this.requests.has(b.requestId)) return;
+    const observed = this.observeDeclaration();
+    // Already resolved (including from an earlier host's durable log after a crash between
+    // logging `request.resolved` and writing `respond` to the harness socket): never re-open to
+    // humans; forward the logged decision once so the harness never deadlocks (RQ-1, RS-7).
+    const already = this.resolved.get(b.requestId);
+    if (already) {
+      if (already.replayedGen === gen) return;
+      already.replayedGen = gen;
+      if (observed && (observed.answers === 'none' || observed.answers === 'screen')) return;
+      const toHarness: Decision =
+        already.decision === null
+          ? { kind: 'deny', message: 'request already cancelled or secret answer unavailable after restart' }
+          : already.decision.kind === 'allow_session' && already.allowSessionAs === 'allow_once'
+            ? { kind: 'allow_once' }
+            : already.decision;
+      const s = this.session;
+      if (s) {
+        try {
+          await s.respond(b.requestId, toHarness);
+        } catch (err) {
+          this.emit({ ...(e.turnId ? { turnId: e.turnId } : {}), level: 'detail', body: { t: 'notice', code: 'other', message: `respond replay failed: ${errMsg(err)}` } });
+        }
+      }
+      return;
+    }
+    // Harnesses replay pending requests after a reconnect or restart adoption: confirm hydrated
+    // entries without duplicating `request.opened` and arm remaining timeout from `openedAt`.
+    const existing = this.requests.get(b.requestId);
+    if (existing) {
+      if (existing.confirmed === false) {
+        existing.confirmed = true;
+        if (
+          ![...this.requests.values()].some((r) => r.confirmed === false) &&
+          !this.o.hub.snapshot(this.sessionKey).pendingRequests.some((r) => !this.requests.has(r.requestId))
+        ) {
+          clearTimeout(this.confirmTimer);
+          this.confirmTimer = undefined;
+        }
+        if (existing.resolver.kind === 'auto') {
+          await this.settle(b.requestId, existing.resolver.decision, { kind: 'auto' });
+          return;
+        }
+        if (existing.resolver.kind === 'model') {
+          const ctx = this.context(existing.turnId ?? e.turnId);
+          const owner = this.turn?.owner ?? null;
+          if (!this.o.modelReviewer) {
+            const next = existing.resolver.escalate ?? (await this.escalate(existing.body, ctx));
+            existing.resolver = next;
+            existing.audience = audienceFor(next, 'approval');
+            this.emit({ turnId: existing.turnId, generation: gen, audience: existing.audience, body: { ...existing.body, resolver: next } });
+            if (next.kind === 'auto') {
+              await this.settle(b.requestId, next.decision, { kind: 'auto' });
+              return;
+            }
+            this.arm(b.requestId, existing);
+          } else {
+            this.startReview(b.requestId, existing, existing.resolver, ctx, owner, gen, e.native);
+          }
+        } else if (
+          (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
+          !existing.screen &&
+          !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed)
+        ) {
+          this.arm(b.requestId, existing);
+        }
+        this.refreshState();
+      }
+      return;
+    }
     // An observed terminal agent that takes no answers from here (docs/design/observe-only §6, herdr's
     // `blocked`): its request is answered in its terminal only. Not the policy's: it waits, shown as
     // needing a person (nobody here can resolve it), with no deadline, until the harness resolves it
     // or its turn ends; never denied for want of someone to ask.
-    const observed = this.observeDeclaration();
     // A pane's menu card (`answers: "screen"`) has choices; a request without any there (the executor's
     // choiceless "waiting in its terminal") is answered in the terminal only, as with `none`.
     if (observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
     if (observed && (observed.answers === 'none' || observed.answers === 'screen')) {
       const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
-      const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience) };
+      const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), confirmed: true };
       this.requests.set(b.requestId, p);
-      this.resolved.delete(b.requestId);
       this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
       this.refreshState();
       return;
@@ -2538,9 +2849,8 @@ export class Lane {
       }
     }
     // A request without a turn id opened during a turn belongs to it; one opened while idle to no turn.
-    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience) };
+    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), confirmed: true };
     this.requests.set(b.requestId, p);
-    this.resolved.delete(b.requestId);
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
 
     switch (resolver.kind) {
@@ -2578,9 +2888,8 @@ export class Lane {
       const route = ctx.replyRoute;
       resolver = { kind: 'human', principals: owner ? [owner] : [], routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
     }
-    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true };
+    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true, confirmed: true };
     this.requests.set(b.requestId, p);
-    this.resolved.delete(b.requestId);
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
     this.refreshState();
   }
@@ -2649,7 +2958,9 @@ export class Lane {
   private arm(id: string, p: PendingRequest): void {
     if (p.timer) clearTimeout(p.timer);
     const own = p.resolver.kind === 'human' ? p.resolver.timeoutMs : undefined;
-    const ms = p.body.expiresAt !== undefined ? Math.max(0, p.body.expiresAt - Date.now()) : (own ?? this.o.requestTimeoutMs ?? 600_000);
+    const timeoutMs = own ?? this.o.requestTimeoutMs ?? 600_000;
+    const deadline = p.body.expiresAt !== undefined ? p.body.expiresAt : (p.openedAt ?? Date.now()) + timeoutMs;
+    const ms = Math.max(0, deadline - Date.now());
     p.timer = setTimeout(() => {
       void this.serial(() => this.settle(id, { kind: 'deny', message: 'request timed out' }, 'timeout'));
     }, ms);
@@ -2663,30 +2974,32 @@ export class Lane {
   }
 
   /** Record and deliver a decision. First caller wins; later ones get false. */
-  private async settle(id: string, decision: Decision, by: ResolvedBy): Promise<boolean> {
+  private async settle(id: string, decision: Decision, by: ResolvedBy, reason?: string): Promise<boolean> {
     const p = this.requests.get(id);
     if (!p) return false;
     // The native answer still goes to the harness, but a secret field never enters
     // the durable session event log or another channel's event stream.
-    const recorded = p.body.questions?.some((q) => q.secret) && decision.kind === 'answer' ? null : decision;
+    const secret = p.body.questions?.some((q) => q.secret) ? true : undefined;
+    const recorded = secret && decision.kind === 'answer' ? null : decision;
     // The host keeps "always" itself (human resolver `allowSessionAs`): the harness gets a plain allow.
-    const toHarness: Decision =
-      decision.kind === 'allow_session' && p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
+    const allowSessionAs = p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
+    const toHarness: Decision = decision.kind === 'allow_session' && allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
     // A pane's card gets keys only from a person (or the host on a named one's behalf): a cancelled or timed-out one presses nothing.
     const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
     const s = this.session;
+    const body: BodyOf<'request.resolved'> = { t: 'request.resolved', requestId: id, decision: recorded, by, ...(reason !== undefined ? { reason } : {}) };
     if (pressed && s?.prepareRespond) {
       // Durable respond (host-executor §9.3, HX-11): `request.resolved` and the outbox row commit in one log transaction.
       // Mutate in-memory request state only after the batch commits so a rollback leaves the request open for retry.
       this.o.hub.batch(() => {
-        this.emit({ turnId: p.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: recorded, by } });
+        this.emit({ turnId: p.turnId, audience: p.audience, body });
         s.prepareRespond!(id, toHarness);
       });
     } else {
-      this.emit({ turnId: p.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: recorded, by } });
+      this.emit({ turnId: p.turnId, audience: p.audience, body });
     }
     this.dropPending(id, p);
-    this.resolved.add(id);
+    this.resolved.set(id, { decision: recorded, ...(allowSessionAs ? { allowSessionAs } : {}), ...(secret ? { secret } : {}) });
     try {
       if (pressed) await s?.respond(id, toHarness);
     } catch (err) {
@@ -2699,6 +3012,11 @@ export class Lane {
   private async resolveCommand(requestId: string, decision: Decision, origin: Origin, onBehalfOf?: string): Promise<CommandResult> {
     const p = this.requests.get(requestId);
     if (!p) return { ok: false, reason: this.resolved.has(requestId) ? 'already_resolved' : 'unknown_request' };
+    // Local adopting harness hydrated request not yet confirmed by harness re-offer: refuse
+    // retryably instead of settling a potentially dead request or losing a secret answer (RS-7, RQ-1).
+    if (p.confirmed === false && !this.isDurableBinding()) {
+      return { ok: false, reason: 'request_reattaching' };
+    }
     let by: ResolvedBy;
     const whereRaw = sanitizeWhere(origin.adapter);
     const whereObj = whereRaw ? { where: whereRaw } : {};
@@ -2768,6 +3086,8 @@ export const STALL_REQUEUE_CODE = 'idle_timeout';
 export const AGENT_BLOCKED = 'agent_blocked';
 /** How long a pane-hosted session keeps trying a refused input (session-placement §5.2). */
 export const BLOCKED_RETRY_MS = 10 * 60_000;
+/** Grace window (ms) after local adopting harness reopen before withdrawing unconfirmed hydrated requests. */
+export const UNCONFIRMED_REQUEST_GRACE_MS = 2_000;
 /** `input.rejected` reason prefix: the lane closed (stop, restart, detach) with the input still queued. */
 export const LANE_CLOSED = 'lane_closed';
 /** `input.rejected` reason: an earlier host process left the input unsettled (a crash, or its turn was never adopted). */
@@ -2833,6 +3153,31 @@ export function settleLeftoverInputs(hub: Hub, sessionKey: string, reason: strin
   const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id));
   if (!ids.length) return [];
   hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'input.rejected', inputIds: ids, reason } });
+  return ids;
+}
+
+/**
+ * Open requests left in `snapshot.pendingRequests` for sessions that cannot open a lane
+ * (ended sessions, removed agents): emit explicit `request.resolved` (`decision: null`,
+ * `by: 'runtime_cancelled'`, `reason`) so no ghost pending requests remain (`RS-7`, `RQ-2`).
+ */
+export function withdrawLeftoverRequestsFromLog(hub: Hub, sessionKey: string, reason: string = HOST_RESTARTED): string[] {
+  const snap = hub.snapshot(sessionKey);
+  if (!snap.pendingRequests.length) return [];
+  const ids: string[] = [];
+  for (const req of snap.pendingRequests) {
+    const meta = snap.pendingMeta?.[req.requestId];
+    const audience = req.resolver ? audienceFor(req.resolver, 'approval') : 'approval';
+    hub.append(sessionKey, {
+      ts: Date.now(),
+      ...(meta?.turnId !== undefined ? { turnId: meta.turnId } : {}),
+      level: 'primary',
+      audience,
+      durability: 'durable',
+      body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled', reason },
+    });
+    ids.push(req.requestId);
+  }
   return ids;
 }
 

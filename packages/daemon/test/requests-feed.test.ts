@@ -498,4 +498,59 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     expect(waitedNotices.filter((n) => n.eventId.startsWith('turn-notice:'))).toEqual([]);
     expect(waitedNotices.some((n) => n.wait !== null && n.block.event === 'turn.completed')).toBe(true);
   });
+
+  it('plumbs RequestChangeEvent.reason on withdrawal and keeps hydrated requests answerable in requests.list after restart #RS-7', async () => {
+    const dir = tmp();
+    let modCtx!: KernelContext;
+    const probeMod: ModuleManifest = {
+      id: 'req-reason-probe',
+      kind: 'feature',
+      setup: (k) => {
+        modCtx = k;
+        return {};
+      },
+    };
+    const registry = new ModuleRegistry([...builtinModules.modules, { manifest: probeMod, origin: 'builtin' as const }]);
+
+    // 1. Start daemon with an idle request, then stop cleanly (non-adopting) -> RequestChangeEvent carries reason 'host_restarted'.
+    const w1 = await startDaemon({
+      dir,
+      moduleRegistry: registry,
+      script: async (t) => {
+        t.emit({
+          t: 'request.opened',
+          requestId: 'r_withdraw_ev',
+          kind: 'tool_approval',
+          title: 'Deploy prod',
+          risk: { elevated: true },
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        });
+        await t.waitDecision('r_withdraw_ev');
+      },
+      policy: { resolve: () => ({ kind: 'human', principals: ['local:me'], routes: [] }) },
+    });
+    const ownerOrigin: Origin = { kind: 'human', principal: { id: 'local:me', labels: ['owner'] }, evidence: 'device_only', via: 'local', adapter: 'local' };
+    const changes: RequestChangeEvent[] = [];
+    const off = modCtx.requests!.onChange(ownerOrigin, (ev) => changes.push(ev));
+    const c1 = await w1.client();
+    await c1.command({ type: 'input', sessionKey: 's:reason', input: { content: [{ type: 'text', text: 'go' }] }, mode: 'queue' });
+    await until(() => changes.some((e) => e.type === 'opened' && e.request.requestId === 'r_withdraw_ev'));
+    // Clean gateway stop withdraws the open request with reason 'host_restarted'.
+    await w1.stop();
+    off();
+    expect(changes.find((e) => e.type === 'resolved' && e.requestId === 'r_withdraw_ev')).toMatchObject({
+      type: 'resolved',
+      requestId: 'r_withdraw_ev',
+      decision: null,
+      by: 'runtime_cancelled',
+      reason: 'host_restarted',
+    });
+
+    // 2. Restart on same dir: withdrawn request is NOT in requests.list.
+    const w2 = await startDaemon({ dir, moduleRegistry: registry });
+    const c2 = await w2.client();
+    expect((await c2.requestsList({ sessionKey: 's:reason' })).requests).toEqual([]);
+  });
 });

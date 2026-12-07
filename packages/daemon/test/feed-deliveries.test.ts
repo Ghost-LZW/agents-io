@@ -1249,4 +1249,99 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
     expect(ownerDmCh.sent).toHaveLength(2);
     await fd2.stop();
   });
+
+  it('closes withdrawn receipts with [Withdrawn] and reason on card, editable plain, and non-editable channels, while keeping hydrated adoptable receipts open #FD-5 #RS-7', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const outbox = new Outbox(new MemoryOutboxStore(), hub);
+    const cardCh = new FakeChannel('card-bot', CARD_EDIT_CAPS);
+    const plainEditCh = new FakeChannel('plain-edit', NO_BUTTONS_EDIT_CAPS);
+    const plainNoEditCh = new FakeChannel('plain-ro', NO_BUTTONS_NO_EDIT_CAPS);
+    const pending = new Set<string>(['s:adopt/r_live', 's:dead/r_gone']);
+
+    const makeFd = () =>
+      new FeedDeliverer({
+        db,
+        rules: [
+          { id: 'c1', enabled: true, when: ['request'], to: { channel: 'card-bot', account: 'default', conversationId: 'chat-c' } },
+          { id: 'p1', enabled: true, when: ['request'], to: { channel: 'plain-edit', account: 'default', conversationId: 'chat-p' } },
+          { id: 'n1', enabled: true, when: ['request'], to: { channel: 'plain-ro', account: 'default', conversationId: 'chat-n' } },
+        ],
+        owners: () => ['owner:alice'],
+        ownerRoute: () => null,
+        hub,
+        hasPendingRequest: (sk, rid) => pending.has(`${sk}/${rid}`),
+        resolveRequest: async () => ({ ok: true }),
+        isOwnerObservedSession: () => false,
+        agentOf: () => 'dev',
+        channelFor: (r) => {
+          if (r.channel === 'card-bot') return { adapter: cardCh, account: 'default' };
+          if (r.channel === 'plain-edit') return { adapter: plainEditCh, account: 'default' };
+          if (r.channel === 'plain-ro') return { adapter: plainNoEditCh, account: 'default' };
+          return undefined;
+        },
+        configuredAccounts: () => ['default'],
+        outbox,
+        waits: { dispatcher: { registry: { db, get: () => undefined } }, routeOf: () => undefined } as never,
+        turnNoticeAfterMs: () => 0,
+        log: () => {},
+      });
+
+    const fd1 = makeFd();
+    fd1.start();
+    const mkReq = (requestId: string, title: string): BodyOf<'request.opened'> => ({
+      t: 'request.opened',
+      requestId,
+      kind: 'tool_approval',
+      title,
+      risk: {},
+      allowedDecisions: ['allow_once', 'deny'],
+      allowAlways: false,
+      defaultDeny: true,
+      resolver: { kind: 'human', principals: ['owner:alice'], routes: [] },
+    });
+    fd1.onRequestOpened('s:adopt', mkReq('r_live', 'Keep alive'), { openedAt: Date.now() });
+    fd1.onRequestOpened('s:dead', mkReq('r_gone', 'Run build'), { openedAt: Date.now() });
+    await until(() => cardCh.sent.length === 2 && plainEditCh.sent.length === 2 && plainNoEditCh.sent.length === 2);
+    await fd1.stop();
+
+    // Simulate restart: s:adopt/r_live is hydrated & still pending; s:dead/r_gone was withdrawn with host_restarted.
+    pending.delete('s:dead/r_gone');
+    hub.append('s:dead', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      body: { t: 'request.resolved', requestId: 'r_gone', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+    });
+
+    const fd2 = makeFd();
+    fd2.start();
+    await until(() => cardCh.sent[1]!.edits.length === 1 && plainEditCh.sent[1]!.edits.length === 1 && plainNoEditCh.sent.length === 3);
+
+    // Hydrated adoptable receipt stayed 'sent' with zero edits.
+    expect(cardCh.sent[0]!.edits).toHaveLength(0);
+    expect(plainEditCh.sent[0]!.edits).toHaveLength(0);
+    const liveRows = db.prepare("SELECT status FROM feed_deliveries WHERE request_id = 'r_live'").all() as { status: string }[];
+    expect(liveRows.every((r) => r.status === 'sent')).toBe(true);
+
+    // Withdrawn receipts closed with [Withdrawn] + reason, never Answered/Denied/Resolved.
+    const cardEditText = cardCh.sent[1]!.edits[0]!.text;
+    const plainEditText = plainEditCh.sent[1]!.edits[0]!.text;
+    const followUpText = plainNoEditCh.sent[2]!.msg.text;
+    expect(cardEditText).toContain('[Withdrawn]');
+    expect(cardEditText).toContain('Withdrawn (host restarted)');
+    expect(cardEditText).not.toMatch(/Resolved|Answered|Denied/);
+    expect(plainEditText).toContain('[Withdrawn]');
+    expect(plainEditText).toContain('Withdrawn (host restarted)');
+    expect(plainEditText).not.toMatch(/Resolved|Answered|Denied/);
+    expect(followUpText).toContain('Withdrawn:');
+    expect(followUpText).toContain('Withdrawn (host restarted)');
+    expect(followUpText).not.toMatch(/Resolved|Answered|Denied/);
+    const goneRows = db.prepare("SELECT status, closed_where FROM feed_deliveries WHERE request_id = 'r_gone'").all() as { status: string; closed_where: string }[];
+    expect(goneRows).toHaveLength(3);
+    expect(goneRows.every((r) => r.status === 'closed' && r.closed_where === 'runtime_cancelled')).toBe(true);
+    await fd2.stop();
+  });
 });

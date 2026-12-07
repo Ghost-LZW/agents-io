@@ -258,6 +258,7 @@ import {
   handoverRefusal,
   HOST_RESTARTED,
   settleLeftoverInputs,
+  withdrawLeftoverRequestsFromLog,
   withholding,
   isSnapshotEvent,
   type Subscription,
@@ -1375,7 +1376,7 @@ export class Gateway {
       if (e.body.t === 'request.opened') {
         this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) });
       } else if (e.body.t === 'request.resolved') {
-        this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by);
+        this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason);
       }
     });
     this.onOwnerNotice(this.localOrigin(''), (notice) => this.feedDeliverer.onOwnerNotice(notice));
@@ -1905,7 +1906,9 @@ export class Gateway {
       // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
       const left = gw.ingress.resolveDeferred();
       if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
-      // Step 6: adopt or settle running turns (gated by adoptionBarrier), then restore queued inputs (RS-6).
+      // Step 6: seed Hub.where from durable snapshots, adopt or settle running turns and open
+      // requests (gated by adoptionBarrier), then restore queued inputs (RS-6, RS-7).
+      gw.hub.rebuildIndex();
       await gw.adoptRunningTurns();
       // Step 7: reconcile feed deliveries.
       gw.feedDeliverer.start();
@@ -2602,6 +2605,12 @@ export class Gateway {
   private adopts(harnessId: string | undefined): boolean {
     const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
     return a?.adopts === true;
+  }
+
+  /** Whether this instance dispatches commands durably (outbox-backed remote binding whose reconnect is async). */
+  private isDurableDispatch(harnessId: string | undefined): boolean {
+    const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
+    return a?.dispatch === 'durable';
   }
 
   /**
@@ -5336,19 +5345,45 @@ ${a.summary}` }],
       if (this.isObservedSession(key)) continue;
       const snap = this.hub.snapshot(key);
       if (this.index.get(key)?.endedAt !== undefined) {
+        const withdrawn = withdrawLeftoverRequestsFromLog(this.hub, key, 'session_ended');
+        if (withdrawn.length) this.log('warn', `${key}: ${withdrawn.length} open request(s) on ended session withdrawn (session_ended)`);
         const settled = settleLeftoverInputs(this.hub, key, 'session_ended');
         if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) on ended session settled (session_ended)`);
         continue;
       }
       const hasQueued = snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
+      const hasPending = snap.pendingRequests.length > 0;
       const reopen = this.adopts(snap.harness);
+      const durable = this.isDurableDispatch(snap.harness);
+      const unavail = snap.harness ? this.o.config.harnesses[snap.harness]?.unavailable !== undefined : false;
       if (!snap.turn) {
-        if (reopen && snap.pendingRequests.length > 0) {
+        if (hasPending) {
           try {
-            await this.lane(key).open();
-            this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+            if (reopen) {
+              const lane = this.lane(key);
+              lane.hydratePendingRequests();
+              await lane.open();
+              this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+            } else {
+              const ids = await this.lane(key).withdrawLeftoverRequests(HOST_RESTARTED);
+              if (ids.length) this.log('warn', `${key}: withdrew ${ids.length} leftover open request(s) (host_restarted)`);
+            }
           } catch (e) {
+            if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+              this.log('warn', `${key}: could not reconcile pending requests: ${(e as Error).message}`);
+              withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
+              if (hasQueued) {
+                const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
+                if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+              }
+              continue;
+            }
             this.log('warn', `${key}: could not reopen for pending requests: ${(e as Error).message}`);
+            const lane = this.lanes.get(key);
+            if (lane) {
+              if (unavail) lane.dropUnconfirmedRequests();
+              else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
+            }
           }
         }
         if (hasQueued) await this.restoreQueued(key);
@@ -5356,15 +5391,22 @@ ${a.summary}` }],
       }
       try {
         if (reopen) {
-          await this.lane(key).open(undefined, { settleNow: true });
+          const lane = this.lane(key);
+          if (hasPending) lane.hydratePendingRequests();
+          await lane.open(undefined, { settleNow: true });
           this.log('info', `${key}: reopened to adopt turn ${snap.turn.turnId}`);
         } else {
-          await this.lane(key).settleLeftover();
+          const lane = this.lane(key);
+          await lane.settleLeftover();
+          if (this.hub.snapshot(key).pendingRequests.length > 0) {
+            await lane.withdrawLeftoverRequests(HOST_RESTARTED);
+          }
           this.log('warn', `${key}: turn ${snap.turn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
         }
       } catch (e) {
         if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
           this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
+          withdrawLeftoverRequestsFromLog(this.hub, key, 'agent_unavailable');
           if (hasQueued) {
             const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
             if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
@@ -5372,6 +5414,11 @@ ${a.summary}` }],
           continue;
         }
         this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
+        const lane = this.lanes.get(key);
+        if (lane && hasPending) {
+          if (unavail) lane.dropUnconfirmedRequests();
+          else if (reopen && !durable) await lane.withdrawLeftoverRequests('harness_closed').catch(() => undefined);
+        }
       }
       // Always restore queued inputs onto an existing lane (even if `open()` failed transiently):
       // `restoreQueued()` skips `pump()` while `this.dangling` is still set, preserving RS-2 while
@@ -7847,7 +7894,7 @@ ${a.summary}` }],
     const principal = origin.principal?.id;
     const isOwner = origin.kind !== 'peer' && ((origin.principal?.labels ?? []).includes(OWNER_LABEL) || (principal !== undefined && owners.includes(principal)));
     const lane = this.lanes.get(sessionKey);
-    const liveInLane = lane?.hasPendingRequest(req.requestId) === true;
+    const liveInLane = lane?.isRequestAnswerable(req.requestId) === true;
     let answerable = false;
     if (liveInLane) {
       if (req.resolver?.kind === 'human') {
@@ -7926,6 +7973,7 @@ ${a.summary}` }],
           requestId: b.requestId,
           decision: b.decision,
           by: b.by,
+          ...(b.reason !== undefined ? { reason: b.reason } : {}),
         });
       }
     });
@@ -11516,7 +11564,7 @@ ${a.summary}` }],
     await within(
       Promise.all([
         ...adapters.map((a) => this.harnessCall(a, 'detach')),
-        ...closed.map((l) => l.close('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:') }).catch(() => undefined)),
+        ...closed.map((l) => l.close('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:'), withdrawReason: HOST_RESTARTED }).catch(() => undefined)),
       ]),
       8000,
     );

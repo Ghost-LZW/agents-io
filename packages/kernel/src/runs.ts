@@ -16,7 +16,7 @@ import {
   type WaitEvent,
   type Waiter,
 } from '@agents-io/protocol';
-import type { Hub, Lane, Subscription } from '@agents-io/session';
+import { HOST_RESTARTED, withdrawLeftoverRequestsFromLog, type Hub, type Lane, type Subscription } from '@agents-io/session';
 import type { AgentConfig } from './config.js';
 import type { LogFn, Outcome } from './gateway.js';
 import type { Peer } from './local-server.js';
@@ -327,18 +327,24 @@ export class Runs {
   }
 
   /**
-   * Run sessions an earlier daemon left mid-turn: their outcome is unknown
-   * (`ambiguous`). Called at start, before anything opens them.
+   * Run sessions an earlier daemon left mid-turn or with open pending requests: withdraw
+   * open requests (`decision: null, by: 'runtime_cancelled', reason: 'host_restarted'`)
+   * before settling the turn `ambiguous`. Called at start, before anything opens them.
    */
   settleAllDangling(): void {
     for (const key of this.d.hub.log.sessions()) {
-      if (!key.startsWith('run:') || !this.d.hub.snapshot(key).turn) continue;
+      if (!key.startsWith('run:')) continue;
+      const snap = this.d.hub.snapshot(key);
+      if (!snap.turn && snap.pendingRequests.length === 0) continue;
       this.settleDangling(key, key.slice(4));
     }
   }
 
   private settleDangling(sessionKey: string, runId: string): RunEnded {
     const snap = this.d.hub.snapshot(sessionKey);
+    if (snap.pendingRequests.length > 0) {
+      withdrawLeftoverRequestsFromLog(this.d.hub, sessionKey, HOST_RESTARTED);
+    }
     if (snap.turn) {
       this.d.hub.append(sessionKey, {
         ts: Date.now(),

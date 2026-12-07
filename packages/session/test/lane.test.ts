@@ -1478,3 +1478,395 @@ describe('lane caps (CL-1)', () => {
     expect(told).toHaveLength(2);
   });
 });
+
+describe('Lane: durable open requests & withdrawal across restarts (RS-7, RQ-1, RQ-2)', () => {
+  it('rebuilds resolved map from log so late resolve returns already_resolved and re-offered requests forward decision once without reopening #RQ-1 #RS-7', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const h1 = new ManualHarness();
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [], allowSessionAs: 'allow_once' }),
+    });
+    const lane1 = new Lane({ sessionKey: 's1', harness: h1, hub, policy: humanPolicy });
+    await lane1.command({ type: 'input', sessionKey: 's1', input: input('go', { id: 'i1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    h1.session!.push(req('r_allow', { allowAlways: true, allowedDecisions: ['allow_once', 'allow_session', 'deny'] }), { turnId });
+    h1.session!.push(
+      req('r_secret', {
+        kind: 'question',
+        allowedDecisions: ['answer', 'deny'],
+        questions: [{ id: 'q1', text: 'API token?', secret: true }],
+      }),
+      { turnId },
+    );
+    await until(() => bodies(log.read('s1', 0), 'request.opened').length === 2);
+
+    // Resolve both, then simulate crash (detach) before the harness ever received respond.
+    expect(await lane1.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_allow', decision: { kind: 'allow_session' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+    expect(await lane1.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_secret', decision: { kind: 'answer', answers: { q1: 'super-secret' } }, origin: origin('fake:alice') })).toEqual({ ok: true });
+    lane1.detach('crash');
+    await h1.session!.close();
+
+    // New Lane on same durable log: late resolve returns already_resolved immediately (RQ-1).
+    const h2 = new ManualHarness();
+    (h2 as unknown as { adopts: boolean }).adopts = true;
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub, policy: humanPolicy });
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_allow', decision: { kind: 'deny' }, origin: origin('fake:alice') })).toEqual({ ok: false, reason: 'already_resolved' });
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_secret', decision: { kind: 'deny' }, origin: origin('fake:alice') })).toEqual({ ok: false, reason: 'already_resolved' });
+
+    // Adopting harness re-offers both requestIds after restart: neither re-opens to humans,
+    // and logged decisions are forwarded once (allowSessionAs applied; secret null -> deny).
+    const openedBefore = bodies(log.read('s1', 0), 'request.opened').length;
+    const origOpen = h2.open.bind(h2);
+    h2.open = async (args) => {
+      const s = await origOpen(args);
+      s.push({ t: 'turn.adopted', turnId, inputIds: ['i1'] }, { turnId });
+      return s;
+    };
+    await lane2.open(undefined, { settleNow: true });
+    h2.session!.push(req('r_allow', { allowAlways: true, allowedDecisions: ['allow_once', 'allow_session', 'deny'] }), { turnId });
+    h2.session!.push(req('r_allow', { allowAlways: true, allowedDecisions: ['allow_once', 'allow_session', 'deny'] }), { turnId }); // duplicate re-offer ignored
+    h2.session!.push(req('r_secret', { kind: 'question', allowedDecisions: ['answer', 'deny'], questions: [{ id: 'q1', text: 'API token?', secret: true }] }), { turnId });
+    await until(() => h2.session!.responses.length === 2);
+
+    expect(bodies(log.read('s1', 0), 'request.opened')).toHaveLength(openedBefore);
+    expect(lane2.hasPendingRequest('r_allow')).toBe(false);
+    expect(lane2.hasPendingRequest('r_secret')).toBe(false);
+    expect(h2.session!.responses).toEqual([
+      { requestId: 'r_allow', decision: { kind: 'allow_once' } },
+      { requestId: 'r_secret', decision: { kind: 'deny', message: 'request already cancelled or secret answer unavailable after restart' } },
+    ]);
+    await lane2.close();
+  });
+
+  it('hydrates adoptable pendingRequests with deferred timer, confirms without duplicate request.opened, and withdraws unconfirmed after grace #RS-7 #RQ-2', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+    const h1 = new ManualHarness();
+    const lane1 = new Lane({ sessionKey: 's1', harness: h1, hub, policy: humanPolicy, requestTimeoutMs: 60_000 });
+    await lane1.command({ type: 'input', sessionKey: 's1', input: input('go', { id: 'i1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    h1.session!.push(req('r_live'), { turnId });
+    h1.session!.push(req('r_gone'), { turnId });
+    await until(() => bodies(log.read('s1', 0), 'request.opened').length === 2);
+    lane1.detach('crash');
+    await h1.session!.close();
+
+    // Reopen on an adopting harness with short confirmGraceMs (80ms):
+    // r_live is re-offered & confirmed (no duplicate request.opened, remains answerable),
+    // while r_gone is never confirmed and withdraws with host_restarted (never Denied/timeout!).
+    const h2 = new ManualHarness();
+    (h2 as unknown as { adopts: boolean }).adopts = true;
+    const origOpen = h2.open.bind(h2);
+    h2.open = async (args) => {
+      const s = await origOpen(args);
+      s.push({ t: 'turn.adopted', turnId, inputIds: ['i1'] }, { turnId });
+      s.push(req('r_live'), { turnId });
+      return s;
+    };
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub, policy: humanPolicy, requestTimeoutMs: 5_000, requestConfirmGraceMs: 80 });
+    expect(lane2.hydratePendingRequests().sort()).toEqual(['r_gone', 'r_live']);
+    expect(lane2.hasPendingRequest('r_live')).toBe(true);
+    expect(lane2.hasPendingRequest('r_gone')).toBe(true);
+
+    await lane2.open(undefined, { settleNow: true, confirmGraceMs: 80 });
+    // Still only 2 request.opened events (no duplicate for r_live).
+    expect(bodies(log.read('s1', 0), 'request.opened')).toHaveLength(2);
+
+    // Wait for confirmGraceMs to withdraw r_gone.
+    await until(() => bodies(log.read('s1', 0), 'request.resolved').some((b) => b.requestId === 'r_gone'));
+    expect(bodies(log.read('s1', 0), 'request.resolved')).toEqual([
+      { t: 'request.resolved', requestId: 'r_gone', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+    ]);
+    expect(lane2.hasPendingRequest('r_gone')).toBe(false);
+    expect(lane2.hasPendingRequest('r_live')).toBe(true);
+
+    // Answer r_live once; second resolve returns already_resolved.
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_live', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_live', decision: { kind: 'deny' }, origin: origin('fake:alice') })).toEqual({ ok: false, reason: 'already_resolved' });
+    expect(h2.session!.responses).toEqual([{ requestId: 'r_live', decision: { kind: 'allow_once' } }]);
+    await lane2.close();
+  });
+
+  it('settleDangling withdraws open requests with host_restarted BEFORE turn.completed, withdrawLeftoverRequests cleans idle requests, and non-detach close withdraws idle requests with reason #RS-7 #RQ-2', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) });
+
+    // 1. Non-adopting dangling turn with open request (even with tiny requestTimeoutMs):
+    //    settleLeftover() emits explicit request.resolved (host_restarted) BEFORE turn.completed, never timeout.
+    const h1 = new ManualHarness();
+    const lane1 = new Lane({ sessionKey: 's1', harness: h1, hub, policy: humanPolicy, requestTimeoutMs: 10 });
+    await lane1.command({ type: 'input', sessionKey: 's1', input: input('go', { id: 'i1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    h1.session!.push(req('r_dang'), { turnId });
+    await until(() => bodies(log.read('s1', 0), 'request.opened').length === 1);
+    lane1.detach('crash');
+    await h1.session!.close();
+    // Wait past requestTimeoutMs before restart.
+    await new Promise((r) => setTimeout(r, 30));
+
+    const lane2 = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub, policy: humanPolicy, requestTimeoutMs: 10 });
+    await lane2.settleLeftover();
+    const evs1 = log.read('s1', 0);
+    const idxRes = evs1.findIndex((e) => e.body.t === 'request.resolved' && e.body.requestId === 'r_dang');
+    const idxDone = evs1.findIndex((e) => e.body.t === 'turn.completed' && e.body.turnId === turnId);
+    expect(idxRes).toBeGreaterThan(-1);
+    expect(idxDone).toBeGreaterThan(idxRes);
+    expect(evs1[idxRes]!.body).toEqual({ t: 'request.resolved', requestId: 'r_dang', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' });
+    expect(hub.snapshot('s1').pendingRequests).toEqual([]);
+
+    // 2. Idle leftover request on non-adopting harness -> withdrawLeftoverRequests('host_restarted').
+    const hIdle = new ManualHarness();
+    const laneIdle1 = new Lane({ sessionKey: 's_idle', harness: hIdle, hub, policy: humanPolicy });
+    await laneIdle1.open();
+    hIdle.session!.push(req('r_idle', { kind: 'elicitation' }));
+    await until(() => bodies(log.read('s_idle', 0), 'request.opened').length === 1);
+    laneIdle1.detach('crash');
+    await hIdle.session!.close();
+
+    const laneIdle2 = new Lane({ sessionKey: 's_idle', harness: new ManualHarness(), hub, policy: humanPolicy });
+    expect(await laneIdle2.withdrawLeftoverRequests('host_restarted')).toEqual(['r_idle']);
+    expect(bodies(log.read('s_idle', 0), 'request.resolved')).toEqual([
+      { t: 'request.resolved', requestId: 'r_idle', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+    ]);
+
+    // 3. Clean non-detach Lane.close(): gateway stop -> host_restarted; permanent close -> lane_closed.
+    const hStop = new ManualHarness();
+    const laneStop = new Lane({ sessionKey: 's_stop', harness: hStop, hub, policy: humanPolicy });
+    await laneStop.open();
+    hStop.session!.push(req('r_stop', { kind: 'elicitation' }));
+    await until(() => bodies(log.read('s_stop', 0), 'request.opened').length === 1);
+    await laneStop.close('gateway stopping', { preserveQueue: true, withdrawReason: 'host_restarted' });
+    expect(bodies(log.read('s_stop', 0), 'request.resolved')).toEqual([
+      { t: 'request.resolved', requestId: 'r_stop', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+    ]);
+
+    const hPerm = new ManualHarness();
+    const lanePerm = new Lane({ sessionKey: 's_perm', harness: hPerm, hub, policy: humanPolicy });
+    await lanePerm.open();
+    hPerm.session!.push(req('r_perm', { kind: 'elicitation' }));
+    await until(() => bodies(log.read('s_perm', 0), 'request.opened').length === 1);
+    await lanePerm.close('session closed');
+    expect(bodies(log.read('s_perm', 0), 'request.resolved')).toEqual([
+      { t: 'request.resolved', requestId: 'r_perm', decision: null, by: 'runtime_cancelled', reason: 'lane_closed' },
+    ]);
+  });
+
+  it('refuses unconfirmed local hydrated requests as request_reattaching during grace while keeping durable bindings answerable #RS-7 #RQ-1', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) });
+
+    // Crash a turn with one dead approval (r_gone) and one live secret question (r_sec).
+    const h1 = new ManualHarness();
+    const lane1 = new Lane({ sessionKey: 's1', harness: h1, hub, policy: humanPolicy, requestTimeoutMs: 60_000 });
+    await lane1.command({ type: 'input', sessionKey: 's1', input: input('go', { id: 'i1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    const secretReq = req('r_sec', {
+      kind: 'question',
+      title: 'API key?',
+      allowedDecisions: ['answer', 'deny'],
+      questions: [{ id: 'k', header: 'Key', prompt: 'Enter key', secret: true }],
+    });
+    h1.session!.push(req('r_gone'), { turnId });
+    h1.session!.push(secretReq, { turnId });
+    await until(() => bodies(log.read('s1', 0), 'request.opened').length === 2);
+    lane1.detach('crash');
+    await h1.session!.close();
+
+    // Local adopting harness adopts the turn on open, but does not re-offer r_sec until later (and never re-offers r_gone).
+    const h2 = new ManualHarness();
+    (h2 as unknown as { adopts: boolean }).adopts = true;
+    const origOpen = h2.open.bind(h2);
+    h2.open = async (args) => {
+      const s = await origOpen(args);
+      s.push({ t: 'turn.adopted', turnId, inputIds: ['i1'] }, { turnId });
+      return s;
+    };
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub, policy: humanPolicy, requestTimeoutMs: 60_000, requestConfirmGraceMs: 120 });
+    expect(lane2.hydratePendingRequests().sort()).toEqual(['r_gone', 'r_sec']);
+    await lane2.open(undefined, { settleNow: true, confirmGraceMs: 120 });
+
+    // During grace while unconfirmed: hasPendingRequest is true (cards stay open), isRequestAnswerable is false.
+    expect(lane2.hasPendingRequest('r_gone')).toBe(true);
+    expect(lane2.isRequestAnswerable('r_gone')).toBe(false);
+    expect(lane2.hasPendingRequest('r_sec')).toBe(true);
+    expect(lane2.isRequestAnswerable('r_sec')).toBe(false);
+
+    // Early clicks/answers return retryable request_reattaching and write zero request.resolved rows.
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_gone', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({
+      ok: false,
+      reason: 'request_reattaching',
+    });
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_sec', decision: { kind: 'answer', answers: { k: 'top-secret' } }, origin: origin('fake:alice') })).toEqual({
+      ok: false,
+      reason: 'request_reattaching',
+    });
+    expect(bodies(log.read('s1', 0), 'request.resolved')).toEqual([]);
+    expect(h2.session!.responses).toEqual([]);
+
+    // Once harness re-offers r_sec, it becomes answerable and forwards the real secret answer cleanly.
+    h2.session!.push(secretReq, { turnId });
+    await until(() => lane2.isRequestAnswerable('r_sec'));
+    expect(await lane2.command({ type: 'resolve', sessionKey: 's1', requestId: 'r_sec', decision: { kind: 'answer', answers: { k: 'top-secret' } }, origin: origin('fake:alice') })).toEqual({ ok: true });
+    expect(h2.session!.responses).toEqual([{ requestId: 'r_sec', decision: { kind: 'answer', answers: { k: 'top-secret' } } }]);
+
+    // After grace expires, unconfirmed r_gone withdraws with host_restarted (never answered).
+    await until(() => bodies(log.read('s1', 0), 'request.resolved').some((b) => b.requestId === 'r_gone'));
+    const resolved = bodies(log.read('s1', 0), 'request.resolved') as BodyOf<'request.resolved'>[];
+    expect(resolved.find((b) => b.requestId === 'r_sec')).toMatchObject({ decision: null, by: { kind: 'human', id: 'fake:alice' } });
+    expect(resolved.find((b) => b.requestId === 'r_gone')).toEqual({
+      t: 'request.resolved',
+      requestId: 'r_gone',
+      decision: null,
+      by: 'runtime_cancelled',
+      reason: 'host_restarted',
+    });
+    await lane2.close();
+
+    // Durable binding (dispatch: 'durable'): hydrated unconfirmed request IS immediately answerable.
+    const hd = new ManualHarness();
+    (hd as unknown as { adopts: boolean; dispatch: 'durable' }).adopts = true;
+    (hd as unknown as { dispatch: 'durable' }).dispatch = 'durable';
+    log.append('s_dur', {
+      ts: 1,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't_dur',
+      body: { ...req('r_dur'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+    });
+    const laneDur = new Lane({ sessionKey: 's_dur', harness: hd, hub, policy: humanPolicy });
+    expect(laneDur.hydratePendingRequests()).toEqual(['r_dur']);
+    expect(laneDur.hasPendingRequest('r_dur')).toBe(true);
+    expect(laneDur.isRequestAnswerable('r_dur')).toBe(true);
+    expect(await laneDur.command({ type: 'resolve', sessionKey: 's_dur', requestId: 'r_dur', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+    await laneDur.close();
+  });
+
+  it('settles re-offered auto pendingRequests and withdraws unconfirmed auto and resolver-less legacy entries after grace #RS-7', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) });
+
+    // Simulate crash right after logging auto request.opened (before settle) and a legacy resolver-less entry.
+    log.append('s_auto', {
+      ts: 1,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      turnId: 't1',
+      body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+    });
+    log.append('s_auto', {
+      ts: 2,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      turnId: 't1',
+      body: { ...req('r_auto_live'), resolver: { kind: 'auto', decision: { kind: 'allow_once' } } },
+    });
+    log.append('s_auto', {
+      ts: 3,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      turnId: 't1',
+      body: { ...req('r_auto_gone'), resolver: { kind: 'auto', decision: { kind: 'allow_once' } } },
+    });
+    log.append('s_auto', {
+      ts: 4,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't1',
+      body: req('r_legacy'),
+    });
+
+    const h = new ManualHarness();
+    (h as unknown as { adopts: boolean }).adopts = true;
+    const origOpen = h.open.bind(h);
+    h.open = async (args) => {
+      const s = await origOpen(args);
+      s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+      s.push(req('r_auto_live'), { turnId: 't1' });
+      return s;
+    };
+    const lane = new Lane({ sessionKey: 's_auto', harness: h, hub, policy: humanPolicy, requestConfirmGraceMs: 60 });
+    await lane.open(undefined, { settleNow: true, confirmGraceMs: 60 });
+
+    // r_auto_live settled on re-offer without duplicating request.opened.
+    expect(bodies(log.read('s_auto', 0), 'request.opened')).toHaveLength(3);
+    expect(h.session!.responses).toEqual([{ requestId: 'r_auto_live', decision: { kind: 'allow_once' } }]);
+    expect(bodies(log.read('s_auto', 0), 'request.resolved')).toContainEqual({
+      t: 'request.resolved',
+      requestId: 'r_auto_live',
+      decision: { kind: 'allow_once' },
+      by: { kind: 'auto' },
+    });
+
+    // After grace, both r_auto_gone and resolver-less r_legacy withdraw cleanly (zero ghosts).
+    await until(() => bodies(log.read('s_auto', 0), 'request.resolved').length === 3);
+    const resolved = bodies(log.read('s_auto', 0), 'request.resolved') as BodyOf<'request.resolved'>[];
+    expect(resolved.find((b) => b.requestId === 'r_auto_gone')).toEqual({
+      t: 'request.resolved',
+      requestId: 'r_auto_gone',
+      decision: null,
+      by: 'runtime_cancelled',
+      reason: 'host_restarted',
+    });
+    expect(resolved.find((b) => b.requestId === 'r_legacy')).toEqual({
+      t: 'request.resolved',
+      requestId: 'r_legacy',
+      decision: null,
+      by: 'runtime_cancelled',
+      reason: 'host_restarted',
+    });
+    expect(hub.snapshot('s_auto').pendingRequests).toEqual([]);
+    await lane.close();
+  });
+
+  it('populates withdrawReason when a harness emits runtime_cancelled without reason during clean non-detach close #RS-7', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) });
+
+    const runCase = async (sessionKey: string, closeArgs: Parameters<Lane['close']>, expectedReason: string) => {
+      const h = new ManualHarness();
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        const origClose = s.close.bind(s);
+        s.close = async (why) => {
+          const turnId = s.starts[0]?.turnId;
+          // Harness cancels active-turn request with runtime_cancelled and no reason before closing.
+          s.push({ t: 'request.resolved', requestId: `r_${sessionKey}`, decision: null, by: 'runtime_cancelled' }, { turnId });
+          await new Promise((r) => setTimeout(r, 10));
+          await origClose(why);
+        };
+        return s;
+      };
+      const lane = new Lane({ sessionKey, harness: h, hub, policy: humanPolicy });
+      await lane.command({ type: 'input', sessionKey, input: input('go', { id: `i_${sessionKey}` }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req(`r_${sessionKey}`), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => bodies(log.read(sessionKey, 0), 'request.opened').length === 1);
+      await lane.close(...closeArgs);
+      await until(() => bodies(log.read(sessionKey, 0), 'request.resolved').length === 1);
+      expect(bodies(log.read(sessionKey, 0), 'request.resolved')).toEqual([
+        { t: 'request.resolved', requestId: `r_${sessionKey}`, decision: null, by: 'runtime_cancelled', reason: expectedReason },
+      ]);
+    };
+
+    await runCase('stop_gw', ['gateway stopping', { preserveQueue: true, withdrawReason: 'host_restarted' }], 'host_restarted');
+    await runCase('stop_perm', ['session closed'], 'lane_closed');
+  });
+});

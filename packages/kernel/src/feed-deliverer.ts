@@ -76,7 +76,7 @@ interface ReceiptMeta {
 
 type BufferedEvent =
   | { kind: 'opened'; sessionKey: string; req: BodyOf<'request.opened'>; meta?: { openedAt?: number; turnId?: string } }
-  | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy }
+  | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string }
   | { kind: 'notice'; notice: WaitNotice };
 
 interface StoredRow {
@@ -109,6 +109,7 @@ interface ResolvedOutcome {
   closedWhere?: string;
   closedAt: number;
   isSecret: boolean;
+  withdrawn?: boolean;
 }
 
 export interface FeedDelivererDeps {
@@ -220,11 +221,38 @@ function sameConversation(a: ReplyRoute, channel: string, account: string, convI
   return true;
 }
 
-function outcomeSummary(decision: Decision | null, by: ResolvedBy, isSecret: boolean): { summary: string; closedWhere?: string } {
+const WITHDRAW_REASON_LABEL: Record<string, string> = {
+  host_restarted: 'host restarted',
+  harness_closed: 'harness closed',
+  executor_restarted: 'executor restarted',
+  executor_revoked: 'executor revoked',
+  lane_closed: 'lane closed',
+  session_ended: 'session ended',
+  agent_unavailable: 'agent unavailable',
+};
+
+function formatWithdrawReason(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  const known = WITHDRAW_REASON_LABEL[reason];
+  if (known) return known;
+  const cleaned = truncateUtf16(redactLine(reason).replace(/_/g, ' ').trim(), MAX_OUTCOME_DETAIL_CHARS);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function outcomeSummary(
+  decision: Decision | null,
+  by: ResolvedBy,
+  isSecret: boolean,
+  reason?: string,
+): { summary: string; closedWhere?: string; withdrawn?: boolean } {
+  if (by === 'runtime_cancelled' || (decision === null && typeof by !== 'object' && by !== 'timeout')) {
+    const label = formatWithdrawReason(reason);
+    const closedWhere = typeof by === 'string' ? by : 'runtime_cancelled';
+    return { summary: label ? `Withdrawn (${label})` : 'Withdrawn', closedWhere, withdrawn: true };
+  }
   const closedWhere = typeof by === 'object' ? (by.where ?? by.kind) : by;
   let core: string;
   if (by === 'timeout') core = 'Timed out';
-  else if (by === 'runtime_cancelled') core = 'Cancelled';
   else if (decision?.kind === 'allow_once') core = 'Allowed once';
   else if (decision?.kind === 'allow_session') core = 'Allowed for session';
   else if (decision?.kind === 'deny') {
@@ -457,7 +485,7 @@ export class FeedDeliverer {
     for (const ev of queued) {
       if (this.stopped) return;
       if (ev.kind === 'opened') this.onRequestOpened(ev.sessionKey, ev.req, ev.meta);
-      else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by);
+      else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by, ev.reason);
       else this.onOwnerNotice(ev.notice);
     }
   }
@@ -584,17 +612,23 @@ export class FeedDeliverer {
   }
 
   /** Handle `request.resolved` from any surface, closing all open receipts (and marking in-flight ones). */
-  onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy): void {
+  onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy, reason?: string): void {
     if (this.stopped) return;
     if (!this.started) {
-      this.startupBuffer.push({ kind: 'resolved', sessionKey, requestId, decision, by });
+      this.startupBuffer.push({ kind: 'resolved', sessionKey, requestId, decision, by, ...(reason !== undefined ? { reason } : {}) });
       return;
     }
     const rows = this.q.byRequest.all(sessionKey, requestId) as unknown as StoredRow[];
     const anySecret = rows.some((r) => parseMeta(r.meta_json).secret === true);
     const isSecret = anySecret || decision === null;
-    const { summary, closedWhere } = outcomeSummary(decision, by, isSecret);
-    const outcome: ResolvedOutcome = { summary, ...(closedWhere ? { closedWhere } : {}), closedAt: this.now(), isSecret };
+    const { summary, closedWhere, withdrawn } = outcomeSummary(decision, by, isSecret, reason);
+    const outcome: ResolvedOutcome = {
+      summary,
+      ...(closedWhere ? { closedWhere } : {}),
+      closedAt: this.now(),
+      isSecret,
+      ...(withdrawn ? { withdrawn: true } : {}),
+    };
     this.rememberOutcome(sessionKey, requestId, outcome);
 
     for (const row of rows) {
@@ -782,7 +816,8 @@ export class FeedDeliverer {
 
       const meta = parseMeta(row.meta_json);
       if (row.status === 'closed' || !this.d.hasPendingRequest(row.session_key, row.request_id)) {
-        await this.replyText(env, row.session_key, `Already resolved${row.closed_where ? ` (via ${row.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+        const closedMsg = row.closed_where === 'runtime_cancelled' ? 'Request was withdrawn.' : `Already resolved${row.closed_where ? ` (via ${row.closed_where})` : ''}.`;
+        await this.replyText(env, row.session_key, closedMsg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
         return { accepted: true, action: 'resolve', sessionKey: row.session_key, origin, result: { ok: false, reason: 'already_resolved' } };
       }
       if (meta.readOnly || !meta.choices?.length) {
@@ -798,6 +833,8 @@ export class FeedDeliverer {
       if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(row.id);
         await this.replyText(env, row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'request_reattaching') {
+        await this.replyText(env, row.session_key, 'Request is still reattaching after restart; please retry in a moment.', `feed-reply:${env.channel}:${env.account}:${env.id}`);
       }
       return { accepted: true, action: 'resolve', sessionKey: row.session_key, origin, result: res };
     }
@@ -853,6 +890,8 @@ export class FeedDeliverer {
       if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(hit.row.id);
         await this.replyText(env, hit.row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'request_reattaching') {
+        await this.replyText(env, hit.row.session_key, 'Request is still reattaching after restart; please retry in a moment.', `feed-reply:${env.channel}:${env.account}:${env.id}`);
       }
       return { accepted: true, action: 'resolve', sessionKey: hit.row.session_key, origin, result: res };
     }
@@ -872,6 +911,8 @@ export class FeedDeliverer {
       if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(only.row.id);
         await this.replyText(env, only.row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'request_reattaching') {
+        await this.replyText(env, only.row.session_key, 'Request is still reattaching after restart; please retry in a moment.', `feed-reply:${env.channel}:${env.account}:${env.id}`);
       }
       return { accepted: true, action: 'resolve', sessionKey: only.row.session_key, origin, result: res };
     }
@@ -1073,27 +1114,30 @@ export class FeedDeliverer {
             ...(row.thread_id !== null ? { threadId: row.thread_id } : {}),
           };
           if (caps.edit && ch.adapter.edit && row.provider_message_id) {
+            const cardText = outcome.withdrawn ? `[Withdrawn] ${title} — ${outcome.summary}` : `${title} — ${outcome.summary}`;
+            const plainText = outcome.withdrawn ? `[Withdrawn] ${title} — ${outcome.summary}` : `[Resolved] ${title} — ${outcome.summary}`;
             const msg: RenderedMessage = meta.isCard
               ? {
-                  text: `${title} — ${outcome.summary}`,
+                  text: cardText,
                   sections: [
-                    { kind: 'body', text: `${title} — ${outcome.summary}` },
+                    { kind: 'body', text: cardText },
                     { kind: 'footer', text: `${agentLabel} (${row.session_key})` },
                   ],
                 }
-              : { text: `[Resolved] ${title} — ${outcome.summary}` };
+              : { text: plainText };
             try {
               await ch.adapter.edit(route, row.provider_message_id, msg, { operationId: `feed-close:${row.id}`, sequence: outcome.closedAt });
             } catch (err) {
               this.d.log('warn', `feed close edit failed for ${row.id}: ${(err as Error).message}`);
             }
           } else {
+            const followUpText = outcome.withdrawn ? `Withdrawn: ${title} — ${outcome.summary}` : `Resolved: ${title} — ${outcome.summary}`;
             try {
               await this.d.outbox.send(ch.adapter, {
                 operationId: `feed-close:${row.id}`,
                 sessionKey: row.session_key,
                 route,
-                msg: { text: `Resolved: ${title} — ${outcome.summary}` },
+                msg: { text: followUpText },
                 kind: 'notice',
                 exitChecked: true,
               });
@@ -1216,14 +1260,20 @@ export class FeedDeliverer {
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;
         if (e.body.t === 'request.resolved' && e.body.requestId === requestId) {
-          const { summary, closedWhere } = outcomeSummary(e.body.decision, e.body.by, isSecret || e.body.decision === null);
-          return { summary, ...(closedWhere ? { closedWhere } : {}), closedAt: e.ts, isSecret: isSecret || e.body.decision === null };
+          const { summary, closedWhere, withdrawn } = outcomeSummary(e.body.decision, e.body.by, isSecret || e.body.decision === null, e.body.reason);
+          return {
+            summary,
+            ...(closedWhere ? { closedWhere } : {}),
+            closedAt: e.ts,
+            isSecret: isSecret || e.body.decision === null,
+            ...(withdrawn ? { withdrawn: true } : {}),
+          };
         }
       }
     } catch {
       // session log missing
     }
-    return { summary: 'Resolved', closedAt: this.now(), isSecret };
+    return { summary: 'Withdrawn', withdrawn: true, closedAt: this.now(), isSecret };
   }
 
   private renderRequest(

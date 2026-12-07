@@ -170,4 +170,4 @@ export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
 /** Live request lifecycle notification for modules (`KernelContext.requests.onChange`). */
 export type RequestChangeEvent =
   | { type: 'opened'; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
-  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy };
+  | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string };

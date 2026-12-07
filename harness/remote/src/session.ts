@@ -554,8 +554,15 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if (!out.event || redundantObserveExit) {
         this.host.droppedX(this.bid, ev.x);
       } else {
+        // Re-offered `request.opened` for a request already open in the log: Lane confirms
+        // the hydrated entry without appending a duplicate log row carrying `ev.x`, so mark
+        // `ev.x` via `droppedX` after yield to advance `appliedX` and `ack` cleanly.
+        const reofferedOpen =
+          out.event.body.t === 'request.opened' &&
+          this.turns.refresh().openRequests().some((req) => req.requestId === (out.event!.body as { requestId: string }).requestId);
         yield out.event;
-        this.host.handled(this.bid);
+        if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
+        else this.host.handled(this.bid);
       }
       if (this.observe && fx.nativeId !== undefined && known !== undefined && fx.nativeId !== known) {
         // Another conversation in the same terminal (`/clear`): the same host session goes on; the host says so (§2.3).

@@ -483,7 +483,7 @@ export class ExecutorHost {
           if (row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: 'machine_revoked', retryable: false, message: `machine ${name} was revoked before this turn reached it; it did not run` } } });
         } else this.lose(r, row, 'executor_revoked', `machine ${name} was revoked while this ran; it may have done part of the work; it is not rerun`);
       }
-      this.withdrawOpenRequests(r, new Set());
+      this.withdrawOpenRequests(r, new Set(), 'executor_revoked');
       r.session?.lost(`machine ${name} was revoked`);
     }
     // Queues waiting for the machine go on: their next open is refused `machine_revoked`.
@@ -883,7 +883,7 @@ export class ExecutorHost {
       this.log('warn', `machine ${m.name}: its executor's journal is not the one this host last synced with (wiped, reinstalled or restored); turns in flight there end with an unknown outcome`);
       for (const r of routes) {
         for (const row of this.rows(r.bid, ['sent', 'accepted'])) this.lose(r, row, 'executor_reset', `the executor on ${m.name} lost its journal while this ran; it may have done part of the work; it is not rerun`);
-        this.withdrawOpenRequests(r, new Set());
+        this.withdrawOpenRequests(r, new Set(), 'executor_restarted');
         // The journal can replay no lower than its own trim point: the cursor starts there, so the replay has no hole.
         this.setCursor(r, hello.jid, listed.get(r.bid)?.ackX ?? 0);
         r.recvX = r.appliedX;
@@ -950,9 +950,9 @@ export class ExecutorHost {
   /**
    * Any request the session's log still shows open that the executor's compute binding no longer
    * holds (after an executor reset, a fresh/rebuilt open, a rebind without it, or revocation)
-   * resolves as withdrawn (`decision: null, by: 'runtime_cancelled'`), never as answered (HX-11).
+   * resolves as withdrawn (`decision: null, by: 'runtime_cancelled', reason`), never as answered (HX-11).
    */
-  private withdrawOpenRequests(r: Route, held: ReadonlySet<string>): void {
+  private withdrawOpenRequests(r: Route, held: ReadonlySet<string>, reason: string): void {
     if (!this.events || this.observeRow(r.sessionKey)) return;
     let turns = this.logTurns.get(r.sessionKey);
     if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events, r.sessionKey)));
@@ -964,7 +964,7 @@ export class ExecutorHost {
         level: 'detail',
         audience: req.audience ?? 'approval',
         durability: 'durable',
-        body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+        body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled', reason },
       });
     }
   }
@@ -1090,9 +1090,9 @@ export class ExecutorHost {
             }
           }
           if (value.mode === 'opened' || value.mode === 'rebuilt') {
-            this.withdrawOpenRequests(r, new Set());
+            this.withdrawOpenRequests(r, new Set(), 'executor_restarted');
           } else if (value.mode === 'rebound' && Array.isArray(value.openRequests)) {
-            this.withdrawOpenRequests(r, new Set(value.openRequests.filter((x): x is string => typeof x === 'string')));
+            this.withdrawOpenRequests(r, new Set(value.openRequests.filter((x): x is string => typeof x === 'string')), 'harness_closed');
           }
         }
         if (row.op === 'respond' && value?.state === 'already_resolved' && !this.observeRow(r.sessionKey)) {
