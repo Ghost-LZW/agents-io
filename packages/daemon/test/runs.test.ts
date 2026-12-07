@@ -580,4 +580,81 @@ describe('run.start inputId and correlation', () => {
     expect(w.gw.hub.log.head('run:second') + w.gw.hub.log.head('run:third') + w.gw.hub.log.head('run:bad')).toBe(0);
     expect(w.harness.sessions.filter((s) => s.args.sessionKey.startsWith('run:')).length).toBe(before);
   });
+
+  it('settleAllDangling withdraws open requests on active-turn and idle run sessions with host_restarted before turn.completed #RS-7 #RQ-2', () => {
+    const hub = new Hub(new MemorySessionLog());
+    const draft = { level: 'primary' as const, audience: 'status' as const, durability: 'durable' as const };
+    // 1. Active-turn run session with an open request.
+    hub.append('run:r_active', { ...draft, ts: 1, turnId: 't1', harness: 'fake', generation: 1, body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null } });
+    hub.append('run:r_active', {
+      ...draft,
+      ts: 2,
+      turnId: 't1',
+      audience: 'approval',
+      body: {
+        t: 'request.opened',
+        requestId: 'req_active',
+        kind: 'tool_approval',
+        title: 'Run shell',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        resolver: { kind: 'human', principals: ['alice'], routes: [] },
+      },
+    });
+    // 2. Idle run session with a leftover open request (no active turn).
+    hub.append('run:r_idle', {
+      ...draft,
+      ts: 3,
+      audience: 'approval',
+      body: {
+        t: 'request.opened',
+        requestId: 'req_idle',
+        kind: 'elicitation',
+        title: 'Confirm',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        resolver: { kind: 'human', principals: ['alice'], routes: [] },
+      },
+    });
+
+    const runs = new Runs({
+      hub,
+      config: () => ({ agents: AGENTS }) as unknown as ReturnType<RunDeps['config']>,
+      agent: () => undefined,
+      openLane: async () => {
+        throw new Error('unused');
+      },
+      explained: () => undefined,
+      recordRunInput: () => {},
+      hostPeer: () => undefined,
+      log: () => {},
+    });
+    runs.settleAllDangling();
+
+    // Active run: explicit request.resolved (host_restarted) precedes turn.completed.
+    const activeEvs = hub.log.read('run:r_active', 0);
+    const idxRes = activeEvs.findIndex((e) => e.body.t === 'request.resolved' && e.body.requestId === 'req_active');
+    const idxDone = activeEvs.findIndex((e) => e.body.t === 'turn.completed' && e.body.turnId === 't1');
+    expect(idxRes).toBeGreaterThan(-1);
+    expect(idxDone).toBeGreaterThan(idxRes);
+    expect(activeEvs[idxRes]!.body).toEqual({
+      t: 'request.resolved',
+      requestId: 'req_active',
+      decision: null,
+      by: 'runtime_cancelled',
+      reason: 'host_restarted',
+    });
+    expect(hub.snapshot('run:r_active').pendingRequests).toEqual([]);
+
+    // Idle run: leftover request withdrawn with host_restarted.
+    const idleRes = hub.log.read('run:r_idle', 0).filter((e) => e.body.t === 'request.resolved').map((e) => e.body);
+    expect(idleRes).toEqual([
+      { t: 'request.resolved', requestId: 'req_idle', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' },
+    ]);
+    expect(hub.snapshot('run:r_idle').pendingRequests).toEqual([]);
+  });
 });

@@ -321,4 +321,51 @@ describe('Hub', () => {
     expect((await first('full')).map((i) => i.itemId)).toEqual(['ok']);
     expect((await first('full'))[0]!.inputSummary).toBe('SECRET ok');
   });
+
+  it('rebuildIndex and lazy snapshot fallback locate open requests and turns across restarts #RS-7', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aio-hub-idx-'));
+    try {
+      const path = join(dir, 'log.sqlite');
+      const log1 = new SqliteSessionLog({ path });
+      const hub1 = new Hub(log1);
+      hub1.append('s:a', draft({ t: 'turn.started', turnId: 't_open', inputIds: ['i1'], replyRoute: null, initiator: 'host' }));
+      hub1.append(
+        's:a',
+        draft(
+          {
+            t: 'request.opened',
+            requestId: 'r_open',
+            kind: 'tool_approval',
+            title: 'Run cmd',
+            risk: {},
+            allowedDecisions: ['allow_once', 'deny'],
+            allowAlways: false,
+            defaultDeny: true,
+            resolver: { kind: 'human', principals: ['p'], routes: [] },
+          },
+          { turnId: 't_open', audience: 'approval' },
+        ),
+      );
+      log1.close();
+
+      // Reopen on a fresh Hub: lazy snapshot fallback finds both even before rebuildIndex().
+      const log2 = new SqliteSessionLog({ path });
+      const hub2 = new Hub(log2);
+      expect(hub2.locate({ requestId: 'r_open' })).toBe('s:a');
+      expect(hub2.locate({ turnId: 't_open' })).toBe('s:a');
+      expect(hub2.locate({ requestId: 'r_missing' })).toBeUndefined();
+      log2.close();
+
+      // Reopen and call rebuildIndex() BEFORE withdrawing r_open: where still maps r_open -> s:a for late clicks.
+      const log3 = new SqliteSessionLog({ path });
+      const hub3 = new Hub(log3);
+      hub3.rebuildIndex();
+      hub3.append('s:a', draft({ t: 'request.resolved', requestId: 'r_open', decision: null, by: 'runtime_cancelled', reason: 'host_restarted' }));
+      expect(hub3.snapshot('s:a').pendingRequests).toEqual([]);
+      expect(hub3.locate({ requestId: 'r_open' })).toBe('s:a');
+      log3.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -272,23 +272,61 @@ export class Hub {
   }
 
   /**
+   * Seed `where` (`turn:<id>` / `req:<id>` → session key) from every durable session snapshot
+   * so channel card clicks (`req:` / `ask:`), stop buttons, and client/module lookups resolve
+   * immediately after a daemon restart (RS-7).
+   */
+  rebuildIndex(): void {
+    for (const sessionKey of this.log.sessions()) {
+      const snap = this.log.snapshot(sessionKey);
+      if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
+      for (const req of snap.pendingRequests) {
+        this.setWhere(`req:${req.requestId}`, sessionKey);
+      }
+    }
+  }
+
+  /**
    * The session a turn or request belongs to (a button click names only the id):
-   * turns started or adopted, and requests opened, through this hub.
+   * turns started or adopted, and requests opened, through this hub, with a lazy
+   * snapshot fallback on miss so durable open requests and turns remain locatable
+   * across restarts even before an explicit `rebuildIndex()`.
    */
   locate(ref: { turnId: string } | { requestId: string }): string | undefined {
-    return this.where.get('turnId' in ref ? `turn:${ref.turnId}` : `req:${ref.requestId}`);
+    const k = 'turnId' in ref ? `turn:${ref.turnId}` : `req:${ref.requestId}`;
+    const hit = this.where.get(k);
+    if (hit !== undefined) return hit;
+    // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
+    if (this.frame) return undefined;
+    for (const sessionKey of this.log.sessions()) {
+      const snap = this.log.snapshot(sessionKey);
+      if ('turnId' in ref) {
+        if (snap.turn?.turnId === ref.turnId) {
+          this.setWhere(k, sessionKey);
+          return sessionKey;
+        }
+      } else if (snap.pendingRequests.some((r) => r.requestId === ref.requestId)) {
+        this.setWhere(k, sessionKey);
+        return sessionKey;
+      }
+    }
+    return undefined;
+  }
+
+  private setWhere(k: string, sessionKey: string): void {
+    this.where.delete(k);
+    this.where.set(k, sessionKey);
+    for (const old of this.where.keys()) {
+      if (this.where.size <= LOCATE_WINDOW) break;
+      this.where.delete(old);
+    }
   }
 
   private index(e: SessionEvent): void {
     const b = e.body;
     const k = b.t === 'turn.started' || b.t === 'turn.adopted' ? `turn:${b.turnId}` : b.t === 'request.opened' ? `req:${b.requestId}` : undefined;
     if (!k) return;
-    this.where.delete(k);
-    this.where.set(k, e.sessionKey);
-    for (const old of this.where.keys()) {
-      if (this.where.size <= LOCATE_WINDOW) break;
-      this.where.delete(old);
-    }
+    this.setWhere(k, e.sessionKey);
   }
 
   snapshot(sessionKey: string): SessionSnapshot {

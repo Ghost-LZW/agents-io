@@ -198,6 +198,10 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       if (typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId) !== undefined) {
         return { effects };
       }
+      if (b.reason !== undefined) {
+        if (typeof b.reason === 'string' && b.reason.trim().length > 0) b.reason = b.reason.trim().slice(0, 64);
+        else delete b.reason;
+      }
       const rawBy = b.by as { kind?: unknown; where?: unknown } | string | null | undefined;
       if (ctx.observe && rawBy && typeof rawBy === 'object' && rawBy.kind === 'human' && rawBy.where === 'terminal') {
         // Observed terminal transcript recorded a person answering a question/approval in the terminal:

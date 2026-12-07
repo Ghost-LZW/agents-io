@@ -617,7 +617,13 @@ export const Body = Type.Union([
     /** Filled by the session layer from Policy.resolve; harness adapters leave it out. */
     resolver: Type.Optional(Resolver),
   }),
-  T('request.resolved', { requestId: Type.String(), decision: Type.Union([Decision, Type.Null()]), by: ResolvedBy }),
+  T('request.resolved', {
+    requestId: Type.String(),
+    decision: Type.Union([Decision, Type.Null()]),
+    by: ResolvedBy,
+    /** Structured reason when withdrawn or cancelled (e.g. `host_restarted`, `harness_closed`, `executor_restarted`, `executor_revoked`, `lane_closed`). */
+    reason: Type.Optional(Type.String()),
+  }),
   T('usage', { usage: Type.Unknown(), context: Type.Optional(ContextUsage) }),
   T('notice', {
     code: Type.Union([

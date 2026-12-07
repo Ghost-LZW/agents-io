@@ -274,7 +274,7 @@ describe('headless remote respond (host-executor §5.3, §6.7, §9.3; HX-11)', (
     }
   }, 120_000);
 
-  it('§13 case 7: host SIGKILL while a request is open re-offers it on rebind and answers it once #HX-11 #HX-9 #RQ-1', async () => {
+  it('§13 case 7: host SIGKILL while a request is open keeps it answerable on restart without duplicate request.opened and answers it once #HX-11 #HX-9 #RQ-1 #RS-7', async () => {
     const key = 'resp-host-kill-open';
     await waitFor('machine live', async () => (await machine())?.live === true);
     await send(key, 'approve req_hr_open');
@@ -282,8 +282,23 @@ describe('headless remote respond (host-executor §5.3, §6.7, §9.3; HX-11)', (
 
     await stopDaemon('SIGKILL');
     await startDaemon();
-    // Executor reconnects, `open` rebinds and re-offers `req_hr_open` to the new host's lane.
-    await waitFor('req_hr_open re-offered after host restart', () => bodiesOf(key, 'request.opened').filter((b) => b.requestId === 'req_hr_open').length >= 2, 60_000);
+    // Request is hydrated into the restarted host's lane and immediately visible/answerable in requests.list,
+    // without appending a duplicate `request.opened` when the executor reconnects & rebinds.
+    const openList = await (async () => {
+      const { LocalClient } = await import('../../kernel/src/index.js');
+      const c = await LocalClient.connect(socket);
+      try {
+        return await c.requestsList({ sessionKey: key });
+      } finally {
+        await c.close();
+      }
+    })();
+    expect(openList.requests).toEqual([
+      expect.objectContaining({ sessionKey: key, requestId: 'req_hr_open', answerable: true }),
+    ]);
+    await waitFor('machine live after restart', async () => (await machine())?.live === true, 60_000);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(bodiesOf(key, 'request.opened').filter((b) => b.requestId === 'req_hr_open')).toHaveLength(1);
 
     await resolveReq(key, 'req_hr_open', { kind: 'allow_once' });
     await waitFor('req_hr_open turn completed', () => bodiesOf(key, 'turn.completed')[0], 60_000);

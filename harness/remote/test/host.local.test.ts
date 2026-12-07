@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { EXEC_CLOSE, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
 import { ExecutorHost } from '../src/host.js';
+import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
 
 /*
@@ -321,5 +322,155 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
       [bUnracked]: 'keep',
       [bForgotten]: 'close',
     });
+  });
+
+  it('withdrawOpenRequests emits structured reasons on rebind, rebuild, reset, and revoke #HX-11 #RS-7', async () => {
+    const a = await machine();
+    a.link.connect(hello());
+
+    const openReq = (requestId: string) => {
+      a.log.append(KEY, {
+        ts: 1,
+        turnId: 't1',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: {
+          t: 'request.opened',
+          requestId,
+          kind: 'tool_approval',
+          title: `Approve ${requestId}`,
+          risk: {},
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+      });
+    };
+
+    const route = a.host.route(a.bid)!;
+
+    // 1. Rebound with subset openRequests -> missing request withdrawn with reason 'harness_closed'.
+    openReq('r_kept');
+    openReq('r_dropped');
+    a.host.enqueue(a.bid, 'open', 'o:1', { gen: 1 });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: 'o:1', ok: true, value: { mode: 'rebound', esid: `e_${'1'.repeat(26)}`, openRequests: ['r_kept'] } });
+    const dropped = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+    expect(dropped).toEqual([
+      { t: 'request.resolved', requestId: 'r_dropped', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' },
+    ]);
+    // Mark r_dropped resolved in log so subsequent checks only see remaining open requests.
+    a.log.append(KEY, { ts: 2, turnId: 't1', level: 'detail', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_dropped', decision: null, by: 'runtime_cancelled', reason: 'harness_closed' } });
+
+    // 2. Rebuilt open -> remaining open request withdrawn with reason 'executor_restarted'.
+    a.host.enqueue(a.bid, 'open', 'o:2', { gen: 2 });
+    a.host.pump();
+    await Promise.resolve();
+    a.host.answer(a.link, { t: 'res', cid: 'o:2', ok: true, value: { mode: 'rebuilt', esid: `e_${'2'.repeat(26)}` } });
+    const rebuilt = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+    expect(rebuilt).toEqual([
+      { t: 'request.resolved', requestId: 'r_kept', decision: null, by: 'runtime_cancelled', reason: 'executor_restarted' },
+    ]);
+    a.log.append(KEY, { ts: 3, turnId: 't1', level: 'detail', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_kept', decision: null, by: 'runtime_cancelled', reason: 'executor_restarted' } });
+
+    // 3. Machine revocation -> open request withdrawn with reason 'executor_revoked'.
+    openReq('r_rev');
+    a.host.revoke('box-a', 'owner');
+    const revoked = route.queue.splice(0).map((item) => ('own' in item ? item.own.body : undefined));
+    expect(revoked).toContainEqual({ t: 'request.resolved', requestId: 'r_rev', decision: null, by: 'runtime_cancelled', reason: 'executor_revoked' });
+  });
+
+  it('advances appliedX and ack via droppedX when a remote executor re-offers an already-open request #HX-11 #RS-7', async () => {
+    const a = await machine();
+    a.host.publicUrl = 'http://127.0.0.1:1';
+    a.link.connect(hello());
+
+    // Log already contains open turn t1 (x=1) and open request r1 (x=2) from before restart/reconnect.
+    a.log.append(KEY, {
+      ts: 1,
+      turnId: 't1',
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      src: execSrc(JID, a.bid, 1),
+      body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null },
+    });
+    a.log.append(KEY, {
+      ts: 2,
+      turnId: 't1',
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      src: execSrc(JID, a.bid, 2),
+      body: {
+        t: 'request.opened',
+        requestId: 'r1',
+        kind: 'tool_approval',
+        title: 'Approve r1',
+        risk: {},
+        allowedDecisions: ['allow_once', 'deny'],
+        allowAlways: false,
+        defaultDeny: true,
+        resolver: { kind: 'human', principals: ['alice'], routes: [] },
+      },
+    });
+    a.host.handled(a.bid);
+    a.host.flush();
+    expect(a.link.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 2 } });
+
+    // Reconnect executor link (sync sets recvX = appliedX = 2).
+    a.link.close(1006, 'dropped');
+    const link2 = new FakeLink(a.host, a.machineId);
+    link2.connect(hello({ syncN: 1, bindings: [{ bid: a.bid, esid: `e_${'e'.repeat(26)}`, gen: 1, lastX: 3, ackX: 2, he: 1, floorN: 0, maxN: 0, turns: [{ turnId: 't1', n: 1, state: 'running' }] }] }));
+
+    const harness = new RemoteHarness({
+      name: 'claude-a',
+      launch: { machine: 'box-a', target: 'claude' },
+      kernel: { db: a.db, events: (k: string, from: number) => a.log.events(k, from), moduleOn: () => true } as never,
+      log: () => {},
+    });
+    const openP = harness.open({ sessionKey: KEY, generation: 1, run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = link2.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.answer(link2, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'rebound', esid: `e_${'e'.repeat(26)}`, openRequests: ['r1'] } });
+    const session = await openP;
+
+    // Executor re-emits request.opened (x=3) for already-open r1; consumer confirms hydrated request without writing a duplicate log row.
+    a.host.event(
+      link2,
+      ev(
+        a.bid,
+        3,
+        {
+          t: 'request.opened',
+          requestId: 'r1',
+          kind: 'tool_approval',
+          title: 'Approve r1',
+          risk: {},
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+        't1',
+      ),
+    );
+    const iter = session.events[Symbol.asyncIterator]();
+    const first = await iter.next();
+    // Skip proxy's own turn.adopted if yielded first.
+    const opened = first.value?.body.t === 'turn.adopted' ? await iter.next() : first;
+    expect(opened.value?.body).toMatchObject({ t: 'request.opened', requestId: 'r1' });
+
+    // Resume generator past yield (as Lane.consume does before awaiting the next event) so droppedX runs.
+    const waiting = iter.next();
+    await Promise.resolve();
+    a.host.flush();
+    expect(link2.frames('ack').at(-1)).toEqual({ t: 'ack', a: { [a.bid]: 3 } });
+    const cursor = a.db.prepare('SELECT applied_x FROM module_executors_cursors WHERE bid = ?').get(a.bid) as { applied_x: number };
+    expect(cursor.applied_x).toBe(3);
+
+    await harness.detach();
+    await waiting;
   });
 });
