@@ -723,8 +723,12 @@ export class Gateway {
   private readonly launchMaterial: Omit<InProcessLaunch, 'support'> | undefined;
   /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
   private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
+  /** Each other machine's last successful catalog answer (kept across transient failures for stale-while-revalidate context-window lookups). */
+  private readonly remoteCatalogLastGood = new Map<string, { at: number; entries: CatalogEntry[] }>();
   /** Last best-effort catalog warm-up timestamp per machine (for `session.info` context limit resolution, avoiding repeated probes on failing/none resolvers). */
   private readonly catalogWarmAt = new Map<string, number>();
+  /** In-flight catalog warm-up promises per machine so `session.info` can await an already-started startup/background warm-up without spawning a duplicate resolver process. */
+  private readonly catalogWarmInFlight = new Map<string, Promise<void>>();
   /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
   private readonly plannedNamed = new Map<string, string>();
   /** Per session on this machine: its catalog name's resolution (SECRET settings: memory only, never logged, PL-2), re-run at a plan for another name and at a set. */
@@ -1810,6 +1814,8 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
+      // Feature `session.context.limit` (SI-8): warm the local model catalog non-blocking on startup so `sessions` carries catalog windows before any `session.info` call.
+      void gw.warmCatalog(LOCAL_MACHINE);
       // Feature `session.pane` (session-placement §5.6 step 1c): pane sessions follow their terminal UIs again (after the modules: their executors').
       gw.reopenPaneSessions();
       // Schedules fire once what they send through runs: the channels, and the modules that send a
@@ -6810,22 +6816,11 @@ ${a.summary}` }],
         row.context.limit === undefined &&
         parseModelContextWindow(placement?.modelId ?? row?.modelId) === undefined &&
         parseModelContextWindow(placement?.model) === undefined &&
-        !learnedHit
+        !learnedHit &&
+        (this.isCatalogStale(machine) || this.catalogWarmInFlight.has(machine))
       ) {
-        // Warm the session's machine catalog with a cooldown so `aio info` can report `limitSource: "model"` without hammering failing/none resolvers.
-        const nowMs = Date.now();
-        const lastWarm = this.catalogWarmAt.get(machine) ?? 0;
-        if (nowMs - lastWarm >= 30_000) {
-          if (machine === LOCAL_MACHINE) {
-            if (this.modelSource.configured && this.modelSource.cachedList() === undefined) {
-              this.catalogWarmAt.set(machine, nowMs);
-              await this.modelSource.list().catch(() => undefined);
-            }
-          } else if (!this.catalogSeen.has(machine)) {
-            this.catalogWarmAt.set(machine, nowMs);
-            await this.catalogOf(machine).catch(() => undefined);
-          }
-        }
+        // Await any in-flight startup/background warm-up, or warm/refresh the session's machine catalog with a cooldown.
+        await this.warmCatalog(machine);
       }
       const context = this.resolveContextUsage(key, row, placement);
 
@@ -9903,13 +9898,8 @@ ${a.summary}` }],
       }
     }
     const catalog = this.cachedCatalogOf(machine);
-    if (catalog === undefined && machine === LOCAL_MACHINE && this.modelSource.configured) {
-      const nowMs = Date.now();
-      if (nowMs - (this.catalogWarmAt.get(machine) ?? 0) >= 30_000) {
-        this.catalogWarmAt.set(machine, nowMs);
-        // Non-blocking warm-up so subsequent sync reads (`sessions`, hub announce) see catalog windows.
-        void this.modelSource.list().catch(() => undefined);
-      }
+    if (catalog === undefined || this.isCatalogStale(machine)) {
+      void this.warmCatalog(machine);
     }
     if (catalog && catalog.length > 0) {
       const fromCatalog = lookupCatalogContextWindow(catalog, {
@@ -9945,8 +9935,42 @@ ${a.summary}` }],
 
   private cachedCatalogOf(machine: string): readonly CatalogEntry[] | undefined {
     if (machine === LOCAL_MACHINE) return this.modelSource.cachedList();
-    const seen = this.catalogSeen.get(machine);
-    return seen?.state === 'ok' ? seen.entries : undefined;
+    return this.remoteCatalogLastGood.get(machine)?.entries;
+  }
+
+  /** True when `machine`'s catalog has never been fetched or is older than 60 s (stale-while-revalidate). */
+  private isCatalogStale(machine: string): boolean {
+    if (machine === LOCAL_MACHINE) {
+      if (!this.modelSource.configured) return false;
+      const age = this.modelSource.cachedListAgeMs();
+      return age === undefined || age >= 60_000;
+    }
+    const good = this.remoteCatalogLastGood.get(machine);
+    return good === undefined || Date.now() - good.at >= 60_000;
+  }
+
+  /**
+   * Warm or refresh `machine`'s model catalog (30 s cooldown per machine, deduplicated in flight).
+   * Callers in sync paths (`sessions()`, `Gateway.start()`) invoke without awaiting; `session.info` awaits it.
+   */
+  private warmCatalog(machine: string): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const running = this.catalogWarmInFlight.get(machine);
+    if (running) return running;
+    const nowMs = Date.now();
+    if (nowMs - (this.catalogWarmAt.get(machine) ?? 0) < 30_000) return Promise.resolve();
+    if (machine === LOCAL_MACHINE && !this.modelSource.configured) return Promise.resolve();
+    this.catalogWarmAt.set(machine, nowMs);
+    const p = (machine === LOCAL_MACHINE ? this.modelSource.list() : this.catalogOf(machine))
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.catalogWarmInFlight.get(machine) === p) this.catalogWarmInFlight.delete(machine);
+      });
+    this.catalogWarmInFlight.set(machine, p);
+    return p;
   }
 
   /**
@@ -9976,6 +10000,7 @@ ${a.summary}` }],
       // No resolver configured there: as a machine without one (only `config` is listed or asked).
       if (state === 'none') {
         this.catalogSeen.delete(machine);
+        this.remoteCatalogLastGood.delete(machine);
         return undefined;
       }
       if (state === 'failed') view = { state: 'failed', error: { code: 'model_source_failed', message: v.source?.message ?? 'the model resolver failed', detail: { source: 'catalog', ...(v.source?.stderr !== undefined ? { stderr: v.source.stderr } : {}) } }, at: Date.now() };
@@ -9990,6 +10015,7 @@ ${a.summary}` }],
       return { state: 'failed', error: { code: 'model_source_failed', message: `${machine} did not list its model names: ${err.message}`, detail: { source: 'catalog', reason: err.code ?? 'query' } }, at: Date.now() };
     }
     this.catalogSeen.set(machine, view);
+    if (view.state === 'ok') this.remoteCatalogLastGood.set(machine, { at: view.at, entries: view.entries });
     return view;
   }
 
@@ -10836,6 +10862,7 @@ ${a.summary}` }],
     // No firing from here (SC-1): one due now waits for the next start; one running ends before the modules stop.
     this.schedules.stop();
     await within(this.schedules.idle(), 3000);
+    if (this.catalogWarmInFlight.size > 0) await within(Promise.allSettled([...this.catalogWarmInFlight.values()]), 1000);
     this.host.close();
     this.hostBlobs.close();
     // Step 4: then the modules stop, in reverse order (each bounded), while what they use still runs.
@@ -11287,8 +11314,27 @@ class IsolatedPostureHarness extends WrappedHarness implements HarnessAdapter {
 const MODEL_REFUSALS = new Set(['model_unknown', 'model_unavailable', 'model_source_failed', 'model_source_invalid']);
 
 /**
+ * Per-harness model-id normalization for catalog context-window matching (SI-8):
+ * - `agy`: strips ONE trailing reasoning-effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`)
+ *   defined by `agy` itself (`agy --help` `--effort`), which does not alter the model's context window.
+ * - `claude-code`, `codex`, and other harnesses: exact match only (never strips `[1m]`/`[200k]` markers,
+ *   which change the context window itself and are parsed directly by `parseModelContextWindow`).
+ */
+const AGY_EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/i;
+
+function normalizeHarnessModelId(kind: string, id: string): string | undefined {
+  if (kind === 'agy') {
+    const stripped = id.replace(AGY_EFFORT_SUFFIX, '');
+    return stripped.length > 0 ? stripped : undefined;
+  }
+  return undefined;
+}
+
+/**
  * Match a session's model against a machine's catalog entries to recover an unambiguous `contextWindow`.
- * Never guesses when two matching entries disagree on window size (SI-8).
+ * Includes `ready: false` entries (`ready` is about launching, not model window metadata).
+ * Matches exact id first, then per-harness documented suffix normalization (`agy` effort level only),
+ * and never guesses when two matching entries disagree on window size (SI-8).
  */
 function lookupCatalogContextWindow(
   entries: readonly CatalogEntry[],
@@ -11307,8 +11353,17 @@ function lookupCatalogContextWindow(
   if (q.modelId !== undefined) {
     const matchesModel = (e: CatalogEntry) => e.model === q.modelId || e.name === q.modelId;
     if (q.kind !== undefined) {
-      const sameKind = entries.filter((e) => e.harness === q.kind && matchesModel(e));
-      if (sameKind.length > 0) return unique(sameKind);
+      const sameKindExact = entries.filter((e) => e.harness === q.kind && matchesModel(e));
+      if (sameKindExact.length > 0) return unique(sameKindExact);
+      const wantNorm = normalizeHarnessModelId(q.kind, q.modelId);
+      if (wantNorm !== undefined) {
+        const sameKindNorm = entries.filter((e) => {
+          if (e.harness !== q.kind) return false;
+          const entryId = e.model || e.name;
+          return normalizeHarnessModelId(q.kind!, entryId) === wantNorm;
+        });
+        if (sameKindNorm.length > 0) return unique(sameKindNorm);
+      }
     }
     const anyKind = entries.filter(matchesModel);
     return unique(anyKind);
