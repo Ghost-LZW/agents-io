@@ -12,7 +12,18 @@ import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
 import type { IdentifyArgs, Identity, Policy, TurnContext, TurnDraft } from './policy.js';
-import type { RequestChangeEvent, RequestsListAnswer, Resolver } from './requests.js';
+import type {
+  AppointedDecisionsListAnswer,
+  AppointedDecisionsListQuery,
+  Appointment,
+  AppointmentDraft,
+  AppointmentsListAnswer,
+  RequestChangeEvent,
+  RequestOverturnArgs,
+  RequestOverturnResult,
+  RequestsListAnswer,
+  Resolver,
+} from './requests.js';
 import type { ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
@@ -1064,6 +1075,19 @@ export interface KernelContext {
   readonly requests?: {
     list(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
+    /** Feature `requests.appointed` (RQ-8): list requests answered by appointed agents (owner-only). */
+    appointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Promise<{ ok: true; value: AppointedDecisionsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    /** Feature `requests.appointed` (RQ-8): overturn or record a post-hoc correction for an appointed-agent decision (owner-only). */
+    overturn?(origin: Origin, args: RequestOverturnArgs): Promise<{ ok: true; value: RequestOverturnResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  };
+  /**
+   * Owner-managed appointed-agent delegations (feature `requests.appointed`, RQ-8).
+   * Strictly owner-only; agents, peers, and backend keys are refused.
+   */
+  readonly appointments?: {
+    list(origin: Origin, opts?: { includeAll?: boolean }): Promise<{ ok: true; value: AppointmentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    add(origin: Origin, draft: AppointmentDraft): Promise<{ ok: true; value: Appointment } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    remove(origin: Origin, appointmentId: string): Promise<{ ok: true; value: { removed: boolean; appointment?: Appointment } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /**
    * Live attention state transitions across sessions visible to `origin` (LN-11, feature

@@ -545,6 +545,13 @@
                 }
               }
             },
+            "delegationChain": {
+              "type": "array",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "channelContext": {
               "type": "object",
               "patternProperties": {

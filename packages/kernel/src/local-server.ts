@@ -2,8 +2,8 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type AppointedDecisionsListQuery, type AppointmentDraft, type BackendAccess, type DeliveriesListQuery,
+  type DispatchedQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type RequestOverturnArgs, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -87,6 +87,16 @@ export interface LocalHost {
   sessionDiffFileQuery?(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome>;
   /** Feature `requests.list`: open pending requests across sessions (or one session), as the connection's origin; without it the frame is `unsupported`. */
   requestsList?(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Outcome;
+  /** Feature `requests.appointed` (RQ-8): list owner appointments (owner/host only). */
+  appointmentsList?(origin: Origin, opts?: { includeAll?: boolean }): Outcome;
+  /** Feature `requests.appointed` (RQ-8): add a runtime owner appointment (owner/host only). */
+  appointmentsAdd?(origin: Origin, draft: AppointmentDraft): Outcome;
+  /** Feature `requests.appointed` (RQ-8): revoke an appointment (owner/host only). */
+  appointmentsRemove?(origin: Origin, appointmentId: string): Outcome;
+  /** Feature `requests.appointed` (RQ-8): list requests answered by appointed agents (owner/host only). */
+  requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Outcome;
+  /** Feature `requests.appointed` (RQ-8): overturn an appointed-agent decision (owner/host only). */
+  requestsOverturn?(origin: Origin, args: RequestOverturnArgs): Promise<Outcome>;
   /** Feature `session.git` (SI-10): live working-tree git status. */
   sessionGitStatusQuery?(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.git` (SI-10): live uncommitted git diff for one file. */
@@ -1001,6 +1011,69 @@ export class FrameConn implements Peer {
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
+    }
+    if (f.type === 'appointments.list') {
+      if (!this.host.appointmentsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.list is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.appointmentsList(this.origin(''), f.includeAll === true ? { includeAll: true } : undefined));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'appointments.add') {
+      if (!this.host.appointmentsAdd) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.add is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.appointmentsAdd(this.origin(''), f.appointment));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'appointments.remove') {
+      if (!this.host.appointmentsRemove) return this.result(f.id, { ok: false, code: 'unsupported', message: 'appointments.remove is not supported by this server' });
+      try {
+        return this.result(f.id, this.host.appointmentsRemove(this.origin(''), f.appointmentId));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'requests.appointed.list') {
+      if (!this.host.requestsAppointedList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.appointed.list is not supported by this server' });
+      try {
+        const q: AppointedDecisionsListQuery = {
+          ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}),
+          ...(f.appointmentId !== undefined ? { appointmentId: f.appointmentId } : {}),
+          ...(f.delegateSessionKey !== undefined ? { delegateSessionKey: f.delegateSessionKey } : {}),
+          ...(f.since !== undefined ? { since: f.since } : {}),
+          ...(f.limit !== undefined ? { limit: f.limit } : {}),
+        };
+        return this.result(f.id, this.host.requestsAppointedList(this.origin(f.sessionKey ?? ''), q));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'requests.overturn') {
+      if (!this.host.requestsOverturn) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.overturn is not supported by this server' });
+      try {
+        const args: RequestOverturnArgs = {
+          sessionKey: f.sessionKey,
+          requestId: f.requestId,
+          ...(f.turnKey !== undefined ? { turnKey: f.turnKey } : {}),
+          ...(f.decision !== undefined ? { decision: f.decision } : {}),
+          ...(f.note !== undefined ? { note: f.note } : {}),
+          ...(f.interrupt !== undefined ? { interrupt: f.interrupt } : {}),
+          ...(f.revokeAppointment !== undefined ? { revokeAppointment: f.revokeAppointment } : {}),
+        };
+        return this.result(f.id, await this.host.requestsOverturn(this.origin(f.sessionKey), args));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    if (f.type === 'request.appointed.reply') {
+      return this.result(f.id, {
+        ok: false,
+        code: 'forbidden',
+        message: 'request.appointed.reply requires a session-token connection for the appointed delegate session',
+      });
     }
     const cmd = f.command;
     try {

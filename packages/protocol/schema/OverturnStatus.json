@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/OverturnStatus",
+  "anyOf": [
+    {
+      "const": "overturned",
+      "type": "string"
+    },
+    {
+      "const": "overturned_interrupted",
+      "type": "string"
+    },
+    {
+      "const": "post_hoc_correction_only",
+      "type": "string"
+    }
+  ]
+}

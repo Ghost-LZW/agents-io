@@ -21,21 +21,21 @@ function sha256File(path: string): string {
 }
 
 describe('SQLite schema compatibility gate, monotonic metadata, and online backup', () => {
-  it('fresh DB initializes aio_schema_meta (2, 1), user_version = 2, and busy_timeout = 5000 #TS-7', () => {
-    expect(SCHEMA_VERSION).toBe(2);
+  it('fresh DB initializes aio_schema_meta (3, 1), user_version = 3, and busy_timeout = 5000 #TS-7', () => {
+    expect(SCHEMA_VERSION).toBe(3);
     expect(MIN_READER_VERSION).toBe(1);
 
     const dbPath = join(root, 'fresh.sqlite');
-    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v2' });
+    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v3' });
     try {
       const meta = log.getSchemaMeta();
-      expect(meta.schemaVersion).toBe(2);
+      expect(meta.schemaVersion).toBe(3);
       expect(meta.minReaderVersion).toBe(1);
-      expect(meta.writtenBy).toBe('test-v2');
+      expect(meta.writtenBy).toBe('test-v3');
       expect(meta.updatedAt).toBeGreaterThan(0);
 
       const uv = log.db.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(uv.user_version).toBe(2);
+      expect(uv.user_version).toBe(3);
 
       const bt = log.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
       expect(bt.timeout ?? bt.busy_timeout).toBe(5000);
@@ -76,18 +76,18 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
     }
   });
 
-  it('rollback compatibility: DB migrated to v2 with request_wait_state rows opens cleanly in a v1 reader #TS-7', () => {
-    const dbPath = join(root, 'v2-rollback-wait-state.sqlite');
+  it('rollback compatibility: DB migrated to v3 with additive request tables opens cleanly in v2 and v1 readers #TS-7', () => {
+    const dbPath = join(root, 'v3-rollback-wait-state.sqlite');
 
     // Start on v1 binary and write initial session events.
     const v1 = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
     v1.append('s1', draft({ t: 'headline', text: 'before-upgrade' }));
     v1.close();
 
-    // Upgrade to default v2 binary (SCHEMA_VERSION = 2, MIN_READER_VERSION = 1) and add v2 additive table + row.
-    const v2 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:2.0.0' });
-    expect(v2.getSchemaMeta()).toMatchObject({ schemaVersion: 2, minReaderVersion: 1, writtenBy: 'slot-b:2.0.0' });
-    v2.db.exec(`
+    // Upgrade to default v3 binary (SCHEMA_VERSION = 3, MIN_READER_VERSION = 1) and add additive tables + rows.
+    const v3 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:3.0.0' });
+    expect(v3.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1, writtenBy: 'slot-b:3.0.0' });
+    v3.db.exec(`
       CREATE TABLE IF NOT EXISTS request_wait_state (
         session_key TEXT NOT NULL,
         turn_key TEXT NOT NULL,
@@ -100,42 +100,96 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (session_key, turn_key, request_id)
       ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS request_appointments (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        appointed_by TEXT NOT NULL,
+        delegate_session_key TEXT NOT NULL,
+        scope_json TEXT NOT NULL,
+        timeout_ms INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS appointed_decisions (
+        id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        turn_key TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        decided_at INTEGER NOT NULL
+      );
     `);
-    v2.db
+    v3.db
       .prepare(
         `INSERT INTO request_wait_state
           (session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level, reminder_stage, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run('s1', 't1', 'r1', 'reminded', 1000, 1000, 'high', 1, 2000);
-    v2.append('s1', draft({ t: 'headline', text: 'during-v2' }));
-    v2.close();
+    v3.db
+      .prepare(
+        `INSERT INTO request_appointments
+          (id, source, appointed_by, delegate_session_key, scope_json, timeout_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('apt-1', 'runtime', 'fake:alice', 's:delegate', '{"agents":["worker"],"kinds":["question"],"maxRisk":"low"}', 60000, 1500);
+    v3.db
+      .prepare(
+        `INSERT INTO appointed_decisions
+          (id, session_key, turn_key, request_id, decided_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run('apd-1', 's1', 't1', 'r2', 2500);
+    v3.append('s1', draft({ t: 'headline', text: 'during-v3' }));
+    v3.close();
 
-    // Roll back to v1 reader (schemaVersion = 1, minReaderVersion = 1): must open cleanly and keep reading/writing.
+    // Roll back to v2 reader (v3 -> v2): must open cleanly, preserve data, and keep metadata monotonic at 3.
+    const v2Back = new SqliteSessionLog({ path: dbPath, schemaVersion: 2, minReaderVersion: 1, writtenBy: 'slot-a:2.0.0' });
+    try {
+      expect(v2Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['before-upgrade', 'during-v3']);
+      v2Back.append('s1', draft({ t: 'headline', text: 'after-v2-rollback' }));
+      expect(v2Back.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1 });
+      expect((v2Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3);
+    } finally {
+      v2Back.close();
+    }
+
+    // Roll back further to v1 reader (v3 -> v1): must open cleanly and keep reading/writing.
     const v1Back = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
     try {
-      expect(v1Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['before-upgrade', 'during-v2']);
-      v1Back.append('s1', draft({ t: 'headline', text: 'after-rollback' }));
-      expect(v1Back.getSchemaMeta()).toMatchObject({ schemaVersion: 2, minReaderVersion: 1 });
-      expect((v1Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2);
+      expect(v1Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual([
+        'before-upgrade',
+        'during-v3',
+        'after-v2-rollback',
+      ]);
+      v1Back.append('s1', draft({ t: 'headline', text: 'after-v1-rollback' }));
+      expect(v1Back.getSchemaMeta()).toMatchObject({ schemaVersion: 3, minReaderVersion: 1 });
+      expect((v1Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3);
     } finally {
       v1Back.close();
     }
 
-    // Re-open on v2: both post-rollback events and additive v2 table rows remain intact.
-    const v2Again = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:2.0.1' });
+    // Re-open on v3: all post-rollback events and additive v3 table rows remain intact.
+    const v3Again = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:3.0.1' });
     try {
-      expect(v2Again.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual([
+      expect(v3Again.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual([
         'before-upgrade',
-        'during-v2',
-        'after-rollback',
+        'during-v3',
+        'after-v2-rollback',
+        'after-v1-rollback',
       ]);
-      const row = v2Again.db
+      const waitRow = v3Again.db
         .prepare('SELECT state, risk_level, reminder_stage FROM request_wait_state WHERE session_key = ? AND turn_key = ? AND request_id = ?')
         .get('s1', 't1', 'r1') as { state: string; risk_level: string; reminder_stage: number } | undefined;
-      expect(row).toEqual({ state: 'reminded', risk_level: 'high', reminder_stage: 1 });
+      expect(waitRow).toEqual({ state: 'reminded', risk_level: 'high', reminder_stage: 1 });
+      const aptRow = v3Again.db
+        .prepare('SELECT id, delegate_session_key FROM request_appointments WHERE id = ?')
+        .get('apt-1') as { id: string; delegate_session_key: string } | undefined;
+      expect(aptRow).toEqual({ id: 'apt-1', delegate_session_key: 's:delegate' });
+      const decRow = v3Again.db
+        .prepare('SELECT id, request_id, decided_at FROM appointed_decisions WHERE id = ?')
+        .get('apd-1') as { id: string; request_id: string; decided_at: number } | undefined;
+      expect(decRow).toEqual({ id: 'apd-1', request_id: 'r2', decided_at: 2500 });
     } finally {
-      v2Again.close();
+      v3Again.close();
     }
   });
 

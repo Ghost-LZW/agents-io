@@ -102,6 +102,30 @@ export interface UpsertOpenRequestWait {
   remindedAt?: readonly number[];
   defaultAt?: number;
   expiresAt?: number;
+  agentSessionKey?: string;
+  appointmentId?: string;
+  appointedBy?: string;
+  agentDeadlineAt?: number;
+  passUp?: RequestPassUp;
+  kind?: RequestKind;
+  title?: string;
+  updatedAt?: number;
+}
+
+export interface SetAgentPendingArgs {
+  sessionKey: string;
+  turnKey: string;
+  requestId: string;
+  openedAt: number;
+  waitingSince?: number;
+  riskLevel: RequestRiskLevel;
+  agentSessionKey: string;
+  appointmentId: string;
+  appointedBy: string;
+  agentDeadlineAt: number;
+  reviewTokenHash: string;
+  reviewInputId?: string;
+  dispatchId?: string;
   kind?: RequestKind;
   title?: string;
   updatedAt?: number;
@@ -256,6 +280,12 @@ export class RequestWaitStore {
   private readonly now: () => number;
   private readonly q: Record<
     | 'upsertOpen'
+    | 'setAgentPending'
+    | 'clearAgentReview'
+    | 'findActiveByReviewTokenHash'
+    | 'listPendingAgentAll'
+    | 'listPendingAgentBySession'
+    | 'listPendingAgentEdges'
     | 'get'
     | 'getActive'
     | 'markReminderSent'
@@ -314,6 +344,8 @@ export class RequestWaitStore {
         ON request_wait_state (next_action_at) WHERE next_action_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS request_wait_state_state
         ON request_wait_state (state, updated_at);
+      CREATE INDEX IF NOT EXISTS request_wait_state_token
+        ON request_wait_state (review_token_hash) WHERE review_token_hash IS NOT NULL;
     `);
 
     this.q = {
@@ -321,8 +353,10 @@ export class RequestWaitStore {
         INSERT INTO request_wait_state (
           session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
           next_action, next_action_at, reminder_stage, reminded_at_json, default_at, expires_at,
+          agent_session_key, appointment_id, appointed_by, agent_deadline_at,
+          pass_up_note, pass_up_reason,
           request_kind, request_title, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
           state = excluded.state,
           waiting_since = excluded.waiting_since,
@@ -336,9 +370,74 @@ export class RequestWaitStore {
           END,
           default_at = excluded.default_at,
           expires_at = excluded.expires_at,
+          agent_session_key = COALESCE(excluded.agent_session_key, request_wait_state.agent_session_key),
+          appointment_id = COALESCE(excluded.appointment_id, request_wait_state.appointment_id),
+          appointed_by = COALESCE(excluded.appointed_by, request_wait_state.appointed_by),
+          agent_deadline_at = CASE
+            WHEN excluded.state = 'pending_agent' THEN COALESCE(excluded.agent_deadline_at, request_wait_state.agent_deadline_at)
+            ELSE NULL
+          END,
+          review_token_hash = CASE
+            WHEN excluded.state = 'pending_agent' THEN request_wait_state.review_token_hash
+            ELSE NULL
+          END,
+          pass_up_note = COALESCE(excluded.pass_up_note, request_wait_state.pass_up_note),
+          pass_up_reason = COALESCE(excluded.pass_up_reason, request_wait_state.pass_up_reason),
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
           request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
           updated_at = excluded.updated_at
+      `),
+      setAgentPending: this.db.prepare(`
+        INSERT INTO request_wait_state (
+          session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level,
+          next_action, next_action_at, reminder_stage,
+          agent_session_key, appointment_id, appointed_by, agent_deadline_at,
+          review_token_hash, review_input_id, dispatch_id,
+          request_kind, request_title, updated_at
+        ) VALUES (?, ?, ?, 'pending_agent', ?, ?, ?, 'agent_timeout', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_key, turn_key, request_id) DO UPDATE SET
+          state = 'pending_agent',
+          risk_level = excluded.risk_level,
+          next_action = 'agent_timeout',
+          next_action_at = excluded.next_action_at,
+          agent_session_key = excluded.agent_session_key,
+          appointment_id = excluded.appointment_id,
+          appointed_by = excluded.appointed_by,
+          agent_deadline_at = excluded.agent_deadline_at,
+          review_token_hash = excluded.review_token_hash,
+          review_input_id = COALESCE(excluded.review_input_id, request_wait_state.review_input_id),
+          dispatch_id = COALESCE(excluded.dispatch_id, request_wait_state.dispatch_id),
+          request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
+          request_title = COALESCE(excluded.request_title, request_wait_state.request_title),
+          updated_at = excluded.updated_at
+      `),
+      clearAgentReview: this.db.prepare(`
+        UPDATE request_wait_state
+        SET review_token_hash = NULL,
+            agent_deadline_at = NULL,
+            pass_up_note = COALESCE(?, pass_up_note),
+            pass_up_reason = COALESCE(?, pass_up_reason),
+            updated_at = ?
+        WHERE session_key = ? AND turn_key = ? AND request_id = ?
+      `),
+      findActiveByReviewTokenHash: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE state = 'pending_agent' AND review_token_hash = ?
+        LIMIT 1
+      `),
+      listPendingAgentAll: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE state = 'pending_agent'
+        ORDER BY opened_at ASC, updated_at ASC
+      `),
+      listPendingAgentBySession: this.db.prepare(`
+        SELECT * FROM request_wait_state
+        WHERE state = 'pending_agent' AND session_key = ?
+        ORDER BY opened_at ASC, updated_at ASC
+      `),
+      listPendingAgentEdges: this.db.prepare(`
+        SELECT session_key, agent_session_key FROM request_wait_state
+        WHERE state = 'pending_agent' AND agent_session_key IS NOT NULL
       `),
       get: this.db.prepare(
         'SELECT * FROM request_wait_state WHERE session_key = ? AND turn_key = ? AND request_id = ?',
@@ -377,6 +476,8 @@ export class RequestWaitStore {
         SET state = ?,
             next_action = NULL,
             next_action_at = NULL,
+            agent_deadline_at = NULL,
+            review_token_hash = NULL,
             settled_at = ?,
             settled_reason = ?,
             request_kind = COALESCE(?, request_kind),
@@ -394,6 +495,8 @@ export class RequestWaitStore {
           state = excluded.state,
           next_action = NULL,
           next_action_at = NULL,
+          agent_deadline_at = NULL,
+          review_token_hash = NULL,
           settled_at = excluded.settled_at,
           settled_reason = excluded.settled_reason,
           request_kind = COALESCE(excluded.request_kind, request_wait_state.request_kind),
@@ -405,6 +508,8 @@ export class RequestWaitStore {
         SET state = 'expired_parked',
             next_action = NULL,
             next_action_at = NULL,
+            agent_deadline_at = NULL,
+            review_token_hash = NULL,
             parked_resume_hint = ?,
             settled_at = ?,
             settled_reason = ?,
@@ -423,6 +528,8 @@ export class RequestWaitStore {
           state = 'expired_parked',
           next_action = NULL,
           next_action_at = NULL,
+          agent_deadline_at = NULL,
+          review_token_hash = NULL,
           parked_resume_hint = excluded.parked_resume_hint,
           settled_at = excluded.settled_at,
           settled_reason = excluded.settled_reason,
@@ -492,10 +599,112 @@ export class RequestWaitStore {
       remindedJson,
       args.defaultAt ?? null,
       args.expiresAt ?? null,
+      args.agentSessionKey ?? null,
+      args.appointmentId ?? null,
+      args.appointedBy ?? null,
+      args.agentDeadlineAt ?? null,
+      args.passUp?.note ?? null,
+      args.passUp?.reason ?? null,
       args.kind ?? null,
       args.title ?? null,
       now,
     );
+  }
+
+  /**
+   * Persist active `pending_agent` review state (`RQ-8`). Stores ONLY `review_token_hash`
+   * (SHA-256 hex digest of the single-use opaque review token, never the raw token).
+   */
+  setAgentPending(args: SetAgentPendingArgs): void {
+    const now = args.updatedAt ?? this.now();
+    this.q.setAgentPending.run(
+      args.sessionKey,
+      args.turnKey,
+      args.requestId,
+      args.openedAt,
+      args.waitingSince ?? args.openedAt,
+      args.riskLevel,
+      args.agentDeadlineAt,
+      args.agentSessionKey,
+      args.appointmentId,
+      args.appointedBy,
+      args.agentDeadlineAt,
+      args.reviewTokenHash,
+      args.reviewInputId ?? null,
+      args.dispatchId ?? null,
+      args.kind ?? null,
+      args.title ?? null,
+      now,
+    );
+  }
+
+  /** Clear `review_token_hash` (and optionally record pass-up findings) on reply, timeout, preemption, withdrawal, or restart. */
+  clearAgentReview(
+    sessionKey: string,
+    turnKey: string,
+    requestId: string,
+    passUp?: { note?: string; reason?: string },
+  ): boolean {
+    const res = this.q.clearAgentReview.run(
+      passUp?.note ?? null,
+      passUp?.reason ?? null,
+      this.now(),
+      sessionKey,
+      turnKey,
+      requestId,
+    );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /** Find an active `pending_agent` row matching `review_token_hash`. Returns `undefined` for non-active or unknown hashes. */
+  findActiveByReviewTokenHash(hash: string): RequestWaitRecord | undefined {
+    const row = this.q.findActiveByReviewTokenHash.get(hash) as StoredWaitRow | undefined;
+    return row ? rowToRecord(row) : undefined;
+  }
+
+  /**
+   * Check whether `targetSessionKey` is reachable from `fromSessionKey` via active `pending_agent`
+   * edges (`session_key -> agent_session_key`). Detects simultaneous mutual wait deadlocks (`A <-> B`
+   * or `A -> B -> C -> A`).
+   */
+  hasPendingAgentPath(fromSessionKey: string, targetSessionKey: string): boolean {
+    if (fromSessionKey === targetSessionKey) return true;
+    const rows = this.q.listPendingAgentEdges.all() as Array<{ session_key: string; agent_session_key: string }>;
+    if (rows.length === 0) return false;
+    const adj = new Map<string, string[]>();
+    for (const r of rows) {
+      let list = adj.get(r.session_key);
+      if (!list) {
+        list = [];
+        adj.set(r.session_key, list);
+      }
+      list.push(r.agent_session_key);
+    }
+    const visited = new Set<string>([fromSessionKey]);
+    const queue: string[] = [fromSessionKey];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const nexts = adj.get(cur);
+      if (!nexts) continue;
+      for (const nxt of nexts) {
+        if (nxt === targetSessionKey) return true;
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return false;
+  }
+
+  /** List all active `pending_agent` rows (optionally filtered by asking `sessionKey`). */
+  listPendingAgent(sessionKey?: string): RequestWaitRecord[] {
+    const rows = (
+      sessionKey !== undefined
+        ? this.q.listPendingAgentBySession.all(sessionKey)
+        : this.q.listPendingAgentAll.all()
+    ) as unknown as StoredWaitRow[];
+    return rows.map(rowToRecord);
   }
 
   /**
@@ -680,6 +889,11 @@ export class RequestWaitStore {
       remindedAt: update.remindedAt,
       ...(update.defaultAt !== undefined ? { defaultAt: update.defaultAt } : {}),
       ...(update.expiresAt !== undefined ? { expiresAt: update.expiresAt } : {}),
+      ...(update.agentSessionKey !== undefined ? { agentSessionKey: update.agentSessionKey } : {}),
+      ...(update.appointmentId !== undefined ? { appointmentId: update.appointmentId } : {}),
+      ...(update.appointedBy !== undefined ? { appointedBy: update.appointedBy } : {}),
+      ...(update.agentDeadlineAt !== undefined ? { agentDeadlineAt: update.agentDeadlineAt } : {}),
+      ...(update.passUp !== undefined ? { passUp: update.passUp } : {}),
       kind: update.kind,
       title: update.title,
     });
@@ -707,6 +921,11 @@ export class RequestWaitStore {
       remindedAt: [...rec.remindedAt],
       ...(rec.defaultAt !== undefined ? { defaultAt: rec.defaultAt } : {}),
       ...(rec.expiresAt !== undefined ? { expiresAt: rec.expiresAt } : {}),
+      ...(rec.agentSessionKey !== undefined ? { agentSessionKey: rec.agentSessionKey } : {}),
+      ...(rec.appointmentId !== undefined ? { appointmentId: rec.appointmentId } : {}),
+      ...(rec.appointedBy !== undefined ? { appointedBy: rec.appointedBy } : {}),
+      ...(rec.agentDeadlineAt !== undefined ? { agentDeadlineAt: rec.agentDeadlineAt } : {}),
+      ...(rec.passUp !== undefined ? { passUp: rec.passUp } : {}),
     };
   }
 

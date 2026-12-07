@@ -6,6 +6,13 @@ import {
   FrameDecoder,
   PROTOCOL_VERSION,
   encodeFrame,
+  type AppointedDecisionsListAnswer,
+  type AppointedDecisionsListQuery,
+  type AppointedReplyArgs,
+  type AppointedReplyResult,
+  type Appointment,
+  type AppointmentDraft,
+  type AppointmentsListAnswer,
   type AttentionChanged,
   type BackendAccess,
   type BackendsForgetResult,
@@ -36,6 +43,8 @@ import {
   type SessionItemDiffQuery,
   type SessionDiffFileAnswer,
   type SessionDiffFileQuery,
+  type RequestOverturnArgs,
+  type RequestOverturnResult,
   type RequestsListAnswer,
   type SessionGitStatusAnswer,
   type SessionGitStatusQuery,
@@ -668,6 +677,51 @@ export class LocalClient {
     })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as RequestsListAnswer;
+  }
+
+  /** List configured and runtime owner appointments (`appointments.list`, feature `requests.appointed`). */
+  async appointmentsList(opts: { includeAll?: boolean } = {}): Promise<AppointmentsListAnswer> {
+    const r = await this.request({
+      type: 'appointments.list',
+      ...(opts.includeAll === true ? { includeAll: true } : {}),
+    });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as AppointmentsListAnswer;
+  }
+
+  /** Create a runtime owner appointment (`appointments.add`, feature `requests.appointed`). */
+  async appointmentsAdd(appointment: AppointmentDraft): Promise<Appointment> {
+    const r = await this.request({ type: 'appointments.add', appointment });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as Appointment;
+  }
+
+  /** Revoke an owner appointment (`appointments.remove`, feature `requests.appointed`). */
+  async appointmentsRemove(appointmentId: string): Promise<{ removed: boolean; appointment?: Appointment }> {
+    const r = await this.request({ type: 'appointments.remove', appointmentId });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as { removed: boolean; appointment?: Appointment };
+  }
+
+  /** List requests answered by appointed agents (`requests.appointed.list`, feature `requests.appointed`). */
+  async requestsAppointedList(q: AppointedDecisionsListQuery = {}): Promise<AppointedDecisionsListAnswer> {
+    const r = await this.request({ type: 'requests.appointed.list', ...q });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as AppointedDecisionsListAnswer;
+  }
+
+  /** Overturn or record a post-hoc correction for an appointed-agent decision (`requests.overturn`, feature `requests.appointed`). */
+  async requestsOverturn(args: RequestOverturnArgs): Promise<RequestOverturnResult> {
+    const r = await this.request({ type: 'requests.overturn', ...args });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as RequestOverturnResult;
+  }
+
+  /** Session-scoped reply or pass-up from an appointed delegate (`request.appointed.reply`, feature `requests.appointed`). */
+  async requestAppointedReply(args: AppointedReplyArgs): Promise<AppointedReplyResult> {
+    const r = await this.request({ type: 'request.appointed.reply', ...args });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as AppointedReplyResult;
   }
 
   /** Durable feed channel delivery receipts (`deliveries.list`, feature `feed.deliveries`, FD-2). */

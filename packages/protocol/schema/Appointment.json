@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/Appointment",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "id",
+    "source",
+    "appointedBy",
+    "delegate",
+    "scope",
+    "timeoutMs",
+    "enabled",
+    "createdAt"
+  ],
+  "properties": {
+    "id": {
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "type": "string"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "const": "config",
+          "type": "string"
+        },
+        {
+          "const": "runtime",
+          "type": "string"
+        }
+      ]
+    },
+    "appointedBy": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "delegate": {
+      "type": "object",
+      "required": [
+        "sessionKey"
+      ],
+      "properties": {
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    "scope": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "kinds",
+        "maxRisk"
+      ],
+      "properties": {
+        "sessions": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "agents": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "kinds": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "const": "tool_approval",
+                "type": "string"
+              },
+              {
+                "const": "file_change",
+                "type": "string"
+              },
+              {
+                "const": "question",
+                "type": "string"
+              },
+              {
+                "const": "elicitation",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "maxRisk": {
+          "anyOf": [
+            {
+              "const": "low",
+              "type": "string"
+            },
+            {
+              "const": "medium",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "timeoutMs": {
+      "minimum": 5000,
+      "maximum": 900000,
+      "type": "integer"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "createdAt": {
+      "type": "number"
+    },
+    "expiresAt": {
+      "type": "number"
+    },
+    "revokedAt": {
+      "type": "number"
+    },
+    "revokedBy": {
+      "minLength": 1,
+      "type": "string"
+    }
+  }
+}

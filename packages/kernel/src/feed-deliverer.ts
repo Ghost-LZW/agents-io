@@ -524,6 +524,11 @@ export class FeedDeliverer {
     if (r.kind === 'model') {
       return r.escalate !== undefined ? { ...r, escalate: this.expandOwnerResolver(r.escalate) as typeof r.escalate } : r;
     }
+    if (r.kind === 'agent') {
+      if (r.escalate === undefined) return r;
+      const expanded = this.expandOwnerResolver(r.escalate);
+      return expanded.kind === 'human' ? { ...r, escalate: expanded } : r;
+    }
     if (r.kind !== 'human' || r.principals.length === 0) return r;
     const owners = this.ownersSet();
     if (owners.size === 0 || !r.principals.some((p) => owners.has(p))) return r;
@@ -1821,7 +1826,15 @@ export class FeedDeliverer {
         ? `Reminder (${formatShortDuration(reminder.elapsedMs)} waiting): `
         : `Reminder #${reminder.stage}: `
       : basePrefix;
-    const baseNote = req.resolver?.kind === 'human' ? req.resolver.note : undefined;
+    const waitRec =
+      turnId !== undefined
+        ? this.d.requestWait?.get(sessionKey, turnId, req.requestId) ?? this.d.requestWait?.getActive(sessionKey, req.requestId)
+        : this.d.requestWait?.getActive(sessionKey, req.requestId);
+    const passUpNote =
+      waitRec?.passUp?.note
+        ? `Passed up by ${waitRec.passUp.by} (${waitRec.passUp.reason}): ${waitRec.passUp.note}`
+        : undefined;
+    const baseNote = passUpNote ?? (req.resolver?.kind === 'human' ? req.resolver.note : undefined);
     let reminderNote: string | undefined;
     if (reminder) {
       if (reminder.screen) {
@@ -1852,7 +1865,7 @@ export class FeedDeliverer {
       if (req.kind === 'question') {
         const actId = questionActionId(sessionKey, req.requestId);
         const data: QuestionData = { actionId: actId, title: reminder ? `${prefix}${req.title}` : req.title, questions };
-        const qText = `${reminder ? prefix : ''}${questionPrompt(req, actId)}${reminderNote ? `\n${reminderNote}` : ''}`;
+        const qText = `${reminder ? prefix : ''}${baseNote ? `${baseNote}\n` : ''}${questionPrompt(req, actId)}${reminderNote ? `\n${reminderNote}` : ''}`;
         return {
           msg: {
             text: qText,

@@ -3,6 +3,9 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static, type TObject, type TSchema } from '@sinclair/typebox';
 import {
+  APPOINTMENT_ID_PATTERN,
+  AppointmentMaxRisk,
+  AppointmentRequestKind,
   Binding,
   Evidence,
   FeedRouteCategory,
@@ -12,6 +15,8 @@ import {
   WatchAgentEventSource,
   WatchDraft,
   errors,
+  type AppointmentMaxRisk as AppointmentMaxRiskType,
+  type AppointmentRequestKind as AppointmentRequestKindType,
   type BindingTable,
   type ChannelResolveContext,
   type ChannelValidateContext,
@@ -39,7 +44,7 @@ import type { HarnessRegistry } from './harness-registry.js';
 import { resolveModuleFile } from './module-loader.js';
 import type { ModuleEntryRef, ModuleRegistry, RegisteredModule, ResolvedModule } from './modules.js';
 import { NamedRuns, type NamedRun, type RunDefaultsProvider } from './run-defaults.js';
-import { KERNEL_TOOL_NAMES } from '@agents-io/host-mcp';
+import { KERNEL_TOOL_NAMES, OPT_IN_TOOL_NAMES } from '@agents-io/host-mcp';
 
 /*
  * aio.config.json: what runs. Secrets never go in it: they come from the
@@ -298,12 +303,38 @@ function consoleSchema(harnesses: HarnessRegistry, channels: ChannelRegistry): C
 const MIN_REQUEST_EXPIRE_MS = 1_000;
 const MAX_REQUEST_EXPIRE_MS = 7 * 86_400_000;
 const MIN_REQUEST_DEFAULT_MS = 1_000;
+const MIN_APPOINTMENT_TIMEOUT_MS = 5_000;
+const MAX_APPOINTMENT_TIMEOUT_MS = 900_000;
+const DEFAULT_APPOINTMENT_TIMEOUT_MS = 120_000;
+const MIN_DELEGATION_DEPTH = 1;
+const MAX_DELEGATION_DEPTH = 6;
+const APPOINTMENT_ID_RE = new RegExp(APPOINTMENT_ID_PATTERN);
 
 const RequestWaitPolicySection = Type.Object(
   {
     remindAfterMs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }))),
     expireAfterMs: Type.Optional(Type.Integer({ minimum: MIN_REQUEST_EXPIRE_MS, maximum: MAX_REQUEST_EXPIRE_MS })),
     questionDefaultAfterMs: Type.Optional(Type.Integer({ minimum: MIN_REQUEST_DEFAULT_MS })),
+  },
+  Closed,
+);
+
+const AppointmentEntrySection = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 64, pattern: APPOINTMENT_ID_PATTERN }),
+    appointedBy: Type.Optional(Type.String({ minLength: 1 })),
+    delegate: Type.Object({ sessionKey: Type.String({ minLength: 1 }) }, Closed),
+    scope: Type.Object(
+      {
+        sessions: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+        agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+        kinds: Type.Array(AppointmentRequestKind, { minItems: 1 }),
+        maxRisk: Type.Optional(AppointmentMaxRisk),
+      },
+      Closed,
+    ),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: MIN_APPOINTMENT_TIMEOUT_MS, maximum: MAX_APPOINTMENT_TIMEOUT_MS })),
+    enabled: Type.Optional(Type.Boolean()),
   },
   Closed,
 );
@@ -676,6 +707,10 @@ const KernelFile = Type.Object(
           ),
           /** Request waiting lifecycle policy (`RQ-7`): reminders, parking timeout, declared question default delay. */
           requests: Type.Optional(RequestWaitPolicySection),
+          /** Static owner-configured appointed-agent delegations (`RQ-8`, feature `requests.appointed`). */
+          appointments: Type.Optional(Type.Array(AppointmentEntrySection)),
+          /** Maximum delegation chain depth across appointed-agent reviews (default 3, bounds [1, 6]). */
+          maxDelegationDepth: Type.Optional(Type.Integer({ minimum: MIN_DELEGATION_DEPTH, maximum: MAX_DELEGATION_DEPTH })),
         },
         Closed,
       ),
@@ -980,6 +1015,10 @@ export interface Config {
     agentContacts: AgentContactRule[];
     /** `policy.requests` (`RQ-7`): reminders, expiry/parking, declared question default delay. */
     requests?: RequestWaitPolicyConfig;
+    /** `policy.appointments` (`RQ-8`): static owner-appointed delegate rules. */
+    appointments?: AppointmentConfig[];
+    /** `policy.maxDelegationDepth` (`RQ-8`): max causal delegation chain depth (default 3, bounds [1, 6]). */
+    maxDelegationDepth?: number;
   };
   /** Owner watches from the config file. */
   watches: (WatchDraft & { id: string })[];
@@ -1067,6 +1106,21 @@ export interface RequestWaitPolicyConfig {
   remindAfterMs?: number[];
   expireAfterMs?: number;
   questionDefaultAfterMs?: number;
+}
+
+/** One static owner-appointed delegate rule (`policy.appointments[]`, `RQ-8`). */
+export interface AppointmentConfig {
+  id: string;
+  appointedBy: string;
+  delegate: { sessionKey: string };
+  scope: {
+    sessions?: string[];
+    agents?: string[];
+    kinds: AppointmentRequestKindType[];
+    maxRisk: AppointmentMaxRiskType;
+  };
+  timeoutMs: number;
+  enabled: boolean;
 }
 
 /** One configured feed channel delivery rule (`feed.routes[]`). */
@@ -1526,6 +1580,9 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const backends = resolveBackends(c.backends);
   checkTable({ agents, defaultAgent, owners, identities, table, ownerSessionKey, localSession, backends: Object.keys(backends) });
   const effectiveOwners = ownerPrincipalsOf([ownerIdentities(owners), identities]);
+  const defaultAppointedBy = effectiveOwners[0] ?? c.local?.principal ?? 'local:owner';
+  const policyAppointments = validateAppointments(c.policy?.appointments, defaultAppointedBy);
+  const maxDelegationDepth = validateMaxDelegationDepth(c.policy?.maxDelegationDepth);
 
   const config: Config = {
     dataDir,
@@ -1574,6 +1631,8 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       loopGuard: c.policy?.loopGuard ?? {},
       agentContacts: (c.policy?.agentContacts ?? []) as AgentContactRule[],
       ...(policyRequests !== undefined ? { requests: policyRequests } : {}),
+      ...(policyAppointments !== undefined ? { appointments: policyAppointments } : {}),
+      ...(maxDelegationDepth !== undefined ? { maxDelegationDepth } : {}),
     },
     watches: c.watches ?? [],
     schedules: c.schedules ?? [],
@@ -1953,6 +2012,79 @@ function validateRequestWaitPolicy(
   };
 }
 
+function validateMaxDelegationDepth(raw: number | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!Number.isInteger(raw) || raw < MIN_DELEGATION_DEPTH || raw > MAX_DELEGATION_DEPTH) {
+    fail(`policy.maxDelegationDepth must be an integer between ${MIN_DELEGATION_DEPTH} and ${MAX_DELEGATION_DEPTH}`);
+  }
+  return raw;
+}
+
+const ALLOWED_APPOINTMENT_KINDS = new Set<string>(['tool_approval', 'file_change', 'question', 'elicitation']);
+
+function validateAppointments(
+  raw: Static<typeof AppointmentEntrySection>[] | undefined,
+  defaultAppointedBy: string,
+): AppointmentConfig[] | undefined {
+  if (raw === undefined) return undefined;
+  const seenIds = new Set<string>();
+  const out: AppointmentConfig[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i]!;
+    const where = `policy.appointments[${i}]`;
+    if (!APPOINTMENT_ID_RE.test(entry.id)) {
+      fail(`${where}.id: invalid appointment id ${JSON.stringify(entry.id)} (must match ${APPOINTMENT_ID_PATTERN})`);
+    }
+    if (seenIds.has(entry.id)) {
+      fail(`${where}.id: duplicate appointment id ${JSON.stringify(entry.id)}`);
+    }
+    seenIds.add(entry.id);
+    const delegateKey = entry.delegate?.sessionKey?.trim() ?? '';
+    if (!delegateKey) fail(`${where}.delegate.sessionKey must be non-empty`);
+    if (delegateKey.startsWith('run:')) {
+      fail(`${where}.delegate.sessionKey: task run sessions ("run:*") cannot be appointed as delegates`);
+    }
+    const sessions = entry.scope.sessions?.map((s) => s.trim()).filter(Boolean);
+    const agents = entry.scope.agents?.map((a) => a.trim()).filter(Boolean);
+    if ((!sessions || sessions.length === 0) && (!agents || agents.length === 0)) {
+      fail(`${where}.scope: at least one of scope.sessions or scope.agents must be non-empty`);
+    }
+    if (!Array.isArray(entry.scope.kinds) || entry.scope.kinds.length === 0) {
+      fail(`${where}.scope.kinds must be a non-empty array`);
+    }
+    const kinds: AppointmentRequestKindType[] = [];
+    for (const k of entry.scope.kinds) {
+      if (!ALLOWED_APPOINTMENT_KINDS.has(k)) {
+        fail(`${where}.scope.kinds: ${JSON.stringify(k)} is not allowed in appointments (permissions are always high-risk human-only)`);
+      }
+      if (!kinds.includes(k as AppointmentRequestKindType)) kinds.push(k as AppointmentRequestKindType);
+    }
+    const maxRisk = entry.scope.maxRisk ?? 'low';
+    if (maxRisk !== 'low' && maxRisk !== 'medium') {
+      fail(`${where}.scope.maxRisk must be "low" or "medium" (high-risk requests are strictly human-only)`);
+    }
+    const timeoutMs = entry.timeoutMs ?? DEFAULT_APPOINTMENT_TIMEOUT_MS;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < MIN_APPOINTMENT_TIMEOUT_MS || timeoutMs > MAX_APPOINTMENT_TIMEOUT_MS) {
+      fail(`${where}.timeoutMs must be an integer between ${MIN_APPOINTMENT_TIMEOUT_MS} and ${MAX_APPOINTMENT_TIMEOUT_MS}`);
+    }
+    const appointedBy = entry.appointedBy?.trim() || defaultAppointedBy;
+    out.push({
+      id: entry.id,
+      appointedBy,
+      delegate: { sessionKey: delegateKey },
+      scope: {
+        ...(sessions && sessions.length > 0 ? { sessions } : {}),
+        ...(agents && agents.length > 0 ? { agents } : {}),
+        kinds,
+        maxRisk,
+      },
+      timeoutMs,
+      enabled: entry.enabled ?? true,
+    });
+  }
+  return out;
+}
+
 function resolveAgents(
   c: ConfigFile,
   harnesses: Record<string, HarnessInstance>,
@@ -1993,7 +2125,8 @@ function resolveAgents(
     const agentRequests = validateRequestWaitPolicy(a.requests, `${where}.requests`, defaultExpireAfterMs);
     let toolNames: string[] | undefined;
     if (Array.isArray(a.tools)) {
-      const unknown = catalog.open ? [] : a.tools.filter((t) => !catalog.names.includes(t) && !catalog.off.has(t));
+      const optInSet = new Set<string>(OPT_IN_TOOL_NAMES);
+      const unknown = catalog.open ? [] : a.tools.filter((t) => !catalog.names.includes(t) && !optInSet.has(t) && !catalog.off.has(t));
       if (unknown.length) fail(`${where}.tools: unknown tool ${unknown.map((t) => JSON.stringify(t)).join(', ')} (tools: ${catalog.names.join(', ')})`);
       const off = a.tools.find((t) => catalog.off.has(t));
       if (off !== undefined) fail(`${where}.tools: ${JSON.stringify(off)} is a tool of module ${catalog.off.get(off)}, which is off`);

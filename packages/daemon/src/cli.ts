@@ -6,7 +6,7 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import type { AppointedDecision, AppointedDecisionsListAnswer, AppointedDecisionsListQuery, AppointedReplyArgs, AppointedReplyResult, Appointment, AppointmentDraft, AppointmentMaxRisk, AppointmentRequestKind, AppointmentsListAnswer, Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestOverturnArgs, RequestOverturnResult, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
 import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
@@ -106,9 +106,20 @@ local ends (as the local principal)
                                                                        --json: { dispatches }; 69 older daemon, 77 not allowed)
   aio notify    [--all] [--follow] [--json] [--no-ack]                (what the runs and sessions you wait on did; marks it read unless
                                                                        --no-ack; --json: one notice per line)
-  aio requests  [--session <key>] [--parked] [--json]                 (open pending requests across sessions, oldest first;
+  aio requests  [--session <key>] [--parked | --by-agent [--since <dur>] [--limit <n>]] [--json]
+  aio requests  overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-appointment] [--json]
+                                                                      (open pending requests across sessions, oldest first;
                                                                        --parked: also show recently expired/parked requests with resume hints;
-                                                                       --json: { requests, parked? }; 65 not_found, 69 older daemon, 77 not allowed)
+                                                                       --by-agent: list decisions answered by appointed agents;
+                                                                       overturn: record owner correction/override of an appointed-agent decision;
+                                                                       --json: { requests, parked? } / { decisions } / overturn result; 65 not_found, 69 older daemon, 77 not allowed)
+  aio appoint   add --delegate <sessionKey> (--agent <name>… | --session <key>…) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]
+  aio appoint   list [--all] [--json] | remove <id> [--json]
+                                                                      (manage owner-only appointed-agent delegation rules for scoped low/medium-risk requests;
+                                                                       aliases: ls, rm; 65 bad_request/conflict, 69 older daemon, 77 not allowed)
+  aio request   reply --token <rv_…> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]
+                                                                      (from an appointed delegate session: answer or pass up a delegated request using its single-use review token;
+                                                                       65 bad_request/review_expired/decision_not_allowed, 69 older daemon, 77 forbidden)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
@@ -335,6 +346,9 @@ const EXAMPLES: Record<string, string[]> = {
   wait: ['aio wait main --for turn --timeout 30m --json', 'aio wait list --waiter me --json'],
   dispatched: ['aio dispatched --by s:coder:abc123 --json', 'aio dispatched --of run:fix-1 --json', 'aio dispatched --orphaned'],
   deliveries: ['aio deliveries --session local:main --json', 'aio deliveries --request req_1 --limit 20'],
+  requests: ['aio requests --json', 'aio requests --by-agent --since 24h --json', 'aio requests overturn s:worker req_1 --deny --note "revert change"'],
+  appoint: ['aio appoint add --delegate s:reviewer --agent worker --kinds question,file_change --max-risk medium --timeout 60s', 'aio appoint list --json', 'aio appoint remove apt_1'],
+  request: ['aio request reply --token rv_… --allow --note "checked diff"', 'aio request reply --token rv_… --pass-up --note "needs owner sign-off"'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
@@ -570,6 +584,16 @@ export function parseCli(argv: string[]): CliArgs {
         query: { type: 'string' },
         glob: { type: 'string' },
         'max-depth': { type: 'string' },
+        delegate: { type: 'string' },
+        kinds: { type: 'string' },
+        'max-risk': { type: 'string' },
+        token: { type: 'string' },
+        'pass-up': { type: 'boolean' },
+        'by-agent': { type: 'boolean' },
+        since: { type: 'string' },
+        answer: { type: 'string' },
+        interrupt: { type: 'boolean' },
+        'revoke-appointment': { type: 'boolean' },
       },
     });
   } catch (e) {
@@ -1748,10 +1772,12 @@ export function formatRequestLines(r: RequestsListAnswer, now = Date.now()): str
       const meta = [
         q.kind,
         ...(q.riskLevel ? [`risk:${q.riskLevel}`] : []),
+        ...(q.appointed ? [`delegate:${q.appointed.sessionKey}`] : []),
         ...(q.answerable ? ['answerable'] : ['read-only']),
         ...(q.machine ? [q.machine] : []),
       ].join(', ');
-      lines.push(`${q.sessionKey}\t${q.requestId}\t${waitCol}\t${nextCol}\t${meta}\t${title}`);
+      const passUpSuffix = q.passUp?.note ? `\t[pass-up: ${escapeTerminalPath(q.passUp.note)}]` : '';
+      lines.push(`${q.sessionKey}\t${q.requestId}\t${waitCol}\t${nextCol}\t${meta}\t${title}${passUpSuffix}`);
     }
   }
   if (parked.length > 0) {
@@ -1845,8 +1871,194 @@ async function deliveriesCmd(a: CliArgs): Promise<number> {
   }
 }
 
+function parseSinceTimestamp(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  try {
+    const dur = parseDuration(trimmed);
+    return Math.max(0, Date.now() - dur);
+  } catch {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return ms;
+    throw new ConfigError(`invalid --since value ${JSON.stringify(raw)} (use e.g. 1h, 24h, 7d, ISO-8601, or epoch ms)`);
+  }
+}
+
+export function formatAppointedDecisionLines(r: AppointedDecisionsListAnswer): string[] {
+  if (r.decisions.length === 0) return ['(no appointed-agent decisions)'];
+  return r.decisions.map((d: AppointedDecision) => {
+    const decSummary =
+      d.decision.kind === 'answer'
+        ? `answer:${Object.values(d.decision.answers).map((v) => (Array.isArray(v) ? v.join(',') : v)).join('; ')}`
+        : d.decision.kind === 'deny' && d.decision.message
+          ? `deny:${d.decision.message}`
+          : d.decision.kind;
+    const overturn = d.overturnStatus ? ` [${d.overturnStatus}]` : '';
+    const note = d.note ? `\tnote:${escapeTerminalPath(d.note)}` : '';
+    return `${d.sessionKey}\t${d.requestId}\t${d.requestKind}\t${escapeTerminalPath(decSummary)}${overturn}\tby:${d.delegateAgent ? `agent:${d.delegateAgent}` : d.delegateSessionKey}\tapt:${d.appointmentId}\t${escapeTerminalPath(d.requestTitle)}${note}`;
+  });
+}
+
+export function formatAppointmentLines(r: AppointmentsListAnswer): string[] {
+  if (r.appointments.length === 0) return ['(no appointments)'];
+  return r.appointments.map((apt: Appointment) => {
+    const status = apt.revokedAt !== undefined ? 'revoked' : apt.expiresAt !== undefined && apt.expiresAt <= Date.now() ? 'expired' : apt.enabled ? 'active' : 'disabled';
+    const targets = [
+      ...(apt.scope.sessions?.map((s) => `session:${s}`) ?? []),
+      ...(apt.scope.agents?.map((a) => `agent:${a}`) ?? []),
+    ].join(',');
+    const exp = apt.expiresAt !== undefined ? ` exp:${new Date(apt.expiresAt).toISOString()}` : '';
+    return `${apt.id}\t${apt.source}\t${status}\tdelegate:${apt.delegate.sessionKey}\ttargets:${targets}\tkinds:${apt.scope.kinds.join(',')}\tmaxRisk:${apt.scope.maxRisk}\ttimeout:${apt.timeoutMs}ms${exp}`;
+  });
+}
+
+async function appointedSupported(client: LocalClient): Promise<boolean> {
+  try {
+    const f = await client.features();
+    if (f.includes('requests.appointed')) return true;
+    console.error('aio: this daemon is older: it has no requests.appointed (upgrade it)');
+    return false;
+  } catch (e) {
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+      console.error('aio: this daemon is older: it has no requests.appointed (upgrade it)');
+      return false;
+    }
+    throw e;
+  }
+}
+
+async function requestsOverturnCmd(a: CliArgs, rest: string[]): Promise<number> {
+  const usage = 'usage: aio requests overturn <sessionKey> <requestId> [--allow | --deny | --answer <text> | --note <text>] [--interrupt] [--revoke-appointment] [--json]';
+  const [sessionKey, requestId, ...extra] = rest;
+  if (!sessionKey || !requestId || extra.length > 0) throw new ConfigError(usage);
+  const allow = a.values.allow === true;
+  const deny = a.values.deny === true;
+  const answer = str(a, 'answer');
+  const note = str(a, 'note');
+  const decisionCount = [allow, deny, answer !== undefined].filter(Boolean).length;
+  if (decisionCount > 1) throw new ConfigError(`${usage}: specify at most one of --allow, --deny, --answer`);
+  let decision: Decision | undefined;
+  if (allow) decision = { kind: 'allow_once' };
+  else if (deny) decision = { kind: 'deny' };
+  else if (answer !== undefined) {
+    if (answer.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(answer) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new ConfigError('aio requests overturn: --answer JSON must be an object keyed by question id');
+        }
+        decision = { kind: 'answer', answers: parsed as Record<string, string | string[]> };
+      } catch (e) {
+        if (e instanceof ConfigError) throw e;
+        throw new ConfigError('aio requests overturn: --answer must be plain text or a JSON object');
+      }
+    } else {
+      decision = { kind: 'answer', answers: { '0': answer } };
+    }
+  }
+  const args: RequestOverturnArgs = {
+    sessionKey,
+    requestId,
+    ...(decision !== undefined ? { decision } : {}),
+    ...(note !== undefined ? { note } : {}),
+    ...(a.values.interrupt === true ? { interrupt: true } : {}),
+    ...(a.values['revoke-appointment'] === true ? { revokeAppointment: true } : {}),
+  };
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    try {
+      const r: RequestOverturnResult = await client.requestsOverturn(args);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        const parts = [`${r.overturnStatus}`, `session:${r.sessionKey}`, `request:${r.requestId}`];
+        if (r.interrupted) parts.push('interrupted');
+        if (r.inputId) parts.push(`input:${r.inputId}`);
+        if (r.appointmentRevoked) parts.push('appointment_revoked');
+        console.log(parts.join('\t'));
+        if (r.warning) console.error(`warning: ${r.warning}`);
+        if (r.diffSessionKey) {
+          console.error(`inspect changes: aio files ${r.diffSessionKey}${r.diffTurnId ? ` --turn ${r.diffTurnId}` : ''}`);
+        }
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await appointedSupported(client))) return 69;
+        return emitCliError(a, e, 65);
+      }
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      if (e.code === 'not_found') return emitCliError(a, e, 65);
+      return emitCliError(a, e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function requestsByAgentCmd(a: CliArgs): Promise<number> {
+  const sessionKey = str(a, 'session');
+  const sinceRaw = str(a, 'since');
+  const limitRaw = str(a, 'limit');
+  const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
+    throw new ConfigError('aio requests --by-agent: --limit must be 1 to 500');
+  }
+  const q: AppointedDecisionsListQuery = {
+    ...(sessionKey ? { sessionKey } : {}),
+    ...(sinceRaw !== undefined ? { since: parseSinceTimestamp(sinceRaw) } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    try {
+      const r = await client.requestsAppointedList(q);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatAppointedDecisionLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await appointedSupported(client))) return 69;
+        return emitCliError(a, e, 65);
+      }
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      return emitCliError(a, e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
 async function requestsCmd(a: CliArgs): Promise<number> {
-  if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--parked] [--json]');
+  if (a.rest[0] === 'overturn') {
+    return requestsOverturnCmd(a, a.rest.slice(1));
+  }
+  if (a.rest.length > 0) {
+    throw new ConfigError('usage: aio requests [--session <key>] [--parked | --by-agent [--since <dur>] [--limit <n>]] [--json] | aio requests overturn <sessionKey> <requestId> ...');
+  }
+  if (a.values['by-agent'] === true) {
+    return requestsByAgentCmd(a);
+  }
   const sessionKey = str(a, 'session');
   const includeParked = a.values.parked === true;
   let client: LocalClient;
@@ -1876,6 +2088,233 @@ async function requestsCmd(a: CliArgs): Promise<number> {
       }
       if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
       if (e.code === 'not_found') return emitCliError(a, e, 65);
+      return emitCliError(a, e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+const VALID_APPOINT_KINDS = new Set<AppointmentRequestKind>(['tool_approval', 'file_change', 'question', 'elicitation']);
+
+async function runAppointCommand(argv: string[]): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        config: { type: 'string' },
+        'env-file': { type: 'string' },
+        socket: { type: 'string' },
+        delegate: { type: 'string' },
+        agent: { type: 'string', multiple: true },
+        session: { type: 'string', multiple: true },
+        kinds: { type: 'string' },
+        'max-risk': { type: 'string' },
+        timeout: { type: 'string' },
+        for: { type: 'string' },
+        id: { type: 'string' },
+        all: { type: 'boolean' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    throw new ConfigError((e as Error).message);
+  }
+  const values = parsed.values;
+  const [, sub = 'list', ...rest] = parsed.positionals;
+  const usage =
+    'usage:\n' +
+    '  aio appoint add --delegate <sessionKey> (--agent <name>... | --session <key>...) --kinds <k1,k2> [--max-risk low|medium] [--timeout <dur>] [--for <dur>] [--id <id>] [--json]\n' +
+    '  aio appoint list [--all] [--json]\n' +
+    '  aio appoint remove <id> [--json]';
+  if (values.help) {
+    console.log(usage);
+    return 0;
+  }
+  const a: CliArgs = {
+    cmd: 'appoint',
+    values: values as Record<string, string | boolean | string[] | undefined>,
+    rest: [sub, ...rest],
+  };
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    try {
+      switch (sub) {
+        case 'list':
+        case 'ls': {
+          if (rest.length > 0) throw new ConfigError('usage: aio appoint list [--all] [--json]');
+          const r = await client.appointmentsList({ ...(values.all === true ? { includeAll: true } : {}) });
+          if (values.json) console.log(JSON.stringify(r, null, 2));
+          else for (const line of formatAppointmentLines(r)) console.log(line);
+          return 0;
+        }
+        case 'add': {
+          if (rest.length > 0) throw new ConfigError(usage);
+          const delegateKey = typeof values.delegate === 'string' ? values.delegate.trim() : '';
+          if (!delegateKey) throw new ConfigError('aio appoint add: --delegate <sessionKey> is required');
+          const agents = (Array.isArray(values.agent) ? values.agent : [])
+            .flatMap((v) => v.split(','))
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const sessions = (Array.isArray(values.session) ? values.session : [])
+            .flatMap((v) => v.split(','))
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (agents.length === 0 && sessions.length === 0) {
+            throw new ConfigError('aio appoint add: at least one --agent <name> or --session <key> is required');
+          }
+          const kindsRaw = typeof values.kinds === 'string' ? values.kinds : '';
+          const kindsList = kindsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+          if (kindsList.length === 0) {
+            throw new ConfigError('aio appoint add: --kinds <k1,k2> is required (tool_approval, file_change, question, elicitation)');
+          }
+          const kinds: AppointmentRequestKind[] = [];
+          for (const k of kindsList) {
+            if (!VALID_APPOINT_KINDS.has(k as AppointmentRequestKind)) {
+              throw new ConfigError(`aio appoint add: invalid kind ${JSON.stringify(k)} (allowed: tool_approval, file_change, question, elicitation)`);
+            }
+            if (!kinds.includes(k as AppointmentRequestKind)) kinds.push(k as AppointmentRequestKind);
+          }
+          const maxRiskRaw = typeof values['max-risk'] === 'string' ? values['max-risk'].trim() : undefined;
+          if (maxRiskRaw !== undefined && maxRiskRaw !== 'low' && maxRiskRaw !== 'medium') {
+            throw new ConfigError('aio appoint add: --max-risk must be "low" or "medium"');
+          }
+          const timeoutMs = typeof values.timeout === 'string' ? parseDuration(values.timeout) : undefined;
+          const ttlMs = typeof values.for === 'string' ? parseDuration(values.for) : undefined;
+          const draft: AppointmentDraft = {
+            ...(typeof values.id === 'string' && values.id.trim() ? { id: values.id.trim() } : {}),
+            delegate: { sessionKey: delegateKey },
+            scope: {
+              ...(sessions.length > 0 ? { sessions: [...new Set(sessions)] } : {}),
+              ...(agents.length > 0 ? { agents: [...new Set(agents)] } : {}),
+              kinds,
+              ...(maxRiskRaw !== undefined ? { maxRisk: maxRiskRaw as AppointmentMaxRisk } : {}),
+            },
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(ttlMs !== undefined ? { ttlMs } : {}),
+          };
+          const apt = await client.appointmentsAdd(draft);
+          if (values.json) console.log(JSON.stringify(apt, null, 2));
+          else console.log(`${apt.id}\tdelegate:${apt.delegate.sessionKey}\tkinds:${apt.scope.kinds.join(',')}\tmaxRisk:${apt.scope.maxRisk}`);
+          return 0;
+        }
+        case 'remove':
+        case 'rm': {
+          if (rest.length !== 1 || !rest[0]?.trim()) throw new ConfigError('usage: aio appoint remove <id> [--json]');
+          const r = await client.appointmentsRemove(rest[0]!);
+          if (values.json) console.log(JSON.stringify(r, null, 2));
+          else console.log(r.removed ? `removed ${rest[0]}` : `no active appointment ${rest[0]}`);
+          return r.removed ? 0 : 1;
+        }
+        default:
+          throw new ConfigError(`unknown appoint subcommand ${JSON.stringify(sub)} (add, list, remove)`);
+      }
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await appointedSupported(client))) return 69;
+        return emitCliError(a, e, 65);
+      }
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      if (e.code === 'bad_request' || e.code === 'conflict') return emitCliError(a, e, 65);
+      return emitCliError(a, e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function appointCmd(a: CliArgs): Promise<number> {
+  // Fallback when invoked through COMMANDS directly; `main` routes `appoint` to `runAppointCommand`.
+  const argv = ['appoint', ...a.rest];
+  return runAppointCommand(argv);
+}
+
+async function requestCmd(a: CliArgs): Promise<number> {
+  const usage = 'usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]';
+  const [sub, ...extra] = a.rest;
+  if (sub !== 'reply') throw new ConfigError(usage);
+  const reviewToken = str(a, 'token')?.trim();
+  if (!reviewToken) throw new ConfigError(`${usage}: --token is required`);
+  const allow = a.values.allow === true;
+  const deny = a.values.deny === true;
+  const choose = str(a, 'choose');
+  const text = str(a, 'text');
+  const passUp = a.values['pass-up'] === true;
+  const note = str(a, 'note');
+  const modes = [allow, deny, choose !== undefined, text !== undefined, passUp].filter(Boolean).length;
+  if (modes !== 1) {
+    throw new ConfigError(`${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-up`);
+  }
+  if (extra.length > 0 && !deny) throw new ConfigError(usage);
+
+  let args: AppointedReplyArgs;
+  if (passUp) {
+    args = { reviewToken, action: 'pass_up', ...(note !== undefined ? { note } : {}) };
+  } else {
+    let decision: Decision;
+    if (allow) {
+      decision = { kind: 'allow_once' };
+    } else if (deny) {
+      decision = { kind: 'deny', ...(extra.length > 0 ? { message: extra.join(' ') } : {}) };
+    } else if (choose !== undefined) {
+      decision = { kind: 'answer', answers: { '*choose': choose } };
+    } else {
+      const rawText = text!;
+      if (rawText.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new ConfigError('aio request reply: --text JSON must be an object keyed by question id');
+          }
+          decision = { kind: 'answer', answers: parsed as Record<string, string | string[]> };
+        } catch (e) {
+          if (e instanceof ConfigError) throw e;
+          throw new ConfigError('aio request reply: --text must be plain text or a JSON object');
+        }
+      } else {
+        decision = { kind: 'answer', answers: { '*': rawText } };
+      }
+    }
+    args = { reviewToken, action: 'answer', decision, ...(note !== undefined ? { note } : {}) };
+  }
+
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    try {
+      const r: AppointedReplyResult = await client.requestAppointedReply(args);
+      if (a.values.json) console.log(JSON.stringify(r, null, 2));
+      else console.log(`${r.action}\t${r.sessionKey}\t${r.requestId}`);
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'self_resolution_forbidden') {
+        return emitCliError(a, e, 77);
+      }
+      if (
+        e.code === 'review_expired' ||
+        e.code === 'out_of_appointment_scope' ||
+        e.code === 'decision_not_allowed' ||
+        e.code === 'high_risk_human_only' ||
+        e.code === 'bad_request'
+      ) {
+        return emitCliError(a, e, 65);
+      }
       return emitCliError(a, e);
     }
   } finally {
@@ -5283,7 +5722,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, request: requestCmd, appoint: appointCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
@@ -5415,6 +5854,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   // The help needs no tenant.
   const wanted = first === undefined || first === 'help' ? undefined : (taken.tenant ?? (hostOnly ? undefined : env.AIO_TENANT));
   if (wanted !== undefined) cliTenant = findTenant(wanted, argv, env);
+  // `aio appoint ...` parses repeatable `--agent` / `--session` options without changing global single-string flags.
+  if (first === 'appoint') return runAppointCommand(argv);
   // A feature module's command parses its own options (the CLI's parser does not know them).
   const name = commandName(argv);
   if (name === 'exec') throw new ConfigError('exec: put the options after `aio exec <op>` (they are the executor\'s)');

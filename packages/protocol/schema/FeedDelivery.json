@@ -237,6 +237,10 @@
                 {
                   "const": "default",
                   "type": "string"
+                },
+                {
+                  "const": "agent",
+                  "type": "string"
                 }
               ]
             },
@@ -249,6 +253,14 @@
             "where": {
               "minLength": 1,
               "maxLength": 64,
+              "type": "string"
+            },
+            "appointedBy": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "appointmentId": {
+              "minLength": 1,
               "type": "string"
             }
           }

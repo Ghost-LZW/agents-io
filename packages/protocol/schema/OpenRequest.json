@@ -194,6 +194,10 @@
         {
           "const": "model",
           "type": "string"
+        },
+        {
+          "const": "agent",
+          "type": "string"
         }
       ]
     },
@@ -352,6 +356,36 @@
         "note": {
           "maxLength": 1000,
           "type": "string"
+        }
+      }
+    },
+    "appointed": {
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "sessionKey",
+        "appointmentId",
+        "appointedBy",
+        "deadlineAt"
+      ],
+      "properties": {
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "appointmentId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "appointedBy": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "deadlineAt": {
+          "type": "number"
         }
       }
     }
