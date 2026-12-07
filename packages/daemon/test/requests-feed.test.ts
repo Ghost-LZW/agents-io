@@ -256,6 +256,19 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     const readAfter = await modCtx.notices!.read(ownerOrigin, {});
     expect(readAfter.ok).toBe(true);
     if (readAfter.ok) expect(readAfter.value.unread).toBe(0);
+
+    // Regression: noticesReadOwner pages past the 100-row registry default so unread notices after >100 older rows are never truncated.
+    for (let i = 0; i < 105; i++) {
+      w.gw.waits.addOwnerNotice(`hist:${i}`, { code: 'tell', text: `older ${i}`, target: 'local:main' }, 'local:main');
+    }
+    await modCtx.notices!.ack(ownerOrigin, {});
+    w.gw.waits.addOwnerNotice('hist:live-after-105', { code: 'tell', text: 'unread after 105 rows', target: 'local:main' }, 'local:main');
+    const past100 = await modCtx.notices!.read(ownerOrigin, { all: false, limit: 200 });
+    expect(past100.ok).toBe(true);
+    if (past100.ok) {
+      expect(past100.value.unread).toBe(1);
+      expect(past100.value.notices.map((n) => n.eventId)).toEqual(['hist:live-after-105']);
+    }
   });
 
   it('aio requests exits 69 on an older daemon without feature requests.list #LN-11', async () => {

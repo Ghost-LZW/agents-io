@@ -7676,6 +7676,21 @@ ${a.summary}` }],
     return id ? [id] : [];
   }
 
+  /** Read every row of one person's durable feed by paging past the 100-row registry default. */
+  private readAllNoticesFor(person: string): WaitNotice[] {
+    const out: WaitNotice[] = [];
+    let after = 0;
+    for (;;) {
+      const batch = this.waits.readFor(person, { all: true, after, limit: 500 }).notices;
+      if (batch.length === 0) break;
+      out.push(...batch);
+      const last = batch[batch.length - 1]!.seq;
+      if (batch.length < 500 || last <= after) break;
+      after = last;
+    }
+    return out;
+  }
+
   /** Read the owner's durable feed across owner principals (`KernelContext.notices.read`), deduplicating before cursor/limit pagination. */
   noticesReadOwner(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
@@ -7685,8 +7700,7 @@ ${a.summary}` }],
     // collapse onto one canonical minimum seq before applying `after` and `limit` (oldest-first).
     const byLogical = new Map<string, { notice: WaitNotice; anyUnread: boolean }>();
     for (const p of persons) {
-      const r = this.waits.readFor(p, { all: true });
-      for (const n of r.notices) {
+      for (const n of this.readAllNoticesFor(p)) {
         const key = `${n.wait ?? 'notice'}|${n.eventId}`;
         const prev = byLogical.get(key);
         if (!prev) {
@@ -7720,7 +7734,7 @@ ${a.summary}` }],
     } else {
       // Find all logical keys whose canonical (minimum) seq is <= upTo, and ack up to the highest copy seq of those logical keys per person.
       const coveredKeys = new Set<string>();
-      const perPersonAll = persons.map((p) => ({ person: p, rows: this.waits.readFor(p, { all: true }).notices }));
+      const perPersonAll = persons.map((p) => ({ person: p, rows: this.readAllNoticesFor(p) }));
       const minSeq = new Map<string, number>();
       for (const { rows } of perPersonAll) {
         for (const n of rows) {
