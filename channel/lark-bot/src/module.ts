@@ -100,7 +100,7 @@ export const larkBotChannelModule: ChannelModule<LarkBotChannelEntry, LarkBotCha
       adapter: new LarkBotAdapter(
         { ...entry.config, look: (entry.config.look ?? 'chat') as 'console' | 'chat' },
         // Open thinking bubbles are recorded here, so a restart closes the ones left spinning.
-        { stateDir: init.stateDir },
+        { stateDir: init.stateDir, onState: init.onState },
       ),
     };
   },

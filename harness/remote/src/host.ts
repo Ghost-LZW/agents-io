@@ -85,6 +85,8 @@ export interface LinkHandle {
   readonly live: boolean;
   send(frame: ExecHostFrame): void;
   close(code: number, reason: string): void;
+  /** Optional promise that resolves once the underlying WebSocket finishes its close handshake (TS-4 handover flush grace). */
+  whenClosed?(): Promise<void>;
 }
 
 /** Narrow session-token lifecycle callbacks supplied by the kernel via `KernelContext`. */
@@ -798,12 +800,33 @@ export class ExecutorHost {
     }
   }
 
-  /** Close every link (`bye{host_stopping}`); nothing on the executor is closed or interrupted. */
-  stop(): void {
+  /**
+   * Close every link (`bye{host_stopping}` or `bye{host_handover}` + WS `1012` on handover);
+   * nothing on the executor is closed or interrupted.
+   *
+   * On `handover: true`, waits up to `100 ms` (resolving early once all links emit `'close'`) so
+   * the `bye` and WS `1012` close frames flush cleanly before `ExecutorListener.close()` tears
+   * down TCP sockets (TS-4).
+   */
+  async stop(o?: { handover?: boolean }): Promise<void> {
     this.stopping = true;
     clearTimeout(this.flushTimer);
     this.flush();
-    for (const l of [...this.links.values()]) {
+    const links = [...this.links.values()];
+    if (o?.handover === true) {
+      const closedWait = links.length > 0 ? Promise.all(links.map((l) => l.whenClosed?.() ?? Promise.resolve())) : undefined;
+      for (const l of links) {
+        l.send({ t: 'bye', reason: 'host_handover' });
+        l.close(EXEC_CLOSE.handover, 'host handover');
+      }
+      if (closedWait) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([closedWait, new Promise<void>((r) => (timer = setTimeout(r, 100)))]);
+        clearTimeout(timer);
+      }
+      return;
+    }
+    for (const l of links) {
       l.send({ t: 'bye', reason: 'host_stopping' });
       l.close(1000, 'host stopping');
     }

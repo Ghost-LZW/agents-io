@@ -15,6 +15,8 @@ import {
   type HostBlobGetResult,
   type HostBlobPutResult,
   type HostBlobStatResult,
+  type HostSlotsStatus,
+  type SlotsChanged,
   type BindingTable,
   type ClientResultFrame,
   type ContentBlock,
@@ -140,6 +142,11 @@ export function sessionTokenFromEnv(env: Readonly<Record<string, string | undefi
 export interface LocalClientConnectOptions {
   token?: string;
   connectTimeoutMs?: number;
+  /**
+   * Maximum budget (ms) to retry transient `ENOENT`/`ECONNREFUSED` socket errors across a two-slot
+   * handover (default `3500` ms, capped by `connectTimeoutMs`). Pass `0` to fail immediately.
+   */
+  retryTimeoutMs?: number;
 }
 
 /** The daemon's socket is not there or refuses connections. */
@@ -172,6 +179,7 @@ export class LocalClient {
   private readonly runEnded = new Map<string, RunEnded>();
   private readonly runWaiters = new Map<string, ((e: RunEnded) => void)[]>();
   private readonly attentionCbs: ((f: AttentionChanged) => void)[] = [];
+  private readonly slotsCbs: ((f: SlotsChanged) => void)[] = [];
 
   private constructor(
     private readonly socket: Socket,
@@ -211,24 +219,31 @@ export class LocalClient {
   static async connect(path: string, opts: LocalClientConnectOptions = {}): Promise<LocalClient> {
     const token = opts.token !== undefined ? opts.token : sessionTokenFromEnv();
     const connectTimeoutMs = opts.connectTimeoutMs ?? EXEC_RPC_LIMITS.clientConnectTimeoutMs;
-    const socket = await new Promise<Socket>((resolve, reject) => {
-      const s = createConnection(path);
-      const timer = setTimeout(() => {
-        s.destroy();
-        reject(new DaemonUnavailable(`timed out connecting to ${path} after ${connectTimeoutMs} ms`));
-      }, connectTimeoutMs);
-      timer.unref();
-      const onError = (e: Error) => {
-        clearTimeout(timer);
-        reject(new DaemonUnavailable(`cannot connect to ${path}: ${(e as NodeJS.ErrnoException).code ?? e.message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`));
-      };
-      s.once('error', onError);
-      s.once('connect', () => {
-        clearTimeout(timer);
-        s.off('error', onError);
-        resolve(s);
-      });
-    });
+    const retryBudgetMs = Math.min(opts.retryTimeoutMs ?? 3500, connectTimeoutMs);
+    const retryDeadline = Date.now() + Math.max(0, retryBudgetMs);
+    const overallDeadline = Date.now() + Math.max(1, connectTimeoutMs);
+    let backoffMs = 50;
+    let socket: Socket;
+    for (;;) {
+      const attemptTimeoutMs = Math.max(1, overallDeadline - Date.now());
+      try {
+        socket = await connectSocketOnce(path, attemptTimeoutMs);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const transient = code === 'ENOENT' || code === 'ECONNREFUSED';
+        const remaining = retryDeadline - Date.now();
+        if (transient && remaining > 0) {
+          await new Promise<void>((r) => setTimeout(r, Math.min(backoffMs, remaining)));
+          backoffMs = Math.min(400, backoffMs * 2);
+          continue;
+        }
+        if (err instanceof DaemonUnavailable) throw err;
+        throw new DaemonUnavailable(
+          `cannot connect to ${path}: ${code ?? (err as Error).message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`,
+        );
+      }
+    }
     const client = new LocalClient(socket, token);
     if (token !== undefined) {
       try {
@@ -277,6 +292,16 @@ export class LocalClient {
     this.attentionCbs.push(cb);
   }
 
+  /** `slots.changed` frames (feature `host.slots`): sent to a host whose `hello` asked `optIn: ["slots"]`. */
+  onSlotsChanged(cb: (f: SlotsChanged) => void): void {
+    this.slotsCbs.push(cb);
+  }
+
+  /** `host.slots.status`: query the keeper slot status snapshot (feature `host.slots`, TS-10). */
+  async hostSlotsStatus(): Promise<HostSlotsStatus> {
+    return this.call<HostSlotsStatus>('host.slots.status', {});
+  }
+
   onClose(cb: (reason: string) => void): void {
     if (this.closedReason !== undefined) cb(this.closedReason);
     else this.closeCbs.push(cb);
@@ -289,6 +314,10 @@ export class LocalClient {
     }
     if (raw.type === 'attention.changed') {
       for (const cb of this.attentionCbs) cb(raw as unknown as AttentionChanged);
+      return;
+    }
+    if (raw.type === 'slots.changed') {
+      for (const cb of this.slotsCbs) cb(raw as unknown as SlotsChanged);
       return;
     }
     if (raw.type === 'run.ended') {
@@ -1016,4 +1045,26 @@ export class LocalClient {
     this.socket.end();
     this.socket.destroy();
   }
+}
+
+function connectSocketOnce(path: string, timeoutMs: number): Promise<Socket> {
+  return new Promise<Socket>((resolve, reject) => {
+    const s = createConnection(path);
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new DaemonUnavailable(`timed out connecting to ${path} after ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref();
+    const onError = (e: Error) => {
+      clearTimeout(timer);
+      s.destroy();
+      reject(e);
+    };
+    s.once('error', onError);
+    s.once('connect', () => {
+      clearTimeout(timer);
+      s.off('error', onError);
+      resolve(s);
+    });
+  });
 }

@@ -206,6 +206,7 @@ export class ConsoleServer {
   private readonly conns = new Set<FrameConn>();
   private address: AddressInfo | undefined;
   private readonly routes: CompiledRoute[];
+  private handoverClosing = false;
 
   constructor(private readonly o: ConsoleServerOptions) {
     this.auth = new ConsoleAuth(o.host.token, o.config.sessionTtlMs, o.now, o.host.backendOf ? (token) => o.host.backendOf!(token) : undefined);
@@ -230,27 +231,87 @@ export class ConsoleServer {
   async listen(): Promise<void> {
     const c = this.o.config;
     if (!isLoopbackHost(c.host)) this.o.log('warn', `console listening on ${c.host}, which is not loopback (console.allowRemote): anyone who can reach it and has a token controls this daemon`);
-    const server = createServer((req, res) => void this.onRequest(req, res));
-    server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head));
-    server.on('clientError', (_e, socket) => socket.destroy());
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(c.port, c.host, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
-    this.server = server;
-    this.address = server.address() as AddressInfo;
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    for (;;) {
+      const server = createServer((req, res) => void this.onRequest(req, res));
+      server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head));
+      server.on('clientError', (_e, socket) => socket.destroy());
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(c.port, c.host, () => {
+            server.off('error', reject);
+            resolve();
+          });
+        });
+        this.server = server;
+        this.address = server.address() as AddressInfo;
+        return;
+      } catch (err) {
+        try {
+          server.close();
+        } catch {
+          // ignore close error
+        }
+        if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && c.port > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+            delay = Math.min(100, delay * 2);
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
   }
 
-  close(reason: string): void {
+  async close(reason: string, o?: { handover?: boolean }): Promise<void> {
+    const handover = o?.handover === true;
+    this.handoverClosing = handover;
+    const clients = [...this.wss.clients];
+    let closedWait: Promise<void> | undefined;
+    if (handover && clients.length > 0) {
+      let remaining = 0;
+      closedWait = new Promise<void>((resolve) => {
+        for (const ws of clients) {
+          if (ws.readyState === ws.CLOSED) continue;
+          remaining++;
+          ws.once('close', () => {
+            if (--remaining <= 0) resolve();
+          });
+        }
+        if (remaining === 0) resolve();
+      });
+    }
     for (const c of [...this.conns]) c.end(reason);
+    if (handover) {
+      for (const ws of clients) {
+        if (ws.readyState === ws.OPEN) {
+          try {
+            ws.close(1012, reason || 'host handover');
+          } catch {
+            // already closing
+          }
+        }
+      }
+      if (closedWait) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([closedWait, new Promise<void>((r) => (timer = setTimeout(r, 100)))]);
+        clearTimeout(timer);
+      }
+    }
     for (const ws of this.wss.clients) ws.terminate();
     this.wss.close();
-    this.server?.close();
-    this.server?.closeAllConnections?.();
+    const srv = this.server;
     this.server = undefined;
+    if (srv) {
+      await new Promise<void>((r) => {
+        srv.close(() => r());
+        srv.closeAllConnections?.();
+      });
+    }
   }
 
   /** The `Host` header names this server (anti DNS-rebinding): a loopback name, the configured (concrete) host, or one of `allowedHosts`. */
@@ -484,7 +545,8 @@ export class ConsoleServer {
         return ws.readyState !== ws.OPEN;
       },
       end: () => {
-        ws.close(1001, 'closing');
+        if (this.handoverClosing) ws.close(1012, 'host handover');
+        else ws.close(1001, 'closing');
         // A half-open peer (host takeover) never answers the close: drop the socket after a short grace.
         const t = setTimeout(() => ws.terminate(), WS_CLOSE_GRACE_MS);
         t.unref?.();

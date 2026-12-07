@@ -86,7 +86,7 @@ export interface ConsoleListener {
   /** `http://host:port` once listening. */
   readonly url: string;
   listen(): Promise<void>;
-  close(reason: string): void;
+  close(reason: string, o?: { handover?: boolean }): Promise<void> | void;
 }
 
 export interface ConfigStoreOptions {

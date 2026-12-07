@@ -13,6 +13,7 @@ export * from './run-defaults.js';
 export { ChannelModuleFiles, isModuleChannelType, moduleChannelModule, moduleChannelType, moduleSpec, type ModuleChannelEntry, type ModuleChannelSettings } from './module-channel.js';
 export { NO_REGISTRIES, coreRegistries, type Registries } from './core.js';
 export * from './gateway.js';
+export * from './host-lock.js';
 export * from './listen.js';
 export * from './session-tokens.js';
 export * from './client.js';

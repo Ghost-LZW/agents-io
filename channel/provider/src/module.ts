@@ -99,6 +99,7 @@ export const providerChannelModule: ChannelModule<ProviderChannelEntry> = {
   },
 
   create(entry, init) {
+    const reportState = init.onState;
     const adapter = new ProviderChannel({
       account: entry.account,
       mode: entry.mode,
@@ -118,7 +119,7 @@ export const providerChannelModule: ChannelModule<ProviderChannelEntry> = {
       machine: entry.machine ?? 'local',
       stateDir: init.stateDir || undefined,
       onStatus(s) {
-        init.onState({
+        reportState({
           connected: s.state === 'running' || s.state === 'remote_deferred',
           ...(s.lastError !== undefined ? { error: s.lastError } : {}),
         });

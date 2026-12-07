@@ -29,6 +29,8 @@ export class ImapSource implements MailSource {
         backoff = 1000;
       } catch (err) {
         if (signal.aborted) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        args.onState?.({ connected: false, error: msg });
         log('warn', `imap session failed: ${String(err)}`);
       }
       await sleep(backoff, signal);
@@ -57,6 +59,7 @@ export class ImapSource implements MailSource {
       try {
         const box = client.mailbox;
         if (!box) throw new Error('mailbox not open');
+        args.onState?.({ connected: true });
         const uidValidity = String(box.uidValidity ?? 0n);
         let cp = await args.checkpoint();
         if (!cp || cp.uidValidity !== uidValidity) {
@@ -79,7 +82,10 @@ export class ImapSource implements MailSource {
           }
           const woke = new Promise<void>((r) => (wake = r));
           await Promise.race([woke, closedP, sleep(this.cfg.pollIntervalMs ?? 60_000, signal)]);
-          if (!client.usable) return;
+          if (!client.usable) {
+            if (!signal.aborted) args.onState?.({ connected: false, error: 'imap connection closed' });
+            return;
+          }
         }
       } finally {
         lock.release();

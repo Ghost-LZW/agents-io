@@ -1,9 +1,12 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import type { ChannelContext, KernelContext } from '@agents-io/protocol';
 import { MailboxAdapter, mailboxChannelModule, resolveMailbox } from '../src/channel.js';
 import { createMailboxModule, mailboxModule } from '../src/feature.js';
+import { MailboxListener } from '../src/http.js';
 import { palIdOf, threadOf } from '../src/ids.js';
 import { parseInvite, readLetter } from '../src/wire.js';
 import { runCleanups, side, tmp, until } from './helpers.js';
@@ -133,4 +136,24 @@ describe('links, threads and letters', () => {
     expect(() => readLetter({ ...base, sentAt: now + 2 * 86_400_000 }, now)).toThrow(expect.objectContaining({ code: 'stale' }));
     expect(() => readLetter({ ...base, thread: 'Bad Thread' }, now)).toThrow(/thread/);
   });
+
+  it('MailboxListener.listen rethrows EADDRINUSE when span <= 0 instead of unreachable', async () => {
+    const blocker = createServer();
+    await new Promise<void>((r) => blocker.listen(0, '127.0.0.1', () => r()));
+    const port = (blocker.address() as AddressInfo).port;
+    const listener = new MailboxListener({
+      pair: async () => ({ status: 200, body: {} }),
+      events: async () => ({ status: 200, body: {} }),
+      poll: async () => ({ status: 200, body: {} }),
+    });
+    try {
+      await expect(listener.listen('127.0.0.1', port, 0)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+    } finally {
+      await listener.close();
+      await new Promise<void>((r) => {
+        blocker.close(() => r());
+        blocker.closeAllConnections?.();
+      });
+    }
+  }, 10_000);
 });

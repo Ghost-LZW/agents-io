@@ -23,6 +23,7 @@ export interface MailAdapterDeps {
   source?: MailSource;
   transport?: MailTransport;
   verify?: MailVerifier;
+  onState?: (s: { connected: boolean; error?: string }) => void;
 }
 
 const discardBlobs: BlobSink = { async put() {} };
@@ -36,6 +37,7 @@ export class MailChannel implements ChannelAdapter {
   private readonly source: MailSource;
   private readonly transport: MailTransport;
   private readonly verify: MailVerifier;
+  private readonly onState: ((s: { connected: boolean; error?: string }) => void) | undefined;
   private readonly inflight = new Map<string, Promise<SendResult>>();
 
   constructor(
@@ -49,6 +51,7 @@ export class MailChannel implements ChannelAdapter {
     this.source = deps.source ?? new ImapSource(cfg);
     this.transport = deps.transport ?? (createTransport(cfg.smtp) as MailTransport);
     this.verify = deps.verify ?? mailauthVerifier;
+    this.onState = deps.onState;
   }
 
   caps(_account: string): ChannelCaps {
@@ -78,6 +81,7 @@ export class MailChannel implements ChannelAdapter {
       mailbox,
       signal: ctx.signal,
       log: ctx.log,
+      ...(this.onState ? { onState: this.onState } : {}),
       checkpoint: () => this.store.getCheckpoint(mailbox),
       baseline: (cp) => this.store.setCheckpoint(mailbox, cp),
       onMessage: async (mail) => {

@@ -31,19 +31,40 @@ export class MailboxListener {
   constructor(private readonly h: ListenerHandlers) {}
 
   /**
-   * Listen on `host`: on `port`, or when it is taken the next free one up to `port + span` (§2.2);
+   * Listen on `host`: retries the primary configured `port` with bounded backoff (25 ms → 100 ms,
+   * up to 2 s) across planned handovers before shifting to `port + 1..port + span` (§2.2);
    * port 0 takes any free one. Answers the port taken.
    */
   async listen(host: string, port: number, span = 9): Promise<number> {
-    const last = port === 0 ? 0 : port + span;
-    for (let p = port; p <= last; p++) {
+    if (port === 0) return this.tryListen(host, 0);
+    const deadline = Date.now() + 2000;
+    let delay = 25;
+    let lastErr: unknown;
+    for (;;) {
+      try {
+        return await this.tryListen(host, port);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw e;
+        lastErr = e;
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          await new Promise<void>((r) => setTimeout(r, Math.min(delay, remaining)));
+          delay = Math.min(100, delay * 2);
+          continue;
+        }
+        break;
+      }
+    }
+    if (span <= 0) throw lastErr;
+    const last = port + span;
+    for (let p = port + 1; p <= last; p++) {
       try {
         return await this.tryListen(host, p);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE' || p === last) throw e;
       }
     }
-    throw new Error('unreachable');
+    throw lastErr ?? new Error('unreachable');
   }
 
   private tryListen(host: string, port: number): Promise<number> {

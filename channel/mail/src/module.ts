@@ -32,5 +32,5 @@ export const mailChannelModule: ChannelModule<MailChannelEntry> = {
     return path[0] === 'config' && (path[1] === 'imap' || path[1] === 'smtp') && path[2] === 'auth' && (leaf === 'pass' || leaf === 'accessToken');
   },
   resolve: (entry, ctx) => ({ ...entry, config: ctx.substitute(entry.config, 'mail.config') as Record<string, unknown> }),
-  create: (entry) => ({ adapter: new MailChannel({ ...entry.config, account: entry.account } as MailChannelConfig) }),
+  create: (entry, init) => ({ adapter: new MailChannel({ ...entry.config, account: entry.account } as MailChannelConfig, { onState: init.onState }) }),
 };
