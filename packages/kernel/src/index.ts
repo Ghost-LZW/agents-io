@@ -14,6 +14,7 @@ export { ChannelModuleFiles, isModuleChannelType, moduleChannelModule, moduleCha
 export { NO_REGISTRIES, coreRegistries, type Registries } from './core.js';
 export * from './gateway.js';
 export * from './listen.js';
+export * from './session-tokens.js';
 export * from './client.js';
 export * from './host.js';
 export * from './runs.js';

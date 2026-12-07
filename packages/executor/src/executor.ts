@@ -12,7 +12,8 @@ import type { Observer } from './observe/observer.js';
 import type { HerdrExec } from './observe/herdr.js';
 import type { InputPace } from './observe/input.js';
 import type { ObservePace } from './observe/session.js';
-import { journalDir, tokenPath } from './paths.js';
+import { journalDir, reachSocketPath, tokenPath } from './paths.js';
+import { ReachServer } from './reach-server.js';
 import { PaneHerdr, type PaneHerdrExec } from './pane/herdr.js';
 import { LaunchServer, socketPathFor } from './pane/launch.js';
 import type { PacePane, PaneDeps, PaneHolder } from './pane/session.js';
@@ -67,6 +68,7 @@ export interface RunningExecutor {
   runtimes: Map<string, HostRuntime>;
   dialers: Map<string, Dialer>;
   observer?: Observer;
+  reachSocket: string;
   stop(): Promise<void>;
 }
 
@@ -87,6 +89,8 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
   let observer: Observer | undefined;
   const sock = socketPathFor(o.stateDir);
   const launcher = new LaunchServer(sock.path, o.log);
+  const reach = reachSocketPath(o.stateDir);
+  const reachServer = new ReachServer(reach.path, dialers, o.log);
   try {
     const config = await loadConfig(o.configPath, process.env, { sessionFiles });
     for (const w of config.warnings ?? []) o.log('warn', w);
@@ -179,17 +183,20 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
       // Read at every dial: a `join` with a new link while this runs takes effect at the next connection.
       const token = () => readToken(o.stateDir, hostId);
       const journal = Journal.open(journalDir(o.stateDir, hostId));
-      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
+      const runtime = new HostRuntime({ hostId, journal, config, log: o.log, stateDir: o.stateDir, reachSocket: reach.path, ...(pane ? { pane } : {}), ...(o.adapterDeadlineMs ? { adapterDeadlineMs: o.adapterDeadlineMs } : {}), ...(observer ? { observer } : {}) });
       runtime.settleOrphans();
       // Closes an earlier process left (session-placement §5.7): given up before their signal, finished after it, exit graces armed again.
       runtime.resumeCloses();
-      const dialer = new Dialer({ url, token, runtime, log: o.log, ...(o.timers ? { timers: o.timers } : {}) });
+      const dialer = new Dialer({ url, token, runtime, log: o.log, onRevoked: () => runtime.revokeAllTokens(), ...(o.timers ? { timers: o.timers } : {}) });
       runtimes.set(hostId, runtime);
       dialers.set(hostId, dialer);
     }
     if (!dialers.size) throw new Error('no host to serve: join one with an invite link (`aio exec join <link>`)');
+    await reachServer.start();
   } catch (e) {
     for (const r of runtimes.values()) r.journal.close();
+    await reachServer.stop();
+    reach.cleanup();
     await launcher.stop();
     sock.cleanup();
     release();
@@ -208,9 +215,12 @@ export async function runExecutor(o: RunOptions): Promise<RunningExecutor> {
     runtimes,
     dialers,
     ...(observer ? { observer } : {}),
+    reachSocket: reach.path,
     stop: () =>
       (stopping ??= (async () => {
         observer?.stop();
+        await reachServer.stop();
+        reach.cleanup();
         await Promise.all([...dialers.values()].map((d) => d.stop()));
         await Promise.all([...runtimes.values()].map((r) => r.stop()));
         for (const r of runtimes.values()) r.journal.close();

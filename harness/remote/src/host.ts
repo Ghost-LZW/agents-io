@@ -17,7 +17,9 @@ import {
   type ExecQueryResult,
   type ExecRes,
   type ExecResume,
+  type ExecRpc,
   type HarnessEvent,
+  type KernelAgentRpcResult,
   type KernelDatabase,
   type SessionEvent,
 } from '@agents-io/protocol';
@@ -77,10 +79,31 @@ export interface LinkHandle {
   readonly instanceId: string | undefined;
   /** The `jid` of the executor's journal (from its `hello`). */
   readonly jid: string | undefined;
+  /** Executor features declared in `hello.exec.features`. */
+  readonly features?: readonly string[];
   /** `resume` sent: commands may go out. */
   readonly live: boolean;
   send(frame: ExecHostFrame): void;
   close(code: number, reason: string): void;
+}
+
+/** Narrow session-token lifecycle callbacks supplied by the kernel via `KernelContext`. */
+export interface SessionTokenCallbacks {
+  mintSessionToken(args: { hostId: string; sessionKey: string; agent?: string; machineId: string; bid: string; esid?: string }): { token: string; tokenHash: string };
+  bindSessionTokenEsid(tokenHash: string, esid: string): void;
+  hasActiveSessionToken(sessionKey: string, bid: string): boolean;
+  revokeMachineTokens(machineId: string): void;
+  revokeBindingTokens(bid: string): void;
+}
+
+/** Redact bearer tokens (`reachToken`, `rpc.token`) from any wire frame before logging. */
+export function redactWireFrame(frame: Record<string, unknown>): Record<string, unknown> {
+  if (!('reachToken' in frame) && !('token' in frame)) return frame;
+  return {
+    ...frame,
+    ...('reachToken' in frame ? { reachToken: '[redacted]' } : {}),
+    ...('token' in frame ? { token: '[redacted]' } : {}),
+  };
 }
 
 /** Where a binding's events wait until its session pulls them. */
@@ -223,6 +246,13 @@ export class ExecutorHost {
     this.machineReadCache.delete(machineId);
     this.enroll.invalidateList();
   }
+  /** Token hashes minted in memory for pending `open` commands so `res` can bind their `esid`. */
+  private readonly pendingOpenTokens = new Map<string, string>();
+  private agentRpcHandler:
+    | ((req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }) => Promise<KernelAgentRpcResult>)
+    | undefined;
+  private sessionTokens: SessionTokenCallbacks | undefined;
+  private onBecameLive: ((machineId: string) => void) | undefined;
 
   private constructor(
     private readonly db: KernelDatabase,
@@ -345,11 +375,55 @@ export class ExecutorHost {
     }
   }
 
+  /** Wire narrow kernel callbacks for `agent.rpc`, session tokens, and deferred wake retries. */
+  setReachCallbacks(cbs: {
+    agentRpc?: (req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }) => Promise<KernelAgentRpcResult>;
+    sessionTokens?: SessionTokenCallbacks;
+    onBecameLive?: (machineId: string) => void;
+  }): void {
+    this.agentRpcHandler = cbs.agentRpc;
+    this.sessionTokens = cbs.sessionTokens;
+    this.onBecameLive = cbs.onBecameLive;
+  }
+
+  /** Revoke all session tokens bound to `bid` (on binding close or forget). */
+  revokeBindingTokens(bid: string): void {
+    this.sessionTokens?.revokeBindingTokens(bid);
+  }
+
+  /** Dispatch an incoming `ExecRpc` frame from a live link to `KernelContext.agentRpc`. */
+  async handleRpc(link: LinkHandle, rpc: ExecRpc, signal: AbortSignal): Promise<KernelAgentRpcResult> {
+    if (this.stopping || !this.agentRpcHandler) {
+      return { ok: false, code: 'host_unreachable', message: 'host is not serving agent RPCs', retryable: true };
+    }
+    try {
+      return await this.agentRpcHandler({
+        token: rpc.token,
+        op: rpc.op,
+        body: rpc.body,
+        machineId: link.machineId,
+        signal,
+      });
+    } catch (e) {
+      return { ok: false, code: 'internal', message: (e as Error).message, retryable: false };
+    }
+  }
+
+  private peerSupportsAgentRpc(link: LinkHandle): boolean {
+    if (link.features) return link.features.includes(EXEC_FEATURES.agentRpc);
+    return this.execInfo(link.machineId)?.features?.includes(EXEC_FEATURES.agentRpc) ?? false;
+  }
+
   /** The link finished its SYNC: commands go out; the queues waiting for the machine start again. */
   becameLive(link: LinkHandle): void {
     if (this.links.get(link.machineId) !== link || !link.live) return;
     this.awayAt.delete(link.machineId);
     this.tell(link.machineId, 'ready');
+    try {
+      this.onBecameLive?.(link.machineId);
+    } catch (e) {
+      this.log('warn', `machine ${link.machineId}: onBecameLive failed: ${(e as Error).message}`);
+    }
   }
 
   // ---- host-restart adoption (§7.3) --------------------------------------------------
@@ -388,6 +462,8 @@ export class ExecutorHost {
    */
   revoke(name: string, by?: string): { machineId: string } {
     const m = this.enroll.revoke(name, by);
+    // HX-3 / HX-12: revoke all machine session tokens BEFORE closing the link (4403).
+    this.sessionTokens?.revokeMachineTokens(m.machineId);
     const link = this.links.get(m.machineId);
     if (link) {
       link.send({ t: 'bye', reason: 'revoked' });
@@ -620,7 +696,26 @@ export class ExecutorHost {
 
   private send(link: LinkHandle, row: OutboxRow): void {
     const body = JSON.parse(row.body_json) as Record<string, unknown>;
-    link.send({ t: 'cmd', cid: row.cid, n: row.n, op: row.op, bid: row.bid, he: this.hostEpoch, ...body } as ExecHostFrame);
+    let frame: Record<string, unknown> = { t: 'cmd', cid: row.cid, n: row.n, op: row.op, bid: row.bid, he: this.hostEpoch, ...body };
+    // P0-6: For non-observe `open`, mint & attach `reachToken` in memory ONLY on fresh opens or when no active token exists.
+    if (row.op === 'open' && this.sessionTokens && this.peerSupportsAgentRpc(link)) {
+      const r = this.route(row.bid);
+      const isObserve = r ? this.observeRow(r.sessionKey) !== undefined : false;
+      if (r && !isObserve) {
+        const isRebind = body.esid !== undefined;
+        if (!isRebind || !this.sessionTokens.hasActiveSessionToken(r.sessionKey, row.bid)) {
+          const minted = this.sessionTokens.mintSessionToken({
+            hostId: this.hostId,
+            sessionKey: r.sessionKey,
+            machineId: link.machineId,
+            bid: row.bid,
+          });
+          this.pendingOpenTokens.set(row.cid, minted.tokenHash);
+          frame = { ...frame, reachToken: minted.token };
+        }
+      }
+    }
+    link.send(frame as ExecHostFrame);
     this.audit(link.machineId, 'command', { cid: row.cid, op: row.op, bid: row.bid });
   }
 
@@ -683,7 +778,7 @@ export class ExecutorHost {
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     this.enroll.invalidateList();
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
-    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted] };
+    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc] };
   }
 
   /** The link is gone: the machine is away; its sessions stay open (§7.1). */
@@ -769,6 +864,7 @@ export class ExecutorHost {
       const hasPendingOutbox = this.rows(bid, ['queued', 'sent', 'accepted']).length > 0;
       if ((obs.forgotten_at !== null || (obs.ended_at !== null && r?.jid === hello.jid && b.lastX <= applied)) && b.maxN <= this.rackOf(bid) && !hasPendingOutbox) {
         verdicts[bid] = 'close';
+        this.revokeBindingTokens(bid);
         listed.delete(bid);
       }
     }
@@ -958,6 +1054,7 @@ export class ExecutorHost {
     // A copy answered again (`replayed`) after the row moved on changes nothing.
     if (row.state === 'queued' || row.state === 'sent') {
       if (!res.ok) {
+        if (row.op === 'open') this.pendingOpenTokens.delete(res.cid);
         this.setState(row.bid, row.n, 'failed', { error: res.error });
         // An open sent while nobody waited (the machine was away then): the session has no harness there; it ends, and the next turn opens again.
         const reopen = row.op === 'open' ? this.reopening.get(row.cid) : undefined;
@@ -985,6 +1082,13 @@ export class ExecutorHost {
         this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
         if (row.op === 'open' && value) {
           this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+          const tokenHash = this.pendingOpenTokens.get(res.cid);
+          if (tokenHash !== undefined) {
+            this.pendingOpenTokens.delete(res.cid);
+            if (typeof value.esid === 'string') {
+              this.sessionTokens?.bindSessionTokenEsid(tokenHash, value.esid);
+            }
+          }
           if (value.mode === 'opened' || value.mode === 'rebuilt') {
             this.withdrawOpenRequests(r, new Set());
           } else if (value.mode === 'rebound' && Array.isArray(value.openRequests)) {
@@ -1207,6 +1311,7 @@ export class ExecutorHost {
   observeForget(sessionKey: string, instance: string, machineName: string): boolean {
     this.observeEnded(sessionKey, 'forgotten');
     const row = this.bindingOf(sessionKey, instance);
+    if (row) this.revokeBindingTokens(row.bid);
     const r = row ? this.route(row.bid) : undefined;
     if (!r) return false;
     this.own(r, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'session_ended', message: `forgotten: this session no longer follows the terminal agent on ${machineName}` } });

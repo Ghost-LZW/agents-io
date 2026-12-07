@@ -34,7 +34,7 @@ import {
 } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LogFn, Outcome } from './gateway.js';
-import type { KernelWaits } from './waits.js';
+import { agentSessionOf, type KernelWaits } from './waits.js';
 
 /*
  * Kernel side of wake, listen, timers, tell/ask, and echo-proved pane consent
@@ -91,6 +91,8 @@ const isHost = (o: Origin) => o.kind === 'system' && o.adapter === 'host';
 const isOwner = (o: Origin) => (o.principal?.labels ?? []).includes(OWNER_LABEL);
 
 function madeBy(o: Origin): string {
+  const self = agentSessionOf(o);
+  if (self !== undefined) return `session:${self}`;
   if (isHost(o)) return o.via;
   if (o.adapter === 'local') return o.principal?.id ?? 'cli';
   return o.principal?.id ?? o.via;
@@ -141,12 +143,19 @@ export class KernelListen {
    * Targeting `"owner"` writes a wait-free notice (`code: "tell"`, WN-9) directly to the owner's feed.
    */
   async tell(origin: Origin, f: SessionTellRequest): Promise<Outcome> {
-    const authErr = await this.checkAccess(origin, f.target);
-    if (authErr) return authErr;
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (f.from !== undefined && f.from !== self) {
+        return fail('forbidden', `session ${self} may not send tell as ${f.from}`);
+      }
+    } else {
+      const authErr = await this.checkAccess(origin, f.target);
+      if (authErr) return authErr;
+    }
 
     if (f.target === 'owner') {
-      const from = f.from ?? madeBy(origin);
-      if (f.from !== undefined) {
+      const from = self ?? f.from ?? madeBy(origin);
+      if (self === undefined && f.from !== undefined) {
         const fromErr = await this.checkAccess(origin, f.from);
         if (fromErr) return fromErr;
       }
@@ -173,7 +182,7 @@ export class KernelListen {
       return fail('shared_session', `${f.target} is a shared conversation; agent tells are refused (RF-16)`);
     }
 
-    const from = f.from ?? madeBy(origin);
+    const from = self ?? f.from ?? madeBy(origin);
     const enq = this.manager.enqueue({
       target: f.target,
       kind: 'tell',
@@ -204,15 +213,27 @@ export class KernelListen {
    * listener on `f.from` for `'answer'`), otherwise refused with `no_waiter`.
    */
   async ask(origin: Origin, f: SessionAskRequest): Promise<Outcome> {
-    const authErr = await this.checkAccess(origin, f.target);
-    if (authErr) return authErr;
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (f.from !== undefined && f.from !== self) {
+        return fail('forbidden', `session ${self} may not send ask as ${f.from}`);
+      }
+      if (f.waiter !== undefined && (!('session' in f.waiter) || f.waiter.session !== self)) {
+        return fail('forbidden', `session ${self} may only use { session: ${self} } as ask waiter`);
+      }
+    } else {
+      const authErr = await this.checkAccess(origin, f.target);
+      if (authErr) return authErr;
 
-    if (f.from !== undefined) {
-      const fromErr = await this.checkAccess(origin, f.from);
-      if (fromErr) return fromErr;
+      if (f.from !== undefined) {
+        const fromErr = await this.checkAccess(origin, f.from);
+        if (fromErr) return fromErr;
+      }
     }
 
-    const hasFromListener = f.from !== undefined && this.manager.activeListeners(f.from, 'answer').length > 0;
+    const from = self ?? f.from ?? madeBy(origin);
+    const listenerSession = self ?? f.from;
+    const hasFromListener = listenerSession !== undefined && this.manager.activeListeners(listenerSession, 'answer').length > 0;
     if (!f.waiter && !hasFromListener) {
       return fail(
         'no_waiter',
@@ -229,7 +250,6 @@ export class KernelListen {
       return fail('shared_session', `${f.target} is a shared conversation; agent requests are refused (RF-16)`);
     }
 
-    const from = f.from ?? madeBy(origin);
     // Dedup check BEFORE registering a backing wait so clientId retries never leak extra waits.
     const existing = f.clientId !== undefined ? this.manager.findByClientId(f.target, from, f.clientId) : undefined;
     if (existing) {
@@ -278,10 +298,10 @@ export class KernelListen {
       return fail(enq.code, enq.message);
     }
 
-    const effectiveWaiter: Waiter | undefined = f.waiter ?? (f.from !== undefined && hasFromListener ? { session: f.from } : undefined);
+    const effectiveWaiter: Waiter | undefined = f.waiter ?? (listenerSession !== undefined && hasFromListener ? { session: listenerSession } : undefined);
     this.d.onAskDispatched?.({
       requestId,
-      ...(f.from !== undefined ? { bySession: f.from } : {}),
+      ...(listenerSession !== undefined ? { bySession: listenerSession } : {}),
       ...(origin.principal?.id !== undefined ? { byPrincipal: origin.principal.id } : isHost(origin) ? { byPrincipal: origin.via } : {}),
       target: f.target,
       line: f.line,
@@ -308,6 +328,13 @@ export class KernelListen {
   async add(origin: Origin, f: ListenAddRequest): Promise<Outcome> {
     const authErr = await this.checkAccess(origin, f.target);
     if (authErr) return authErr;
+
+    const actor = madeBy(origin);
+    // P0-8: deduplicate by (target, madeBy, clientId) BEFORE `canAddListener` and BEFORE creating backing waits.
+    if (f.clientId !== undefined) {
+      const existing = this.manager.findListenerByClientId(f.target, actor, f.clientId);
+      if (existing) return ok(existing);
+    }
 
     const channel = f.channel ?? { via: 'queue' as const };
     const kinds: ListenKind[] = f.kinds?.length ? [...f.kinds] : [...LISTEN_KINDS];
@@ -372,8 +399,9 @@ export class KernelListen {
       ...(f.children?.length ? { children: f.children } : {}),
       ...(waitIds.length ? { waitIds } : {}),
       ...(f.ttlMinutes !== undefined ? { ttlMinutes: f.ttlMinutes } : {}),
-      madeBy: madeBy(origin),
+      madeBy: actor,
       ...(f.note !== undefined ? { note: f.note } : {}),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     });
     if (!r.ok) {
       this.dropWaitIds(waitIds);
@@ -384,6 +412,20 @@ export class KernelListen {
   }
 
   list(origin: Origin, f: ListenListRequest): Outcome {
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (f.target !== undefined && f.target !== self) {
+        return fail('forbidden', `session ${self} may only list listeners for ${self}`);
+      }
+      const res = this.manager.listListeners({
+        target: self,
+        ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
+      });
+      const me = madeBy(origin);
+      const listeners = res.listeners.filter((l) => l.madeBy === me);
+      const pendingByTarget = res.pendingByTarget[self] !== undefined ? { [self]: res.pendingByTarget[self]! } : {};
+      return ok({ listeners, pendingByTarget });
+    }
     const res = this.manager.listListeners({
       ...(f.target !== undefined ? { target: f.target } : {}),
       ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
@@ -402,6 +444,13 @@ export class KernelListen {
   async stopListener(origin: Origin, f: ListenStopRequest): Promise<Outcome> {
     const cur = this.manager.getListener(f.listenerId);
     if (!cur) return fail('not_found', `no listener ${f.listenerId}`);
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (cur.target !== self || cur.madeBy !== madeBy(origin)) {
+        return fail('forbidden', `session ${self} may not stop listener ${f.listenerId}`);
+      }
+      return ok(this.manager.stopListener(f.listenerId));
+    }
     if (!isHost(origin) && !isOwner(origin) && cur.madeBy !== madeBy(origin)) {
       const authErr = await this.checkAccess(origin, cur.target);
       if (authErr) return authErr;
@@ -419,6 +468,7 @@ export class KernelListen {
         ...(f.once !== undefined ? { once: f.once } : {}),
         ...(f.maxBatch !== undefined ? { maxBatch: f.maxBatch } : {}),
         ...(f.kinds !== undefined ? { kinds: f.kinds } : {}),
+        ...(f.child !== undefined ? { child: f.child } : {}),
       },
       signal,
     );
@@ -492,11 +542,24 @@ export class KernelListen {
       ...(f.fireAt !== undefined ? { fireAt: f.fireAt } : {}),
       note: f.note,
       madeBy: madeBy(origin),
+      ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     });
     return r.ok ? ok(r.timer) : fail(r.code, r.message);
   }
 
   listTimers(origin: Origin, f: ListenTimerListRequest): Outcome {
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (f.target !== undefined && f.target !== self) {
+        return fail('forbidden', `session ${self} may only list timers for ${self}`);
+      }
+      const all = this.manager.listTimers({
+        target: self,
+        ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
+      });
+      const me = madeBy(origin);
+      return ok(all.filter((t) => t.madeBy === me));
+    }
     const all = this.manager.listTimers({
       ...(f.target !== undefined ? { target: f.target } : {}),
       ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
@@ -509,6 +572,13 @@ export class KernelListen {
   async cancelTimer(origin: Origin, f: ListenTimerCancelRequest): Promise<Outcome> {
     const cur = this.manager.getTimer(f.timerId);
     if (!cur) return fail('not_found', `no timer ${f.timerId}`);
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (cur.target !== self || cur.madeBy !== madeBy(origin)) {
+        return fail('forbidden', `session ${self} may not cancel timer ${f.timerId}`);
+      }
+      return ok(this.manager.cancelTimer(f.timerId));
+    }
     if (!isHost(origin) && !isOwner(origin) && cur.madeBy !== madeBy(origin)) {
       const authErr = await this.checkAccess(origin, cur.target);
       if (authErr) return authErr;
@@ -641,6 +711,11 @@ export class KernelListen {
   }
 
   private async checkAccess(origin: Origin, target: string): Promise<Outcome | undefined> {
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (target === self) return undefined;
+      return fail('forbidden', `session ${self} may only operate ${self}, not ${target}`);
+    }
     if (isHost(origin) || isOwner(origin)) return undefined;
     if (this.d.mayOperate && (await this.d.mayOperate(target, origin))) return undefined;
     return fail('forbidden', `${origin.principal?.id ?? 'this connection'} may not operate ${target}`);

@@ -1252,6 +1252,13 @@ export interface KernelBackend {
   hostHeldBy(hook: 'outbound' | 'external'): string | undefined;
   hostExternal(args: ExternalCalloutArgs): Promise<ExternalCalloutAnswer>;
   isHostToken(token: string): boolean;
+  agentRpc?(req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }): ReturnType<NonNullable<KernelContext['agentRpc']>>;
+  mintSessionToken?(args: { hostId: string; sessionKey: string; agent?: string; machineId: string; bid: string; esid?: string }): { token: string; tokenHash: string };
+  bindSessionTokenEsid?(tokenHash: string, esid: string): void;
+  hasActiveSessionToken?(sessionKey: string, bid: string): boolean;
+  revokeMachineTokens?(machineId: string): void;
+  revokeBindingTokens?(bid: string): void;
+  retryDeferredListen?(): void;
 }
 
 const frozenPolicies = new WeakMap<Policy, Policy>();
@@ -1805,6 +1812,13 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       isToken: (token) => live().isHostToken(token),
     },
+    ...(k.agentRpc ? { agentRpc: (req) => live().agentRpc!(req) } : {}),
+    ...(k.mintSessionToken ? { mintSessionToken: (args) => live().mintSessionToken!(args) } : {}),
+    ...(k.bindSessionTokenEsid ? { bindSessionTokenEsid: (tokenHash, esid) => live().bindSessionTokenEsid!(tokenHash, esid) } : {}),
+    ...(k.hasActiveSessionToken ? { hasActiveSessionToken: (sessionKey, bid) => live().hasActiveSessionToken!(sessionKey, bid) } : {}),
+    ...(k.revokeMachineTokens ? { revokeMachineTokens: (machineId) => live().revokeMachineTokens!(machineId) } : {}),
+    ...(k.revokeBindingTokens ? { revokeBindingTokens: (bid) => live().revokeBindingTokens!(bid) } : {}),
+    ...(k.retryDeferredListen ? { retryDeferredListen: () => live().retryDeferredListen!() } : {}),
   };
 }
 

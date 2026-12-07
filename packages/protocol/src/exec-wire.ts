@@ -5,6 +5,7 @@ import { HarnessEvent, ObservePane } from './events.js';
 import { HarnessDeclares } from './wire.js';
 import { MODEL_NAME_PATTERN } from './model-source.js';
 import { Decision } from './requests.js';
+import { check, errors } from './validate.js';
 
 /*
  * The executor link (docs/design/host-executor §3, §5): a session host and an executor, the
@@ -170,6 +171,22 @@ export const ExecMachineToken = Type.String({ pattern: MACHINE_TOKEN.source });
  * bits in base64url. The executor keeps only its SHA-256.
  */
 export const ExecDialToken = Type.String({ pattern: '^aiod_[A-Za-z0-9_-]{43}$' });
+
+const SESSION_TOKEN = /^aios_(h_[a-z2-7]{16})_([A-Za-z0-9_-]{43})$/;
+
+/**
+ * A host-minted, machine-bound bearer token for remote agent reach (`aios_<hostId>_<43 b64url>`).
+ * Sent in `open.reachToken` (in memory on the wire only) and in `rpc.token` / `session.hello`.
+ * The host stores only its SHA-256 hash.
+ */
+export const ExecSessionToken = Type.String({ pattern: SESSION_TOKEN.source });
+export type ExecSessionToken = Static<typeof ExecSessionToken>;
+
+/** Extract `hostId` from a well-formed session token, or `undefined` if malformed. */
+export function parseSessionTokenHostId(token: string): string | undefined {
+  const m = SESSION_TOKEN.exec(token);
+  return m ? m[1] : undefined;
+}
 
 /**
  * The parts of a machine token, or `undefined` when it is not one. Both parts may contain `_`, so
@@ -777,6 +794,11 @@ export const ExecOpenCmd = cmd('open', {
    * the name only, PL-2). Only to an executor whose `hello` lists `models`.
    */
   namedModel: Type.Optional(Type.String({ pattern: MODEL_NAME_PATTERN })),
+  /**
+   * Feature `agent.rpc`: host-minted, machine-bound session token attached in memory on the wire
+   * (never persisted to the host outbox or executor journal).
+   */
+  reachToken: Type.Optional(ExecSessionToken),
 });
 export type ExecOpenCmd = Static<typeof ExecOpenCmd>;
 
@@ -993,7 +1015,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -1010,7 +1032,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement
@@ -1100,7 +1122,7 @@ export type ExecQueryResult = Static<typeof ExecQueryResult>;
 /** The fields of a command envelope. */
 export const EXEC_CMD_FIELDS = ['t', 'cid', 'n', 'op', 'bid', 'gen', 'esid', 'he'] as const;
 /** The only host fields an `open` may carry besides the envelope. */
-export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane', 'namedModel'] as const;
+export const EXEC_OPEN_FIELDS = ['harness', 'cwd', 'resume', 'run', 'instructions', 'disallowedTools', 'isolatedPosture', 'options', 'pane', 'namedModel', 'reachToken'] as const;
 /** The only host fields a `startTurn` may carry besides the envelope. */
 export const EXEC_START_TURN_FIELDS = ['turnId', 'inputs', 'run', 'namedModel'] as const;
 /** The `open.pane` fields a host may send. */
@@ -1137,17 +1159,113 @@ export function execRefusedField(cmd: Readonly<Record<string, unknown>>, allowed
   return sub('run', EXEC_RUN_FIELDS) ?? (cmd.op === 'open' ? (sub('options', allowedOptions) ?? sub('pane', EXEC_PANE_FIELDS)) : undefined);
 }
 
+// ---- Agent RPC over the executor link (feature `agent.rpc`) ---------------
+
+/** Bounded sizes, concurrency, and deadlines for `rpc` / `rpc.cancel` / `rpc.res`. */
+export const EXEC_RPC_LIMITS = {
+  maxRequestBytes: 256 * 1024,
+  maxResponseBytes: 512 * 1024,
+  maxInFlightPerLink: 64,
+  defaultDeadlineMs: 15_000,
+  maxPollWaitMs: 30_000,
+  pollWireMarginMs: 5_000,
+  clientConnectTimeoutMs: 5_000,
+  clientRpcMarginMs: 5_000,
+} as const;
+
+export const EXEC_RPC_ERROR_CODES = [
+  'host_unreachable',
+  'link_dropped',
+  'executor_disconnected',
+  'timeout',
+  'busy',
+  'payload_too_large',
+  'unauthorized',
+  'forbidden',
+  'not_found',
+  'bad_request',
+  'internal',
+] as const;
+
+export const ExecRpcErrorCode = Type.Union([
+  Type.Literal('host_unreachable'),
+  Type.Literal('link_dropped'),
+  Type.Literal('executor_disconnected'),
+  Type.Literal('timeout'),
+  Type.Literal('busy'),
+  Type.Literal('payload_too_large'),
+  Type.Literal('unauthorized'),
+  Type.Literal('forbidden'),
+  Type.Literal('not_found'),
+  Type.Literal('bad_request'),
+  Type.Literal('internal'),
+]);
+export type ExecRpcErrorCode = (typeof EXEC_RPC_ERROR_CODES)[number];
+
+export const ExecRpcError = Type.Object({
+  code: Type.String({ minLength: 1 }),
+  message: Type.String(),
+  retryable: Type.Boolean(),
+  detail: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+});
+export type ExecRpcError = Static<typeof ExecRpcError>;
+
+/** Executor -> host: invoke an agent-scoped RPC on behalf of a bearer session token. */
+export const ExecRpc = Type.Object({
+  t: Type.Literal('rpc'),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  token: ExecSessionToken,
+  op: Type.String({ minLength: 1, maxLength: 64 }),
+  body: Type.Unknown(),
+  deadlineMs: Type.Optional(Pos),
+});
+export type ExecRpc = Static<typeof ExecRpc>;
+
+/** Executor -> host: best-effort cancellation when the local caller disconnects. */
+export const ExecRpcCancel = Type.Object({
+  t: Type.Literal('rpc.cancel'),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+});
+export type ExecRpcCancel = Static<typeof ExecRpcCancel>;
+
+/** Host -> executor: structured result for an `ExecRpc` call. */
+export const ExecRpcResult = Type.Object({
+  t: Type.Literal('rpc.res'),
+  id: Type.String({ minLength: 1, maxLength: 128 }),
+  ok: Type.Boolean(),
+  value: Type.Optional(Type.Unknown()),
+  error: Type.Optional(ExecRpcError),
+});
+export type ExecRpcResult = Static<typeof ExecRpcResult>;
+
+export type ParsedExecFrame<T> = { ok: true; frame: T } | { ok: false; error: string };
+
+export function parseExecRpc(raw: unknown): ParsedExecFrame<ExecRpc> {
+  if (check(ExecRpc, raw)) return { ok: true, frame: raw };
+  return { ok: false, error: errors(ExecRpc, raw).slice(0, 3).join('; ') || 'invalid rpc frame' };
+}
+
+export function parseExecRpcCancel(raw: unknown): ParsedExecFrame<ExecRpcCancel> {
+  if (check(ExecRpcCancel, raw)) return { ok: true, frame: raw };
+  return { ok: false, error: errors(ExecRpcCancel, raw).slice(0, 3).join('; ') || 'invalid rpc.cancel frame' };
+}
+
+export function parseExecRpcResult(raw: unknown): ParsedExecFrame<ExecRpcResult> {
+  if (check(ExecRpcResult, raw)) return { ok: true, frame: raw };
+  return { ok: false, error: errors(ExecRpcResult, raw).slice(0, 3).join('; ') || 'invalid rpc.res frame' };
+}
+
 // ---- Frame unions ---------------------------------------------------------
 
 /** Every frame type the host sends; the executor ignores others. */
-export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'ping', 'pong', 'bye'] as const;
+export const EXEC_HOST_FRAMES = ['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'ping', 'pong', 'bye'] as const;
 /** Every frame type the executor sends; the host ignores others. */
-export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'ping', 'pong', 'bye'] as const;
+export const EXEC_EXECUTOR_FRAMES = ['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'ping', 'pong', 'bye'] as const;
 
 /** Host → executor. */
-export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecPing, ExecPong, ExecBye]);
+export const ExecHostFrame = Type.Union([ExecWelcome, ExecResume, ExecAck, ExecRack, ExecCmd, ExecQuery, ExecRpcResult, ExecPing, ExecPong, ExecBye]);
 export type ExecHostFrame = Static<typeof ExecHostFrame>;
 
 /** Executor → host. */
-export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecPing, ExecPong, ExecBye]);
+export const ExecExecutorFrame = Type.Union([ExecHello, ExecEv, ExecRes, ExecQueryResult, ExecObservedFrame, ExecRpc, ExecRpcCancel, ExecPing, ExecPong, ExecBye]);
 export type ExecExecutorFrame = Static<typeof ExecExecutorFrame>;

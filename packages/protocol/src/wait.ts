@@ -143,6 +143,7 @@ export const WaitAddFields = {
   until: Type.Optional(WaitUntil),
   events: Type.Optional(Type.Array(WaitEvent, { minItems: 1 })),
   answerBy: Type.Optional(Type.Union([Type.Literal('person'), Type.Literal('upstream')])),
+  clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 };
 export const WaitAddRequest = Type.Object(WaitAddFields);
 export type WaitAddRequest = Static<typeof WaitAddRequest>;

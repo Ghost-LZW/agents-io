@@ -383,6 +383,21 @@ export function executorsInstance(kernel: KernelContext, cfg: ExecutorsConfig, o
     },
     start: async () => {
       host = ExecutorHost.of(kernel.db, { events: (k: string, from: number) => kernel.events(k, from) });
+      host.setReachCallbacks({
+        ...(kernel.agentRpc ? { agentRpc: kernel.agentRpc } : {}),
+        ...(kernel.mintSessionToken && kernel.bindSessionTokenEsid && kernel.hasActiveSessionToken && kernel.revokeMachineTokens && kernel.revokeBindingTokens
+          ? {
+              sessionTokens: {
+                mintSessionToken: kernel.mintSessionToken,
+                bindSessionTokenEsid: kernel.bindSessionTokenEsid,
+                hasActiveSessionToken: kernel.hasActiveSessionToken,
+                revokeMachineTokens: kernel.revokeMachineTokens,
+                revokeBindingTokens: kernel.revokeBindingTokens,
+              },
+            }
+          : {}),
+        ...(kernel.retryDeferredListen ? { onBecameLive: kernel.retryDeferredListen } : {}),
+      });
       host.stopping = false;
       host.joinWaiting = (j) => void cards.send(j);
       running.set(kernel, { act, list: () => host!.enroll.list().map((m) => ({ ...m, live: host!.isLive(m.machineId) })) });

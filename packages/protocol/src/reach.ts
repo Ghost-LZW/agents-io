@@ -115,6 +115,7 @@ export const Listener = Type.Object({
   stoppedAt: Type.Optional(Type.Number()),
   madeBy: Type.String(),
   note: Type.Optional(Type.String({ maxLength: 200 })),
+  clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 });
 export type Listener = Static<typeof Listener>;
 
@@ -151,6 +152,7 @@ export const ListenTimer = Type.Object({
   firedAt: Type.Optional(Type.Number()),
   cancelledAt: Type.Optional(Type.Number()),
   madeBy: Type.String(),
+  clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 });
 export type ListenTimer = Static<typeof ListenTimer>;
 
@@ -227,6 +229,7 @@ export const ListenAddFields = {
   children: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 512 }), { maxItems: 64 })),
   ttlMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.maxMinutes })),
   note: Type.Optional(Type.String({ maxLength: 200 })),
+  clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 };
 export const ListenAddRequest = Type.Object(ListenAddFields);
 export type ListenAddRequest = Static<typeof ListenAddRequest>;
@@ -259,6 +262,7 @@ export const ListenNextFields = {
   once: Type.Optional(Type.Boolean()),
   maxBatch: Type.Optional(Type.Integer({ minimum: 1, maximum: LISTEN_LIMITS.maxBatch })),
   kinds: Type.Optional(Type.Array(ListenKind, { minItems: 1 })),
+  child: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
 };
 export const ListenNextRequest = Type.Object(ListenNextFields);
 export type ListenNextRequest = Static<typeof ListenNextRequest>;
@@ -286,6 +290,7 @@ export const ListenTimerAddFields = {
   delayMs: Type.Optional(Type.Integer({ minimum: 100, maximum: LISTEN_LIMITS.maxTimerDelayMs })),
   fireAt: Type.Optional(Type.Number()),
   note: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.timerNoteMaxChars }),
+  clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 };
 export const ListenTimerAddRequest = Type.Object(ListenTimerAddFields);
 export type ListenTimerAddRequest = Static<typeof ListenTimerAddRequest>;

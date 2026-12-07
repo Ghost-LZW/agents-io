@@ -9,6 +9,7 @@ import { runExecutor } from './executor.js';
 import { join, JoinError } from './join.js';
 import { LockError } from './lock.js';
 import { defaultConfigPath, defaultStateDir, tokenPath } from './paths.js';
+import { REACH_CLI_COMMANDS, runReachCli } from './reach-cli.js';
 
 /*
  * aio-exec: drives harnesses on this machine for a session host elsewhere (docs/design/host-executor).
@@ -367,9 +368,10 @@ export function shadowedAio(path: string | undefined, self: string): string | un
   return undefined;
 }
 
-/** `aio …` on a machine with only the executor: `aio exec <op> …` is this program's `<op> …`; anything else gets the help. */
+/** `aio …` on a machine with only the executor: `aio exec <op> …` is this program's `<op> …`; agent reach ops run over `AIO_SOCKET`; anything else gets the help. */
 export async function aioLauncher(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, o: { out?: (s: string) => void; err?: (s: string) => void; self?: string } = {}): Promise<number> {
   if (argv[0] === 'exec') return main(argv.slice(1), env, 'aio exec');
+  if (argv[0] && REACH_CLI_COMMANDS.has(argv[0])) return runReachCli(argv, env);
   const help = argv.length === 0 || ['help', '--help', '-h'].includes(argv[0]!);
   const write = help ? (o.out ?? ((s) => void process.stdout.write(s))) : (o.err ?? ((s) => void process.stderr.write(s)));
   // The daemon is here after all, behind this link on PATH: say which `aio` has the command.

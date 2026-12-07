@@ -1,5 +1,22 @@
 import type WebSocket from 'ws';
-import { check, EXEC_CLOSE, EXEC_LIMITS, ExecBye, ExecEv, ExecHello, ExecObservedFrame, ExecPing, ExecPong, ExecQueryResult, ExecRes, type ExecHostFrame } from '@agents-io/protocol';
+import {
+  check,
+  EXEC_CLOSE,
+  EXEC_LIMITS,
+  EXEC_RPC_LIMITS,
+  ExecBye,
+  ExecEv,
+  ExecHello,
+  ExecObservedFrame,
+  ExecPing,
+  ExecPong,
+  ExecQueryResult,
+  ExecRes,
+  ExecRpc,
+  ExecRpcCancel,
+  type ExecHostFrame,
+  type ExecRpcResult,
+} from '@agents-io/protocol';
 import type { ExecutorHost, LinkHandle } from './host.js';
 
 /*
@@ -20,10 +37,12 @@ export interface LinkTimers {
 export class HostLink implements LinkHandle {
   instanceId: string | undefined;
   jid: string | undefined;
+  features: readonly string[] | undefined;
   live = false;
   private closed = false;
   private lastRecv = Date.now();
   private readonly timers: NodeJS.Timeout[] = [];
+  private readonly inFlightRpcs = new Map<string, AbortController>();
 
   constructor(
     private readonly ws: WebSocket,
@@ -55,6 +74,11 @@ export class HostLink implements LinkHandle {
     this.ws.send(JSON.stringify(frame));
   }
 
+  private sendRaw(encoded: string): void {
+    if (this.closed || this.ws.readyState !== this.ws.OPEN) return;
+    this.ws.send(encoded);
+  }
+
   close(code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;
@@ -74,6 +98,8 @@ export class HostLink implements LinkHandle {
     this.timers.length = 0;
     this.closed = true;
     this.live = false;
+    for (const ac of this.inFlightRpcs.values()) ac.abort('link_closed');
+    this.inFlightRpcs.clear();
     this.host.unregister(this);
   }
 
@@ -81,9 +107,17 @@ export class HostLink implements LinkHandle {
     this.lastRecv = Date.now();
     if (this.closed) return;
     if (isBinary) return this.close(EXEC_CLOSE.protocol, 'binary frame');
-    let f: { t?: unknown };
+    const rawText =
+      typeof data === 'string'
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data).toString('utf8')
+          : data instanceof ArrayBuffer
+            ? Buffer.from(data).toString('utf8')
+            : data.toString('utf8');
+    let f: { t?: unknown; id?: unknown };
     try {
-      f = JSON.parse(data.toString()) as { t?: unknown };
+      f = JSON.parse(rawText) as { t?: unknown; id?: unknown };
     } catch {
       return this.close(EXEC_CLOSE.protocol, 'not JSON');
     }
@@ -93,6 +127,7 @@ export class HostLink implements LinkHandle {
         if (this.jid !== undefined || !check(ExecHello, f)) return this.close(EXEC_CLOSE.protocol, 'bad hello');
         this.instanceId = f.instanceId;
         this.jid = f.jid;
+        this.features = [...f.exec.features];
         if (!this.host.sync(this, f)) return;
         this.live = true;
         this.host.pump();
@@ -114,6 +149,38 @@ export class HostLink implements LinkHandle {
         // The executor's terminal agents (observe-only §2.5): metadata only; a list that fails its schema is ignored.
         if (this.live && check(ExecObservedFrame, f)) this.host.observed(this, f);
         return;
+      case 'rpc': {
+        if (!this.live) return this.close(EXEC_CLOSE.protocol, 'rpc before live');
+        const rpcId = typeof f.id === 'string' && f.id.length > 0 ? f.id : undefined;
+        if (Buffer.byteLength(rawText, 'utf8') > EXEC_RPC_LIMITS.maxRequestBytes) {
+          if (rpcId) {
+            this.send({ t: 'rpc.res', id: rpcId, ok: false, error: { code: 'payload_too_large', message: 'RPC request exceeds maxRequestBytes', retryable: false } });
+          }
+          return;
+        }
+        if (!check(ExecRpc, f)) {
+          if (rpcId) {
+            this.send({ t: 'rpc.res', id: rpcId, ok: false, error: { code: 'bad_request', message: 'invalid rpc frame', retryable: false } });
+          }
+          return;
+        }
+        if (this.inFlightRpcs.size >= EXEC_RPC_LIMITS.maxInFlightPerLink) {
+          this.send({ t: 'rpc.res', id: f.id, ok: false, error: { code: 'busy', message: 'too many in-flight RPC calls on link', retryable: true } });
+          return;
+        }
+        if (this.inFlightRpcs.has(f.id)) {
+          this.send({ t: 'rpc.res', id: f.id, ok: false, error: { code: 'bad_request', message: `duplicate in-flight rpc id ${f.id}`, retryable: false } });
+          return;
+        }
+        // P1-6: dispatch asynchronously so WS heartbeats and events are never blocked.
+        void this.dispatchRpc(f);
+        return;
+      }
+      case 'rpc.cancel':
+        if (this.live && check(ExecRpcCancel, f)) {
+          this.inFlightRpcs.get(f.id)?.abort('cancel');
+        }
+        return;
       case 'ping':
         if (check(ExecPing, f)) this.send({ t: 'pong', ts: f.ts });
         return;
@@ -127,6 +194,67 @@ export class HostLink implements LinkHandle {
       default:
         // A frame type this host does not know: ignored, so the executor can be newer.
         return;
+    }
+  }
+
+  private async dispatchRpc(rpc: ExecRpc): Promise<void> {
+    const maxDeadline = EXEC_RPC_LIMITS.maxPollWaitMs + EXEC_RPC_LIMITS.pollWireMarginMs;
+    const deadlineMs = Math.min(Math.max(1, rpc.deadlineMs ?? EXEC_RPC_LIMITS.defaultDeadlineMs), maxDeadline);
+    const ac = new AbortController();
+    this.inFlightRpcs.set(rpc.id, ac);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort('timeout');
+    }, deadlineMs);
+    timer.unref?.();
+
+    const aborted = new Promise<'aborted'>((resolve) => {
+      if (ac.signal.aborted) return resolve('aborted');
+      ac.signal.addEventListener('abort', () => resolve('aborted'), { once: true });
+    });
+
+    try {
+      const outcome = await Promise.race([this.host.handleRpc(this, rpc, ac.signal), aborted]);
+      if (this.closed) return;
+      if (outcome === 'aborted') {
+        if (timedOut) {
+          this.send({
+            t: 'rpc.res',
+            id: rpc.id,
+            ok: false,
+            error: { code: 'timeout', message: `RPC timed out after ${deadlineMs} ms`, retryable: true },
+          });
+        }
+        return;
+      }
+      const resFrame: ExecRpcResult = outcome.ok
+        ? { t: 'rpc.res', id: rpc.id, ok: true, value: outcome.value }
+        : {
+            t: 'rpc.res',
+            id: rpc.id,
+            ok: false,
+            error: {
+              code: outcome.code,
+              message: outcome.message,
+              retryable: outcome.retryable ?? false,
+              ...(outcome.detail ? { detail: outcome.detail } : {}),
+            },
+          };
+      const encoded = JSON.stringify(resFrame);
+      if (Buffer.byteLength(encoded, 'utf8') > EXEC_RPC_LIMITS.maxResponseBytes) {
+        this.send({
+          t: 'rpc.res',
+          id: rpc.id,
+          ok: false,
+          error: { code: 'payload_too_large', message: 'RPC response exceeds maxResponseBytes', retryable: false },
+        });
+      } else {
+        this.sendRaw(encoded);
+      }
+    } finally {
+      clearTimeout(timer);
+      this.inFlightRpcs.delete(rpc.id);
     }
   }
 }

@@ -12,6 +12,7 @@ import { parseClientFrame, type ClientCommand, type ClientFrame, type ServerFram
 import type { Outcome } from './gateway.js';
 import type { KernelWaits } from './waits.js';
 import type { KernelListen } from './listen.js';
+import { LOCAL_MACHINE } from './placement.js';
 
 /** One socket connection, as the host protocol sees it. */
 export interface Peer {
@@ -137,6 +138,8 @@ export interface LocalHost {
    * frame is answered `unsupported`.
    */
   moduleConnect?(module: string, hello: unknown, conn: ModuleConnection): Promise<Outcome>;
+  /** Session-token authenticated RPC (`session.hello` on local socket and `ExecRpc` on executor link). */
+  handleSessionRpc?(token: string, op: string, body: unknown, ctx: { machineId: string | null; signal?: AbortSignal }): Promise<Outcome>;
 }
 
 const HOST_TYPES = new Set<string>(HOST_REQUEST_FRAME_TYPES);
@@ -325,6 +328,12 @@ export class FrameConn implements Peer {
   private taken: ((value: unknown) => void) | undefined;
   /** While a `module.connect` is being answered: what came meanwhile, in order (the module's if it takes the connection, else frames). */
   private connecting: unknown[] | undefined;
+  /** While `session.hello` is authenticating: queue pipelined frames so none race past the lock. */
+  private sessionAuthenticating: unknown[] | undefined;
+  /** Irreversibly locks this connection into session-token mode once `session.hello` succeeds. */
+  private sessionToken: string | undefined;
+  /** Once `session.hello` fails on this connection, refuse any subsequent downgrade to owner ops. */
+  private sessionHelloFailed = false;
 
   constructor(
     private readonly transport: FrameTransport,
@@ -340,6 +349,7 @@ export class FrameConn implements Peer {
     if (this.closed) return;
     if (this.taken) return this.taken(raw);
     if (this.connecting) return void this.connecting.push(raw);
+    if (this.sessionAuthenticating) return void this.sessionAuthenticating.push(raw);
     void this.onFrame(raw);
   }
 
@@ -391,7 +401,23 @@ export class FrameConn implements Peer {
     // Only an answer to a frame whose opId was honoured says more than a plain result (client.opId).
     const op = { ...(o.opId !== undefined ? { opId: o.opId } : {}), ...(o.seq !== undefined ? { seq: o.seq } : {}), ...(o.replayed ? { replayed: true } : {}) };
     // `detail` (the client wire only, feature `session.create.place`): what the refused value was and what there is instead.
-    this.send(o.ok ? { v: PROTOCOL_VERSION, type: 'result', id, ok: true, value: o.value, ...op } : { v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: o.code, message: o.message, ...(o.detail ? { detail: o.detail } : {}) }, ...op });
+    this.send(
+      o.ok
+        ? { v: PROTOCOL_VERSION, type: 'result', id, ok: true, value: o.value, ...op }
+        : {
+            v: PROTOCOL_VERSION,
+            type: 'result',
+            id,
+            ok: false,
+            error: {
+              code: o.code,
+              message: o.message,
+              ...(o.retryable !== undefined ? { retryable: o.retryable } : {}),
+              ...(o.detail ? { detail: o.detail } : {}),
+            },
+            ...op,
+          },
+    );
   }
 
   /** The frame, when its `opId` is one the server honours (input and interrupt commands, topic.switch, watch.add). */
@@ -413,6 +439,35 @@ export class FrameConn implements Peer {
 
   private async onFrame(raw: unknown): Promise<void> {
     const type = raw && typeof raw === 'object' ? (raw as { type?: unknown }).type : undefined;
+    const rawId = raw && typeof raw === 'object' && typeof (raw as { id?: unknown }).id === 'string' ? (raw as { id: string }).id : undefined;
+
+    // P0-3: Once locked into session-token mode via `session.hello`, intercept EVERY subsequent frame
+    // BEFORE `HOST_TYPES.has(type)` and `parseClientFrame`, routing solely through `Gateway.handleSessionRpc`.
+    if (this.sessionToken !== undefined) {
+      if (rawId === undefined) return;
+      if (typeof type !== 'string' || !type) {
+        return this.result(rawId, { ok: false, code: 'invalid_frame', message: 'frame must have a string type', retryable: false });
+      }
+      if ((raw as { v?: unknown }).v !== PROTOCOL_VERSION) {
+        return this.result(rawId, { ok: false, code: 'invalid_frame', message: 'invalid protocol version', retryable: false });
+      }
+      if (!this.host.handleSessionRpc) {
+        return this.result(rawId, { ok: false, code: 'unsupported', message: 'session RPC is not supported by this server', retryable: false });
+      }
+      const { v: _v, type: _t, id: _i, ...body } = raw as Record<string, unknown>;
+      try {
+        return this.result(rawId, await this.host.handleSessionRpc(this.sessionToken, type, body, { machineId: null, signal: this.signal }));
+      } catch (e) {
+        return this.result(rawId, { ok: false, code: 'internal', message: (e as Error).message, retryable: false });
+      }
+    }
+    if (this.sessionHelloFailed) {
+      if (rawId !== undefined) {
+        this.result(rawId, { ok: false, code: 'unauthorized', message: 'session.hello failed on this connection', retryable: false });
+      }
+      return;
+    }
+
     if (type === 'result') {
       // The answer to a request this side sent (an inbound push, a callout).
       const id = (raw as { id?: unknown }).id;
@@ -434,6 +489,51 @@ export class FrameConn implements Peer {
       return;
     }
     const f: ClientFrame = p.frame;
+    if (f.type === 'session.hello') {
+      if (this.auth || this.opts.backend !== undefined || this.subs.size > 0 || this.connecting || this.sessionAuthenticating) {
+        return this.result(f.id, {
+          ok: false,
+          code: 'forbidden',
+          message: 'session.hello is not allowed on an authenticated, backend, or subscribed connection',
+          retryable: false,
+        });
+      }
+      if (!this.host.handleSessionRpc) {
+        return this.result(f.id, { ok: false, code: 'unsupported', message: 'session.hello is not supported by this server', retryable: false });
+      }
+      const queued: unknown[] = [];
+      this.sessionAuthenticating = queued;
+      try {
+        const res = await this.host.handleSessionRpc(f.token, 'caller.whoami', {}, { machineId: null, signal: this.signal });
+        if (!res.ok) {
+          this.sessionHelloFailed = true;
+          this.result(f.id, res);
+          return;
+        }
+        // Irreversibly lock this connection into session-token mode before replaying queued frames.
+        this.sessionToken = f.token;
+        this.result(f.id, res);
+      } catch (e) {
+        this.sessionHelloFailed = true;
+        this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message, retryable: false });
+      } finally {
+        if (this.sessionAuthenticating === queued) this.sessionAuthenticating = undefined;
+        for (const pendingRaw of queued) this.receive(pendingRaw);
+      }
+      return;
+    }
+    if (f.type === 'caller.whoami') {
+      return this.result(f.id, {
+        ok: true,
+        value: {
+          session: null,
+          agent: null,
+          machine: LOCAL_MACHINE,
+          scope: 'owner',
+          isolated: false,
+        },
+      });
+    }
     if (f.type === 'sessions') return this.result(f.id, { ok: true, value: this.host.sessions(f.archived ?? 'exclude', f.includeChildren === true) });
     if (f.type === 'client.features') return this.result(f.id, { ok: true, value: { features: this.host.clientFeatures?.() ?? [] } });
     if (f.type === 'machines') {
@@ -947,6 +1047,7 @@ export class FrameConn implements Peer {
     if (this.closed) return;
     this.closed = true;
     delete this.auth;
+    this.sessionAuthenticating = undefined;
     this.ac.abort();
     for (const s of this.subs.values()) s.close();
     this.subs.clear();
