@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { InputRecord, Origin, ReplyRoute, ScheduleDraft, ScheduleWhen } from '@agents-io/protocol';
-import type { CommandResult, Lane } from './lane.js';
+import type { InputRecord, Origin, ReplyRoute, ScheduleDraft, ScheduleWhen, TimerPauseReason } from '@agents-io/protocol';
+import type { CommandHooks, CommandResult, Lane } from './lane.js';
 
 /*
  * Schedules (docs/design/schedules): at a set time the daemon puts one input into a
@@ -46,6 +46,10 @@ export interface Schedule extends Required<Pick<ScheduleDraft, 'when' | 'text'>>
   lastFiredAt?: number;
   /** Its latest firing failed for good (SC-1): when it was due, when it failed, why. Gone once a firing is delivered. */
   lastFailure?: ScheduleFailure;
+  /** Feature `timers.wake`: schedule is paused and will not fire until resumed. */
+  paused?: boolean;
+  pausedAt?: number;
+  pauseReason?: TimerPauseReason;
 }
 
 /** Why a firing did not go out (`Schedule.lastFailure`). */
@@ -58,7 +62,7 @@ export interface ScheduleFailure {
 export class ScheduleError extends Error {
   override name = 'ScheduleError';
   constructor(
-    readonly code: 'invalid' | 'forbidden' | 'not_found',
+    readonly code: 'invalid' | 'forbidden' | 'not_found' | 'expired',
     message: string,
   ) {
     super(message);
@@ -339,15 +343,94 @@ export class ScheduleRegistry {
     return n === null || (s.until !== undefined && n > s.until) ? null : n;
   }
 
-  /** The nearest `nextAt` of all but `except` (ids), or undefined. */
+  /** The nearest `nextAt` of all non-paused schedules except `except` (ids), or undefined. */
   nearest(except: readonly string[] = []): number | undefined {
     const not = except.length ? ` AND id NOT IN (${except.map(() => '?').join(', ')})` : '';
-    const r = this.db.prepare(`SELECT MIN(next_at) AS t FROM schedules WHERE next_at IS NOT NULL${not}`).get(...except) as { t: number | null };
-    return r.t === null ? undefined : Number(r.t);
+    const rows = this.db.prepare(`SELECT def, next_at FROM schedules WHERE next_at IS NOT NULL${not} ORDER BY next_at ASC`).all(...except) as { def: string; next_at: number }[];
+    for (const r of rows) {
+      const def = JSON.parse(String(r.def)) as { paused?: boolean };
+      if (!def.paused) return Number(r.next_at);
+    }
+    return undefined;
   }
 
   due(now: number): Schedule[] {
-    return (this.db.prepare('SELECT * FROM schedules WHERE next_at IS NOT NULL AND next_at <= ? ORDER BY next_at').all(now) as Record<string, unknown>[]).map((r) => this.row(r)!);
+    return (this.db.prepare('SELECT * FROM schedules WHERE next_at IS NOT NULL AND next_at <= ? ORDER BY next_at').all(now) as Record<string, unknown>[])
+      .map((r) => this.row(r)!)
+      .filter((s) => !s.paused);
+  }
+
+  /**
+   * Pause a schedule atomically inside one `SAVEPOINT`: records `paused`, `pausedAt`, and
+   * `pauseReason` in `def`, and deletes any pending `schedule_firing` row so a paused schedule
+   * cannot fire on restart or pending retry.
+   */
+  pause(id: string, reason: TimerPauseReason = 'owner'): Schedule {
+    this.db.exec('SAVEPOINT sc_pause');
+    try {
+      const s = this.get(id);
+      if (!s) throw new ScheduleError('not_found', `no schedule ${id}`);
+      this.db.prepare('DELETE FROM schedule_firing WHERE id = ?').run(id);
+      if (!s.paused) {
+        const now = this.now();
+        const updated: Schedule = { ...s, paused: true, pausedAt: now, pauseReason: reason };
+        this.db.prepare('UPDATE schedules SET def = ? WHERE id = ?').run(definition(updated), id);
+      }
+      const out = this.get(id)!;
+      this.db.exec('RELEASE sc_pause');
+      return out;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK TO sc_pause');
+        this.db.exec('RELEASE sc_pause');
+      } catch {}
+      throw e;
+    }
+  }
+
+  /**
+   * Resume a paused schedule: computes the next upcoming time after `now`. If none exists (a
+   * one-shot `{ at }` whose time already passed while paused, or a recurring schedule past `until`),
+   * throws `ScheduleError('expired')` and leaves the row paused.
+   */
+  resume(id: string): Schedule {
+    this.db.exec('SAVEPOINT sc_resume');
+    try {
+      const s = this.get(id);
+      if (!s) throw new ScheduleError('not_found', `no schedule ${id}`);
+      if (!s.paused) {
+        this.db.exec('RELEASE sc_resume');
+        return s;
+      }
+      const now = this.now();
+      const next = this.upcoming(s, now);
+      if (next === null) {
+        throw new ScheduleError('expired', `schedule ${id} has no upcoming firing time after ${new Date(now).toISOString()} and cannot be resumed; remove or replace it`);
+      }
+      const { paused: _p, pausedAt: _pa, pauseReason: _pr, ...rest } = s;
+      const updated: Schedule = { ...rest, nextAt: next };
+      this.db.prepare('UPDATE schedules SET def = ?, next_at = ? WHERE id = ?').run(definition(updated), next, id);
+      const out = this.get(id)!;
+      this.db.exec('RELEASE sc_resume');
+      return out;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK TO sc_resume');
+        this.db.exec('RELEASE sc_resume');
+      } catch {}
+      throw e;
+    }
+  }
+
+  /** Pause all active agent-created self-turn schedules targeting `sessionKey`. */
+  pauseAgentTurnSchedulesForSession(sessionKey: string, reason: TimerPauseReason = 'self_wake_limit'): Schedule[] {
+    const creator = `session:${sessionKey}`;
+    const targets = this.list().filter((s) => !s.paused && s.action === 'turn' && s.createdBy === creator && s.target?.sessionKey === sessionKey);
+    const paused: Schedule[] = [];
+    for (const s of targets) {
+      paused.push(this.pause(s.id, reason));
+    }
+    return paused;
   }
 
   /** Marks a firing begun (before it is delivered): a crash leaves it here to be redone. */
@@ -357,6 +440,11 @@ export class ScheduleRegistry {
 
   pending(): { id: string; scheduledAt: number }[] {
     return (this.db.prepare('SELECT id, scheduled_at FROM schedule_firing ORDER BY scheduled_at').all() as { id: string; scheduled_at: number }[]).map((r) => ({ id: r.id, scheduledAt: Number(r.scheduled_at) }));
+  }
+
+  /** Remove a single pending firing marker (e.g. when a pre-delivery guard skips without pausing). */
+  clearPendingFiring(id: string, scheduledAt: number): void {
+    this.db.prepare('DELETE FROM schedule_firing WHERE id = ? AND scheduled_at = ?').run(id, scheduledAt);
   }
 
   /** The firing is delivered: its marker goes and the schedule moves to its next time (or is removed); an earlier failure is forgotten. */
@@ -440,6 +528,21 @@ export interface ScheduleDispatcherOptions {
   onFailed?: (s: Schedule, scheduledAt: number, err: unknown, kept: boolean) => void;
   /** Called after a firing succeeds (for forwarding timer events to schedule watches). */
   onFired?: (s: Schedule, input: InputRecord, scheduledAt: number) => void;
+  /**
+   * Optional pre-delivery hook for `action: 'turn'` schedules (e.g. consecutive self-wake streak
+   * accounting). Return `{ action: 'skip' }` to abort delivery (e.g. paused by limit), or
+   * `{ action: 'allow', footer?, decided? }` to append a footer line and/or run `CommandHooks.decided`
+   * atomically with `input.admitted`.
+   */
+  beforeTurnFire?: (
+    s: Schedule,
+    scheduledAt: number,
+  ) =>
+    | { action: 'allow'; footer?: string; decided?: CommandHooks['decided'] }
+    | { action: 'skip' }
+    | Promise<{ action: 'allow'; footer?: string; decided?: CommandHooks['decided'] } | { action: 'skip' }>;
+  /** Called if `decided` throws a `self_wake_limit` error inside `Hub.batch`, so the host can trip the circuit breaker cleanly. */
+  onTurnSelfWakeLimit?: (s: Schedule, err: unknown) => void;
   /** The wait before a failed firing is tried again: `minMs` (default 10 s), doubled each time, at most `maxMs` (default 15 min). */
   retry?: { minMs?: number; maxMs?: number };
 }
@@ -484,11 +587,14 @@ export class ScheduleDispatcher {
     this.running = (async () => {
       for (const p of this.registry.pending()) {
         if (this.stopped) return;
+        const cur = this.registry.get(p.id);
+        if (cur?.paused) continue;
         await this.fireOnce(p.id, p.scheduledAt, false);
       }
       const now = this.now();
       for (const s of this.registry.due(now - LATE_MS)) {
         if (this.stopped) return;
+        if (s.paused) continue;
         // A cut-off firing of it that failed again above waits for its retry, or was kept: that one was its firing.
         if (this.retries.has(s.id) || this.isKept(s)) continue;
         if (s.missed === 'skip') this.registry.skip(s.id, now);
@@ -519,23 +625,54 @@ export class ScheduleDispatcher {
     if (!this.running) this.arm();
   }
 
+  /** Pause a schedule, clearing any pending retries/kept state and re-arming the timer. */
+  pause(id: string, reason: TimerPauseReason = 'owner'): Schedule {
+    const s = this.registry.pause(id, reason);
+    this.retries.delete(id);
+    this.kept.delete(id);
+    this.changed();
+    return s;
+  }
+
+  /** Resume a paused schedule and re-arm the timer (throws `ScheduleError('expired')` if no upcoming firing). */
+  resume(id: string): Schedule {
+    const s = this.registry.resume(id);
+    this.retries.delete(id);
+    this.kept.delete(id);
+    this.changed();
+    return s;
+  }
+
+  /** Pause all active agent-created self-turn schedules targeting `sessionKey`, clearing retries/kept state. */
+  pauseAgentTurnSchedulesForSession(sessionKey: string, reason: TimerPauseReason = 'self_wake_limit'): Schedule[] {
+    const paused = this.registry.pauseAgentTurnSchedulesForSession(sessionKey, reason);
+    for (const s of paused) {
+      this.retries.delete(s.id);
+      this.kept.delete(s.id);
+    }
+    if (paused.length > 0) this.changed();
+    return paused;
+  }
+
   /** Fires everything due now, and the failed firings whose wait is over (the timer's job; tests call it with a moved clock). */
   tick(): Promise<void> {
     if (this.running) return this.running;
     this.running = (async () => {
       const now = this.now();
       if (this.retries.size) {
-        // A retry whose marker went (its schedule was removed) is not tried again.
+        // A retry whose marker went (its schedule was removed or paused) is not tried again.
         const marked = new Set(this.registry.pending().map((p) => `${p.id}\u0000${p.scheduledAt}`));
         for (const [id, r] of [...this.retries]) {
           if (this.stopped) return;
-          if (!marked.has(`${id}\u0000${r.scheduledAt}`)) this.retries.delete(id);
+          const cur = this.registry.get(id);
+          if (!marked.has(`${id}\u0000${r.scheduledAt}`) || cur?.paused) this.retries.delete(id);
           else if (r.at <= now) await this.fireOnce(id, r.scheduledAt, r.missed);
         }
       }
       for (const s of this.registry.due(now)) {
         // Stopped meanwhile: what is left fires at the next start.
         if (this.stopped) return;
+        if (s.paused) continue;
         if (!this.retries.has(s.id) && !this.isKept(s)) await this.fireOnce(s.id, s.nextAt!, now - s.nextAt! > LATE_MS);
       }
     })()
@@ -595,9 +732,14 @@ export class ScheduleDispatcher {
         this.retries.delete(id);
         return;
       }
+      if (s.paused) {
+        this.retries.delete(id);
+        return;
+      }
       this.registry.begin(id, scheduledAt);
+      let delivered = false;
       try {
-        await this.deliver(s, scheduledAt, missed);
+        delivered = await this.deliver(s, scheduledAt, missed);
       } catch (e) {
         if (!isFinalFiring(e)) throw e;
         const kept = this.registry.fail(id, scheduledAt, this.now(), (e as Error)?.message ?? String(e), keepsSchedule(e));
@@ -610,6 +752,11 @@ export class ScheduleDispatcher {
         }
         return;
       }
+      if (!delivered || this.registry.get(id)?.paused) {
+        this.registry.clearPendingFiring(id, scheduledAt);
+        this.retries.delete(id);
+        return;
+      }
       this.registry.end(id, scheduledAt, this.now());
       this.retries.delete(id);
     } catch (e) {
@@ -620,10 +767,10 @@ export class ScheduleDispatcher {
     }
   }
 
-  private async deliver(s: Schedule, scheduledAt: number, missed: boolean): Promise<void> {
+  private async deliver(s: Schedule, scheduledAt: number, missed: boolean): Promise<boolean> {
     const inputId = `schedule:${s.id}:${scheduledAt}`;
     const origin: Origin = { kind: 'system', principal: null, evidence: 'none', via: `schedule:${s.id}`, adapter: 'schedule' };
-    const text = `[schedule ${s.id}] ${s.text}${s.note ? `\nnote: ${s.note}` : ''}`;
+    let text = `[schedule ${s.id}] ${s.text}${s.note ? `\nnote: ${s.note}` : ''}`;
     const channelContext = {
       schedule: s.id,
       scheduledAt: new Date(scheduledAt).toISOString(),
@@ -633,26 +780,45 @@ export class ScheduleDispatcher {
       ...Object.fromEntries(Object.entries(s.meta ?? {}).map(([k, v]) => [`schedule.${k}`, v])),
     };
     const replyRoute = s.route ?? (s.target ? ((await this.o.replyRoute?.(s.target.sessionKey)) ?? null) : null);
-    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
     if (s.action === 'message') {
+      const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
       if (!this.o.send) throw new FinalFiringError('this host cannot send scheduled messages');
       await this.o.send(s, inputId);
       this.o.onFired?.(s, input, scheduledAt);
-      return;
+      return true;
     }
     if (s.action === 'host') {
+      const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
       if (!this.o.toHost) throw new FinalFiringError('no host takes scheduled items');
       await this.o.toHost(s, input);
       this.o.onFired?.(s, input, scheduledAt);
-      return;
+      return true;
     }
+    let decided: CommandHooks['decided'] | undefined;
+    if (this.o.beforeTurnFire) {
+      const decision = await this.o.beforeTurnFire(s, scheduledAt);
+      if (decision.action === 'skip') return false;
+      if (decision.footer) text += `\n${decision.footer}`;
+      decided = decision.decided;
+    }
+    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
     const key = s.target!.sessionKey;
     const lane = await this.o.lanes(key);
     await lane.notice(`schedule ${s.id}: ${missed ? 'missed firing, ' : ''}due ${new Date(scheduledAt).toISOString()}`, 'primary');
-    const r: CommandResult = await lane.command({ type: 'input', sessionKey: key, input, mode: 'queue' });
+    let r: CommandResult;
+    try {
+      r = await lane.command({ type: 'input', sessionKey: key, input, mode: 'queue' }, decided ? { decided } : undefined);
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'self_wake_limit') {
+        this.o.onTurnSelfWakeLimit?.(s, err);
+        return false;
+      }
+      throw err;
+    }
     // A redo the session already has (the earlier process admitted it, then died) answers
     // disposition "duplicate": it was delivered once, which is all that is wanted (SC-1).
     if (!r.ok) throw new Error(`schedule ${s.id} not queued: ${r.reason}`);
     this.o.onFired?.(s, input, scheduledAt);
+    return true;
   }
 }

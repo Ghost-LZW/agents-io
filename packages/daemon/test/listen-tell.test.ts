@@ -283,24 +283,53 @@ describe('Wake, listen, timers, tell, ask, and pane consent (RF-16, RF-17, WN-9)
     expect(wait?.state).toBe('stopped');
   });
 
-  it('persists durable follow-up timers across daemon restart #RF-16', async () => {
+  it('persists durable follow-up timers across daemon restart: hosted target auto-wakes without a listener, while unconsented observed target keeps item pullable via listenNext #RF-16 #RF-17 #WN-3', async () => {
     const dir = tmpDir();
     let clock = 500_000;
-    const w1 = await startWorld({ dir, reachListen: { now: () => clock } });
+    const targetInfo = (target: string) =>
+      target === 'observe:later'
+        ? { observed: true, pane: { mux: 'herdr', server: 'default', id: 'p-later' }, machine: 'local', harnessKind: 'claude-code' }
+        : { observed: false, harnessKind: 'claude-code' };
+    const w1 = await startWorld({ dir, reachListen: { now: () => clock, targetInfo } });
     const c1 = await w1.connect();
     await c1.input('s:later', 'init');
-    const timer = await c1.listenTimerAdd({ target: 's:later', delayMs: 60_000, note: 'follow up on deploy' });
-    expect(timer).toMatchObject({ target: 's:later', state: 'armed', fireAt: 560_000 });
+    // Seed session log so `observe:later` is a known unconsented observed target.
+    w1.gw.hub.append('observe:later', {
+      ts: clock,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      body: { t: 'notice', code: 'other', message: 'adopted pane' },
+    });
+    const hostedTimer = await c1.listenTimerAdd({ target: 's:later', delayMs: 60_000, note: 'follow up on deploy' });
+    const obsTimer = await c1.listenTimerAdd({ target: 'observe:later', delayMs: 60_000, note: 'observed follow up' });
+    expect(hostedTimer).toMatchObject({ target: 's:later', state: 'armed', fireAt: 560_000 });
+    expect(obsTimer).toMatchObject({ target: 'observe:later', state: 'armed', fireAt: 560_000 });
     c1.close();
     await w1.gw.stop();
 
-    // Restart daemon after fireAt -> timer fires automatically and queues item for `s:later`.
+    // Restart daemon after fireAt:
+    // (a) Hosted `s:later` auto-wakes directly without any active listener!
+    // (b) Unconsented observed `observe:later` keeps timer item pending for pull via `listenNext`!
     clock = 600_000;
-    const w2 = await startWorld({ dir, reachListen: { now: () => clock } });
+    const w2 = await startWorld({ dir, reachListen: { now: () => clock, targetInfo } });
+    await w2.gw.listen.idle();
+    const wakeEv = w2.gw.hub.log.read('s:later', 0).find((e) => e.body.t === 'input.admitted' && e.body.inputId === `wake:timer:${hostedTimer.id}`);
+    expect(wakeEv?.body).toMatchObject({
+      t: 'input.admitted',
+      inputId: `wake:timer:${hostedTimer.id}`,
+      input: {
+        source: { kind: 'timer' },
+        content: [{ type: 'text', text: expect.stringContaining(`[timer ${hostedTimer.id}] follow up on deploy`) }],
+      },
+    });
+    expect(w2.gw.listen.manager.getTimer(hostedTimer.id)).toMatchObject({ state: 'fired', deliveredAt: expect.any(Number) });
+
     const c2 = await w2.connect();
-    const pulled = await c2.listenNext({ target: 's:later', once: true });
+    const pulled = await c2.listenNext({ target: 'observe:later', once: true });
     expect(pulled.items).toHaveLength(1);
-    expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: timer.id, summary: 'follow up on deploy' });
+    expect(pulled.items[0]).toMatchObject({ kind: 'timer', timerId: obsTimer.id, summary: 'observed follow up' });
   });
 
   it('enforces echo-proved consent bound to pane identity, does not burn linePerHour on deferral, retries on idle, logs observe.typed, writes wait-free owner feed row, and revokes immediately #RF-17 #WN-9', async () => {

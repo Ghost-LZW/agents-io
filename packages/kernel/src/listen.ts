@@ -10,9 +10,12 @@ import {
   type ListenListRequest,
   type ListenNextRequest,
   type ListenStopRequest,
+  type ListenTimer,
   type ListenTimerAddRequest,
   type ListenTimerCancelRequest,
   type ListenTimerListRequest,
+  type ListenTimerPauseRequest,
+  type ListenTimerResumeRequest,
   type Listener,
   type ObservePane,
   type Origin,
@@ -30,6 +33,7 @@ import {
   type Hub,
   type ListenLimits,
   type PushDeliveryOutcome,
+  type TimerDeliveryOutcome,
   type WaitDelivery,
 } from '@agents-io/session';
 import type { DatabaseSync } from 'node:sqlite';
@@ -47,9 +51,15 @@ export interface TargetInfo {
   pane?: ObservePane;
   machine?: string;
   harnessKind?: string;
+  /** True when the target session has permanently ended (`endedAt !== undefined`). */
+  ended?: boolean;
   /** Whether the target's harness supports exit-and-relaunch wake (`false` refuses `via: "exit"` with `not_yet`). */
   supportsExit?: boolean;
 }
+
+export type TimerResumeCheck =
+  | { resumable: true }
+  | { resumable: false; reason: 'session_ended' | 'session_archived' | 'machine_revoked' | 'agent_unavailable' | 'shared_session' | 'not_found' };
 
 export interface KernelListenDeps {
   db?: DatabaseSync;
@@ -58,19 +68,42 @@ export interface KernelListenDeps {
   knownTarget(target: string): boolean;
   isSharedSession(target: string): boolean;
   targetInfo(target: string): TargetInfo | undefined;
+  /** Whether `target` is a hosted session eligible for direct self-wake timer delivery (false for hand-opened observed terminals). */
+  isHostedTarget?(target: string): boolean;
+  /** Classify whether a hosted target can be resumed for a due follow-up timer (aligned with `adoptRunningTurns`). */
+  canResumeForTimer?(target: string): TimerResumeCheck;
+  /** Whether `machine` (undefined or `'local'` is always live) currently has a live executor connection. */
+  isMachineLive?(machine: string | undefined): boolean;
   /**
    * Deliver a batch of items as ONE queued `system` input to a hosted session (WN-3).
    * Call `markDelivered` inside `CommandHooks.decided` (`Hub.batch`) so `input.admitted` and
    * `listen_items.state = 'delivered'` commit atomically on the shared SQLite DB.
    */
   deliverSystemInput(target: string, text: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
+  /**
+   * Deliver ONE direct follow-up timer wake as a queued `system` input (`wake:timer:<timerId>`)
+   * with atomic `CommandHooks.decided` (`markDelivered` + streak increment).
+   */
+  deliverTimerInput?(
+    target: string,
+    text: string,
+    item: ListenItem,
+    timer: ListenTimer,
+    channelContext: Record<string, string | number | boolean>,
+    markDelivered?: () => void,
+  ): Promise<TimerDeliveryOutcome>;
   /** Type ONE framed line (≤ 200 chars) into an echo-consented observed pane via the checked OV-4 path. */
-  deliverPaneLine(target: string, line: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  deliverPaneLine(target: string, line: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
   /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
   deliverExit?(target: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
   /** Read-only check whether `code` was echoed on `target`'s terminal pane screen (`pane.screen.check`). */
   checkPaneEcho(target: string, code: string): Promise<boolean>;
   mayOperate?(target: string, origin: Origin): Promise<boolean>;
+  /**
+   * Called when `maxConsecutiveSelfWakes` trips for `target` so the gateway can also pause
+   * agent self-turn schedules for `target` and return how many extra schedules were paused.
+   */
+  onSelfWakeLimit?(target: string, count: number, pausedTimers: number, trippedAt: number): number;
   /** Feature `dispatches` (EX-9): called when a new `session.ask` request is enqueued. */
   onAskDispatched?(info: {
     requestId: string;
@@ -110,7 +143,11 @@ export class KernelListen {
       ...(d.db ? { db: d.db } : {}),
       ...(d.now ? { now: d.now } : {}),
       ...(d.limits ? { limits: d.limits } : {}),
+      ...(d.isHostedTarget ? { isHostedTarget: (target) => d.isHostedTarget!(target) } : {}),
       onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),
+      ...(d.deliverTimerInput ? { onDeliverTimer: (item, timer, markDelivered) => this.handleDeliverTimer(item, timer, markDelivered) } : {}),
+      onTimerFired: (item, timer) => this.handleTimerFired(item, timer),
+      onSelfWakeLimit: (target, count, pausedCount, trippedAt) => this.handleSelfWakeLimit(target, count, pausedCount, trippedAt),
       onListenerEnded: (listener) => this.handleListenerEnded(listener),
       onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),
     });
@@ -137,6 +174,38 @@ export class KernelListen {
   /** Mark listeners on `target` dead (e.g. session ended/closed) and stop their backing waits. */
   markTargetDead(target: string): Listener[] {
     return this.manager.markTargetDead(target);
+  }
+
+  /** Reset consecutive self-wake streak for `target` (e.g. human input, external event, or owner resume). */
+  resetStreak(target: string): void {
+    this.manager.resetStreak(target);
+  }
+
+  /** Write one wait-free owner feed notice (`WN-9`) for a timer that could not be delivered. */
+  emitUndeliverableNotice(timer: ListenTimer, reason: string): void {
+    this.d.waits.addOwnerNotice(
+      `timer_undeliverable:${timer.id}`,
+      {
+        code: 'timer.undeliverable',
+        text: `Follow-up timer ${timer.id} for ${timer.target} could not be delivered (${reason}): "${timer.note}"`,
+        target: timer.target,
+      },
+      timer.target,
+    );
+  }
+
+  /** Write one wait-free owner feed notice (`WN-9`) when a session hits `maxConsecutiveSelfWakes`. */
+  emitSelfWakeLimitNotice(target: string, count: number, pausedCount: number, trippedAt: number): void {
+    const max = this.manager.limits.maxConsecutiveSelfWakes;
+    this.d.waits.addOwnerNotice(
+      `self_wake_limit:${target}:${trippedAt}`,
+      {
+        code: 'timer.self_wake_limit',
+        text: `Session ${target} reached ${count}/${max} consecutive self-wakes without human or external-channel input; paused ${pausedCount} self-wake item(s). Use \`aio timers resume <id>\` or \`aio timers cancel <id>\`.`,
+        target,
+      },
+      target,
+    );
   }
 
   // ---- Tell & Ask ---------------------------------------------------------
@@ -542,15 +611,20 @@ export class KernelListen {
     if (!target) return fail('bad_request', 'target is required');
     const authErr = await this.checkAccess(origin, target);
     if (authErr) return authErr;
+    // RF-16: refuse arming follow-up timers targeting shared conversations.
+    if (this.d.isSharedSession(target)) {
+      return fail('shared_session', `${target} is a shared conversation; follow-up timers are refused (RF-16)`);
+    }
     const r = this.manager.addTimer({
       target,
       ...(f.delayMs !== undefined ? { delayMs: f.delayMs } : {}),
       ...(f.fireAt !== undefined ? { fireAt: f.fireAt } : {}),
       note: f.note,
       madeBy: madeBy(origin),
+      bypassMinDelay: agentSessionOf(origin) === undefined,
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     });
-    return r.ok ? ok(r.timer) : fail(r.code, r.message);
+    return r.ok ? ok(r.timer) : fail(r.code, r.message, r.detail);
   }
 
   listTimers(origin: Origin, f: ListenTimerListRequest): Outcome {
@@ -592,7 +666,136 @@ export class KernelListen {
     return ok(this.manager.cancelTimer(f.timerId));
   }
 
+  async pauseTimer(origin: Origin, f: ListenTimerPauseRequest): Promise<Outcome> {
+    const cur = this.manager.getTimer(f.timerId);
+    if (!cur) return fail('not_found', `no timer ${f.timerId}`);
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (cur.target !== self || cur.madeBy !== madeBy(origin)) {
+        return fail('forbidden', `session ${self} may not pause timer ${f.timerId}`);
+      }
+    } else if (!isHost(origin) && !isOwner(origin) && cur.madeBy !== madeBy(origin)) {
+      const authErr = await this.checkAccess(origin, cur.target);
+      if (authErr) return authErr;
+    }
+    if (cur.state !== 'armed' && cur.state !== 'paused') {
+      return fail('bad_request', `timer ${f.timerId} is ${cur.state} and cannot be paused`);
+    }
+    return ok(this.manager.pauseTimer(f.timerId, 'owner'));
+  }
+
+  async resumeTimer(origin: Origin, f: ListenTimerResumeRequest): Promise<Outcome> {
+    const cur = this.manager.getTimer(f.timerId);
+    if (!cur) return fail('not_found', `no timer ${f.timerId}`);
+    const ownerOrHost = isHost(origin) || isOwner(origin);
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if (cur.target !== self || cur.madeBy !== madeBy(origin)) {
+        return fail('forbidden', `session ${self} may not resume timer ${f.timerId}`);
+      }
+      if (cur.pauseReason === 'self_wake_limit') {
+        return fail('forbidden', `timer ${f.timerId} was paused by the self-wake limit; only the owner or host may resume it`);
+      }
+      const max = this.manager.limits.maxConsecutiveSelfWakes;
+      if (cur.madeBy === `session:${cur.target}` && max > 0 && this.manager.getStreak(cur.target).count >= max) {
+        const streak = this.manager.getStreak(cur.target);
+        return fail(
+          'self_wake_limit',
+          `${cur.target} reached ${streak.count}/${max} consecutive self-wakes without human or external-channel input; only the owner or host may resume timers now`,
+        );
+      }
+    } else {
+      if (!ownerOrHost && cur.pauseReason === 'self_wake_limit') {
+        return fail('forbidden', `timer ${f.timerId} was paused by the self-wake limit; only the owner or host may resume it`);
+      }
+      if (!ownerOrHost && cur.madeBy !== madeBy(origin)) {
+        const authErr = await this.checkAccess(origin, cur.target);
+        if (authErr) return authErr;
+      }
+    }
+    if (cur.state !== 'paused') {
+      return fail('bad_request', `timer ${f.timerId} is ${cur.state} and cannot be resumed`);
+    }
+    return ok(this.manager.resumeTimer(f.timerId, { resetStreak: ownerOrHost }));
+  }
+
   // ---- Internal delivery & wait integration -------------------------------
+
+  private handleTimerFired(item: ListenItem, timer: ListenTimer): void {
+    // Decision 27 + Decision 40: for observed hand-opened targets, keep owner feed quiet while alive;
+    // settle `'dropped'` and emit ONE WN-9 `timer.undeliverable` notice only if permanently ended.
+    if (this.d.isHostedTarget && this.d.isHostedTarget(timer.target)) return;
+    const info = this.d.targetInfo(timer.target);
+    if (info?.ended) {
+      this.manager.settleTimerDropped(item.id, timer.id, 'session_ended');
+      this.emitUndeliverableNotice(timer, 'session_ended');
+    }
+  }
+
+  private handleSelfWakeLimit(target: string, count: number, pausedTimers: number, trippedAt: number): void {
+    const extraPaused = this.d.onSelfWakeLimit?.(target, count, pausedTimers, trippedAt) ?? 0;
+    this.emitSelfWakeLimitNotice(target, count, pausedTimers + extraPaused, trippedAt);
+  }
+
+  private async handleDeliverTimer(
+    item: ListenItem,
+    timer: ListenTimer,
+    markDelivered: () => number,
+  ): Promise<TimerDeliveryOutcome> {
+    const target = timer.target;
+    const info = this.d.targetInfo(target);
+    // Defense-in-depth: NEVER push directly into an observed hand-opened terminal; return `'deferred'`
+    // (never `'dropped'`) so the item stays pullable via `listen.next` or echo-consented pane delivery.
+    if (info?.observed === true) return 'deferred';
+    if (!info && !this.d.knownTarget(target)) {
+      this.emitUndeliverableNotice(timer, 'not_found');
+      return { settled: 'dropped', reason: 'not_found' };
+    }
+    // Re-check shared_session at delivery time (RF-16).
+    if (this.d.isSharedSession(target)) {
+      this.emitUndeliverableNotice(timer, 'shared_session');
+      return { settled: 'dropped', reason: 'shared_session' };
+    }
+    if (this.d.canResumeForTimer) {
+      const check = this.d.canResumeForTimer(target);
+      if (!check.resumable) {
+        this.emitUndeliverableNotice(timer, check.reason);
+        return { settled: 'dropped', reason: check.reason };
+      }
+    }
+
+    const isSelf = timer.madeBy === `session:${target}`;
+    const max = this.manager.limits.maxConsecutiveSelfWakes;
+    const streak = isSelf ? this.manager.getStreak(target) : undefined;
+    if (isSelf && max > 0 && streak!.count >= max) {
+      return { paused: 'self_wake_limit' };
+    }
+    const nextCount = isSelf ? streak!.count + 1 : undefined;
+
+    let text = `[timer ${timer.id}] ${timer.note}`;
+    if (!isSelf && timer.madeBy) {
+      text += `\nset by: ${timer.madeBy}`;
+    }
+    if (isSelf && max > 0 && nextCount === max) {
+      text += `\n[self-wake ${nextCount}/${max}: further self-wakes are blocked until a person or outside event arrives]`;
+    }
+
+    const channelContext: Record<string, string | number | boolean> = {
+      channel: 'timer',
+      timerId: timer.id,
+      firedAt: timer.firedAt ?? (this.d.now?.() ?? Date.now()),
+      madeBy: timer.madeBy,
+      ...(isSelf && max > 0 && nextCount !== undefined ? { selfWakeCount: nextCount, selfWakeMax: max } : {}),
+    };
+
+    const outcome = await this.d.deliverTimerInput!(target, text, item, timer, channelContext, () => {
+      markDelivered();
+    });
+    if (typeof outcome === 'object' && 'settled' in outcome) {
+      this.emitUndeliverableNotice(timer, outcome.reason);
+    }
+    return outcome;
+  }
 
   private async handlePushDeliver(
     listener: Listener,
@@ -609,12 +812,27 @@ export class KernelListen {
     if (via === 'line' || (via === 'input' && info?.observed)) {
       // OV-4 + Decision 27 + RF-17: NEVER type into an observed pane without active echo-proved consent matching the current pane.
       if (!this.manager.isConsented(target, info?.pane)) return 'deferred';
+      if (this.d.isMachineLive && !this.d.isMachineLive(info?.machine)) return 'deferred';
       if (!this.manager.hasLineQuota(target, info?.pane)) return 'deferred';
       const line = formatListenLine(items);
-      const outcome = await this.d.deliverPaneLine(target, line, items);
+      const ids = items.map((i) => i.id);
+      const outcome = await this.d.deliverPaneLine(target, line, items, () => {
+        if (markDelivered) markDelivered(ids);
+        else this.manager.markDelivered(ids);
+      });
       if (outcome === 'delivered') {
         this.manager.bumpLineQuota(target, info?.pane);
-        this.recordObserveTyped(target, line.length, info?.pane, items.map((i) => i.id));
+        this.recordObserveTyped(target, line.length, info?.pane, ids);
+      } else if (outcome === 'dead') {
+        for (const item of items) {
+          if (item.kind === 'timer' && item.timerId) {
+            const timer = this.manager.getTimer(item.timerId);
+            if (timer) {
+              this.manager.settleTimerDropped(item.id, timer.id, 'session_ended');
+              this.emitUndeliverableNotice(timer, 'session_ended');
+            }
+          }
+        }
       }
       return outcome;
     }

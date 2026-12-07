@@ -599,6 +599,12 @@ const KernelFile = Type.Object(
           watchLimit: Type.Optional(Type.Integer({ minimum: 0 })),
           /** The shortest period of an agent's schedule, in minutes, default 5. */
           scheduleMinMinutes: Type.Optional(Type.Number({ minimum: 1 })),
+          /** Maximum simultaneous active (armed + paused) follow-up timers per target session, default 16. */
+          timerLimit: Type.Optional(Type.Integer({ minimum: 0 })),
+          /** Minimum delay in seconds for agent-set follow-up timers and one-shot `{ at }` schedules, default 60. */
+          timerMinSeconds: Type.Optional(Type.Number({ minimum: 0 })),
+          /** Maximum consecutive self-wakes (self-set timers or agent self-turn schedules) without human or external-channel input, default 5. */
+          maxConsecutiveSelfWakes: Type.Optional(Type.Integer({ minimum: 1 })),
           /**
            * Sources an agent may watch without asking (defaultPolicy `watchAllowlist`):
            * each entry matches when every field it sets equals the watch source's.
@@ -940,6 +946,12 @@ export interface Config {
     scheduleLimit: number;
     /** The shortest period of an agent's schedule, in minutes. */
     scheduleMinMinutes: number;
+    /** Maximum simultaneous active (armed + paused) follow-up timers per target session. */
+    timerLimit: number;
+    /** Minimum delay in seconds for agent-set follow-up timers and one-shot `{ at }` schedules. */
+    timerMinSeconds: number;
+    /** Maximum consecutive self-wakes without human or external-channel input. */
+    maxConsecutiveSelfWakes: number;
     /** `policy.answerOnBehalf` (default false): `resolve { onBehalfOf }` is allowed. */
     answerOnBehalf: boolean;
     /** `policy.loopGuard` (defaults in `LOOP_GUARD_DEFAULTS`). */
@@ -1512,6 +1524,9 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       ...(c.policy?.watchLimit !== undefined ? { watchLimit: c.policy.watchLimit } : DEFAULT_WATCH_LIMIT !== undefined ? { watchLimit: DEFAULT_WATCH_LIMIT } : {}),
       scheduleLimit: c.policy?.scheduleLimit ?? 20,
       scheduleMinMinutes: c.policy?.scheduleMinMinutes ?? 5,
+      timerLimit: c.policy?.timerLimit ?? 16,
+      timerMinSeconds: c.policy?.timerMinSeconds ?? 60,
+      maxConsecutiveSelfWakes: c.policy?.maxConsecutiveSelfWakes ?? 5,
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
       loopGuard: c.policy?.loopGuard ?? {},
       agentContacts: (c.policy?.agentContacts ?? []) as AgentContactRule[],

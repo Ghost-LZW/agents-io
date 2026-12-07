@@ -129,7 +129,7 @@ describe('schedule tools', () => {
       }
       t.emit({ t: 'text.snapshot', text: 'ok', final: true }, { audience: 'answer' });
     };
-    const w = await daemon({ raw: { agents: { chat: { harness: 'claude-code', tools: true } }, policy: { owners: ['fake:alice'], scheduleMinMinutes: 5 } }, script });
+    const w = await daemon({ raw: { agents: { chat: { harness: 'claude-code', tools: true } }, policy: { owners: ['fake:alice'], scheduleMinMinutes: 5, timerMinSeconds: 0 } }, script });
     holder.w = w;
     await w.chat.inject({ sender: { channelUserId: 'alice', evidence: 'platform_signed' }, text: 'remind me in a moment' });
     await until(() => results.length === 5, 5000);
