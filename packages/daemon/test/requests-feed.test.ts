@@ -286,8 +286,131 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     expect(res.err).toContain('no requests.list');
   });
 
-  it('feature feed.turns writes wait-free owner feed notices for failed and long-running live turns without duplicating waits or spamming quick turns #WN-9', async () => {
-    // 1. Short threshold (80 ms): quick turn (<80ms) is silent; long turn (>=80ms) and failed turn write wait-free owner notices with lastText.
+  it('feature feed.turns is quiet for completed turns by default, notifies failures immediately, supports aio wait --detach watches and KernelContext.waits, and keeps waits.turnNoticeAfterMs as opt-in #WN-9 #ID-10', async () => {
+    // 1. Default config (`waits.turnNoticeAfterMs` unset -> 0): completed turns are SILENT,
+    //    failed turns notify immediately (redacted, safe summary), and watched sessions notify via durable Waits.
+    let modCtx!: KernelContext;
+    const watchMod: ModuleManifest = {
+      id: 'watch-probe',
+      kind: 'feature',
+      config: {
+        section: 'watchProbe',
+        defaultEnabled: true,
+        schema: { ownerBy: Type.Optional(Type.Array(OwnerByRule)) },
+        resolve: (raw) => raw,
+      },
+      setup: (k) => {
+        modCtx = k;
+        return {};
+      },
+    };
+    const registry = new ModuleRegistry([...builtinModules.modules, { manifest: watchMod, origin: 'module' as const }]);
+    const wDef = await startDaemon({
+      moduleRegistry: registry,
+      raw: { policy: { owners: [] }, watchProbe: { ownerBy: [{ tenant: 'default' }] } },
+      script: async (t) => {
+        const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+        if (text.includes('fail')) {
+          t.emit({ t: 'text.snapshot', text: 'Partial log before crash. token=sk-live-secret-1234567890abcdef', final: true }, { audience: 'answer' });
+          throw new Error('simulated build error with Bearer super-secret-token-value');
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        t.emit({ t: 'text.snapshot', text: `Done: ${text}`, final: true }, { audience: 'answer' });
+      },
+    });
+    const cDef = await wDef.client();
+    expect(await cDef.features()).toContain('feed.turns');
+    expect(modCtx.waits?.turnNoticeAfterMs).toBe(0);
+
+    // Unwatched completed turn: ZERO owner feed notice by default.
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'silent work' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).some((e) => e.body.t === 'turn.completed'));
+    expect((await cDef.noticesRead({ all: true })).notices.filter((n) => n.child === 's:unwatched')).toEqual([]);
+
+    // Failed turn: STILL writes `code: "turn.failed"` immediately (safe summary + redacted preview) even at default turnNoticeAfterMs=0!
+    await cDef.command({ type: 'input', sessionKey: 's:fail-def', input: { content: [{ type: 'text', text: 'fail now' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:fail-def', 0).some((e) => e.body.t === 'turn.completed'));
+    const failDefNotice = (await cDef.noticesRead({ all: true })).notices.find((n) => n.child === 's:fail-def');
+    expect(failDefNotice?.wait).toBeNull();
+    expect(failDefNotice?.block).toMatchObject({ event: 'notice', code: 'turn.failed', target: 's:fail-def' });
+    const failDefText = (failDefNotice?.block as { text: string }).text;
+    expect(failDefText).toContain('Partial log before crash.');
+    expect(failDefText).not.toContain('super-secret-token-value');
+    expect(failDefText).not.toContain('sk-live-secret-1234567890abcdef');
+
+    // `aio wait <session> --detach` (default `--until turn` = once) notifies for ONE turn, then becomes `done`; second turn is silent.
+    const wOnce = await cli(['wait', 's:unwatched', '--detach', '--socket', wDef.config.socketPath, '--json']);
+    expect(wOnce.code).toBe(0);
+    const onceObj = JSON.parse(wOnce.out) as { id: string; until: string; state: string };
+    expect(onceObj.until).toBe('turn');
+    expect(onceObj.state).toBe('active');
+
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'watched turn 1' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).filter((e) => e.body.t === 'turn.completed').length >= 2);
+    await until(async () => (await cDef.noticesRead({ all: true })).notices.some((n) => n.wait === onceObj.id));
+    const onceNotices = (await cDef.noticesRead({ all: true })).notices.filter((n) => n.wait === onceObj.id);
+    expect(onceNotices).toHaveLength(1);
+    expect(onceNotices[0]?.block).toMatchObject({ event: 'turn.completed', lastText: 'Done: watched turn 1' });
+
+    // Second turn after one-shot watch finishes produces NO additional notice.
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'after once' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).filter((e) => e.body.t === 'turn.completed').length >= 3);
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await cDef.noticesRead({ all: true })).notices.filter((n) => n.child === 's:unwatched')).toHaveLength(1);
+
+    // `aio wait <session> --detach --until end` notifies on every turn until `aio wait stop <session>`.
+    const wEvery = await cli(['wait', 's:unwatched', '--detach', '--until', 'end', '--socket', wDef.config.socketPath, '--json']);
+    expect(wEvery.code).toBe(0);
+    const everyObj = JSON.parse(wEvery.out) as { id: string; until: string };
+    expect(everyObj.until).toBe('end');
+
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'every 1' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).filter((e) => e.body.t === 'turn.completed').length >= 4);
+    await until(async () => (await cDef.noticesRead({ all: true })).notices.filter((n) => n.wait === everyObj.id).length >= 1);
+
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'every 2' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).filter((e) => e.body.t === 'turn.completed').length >= 5);
+    await until(async () => (await cDef.noticesRead({ all: true })).notices.filter((n) => n.wait === everyObj.id).length >= 2);
+
+    const stopRes = await cli(['wait', 'stop', 's:unwatched', '--socket', wDef.config.socketPath, '--json']);
+    expect(stopRes.code).toBe(0);
+    expect(JSON.parse(stopRes.out).stopped).toHaveLength(1);
+
+    // After unwatching, next turn is silent again.
+    await cDef.command({ type: 'input', sessionKey: 's:unwatched', input: { content: [{ type: 'text', text: 'after stop' }] }, mode: 'queue' });
+    await until(() => wDef.gw.hub.log.read('s:unwatched', 0).filter((e) => e.body.t === 'turn.completed').length >= 6);
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await cDef.noticesRead({ all: true })).notices.filter((n) => n.wait === everyObj.id)).toHaveLength(2);
+
+    // KernelContext.waits works for owner module origin, refuses unknown session, and rejects non-owner origin (ID-10).
+    const ownerOrigin: Origin = {
+      kind: 'human',
+      principal: { id: 'local:owner', labels: ['owner'] },
+      evidence: 'device_only',
+      via: 'module:watch-probe',
+      adapter: 'display-relay',
+      by: { tenant: 'default' },
+    } as Origin;
+    const peerOrigin: Origin = {
+      kind: 'peer',
+      principal: { id: 'peer:guest', labels: [] },
+      evidence: 'device_only',
+      via: 'module:watch-probe',
+      adapter: 'display-relay',
+    } as Origin;
+    await expect(modCtx.waits!.list(peerOrigin)).rejects.toThrow(/requires an owner origin|refused origin/);
+    const missingAdd = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:no-such' }, until: 'turn', events: ['turn', 'finished'] });
+    expect(missingAdd).toMatchObject({ ok: false, code: 'not_found' });
+    const modAdded = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, until: 'turn', events: ['turn', 'finished'] });
+    expect(modAdded.ok).toBe(true);
+    if (modAdded.ok) {
+      const modListed = await modCtx.waits!.list(ownerOrigin, { child: 's:unwatched' });
+      expect(modListed.ok && modListed.value.some((x) => x.id === modAdded.value.id && x.state === 'active')).toBe(true);
+      const modRemoved = await modCtx.waits!.remove(ownerOrigin, modAdded.value.id);
+      expect(modRemoved.ok && modRemoved.value.state === 'stopped').toBe(true);
+    }
+
+    // 2. Explicit opt-in (`waits.turnNoticeAfterMs: 80`): quick turn (<80ms) is silent; long turn (>=80ms) writes wait-free `code: "turn.completed"` with lastText and surrogate-safe truncation.
     const w = await startDaemon({
       raw: {
         policy: { owners: [] },
@@ -300,10 +423,6 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
           t.emit({ t: 'text.snapshot', text: 'Refactored the worker cleanly.', final: true }, { audience: 'answer' });
           return;
         }
-        if (text.includes('fail')) {
-          t.emit({ t: 'text.snapshot', text: 'Partial log before crash. token=sk-live-secret-1234567890abcdef', final: true }, { audience: 'answer' });
-          throw new Error('simulated build error with Bearer super-secret-token-value');
-        }
         if (text.includes('emoji')) {
           await new Promise((r) => setTimeout(r, 110));
           t.emit({ t: 'text.snapshot', text: '🚀'.repeat(700), final: true }, { audience: 'answer' });
@@ -314,19 +433,15 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     });
     const c = await w.client();
 
-    expect(await c.features()).toContain('feed.turns');
-
     // Quick turn: no feed notice.
     await c.command({ type: 'input', sessionKey: 's:quick', input: { content: [{ type: 'text', text: 'quick' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:quick', 0).some((e) => e.body.t === 'turn.completed'));
-    const afterQuick = await c.noticesRead({ all: true });
-    expect(afterQuick.notices.filter((n) => n.child === 's:quick')).toEqual([]);
+    expect((await c.noticesRead({ all: true })).notices.filter((n) => n.child === 's:quick')).toEqual([]);
 
     // Long turn: writes `code: "turn.completed"` notice with lastText.
     await c.command({ type: 'input', sessionKey: 's:long', input: { content: [{ type: 'text', text: 'long work' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:long', 0).some((e) => e.body.t === 'turn.completed'));
-    const afterLong = await c.noticesRead({ all: true });
-    const longNotice = afterLong.notices.find((n) => n.child === 's:long');
+    const longNotice = (await c.noticesRead({ all: true })).notices.find((n) => n.child === 's:long');
     expect(longNotice?.wait).toBeNull();
     expect(longNotice?.block).toMatchObject({
       event: 'notice',
@@ -334,18 +449,6 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
       text: 'Refactored the worker cleanly.',
       target: 's:long',
     });
-
-    // Failed turn: writes safe summary without raw error.message and redacts secret-looking words in preview.
-    await c.command({ type: 'input', sessionKey: 's:fail', input: { content: [{ type: 'text', text: 'fail now' }] }, mode: 'queue' });
-    await until(() => w.gw.hub.log.read('s:fail', 0).some((e) => e.body.t === 'turn.completed'));
-    const afterFail = await c.noticesRead({ all: true });
-    const failNotice = afterFail.notices.find((n) => n.child === 's:fail');
-    expect(failNotice?.wait).toBeNull();
-    expect(failNotice?.block).toMatchObject({ event: 'notice', code: 'turn.failed', target: 's:fail' });
-    const failText = (failNotice?.block as { text: string }).text;
-    expect(failText).toContain('Partial log before crash.');
-    expect(failText).not.toContain('super-secret-token-value');
-    expect(failText).not.toContain('sk-live-secret-1234567890abcdef');
 
     // Long emoji answer: tail truncation stays <= 1000 UTF-16 code units and emits zero lone surrogates.
     await c.command({ type: 'input', sessionKey: 's:emoji', input: { content: [{ type: 'text', text: 'emoji work' }] }, mode: 'queue' });
@@ -360,29 +463,15 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
     await c.waitAdd({ child: { sessionKey: 's:other-wait' }, until: { inputId: 'unrelated-input-id' }, events: ['turn'] });
     await c.command({ type: 'input', sessionKey: 's:other-wait', input: { content: [{ type: 'text', text: 'long unrelated' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:other-wait', 0).some((e) => e.body.t === 'turn.completed'));
-    const otherWaitNotices = (await c.noticesRead({ all: true })).notices.filter((n) => n.child === 's:other-wait');
-    expect(otherWaitNotices.some((n) => n.eventId.startsWith('turn-notice:'))).toBe(true);
+    expect((await c.noticesRead({ all: true })).notices.filter((n) => n.child === 's:other-wait').some((n) => n.eventId.startsWith('turn-notice:'))).toBe(true);
 
     // Active owner Wait covering this turn (even without 'turn' in events on a one-shot until: "turn") suppresses duplicate `turn-notice:` row.
     await c.waitAdd({ child: { sessionKey: 's:waited' }, until: 'turn', events: ['needs_you'] });
     await c.command({ type: 'input', sessionKey: 's:waited', input: { content: [{ type: 'text', text: 'long waited' }] }, mode: 'queue' });
     await until(() => w.gw.hub.log.read('s:waited', 0).some((e) => e.body.t === 'turn.completed'));
     await new Promise((r) => setTimeout(r, 50));
-    const afterWaited = await c.noticesRead({ all: true });
-    const waitedNotices = afterWaited.notices.filter((n) => n.child === 's:waited');
+    const waitedNotices = (await c.noticesRead({ all: true })).notices.filter((n) => n.child === 's:waited');
     expect(waitedNotices.filter((n) => n.eventId.startsWith('turn-notice:'))).toEqual([]);
     expect(waitedNotices.some((n) => n.wait !== null && n.block.event === 'turn.completed')).toBe(true);
-
-    // 2. `turnNoticeAfterMs: 0` disables automatic turn feed notices completely.
-    const wOff = await startDaemon({
-      raw: { policy: { owners: [] }, waits: { turnNoticeAfterMs: 0 } },
-      script: async () => {
-        throw new Error('disabled fail');
-      },
-    });
-    const cOff = await wOff.client();
-    await cOff.command({ type: 'input', sessionKey: 's:off', input: { content: [{ type: 'text', text: 'fail' }] }, mode: 'queue' });
-    await until(() => wOff.gw.hub.log.read('s:off', 0).some((e) => e.body.t === 'turn.completed'));
-    expect((await cOff.noticesRead({ all: true })).notices).toEqual([]);
   });
 });

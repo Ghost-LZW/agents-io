@@ -37,11 +37,11 @@ export interface WaitsSettings {
   rate: { perChild: WaitRate };
   /** Optional cap on active waits per waiter (default: unlimited). */
   maxChildren?: number;
-  /** Feature `feed.turns`: minimum live turn duration (ms) for an automatic owner feed notice (default 30000; 0 disables). */
+  /** Feature `feed.turns`: opt-in minimum live turn duration (ms) for automatic completed-turn owner notices (default 0: off; failed turns still notify immediately). */
   turnNoticeAfterMs?: number;
 }
 
-export const DEFAULT_WAITS: WaitsSettings = { personRoute: 'owner', rate: { perChild: { count: 10, windowMs: 900_000 } }, turnNoticeAfterMs: 30_000 };
+export const DEFAULT_WAITS: WaitsSettings = { personRoute: 'owner', rate: { perChild: { count: 10, windowMs: 900_000 } }, turnNoticeAfterMs: 0 };
 
 export interface KernelWaitsDeps {
   hub: Hub;

@@ -1317,7 +1317,7 @@ export class Gateway {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
       if (b.t === 'turn.started') {
-        if (this.turnNoticeThresholdMs() > 0 && e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
+        if (e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
           this.liveTurns.set(e.sessionKey, {
             turnId: b.turnId,
             startedAt: e.ts,
@@ -1547,6 +1547,16 @@ export class Gateway {
       noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
       noticesAck: async (origin, opts) => gw().noticesAckOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesAck']>>,
       onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
+      turnNoticeAfterMs: () => gw().turnNoticeThresholdMs(),
+      waitsAdd: async (origin, req) => {
+        const key = req.child.sessionKey;
+        if (!gw().isOurSession(key) || !gw().sessionExists(key)) {
+          return refusal('not_found', `no session ${key}`, { sessionKey: key }) as Awaited<ReturnType<KernelBackend['waitsAdd']>>;
+        }
+        return gw().waits.add(origin, req) as Promise<Awaited<ReturnType<KernelBackend['waitsAdd']>>>;
+      },
+      waitsRemove: async (origin, id) => gw().waits.remove(origin, id) as Awaited<ReturnType<KernelBackend['waitsRemove']>>,
+      waitsList: async (origin, filter) => gw().waits.list(origin, filter ?? {}) as Awaited<ReturnType<KernelBackend['waitsList']>>,
       models: async (q) => {
         const r = await gw().modelsAnswer(q);
         if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
@@ -7352,7 +7362,7 @@ ${a.summary}` }],
   }
 
   private turnNoticeThresholdMs(): number {
-    return this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 30_000;
+    return this.o.config.waits?.turnNoticeAfterMs ?? DEFAULT_WAITS.turnNoticeAfterMs ?? 0;
   }
 
   /** True when `sessionKey` is a durable subagent child or matches an observed subagent child on a machine. */
@@ -7429,9 +7439,11 @@ ${a.summary}` }],
 
   /**
    * Feature `feed.turns` (docs/HOSTS.md §4.40): write a wait-free owner feed notice (WN-9) for a
-   * live non-subagent turn (`turn.started` observed in this process) that completed with `failed`
-   * or `completed` after at least `waits.turnNoticeAfterMs` (default 30 s), when no active owner
-   * or upstream-session wait will already deliver that turn.
+   * live non-subagent turn (`turn.started` observed in this process) when no active owner or
+   * upstream-session wait will already deliver that turn:
+   * - `status: "failed"` always notifies immediately.
+   * - `status: "completed"` is silent by default (`waits.turnNoticeAfterMs: 0`); it notifies only
+   *   when explicitly opted in (`waits.turnNoticeAfterMs > 0`) and elapsed >= threshold.
    */
   private maybeWriteTurnFeedNotice(
     e: SessionEvent,
@@ -7440,9 +7452,15 @@ ${a.summary}` }],
   ): void {
     if (this.stopped) return;
     if (e.visibility !== 'participants') return;
-    const thresholdMs = this.turnNoticeThresholdMs();
-    if (thresholdMs <= 0) return;
     if (b.status !== 'completed' && b.status !== 'failed') return;
+    const failed = b.status === 'failed';
+    if (!failed) {
+      const thresholdMs = this.turnNoticeThresholdMs();
+      if (thresholdMs <= 0) return;
+      const eventElapsed = Math.max(0, e.ts - live.startedAt);
+      const wallElapsed = Math.max(0, Date.now() - live.wallAt);
+      if (eventElapsed < thresholdMs || wallElapsed < thresholdMs) return;
+    }
     if (!this.isOurSession(e.sessionKey) || this.isSubagentSession(e.sessionKey)) return;
     const owners = new Set(this.ownerPrincipals());
     if (owners.size === 0) return;
@@ -7460,13 +7478,6 @@ ${a.summary}` }],
       const willDeliver = w.until !== 'end' || w.events.includes('turn');
       if (!willDeliver) continue;
       if ('session' in w.waiter || owners.has(w.waiter.person)) return;
-    }
-
-    const failed = b.status === 'failed';
-    if (!failed) {
-      const eventElapsed = Math.max(0, e.ts - live.startedAt);
-      const wallElapsed = Math.max(0, Date.now() - live.wallAt);
-      if (eventElapsed < thresholdMs || wallElapsed < thresholdMs) return;
     }
 
     const safeAnswer = live.lastAnswer

@@ -22,6 +22,8 @@ import type {
   SessionInfoQuery,
   SessionItemDiffAnswer,
   SessionItemDiffQuery,
+  Wait,
+  WaitAddRequest,
   WaitNotice,
   AdminModule,
   AdminSession,
@@ -1130,6 +1132,14 @@ export interface KernelBackend {
   noticesAck(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.notices.onChange`: subscribe to new rows in the owner's durable feed. */
   onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
+  turnNoticeAfterMs(): number;
+  /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
+  waitsAdd(origin: Origin, req: WaitAddRequest): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.waits.remove`: stop a durable wait (feature `waits`). */
+  waitsRemove(origin: Origin, id: string): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.waits.list`: list durable waits visible to `origin` (feature `waits`). */
+  waitsList(origin: Origin, filter?: { child?: string; waiter?: string }): Promise<{ ok: true; value: Wait[] } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1530,6 +1540,46 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onChange requires an owner origin`);
         }
         return live().onNoticeChange(origin, fn);
+      },
+    },
+    waits: {
+      get turnNoticeAfterMs() {
+        return live().turnNoticeAfterMs();
+      },
+      add: async (origin, req) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.add takes the caller's origin`);
+        if (!isObject(req) || !isObject(req.child) || typeof req.child.sessionKey !== 'string' || !req.child.sessionKey) {
+          throw new Error(`module ${id}: waits.add requires child.sessionKey`);
+        }
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.add refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.add requires an owner origin`);
+        }
+        return live().waitsAdd(origin, req);
+      },
+      remove: async (origin, waitId) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.remove takes the caller's origin`);
+        if (typeof waitId !== 'string' || !waitId) throw new Error(`module ${id}: waits.remove takes a wait id`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.remove refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.remove requires an owner origin`);
+        }
+        return live().waitsRemove(origin, waitId);
+      },
+      list: async (origin, filter) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.list requires an owner origin`);
+        }
+        const f = isObject(filter) ? filter : {};
+        return live().waitsList(origin, {
+          ...(typeof f.child === 'string' && f.child ? { child: f.child } : {}),
+          ...(typeof f.waiter === 'string' && f.waiter ? { waiter: f.waiter } : {}),
+        });
       },
     },
     features: () => live().features(),
