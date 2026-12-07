@@ -498,6 +498,12 @@ export interface ModuleCliArgs {
 /** A local socket frame a module answers (`tui.attach`); not served yet. */
 export type ModuleFrameHandler = (frame: Record<string, unknown>, from: { origin: Origin; host: boolean }) => Promise<KernelOutcome>;
 
+/** Options passed to `ModuleInstance.stop` during shutdown or planned two-slot handover. */
+export interface ModuleStopOptions {
+  /** True during a planned two-slot host handover (flush graceful close frames before tearing down listeners). */
+  handover?: boolean;
+}
+
 /** What a module's `setup` returns: the handlers of what its manifest declares, and what it runs. */
 export interface ModuleInstance {
   /** A handler for each of the manifest's `mcpTools`, by name (exactly those). */
@@ -544,8 +550,13 @@ export interface ModuleInstance {
   connect?(hello: unknown, conn: ModuleConnection): Promise<KernelOutcome> | KernelOutcome;
   /** After the host's channels and local socket run; throwing fails the start. */
   start?(): Promise<void>;
+  /**
+   * Optional Phase A handover hook called before channels and listeners close so slow local
+   * helpers (e.g. local executor subprocesses) can stop while sockets remain open.
+   */
+  prepareHandover?(): Promise<void>;
   /** When the host stops, in reverse registration order, before its channels and lanes; bounded by the host. */
-  stop?(): Promise<void>;
+  stop?(o?: ModuleStopOptions): Promise<void>;
 }
 
 /**

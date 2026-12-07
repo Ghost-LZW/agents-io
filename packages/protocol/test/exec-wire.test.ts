@@ -108,7 +108,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'ping', 'pong', 'bye']);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
-    expect(EXEC_CLOSE).toEqual({ protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
+    expect(EXEC_CLOSE).toEqual({ handover: 1012, protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
     expect(wire.EXEC_PATH).toBe('/executor');
   });
 
@@ -246,7 +246,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     // A reason the other side does not know still parses: it is a plain close.
     expect(check(ExecBye, { t: 'bye', reason: 'something_newer' })).toBe(true);
     expect(check(ExecBye, { t: 'bye', reason: 'stale_host_epoch', seen: 0 })).toBe(false);
-    expect(wire.EXEC_BYE_REASONS).toEqual(['host_stopping', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch']);
+    expect(wire.EXEC_BYE_REASONS).toEqual(['host_stopping', 'host_handover', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch']);
   });
 
   it('error codes: cwd_missing and resume_missing added, resume_refused gone; resume_missing is retryable #PR-1', () => {

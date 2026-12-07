@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HandoverOutcome",
+  "anyOf": [
+    {
+      "const": "probation",
+      "type": "string"
+    },
+    {
+      "const": "confirmed",
+      "type": "string"
+    },
+    {
+      "const": "stepped_back",
+      "type": "string"
+    },
+    {
+      "const": "rescued",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "type": "string"
+    },
+    {
+      "const": "degraded",
+      "type": "string"
+    }
+  ]
+}

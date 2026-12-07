@@ -48,6 +48,8 @@ const names = [
   'ExecHostFrame', 'ExecExecutorFrame', 'ExecJoinRequest', 'ExecJoinPending', 'ExecJoinGranted', 'ExecJoinRefused',
   // Tenants: the `tenant.*` frames' results (docs/design/tenants; HOSTS §4.15)
   'TenantView', 'TenantListResult', 'TenantApplyResult', 'TenantRemoveResult',
+  // Two-slot host updates (docs/design/two-slot/README.md; TS-10)
+  'SlotId', 'SlotState', 'SlotEntry', 'FailedVersion', 'HandoverOutcome', 'HandoverMetrics', 'ProbationState', 'HostSlotsStatus', 'SlotsChanged', 'KeeperToDaemonMsg', 'DaemonToKeeperMsg',
 ];
 /** Modules whose admin contribution declares schemas, and where they go. */
 const modules = [

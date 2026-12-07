@@ -1,0 +1,270 @@
+import { Type, type Static } from '@sinclair/typebox';
+import { V } from './common.js';
+
+/*
+ * Two-slot host update protocol (docs/design/two-slot/README.md; INVARIANTS TS-1..TS-10).
+ * Shared by the standalone keeper supervisor (`packages/keeper`), the daemon (`aio serve` /
+ * `aio host ...`), host protocol callers (`host.slots.status`, `slots.changed`), and Console
+ * clients (`AdminStatus.slots`). Receivers ignore unknown fields so adjacent keeper and daemon
+ * versions remain wire-compatible across handovers.
+ */
+
+/** Keeper <-> daemon IPC protocol version. */
+export const KEEPER_PROTOCOL_VERSION = 1 as const;
+
+/** Identifier of a host installation slot (`slots/a` or `slots/b`). */
+export const SlotId = Type.Union([Type.Literal('a'), Type.Literal('b')]);
+export type SlotId = Static<typeof SlotId>;
+
+/** Lifecycle state of the two-slot keeper supervisor. */
+export const SlotState = Type.Union([
+  Type.Literal('steady'),
+  Type.Literal('prewarming'),
+  Type.Literal('handing_over'),
+  Type.Literal('probation'),
+  Type.Literal('stepping_back'),
+  Type.Literal('rescuing'),
+  Type.Literal('degraded'),
+]);
+export type SlotState = Static<typeof SlotState>;
+
+const PosInt = Type.Integer({ minimum: 1 });
+const NonNegInt = Type.Integer({ minimum: 0 });
+const NonNegNum = Type.Number({ minimum: 0 });
+
+/** Metadata for one staged installation slot (`slots/<a>/slot.json` and status view). */
+export const SlotEntry = Type.Object({
+  version: Type.String({ minLength: 1 }),
+  schemaVersion: PosInt,
+  minReaderVersion: PosInt,
+  stagedAt: Type.Number(),
+  lastServedAt: Type.Optional(Type.Number()),
+  pid: Type.Optional(PosInt),
+  source: Type.Optional(Type.String()),
+  sha256: Type.Optional(Type.String()),
+  entry: Type.Optional(Type.String()),
+});
+export type SlotEntry = Static<typeof SlotEntry>;
+
+/** Quarantined version record kept in `keeper.json` `failed[]`. */
+export const FailedVersion = Type.Object({
+  version: Type.String({ minLength: 1 }),
+  at: Type.Number(),
+  stage: Type.String({ minLength: 1 }),
+  reason: Type.String({ minLength: 1 }),
+});
+export type FailedVersion = Static<typeof FailedVersion>;
+
+/** Outcome of a slot handover recorded in `HandoverMetrics`. */
+export const HandoverOutcome = Type.Union([
+  Type.Literal('probation'),
+  Type.Literal('confirmed'),
+  Type.Literal('stepped_back'),
+  Type.Literal('rescued'),
+  Type.Literal('failed'),
+  Type.Literal('degraded'),
+]);
+export type HandoverOutcome = Static<typeof HandoverOutcome>;
+
+/** Timing and outcome telemetry of the most recent handover. */
+export const HandoverMetrics = Type.Object({
+  at: Type.Number(),
+  from: Type.String(),
+  to: Type.String(),
+  outcome: HandoverOutcome,
+  handoverMs: NonNegNum,
+  consumerGapMs: Type.Optional(NonNegNum),
+  reason: Type.Optional(Type.String()),
+});
+export type HandoverMetrics = Static<typeof HandoverMetrics>;
+
+/** Active probation window state while a newly promoted slot proves health. */
+export const ProbationState = Type.Object({
+  version: Type.String({ minLength: 1 }),
+  fromVersion: Type.String({ minLength: 1 }),
+  irreversible: Type.Boolean(),
+  startedAt: Type.Number(),
+  endsAt: Type.Number(),
+  remainingMs: NonNegNum,
+  healthyProbes: NonNegInt,
+  consecutiveMisses: NonNegInt,
+});
+export type ProbationState = Static<typeof ProbationState>;
+
+/**
+ * Stable status snapshot returned identically by `aio host status --json`, host RPC
+ * `host.slots.status`, `AdminStatus.slots` (`GET /api/status`), and `slots.changed`.
+ */
+export const HostSlotsStatus = Type.Object({
+  keeperVersion: Type.String({ minLength: 1 }),
+  keeperProtocol: PosInt,
+  keeperPid: PosInt,
+  keeperRestartNeeded: Type.Boolean(),
+  state: SlotState,
+  activeSlot: Type.Union([SlotId, Type.Null()]),
+  currentSymlink: Type.Union([SlotId, Type.Null()]),
+  dbMinReaderVersion: PosInt,
+  slots: Type.Object({
+    a: Type.Optional(SlotEntry),
+    b: Type.Optional(SlotEntry),
+  }),
+  probation: Type.Optional(ProbationState),
+  failed: Type.Array(FailedVersion),
+  lastHandover: Type.Optional(HandoverMetrics),
+  degradedReason: Type.Optional(Type.String()),
+  backupPath: Type.Optional(Type.String()),
+});
+export type HostSlotsStatus = Static<typeof HostSlotsStatus>;
+
+/**
+ * Daemon -> host opt-in event (feature `host.slots`, `HostHello.optIn: ["slots"]`):
+ * emitted to the host-role connection whenever the keeper status changes.
+ */
+export const SlotsChanged = Type.Object({
+  v: V,
+  type: Type.Literal('slots.changed'),
+  status: HostSlotsStatus,
+});
+export type SlotsChanged = Static<typeof SlotsChanged>;
+
+// ---- Keeper <-> Daemon IPC messages (keeperProtocol = 1) ------------------
+
+export const KeeperActivateMsg = Type.Object({
+  t: Type.Literal('activate'),
+  gen: PosInt,
+});
+export type KeeperActivateMsg = Static<typeof KeeperActivateMsg>;
+
+export const KeeperBackupMsg = Type.Object({
+  t: Type.Literal('backup'),
+  id: Type.String({ minLength: 1 }),
+  destDir: Type.String({ minLength: 1 }),
+});
+export type KeeperBackupMsg = Static<typeof KeeperBackupMsg>;
+
+export const KeeperHealthMsg = Type.Object({
+  t: Type.Literal('health'),
+  id: Type.String({ minLength: 1 }),
+});
+export type KeeperHealthMsg = Static<typeof KeeperHealthMsg>;
+
+export const KeeperDrainReason = Type.Union([
+  Type.Literal('handover'),
+  Type.Literal('rollback'),
+  Type.Literal('shutdown'),
+]);
+export type KeeperDrainReason = Static<typeof KeeperDrainReason>;
+
+export const KeeperDrainMsg = Type.Object({
+  t: Type.Literal('drain'),
+  reason: KeeperDrainReason,
+  outboxDrainMs: Type.Optional(NonNegNum),
+});
+export type KeeperDrainMsg = Static<typeof KeeperDrainMsg>;
+
+export const KeeperSlotsSyncMsg = Type.Object({
+  t: Type.Literal('slots.sync'),
+  status: HostSlotsStatus,
+});
+export type KeeperSlotsSyncMsg = Static<typeof KeeperSlotsSyncMsg>;
+
+/** Messages sent from the keeper supervisor to a daemon child over Node IPC. */
+export const KeeperToDaemonMsg = Type.Union([
+  KeeperActivateMsg,
+  KeeperBackupMsg,
+  KeeperHealthMsg,
+  KeeperDrainMsg,
+  KeeperSlotsSyncMsg,
+]);
+export type KeeperToDaemonMsg = Static<typeof KeeperToDaemonMsg>;
+
+export const DaemonPrewarmedMsg = Type.Object({
+  t: Type.Literal('prewarmed'),
+  gen: PosInt,
+  version: Type.String({ minLength: 1 }),
+  protocol: PosInt,
+  schemaVersion: PosInt,
+  minReaderVersion: PosInt,
+  dataDir: Type.String({ minLength: 1 }),
+  logPath: Type.String({ minLength: 1 }),
+  tenants: Type.Array(Type.String()),
+});
+export type DaemonPrewarmedMsg = Static<typeof DaemonPrewarmedMsg>;
+
+export const DaemonBackupDoneMsg = Type.Object({
+  t: Type.Literal('backup.done'),
+  id: Type.String({ minLength: 1 }),
+  ok: Type.Boolean(),
+  files: Type.Optional(Type.Array(Type.String())),
+  error: Type.Optional(Type.String()),
+});
+export type DaemonBackupDoneMsg = Static<typeof DaemonBackupDoneMsg>;
+
+export const DaemonServingChannel = Type.Object({
+  id: Type.String({ minLength: 1 }),
+  account: Type.String({ minLength: 1 }),
+  state: Type.Union([
+    Type.Literal('starting'),
+    Type.Literal('running'),
+    Type.Literal('failed'),
+    Type.Literal('stopped'),
+  ]),
+  connected: Type.Boolean(),
+  error: Type.Optional(Type.String()),
+});
+export type DaemonServingChannel = Static<typeof DaemonServingChannel>;
+
+export const DaemonServingMsg = Type.Object({
+  t: Type.Literal('serving'),
+  gen: PosInt,
+  pid: PosInt,
+  startedAt: Type.Number(),
+  dbMinReaderVersion: PosInt,
+  channels: Type.Array(DaemonServingChannel),
+  listeners: Type.Array(Type.String()),
+  handoverReadyMs: NonNegNum,
+});
+export type DaemonServingMsg = Static<typeof DaemonServingMsg>;
+
+export const DaemonHealthyMsg = Type.Object({
+  t: Type.Literal('healthy'),
+  id: Type.String({ minLength: 1 }),
+  ok: Type.Boolean(),
+  reason: Type.Optional(Type.String()),
+  eventLoopLagMs: NonNegNum,
+  sqliteOk: Type.Boolean(),
+  channelsFailed: NonNegInt,
+  channelsDisconnected: NonNegInt,
+  channelsTotal: NonNegInt,
+  tenantsFailed: NonNegInt,
+});
+export type DaemonHealthyMsg = Static<typeof DaemonHealthyMsg>;
+
+export const DaemonReleasedMsg = Type.Object({
+  t: Type.Literal('released'),
+  gen: PosInt,
+  clean: Type.Boolean(),
+  timedOut: Type.Optional(Type.Array(Type.String())),
+  drainedMs: NonNegNum,
+  channelsClosedAt: Type.Optional(Type.Number()),
+});
+export type DaemonReleasedMsg = Static<typeof DaemonReleasedMsg>;
+
+export const DaemonFatalMsg = Type.Object({
+  t: Type.Literal('fatal'),
+  gen: PosInt,
+  stage: Type.String({ minLength: 1 }),
+  message: Type.String(),
+});
+export type DaemonFatalMsg = Static<typeof DaemonFatalMsg>;
+
+/** Messages sent from a daemon child to the keeper supervisor over Node IPC. */
+export const DaemonToKeeperMsg = Type.Union([
+  DaemonPrewarmedMsg,
+  DaemonBackupDoneMsg,
+  DaemonServingMsg,
+  DaemonHealthyMsg,
+  DaemonReleasedMsg,
+  DaemonFatalMsg,
+]);
+export type DaemonToKeeperMsg = Static<typeof DaemonToKeeperMsg>;
