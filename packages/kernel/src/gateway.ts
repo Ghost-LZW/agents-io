@@ -723,6 +723,8 @@ export class Gateway {
   private readonly launchMaterial: Omit<InProcessLaunch, 'support'> | undefined;
   /** Each other machine's last catalog answer (`models.list`), in memory only: an away machine's listing is that one, `stale`. */
   private readonly catalogSeen = new Map<string, Exclude<CatalogView, { state: 'too_old' }> & { at: number }>();
+  /** Each other machine's last successful catalog answer (kept across transient failures for stale-while-revalidate context-window lookups). */
+  private readonly remoteCatalogLastGood = new Map<string, { at: number; entries: CatalogEntry[] }>();
   /** Last best-effort catalog warm-up timestamp per machine (for `session.info` context limit resolution, avoiding repeated probes on failing/none resolvers). */
   private readonly catalogWarmAt = new Map<string, number>();
   /** In-flight catalog warm-up promises per machine so `session.info` can await an already-started startup/background warm-up without spawning a duplicate resolver process. */
@@ -9933,8 +9935,7 @@ ${a.summary}` }],
 
   private cachedCatalogOf(machine: string): readonly CatalogEntry[] | undefined {
     if (machine === LOCAL_MACHINE) return this.modelSource.cachedList();
-    const seen = this.catalogSeen.get(machine);
-    return seen?.state === 'ok' ? seen.entries : undefined;
+    return this.remoteCatalogLastGood.get(machine)?.entries;
   }
 
   /** True when `machine`'s catalog has never been fetched or is older than 60 s (stale-while-revalidate). */
@@ -9944,8 +9945,8 @@ ${a.summary}` }],
       const age = this.modelSource.cachedListAgeMs();
       return age === undefined || age >= 60_000;
     }
-    const seen = this.catalogSeen.get(machine);
-    return seen === undefined || Date.now() - seen.at >= 60_000;
+    const good = this.remoteCatalogLastGood.get(machine);
+    return good === undefined || Date.now() - good.at >= 60_000;
   }
 
   /**
@@ -9999,6 +10000,7 @@ ${a.summary}` }],
       // No resolver configured there: as a machine without one (only `config` is listed or asked).
       if (state === 'none') {
         this.catalogSeen.delete(machine);
+        this.remoteCatalogLastGood.delete(machine);
         return undefined;
       }
       if (state === 'failed') view = { state: 'failed', error: { code: 'model_source_failed', message: v.source?.message ?? 'the model resolver failed', detail: { source: 'catalog', ...(v.source?.stderr !== undefined ? { stderr: v.source.stderr } : {}) } }, at: Date.now() };
@@ -10013,6 +10015,7 @@ ${a.summary}` }],
       return { state: 'failed', error: { code: 'model_source_failed', message: `${machine} did not list its model names: ${err.message}`, detail: { source: 'catalog', reason: err.code ?? 'query' } }, at: Date.now() };
     }
     this.catalogSeen.set(machine, view);
+    if (view.state === 'ok') this.remoteCatalogLastGood.set(machine, { at: view.at, entries: view.entries });
     return view;
   }
 
@@ -10859,6 +10862,7 @@ ${a.summary}` }],
     // No firing from here (SC-1): one due now waits for the next start; one running ends before the modules stop.
     this.schedules.stop();
     await within(this.schedules.idle(), 3000);
+    if (this.catalogWarmInFlight.size > 0) await within(Promise.allSettled([...this.catalogWarmInFlight.values()]), 1000);
     this.host.close();
     this.hostBlobs.close();
     // Step 4: then the modules stop, in reverse order (each bounded), while what they use still runs.
@@ -11355,7 +11359,7 @@ function lookupCatalogContextWindow(
       if (wantNorm !== undefined) {
         const sameKindNorm = entries.filter((e) => {
           if (e.harness !== q.kind) return false;
-          const entryId = e.model ?? e.name;
+          const entryId = e.model || e.name;
           return normalizeHarnessModelId(q.kind!, entryId) === wantNorm;
         });
         if (sameKindNorm.length > 0) return unique(sameKindNorm);
