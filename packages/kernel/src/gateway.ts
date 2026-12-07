@@ -830,7 +830,8 @@ export class Gateway {
   /** In-flight catalog warm-up promises per machine so `session.info` can await an already-started startup/background warm-up without spawning a duplicate resolver process. */
   private readonly catalogWarmInFlight = new Map<string, Promise<void>>();
   /** Per session: the catalog name its turns run as the latest plan made it (a placed session's `namedModel`). */
-  private readonly plannedNamed = new Map<string, string>();
+  /** Per session: the catalog model name planned by the latest `withRunOverride().plan()` in this process (`undefined` when explicitly planned without one; absent before any plan runs, so `placedNamedOf` reads persisted session state). */
+  private readonly plannedNamed = new Map<string, string | undefined>();
   /** Per session on this machine: its catalog name's resolution (SECRET settings: memory only, never logged, PL-2), re-run at a plan for another name and at a set. */
   private readonly localModels = new Map<string, ModelResolution>();
   /** Per placed session: the catalog name a set-time `place.check` said needs another harness process there: its next turn reopens (`resume`). */
@@ -2658,8 +2659,8 @@ export class Gateway {
       cwdOf: (key) => this.placeRecord(key)?.cwd,
       // Feature `session.pane`: its first open asks that machine's executor for a new herdr tab.
       paneOf: (key) => this.placeRecord(key)?.pane,
-      // Feature `models`: the catalog name the turn runs (its plan's), resolved there (`namedModel`: a name, never settings).
-      namedOf: (key) => this.plannedNamed.get(key),
+      // Feature `models`: the catalog name the turn runs (its plan's, or persisted state before the first plan at restart), resolved there (`namedModel`: a name, never settings).
+      namedOf: (key) => this.placedNamedOf(key, name),
     });
     const inst: HarnessInstance = { name, kind: 'remote', run: { harness: name, model: '' }, profiles: {}, options: {}, env: {}, launch: { machine, target } };
     return new InstanceHarness(inst, inner);
@@ -2668,6 +2669,108 @@ export class Gateway {
   /** Where a created session was placed (`place:<key>`); undefined for one not made by `session.create`. */
   private placeRecord(sessionKey: string): PlaceRecord | undefined {
     return parsePlace(this.records.flag(placeFlag(sessionKey)));
+  }
+
+  /**
+   * Catalog model name for a placed session (`@<machine>/<target>`).
+   * Once `policy.plan()` has run for this lane in this process (`plannedNamed.has(key)`),
+   * returns the planned value (including `undefined` when a turn switched away from a catalog
+   * model). Before the first plan (e.g. startup adoption, pane reopen, or prewarm), derives it
+   * from persisted session state so restart rebinds carry the active binding's model name
+   * instead of omitting it (`HX-9`, `HX-11`, `RS-7`, `PL-4`).
+   */
+  private placedNamedOf(sessionKey: string, instanceName: string): string | undefined {
+    if (this.plannedNamed.has(sessionKey)) return this.plannedNamed.get(sessionKey);
+    return this.persistedCatalogModel(sessionKey, instanceName);
+  }
+
+  /**
+   * Persisted catalog model name for `(sessionKey, instanceName)`:
+   * - When adopting an open turn (`snap.turn`) and `config.changed` occurred after that turn's
+   *   `turn.started`, reads what was active when the turn started (latest `config.changed` or
+   *   `session.started` before `turn.started`), so a mid-turn `session.config.set` (PL-4: next
+   *   turn only) never overrides the live turn's rebind model.
+   * - Otherwise reads `run:<key>` when its catalog entry still targets `instanceName`.
+   */
+  private persistedCatalogModel(sessionKey: string, instanceName: string): string | undefined {
+    const snap = this.hub.snapshot(sessionKey);
+    if (snap.turn) {
+      const evs = this.hub.log.read(sessionKey, 0);
+      let turnStartIdx = -1;
+      for (let i = evs.length - 1; i >= 0; i--) {
+        const b = evs[i]!.body;
+        if (b.t === 'turn.started' && b.turnId === snap.turn.turnId) {
+          turnStartIdx = i;
+          break;
+        }
+      }
+      if (turnStartIdx >= 0) {
+        let changedAfter = false;
+        for (let i = turnStartIdx + 1; i < evs.length; i++) {
+          if (evs[i]!.body.t === 'config.changed') {
+            changedAfter = true;
+            break;
+          }
+        }
+        if (changedAfter) {
+          for (let i = turnStartIdx - 1; i >= 0; i--) {
+            const b = evs[i]!.body;
+            if (b.t === 'config.changed') {
+              return b.modelSource === 'catalog' && typeof b.model === 'string' ? b.model : undefined;
+            }
+          }
+          for (let i = turnStartIdx - 1; i >= 0; i--) {
+            const b = evs[i]!.body;
+            if (b.t === 'session.started' && b.instance === instanceName) {
+              return b.modelSource === 'catalog' && typeof b.modelName === 'string' ? b.modelName : undefined;
+            }
+          }
+          return undefined;
+        }
+      }
+    }
+    const o = this.runOverride(sessionKey);
+    if (o.named?.source !== 'catalog') return undefined;
+    const parsed = parsePlacedInstance(instanceName);
+    if (parsed) {
+      const targets = this.targetsOf(parsed.machine);
+      const place = this.placeRecord(sessionKey);
+      // During startup `adoptRunningTurns()` (before `modules.start()`), `targetsOf(machine)` is
+      // empty, so `chosenRun()` cannot map a cross-kind catalog model to its target and falls back
+      // to `place.instance`. Skip `chosenRun` in that window and rely on `targetKind` instead.
+      if (targets.length > 0 || o.named.kind === undefined || o.named.kind === place?.kind) {
+        const chosen = this.chosenRun(sessionKey, o, this.overridePreset(o));
+        if (chosen && chosen.run.harness !== instanceName) return undefined;
+      }
+      if (o.named.kind !== undefined) {
+        const targetKind =
+          targets.find((t) => t.target === parsed.target)?.kind ??
+          (place?.instance === instanceName ? place.kind : undefined);
+        if (targetKind !== undefined && targetKind !== o.named.kind) return undefined;
+      }
+    } else {
+      const chosen = this.chosenRun(sessionKey, o, this.overridePreset(o));
+      if (chosen && chosen.run.harness !== instanceName) return undefined;
+    }
+    return o.named.name;
+  }
+
+  /**
+   * Hydrate `localModels` from persisted session state before reopening a local adopting session at
+   * restart (`adoptRunningTurns`), where `Lane.open()` uses `lastRun` and skips `policy.plan()`.
+   * Failures are logged and never block adoption.
+   */
+  private async hydrateLocalCatalogModel(sessionKey: string, instanceName: string): Promise<void> {
+    if (!this.modelSource.configured || this.localModels.has(sessionKey) || parsePlacedInstance(instanceName)) return;
+    const catalog = this.persistedCatalogModel(sessionKey, instanceName);
+    if (catalog === undefined) return;
+    try {
+      const x = await this.localResolve(catalog, instanceName);
+      if (x.ok) this.localModels.set(sessionKey, x.value);
+      else this.log('warn', `${sessionKey}: could not resolve persisted catalog model ${catalog} at restart: ${x.error.message}`);
+    } catch (e) {
+      this.log('warn', `${sessionKey}: could not resolve persisted catalog model ${catalog} at restart: ${(e as Error).message}`);
+    }
   }
 
   /**
@@ -3009,7 +3112,7 @@ export class Gateway {
     const placedOpened = new Map<string, { named: string | undefined; adapter: HarnessAdapter }>();
     const placedAdapter = (name: string): HarnessAdapter => {
       const base = wrapAdapter(name);
-      const named = this.plannedNamed.get(sessionKey);
+      const named = this.placedNamedOf(sessionKey, name);
       const cur = placedOpened.get(name);
       if (!cur) {
         placedOpened.set(name, { named, adapter: base });
@@ -5611,6 +5714,7 @@ ${a.summary}` }],
         if (hasPending) {
           try {
             if (reopen) {
+              if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
               const lane = this.lane(key);
               lane.hydratePendingRequests();
               await lane.open();
@@ -5643,6 +5747,7 @@ ${a.summary}` }],
       const prevTurn = snap.turn;
       try {
         if (reopen) {
+          if (snap.harness !== undefined && !parsePlacedInstance(snap.harness)) await this.hydrateLocalCatalogModel(key, snap.harness);
           const lane = this.lane(key);
           if (hasPending) lane.hydratePendingRequests();
           await lane.open(undefined, { settleNow: true });
@@ -6070,8 +6175,8 @@ ${a.summary}` }],
         // each start); here this daemon's resolver does, once per name and instance (again at a set), and the
         // turn runs its model and effort (the session's own effort wins). The settings stay in this process (PL-2).
         const catalog = o.named?.source === 'catalog' ? o.named.name : undefined;
-        if (catalog === undefined || !parsePlacedInstance(run.harness)) this.plannedNamed.delete(sessionKey);
-        if (catalog !== undefined && parsePlacedInstance(run.harness)) this.plannedNamed.set(sessionKey, catalog);
+        if (parsePlacedInstance(run.harness)) this.plannedNamed.set(sessionKey, catalog);
+        else this.plannedNamed.delete(sessionKey);
         if (catalog === undefined || parsePlacedInstance(run.harness)) this.localModels.delete(sessionKey);
         else {
           let r = this.localModels.get(sessionKey);

@@ -432,4 +432,154 @@ describe('model names from this daemon\'s own resolver (the models section)', ()
     expect(tenantRefusals({ models: { list: ['x'], resolve: ['x', '{name}'] } }, { name: 't1', local: false })).toEqual([expect.stringMatching(/^models: .*TN-3/)]);
     expect(tenantRefusals({ models: { list: ['x'], resolve: ['x', '{name}'] } }, { name: 't1', local: true })).toEqual([]);
   });
+
+  it('reopening a placed session at host restart carries its persisted catalog model name (and preserves the active turn model across a mid-turn session.config.set) #HX-9 #RS-7 #PL-4', async () => {
+    const dir = tmp('aio-rebind-persist-');
+    let holdTurn!: () => void;
+    let held = new Promise<void>((r) => (holdTurn = r));
+    const opened: (HarnessOpenArgs & { instance: string; namedModel?: string })[] = [];
+    const machine: PlacementMachine = {
+      name: 'box-a',
+      self: false,
+      hostname: 'box-a.example',
+      state: 'ready',
+      kinds: ['claude-code', 'codex'],
+      defaultCwd: '~',
+      features: ['query', 'models'],
+      instances: [
+        { target: 'claude', kind: 'claude-code' },
+        { target: 'codex', kind: 'codex' },
+      ],
+      observed: [],
+    };
+    let activeTurn: { turnId: string; inputIds: string[] } | undefined;
+    const makeBox = () => {
+      // Mirror real `executors` module: `machines()` is empty until `modules.start()` runs (after `adoptRunningTurns()`).
+      let started = false;
+      const fake = new FakeHarness(async (t) => {
+        activeTurn = { turnId: t.turnId, inputIds: t.inputs.map((i) => i.inputId) };
+        t.emit({ t: 'session.bound', nativeId: 'native-rebind' });
+        await held;
+        activeTurn = undefined;
+        t.emit({ t: 'text.snapshot', text: 'done', final: true }, { audience: 'answer' });
+      });
+      const mod: ModuleManifest = {
+        id: 'box',
+        kind: 'feature',
+        setup: () => ({
+          start: () => {
+            started = true;
+          },
+          placement: {
+            machines: () => (started ? [machine] : []),
+            adapterFor: (m: string, target: string, x: { cwdOf(key: string): string | undefined; namedOf?(key: string): string | undefined }): HarnessAdapter => ({
+              id: `@${m}/${target}`,
+              adopts: true,
+              detach: async () => undefined,
+              probe: async () => ({ ...(await fake.probe()), caps: { ...(await fake.probe()).caps, resume: true } }),
+              open: async (args) => {
+                const namedModel = x.namedOf?.(args.sessionKey);
+                opened.push({ ...args, instance: `@${m}/${target}`, ...(namedModel !== undefined ? { namedModel } : {}) });
+                const s = await fake.open(args);
+                if (!activeTurn) return s;
+                const adopt = activeTurn;
+                const origEvents = s.events;
+                return Object.assign(s, {
+                  events: (async function* () {
+                    yield { ts: Date.now(), turnId: adopt.turnId, level: 'detail' as const, audience: 'status' as const, durability: 'durable' as const, body: { t: 'turn.adopted' as const, turnId: adopt.turnId, inputIds: adopt.inputIds } };
+                    const doneWait = held.then(() => ({ ts: Date.now(), turnId: adopt.turnId, level: 'primary' as const, audience: 'status' as const, durability: 'durable' as const, body: { t: 'turn.completed' as const, turnId: adopt.turnId, status: 'completed' as const } }));
+                    const it = origEvents[Symbol.asyncIterator]();
+                    let completedEmitted = false;
+                    for (;;) {
+                      const nextEv = it.next();
+                      const winner = completedEmitted ? await nextEv : await Promise.race([nextEv.then((r) => ({ k: 'ev' as const, r })), doneWait.then((ev) => ({ k: 'done' as const, ev }))]);
+                      if ('k' in winner) {
+                        if (winner.k === 'done') {
+                          completedEmitted = true;
+                          activeTurn = undefined;
+                          yield winner.ev;
+                          continue;
+                        }
+                        if (winner.r.done) break;
+                        yield winner.r.value;
+                      } else {
+                        if (winner.done) break;
+                        yield winner.value;
+                      }
+                    }
+                  })(),
+                });
+              },
+              placeOf: (key: string): HarnessPlace => ({
+                machine: m,
+                machineId: 'm_aaaaaaaaaaaaaaaaaaaa',
+                hostname: 'box-a.example',
+                target,
+                kind: target === 'codex' ? 'codex' : 'claude-code',
+                ...(x.cwdOf(key) !== undefined ? { cwd: x.cwdOf(key)! } : {}),
+              }),
+            }),
+            query: async (_m: string, op: 'place.check' | 'models.list', args: Record<string, unknown>) => {
+              if (op === 'models.list')
+                return {
+                  source: { state: 'ok' },
+                  models: [
+                    { name: 'fast', harness: 'claude-code', ready: true },
+                    { name: 'other', harness: 'claude-code', ready: true },
+                    { name: 'codex-fast', harness: 'codex', ready: true },
+                  ],
+                };
+              const name = args.namedModel as string;
+              const kind = name === 'codex-fast' ? 'codex' : 'claude-code';
+              const target = kind === 'codex' ? 'codex' : 'claude';
+              return { target, kind, model: { name, harness: kind, ready: true }, process: name === 'other' ? 'differs' : 'same' };
+            },
+          },
+        }),
+      };
+      return mod;
+    };
+
+    const w1 = await daemon({ dir, raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, makeBox()]) });
+    const c1 = await w1.client();
+    const created = await c1.createSession({ machine: 'box-a', model: 'fast', input: text('turn 1') });
+    const key = created.sessionKey;
+    await until(() => w1.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.started'));
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatchObject({ instance: '@box-a/claude', namedModel: 'fast' });
+
+    // (1) Mid-turn `session.config.set({ model: null })` while turn 1 is still running on `fast`, followed by two consecutive restarts.
+    await c1.setSessionConfig(key, { model: null });
+    await w1.stop();
+
+    const w2 = await daemon({ dir, raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, makeBox()]) });
+    await until(() => opened.length >= 2);
+    expect(opened[1]).toMatchObject({ instance: '@box-a/claude', namedModel: 'fast' });
+    await w2.stop();
+
+    // Consecutive restart while the same turn is still open (`turn.started` -> `config.changed` -> restart #1 -> restart #2).
+    const w3 = await daemon({ dir, raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, makeBox()]) });
+    await until(() => opened.length >= 3);
+    expect(opened[2]).toMatchObject({ instance: '@box-a/claude', namedModel: 'fast' });
+
+    // Finish turn 1, then switch across harness kinds to `codex-fast` (`@box-a/codex`) with `newContext: true`.
+    holdTurn();
+    await until(() => w3.gw.hub.log.read(key, 0).some((e) => e.body.t === 'turn.completed'));
+
+    held = new Promise<void>((r) => (holdTurn = r));
+    const c3 = await w3.client();
+    await c3.setSessionConfig(key, { model: 'codex-fast', newContext: true });
+    await c3.input(key, 'turn 2 on codex');
+    await until(() => w3.gw.hub.log.read(key, 0).filter((e) => e.body.t === 'turn.started').length >= 2);
+    expect(opened.at(-1)).toMatchObject({ instance: '@box-a/codex', namedModel: 'codex-fast' });
+    await w3.stop();
+
+    // (2) Restart during turn 2 on `@box-a/codex` BEFORE `modules.start()` (`machines()` is empty): must still carry `namedModel: 'codex-fast'`.
+    const before = opened.length;
+    const w4 = await daemon({ dir, raw: raw(), moduleRegistry: new ModuleRegistry([...builtinModules.modules, makeBox()]) });
+    await until(() => opened.length > before);
+    expect(opened.at(-1)).toMatchObject({ instance: '@box-a/codex', namedModel: 'codex-fast' });
+    holdTurn();
+    await w4.stop();
+  });
 });
