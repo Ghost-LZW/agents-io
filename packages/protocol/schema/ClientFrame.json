@@ -2200,6 +2200,11 @@
         "note": {
           "maxLength": 200,
           "type": "string"
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
         }
       }
     },
@@ -2331,6 +2336,11 @@
               }
             ]
           }
+        },
+        "child": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
         }
       }
     },
@@ -2424,6 +2434,11 @@
         "note": {
           "minLength": 1,
           "maxLength": 200,
+          "type": "string"
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
           "type": "string"
         }
       }
@@ -2915,6 +2930,11 @@
               "type": "string"
             }
           ]
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
         }
       }
     },
@@ -3267,6 +3287,53 @@
           "type": "string"
         },
         "sessionKey": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "token"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "session.hello",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "token": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "caller.whoami",
+          "type": "string"
+        },
+        "id": {
           "type": "string"
         }
       }

@@ -320,6 +320,10 @@
             "namedModel": {
               "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$",
               "type": "string"
+            },
+            "reachToken": {
+              "pattern": "^aios_(h_[a-z2-7]{16})_([A-Za-z0-9_-]{43})$",
+              "type": "string"
             }
           }
         },
@@ -1313,6 +1317,55 @@
           "type": "object",
           "patternProperties": {
             "^(.*)$": {}
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "t": {
+          "const": "rpc.res",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "value": {},
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message",
+            "retryable"
+          ],
+          "properties": {
+            "code": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "detail": {
+              "type": "object",
+              "patternProperties": {
+                "^(.*)$": {}
+              }
+            }
           }
         }
       }

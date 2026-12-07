@@ -142,7 +142,7 @@ export function planOpen(cmd: Readonly<Record<string, unknown>> & OpenBody, cfg:
   };
 }
 
-/** The open body a binding keeps for a rebuild: the host's fields as sent (the envelope dropped). */
+/** The open body a binding keeps for a rebuild: the host's fields as sent (the envelope and reachToken dropped). */
 export function openBodyOf(cmd: ExecOpenCmd): OpenBody {
   const { harness, cwd, resume, run, instructions, disallowedTools, isolatedPosture, options, pane, namedModel } = cmd;
   return {

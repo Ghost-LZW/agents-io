@@ -104,8 +104,8 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('the frames of each direction and the close codes; a frame of the other direction is refused #PR-1', () => {
-    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'ping', 'pong', 'bye']);
-    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'ping', 'pong', 'bye']);
+    expect(EXEC_HOST_FRAMES).toEqual(['welcome', 'resume', 'ack', 'rack', 'cmd', 'q', 'rpc.res', 'ping', 'pong', 'bye']);
+    expect(EXEC_EXECUTOR_FRAMES).toEqual(['hello', 'ev', 'res', 'qr', 'observed', 'rpc', 'rpc.cancel', 'ping', 'pong', 'bye']);
     expect(check(ExecHostFrame, { t: 'hello', v: 1 })).toBe(false);
     expect(check(ExecExecutorFrame, { t: 'cmd', v: 1 })).toBe(false);
     expect(EXEC_CLOSE).toEqual({ protocol: 4400, revoked: 4403, superseded: 4409, rateLimited: 4429 });
@@ -113,7 +113,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace', agentRpc: 'agent.rpc' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -228,7 +228,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted', agentRpc: 'agent.rpc' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);
@@ -357,5 +357,46 @@ describe('enrollment: invite link, join, machine token (docs/design/host-executo
     expect(wire.EXEC_JOIN.inviteTtlMs).toBe(7 * 24 * 3600 * 1000);
     expect(check(wire.ExecInviteCode, code)).toBe(true);
     expect(check(wire.ExecInviteCode, code.toUpperCase())).toBe(false);
+  });
+
+  it('remote agent reach additions: ExecSessionToken, reachToken in EXEC_OPEN_FIELDS (not refused), rpc/rpc.cancel/rpc.res frames and limits #PR-1 #HX-2', () => {
+    const reachToken = `aios_${hostId}_${secret}`;
+    expect(check(wire.ExecSessionToken, reachToken)).toBe(true);
+    expect(wire.parseSessionTokenHostId(reachToken)).toBe(hostId);
+    expect(wire.parseSessionTokenHostId(`aios_${hostId}_short`)).toBeUndefined();
+    expect(wire.parseSessionTokenHostId('aiom_bad')).toBeUndefined();
+
+    const openWithToken = { ...open, reachToken };
+    expect(errors(ExecHostFrame, openWithToken)).toEqual([]);
+    expect(execRefusedField(openWithToken)).toBeUndefined();
+    expect(wire.EXEC_OPEN_FIELDS).toContain('reachToken');
+    expect(wire.EXEC_REFUSED_FIELDS).not.toContain('reachToken');
+
+    const rpc = { t: 'rpc', id: 'rpc_1', token: reachToken, op: 'listen.next', body: { timeoutMs: 1000 }, deadlineMs: 5000 };
+    expect(errors(ExecExecutorFrame, rpc)).toEqual([]);
+    expect(check(ExecHostFrame, rpc)).toBe(false);
+    expect(wire.parseExecRpc(rpc)).toEqual({ ok: true, frame: rpc });
+
+    const cancel = { t: 'rpc.cancel', id: 'rpc_1' };
+    expect(errors(ExecExecutorFrame, cancel)).toEqual([]);
+    expect(wire.parseExecRpcCancel(cancel)).toEqual({ ok: true, frame: cancel });
+
+    const resOk = { t: 'rpc.res', id: 'rpc_1', ok: true, value: { session: 's:a' } };
+    const resErr = { t: 'rpc.res', id: 'rpc_1', ok: false, error: { code: 'unauthorized', message: 'bad token', retryable: false } };
+    expect(errors(ExecHostFrame, resOk)).toEqual([]);
+    expect(errors(ExecHostFrame, resErr)).toEqual([]);
+    expect(check(ExecExecutorFrame, resOk)).toBe(false);
+    expect(wire.parseExecRpcResult(resOk)).toEqual({ ok: true, frame: resOk });
+    expect(wire.parseExecRpcResult(resErr)).toEqual({ ok: true, frame: resErr });
+    expect(wire.EXEC_RPC_LIMITS).toEqual({
+      maxRequestBytes: 256 * 1024,
+      maxResponseBytes: 512 * 1024,
+      maxInFlightPerLink: 64,
+      defaultDeadlineMs: 15_000,
+      maxPollWaitMs: 30_000,
+      pollWireMarginMs: 5_000,
+      clientConnectTimeoutMs: 5_000,
+      clientRpcMarginMs: 5_000,
+    });
   });
 });

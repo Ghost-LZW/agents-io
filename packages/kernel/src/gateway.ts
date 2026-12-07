@@ -6,8 +6,23 @@ import {
   InboundEnvelope,
   DISPATCH_LIMIT_DEFAULT,
   DISPATCH_LIMIT_MAX,
+  EXEC_RPC_LIMITS,
   PROTOCOL_VERSION,
+  ListenAddRequest,
+  ListenConsentRequest,
+  ListenListRequest,
+  ListenNextRequest,
+  ListenStopRequest,
+  ListenTimerAddRequest,
+  ListenTimerCancelRequest,
+  ListenTimerListRequest,
+  ScheduleDraft,
+  SessionAskRequest,
+  SessionTellRequest,
+  WaitAddRequest,
+  check,
   errors,
+  type CallerWhoamiAnswer,
   filterLaunchFlags,
   formatAddress,
   parseModelContextWindow,
@@ -94,7 +109,6 @@ import {
   type InputRecord,
   type InputSource,
   type ListenItem,
-  type ScheduleDraft,
   type LiveEndpoint,
   type LiveSpeaker,
   type LiveStartArgs,
@@ -282,6 +296,7 @@ import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatche
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
+import { SessionTokenStore } from './session-tokens.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
 import { LOCAL_MACHINE, formatContextUsage, readGitBranchSync, resolveSessionState, resumeCommandFor, shortenHome, whereLine } from './placement.js';
@@ -470,7 +485,7 @@ export interface GatewayOptions {
 
 /** Outcome of a local command, mapped 1:1 onto a `result` frame. */
 /** A frame's answer; a refusal may say what the refused value was and what there is instead (`detail`, the client wire only). */
-export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string; detail?: Record<string, unknown> };
+export type Outcome = { ok: true; value: unknown } | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
 
 /**
  * What is set for one session's future turns (`KernelContext.runConfig.set`: the owner-commands
@@ -792,6 +807,8 @@ export class Gateway {
   private readonly feedDeliverer: FeedDeliverer;
   /** Wake, listen, timers, tell/ask, and echo-proved pane consent (docs/design/agent-reach §13–§14). */
   readonly listen: KernelListen;
+  /** Host-minted, machine-bound session bearer tokens (`HX-3`, `HX-12`). */
+  readonly sessionTokens: SessionTokenStore;
   /** Topics of flat conversations (decision 6), in the log's database. */
   readonly topics: TopicRegistry;
   /** Secret a host presents in `host.hello` (written 0600 next to the socket). */
@@ -1235,6 +1252,7 @@ export class Gateway {
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       agentOf: (key) => this.agentOfSession(key),
       sessionExists: (key) => this.isOurSession(key) && this.sessionExists(key),
+      isSharedSession: (key) => this.isSharedListenSession(key),
       runSettled: (runId) => this.runs.settled(runId),
       // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
       // mirrored there, one end line through the outbox.
@@ -1322,6 +1340,11 @@ export class Gateway {
       ...(rl?.limits ? { limits: rl.limits } : {}),
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
+    });
+    this.sessionTokens = new SessionTokenStore({
+      ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
+      isMachineApproved: (machineId) => this.isExecutorMachineApproved(machineId),
+      currentEsidOfBid: (bid) => this.executorBindingEsid(bid),
     });
     // Feed channel delivery (INVARIANTS FD-1..FD-5): fan out owner requests and feed notices to configured feed.routes.
     this.feedDeliverer = new FeedDeliverer({
@@ -1784,6 +1807,29 @@ export class Gateway {
       hostExternal: (args) => gw().host.externalCallout(args),
       // SE-5: a backend's key is a credential of the daemon too, never an external client's token.
       isHostToken: (token) => token === gw().token || gw().backends.has(token),
+      agentRpc: (req) =>
+        gw().handleSessionRpc(req.token, req.op, req.body, {
+          machineId: req.machineId,
+          ...(req.signal ? { signal: req.signal } : {}),
+        }),
+      mintSessionToken: (args) =>
+        gw().sessionTokens.mint({
+          hostId: args.hostId,
+          sessionKey: args.sessionKey,
+          agent: args.agent ?? gw().agentOfSession(args.sessionKey) ?? '',
+          machineId: args.machineId,
+          bid: args.bid,
+          ...(args.esid !== undefined ? { esid: args.esid } : {}),
+        }),
+      bindSessionTokenEsid: (tokenHash, esid) => gw().sessionTokens.bindEsid(tokenHash, esid),
+      hasActiveSessionToken: (sessionKey, bid) => gw().sessionTokens.hasActiveForBinding(sessionKey, bid),
+      revokeMachineTokens: (machineId) => {
+        gw().sessionTokens.revokeMachine(machineId);
+      },
+      revokeBindingTokens: (bid) => {
+        gw().sessionTokens.revokeBinding(bid);
+      },
+      retryDeferredListen: () => gw().listen.manager.retryDeferred(),
     };
   }
 
@@ -7127,6 +7173,7 @@ ${a.summary}` }],
     if (!provider?.paneClose) return refusal('unsupported', 'this daemon runs no executors; nothing was closed', { sessionKey: key, reason: 'executor_too_old' });
     try {
       const v = await provider.paneClose(placed.machine, key, place.instance, { why: o.why ?? 'close', by: principal ?? 'local', ...(o.force ? { force: true } : {}) });
+      this.sessionTokens.revokeSession(key);
       const state = v.state === 'closed' || v.state === 'not_running' || v.state === 'closing' ? v.state : 'pending';
       const pane = typeof v.pane === 'string' ? { mux: 'herdr', ...(typeof v.server === 'string' ? { server: v.server } : {}), id: v.pane } : undefined;
       return { ok: true, value: { sessionKey: key, state, ...(pane ? { pane } : {}) } satisfies SessionCloseAnswer };
@@ -8320,6 +8367,253 @@ ${a.summary}` }],
       kind: 'notice',
       exitChecked: true,
     });
+  }
+
+  /**
+   * Single shared auth & scope enforcer for both local `session.hello` connections (`machineId: null`)
+   * and remote executor `ExecRpc` calls (`machineId: 'm_...'`).
+   * Enforces `HX-3`, `HX-12`, `SC-3`, and `RF-16`.
+   */
+  async handleSessionRpc(
+    token: string,
+    op: string,
+    body: unknown,
+    ctx: { machineId: string | null; signal?: AbortSignal },
+  ): Promise<Outcome> {
+    if (this.stopped) return { ok: false, code: 'host_unreachable', message: 'daemon is stopping', retryable: true };
+    const row = this.sessionTokens.verify(token, ctx.machineId);
+    if (!row) {
+      return { ok: false, code: 'unauthorized', message: 'invalid, revoked, or wrong-machine session token', retryable: false };
+    }
+    const S = row.session_key;
+    if (!this.isOurSession(S) || !this.sessionExists(S) || this.isSessionEnded(S)) {
+      return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
+    }
+    const isolated = this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S);
+    const agent = this.agentOfSession(S) ?? (row.agent || undefined);
+    if (op === 'caller.whoami') {
+      const machine =
+        ctx.machineId !== null
+          ? (this.executorMachineName(ctx.machineId) ?? this.placement(S)?.machine ?? ctx.machineId)
+          : LOCAL_MACHINE;
+      const value: CallerWhoamiAnswer = {
+        session: S,
+        agent: agent ?? null,
+        machine,
+        scope: 'session',
+        isolated,
+      };
+      return { ok: true, value };
+    }
+    if (isolated) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `session ${S} is isolated or shared; only caller.whoami is allowed`,
+        retryable: false,
+      };
+    }
+
+    const origin = agentOrigin(S, agent);
+    const raw = isPlainObject(body) ? body : undefined;
+    if (!raw) {
+      return { ok: false, code: 'bad_request', message: `${op} requires an object payload`, retryable: false };
+    }
+    const nonRetryable = (o: Outcome): Outcome => (o.ok || o.retryable !== undefined ? o : { ...o, retryable: false });
+    const badSchema = (schema: Parameters<typeof check>[0], value: unknown): Outcome => ({
+      ok: false,
+      code: 'bad_request',
+      message: errors(schema, value).slice(0, 3).join('; ') || `invalid ${op} payload`,
+      retryable: false,
+    });
+
+    switch (op) {
+      case 'listen.add': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenAddRequest, payload)) return badSchema(ListenAddRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        return nonRetryable(await this.listen.add(origin, payload));
+      }
+      case 'listen.next': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenNextRequest, payload)) return badSchema(ListenNextRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        const clampedPayload =
+          payload.waitMs !== undefined
+            ? { ...payload, waitMs: Math.min(payload.waitMs, EXEC_RPC_LIMITS.maxPollWaitMs) }
+            : payload;
+        return nonRetryable(await this.listen.next(origin, clampedPayload, ctx.signal));
+      }
+      case 'listen.list': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenListRequest, payload)) return badSchema(ListenListRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        return nonRetryable(this.listen.list(origin, payload));
+      }
+      case 'listen.stop': {
+        if (!check(ListenStopRequest, raw)) return badSchema(ListenStopRequest, raw);
+        return nonRetryable(await this.listen.stopListener(origin, raw));
+      }
+      case 'listen.consent': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenConsentRequest, payload)) return badSchema(ListenConsentRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        return nonRetryable(await this.listen.consent(origin, payload));
+      }
+      case 'listen.timer.add': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenTimerAddRequest, payload)) return badSchema(ListenTimerAddRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        return nonRetryable(await this.listen.addTimer(origin, payload));
+      }
+      case 'listen.timer.list': {
+        const payload = { ...raw, target: raw.target ?? S };
+        if (!check(ListenTimerListRequest, payload)) return badSchema(ListenTimerListRequest, payload);
+        if (payload.target !== S) return { ok: false, code: 'forbidden', message: `session ${S} may only operate ${S}`, retryable: false };
+        return nonRetryable(this.listen.listTimers(origin, payload));
+      }
+      case 'listen.timer.cancel': {
+        if (!check(ListenTimerCancelRequest, raw)) return badSchema(ListenTimerCancelRequest, raw);
+        return nonRetryable(await this.listen.cancelTimer(origin, raw));
+      }
+      case 'session.tell': {
+        if (!check(SessionTellRequest, raw)) return badSchema(SessionTellRequest, raw);
+        return nonRetryable(await this.listen.tell(origin, raw));
+      }
+      case 'session.ask': {
+        if (!check(SessionAskRequest, raw)) return badSchema(SessionAskRequest, raw);
+        return nonRetryable(await this.listen.ask(origin, raw));
+      }
+      case 'wait.add': {
+        const payload = { ...raw, waiter: raw.waiter ?? { session: S } };
+        if (!check(WaitAddRequest, payload)) return badSchema(WaitAddRequest, payload);
+        if (!payload.waiter || !('session' in payload.waiter) || payload.waiter.session !== S) {
+          return { ok: false, code: 'forbidden', message: `session ${S} may only name { session: ${S} } as waiter`, retryable: false };
+        }
+        return nonRetryable(await this.waits.add(origin, payload));
+      }
+      case 'wait.list': {
+        if (raw.waiter !== undefined && raw.waiter !== S) {
+          return { ok: false, code: 'forbidden', message: `session ${S} may only list waits for ${S}`, retryable: false };
+        }
+        if (raw.child !== undefined && (typeof raw.child !== 'string' || !raw.child)) {
+          return { ok: false, code: 'bad_request', message: 'wait.list child must be a non-empty string', retryable: false };
+        }
+        return nonRetryable(
+          this.waits.list(origin, {
+            ...(typeof raw.child === 'string' ? { child: raw.child } : {}),
+            waiter: S,
+          }),
+        );
+      }
+      case 'wait.remove': {
+        if (typeof raw.waitId !== 'string' || !raw.waitId) {
+          return { ok: false, code: 'bad_request', message: 'wait.remove requires waitId', retryable: false };
+        }
+        return nonRetryable(this.waits.remove(origin, raw.waitId));
+      }
+      case 'wait.resume': {
+        if (typeof raw.waitId !== 'string' || !raw.waitId) {
+          return { ok: false, code: 'bad_request', message: 'wait.resume requires waitId', retryable: false };
+        }
+        return nonRetryable(this.waits.resume(origin, raw.waitId));
+      }
+      case 'schedule.put': {
+        if (!isPlainObject(raw.schedule)) {
+          return { ok: false, code: 'bad_request', message: 'schedule.put requires a schedule object', retryable: false };
+        }
+        const draftRaw = raw.schedule;
+        // P0-1 (SC-3): unconditionally forbid message/host actions and any route on session-token schedule calls.
+        if (draftRaw.action === 'message' || draftRaw.action === 'host') {
+          return { ok: false, code: 'forbidden', message: `session ${S} cannot set ${draftRaw.action} schedules`, retryable: false };
+        }
+        if (draftRaw.action !== undefined && draftRaw.action !== 'turn') {
+          return { ok: false, code: 'bad_request', message: 'invalid schedule action', retryable: false };
+        }
+        if (draftRaw.route !== undefined) {
+          return { ok: false, code: 'forbidden', message: 'a route cannot be set on a session-scoped schedule (SC-3)', retryable: false };
+        }
+        if (draftRaw.target !== undefined) {
+          if (!isPlainObject(draftRaw.target) || draftRaw.target.sessionKey !== S) {
+            return { ok: false, code: 'forbidden', message: `a schedule of yours starts turns in your own session (${S}) only`, retryable: false };
+          }
+        }
+        const normalized = { ...draftRaw, action: 'turn' as const, target: { sessionKey: S } };
+        if (!check(ScheduleDraft, normalized)) return badSchema(ScheduleDraft, normalized);
+        const r = await this.agentSchedule(S, normalized, undefined);
+        return r.ok
+          ? { ok: true, value: { schedule: r.schedule } }
+          : { ok: false, code: r.code === 'invalid' ? 'bad_request' : r.code, message: r.message, retryable: false };
+      }
+      case 'schedule.list': {
+        if (raw.sessionKey !== undefined) {
+          if (typeof raw.sessionKey !== 'string' || !raw.sessionKey) {
+            return { ok: false, code: 'bad_request', message: 'schedule.list sessionKey must be a non-empty string', retryable: false };
+          }
+          if (raw.sessionKey !== S) {
+            return { ok: false, code: 'forbidden', message: `session ${S} may only list its own schedules`, retryable: false };
+          }
+        }
+        const schedules = this.listSchedules(S).filter((s) => s.target?.sessionKey === S || s.createdBy === `session:${S}`);
+        return { ok: true, value: { schedules } };
+      }
+      case 'schedule.remove': {
+        if (typeof raw.scheduleId !== 'string' || !raw.scheduleId) {
+          return { ok: false, code: 'bad_request', message: 'schedule.remove requires scheduleId', retryable: false };
+        }
+        const r = await this.removeSchedule(origin, raw.scheduleId);
+        return r.ok
+          ? { ok: true, value: { scheduleId: raw.scheduleId, removed: r.removed } }
+          : { ok: false, code: r.code, message: r.message, retryable: false };
+      }
+      default:
+        return { ok: false, code: 'forbidden', message: `operation ${op} is not allowed for session tokens`, retryable: false };
+    }
+  }
+
+  private isExecutorMachineApproved(machineId: string): boolean {
+    try {
+      const hasTable = this.records.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'module_executors_machines'")
+        .get();
+      if (!hasTable) return true;
+      const row = this.records.db
+        .prepare("SELECT state FROM module_executors_machines WHERE tenant = '' AND machine_id = ?")
+        .get(machineId) as { state: string } | undefined;
+      return row?.state === 'approved';
+    } catch {
+      return false;
+    }
+  }
+
+  private executorBindingEsid(bid: string): string | undefined {
+    try {
+      const hasTable = this.records.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'module_executors_sessions'")
+        .get();
+      if (!hasTable) return undefined;
+      const row = this.records.db
+        .prepare('SELECT esid FROM module_executors_sessions WHERE bid = ?')
+        .get(bid) as { esid: string | null } | undefined;
+      return row?.esid ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private executorMachineName(machineId: string): string | undefined {
+    try {
+      const hasTable = this.records.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'module_executors_machines'")
+        .get();
+      if (!hasTable) return undefined;
+      const row = this.records.db
+        .prepare("SELECT name FROM module_executors_machines WHERE tenant = '' AND machine_id = ?")
+        .get(machineId) as { name: string } | undefined;
+      return row?.name;
+    } catch {
+      return undefined;
+    }
   }
 
   /** Whether `target` names a known session (or has an active listener / consent record). */
@@ -11141,6 +11435,7 @@ ${a.summary}` }],
     await within(new Promise(() => {}), 50);
     this.watches.registry.close();
     this.listen.close();
+    this.sessionTokens.close();
     this.waits.close();
     this.hostQueue.close();
     // Anything still sending keeps its in-flight mark; the next start settles it as unknown.
@@ -12151,6 +12446,10 @@ function isBackendOrigin(origin: Origin): boolean {
   if (typeof origin.principal?.id === 'string' && origin.principal.id.startsWith('backend:')) return true;
   if (typeof origin.via === 'string' && origin.via.startsWith('backend:')) return true;
   return false;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function agentSessionKeyOf(origin: Origin): string | undefined {

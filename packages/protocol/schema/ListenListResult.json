@@ -156,6 +156,11 @@
           "note": {
             "maxLength": 200,
             "type": "string"
+          },
+          "clientId": {
+            "minLength": 1,
+            "maxLength": 256,
+            "type": "string"
           }
         }
       }

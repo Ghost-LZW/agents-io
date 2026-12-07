@@ -438,6 +438,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
 
   async close(reason: string): Promise<void> {
     if (this.ended) return;
+    this.host.revokeBindingTokens(this.bid);
     this.host.enqueue(this.bid, 'close', execCid.close(this.bid, this.host.hostEpoch, this.gen), { gen: this.gen, reason });
     this.host.pump();
     this.end();

@@ -4882,6 +4882,59 @@
       "type": "object",
       "required": [
         "t",
+        "id",
+        "token",
+        "op",
+        "body"
+      ],
+      "properties": {
+        "t": {
+          "const": "rpc",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "token": {
+          "pattern": "^aios_(h_[a-z2-7]{16})_([A-Za-z0-9_-]{43})$",
+          "type": "string"
+        },
+        "op": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        },
+        "body": {},
+        "deadlineMs": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id"
+      ],
+      "properties": {
+        "t": {
+          "const": "rpc.cancel",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
         "ts"
       ],
       "properties": {

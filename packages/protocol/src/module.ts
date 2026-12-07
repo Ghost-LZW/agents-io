@@ -318,6 +318,11 @@ export type KernelWatchResult = { ok: true; watch: Watch } | { ok: false; code: 
 /** How a watch the kernel was asked to remove ended (`KernelContext.watches.remove`). */
 export type KernelUnwatchResult = { ok: true; removed: boolean } | { ok: false; code: string; message: string };
 
+/** Result of a session-scoped agent RPC dispatched through `KernelContext.agentRpc`. */
+export type KernelAgentRpcResult =
+  | { ok: true; value: unknown }
+  | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
+
 /** How a schedule the kernel was asked to set ended (`KernelContext.schedules.add` / `addAs`). */
 export type KernelScheduleResult = { ok: true; schedule: ScheduleView } | { ok: false; code: string; message: string };
 
@@ -1436,4 +1441,18 @@ export interface KernelContext {
     /** Whether `token` is the host token (a module never gets the token itself). */
     isToken(token: string): boolean;
   };
+  /** Execute an agent-scoped RPC on behalf of a bearer session token (`Gateway.handleSessionRpc`). */
+  agentRpc?(req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }): Promise<KernelAgentRpcResult>;
+  /** Mint a host-bound, machine-bound bearer session token (returns plaintext token + SHA-256 hash). */
+  mintSessionToken?(args: { hostId: string; sessionKey: string; agent?: string; machineId: string; bid: string; esid?: string }): { token: string; tokenHash: string };
+  /** Associate a minted session token hash with the compute binding `esid` once opened. */
+  bindSessionTokenEsid?(tokenHash: string, esid: string): void;
+  /** Whether `(sessionKey, bid)` already holds an active (unrevoked) session token. */
+  hasActiveSessionToken?(sessionKey: string, bid: string): boolean;
+  /** Revoke every session token bound to `machineId`. */
+  revokeMachineTokens?(machineId: string): void;
+  /** Revoke every session token bound to `bid`. */
+  revokeBindingTokens?(bid: string): void;
+  /** Retry deferred wake deliveries after a machine comes live. */
+  retryDeferredListen?(): void;
 }

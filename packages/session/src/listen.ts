@@ -84,6 +84,7 @@ export interface AddListenerInput {
   ttlMinutes?: number;
   madeBy: string;
   note?: string;
+  clientId?: string;
 }
 
 export type AddListenerResult =
@@ -149,6 +150,7 @@ type RawListener = {
   stopped_at: number | null;
   made_by: string;
   note: string | null;
+  client_id: string | null;
 };
 
 type RawItem = {
@@ -192,6 +194,7 @@ type RawTimer = {
   fired_at: number | null;
   cancelled_at: number | null;
   made_by: string;
+  client_id: string | null;
 };
 
 function toListener(r: RawListener): Listener {
@@ -209,6 +212,7 @@ function toListener(r: RawListener): Listener {
     ...(r.stopped_at !== null ? { stoppedAt: Number(r.stopped_at) } : {}),
     madeBy: r.made_by,
     ...(r.note !== null ? { note: r.note } : {}),
+    ...(r.client_id !== null ? { clientId: r.client_id } : {}),
   };
 }
 
@@ -265,6 +269,7 @@ function toTimer(r: RawTimer): ListenTimer {
     ...(r.fired_at !== null ? { firedAt: Number(r.fired_at) } : {}),
     ...(r.cancelled_at !== null ? { cancelledAt: Number(r.cancelled_at) } : {}),
     madeBy: r.made_by,
+    ...(r.client_id !== null ? { clientId: r.client_id } : {}),
   };
 }
 
@@ -312,7 +317,8 @@ export class ListenManager {
         last_polled_at INTEGER,
         stopped_at INTEGER,
         made_by TEXT NOT NULL,
-        note TEXT
+        note TEXT,
+        client_id TEXT
       );
       CREATE INDEX IF NOT EXISTS listeners_target_state ON listeners (target, state);
 
@@ -358,7 +364,8 @@ export class ListenManager {
         created_at INTEGER NOT NULL,
         fired_at INTEGER,
         cancelled_at INTEGER,
-        made_by TEXT NOT NULL
+        made_by TEXT NOT NULL,
+        client_id TEXT
       );
       CREATE INDEX IF NOT EXISTS listen_timers_armed ON listen_timers (state, fire_at);
 
@@ -369,12 +376,22 @@ export class ListenManager {
       ) WITHOUT ROWID;
     `);
 
+    // P0-8: idempotent SQLite migration for `client_id` on pre-existing DBs before creating unique indexes.
+    const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
+    if (!listenerCols.includes('client_id')) this.db.exec('ALTER TABLE listeners ADD COLUMN client_id TEXT');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listeners_dedup ON listeners (target, made_by, client_id) WHERE client_id IS NOT NULL');
+
+    const timerCols = (this.db.prepare('PRAGMA table_info(listen_timers)').all() as { name: string }[]).map((c) => c.name);
+    if (!timerCols.includes('client_id')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN client_id TEXT');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listen_timers_dedup ON listen_timers (target, made_by, client_id) WHERE client_id IS NOT NULL');
+
     const p = (sql: string) => this.db.prepare(sql);
     this.q = {
       // Listeners
       lPut: p(
-        'INSERT INTO listeners (id, target, channel_json, kinds_json, children_json, wait_ids_json, state, created_at, expires_at, last_polled_at, stopped_at, made_by, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET channel_json=excluded.channel_json, kinds_json=excluded.kinds_json, children_json=excluded.children_json, wait_ids_json=excluded.wait_ids_json, state=excluded.state, expires_at=excluded.expires_at, last_polled_at=excluded.last_polled_at, stopped_at=excluded.stopped_at, note=excluded.note',
+        'INSERT INTO listeners (id, target, channel_json, kinds_json, children_json, wait_ids_json, state, created_at, expires_at, last_polled_at, stopped_at, made_by, note, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET channel_json=excluded.channel_json, kinds_json=excluded.kinds_json, children_json=excluded.children_json, wait_ids_json=excluded.wait_ids_json, state=excluded.state, expires_at=excluded.expires_at, last_polled_at=excluded.last_polled_at, stopped_at=excluded.stopped_at, note=excluded.note, client_id=excluded.client_id',
       ),
+      lByDedup: p('SELECT * FROM listeners WHERE target = ? AND made_by = ? AND client_id = ?'),
       lGet: p('SELECT * FROM listeners WHERE id = ?'),
       lByTarget: p('SELECT * FROM listeners WHERE target = ? ORDER BY created_at ASC'),
       lAll: p('SELECT * FROM listeners ORDER BY created_at ASC'),
@@ -402,8 +419,9 @@ export class ListenManager {
       ),
       // Timers
       tPut: p(
-        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, made_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, made_by, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ),
+      tByDedup: p('SELECT * FROM listen_timers WHERE target = ? AND made_by = ? AND client_id = ?'),
       tGet: p('SELECT * FROM listen_timers WHERE id = ?'),
       tAll: p('SELECT * FROM listen_timers ORDER BY fire_at ASC, created_at ASC'),
       tByTarget: p('SELECT * FROM listen_timers WHERE target = ? ORDER BY fire_at ASC, created_at ASC'),
@@ -500,12 +518,28 @@ export class ListenManager {
     return prior ? toItem(prior) : undefined;
   }
 
+  /** Look up an existing listener by `(target, madeBy, clientId)` for idempotency checks. */
+  findListenerByClientId(target: string, madeBy: string, clientId: string): Listener | undefined {
+    const prior = this.q.lByDedup!.get(target.trim(), madeBy, clientId) as RawListener | undefined;
+    return prior ? toListener(prior) : undefined;
+  }
+
+  /** Look up an existing timer by `(target, madeBy, clientId)` for idempotency checks. */
+  findTimerByClientId(target: string, madeBy: string, clientId: string): ListenTimer | undefined {
+    const prior = this.q.tByDedup!.get(target.trim(), madeBy, clientId) as RawTimer | undefined;
+    return prior ? toTimer(prior) : undefined;
+  }
+
   // ---- Listeners ----------------------------------------------------------
 
   addListener(input: AddListenerInput): AddListenerResult {
     this.sweepExpired();
     const target = input.target.trim();
     if (!target) return { ok: false, code: 'bad_request', message: 'target is required' };
+    if (input.clientId !== undefined) {
+      const prior = this.findListenerByClientId(target, input.madeBy, input.clientId);
+      if (prior) return { ok: true, listener: prior };
+    }
     const kinds = dedupeKinds(input.kinds?.length ? input.kinds : [...LISTEN_KINDS]);
     const ttlMinutes = Math.min(Math.max(1, input.ttlMinutes ?? this.limits.defaultMinutes), this.limits.maxMinutes);
     const now = this.now();
@@ -533,6 +567,7 @@ export class ListenManager {
       expiresAt: now + ttlMinutes * 60_000,
       madeBy: input.madeBy,
       ...(input.note ? { note: cleanOneLine(input.note, 200) } : {}),
+      ...(input.clientId !== undefined ? { clientId: input.clientId } : {}),
     };
 
     this.tx(() => {
@@ -554,6 +589,7 @@ export class ListenManager {
         null,
         listener.madeBy,
         listener.note ?? null,
+        listener.clientId ?? null,
       );
     });
 
@@ -795,14 +831,14 @@ export class ListenManager {
    * Claim up to `maxBatch` pending items for `target` atomically in one transaction.
    * Marks them `delivered`.
    */
-  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[]): { items: ListenItem[]; remaining: number } {
+  claimBatch(target: string, maxBatch = this.limits.maxBatch, kinds?: readonly ListenKind[], child?: string): { items: ListenItem[]; remaining: number } {
     const cap = Math.min(Math.max(1, maxBatch), this.limits.maxBatch);
     const now = this.now();
     const claimed: ListenItem[] = [];
     this.tx(() => {
       const candidates = (this.q.iPending!.all(target, 1000) as RawItem[])
         .map(toItem)
-        .filter((i) => !this.inFlightItems.has(i.id) && (!kinds?.length || kinds.includes(i.kind)))
+        .filter((i) => !this.inFlightItems.has(i.id) && (!kinds?.length || kinds.includes(i.kind)) && (child === undefined || i.child === child))
         .slice(0, cap);
       for (const item of candidates) {
         const res = this.q.iMarkDelivered!.run(now, item.id);
@@ -820,15 +856,18 @@ export class ListenManager {
    */
   async next(
     target: string,
-    o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[] } = {},
+    o: { waitMs?: number; once?: boolean; maxBatch?: number; kinds?: ListenKind[]; child?: string } = {},
     signal?: AbortSignal,
   ): Promise<ListenNextResult> {
+    if (signal?.aborted) {
+      return { target, items: [], remaining: this.pendingCount(target) };
+    }
     this.sweepExpired();
     this.q.lTouchPoll!.run(this.now(), target);
     const maxBatch = Math.min(Math.max(1, o.maxBatch ?? this.limits.maxBatch), this.limits.maxBatch);
     const waitMs = Math.min(Math.max(0, o.waitMs ?? 0), this.limits.maxWaitMs);
 
-    const first = this.claimBatch(target, maxBatch, o.kinds);
+    const first = this.claimBatch(target, maxBatch, o.kinds, o.child);
     if (first.items.length > 0 || waitMs <= 0 || this.stopped || signal?.aborted) {
       return { target, items: first.items, remaining: first.remaining, ...(first.items.length === 0 && waitMs > 0 ? { timedOut: true } : {}) };
     }
@@ -855,7 +894,7 @@ export class ListenManager {
         // Disconnect leaves items pending (never claims after abort).
         return { target, items: [], remaining: this.pendingCount(target) };
       }
-      const claimed = this.claimBatch(target, maxBatch, o.kinds);
+      const claimed = this.claimBatch(target, maxBatch, o.kinds, o.child);
       if (claimed.items.length > 0) {
         return { target, items: claimed.items, remaining: claimed.remaining };
       }
@@ -943,10 +982,15 @@ export class ListenManager {
 
   // ---- Durable follow-up timers -------------------------------------------
 
-  addTimer(o: { target: string; delayMs?: number; fireAt?: number; note: string; madeBy: string }): { ok: true; timer: ListenTimer } | { ok: false; code: 'bad_request' | 'limit'; message: string } {
+  addTimer(o: { target: string; delayMs?: number; fireAt?: number; note: string; madeBy: string; clientId?: string }): { ok: true; timer: ListenTimer } | { ok: false; code: 'bad_request' | 'limit'; message: string } {
     const target = o.target.trim();
     const note = cleanOneLine(o.note, this.limits.timerNoteMaxChars);
     if (!target || !note) return { ok: false, code: 'bad_request', message: 'target and note are required' };
+    // P0-8: deduplicate by (target, madeBy, clientId) BEFORE checking `armedCount >= maxTimersPerTarget`.
+    if (o.clientId !== undefined) {
+      const prior = this.findTimerByClientId(target, o.madeBy, o.clientId);
+      if (prior) return { ok: true, timer: prior };
+    }
     const now = this.now();
     const fireAt = o.fireAt !== undefined ? Math.floor(o.fireAt) : o.delayMs !== undefined ? now + o.delayMs : NaN;
     if (!Number.isFinite(fireAt)) return { ok: false, code: 'bad_request', message: 'delayMs or fireAt is required' };
@@ -965,8 +1009,9 @@ export class ListenManager {
       state: 'armed',
       createdAt: now,
       madeBy: o.madeBy,
+      ...(o.clientId !== undefined ? { clientId: o.clientId } : {}),
     };
-    this.q.tPut!.run(timer.id, timer.target, timer.fireAt, timer.note, timer.state, timer.createdAt, null, null, timer.madeBy);
+    this.q.tPut!.run(timer.id, timer.target, timer.fireAt, timer.note, timer.state, timer.createdAt, null, null, timer.madeBy, timer.clientId ?? null);
     if (fireAt <= now) {
       this.fireDueTimers();
     } else if (this.started) {

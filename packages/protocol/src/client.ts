@@ -749,6 +749,8 @@ export const ClientFrame = Type.Union([
    * frames. Refused, it stays a client connection (`unsupported`: no running module of that id takes
    * connections; `forbidden`: the connection said `host.hello`, or subscribed; else the module's code).
    */
+  Type.Object({ v: V, type: Type.Literal('session.hello'), id: Type.String(), token: Type.String({ minLength: 1 }) }),
+  Type.Object({ v: V, type: Type.Literal('caller.whoami'), id: Type.String() }),
   Type.Object({ v: V, type: Type.Literal('module.connect'), id: Type.String(), module: Type.String(), hello: Type.Optional(Type.Unknown()) }),
 ]);
 export type ClientFrame = Static<typeof ClientFrame>;
@@ -1631,6 +1633,24 @@ export const ServerFrame = Type.Union([
 ]);
 export type ServerFrame = Static<typeof ServerFrame>;
 
+export const CallerWhoamiAnswer = Type.Object({
+  session: Type.Union([Type.String(), Type.Null()]),
+  agent: Type.Union([Type.String(), Type.Null()]),
+  machine: Type.String(),
+  scope: Type.Union([Type.Literal('session'), Type.Literal('owner')]),
+  isolated: Type.Boolean(),
+});
+export type CallerWhoamiAnswer = Static<typeof CallerWhoamiAnswer>;
+
+export const SessionHelloAnswer = Type.Object({
+  session: Type.String(),
+  agent: Type.Union([Type.String(), Type.Null()]),
+  machine: Type.String(),
+  scope: Type.Literal('session'),
+  isolated: Type.Boolean(),
+});
+export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
+
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

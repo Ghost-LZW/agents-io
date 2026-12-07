@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -12,6 +12,7 @@ import { allowed, PaneHerdr, shellReady } from '../src/pane/herdr.js';
 import { cleanPanes } from '../src/pane/clean.js';
 import { endProcess, type CloseDeps } from '../src/pane/close.js';
 import { LaunchServer, launchEnv, launchLine, paneLaunch } from '../src/pane/launch.js';
+import { sessionTokenPath } from '../src/paths.js';
 import { FakeHost, HOST_ID, bid, fakeHarness, input, loader, quietLog, run, setup, tmp } from './helpers.js';
 import { MENU_OPTIONS, menuScreen, workingScreen, type MenuName } from './observe/menus.js';
 import { fakeHerdr, flag, writeRegistry, writeTurn, type FakeHerdrState, type StubStart } from './pane/helpers.js';
@@ -278,7 +279,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('opens one new tab in the checked directory, waits for its shell, then the first turn launches Claude Code there on the executor uuid and the model, with the executor environment; it binds and becomes ready; its first turn is the host turn (consumed once); a second input is typed into the pane #OV-4', async () => {
     const t = await start();
     const hello = await t.host.hello();
-    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace']);
+    expect(hello.exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc']);
     const opened = await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
     expect(opened).toMatchObject({ ok: true, value: { mode: 'opened', hosting: 'pane', pane: { mux: 'herdr', server: 'default', id: 'w1:p2' }, cwd: realpathSync(t.app), paneStart: { state: 'pending' } } });
     expect(t.herdr.tabs).toEqual([{ server: 'default', cwd: realpathSync(t.app), label: 'Fix the README', pane: 'w1:p2' }]);
@@ -490,7 +491,7 @@ describe('open with pane, through aio-exec run #PL-9', () => {
   it('without process.execve the executor does not list pane and a pane open is pane_unsupported; headless sessions run as before', async () => {
     const t = await start({ execve: false });
     const hello = t.host.link.frames.find((f) => f.t === 'hello');
-    expect(hello.exec.features).toEqual(['query', 'models', 'respond', 'respond.driven', 'past', 'origin', 'past.info', 'item.diff', 'item.diff.outside', 'workspace']);
+    expect(hello.exec.features).toEqual(['query', 'models', 'respond', 'respond.driven', 'past', 'origin', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc']);
     expect(await t.host.cmd(paneOpen(1, 1))).toMatchObject({ ok: false, error: { code: 'pane_unsupported', detail: { reason: 'executor_too_old' } } });
     expect(t.logs.join('\n')).toContain('panes are off');
     expect(t.herdr.tabs).toEqual([]);
@@ -1060,7 +1061,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
    * for it (a signal is recorded, never sent): SIGTERM ends it (herdr then says the pane exited)
    * unless `ignoreTerm`.
    */
-  async function up(o: StartOptions & { ignoreTerm?: boolean; registry?: 'idle' | 'busy' } = {}) {
+  async function up(o: StartOptions & { ignoreTerm?: boolean; registry?: 'idle' | 'busy'; reachToken?: string } = {}) {
     const p = { gone: false, start: 100 };
     const kills: [number, string][] = [];
     let f!: FakeHerdrState;
@@ -1084,7 +1085,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
       },
     });
     f = t.herdr;
-    await t.host.cmd({ ...paneOpen(1, 1), cwd: t.app });
+    await t.host.cmd({ ...paneOpen(1, 1, o.reachToken ? { reachToken: o.reachToken } : {}), cwd: t.app });
     await t.host.cmd(turn(2, 'turn_1', 'hi'));
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed'));
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'session.bound' && (b as { observe?: { input?: string } }).observe?.input === 'pane'));
@@ -1127,6 +1128,28 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
     expect(await t.host.cmd({ ...turn(5, 'turn_2', 'again'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
     expect(t.herdr.tabs.map((x) => x.pane)).toEqual(['w1:p2', 'w1:p3']);
     expect(t.herdr.starts[1]!.argv).toEqual([t.claude, '--resume', t.uuid, '--model', 'claude-fast-1', '--permission-mode', 'default', '--', 'again']);
+    await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
+  }, 20_000);
+
+  it('paneClose deletes the persisted session token and subsequent reopen uses the host fresh reachToken (P0-2 / PL-11) #HX-12 #PL-11', async () => {
+    const t1 = `aios_${HOST_ID}_${'T'.repeat(43)}`;
+    const t2 = `aios_${HOST_ID}_${'U'.repeat(43)}`;
+    const t = await up({ reachToken: t1 });
+    expect(t.herdr.starts[0]!.env.AIO_SESSION_PASS).toBe(t1);
+    const tokFile = sessionTokenPath(t.stateDir, HOST_ID, B);
+    expect(readFileSync(tokFile, 'utf8')).toBe(t1);
+
+    expect(await t.host.cmd(close(3, 'c-tok'))).toMatchObject({ ok: true, value: { state: 'closed' } });
+    expect(existsSync(tokFile)).toBe(false);
+    await t.host.waitFor(() => t.host.evs(B).find((e) => e.closed));
+
+    t.p.gone = false;
+    t.p.start = 200;
+    const reopened = await t.host.cmd({ ...paneOpen(4, 2, { esid: `e_${'a'.repeat(26)}`, reachToken: t2 }), cwd: t.app });
+    expect(reopened, JSON.stringify(reopened)).toMatchObject({ ok: true, value: { paneStart: { state: 'pending' } } });
+    expect(readFileSync(tokFile, 'utf8')).toBe(t2);
+    expect(await t.host.cmd({ ...turn(5, 'turn_2', 'resumed'), gen: 2 })).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    expect(t.herdr.starts[1]!.env.AIO_SESSION_PASS).toBe(t2);
     await t.host.waitFor(() => bodies(t.host).find((b) => b.t === 'turn.completed' && b.turnId === 'turn_2'));
   }, 20_000);
 
@@ -1329,7 +1352,7 @@ describe('closing what it opened (session-placement §5.7; PL-9 as amended) #PL-
 
   it('pane.tabs lists the tabs its journal says it opened with their state now, read only; hello lists pane.close', async () => {
     const t = await up();
-    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace']);
+    expect((await t.host.hello()).exec?.features).toEqual(['query', 'pane', 'models', 'respond', 'respond.driven', 'past', 'pane.close', 'origin', 'pane.tab', 'listen.line', 'past.info', 'item.diff', 'item.diff.outside', 'workspace', 'agent.rpc']);
     const ask = async (qid: string) => {
       t.host.send({ t: 'q', qid, op: 'pane.tabs', args: {} });
       return (await t.host.waitFor(() => t.host.link.frames.find((f) => f.t === 'qr' && f.qid === qid))).value.tabs;

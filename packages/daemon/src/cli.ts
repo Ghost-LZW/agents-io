@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, EXEC_RPC_LIMITS, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -30,6 +30,7 @@ import {
   harnessModuleCommands,
   readConfigFile,
   readTokenFile,
+  sessionTokenFromEnv,
   tenantEnv,
   tenantsSettings,
   testHooksFromEnv,
@@ -108,6 +109,8 @@ local ends (as the local principal)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
+  aio whoami    [--json]                                              (who this connection is: owner scope, or session key and isolation
+                                                                       when running under a session pass)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
@@ -115,11 +118,12 @@ local ends (as the local principal)
   aio ask       <target> <line…> [--body <text>] [--from <session>] [--waiter <person|session>] [--id <id>] [--json]
                                                                       (send a REQUEST (expect: reply) to another session; requires a waiter or
                                                                        an active listener on --from (else 65 no_waiter); for a notice use aio tell)
-  aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--max <n>] [--json]
-                add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--json]
+  aio listen    [--once] [--wait] [--timeout <dur>] [--target <key>] [--child <key>] [--max <n>] [--json]
+                wait [--timeout <dur>] [--for kinds] [--target <key>] [--child <key>] [--max <n>] [--json]
+                add [--target <key>] [--via queue|wait|exit|input|line] [--for tell,session,timer,ask,answer] [--child <k1,k2>] [--ttl <dur>] [--note <t>] [--id <id>] [--json]
                 status [--target <key>] [--all] [--json] | stop <id> [--json]
                 consent (request|status|revoke) <target> | consent verify <target> <code> [--json]
-                timer add <target> <delay> <note…> | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
+                timer add <target> <delay> <note…> [--id <id>] | timer list [--target <key>] [--all] | timer cancel <id>   [--json]
                                                                       (wake a session on tells, child session events, or durable timers;
                                                                        --once claims pending items (with --timeout/--wait: long-polls, exit 124 on timeout);
                                                                        pane typing (line/observed input) requires echo-proved consent from inside that pane)
@@ -1732,7 +1736,13 @@ async function deliveriesCmd(a: CliArgs): Promise<number> {
 async function requestsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--json]');
   const sessionKey = str(a, 'session');
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
   try {
     try {
       const r = await client.requestsList(sessionKey ? { sessionKey } : {});
@@ -1746,13 +1756,11 @@ async function requestsCmd(a: CliArgs): Promise<number> {
       if (!(e instanceof CommandError)) throw e;
       if (e.code === 'invalid_frame' || e.code === 'unsupported') {
         if (!(await requestsSupported(client))) return 69;
-        console.error(e.message);
-        return 65;
+        return emitCliError(a, e, 65);
       }
-      console.error(e.message);
-      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
-      if (e.code === 'not_found') return 65;
-      return exitCodeFor(e);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
+      if (e.code === 'not_found') return emitCliError(a, e, 65);
+      return emitCliError(a, e);
     }
   } finally {
     client.close();
@@ -2624,8 +2632,17 @@ async function waitCmd(a: CliArgs): Promise<number> {
     throw new ConfigError((e as WatchSpecError).message);
   }
   const socket = socketOf(a);
-  let client = await LocalClient.connect(socket);
+  let client: LocalClient;
   try {
+    client = await LocalClient.connect(socket);
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    if (client.isSessionTokenMode) {
+      return await waitSessionMode(a, client, first, { events, route, untilRaw, detach, waiterFlag, limit, timeoutMs });
+    }
     const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
     const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
     if (child === undefined) throw new ConfigError(`aio wait: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
@@ -2662,7 +2679,15 @@ async function waitCmd(a: CliArgs): Promise<number> {
         wait = doneRun;
       } else {
         // Add the replacement watch FIRST so a failed add or concurrent completion never leaves the child unwatched.
-        wait = await waitsCall(client.waitAdd({ child: { sessionKey: child }, waiter: waiterSpec, until, events: want }));
+        wait = await waitsCall(
+          client.waitAdd({
+            child: { sessionKey: child },
+            waiter: waiterSpec,
+            until,
+            events: want,
+            ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
+          }),
+        );
         for (const prior of active) {
           if (prior.id === wait.id || typeof prior.until !== 'string' || !sameRoute(prior)) continue;
           const isPriorWatch = isRun ? prior.until === 'end' : prior.until === 'turn' || prior.events.includes('turn');
@@ -2695,7 +2720,14 @@ async function waitCmd(a: CliArgs): Promise<number> {
       const differs = (route !== undefined && route !== hasRoute) || (events !== undefined && events.join(',') !== mine.events.join(','));
       if (differs) console.error(`aio wait: using your wait ${mine.id} (for ${mine.events.join(',')}; route ${typeof hasRoute === 'string' ? hasRoute : 'a chat'}); --route and --for apply to a new wait only (aio wait remove ${mine.id} first)`);
     }
-    const wait: Wait = mine ?? (await client.waitAdd({ child: { sessionKey: child }, waiter: { person, route: route ?? 'none' }, events: want }));
+    const wait: Wait =
+      mine ??
+      (await client.waitAdd({
+        child: { sessionKey: child },
+        waiter: { person, route: route ?? 'none' },
+        events: want,
+        ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
+      }));
     const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
     let after = 0;
     for (;;) {
@@ -2764,8 +2796,62 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
     if (str(a, 'child') !== undefined) throw new ConfigError(`aio wait ${op}: --child does not apply to ${op}`);
   }
 
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
   try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    if (client.isSessionTokenMode) {
+      const who = await client.whoami();
+      const self = who.session;
+      if (!self) throw new CommandError('unauthorized', 'session token required', undefined, false);
+      if (op === 'list' || op === 'ls') {
+        const waiter = str(a, 'waiter') === 'me' ? self : str(a, 'waiter');
+        const ws = await waitsCall(
+          client.waitList({
+            ...(str(a, 'child') !== undefined ? { child: str(a, 'child')! } : {}),
+            ...(waiter !== undefined ? { waiter } : {}),
+          }),
+        );
+        if (a.values.json) print(ws);
+        else for (const w of ws) console.log(formatWait(w));
+        if (!ws.length && !a.values.json) console.error('no waits');
+        return 0;
+      }
+      const target = args[0]!;
+      if (op === 'resume') {
+        const w = await waitsCall(client.waitResume(target));
+        if (a.values.json) print(w);
+        else console.log(`${w.id} ${w.state}`);
+        return 0;
+      }
+      const waiterFlag = str(a, 'waiter');
+      const allWaits = await waitsCall(client.waitList({}));
+      const exactId = allWaits.find((w) => w.id === target);
+      if (exactId) {
+        if (waiterFlag !== undefined) throw new ConfigError(`aio wait ${op}: --waiter applies to a session key, not a wait id`);
+        const w = await waitsCall(client.waitRemove(exactId.id));
+        if (a.values.json) print(w);
+        else console.log(`${w.id} ${w.state}`);
+        return 0;
+      }
+      const targets = allWaits.filter(
+        (w) =>
+          w.state === 'active' &&
+          (w.child.sessionKey === target || w.child.sessionKey === `run:${target}`) &&
+          'session' in w.waiter &&
+          w.waiter.session === (waiterFlag !== undefined && waiterFlag !== 'me' ? waiterFlag : self),
+      );
+      const stopped: Wait[] = [];
+      for (const w of targets) stopped.push(await waitsCall(client.waitRemove(w.id)));
+      if (a.values.json) print({ child: target, stopped });
+      else if (!stopped.length) console.error(`no active waits on ${target}`);
+      else for (const w of stopped) console.log(`${w.id} ${w.state}`);
+      return 0;
+    }
     if (op === 'list' || op === 'ls') {
       let waiter = str(a, 'waiter');
       if (waiter === 'me') waiter = await whoAmI(client);
@@ -2842,6 +2928,120 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
   }
 }
 
+async function waitSessionMode(
+  a: CliArgs,
+  client: LocalClient,
+  first: string,
+  o: {
+    events?: WaitEvent[];
+    route?: string;
+    untilRaw?: string;
+    detach: boolean;
+    waiterFlag?: string;
+    limit?: string;
+    timeoutMs?: number;
+  },
+): Promise<number> {
+  try {
+    if (o.route === 'owner') {
+      throw new CommandError('forbidden', 'session tokens cannot set --route owner on waits', undefined, false);
+    }
+    const who = await client.whoami();
+    const self = who.session;
+    if (!self) throw new CommandError('unauthorized', 'session token required', undefined, false);
+    if (o.waiterFlag !== undefined && o.waiterFlag !== 'me' && o.waiterFlag !== self && o.waiterFlag !== `session:${self}`) {
+      throw new CommandError('forbidden', `session ${self} may only wait as itself`, undefined, false);
+    }
+    const clientId = str(a, 'id');
+    if (o.untilRaw !== undefined && o.untilRaw !== 'turn' && o.untilRaw !== 'end') {
+      throw new ConfigError('--until must be turn or end');
+    }
+
+    const wait = await client.waitAdd({
+      child: { sessionKey: first },
+      waiter: { session: self },
+      ...(o.untilRaw !== undefined ? { until: o.untilRaw as 'turn' | 'end' } : {}),
+      ...(o.events !== undefined ? { events: o.events } : {}),
+      ...(clientId !== undefined ? { clientId } : {}),
+    });
+
+    if (o.detach) {
+      if (a.values.json) print(wait);
+      else console.log(formatWait(wait));
+      return 0;
+    }
+
+    const resolvedChild = wait.child.sessionKey;
+    const emitWaitItem = (item: { event?: string; summary: string }) => {
+      if (a.values.json) print(item);
+      else console.log(item.summary);
+      if (item.event === 'needs_you') return 10;
+      if (item.event === 'failed') return 1;
+      return 0;
+    };
+
+    if (wait.state === 'done') {
+      const immediate = await client.listenNext({
+        target: self,
+        kinds: ['session'],
+        child: resolvedChild,
+        waitMs: 0,
+      });
+      if (immediate.items.length > 0) return emitWaitItem(immediate.items[0]!);
+      if (a.values.json) print({ child: resolvedChild, wait: wait.id, state: 'done' });
+      else console.log(`${resolvedChild} done`);
+      return 0;
+    }
+
+    const listeners = await client.listenList({ target: self }).catch(() => undefined);
+    const conflictingPush = listeners?.listeners.find(
+      (l) => l.state === 'active' && l.kinds.includes('session') && (l.channel.via === 'input' || l.channel.via === 'line'),
+    );
+    if (conflictingPush) {
+      console.error(`aio wait: note — active ${conflictingPush.channel.via} listener ${conflictingPush.id} on ${self} receives session wakeups first`);
+    }
+
+    const deadline = o.timeoutMs !== undefined ? Date.now() + o.timeoutMs : undefined;
+    for (;;) {
+      const left = deadline !== undefined ? deadline - Date.now() : EXEC_RPC_LIMITS.maxPollWaitMs;
+      if (left <= 0) {
+        console.error(`aio wait: nothing from ${resolvedChild} within ${o.limit}`);
+        if (a.values.json) print({ child: resolvedChild, wait: wait.id, status: 'timeout' });
+        return 124;
+      }
+      const chunk = await client.listenNext({
+        target: self,
+        kinds: ['session'],
+        child: resolvedChild,
+        waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
+      });
+      if (chunk.items.length > 0) return emitWaitItem(chunk.items[0]!);
+      const now = (await client.waitList({ child: resolvedChild, waiter: self })).find((w) => w.id === wait.id);
+      if (now?.state === 'done') {
+        if (a.values.json) print({ child: resolvedChild, wait: wait.id, state: 'done' });
+        else console.log(`${resolvedChild} done`);
+        return 0;
+      }
+      if (now === undefined || now.state === 'stopped') {
+        console.error(`aio wait: wait ${wait.id} was ${now ? 'stopped (aio wait resume ' + wait.id + ')' : 'removed'}`);
+        return 1;
+      }
+    }
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+}
+
+function emitCliError(a: { values: Record<string, unknown> }, e: CommandError, codeOverride?: number): number {
+  const code = codeOverride ?? exitCodeFor(e);
+  if (a.values.json) {
+    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75) } });
+  }
+  console.error(`${e.code}: ${e.message}`);
+  return code;
+}
+
 /** Parse `--for tell,session,timer,...` into validated ListenKind[]. */
 function parseListenKinds(raw: string): ListenKind[] {
   const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
@@ -2852,25 +3052,32 @@ function parseListenKinds(raw: string): ListenKind[] {
   return [...new Set(parts)] as ListenKind[];
 }
 
-function listenErrorExit(e: CommandError): number {
-  console.error(`${e.code}: ${e.message}`);
-  if (e.code === 'invalid_frame' || (e.code === 'unsupported' && e.message.includes('not supported by this server'))) return 69;
-  if (e.code === 'forbidden' || e.code === 'shared_session') return 77;
-  if (e.code === 'loop_guard' || e.code === 'rate_limited' || e.code === 'limit' || e.code === 'queue_full') return 75;
-  if (
-    e.code === 'self' ||
-    e.code === 'no_waiter' ||
-    e.code === 'bad_request' ||
-    e.code === 'consent_required' ||
-    e.code === 'consent_invalid' ||
-    e.code === 'consent_expired' ||
-    e.code === 'consent_not_echoed' ||
-    e.code === 'not_yet' ||
-    e.code === 'wait_cycle'
-  ) {
-    return 65;
+function listenErrorExit(e: CommandError, a?: CliArgs): number {
+  const code = (() => {
+    if (e.retryable === true) return 75;
+    if (e.code === 'invalid_frame' || (e.code === 'unsupported' && e.message.includes('not supported by this server'))) return 69;
+    if (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session') return 77;
+    if (e.code === 'loop_guard' || e.code === 'rate_limited' || e.code === 'limit' || e.code === 'queue_full' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy') return 75;
+    if (
+      e.code === 'self' ||
+      e.code === 'no_waiter' ||
+      e.code === 'bad_request' ||
+      e.code === 'consent_required' ||
+      e.code === 'consent_invalid' ||
+      e.code === 'consent_expired' ||
+      e.code === 'consent_not_echoed' ||
+      e.code === 'not_yet' ||
+      e.code === 'wait_cycle'
+    ) {
+      return 65;
+    }
+    return 1;
+  })();
+  if (a?.values.json) {
+    print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75) } });
   }
-  return 1;
+  console.error(`${e.code}: ${e.message}`);
+  return code;
 }
 
 /**
@@ -2884,7 +3091,13 @@ async function tellCmd(a: CliArgs): Promise<number> {
   const hopStr = str(a, 'hop');
   const hop = hopStr !== undefined ? Number(hopStr) : undefined;
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
   try {
     const r = await client.tell({
       target,
@@ -2901,7 +3114,7 @@ async function tellCmd(a: CliArgs): Promise<number> {
     }
     return r.delivery === 'unknown_recipient' ? 65 : 0;
   } catch (e) {
-    if (e instanceof CommandError) return listenErrorExit(e);
+    if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
   } finally {
     client.close();
@@ -2920,12 +3133,25 @@ async function askCmd(a: CliArgs): Promise<number> {
   const hop = hopStr !== undefined ? Number(hopStr) : undefined;
   if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ConfigError('--hop must be a non-negative integer');
   const waiterRaw = str(a, 'waiter');
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
   try {
     let waiter: Waiter | undefined;
     if (waiterRaw !== undefined) {
-      if (waiterRaw === 'me') waiter = { person: await whoAmI(client), route: 'none' };
-      else if (waiterRaw.startsWith('person:')) waiter = { person: waiterRaw.slice('person:'.length), route: 'none' };
+      if (waiterRaw === 'me') {
+        if (client.isSessionTokenMode) {
+          const w = await client.whoami();
+          if (!w.session) throw new CommandError('unauthorized', 'session token required', undefined, false);
+          waiter = { session: w.session };
+        } else {
+          waiter = { person: await whoAmI(client), route: 'none' };
+        }
+      } else if (waiterRaw.startsWith('person:')) waiter = { person: waiterRaw.slice('person:'.length), route: 'none' };
       else if (waiterRaw.startsWith('session:')) waiter = { session: waiterRaw.slice('session:'.length) };
       else waiter = { session: waiterRaw };
     }
@@ -2945,57 +3171,160 @@ async function askCmd(a: CliArgs): Promise<number> {
     }
     return r.delivery === 'unknown_recipient' ? 65 : 0;
   } catch (e) {
-    if (e instanceof CommandError) return listenErrorExit(e);
+    if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
   } finally {
     client.close();
   }
 }
 
-/** Resolve `--target` or `--session` or fall back to the default local session. */
-function listenTargetOf(a: CliArgs, positional?: string): string {
-  return positional ?? str(a, 'target') ?? str(a, 'session') ?? sessionOf(a);
+/** Resolve `--target` or `--session` or fall back to session token identity (`whoami`) or local config session. */
+async function listenTargetOf(a: CliArgs, client: LocalClient, positional?: string): Promise<string> {
+  const explicit = positional ?? str(a, 'target') ?? str(a, 'session');
+  if (explicit !== undefined) return explicit;
+  if (client.isSessionTokenMode) {
+    const w = await client.whoami();
+    if (!w.session) throw new CommandError('unauthorized', 'session token required', undefined, false);
+    return w.session;
+  }
+  return sessionOf(a);
+}
+
+/** `aio whoami [--json]` */
+async function whoamiCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length) throw new ConfigError('usage: aio whoami [--json]');
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    const w = await client.whoami();
+    if (a.values.json) print(w);
+    else {
+      console.log(
+        w.scope === 'owner'
+          ? `scope=owner\tmachine=${w.machine}`
+          : `scope=session\tsession=${w.session}\tagent=${w.agent ?? '-'}\tmachine=${w.machine}\tisolated=${w.isolated}`,
+      );
+    }
+    return 0;
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  } finally {
+    client.close();
+  }
 }
 
 /**
  * `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]`
- * `aio listen add|status|stop|next|consent|timer …`
+ * `aio listen add|status|stop|next|wait|consent|timer …`
  */
 async function listenCmd(a: CliArgs): Promise<number> {
   const [sub, ...rest] = a.rest;
   // Shortcut: `aio listen --once` or `aio listen` (no subcommand) behaves like `aio listen next`.
   const op = !sub || a.values.once === true ? 'next' : sub;
   const args = !sub ? rest : sub === 'next' ? rest : op === 'next' ? a.rest : rest;
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
   try {
     switch (op) {
       case 'next': {
-        const target = listenTargetOf(a, args[0]);
+        const target = await listenTargetOf(a, client, args[0]);
         const timeoutRaw = str(a, 'timeout');
-        const waitMs = timeoutRaw !== undefined ? parseDuration(timeoutRaw) : a.values.wait === true ? 30_000 : 0;
+        const waitMs = timeoutRaw !== undefined ? parseDuration(timeoutRaw) : a.values.wait === true ? EXEC_RPC_LIMITS.maxPollWaitMs : 0;
         const maxRaw = str(a, 'max');
         const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
         if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
         const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const child = str(a, 'child');
+        const once = a.values.once === true;
+        const printItems = (r: { target: string; items: { id: string; kind: string; expect?: string; from: string; summary: string }[]; remaining: number; timedOut?: boolean }) => {
+          if (a.values.json) print(r);
+          else {
+            for (const item of r.items) {
+              const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
+              console.log(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
+            }
+            if (!r.items.length) console.error(r.timedOut ? 'timed out with no items' : 'no pending items');
+          }
+          return r.timedOut && r.items.length === 0 ? 124 : 0;
+        };
+        if (client.isSessionTokenMode && waitMs > EXEC_RPC_LIMITS.maxPollWaitMs) {
+          const deadline = Date.now() + waitMs;
+          let last: { target: string; items: { id: string; kind: string; expect?: string; from: string; summary: string }[]; remaining: number; timedOut?: boolean } = { target, items: [], remaining: 0, timedOut: true };
+          for (;;) {
+            const left = deadline - Date.now();
+            if (left <= 0) return printItems(last);
+            last = await client.listenNext({
+              target,
+              waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
+              ...(once ? { once: true } : {}),
+              ...(maxBatch !== undefined ? { maxBatch } : {}),
+              ...(kinds ? { kinds } : {}),
+              ...(child !== undefined ? { child } : {}),
+            });
+            if (last.items.length > 0) return printItems(last);
+          }
+        }
         const r = await client.listenNext({
           target,
           ...(waitMs > 0 ? { waitMs } : {}),
-          ...(a.values.once === true ? { once: true } : {}),
+          ...(once ? { once: true } : {}),
           ...(maxBatch !== undefined ? { maxBatch } : {}),
           ...(kinds ? { kinds } : {}),
+          ...(child !== undefined ? { child } : {}),
         });
-        if (a.values.json) print(r);
-        else {
-          for (const item of r.items) {
-            const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
-            console.log(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
+        return printItems(r);
+      }
+      case 'wait': {
+        const target = await listenTargetOf(a, client, args[0]);
+        const timeoutRaw = str(a, 'timeout');
+        const totalMs = timeoutRaw !== undefined ? parseDuration(timeoutRaw) : 30_000;
+        const maxRaw = str(a, 'max');
+        const maxBatch = maxRaw !== undefined ? Number(maxRaw) : undefined;
+        if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ConfigError('--max must be a positive integer');
+        const kinds = str(a, 'for') !== undefined ? parseListenKinds(str(a, 'for')!) : undefined;
+        const child = str(a, 'child');
+        const deadline = Date.now() + totalMs;
+        let lastResult: { target: string; items: unknown[]; remaining: number; timedOut?: boolean } = { target, items: [], remaining: 0, timedOut: true };
+        for (;;) {
+          const left = deadline - Date.now();
+          if (left <= 0) {
+            if (a.values.json) print(lastResult);
+            else console.error('timed out with no items');
+            return 124;
           }
-          if (!r.items.length) console.error(r.timedOut ? 'timed out with no items' : 'no pending items');
+          const r = await client.listenNext({
+            target,
+            waitMs: Math.min(left, 30_000),
+            ...(maxBatch !== undefined ? { maxBatch } : {}),
+            ...(kinds ? { kinds } : {}),
+            ...(child !== undefined ? { child } : {}),
+          });
+          lastResult = r;
+          if (r.items.length > 0) {
+            if (a.values.json) print(r);
+            else {
+              for (const item of r.items) {
+                const tag = item.expect === 'reply' ? `REQ(${item.kind})` : item.kind;
+                console.log(`${item.id}\t${tag}\t${item.from}\t${item.summary}`);
+              }
+            }
+            return 0;
+          }
         }
-        return r.timedOut && r.items.length === 0 ? 124 : 0;
       }
       case 'add': {
-        const target = listenTargetOf(a, args[0]);
+        const target = await listenTargetOf(a, client, args[0]);
         const viaRaw = str(a, 'via') ?? 'queue';
         if (!(LISTEN_CHANNELS as readonly string[]).includes(viaRaw)) {
           throw new ConfigError(`--via must be one of ${LISTEN_CHANNELS.join(', ')}`);
@@ -3012,6 +3341,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
           ...(children?.length ? { children } : {}),
           ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
           ...(str(a, 'note') !== undefined ? { note: str(a, 'note')! } : {}),
+          ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
         });
         if (a.values.json) print(l);
         else console.log(`${l.id}\t${l.target}\t${l.channel.via}\t${l.kinds.join(',')}\t${l.state}`);
@@ -3048,7 +3378,7 @@ async function listenCmd(a: CliArgs): Promise<number> {
         if (!cop || !['request', 'verify', 'revoke', 'status'].includes(cop)) {
           throw new ConfigError('usage: aio listen consent (request|status|revoke) <target> | verify <target> <code>');
         }
-        const target = listenTargetOf(a, ctarget);
+        const target = await listenTargetOf(a, client, ctarget);
         if (cop === 'verify' && !code) throw new ConfigError('usage: aio listen consent verify <target> <code>');
         const c = await client.listenConsent({
           target,
@@ -3067,11 +3397,25 @@ async function listenCmd(a: CliArgs): Promise<number> {
         const [top, ...targs] = args;
         switch (top) {
           case 'add': {
-            const [ttarget, delayRaw, ...noteWords] = targs;
+            let ttarget: string | undefined;
+            let delayRaw: string | undefined;
+            let noteWords: string[] = [];
+            const explicitTarget = str(a, 'target') ?? str(a, 'session');
+            if (explicitTarget !== undefined) {
+              ttarget = explicitTarget;
+              [delayRaw, ...noteWords] = targs;
+            } else {
+              [ttarget, delayRaw, ...noteWords] = targs;
+            }
             const note = noteWords.join(' ').trim() || str(a, 'note') || '';
             if (!ttarget || !delayRaw || !note) throw new ConfigError('usage: aio listen timer add <target> <delay> <note…>');
             const delayMs = parseDuration(delayRaw);
-            const t = await client.listenTimerAdd({ target: ttarget, delayMs, note });
+            const t = await client.listenTimerAdd({
+              target: ttarget,
+              delayMs,
+              note,
+              ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
+            });
             if (a.values.json) print(t);
             else console.log(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}`);
             return 0;
@@ -3103,10 +3447,10 @@ async function listenCmd(a: CliArgs): Promise<number> {
         }
       }
       default:
-        throw new ConfigError(`unknown listen subcommand ${JSON.stringify(op)} (add, status, stop, next, consent, timer)`);
+        throw new ConfigError(`unknown listen subcommand ${JSON.stringify(op)} (add, status, stop, next, wait, consent, timer)`);
     }
   } catch (e) {
-    if (e instanceof CommandError) return listenErrorExit(e);
+    if (e instanceof CommandError) return listenErrorExit(e, a);
     throw e;
   } finally {
     client.close();
@@ -3206,10 +3550,22 @@ async function answerCmd(a: CliArgs): Promise<number> {
   const given = [allow, a.values.deny === true, choose !== undefined, text !== undefined].filter(Boolean).length;
   if (given !== 1) throw new ConfigError(`${usage}: give exactly one of --allow (--always), --deny, --choose, --text`);
   if (why.length && a.values.deny !== true) throw new ConfigError(usage);
-  const client = await LocalClient.connect(socketOf(a));
+  let client: LocalClient;
   try {
-    const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
-    const child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
+  try {
+    let child: string | undefined;
+    try {
+      const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
+      child = keys.has(first) ? first : keys.has(`run:${first}`) ? `run:${first}` : undefined;
+    } catch (e) {
+      if (e instanceof CommandError) return emitCliError(a, e);
+      throw e;
+    }
     if (child === undefined) throw new ConfigError(`aio answer: no session or run ${JSON.stringify(first)} (aio sessions lists them)`);
     let decision: Decision;
     if (allow) decision = always ? { kind: 'allow_session' } : { kind: 'allow_once' };
@@ -3302,7 +3658,13 @@ function typed(req: BodyOf<'request.opened'>, text: string): Record<string, stri
 /** `aio notify [--all] [--follow]`: your feed, oldest first; what it prints is marked read. */
 async function notifyCmd(a: CliArgs): Promise<number> {
   const socket = socketOf(a);
-  let client = await LocalClient.connect(socket);
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socket);
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
   let stop = false;
   const onSig = () => {
     stop = true;
@@ -3354,6 +3716,7 @@ async function notifyCmd(a: CliArgs): Promise<number> {
     return 0;
   } catch (e) {
     if (stop) return 0;
+    if (e instanceof CommandError) return emitCliError(a, e);
     throw e;
   } finally {
     process.off('SIGINT', onSig);
@@ -3540,7 +3903,14 @@ async function send(a: CliArgs): Promise<number> {
 
 async function schedule(a: CliArgs): Promise<number> {
   const [sub = 'list', ...tokens] = a.rest;
-  const client = await hostClient(a);
+  const sessionTokenMode = Boolean(sessionTokenFromEnv());
+  let client: LocalClient;
+  try {
+    client = sessionTokenMode ? await LocalClient.connect(socketOf(a)) : await hostClient(a);
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
+  }
   try {
     switch (sub) {
       case 'add': {
@@ -3550,14 +3920,31 @@ async function schedule(a: CliArgs): Promise<number> {
         const when = cron !== undefined ? { cron, ...(str(a, 'tz') ? { tz: str(a, 'tz')! } : {}) } : at !== undefined ? { at } : every !== undefined ? { everyMinutes: Number(every) } : undefined;
         if (!when) throw new ConfigError('aio schedule add needs --cron, --at or --every');
         const route = str(a, 'route');
-        const session = str(a, 'session');
-        const action = a.values['to-host'] === true ? 'host' : route !== undefined && session === undefined ? 'message' : 'turn';
+        let parsedRoute: ReplyRoute | undefined;
+        if (route !== undefined) {
+          try {
+            parsedRoute = JSON.parse(route) as ReplyRoute;
+          } catch {
+            throw new ConfigError('--route must be valid JSON');
+          }
+        }
+        let session = str(a, 'session');
+        const action = a.values['to-host'] === true ? 'host' : parsedRoute !== undefined && session === undefined ? 'message' : 'turn';
+        if (action === 'turn' && session === undefined) {
+          if (client.isSessionTokenMode) {
+            const w = await client.whoami();
+            if (!w.session) throw new CommandError('unauthorized', 'session token required', undefined, false);
+            session = w.session;
+          } else {
+            session = 'main';
+          }
+        }
         const r = await client.schedulePut({
           id: need(a, 'id'),
           when,
           action,
-          ...(action === 'turn' ? { target: { sessionKey: session ?? 'main' } } : {}),
-          ...(route !== undefined ? { route: JSON.parse(route) } : {}),
+          ...(action === 'turn' ? { target: { sessionKey: session! } } : {}),
+          ...(parsedRoute !== undefined ? { route: parsedRoute } : {}),
           text: need(a, 'text'),
           ...(str(a, 'missed') ? { missed: str(a, 'missed') as 'once' | 'skip' } : {}),
         });
@@ -3590,6 +3977,9 @@ async function schedule(a: CliArgs): Promise<number> {
       default:
         throw new ConfigError(`unknown schedule command ${sub} (add, list, remove)`);
     }
+  } catch (e) {
+    if (e instanceof CommandError) return emitCliError(a, e);
+    throw e;
   } finally {
     client.close();
   }
@@ -3620,6 +4010,7 @@ async function tail(a: CliArgs): Promise<number> {
     return 0;
   } catch (e) {
     if (stop) return 0;
+    if (e instanceof CommandError) return emitCliError(a, e);
     throw e;
   } finally {
     process.off('SIGINT', onSig);
@@ -4132,6 +4523,7 @@ async function eventsCmd(a: CliArgs): Promise<number> {
     return 0;
   } catch (e) {
     if (stop) return 0;
+    if (e instanceof CommandError) return emitCliError(a, e);
     throw e;
   } finally {
     if (timer) clearTimeout(timer);
@@ -4401,7 +4793,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
@@ -4565,10 +4957,10 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 export function exitCodeFor(e: unknown): number {
   if (e instanceof ConfigError) return 2;
   if (e instanceof DaemonUnavailable || e instanceof TokenError) return 69;
-  if (e instanceof CommandError && e.code === 'unauthorized') return 77;
+  if (e instanceof CommandError && (e.code === 'unauthorized' || e.code === 'forbidden' || e.code === 'shared_session')) return 77;
   // A daemon without feature `waits` is as unavailable as no daemon; too many waits: try again later (EX_TEMPFAIL).
   if (e instanceof CommandError && e.code === 'no_waits') return 69;
-  if (e instanceof CommandError && e.code === 'limit') return 75;
+  if (e instanceof CommandError && (e.retryable === true || e.code === 'limit' || e.code === 'host_unreachable' || e.code === 'link_dropped' || e.code === 'executor_disconnected' || e.code === 'timeout' || e.code === 'busy')) return 75;
   if (e instanceof CommandError && ['unknown_agent', 'not_task_agent', 'bad_cwd', 'bad_env', 'bad_run_id', 'invalid_frame', 'invalid', 'task_agent', 'unknown_agent', 'conflict', 'empty_input', 'bad_override', 'bad_input_id', 'bad_correlation', 'input_id_taken', 'unknown_backend', 'key_exists'].includes(e.code)) return 2;
   return 1;
 }
@@ -4597,6 +4989,9 @@ export function run(argv: string[]): void {
     (code) => process.exit(code),
     (e: Error) => {
       const code = exitCodeFor(e);
+      if (argv.includes('--json') && e instanceof CommandError) {
+        console.log(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable ?? (code === 75) } }));
+      }
       console.error(code === 1 && !(e instanceof CommandError) ? (e.stack ?? e.message) : `aio: ${e.message}`);
       const hint = errorHint(code, argv);
       if (hint) console.error(hint);

@@ -1,0 +1,780 @@
+import { randomUUID } from 'node:crypto';
+import { createConnection, type Socket } from 'node:net';
+import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import {
+  EXEC_RPC_LIMITS,
+  FrameDecoder,
+  LISTEN_CHANNELS,
+  LISTEN_KINDS,
+  PROTOCOL_VERSION,
+  encodeFrame,
+  type CallerWhoamiAnswer,
+  type ListenConsent,
+  type ListenKind,
+  type ListenListResult,
+  type ListenNextResult,
+  type ListenTimer,
+  type Listener,
+  type ScheduleView,
+  type SessionAskResult,
+  type SessionTellResult,
+  type Wait,
+  type WaitEvent,
+  type Waiter,
+} from '@agents-io/protocol';
+
+const WAIT_EVENT_SET = new Set<string>(['needs_you', 'turn', 'finished']);
+
+export const REACH_CLI_COMMANDS = new Set([
+  'whoami',
+  'tell',
+  'ask',
+  'listen',
+  'wait',
+  'schedule',
+  'notify',
+  'requests',
+  'answer',
+]);
+
+class ReachCliError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly exitCode: number,
+    readonly retryable = false,
+  ) {
+    super(message);
+    this.name = 'ReachCliError';
+  }
+}
+
+function mapCodeToExit(code: string, retryable?: boolean): number {
+  if (retryable === true) return 75;
+  if (code === 'unauthorized' || code === 'forbidden' || code === 'shared_session') return 77;
+  if (
+    code === 'host_unreachable' ||
+    code === 'link_dropped' ||
+    code === 'executor_disconnected' ||
+    code === 'timeout' ||
+    code === 'busy' ||
+    code === 'limit' ||
+    code === 'loop_guard' ||
+    code === 'rate_limited' ||
+    code === 'queue_full'
+  ) {
+    return 75;
+  }
+  if (code === 'invalid_frame' || code === 'no_waits') return 69;
+  if (
+    code === 'self' ||
+    code === 'no_waiter' ||
+    code === 'bad_request' ||
+    code === 'consent_required' ||
+    code === 'consent_invalid' ||
+    code === 'consent_expired' ||
+    code === 'consent_not_echoed' ||
+    code === 'not_yet' ||
+    code === 'wait_cycle' ||
+    code === 'unknown_recipient'
+  ) {
+    return 65;
+  }
+  if (code === 'payload_too_large') return 2;
+  return 1;
+}
+
+function parseDurationMs(raw: string): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?\s*$/i.exec(raw);
+  if (!m) throw new ReachCliError('usage', `invalid duration ${JSON.stringify(raw)}`, 2);
+  const n = Number(m[1]);
+  const unit = (m[2] ?? 'ms').toLowerCase();
+  const mult = unit === 'ms' ? 1 : unit === 's' ? 1000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+  const val = Math.round(n * mult);
+  if (!Number.isFinite(val) || val < 0) throw new ReachCliError('usage', `invalid duration ${JSON.stringify(raw)}`, 2);
+  return val;
+}
+
+function parseKinds(raw: string): ListenKind[] {
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) throw new ReachCliError('usage', `--for takes one or more of ${LISTEN_KINDS.join(', ')}`, 2);
+  const allowed = new Set<string>(LISTEN_KINDS);
+  for (const p of parts) {
+    if (!allowed.has(p)) throw new ReachCliError('usage', `unknown --for kind ${JSON.stringify(p)}`, 2);
+  }
+  return [...new Set(parts)] as ListenKind[];
+}
+
+function parseWaitEvents(raw: string): WaitEvent[] {
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) throw new ReachCliError('usage', '--for needs one or more of needs_you, turn, finished, failed', 2);
+  for (const p of parts) {
+    if (!WAIT_EVENT_SET.has(p)) throw new ReachCliError('usage', `unknown wait event ${JSON.stringify(p)}`, 2);
+  }
+  return [...new Set(parts)] as WaitEvent[];
+}
+
+interface ReachResultFrame {
+  v: number;
+  type: 'result';
+  id: string;
+  ok: boolean;
+  value?: unknown;
+  error?: { code?: string; message?: string; retryable?: boolean };
+}
+
+class ReachSocketClient {
+  private readonly pending = new Map<string, { resolve: (r: ReachResultFrame) => void; timer: NodeJS.Timeout }>();
+  private closedReason: string | undefined;
+
+  private constructor(private readonly socket: Socket) {
+    const decoder = new FrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const f of decoder.push(chunk)) {
+        if (!f || typeof f !== 'object') continue;
+        const res = f as Partial<ReachResultFrame>;
+        if (res.type !== 'result' || typeof res.id !== 'string') continue;
+        const entry = this.pending.get(res.id);
+        if (!entry) continue;
+        this.pending.delete(res.id);
+        clearTimeout(entry.timer);
+        entry.resolve(res as ReachResultFrame);
+      }
+    });
+    const gone = (reason: string) => {
+      if (this.closedReason !== undefined) return;
+      this.closedReason = reason;
+      for (const [id, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.resolve({
+          v: PROTOCOL_VERSION,
+          type: 'result',
+          id,
+          ok: false,
+          error: { code: 'executor_disconnected', message: reason, retryable: true },
+        });
+      }
+      this.pending.clear();
+    };
+    socket.once('close', () => gone('connection closed'));
+    socket.once('error', (e) => gone(e.message));
+  }
+
+  static async connect(socketPath: string, token?: string): Promise<ReachSocketClient> {
+    const socket = await new Promise<Socket>((ok, fail) => {
+      const s = createConnection(socketPath);
+      const timer = setTimeout(() => {
+        s.destroy();
+        fail(new ReachCliError('unavailable', `timed out connecting to ${socketPath}`, 69));
+      }, EXEC_RPC_LIMITS.clientConnectTimeoutMs);
+      timer.unref();
+      const onErr = (err: Error) => {
+        clearTimeout(timer);
+        fail(
+          new ReachCliError(
+            'unavailable',
+            `cannot connect to ${socketPath}: ${(err as NodeJS.ErrnoException).code ?? err.message}`,
+            69,
+          ),
+        );
+      };
+      s.once('error', onErr);
+      s.once('connect', () => {
+        clearTimeout(timer);
+        s.off('error', onErr);
+        ok(s);
+      });
+    });
+
+    const client = new ReachSocketClient(socket);
+    if (token !== undefined) {
+      try {
+        await client.call<CallerWhoamiAnswer>('session.hello', { token });
+      } catch (e) {
+        client.close();
+        throw e;
+      }
+    }
+    return client;
+  }
+
+  async call<T = unknown>(type: string, body: Record<string, unknown> = {}): Promise<T> {
+    if (this.closedReason !== undefined) {
+      throw new ReachCliError('executor_disconnected', this.closedReason, 75, true);
+    }
+    const id = randomUUID();
+    let timeoutMs = EXEC_RPC_LIMITS.defaultDeadlineMs + EXEC_RPC_LIMITS.clientRpcMarginMs;
+    if (type === 'listen.next' && body.waitMs !== undefined) {
+      const raw = body.waitMs;
+      const clamped =
+        typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+          ? Math.min(raw, EXEC_RPC_LIMITS.maxPollWaitMs)
+          : EXEC_RPC_LIMITS.maxPollWaitMs;
+      timeoutMs = clamped + EXEC_RPC_LIMITS.pollWireMarginMs + EXEC_RPC_LIMITS.clientRpcMarginMs;
+    }
+
+    const res = await new Promise<ReachResultFrame>((ok) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        ok({
+          v: PROTOCOL_VERSION,
+          type: 'result',
+          id,
+          ok: false,
+          error: { code: 'timeout', message: `${type} timed out after ${timeoutMs} ms`, retryable: true },
+        });
+      }, timeoutMs);
+      timer.unref();
+      this.pending.set(id, { resolve: ok, timer });
+      this.socket.write(encodeFrame({ v: PROTOCOL_VERSION, id, type, ...body }));
+    });
+
+    if (!res.ok) {
+      const code = res.error?.code ?? 'error';
+      const message = res.error?.message ?? code;
+      const retryable = res.error?.retryable ?? false;
+      throw new ReachCliError(code, message, mapCodeToExit(code, retryable), retryable);
+    }
+    return res.value as T;
+  }
+
+  close(): void {
+    this.socket.end();
+    this.socket.destroy();
+  }
+}
+
+const print = (v: unknown) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
+
+async function pollListenNext(
+  client: ReachSocketClient,
+  o: {
+    target: string;
+    totalMs: number;
+    once?: boolean;
+    maxBatch?: number;
+    kinds?: ListenKind[];
+    child?: string;
+    jsonOut: boolean;
+    emptyMsg?: string;
+  },
+): Promise<number> {
+  const show = (r: ListenNextResult): number => {
+    if (o.jsonOut) print(r);
+    else {
+      for (const item of r.items) process.stdout.write(`${item.id}\t${item.kind}\t${item.from}\t${item.summary}\n`);
+      if (!r.items.length && o.emptyMsg) process.stderr.write(`${o.emptyMsg}\n`);
+    }
+    return r.timedOut && r.items.length === 0 ? 124 : 0;
+  };
+  if (o.totalMs <= 0) {
+    const r = await client.call<ListenNextResult>('listen.next', {
+      target: o.target,
+      ...(o.once ? { once: true } : {}),
+      ...(o.maxBatch !== undefined ? { maxBatch: o.maxBatch } : {}),
+      ...(o.kinds ? { kinds: o.kinds } : {}),
+      ...(o.child !== undefined ? { child: o.child } : {}),
+    });
+    return show(r);
+  }
+  const deadline = Date.now() + o.totalMs;
+  let last: ListenNextResult = { target: o.target, items: [], remaining: 0, timedOut: true };
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) return show(last);
+    last = await client.call<ListenNextResult>('listen.next', {
+      target: o.target,
+      waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
+      ...(o.once ? { once: true } : {}),
+      ...(o.maxBatch !== undefined ? { maxBatch: o.maxBatch } : {}),
+      ...(o.kinds ? { kinds: o.kinds } : {}),
+      ...(o.child !== undefined ? { child: o.child } : {}),
+    });
+    if (last.items.length > 0) return show(last);
+  }
+}
+
+export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      options: {
+        socket: { type: 'string' },
+        target: { type: 'string' },
+        session: { type: 'string' },
+        from: { type: 'string' },
+        body: { type: 'string' },
+        id: { type: 'string' },
+        hop: { type: 'string' },
+        waiter: { type: 'string' },
+        via: { type: 'string' },
+        for: { type: 'string' },
+        child: { type: 'string' },
+        ttl: { type: 'string' },
+        note: { type: 'string' },
+        timeout: { type: 'string' },
+        max: { type: 'string' },
+        once: { type: 'boolean' },
+        wait: { type: 'boolean' },
+        all: { type: 'boolean' },
+        detach: { type: 'boolean' },
+        until: { type: 'string' },
+        route: { type: 'string' },
+        cron: { type: 'string' },
+        tz: { type: 'string' },
+        at: { type: 'string' },
+        every: { type: 'string' },
+        text: { type: 'string' },
+        missed: { type: 'string' },
+        'to-host': { type: 'boolean' },
+        follow: { type: 'boolean' },
+        'no-ack': { type: 'boolean' },
+        allow: { type: 'boolean' },
+        always: { type: 'boolean' },
+        deny: { type: 'boolean' },
+        choose: { type: 'string' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+  } catch (e) {
+    process.stderr.write(`aio: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 2;
+  }
+
+  const values = parsed.values;
+  const [cmd, ...rest] = parsed.positionals;
+  const jsonOut = values.json === true;
+  if (!cmd || values.help) {
+    process.stdout.write(`usage: aio (whoami | tell | ask | listen | wait | schedule) [options]\n`);
+    return cmd ? 0 : 2;
+  }
+
+  const socketRaw = values.socket ?? env.AIO_SOCKET;
+  if (!socketRaw) {
+    const err = new ReachCliError('unavailable', 'no AIO_SOCKET or --socket specified', 69);
+    if (jsonOut) print({ ok: false, error: { code: err.code, message: err.message, retryable: false } });
+    process.stderr.write(`aio: ${err.message}\n`);
+    return 69;
+  }
+  const socketPath = resolve(socketRaw);
+  const token = env.AIO_SESSION_PASS?.trim() || env.AIO_SESSION_TOKEN?.trim() || undefined;
+
+  let client: ReachSocketClient | undefined;
+  try {
+    client = await ReachSocketClient.connect(socketPath, token);
+    const selfOf = async (): Promise<string> => {
+      const w = await client!.call<CallerWhoamiAnswer>('caller.whoami', {});
+      if (!w.session) throw new ReachCliError('unauthorized', 'session token required', 77, false);
+      return w.session;
+    };
+
+    switch (cmd) {
+      case 'whoami': {
+        if (rest.length) throw new ReachCliError('usage', 'usage: aio whoami [--json]', 2);
+        const w = await client.call<CallerWhoamiAnswer>('caller.whoami', {});
+        if (jsonOut) print(w);
+        else {
+          process.stdout.write(
+            w.scope === 'owner'
+              ? `scope=owner\tmachine=${w.machine}\n`
+              : `scope=session\tsession=${w.session}\tagent=${w.agent ?? '-'}\tmachine=${w.machine}\tisolated=${w.isolated}\n`,
+          );
+        }
+        return 0;
+      }
+
+      case 'tell': {
+        const [target, ...words] = rest;
+        const line = words.join(' ').trim();
+        if (!target || !line) throw new ReachCliError('usage', 'usage: aio tell <target> <line…>', 2);
+        const hop = values.hop !== undefined ? Number(values.hop) : undefined;
+        if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ReachCliError('usage', '--hop must be a non-negative integer', 2);
+        const r = await client.call<SessionTellResult>('session.tell', {
+          target,
+          line,
+          ...(values.body !== undefined ? { body: values.body } : {}),
+          ...(values.from !== undefined ? { from: values.from } : {}),
+          ...(values.id !== undefined ? { clientId: values.id } : {}),
+          ...(hop !== undefined ? { hop } : {}),
+        });
+        if (jsonOut) print(r);
+        else process.stdout.write(`${r.delivery}${r.itemId ? ` ${r.itemId}` : ''}\n`);
+        return r.delivery === 'unknown_recipient' ? 65 : 0;
+      }
+
+      case 'ask': {
+        const [target, ...words] = rest;
+        const line = words.join(' ').trim();
+        if (!target || !line) throw new ReachCliError('usage', 'usage: aio ask <target> <line…>', 2);
+        const hop = values.hop !== undefined ? Number(values.hop) : undefined;
+        if (hop !== undefined && (!Number.isInteger(hop) || hop < 0)) throw new ReachCliError('usage', '--hop must be a non-negative integer', 2);
+        let waiter: Waiter | undefined;
+        if (values.waiter !== undefined) {
+          if (values.waiter === 'me') waiter = { session: await selfOf() };
+          else if (values.waiter.startsWith('person:')) waiter = { person: values.waiter.slice('person:'.length), route: 'none' };
+          else if (values.waiter.startsWith('session:')) waiter = { session: values.waiter.slice('session:'.length) };
+          else waiter = { session: values.waiter };
+        }
+        const r = await client.call<SessionAskResult>('session.ask', {
+          target,
+          line,
+          ...(values.body !== undefined ? { body: values.body } : {}),
+          ...(values.from !== undefined ? { from: values.from } : {}),
+          ...(values.id !== undefined ? { clientId: values.id } : {}),
+          ...(hop !== undefined ? { hop } : {}),
+          ...(waiter ? { waiter } : {}),
+        });
+        if (jsonOut) print(r);
+        else process.stdout.write(`${r.delivery} ${r.requestId}\n`);
+        return r.delivery === 'unknown_recipient' ? 65 : 0;
+      }
+
+      case 'listen': {
+        const [sub, ...lrest] = rest;
+        const op = !sub || values.once === true ? 'next' : sub;
+        const args = !sub ? lrest : sub === 'next' ? lrest : op === 'next' ? rest : lrest;
+        const targetOf = async (pos?: string) => pos ?? values.target ?? values.session ?? (await selfOf());
+
+        switch (op) {
+          case 'next': {
+            const target = await targetOf(args[0]);
+            const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : values.wait ? EXEC_RPC_LIMITS.maxPollWaitMs : 0;
+            const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
+            if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
+            const kinds = values.for !== undefined ? parseKinds(values.for) : undefined;
+            return await pollListenNext(client, {
+              target,
+              totalMs,
+              ...(values.once ? { once: true } : {}),
+              ...(maxBatch !== undefined ? { maxBatch } : {}),
+              ...(kinds ? { kinds } : {}),
+              ...(values.child !== undefined ? { child: values.child } : {}),
+              jsonOut,
+            });
+          }
+          case 'wait': {
+            const target = await targetOf(args[0]);
+            const totalMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : EXEC_RPC_LIMITS.maxPollWaitMs;
+            const maxBatch = values.max !== undefined ? Number(values.max) : undefined;
+            if (maxBatch !== undefined && (!Number.isInteger(maxBatch) || maxBatch < 1)) throw new ReachCliError('usage', '--max must be positive', 2);
+            const kinds = values.for !== undefined ? parseKinds(values.for) : undefined;
+            return await pollListenNext(client, {
+              target,
+              totalMs,
+              ...(maxBatch !== undefined ? { maxBatch } : {}),
+              ...(kinds ? { kinds } : {}),
+              ...(values.child !== undefined ? { child: values.child } : {}),
+              jsonOut,
+              emptyMsg: 'timed out with no items',
+            });
+          }
+          case 'add': {
+            const target = await targetOf(args[0]);
+            const via = values.via ?? 'queue';
+            if (!(LISTEN_CHANNELS as readonly string[]).includes(via)) throw new ReachCliError('usage', `invalid --via ${via}`, 2);
+            const kinds = values.for !== undefined ? parseKinds(values.for) : undefined;
+            const children = values.child?.split(',').map((s) => s.trim()).filter(Boolean);
+            const ttlMinutes = values.ttl !== undefined ? Math.max(1, Math.round(parseDurationMs(values.ttl) / 60_000)) : undefined;
+            const l = await client.call<Listener>('listen.add', {
+              target,
+              channel: { via },
+              ...(kinds ? { kinds } : {}),
+              ...(children?.length ? { children } : {}),
+              ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
+              ...(values.note !== undefined ? { note: values.note } : {}),
+              ...(values.id !== undefined ? { clientId: values.id } : {}),
+            });
+            if (jsonOut) print(l);
+            else process.stdout.write(`${l.id}\t${l.target}\t${l.channel.via}\t${l.state}\n`);
+            return 0;
+          }
+          case 'status':
+          case 'list':
+          case 'ls': {
+            const target = args[0] ?? values.target ?? values.session;
+            const r = await client.call<ListenListResult>('listen.list', {
+              ...(target !== undefined ? { target } : {}),
+              ...(values.all ? { includeEnded: true } : {}),
+            });
+            if (jsonOut) print(r);
+            else for (const l of r.listeners) process.stdout.write(`${l.id}\t${l.state}\t${l.target}\t${l.channel.via}\n`);
+            return 0;
+          }
+          case 'stop': {
+            const id = args[0];
+            if (!id) throw new ReachCliError('usage', 'usage: aio listen stop <listenerId>', 2);
+            const l = await client.call<Listener>('listen.stop', { listenerId: id });
+            if (jsonOut) print(l);
+            else process.stdout.write(`${l.id} ${l.state}\n`);
+            return 0;
+          }
+          case 'consent': {
+            const [cop, ctarget, code] = args;
+            if (!cop || !['request', 'verify', 'revoke', 'status'].includes(cop)) {
+              throw new ReachCliError('usage', 'usage: aio listen consent (request|status|revoke|verify) <target>', 2);
+            }
+            const target = await targetOf(ctarget);
+            const c = await client.call<ListenConsent>('listen.consent', {
+              target,
+              op: cop,
+              ...(code !== undefined ? { code } : {}),
+            });
+            if (jsonOut) print(c);
+            else process.stdout.write(`${c.target}\t${c.state}\n`);
+            return 0;
+          }
+          case 'timer': {
+            const [top, ...targs] = args;
+            switch (top) {
+              case 'add': {
+                const explicit = values.target ?? values.session;
+                const ttarget = explicit ?? targs[0];
+                const delayRaw = explicit !== undefined ? targs[0] : targs[1];
+                const noteWords = explicit !== undefined ? targs.slice(1) : targs.slice(2);
+                const note = noteWords.join(' ').trim() || values.note || '';
+                if (!ttarget || !delayRaw || !note) throw new ReachCliError('usage', 'usage: aio listen timer add <target> <delay> <note…>', 2);
+                const t = await client.call<ListenTimer>('listen.timer.add', {
+                  target: ttarget,
+                  delayMs: parseDurationMs(delayRaw),
+                  note,
+                  ...(values.id !== undefined ? { clientId: values.id } : {}),
+                });
+                if (jsonOut) print(t);
+                else process.stdout.write(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}\n`);
+                return 0;
+              }
+              case 'list':
+              case 'ls': {
+                const target = targs[0] ?? values.target ?? values.session;
+                const ts = await client.call<ListenTimer[]>('listen.timer.list', {
+                  ...(target !== undefined ? { target } : {}),
+                  ...(values.all ? { includeEnded: true } : {}),
+                });
+                if (jsonOut) print(ts);
+                else for (const t of ts) process.stdout.write(`${t.id}\t${t.state}\t${t.target}\t${t.note}\n`);
+                return 0;
+              }
+              case 'cancel': {
+                const id = targs[0];
+                if (!id) throw new ReachCliError('usage', 'usage: aio listen timer cancel <timerId>', 2);
+                const t = await client.call<ListenTimer>('listen.timer.cancel', { timerId: id });
+                if (jsonOut) print(t);
+                else process.stdout.write(`${t.id} ${t.state}\n`);
+                return 0;
+              }
+              default:
+                throw new ReachCliError('usage', 'usage: aio listen timer (add|list|cancel)', 2);
+            }
+          }
+          default:
+            throw new ReachCliError('usage', `unknown listen subcommand ${JSON.stringify(op)}`, 2);
+        }
+      }
+
+      case 'wait': {
+        const [first, ...more] = rest;
+        if (!first) throw new ReachCliError('usage', 'usage: aio wait <child> | list | stop|remove <id> | resume <id>', 2);
+        if (first === 'list' || first === 'ls') {
+          const self = await selfOf();
+          const waiter = values.waiter === 'me' ? self : values.waiter;
+          const ws = await client.call<Wait[]>('wait.list', {
+            ...(values.child !== undefined ? { child: values.child } : {}),
+            ...(waiter !== undefined ? { waiter } : {}),
+          });
+          if (jsonOut) print(ws);
+          else for (const w of ws) process.stdout.write(`${w.id}\t${w.state}\t${w.child.sessionKey}\n`);
+          return 0;
+        }
+        if (first === 'resume') {
+          const id = more[0];
+          if (!id) throw new ReachCliError('usage', 'usage: aio wait resume <id>', 2);
+          const w = await client.call<Wait>('wait.resume', { waitId: id });
+          if (jsonOut) print(w);
+          else process.stdout.write(`${w.id} ${w.state}\n`);
+          return 0;
+        }
+        if (first === 'stop' || first === 'remove' || first === 'rm') {
+          const id = more[0];
+          if (!id) throw new ReachCliError('usage', `usage: aio wait ${first} <id|session>`, 2);
+          const self = await selfOf();
+          const allWaits = await client.call<Wait[]>('wait.list', {});
+          const exact = allWaits.find((w) => w.id === id);
+          if (exact) {
+            const w = await client.call<Wait>('wait.remove', { waitId: exact.id });
+            if (jsonOut) print(w);
+            else process.stdout.write(`${w.id} ${w.state}\n`);
+            return 0;
+          }
+          const matches = allWaits.filter(
+            (w) =>
+              w.state === 'active' &&
+              (w.child.sessionKey === id || w.child.sessionKey === `run:${id}`) &&
+              'session' in w.waiter &&
+              w.waiter.session === self,
+          );
+          const stopped: Wait[] = [];
+          for (const w of matches) stopped.push(await client.call<Wait>('wait.remove', { waitId: w.id }));
+          if (jsonOut) print({ child: id, stopped });
+          else for (const w of stopped) process.stdout.write(`${w.id} ${w.state}\n`);
+          return 0;
+        }
+        if (more.length) throw new ReachCliError('usage', 'usage: aio wait <child>', 2);
+        if (values.route === 'owner') throw new ReachCliError('forbidden', 'session tokens cannot set --route owner', 77, false);
+        const self = await selfOf();
+        if (values.waiter !== undefined && values.waiter !== 'me' && values.waiter !== self && values.waiter !== `session:${self}`) {
+          throw new ReachCliError('forbidden', `session ${self} may only wait as itself`, 77, false);
+        }
+        const events = values.for !== undefined ? parseWaitEvents(values.for) : undefined;
+        if (values.until !== undefined && values.until !== 'turn' && values.until !== 'end') {
+          throw new ReachCliError('usage', '--until must be turn or end', 2);
+        }
+        const wait = await client.call<Wait>('wait.add', {
+          child: { sessionKey: first },
+          waiter: { session: self },
+          ...(values.until !== undefined ? { until: values.until } : {}),
+          ...(events !== undefined ? { events } : {}),
+          ...(values.id !== undefined ? { clientId: values.id } : {}),
+        });
+        if (values.detach) {
+          if (jsonOut) print(wait);
+          else process.stdout.write(`${wait.id}\t${wait.child.sessionKey}\n`);
+          return 0;
+        }
+        const resolvedChild = wait.child.sessionKey;
+        const emitWaitItem = (item: { event?: string; summary: string }): number => {
+          if (jsonOut) print(item);
+          else process.stdout.write(`${item.summary}\n`);
+          if (item.event === 'needs_you') return 10;
+          if (item.event === 'failed') return 1;
+          return 0;
+        };
+        if (wait.state === 'done') {
+          const immediate = await client.call<ListenNextResult>('listen.next', {
+            target: self,
+            kinds: ['session'],
+            child: resolvedChild,
+            waitMs: 0,
+          });
+          if (immediate.items.length > 0) return emitWaitItem(immediate.items[0]!);
+          if (jsonOut) print({ child: resolvedChild, wait: wait.id, state: 'done' });
+          else process.stdout.write(`${resolvedChild} done\n`);
+          return 0;
+        }
+        const timeoutMs = values.timeout !== undefined ? parseDurationMs(values.timeout) : undefined;
+        const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+        for (;;) {
+          const left = deadline !== undefined ? deadline - Date.now() : EXEC_RPC_LIMITS.maxPollWaitMs;
+          if (left <= 0) {
+            if (jsonOut) print({ child: resolvedChild, wait: wait.id, status: 'timeout' });
+            else process.stderr.write(`aio wait: timed out waiting for ${resolvedChild}\n`);
+            return 124;
+          }
+          const chunk = await client.call<ListenNextResult>('listen.next', {
+            target: self,
+            kinds: ['session'],
+            child: resolvedChild,
+            waitMs: Math.min(left, EXEC_RPC_LIMITS.maxPollWaitMs),
+          });
+          if (chunk.items.length > 0) return emitWaitItem(chunk.items[0]!);
+          const now = (await client.call<Wait[]>('wait.list', { child: resolvedChild, waiter: self })).find((w) => w.id === wait.id);
+          if (now?.state === 'done') {
+            if (jsonOut) print({ child: resolvedChild, wait: wait.id, state: 'done' });
+            else process.stdout.write(`${resolvedChild} done\n`);
+            return 0;
+          }
+          if (now === undefined || now.state === 'stopped') return 1;
+        }
+      }
+
+      case 'schedule': {
+        const [sub = 'list', ...srest] = rest;
+        switch (sub) {
+          case 'add': {
+            if (!values.id || !values.text) throw new ReachCliError('usage', 'aio schedule add needs --id and --text', 2);
+            const when =
+              values.cron !== undefined
+                ? { cron: values.cron, ...(values.tz ? { tz: values.tz } : {}) }
+                : values.at !== undefined
+                  ? { at: values.at }
+                  : values.every !== undefined
+                    ? { everyMinutes: Number(values.every) }
+                    : undefined;
+            if (!when) throw new ReachCliError('usage', 'aio schedule add needs --cron, --at or --every', 2);
+            const action = values['to-host'] ? 'host' : values.route !== undefined && values.session === undefined ? 'message' : 'turn';
+            let parsedRoute: unknown;
+            if (values.route !== undefined) {
+              try {
+                parsedRoute = JSON.parse(values.route);
+              } catch {
+                throw new ReachCliError('usage', 'invalid JSON in --route', 2);
+              }
+            }
+            let session = values.session;
+            if (action === 'turn' && session === undefined) session = await selfOf();
+            const r = await client.call<{ schedule: ScheduleView }>('schedule.put', {
+              schedule: {
+                id: values.id,
+                when,
+                action,
+                ...(action === 'turn' ? { target: { sessionKey: session! } } : {}),
+                ...(parsedRoute !== undefined ? { route: parsedRoute } : {}),
+                text: values.text,
+                ...(values.missed ? { missed: values.missed } : {}),
+              },
+            });
+            process.stdout.write(JSON.stringify(r.schedule) + '\n');
+            return 0;
+          }
+          case 'list':
+          case 'ls': {
+            const r = await client.call<{ schedules: ScheduleView[] }>('schedule.list', values.session !== undefined ? { sessionKey: values.session } : {});
+            if (jsonOut) print(r);
+            else for (const s of r.schedules) process.stdout.write(`${s.id}\t${s.action}\t${s.createdBy}\t${s.text}\n`);
+            return 0;
+          }
+          case 'remove':
+          case 'rm': {
+            if (!srest[0]) throw new ReachCliError('usage', 'usage: aio schedule remove <id>', 2);
+            const r = await client.call<{ scheduleId: string; removed: boolean }>('schedule.remove', { scheduleId: srest[0] });
+            if (jsonOut) print(r);
+            else process.stdout.write(`${r.removed ? 'removed' : 'no schedule'} ${srest[0]}\n`);
+            return r.removed ? 0 : 1;
+          }
+          default:
+            throw new ReachCliError('usage', `unknown schedule command ${sub}`, 2);
+        }
+      }
+
+      case 'notify': {
+        await client.call('notices.read', { limit: 1 });
+        return 0;
+      }
+
+      case 'requests': {
+        await client.call('requests.list', {});
+        return 0;
+      }
+
+      case 'answer': {
+        await client.call('sessions', {});
+        return 0;
+      }
+
+      default:
+        throw new ReachCliError('usage', `unknown command ${JSON.stringify(cmd)}`, 2);
+    }
+  } catch (e) {
+    if (e instanceof ReachCliError) {
+      if (jsonOut) print({ ok: false, error: { code: e.code, message: e.message, retryable: e.retryable } });
+      process.stderr.write(`${e.code}: ${e.message}\n`);
+      return e.exitCode;
+    }
+    throw e;
+  } finally {
+    client?.close();
+  }
+}

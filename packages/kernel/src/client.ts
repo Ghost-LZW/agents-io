@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createConnection, type Socket } from 'node:net';
 import {
   BLOB_FRAME_MAX_BYTES,
+  EXEC_RPC_LIMITS,
   FrameDecoder,
   PROTOCOL_VERSION,
   encodeFrame,
@@ -10,6 +11,7 @@ import {
   type BackendsForgetResult,
   type BackendsKeyResult,
   type BackendsListResult,
+  type CallerWhoamiAnswer,
   type HostBlobGetResult,
   type HostBlobPutResult,
   type HostBlobStatResult,
@@ -122,10 +124,22 @@ export class CommandError extends Error {
     message: string,
     /** What the refused value was and what there is instead (`ClientResultFrame.error.detail`, feature `session.create.place`). */
     readonly detail?: Record<string, unknown>,
+    /** Whether the failed operation is transient and safe to retry with the same idempotency key. */
+    readonly retryable?: boolean,
   ) {
     super(message === code ? code : `${code}: ${message}`);
     this.name = 'CommandError';
   }
+}
+
+export function sessionTokenFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+  const tok = env.AIO_SESSION_PASS?.trim() || env.AIO_SESSION_TOKEN?.trim();
+  return tok || undefined;
+}
+
+export interface LocalClientConnectOptions {
+  token?: string;
+  connectTimeoutMs?: number;
 }
 
 /** The daemon's socket is not there or refuses connections. */
@@ -150,7 +164,7 @@ export interface ClientSubscription extends AsyncIterable<SessionEvent> {
 
 /** A local end: connects to the gateway's Unix socket and speaks the client frames. */
 export class LocalClient {
-  private readonly pending = new Map<string, (r: ResultFrame) => void>();
+  private readonly pending = new Map<string, { resolve: (r: ResultFrame) => void; timer?: NodeJS.Timeout }>();
   private readonly subs = new Map<string, AsyncQueue<SessionEvent>>();
   private closeCbs: ((reason: string) => void)[] = [];
   private closedReason: string | undefined;
@@ -159,7 +173,10 @@ export class LocalClient {
   private readonly runWaiters = new Map<string, ((e: RunEnded) => void)[]>();
   private readonly attentionCbs: ((f: AttentionChanged) => void)[] = [];
 
-  private constructor(private readonly socket: Socket) {
+  private constructor(
+    private readonly socket: Socket,
+    private readonly sessionToken?: string,
+  ) {
     const decoder = new FrameDecoder();
     socket.on('data', (chunk) => {
       for (const f of decoder.push(chunk)) this.onFrame(f as ServerFrame);
@@ -168,7 +185,18 @@ export class LocalClient {
       if (this.closedReason !== undefined) return;
       this.closedReason = reason;
       for (const q of this.subs.values()) q.close();
-      for (const [id, r] of this.pending) r({ v: PROTOCOL_VERSION, type: 'result', id, ok: false, error: { code: 'disconnected', message: reason } });
+      for (const [id, entry] of this.pending) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.resolve({
+          v: PROTOCOL_VERSION,
+          type: 'result',
+          id,
+          ok: false,
+          error: this.sessionToken !== undefined
+            ? ({ code: 'executor_disconnected', message: reason, retryable: true } as NonNullable<ResultFrame['error']>)
+            : { code: 'disconnected', message: reason },
+        });
+      }
       this.pending.clear();
       for (const cb of this.closeCbs.splice(0)) cb(reason);
     };
@@ -176,15 +204,53 @@ export class LocalClient {
     socket.on('error', (e) => gone(e.message));
   }
 
-  static connect(path: string): Promise<LocalClient> {
-    return new Promise((resolve, reject) => {
+  get isSessionTokenMode(): boolean {
+    return this.sessionToken !== undefined;
+  }
+
+  static async connect(path: string, opts: LocalClientConnectOptions = {}): Promise<LocalClient> {
+    const token = opts.token !== undefined ? opts.token : sessionTokenFromEnv();
+    const connectTimeoutMs = opts.connectTimeoutMs ?? EXEC_RPC_LIMITS.clientConnectTimeoutMs;
+    const socket = await new Promise<Socket>((resolve, reject) => {
       const s = createConnection(path);
+      const timer = setTimeout(() => {
+        s.destroy();
+        reject(new DaemonUnavailable(`timed out connecting to ${path} after ${connectTimeoutMs} ms`));
+      }, connectTimeoutMs);
+      timer.unref();
+      const onError = (e: Error) => {
+        clearTimeout(timer);
+        reject(new DaemonUnavailable(`cannot connect to ${path}: ${(e as NodeJS.ErrnoException).code ?? e.message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`));
+      };
+      s.once('error', onError);
       s.once('connect', () => {
-        s.off('error', reject);
-        resolve(new LocalClient(s));
+        clearTimeout(timer);
+        s.off('error', onError);
+        resolve(s);
       });
-      s.once('error', (e) => reject(new DaemonUnavailable(`cannot connect to ${path}: ${(e as NodeJS.ErrnoException).code ?? e.message} (is \`aio serve\` running with this config? --socket / $AIO_SOCKET name another socket)`)));
     });
+    const client = new LocalClient(socket, token);
+    if (token !== undefined) {
+      try {
+        await client.sessionHello(token);
+      } catch (e) {
+        client.close();
+        throw e;
+      }
+    }
+    return client;
+  }
+
+  private async sessionHello(token: string): Promise<CallerWhoamiAnswer> {
+    const r = await this.request(
+      { type: 'session.hello', token },
+      EXEC_RPC_LIMITS.defaultDeadlineMs + EXEC_RPC_LIMITS.clientRpcMarginMs,
+    );
+    if (!r.ok) {
+      const err = r.error as { code?: string; message?: string; detail?: Record<string, unknown>; retryable?: boolean } | undefined;
+      throw new CommandError(err?.code ?? 'unauthorized', err?.message ?? 'unauthorized', err?.detail, err?.retryable);
+    }
+    return r.value as CallerWhoamiAnswer;
   }
 
   /** Answer requests the daemon sends this connection (`inbound` pushes, `policy` callouts). */
@@ -235,9 +301,10 @@ export class LocalClient {
     const f = raw as ServerFrame;
     switch (f.type) {
       case 'result': {
-        const r = this.pending.get(f.id);
+        const entry = this.pending.get(f.id);
         this.pending.delete(f.id);
-        r?.(f);
+        if (entry?.timer) clearTimeout(entry.timer);
+        entry?.resolve(f);
         return;
       }
       case 'event':
@@ -250,13 +317,61 @@ export class LocalClient {
     }
   }
 
-  private request(frame: Record<string, unknown>): Promise<ResultFrame> {
-    if (this.closedReason !== undefined) return Promise.reject(new CommandError('disconnected', this.closedReason));
+  private sessionDeadlineMs(frame: Record<string, unknown>): number | undefined {
+    if (this.sessionToken === undefined) return undefined;
+    if (frame.type === 'listen.next' && frame.waitMs !== undefined) {
+      const raw = frame.waitMs;
+      const clamped =
+        typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+          ? Math.min(raw, EXEC_RPC_LIMITS.maxPollWaitMs)
+          : EXEC_RPC_LIMITS.maxPollWaitMs;
+      return clamped + EXEC_RPC_LIMITS.pollWireMarginMs + EXEC_RPC_LIMITS.clientRpcMarginMs;
+    }
+    return EXEC_RPC_LIMITS.defaultDeadlineMs + EXEC_RPC_LIMITS.clientRpcMarginMs;
+  }
+
+  private request(frame: Record<string, unknown>, deadlineMs?: number): Promise<ResultFrame> {
+    if (this.closedReason !== undefined) {
+      return Promise.reject(
+        new CommandError(
+          this.sessionToken !== undefined ? 'executor_disconnected' : 'disconnected',
+          this.closedReason,
+          undefined,
+          this.sessionToken !== undefined ? true : undefined,
+        ),
+      );
+    }
     const id = randomUUID();
+    const budgetMs = deadlineMs ?? this.sessionDeadlineMs(frame);
     return new Promise((resolve) => {
-      this.pending.set(id, resolve);
+      let timer: NodeJS.Timeout | undefined;
+      if (budgetMs !== undefined) {
+        timer = setTimeout(() => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          entry.resolve({
+            v: PROTOCOL_VERSION,
+            type: 'result',
+            id,
+            ok: false,
+            error: {
+              code: 'timeout',
+              message: `request ${String(frame.type ?? '')} timed out after ${budgetMs} ms`,
+              retryable: true,
+            } as NonNullable<ResultFrame['error']>,
+          });
+        }, budgetMs);
+        timer.unref();
+      }
+      this.pending.set(id, { resolve, ...(timer ? { timer } : {}) });
       this.socket.write(encodeFrame({ v: PROTOCOL_VERSION, id, ...frame }));
     });
+  }
+
+  private static failError(r: ResultFrame): CommandError {
+    const err = r.error as { code?: string; message?: string; detail?: Record<string, unknown>; retryable?: boolean } | undefined;
+    return new CommandError(err?.code ?? 'error', err?.message ?? 'error', err?.detail, err?.retryable);
   }
 
   /**
@@ -362,73 +477,78 @@ export class LocalClient {
     return r.value as SessionReadAnswer;
   }
 
+  /** Identify this connection (`caller.whoami`): session key, agent, machine, scope, and isolated flag. */
+  async whoami(): Promise<CallerWhoamiAnswer> {
+    return this.value({ type: 'caller.whoami' });
+  }
+
   /** Send a fire-and-forget notice (`expect: "none"`) to another session (`session.tell`, feature `reach.tell`). */
   async tell(req: SessionTellRequest): Promise<SessionTellResult> {
-    const r = (await this.request({ type: 'session.tell', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'session.tell', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as SessionTellResult;
   }
 
   /** Send a request (`expect: "reply"`) expecting a reply (`session.ask`, feature `reach.tell`). Requires a waiter. */
   async ask(req: SessionAskRequest): Promise<SessionAskResult> {
-    const r = (await this.request({ type: 'session.ask', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'session.ask', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as SessionAskResult;
   }
 
   /** Attach or replace a listener (`listen.add`, feature `reach.listen`). */
   async listenAdd(req: ListenAddRequest): Promise<Listener> {
-    const r = (await this.request({ type: 'listen.add', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.add', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as Listener;
   }
 
   /** List active listeners and pending counts (`listen.list`, feature `reach.listen`). */
   async listenList(req: ListenListRequest = {}): Promise<ListenListResult> {
-    const r = (await this.request({ type: 'listen.list', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.list', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenListResult;
   }
 
   /** Stop a listener and its backing session waits (`listen.stop`, feature `reach.listen`). */
   async listenStop(req: ListenStopRequest): Promise<Listener> {
-    const r = (await this.request({ type: 'listen.stop', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.stop', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as Listener;
   }
 
   /** Claim (or long-poll for) the next batch of pending items (`listen.next`, feature `reach.listen`). */
   async listenNext(req: ListenNextRequest): Promise<ListenNextResult> {
-    const r = (await this.request({ type: 'listen.next', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.next', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenNextResult;
   }
 
   /** Request, echo-verify, revoke, or inspect pane-typing consent (`listen.consent`, feature `reach.listen.line`). */
   async listenConsent(req: ListenConsentRequest): Promise<ListenConsent> {
-    const r = (await this.request({ type: 'listen.consent', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.consent', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenConsent;
   }
 
   /** Arm a durable follow-up timer (`listen.timer.add`, feature `reach.listen`). */
   async listenTimerAdd(req: ListenTimerAddRequest): Promise<ListenTimer> {
-    const r = (await this.request({ type: 'listen.timer.add', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.timer.add', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenTimer;
   }
 
   /** List follow-up timers (`listen.timer.list`, feature `reach.listen`). */
   async listenTimerList(req: ListenTimerListRequest = {}): Promise<ListenTimer[]> {
-    const r = (await this.request({ type: 'listen.timer.list', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.timer.list', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenTimer[];
   }
 
   /** Cancel an armed follow-up timer (`listen.timer.cancel`, feature `reach.listen`). */
   async listenTimerCancel(req: ListenTimerCancelRequest): Promise<ListenTimer> {
-    const r = (await this.request({ type: 'listen.timer.cancel', ...req })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    const r = await this.request({ type: 'listen.timer.cancel', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenTimer;
   }
 
@@ -589,7 +709,7 @@ export class LocalClient {
 
   private async value<T>(frame: Record<string, unknown>): Promise<T> {
     const r = await this.request(frame);
-    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error');
+    if (!r.ok) throw LocalClient.failError(r);
     return r.value as T;
   }
 

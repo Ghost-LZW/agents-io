@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { HarnessServer, type HarnessServerRequest } from '@agents-io/harness-jsonl-bridge';
 import {
@@ -8,12 +8,16 @@ import {
   EXEC_LIMITS,
   EXEC_OBSERVED_LEGACY_MAX_ENTRIES,
   EXEC_OBSERVED_LIMITS,
+  KeyfileError,
   applyScopeAndSecretsToPatches,
+  ensurePrivateDir,
   execError,
   filterLaunchFlags,
   normalizeScopedRecordPath,
   paginateDiffEntries,
   paginateDiffFiles,
+  parseSessionTokenHostId,
+  readPrivateFile,
   type CapturedItemDiff,
   type DiffFilePatch,
   type ExecAck,
@@ -56,11 +60,13 @@ import {
   type ProbeResult,
   type RunSpec,
   sameModelProcess,
+  writePrivateFile,
 } from '@agents-io/protocol';
 import type { ExecutorConfig, Instance } from './config.js';
 import { randomId } from './ids.js';
 import { eventBytes, isOpen, Journal, tabKey, type BindingState, type CloseRecord, type EvRecord, type EventClass, type JournalRecord, type ObsRecordCursor, type PaneRecord, type TabRecord } from './journal.js';
 import { instanceOf, openBodyOf, planOpen, refusedField, runFor, type OpenBody } from './open-args.js';
+import { sessionTokenPath, sessionTokensDir } from './paths.js';
 import { answerQuery, paneInfo, shortenHome, type QueryModels } from './query.js';
 import { pastInfoGet, pastList, shortenMessage } from './past.js';
 import { hasProcessSettings, ModelSource, type Resolution } from './models.js';
@@ -207,6 +213,10 @@ export interface HostRuntimeOptions {
   models?: ModelSource;
   /** Launch material (docs/design/launch-material, PL-12): this machine's (default: the config's `launchMaterial` section, when it has one). */
   launchMaterial?: LaunchMaterialSource;
+  /** Executor state dir for per-binding session token files (`session-tokens/<bid>`). */
+  stateDir?: string;
+  /** Deterministic AF_UNIX path to inject as `AIO_SOCKET` for hosted sessions. */
+  reachSocket?: string;
 }
 
 export class HostRuntime {
@@ -293,6 +303,11 @@ export class HostRuntime {
   private readonly checkedModels = new Map<string, Resolution>();
   /** A binding's harness on a process of its own for its resolved model (`modelLaunch: 'own-process'`), by its served name. */
   private readonly modelInstances = new Map<string, Instance>();
+  private readonly stateDir: string | undefined;
+  private readonly reachSocket: string | undefined;
+  /** In-memory cache of session tokens per binding (`session-tokens/<bid>`). */
+  private readonly sessionTokens = new Map<string, string>();
+  private readonly reachRefusedWarned = new Set<string>();
 
   constructor(o: HostRuntimeOptions) {
     this.hostId = o.hostId;
@@ -310,6 +325,130 @@ export class HostRuntime {
     this.models = o.models ?? new ModelSource(o.config, o.log);
     const lm = o.config.launchMaterial;
     this.launchSource = o.launchMaterial ?? (lm ? new LaunchMaterialSource(() => lm) : undefined);
+    this.stateDir = o.stateDir;
+    this.reachSocket = o.reachSocket;
+  }
+
+  // ---- remote agent reach tokens & env injection (P0-6, P0-7) -------------
+
+  /** Persist a raw session token (0600 inside 0700 dir) and cache it in memory. */
+  private saveSessionToken(bid: string, token: string): void {
+    this.sessionTokens.set(bid, token);
+    if (!this.stateDir) return;
+    try {
+      ensurePrivateDir(sessionTokensDir(this.stateDir, this.hostId), 'session tokens directory');
+      writePrivateFile(sessionTokenPath(this.stateDir, this.hostId, bid), token);
+    } catch (e) {
+      this.log('warn', `binding ${bid}: cannot persist session token: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** Load a binding's persisted session token if present and valid for this host. */
+  private loadSessionToken(bid: string): string | undefined {
+    const cached = this.sessionTokens.get(bid);
+    if (cached !== undefined) return cached;
+    if (!this.stateDir) return undefined;
+    try {
+      const raw = readPrivateFile(sessionTokenPath(this.stateDir, this.hostId, bid)).trim();
+      if (parseSessionTokenHostId(raw) !== this.hostId) return undefined;
+      this.sessionTokens.set(bid, raw);
+      return raw;
+    } catch (e) {
+      if (e instanceof KeyfileError && e.problem === 'missing') return undefined;
+      this.log('warn', `binding ${bid}: cannot read persisted session token: ${e instanceof Error ? e.message : String(e)}`);
+      return undefined;
+    }
+  }
+
+  /** Delete a binding's persisted session token file (on close, forget, or revocation). */
+  private deleteSessionToken(bid: string): void {
+    this.sessionTokens.delete(bid);
+    if (!this.stateDir) return;
+    try {
+      rmSync(sessionTokenPath(this.stateDir, this.hostId, bid), { force: true });
+    } catch {}
+  }
+
+  /** Delete all persisted session tokens for this host (when machine token is revoked, 4403). */
+  revokeAllTokens(): void {
+    this.sessionTokens.clear();
+    if (!this.stateDir) return;
+    try {
+      rmSync(sessionTokensDir(this.stateDir, this.hostId), { recursive: true, force: true });
+    } catch {}
+  }
+
+  /**
+   * Inject `{ AIO_SOCKET, AIO_SESSION_PASS }` after `withModel` and `withLaunchMaterial` (P0-7):
+   * - `pane` or `declares.sessionEnv === 'open'` (or undefined): merge into `args.env` (filtering from `unsetEnv`).
+   * - `!pane && declares.sessionEnv === 'own-process'` with `ownProcess`: run per-binding `ownProcess` with merged env.
+   * - `!pane && typeof declares.sessionEnv === 'object'`: skip `args.env` to avoid crashing shared servers and warn once.
+   */
+  private async withReachEnv(
+    bid: string,
+    baseInst: Instance,
+    inst: Instance,
+    args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>,
+    pane: boolean,
+    resolution: Resolution | undefined,
+    token: string | undefined,
+  ): Promise<{ instance: Instance; args: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> }> {
+    if (!token || !this.reachSocket || baseInst.mode === 'observe') return { instance: inst, args };
+    const reachVars: Record<string, string> = { AIO_SOCKET: this.reachSocket, AIO_SESSION_PASS: token };
+    const filteredUnset = args.unsetEnv?.filter((k) => k !== 'AIO_SOCKET' && k !== 'AIO_SESSION_PASS');
+    const baseArgs: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'> = {
+      ...args,
+      ...(args.unsetEnv !== undefined ? (filteredUnset?.length ? { unsetEnv: filteredUnset } : {}) : {}),
+    };
+    if (args.unsetEnv !== undefined && !filteredUnset?.length) delete baseArgs.unsetEnv;
+
+    if (pane) {
+      return { instance: inst, args: { ...baseArgs, env: { ...(baseArgs.env ?? {}), ...reachVars } } };
+    }
+
+    const declares = await this.declaresOf(baseInst);
+    if (declares.sessionEnv === undefined || declares.sessionEnv === 'open') {
+      return { instance: inst, args: { ...baseArgs, env: { ...(baseArgs.env ?? {}), ...reachVars } } };
+    }
+
+    if (declares.sessionEnv === 'own-process') {
+      const base = baseInst.adapter(this.log);
+      if (typeof base.ownProcess === 'function') {
+        if (inst !== baseInst) await this.dropModelInstance(inst.name);
+        const s = resolution?.settings;
+        const ownUnset = (s?.unset ?? []).filter((k) => k !== 'AIO_SOCKET' && k !== 'AIO_SESSION_PASS');
+        const env: Record<string, string> = { ...(s?.env ?? {}), ...reachVars };
+        const launchArgs = s?.launchArgs ?? [];
+        const name = `${baseInst.name}#${bid}#${++this.ownSeq}`;
+        let adapter: ReturnType<Instance['adapter']> | undefined;
+        const own: Instance = {
+          ...baseInst,
+          name,
+          adapter: () =>
+            (adapter ??= base.ownProcess!({
+              env,
+              cwd: baseArgs.cwd,
+              ...(ownUnset.length ? { unsetEnv: ownUnset } : {}),
+              ...(launchArgs.length ? { launchArgs: [...launchArgs] } : {}),
+            })),
+        };
+        this.modelInstances.set(name, own);
+        this.ownServed.set(bid, name);
+        const { env: _dropEnv, unsetEnv: _dropUnset, ...restArgs } = baseArgs;
+        return { instance: own, args: restArgs };
+      }
+    }
+
+    if (typeof declares.sessionEnv === 'object' && 'refused' in declares.sessionEnv) {
+      const warnKey = `${baseInst.name}:${bid}`;
+      if (!this.reachRefusedWarned.has(warnKey)) {
+        this.reachRefusedWarned.add(warnKey);
+        this.log('warn', `binding ${bid}: ${baseInst.name} (${declares.sessionEnv.refused}) does not support per-session env; AIO_SESSION_PASS not injected`);
+      }
+      return { instance: inst, args: baseArgs };
+    }
+
+    return { instance: inst, args: baseArgs };
   }
 
   // ---- launch material (docs/design/launch-material, PL-12) ----------------
@@ -652,7 +791,7 @@ export class HostRuntime {
     he: number,
     body: OpenBody,
     b: BindingState | undefined,
-    o: { inst?: Instance; args?: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>; resolution?: Resolution; atStart?: boolean; defer?: boolean; noTab?: boolean } = {},
+    o: { inst?: Instance; args?: Omit<HarnessOpenArgs, 'sessionKey' | 'generation'>; resolution?: Resolution; atStart?: boolean; defer?: boolean; noTab?: boolean; reachToken?: string } = {},
   ): Promise<{ ok: true; how: 'follow' | 'again'; pane?: { server: string; pane: string } } | { ok: false; error: ExecError }> {
     let inst = o.inst;
     let args = o.args;
@@ -681,6 +820,7 @@ export class HostRuntime {
     }
     const nativeId = how.follow?.nativeId ?? how.again!.nativeId;
     if (how.again && o.defer) {
+      if (o.reachToken) this.saveSessionToken(bid, o.reachToken);
       // No session until its `startTurn` (no harness slot held by one that is not running).
       await this.closeLive(bid, 'opened to start again');
       if (resolution) this.resolved.set(bid, resolution);
@@ -711,7 +851,14 @@ export class HostRuntime {
       ...(how.follow ? { follow: how.follow } : {}),
       ...(how.again ? { again: how.again } : {}),
     };
-    const opened = await this.openSession(bid, gen, this.paneInstance(inst), { ...args, options: { ...args.options, [PANE_OPTION]: opt } });
+    if (how.again && o.reachToken) {
+      this.saveSessionToken(bid, o.reachToken);
+    } else if (how.follow && o.reachToken && !this.loadSessionToken(bid)) {
+      this.saveSessionToken(bid, o.reachToken);
+    }
+    const tok = this.loadSessionToken(bid);
+    const withReach = await this.withReachEnv(bid, inst, inst, args, true, resolution, tok);
+    const opened = await this.openSession(bid, gen, this.paneInstance(withReach.instance), { ...withReach.args, options: { ...withReach.args.options, [PANE_OPTION]: opt } });
     if (!opened.ok) return opened;
     if (resolution) this.resolved.set(bid, resolution);
     // The closing notice says `exited` (it ran) when it ends; a start again says so once it is `exec`ed.
@@ -914,7 +1061,10 @@ export class HostRuntime {
     if (c.tab === undefined && this.paneShown.has(b.bid))
       return refuse(execError('pane_unsupported', `the agent in ${this.paneWhere(b.bid)} was started there by another hand; agents-io closes only the tabs it opened itself, nothing was closed`, { reason: 'not_ours' }));
     const t = tabCid !== undefined ? this.journal.tabs.get(tabKey(b.bid, tabCid)) : undefined;
-    if (!t) return this.result(b, c, { ok: true, value: { state: 'not_running' } });
+    if (!t) {
+      if (c.tab === undefined) this.deleteSessionToken(b.bid);
+      return this.result(b, c, { ok: true, value: { state: 'not_running' } });
+    }
     if (this.pendingClose(b.bid, t.cid)) return this.result(b, c, { ok: true, value: { state: 'closing', pane: t.pane, server: t.server } });
     const session = t.cid === p?.cid ? this.paneSessionOf(b.bid) : undefined;
     const deps = this.closeDeps();
@@ -922,6 +1072,7 @@ export class HostRuntime {
     if (own.ours === 'unknown') return refuse(execError('herdr_unavailable', `${own.why} on this machine; nothing was closed or ended`, { reason: 'not_running' }));
     if (own.ours === 'gone') {
       this.journal.append({ k: 'tab.gone', bid: t.bid, cid: t.cid });
+      if (c.tab === undefined) this.deleteSessionToken(b.bid);
       return this.result(b, c, { ok: true, value: { state: 'not_running' } });
     }
     if (own.ours === 'no') return refuse(execError('pane_unsupported', `${HostRuntime.tabWhere(t, own.pane)} was opened by agents-io, but it cannot prove it its own now: ${own.why}; nothing was closed`, { reason: 'unproven', ...(own.pane ? { pane: own.pane } : {}) }));
@@ -934,6 +1085,7 @@ export class HostRuntime {
       if (r) return refuse(execError(r.code, r.message, { pane: own.pane }));
     }
     this.journal.append({ k: 'close', bid: b.bid, cid: c.cid, tab: t.cid, why: c.why, ...(c.by !== undefined ? { by: c.by } : {}), ...(t.pid !== undefined ? { pid: t.pid } : {}), ...(t.start !== undefined ? { start: t.start } : {}), ...(c.force ? { force: true as const } : {}) }, true);
+    if (c.tab === undefined) this.deleteSessionToken(b.bid);
     this.emitClosing(b, t, own.pane, c.why, c.by);
     return this.result(b, c, await this.runClose(this.journal.closes.get(c.cid)!, t, c.force === true));
   }
@@ -1214,6 +1366,7 @@ export class HostRuntime {
   /** Forget a binding from the journal and clear its in-memory state (observe cursors and pane tabs survive `forget`). */
   private forgetBinding(bid: string, sync = false): void {
     this.journal.append({ k: 'forget', bid }, sync);
+    this.deleteSessionToken(bid);
     this.sentX.delete(bid);
     this.durableX.delete(bid);
     this.replayTo.delete(bid);
@@ -1531,6 +1684,7 @@ export class HostRuntime {
           EXEC_FEATURES.itemDiff,
           EXEC_FEATURES.itemDiffOutside,
           EXEC_FEATURES.workspace,
+          EXEC_FEATURES.agentRpc,
         ],
       },
       inventory: await this.inventory(),
@@ -1618,6 +1772,7 @@ export class HostRuntime {
       case 'close': {
         if (!b) return { t: 'res', cid: c.cid, ok: true };
         await this.closeLive(b.bid, c.reason);
+        this.deleteSessionToken(b.bid);
         this.resolved.delete(b.bid);
         this.checkedModels.delete(b.bid);
         this.launchNoticed.delete(b.bid);
@@ -1730,6 +1885,10 @@ export class HostRuntime {
     // A pane binding followed here is rebound whatever esid or model name the host has (its terminal UI keeps its settings; step 1c).
     const paneLive = c.pane !== undefined && live !== undefined && live.instance === liveOn && !this.paneAgainOf.has(b!.bid);
     if (b && live && (paneLive || (c.esid === b.esid && live.instance === liveOn && this.resolved.get(b.bid)?.name === c.namedModel))) {
+      // P0-6: NEVER overwrite an existing persisted session token on rebind.
+      if (c.reachToken && !this.isObserve(b.harness) && !this.loadSessionToken(b.bid)) {
+        this.saveSessionToken(b.bid, c.reachToken);
+      }
       this.journal.append({ k: 'gen', bid: b.bid, gen: c.gen, he: c.he });
       const p = paneLive ? this.journal.panes.get(b.bid) : undefined;
       // A pane binding says so (step 1c: it is followed, its terminal UI up): its pane as its last `session.bound` declared it, else as journaled.
@@ -1804,6 +1963,20 @@ export class HostRuntime {
         return fail(lm.error);
       }
       args = lm.args;
+      let reachTok: string | undefined;
+      if (!isObs) {
+        // Reaching here means a new OS process is launched (live rebind returned above).
+        // When the host provides a fresh reachToken (new open or reopen after revocation), prefer and persist it.
+        if (c.reachToken) {
+          this.saveSessionToken(c.bid, c.reachToken);
+          reachTok = c.reachToken;
+        } else {
+          reachTok = this.loadSessionToken(c.bid);
+        }
+      }
+      const reached = await this.withReachEnv(c.bid, plan.value.instance, inst, args, false, resolution, reachTok);
+      inst = reached.instance;
+      args = reached.args;
       const opened = await this.openSession(c.bid, c.gen, inst, args);
       if (!opened.ok) {
         if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);
@@ -1860,7 +2033,7 @@ export class HostRuntime {
       if (c.resume !== undefined && c.resume !== native && c.resume !== prior.uuid) return fail(execError('pane_unsupported', `this session's terminal UI runs conversation ${native ?? '(none yet)'}, not ${c.resume}; nothing was opened`, { reason: 'resume' }));
       // A new open: its start again may ask for one tab (PL-9).
       this.paneTabbed.delete(c.bid);
-      const r = await this.reopenPane(c.bid, c.gen, c.he, openBodyOf(c), b, { inst, args, ...(resolution ? { resolution } : {}), defer: true });
+      const r = await this.reopenPane(c.bid, c.gen, c.he, openBodyOf(c), b, { inst, args, ...(resolution ? { resolution } : {}), ...(c.reachToken ? { reachToken: c.reachToken } : {}), defer: true });
       if (!r.ok) return fail(r.error);
       const nb = this.journal.bindings.get(c.bid)!;
       const p = this.journal.panes.get(c.bid);
@@ -1916,6 +2089,10 @@ export class HostRuntime {
       },
       input: this.inputPort(c.bid),
     };
+    if (c.reachToken) this.saveSessionToken(c.bid, c.reachToken);
+    const tok = c.reachToken ?? this.loadSessionToken(c.bid);
+    const withReach = await this.withReachEnv(c.bid, inst, inst, args, true, resolution, tok);
+    args = withReach.args;
     const opened = await this.openSession(c.bid, c.gen, paneInst, { ...args, options: { ...args.options, [PANE_OPTION]: opt } }, this.deadlines.open + d.settings.startTimeoutMs);
     if (!opened.ok) return fail(opened.error);
     // A resolved model's settings reach the terminal UI through the launcher only (its local socket, PL-2, PL-9).
@@ -2137,6 +2314,10 @@ export class HostRuntime {
         return lm;
       }
       args = lm.args;
+      const reachTok = !isObs ? this.loadSessionToken(b.bid) : undefined;
+      const reached = await this.withReachEnv(b.bid, plan.value.instance, inst, args, false, resolution, reachTok);
+      inst = reached.instance;
+      args = reached.args;
       const opened = await this.openSession(b.bid, b.gen, inst, args);
       if (!opened.ok) {
         if (inst !== plan.value.instance) await this.dropModelInstance(inst.name);

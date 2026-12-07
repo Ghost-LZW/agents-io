@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import {
   check,
   EXEC_CLOSE,
   EXEC_LIMITS,
+  EXEC_RPC_LIMITS,
   EXEC_SUBPROTOCOL,
   EXEC_UPGRADE_STATUS,
   ExecAck,
@@ -13,7 +15,12 @@ import {
   ExecRack,
   ExecResume,
   ExecWelcome,
+  parseExecRpcResult,
   type ExecExecutorFrame,
+  type ExecRpc,
+  type ExecRpcCancel,
+  type ExecRpcError,
+  type ExecSessionToken,
 } from '@agents-io/protocol';
 import type { ExecLog, HostRuntime, LinkPort } from './bindings.js';
 
@@ -47,8 +54,18 @@ export interface DialerOptions {
   token: string | (() => string);
   runtime: HostRuntime;
   log: ExecLog;
+  /** Called when the host revokes this machine (HTTP 403 or close 4403). */
+  onRevoked?: () => void;
   /** Tests: shorter timers. */
   timers?: Partial<{ backoffMinMs: number; backoffMaxMs: number; refusedMs: number; stableMs: number; silenceMs: number; pingMs: number; appPingMs: number }>;
+}
+
+export type ExecRpcAnswer = { ok: true; value?: unknown } | { ok: false; error: ExecRpcError };
+
+interface PendingRpc {
+  timer: NodeJS.Timeout;
+  cleanup: () => void;
+  settle: (ans: ExecRpcAnswer) => void;
 }
 
 type State = 'offline' | 'auth' | 'sync' | 'live' | 'stopped';
@@ -62,6 +79,7 @@ export class Dialer {
   private connectedAt = 0;
   /** What was last said about the connection: connected, or the last reason it failed. */
   private said: string | undefined;
+  private readonly inFlight = new Map<string, PendingRpc>();
   private readonly t: Required<NonNullable<DialerOptions['timers']>>;
 
   constructor(private readonly o: DialerOptions) {
@@ -90,6 +108,7 @@ export class Dialer {
   async stop(): Promise<void> {
     this.state = 'stopped';
     clearTimeout(this.retry);
+    this.failInFlight('link_dropped', 'executor link stopping', true);
     const ws = this.ws;
     if (!ws) return;
     if (ws.readyState === WebSocket.OPEN) {
@@ -101,6 +120,88 @@ export class Dialer {
       const timer = setTimeout(() => (ws.terminate(), done()), 2000);
       ws.once('close', () => (clearTimeout(timer), done()));
     });
+  }
+
+  /**
+   * Invoke a session-scoped agent RPC over this host link. Fails immediately with `host_unreachable`
+   * when disconnected and rejects all pending calls with `link_dropped` on WebSocket close.
+   */
+  callRpc(token: ExecSessionToken, op: string, body: unknown, deadlineMs: number, signal?: AbortSignal): Promise<ExecRpcAnswer> {
+    const ws = this.ws;
+    if (this.state !== 'live' || !ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'host_unreachable', message: 'host link is disconnected', retryable: true },
+      });
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'executor_disconnected', message: 'local client disconnected', retryable: true },
+      });
+    }
+    if (this.inFlight.size >= EXEC_RPC_LIMITS.maxInFlightPerLink) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'busy', message: 'too many in-flight host RPC calls', retryable: true },
+      });
+    }
+    const id = randomUUID();
+    const frame: ExecRpc = { t: 'rpc', id, token, op, body, deadlineMs };
+    const encoded = JSON.stringify(frame);
+    if (Buffer.byteLength(encoded, 'utf8') > EXEC_LIMITS.maxFrame) {
+      return Promise.resolve({
+        ok: false,
+        error: { code: 'payload_too_large', message: 'RPC request frame exceeds link frame limit', retryable: false },
+      });
+    }
+    return new Promise<ExecRpcAnswer>((resolve) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        if (ws.readyState === WebSocket.OPEN) {
+          const cancel: ExecRpcCancel = { t: 'rpc.cancel', id };
+          ws.send(JSON.stringify(cancel));
+        }
+        finish({
+          ok: false,
+          error: { code: 'executor_disconnected', message: 'local client disconnected', retryable: true },
+        });
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        if (ws.readyState === WebSocket.OPEN) {
+          const cancel: ExecRpcCancel = { t: 'rpc.cancel', id };
+          ws.send(JSON.stringify(cancel));
+        }
+        finish({
+          ok: false,
+          error: { code: 'timeout', message: `host RPC timed out after ${deadlineMs} ms`, retryable: true },
+        });
+      }, deadlineMs + EXEC_RPC_LIMITS.pollWireMarginMs);
+      timer.unref();
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const finish = (ans: ExecRpcAnswer) => {
+        if (settled) return;
+        settled = true;
+        this.inFlight.delete(id);
+        cleanup();
+        resolve(ans);
+      };
+      this.inFlight.set(id, { timer, cleanup, settle: finish });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      ws.send(encoded);
+    });
+  }
+
+  private failInFlight(code: ExecRpcError['code'], message: string, retryable: boolean): void {
+    for (const entry of [...this.inFlight.values()]) {
+      entry.settle({ ok: false, error: { code, message, retryable } });
+    }
+    this.inFlight.clear();
   }
 
   /** Say `what` once (until something else was said). */
@@ -189,6 +290,7 @@ export class Dialer {
       clearTimeout(silence);
       clearInterval(ping);
       clearInterval(appPing);
+      this.failInFlight('link_dropped', 'host link closed mid-call', true);
       this.o.runtime.detach(port);
       if (this.ws === ws) this.ws = undefined;
       wentLive = wentLive || this.state === 'live';
@@ -200,6 +302,7 @@ export class Dialer {
       else if (refused === 429) this.say('warn', `the host at ${this.o.url} turns away too many attempts (429); trying again`);
       else if (refused !== undefined && refused !== EXEC_UPGRADE_STATUS.tokenRefused && refused !== EXEC_UPGRADE_STATUS.revoked) this.say('warn', `the host at ${this.o.url} answered ${refused}; trying again`);
       else if (refused === undefined && code !== EXEC_CLOSE.revoked) this.say('warn', `cannot reach the host at ${this.o.url} (${netError ?? `closed ${code}`}); trying again`);
+      if (refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked) this.o.onRevoked?.();
       const tokenRefused = refused === EXEC_UPGRADE_STATUS.tokenRefused || refused === EXEC_UPGRADE_STATUS.revoked || code === EXEC_CLOSE.revoked;
       if (tokenRefused) {
         if (!this.refusedLogged) this.o.log('error', 'the host refused this machine\'s token: join again with a new invite link (`aio exec join <link>`)');
@@ -256,6 +359,18 @@ export class Dialer {
       case 'rack':
         if (check(ExecRack, f)) rt.rack(f);
         return;
+      case 'rpc.res': {
+        const parsed = parseExecRpcResult(f);
+        if (!parsed.ok) return;
+        const pending = this.inFlight.get(parsed.frame.id);
+        if (!pending) return;
+        pending.settle(
+          parsed.frame.ok
+            ? { ok: true, ...(parsed.frame.value !== undefined ? { value: parsed.frame.value } : {}) }
+            : { ok: false, error: parsed.frame.error ?? { code: 'internal', message: 'host RPC failed', retryable: false } },
+        );
+        return;
+      }
       case 'ping':
         if (check(ExecPing, f)) port.send({ t: 'pong', ts: f.ts });
         return;

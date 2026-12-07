@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   WAIT_EVENTS,
   routeKey,
@@ -50,6 +50,8 @@ export interface KernelWaitsDeps {
   agentOf(sessionKey: string): string | undefined;
   /** True when `sessionKey` names an existing session of this daemon (used to validate session waiters). */
   sessionExists?(sessionKey: string): boolean;
+  /** True when `sessionKey` is a shared conversation (group/channel or non-owner human participants; RF-16). */
+  isSharedSession?(sessionKey: string): boolean;
   /** How a run that is not running now ended (`Runs.settled`). */
   runSettled(runId: string): { status: string; exitCode: number; error?: { code: string; message?: string } } | undefined;
   /** The owner's own chat with the deployment (their DM), if known yet. */
@@ -86,6 +88,14 @@ const isHost = (o: Origin) => o.kind === 'system' && o.adapter === 'host';
 const isOwner = (o: Origin) => (o.principal?.labels ?? []).includes(OWNER_LABEL);
 /** The person a connection is: its principal (the local person for the local socket). */
 export const personOf = (o: Origin): string | undefined => o.principal?.id;
+
+/** Extract the session key when `origin` is a daemon-stamped session agent (`agentOrigin(S, agent)`). */
+export function agentSessionOf(o: Origin): string | undefined {
+  if (o.kind !== 'agent' || o.principal !== null) return undefined;
+  if (!o.declared?.startsWith('session:')) return undefined;
+  const sessionKey = o.declared.slice('session:'.length);
+  return sessionKey ? sessionKey : undefined;
+}
 
 export class KernelWaits {
   readonly dispatcher: WaitDispatcher;
@@ -322,15 +332,27 @@ export class KernelWaits {
    * (`Policy.control`): a person waiter is asked the child's questions (WN-6).
    */
   async add(origin: Origin, f: WaitAddRequest, opts?: { internal?: boolean }): Promise<Outcome> {
-    const child = f.child.sessionKey;
+    const self = agentSessionOf(origin);
+    let child = f.child.sessionKey;
+    // Resolve `<id>` vs `run:<id>` server-side so callers do not need `sessions` (P0-5).
+    if (!child.startsWith('run:') && (!this.d.sessionExists || !this.d.sessionExists(child))) {
+      const runKey = `run:${child}`;
+      if (this.d.hub.log.head(runKey) > 0 || this.d.sessionExists?.(runKey)) {
+        child = runKey;
+      }
+    }
     if (child.startsWith('run:') && this.d.hub.log.head(child) === 0) return fail('not_found', `no run ${child.slice(4)} (it never started)`);
     let waiter = f.waiter;
     if (!waiter) {
-      const me = origin.kind === 'human' ? personOf(origin) : undefined;
-      if (me === undefined) return fail('bad_request', 'name the waiter: this connection is not a person');
-      // §4.2: the local `wait.add` default is the feed only (`aio input --notify`, watching from a
-      // terminal, should not also ping the DM). A route is asked for by naming it (`aio run --detach`).
-      waiter = { person: me, route: 'none' };
+      if (self !== undefined) {
+        waiter = { session: self };
+      } else {
+        const me = origin.kind === 'human' ? personOf(origin) : undefined;
+        if (me === undefined) return fail('bad_request', 'name the waiter: this connection is not a person');
+        // §4.2: the local `wait.add` default is the feed only (`aio input --notify`, watching from a
+        // terminal, should not also ping the DM). A route is asked for by naming it (`aio run --detach`).
+        waiter = { person: me, route: 'none' };
+      }
     }
     const refused = this.refuseWaiter(origin, waiter);
     if (refused) return refused;
@@ -342,19 +364,32 @@ export class KernelWaits {
         return fail('not_found', `no waiter session ${waiter.session}`);
       }
     }
-    if (!isHost(origin) && !isOwner(origin) && this.d.mayOperate && !(await this.d.mayOperate(child, origin))) {
+    if (self !== undefined) {
+      const knownChild = (this.d.sessionExists?.(child) ?? false) || this.d.hub.log.head(child) > 0;
+      if (!knownChild) return fail('not_found', `no session or run ${f.child.sessionKey}`);
+      if (this.d.isSharedSession?.(child)) {
+        return fail('forbidden', `${child} is a shared conversation; agent waits are refused (RF-16)`);
+      }
+    } else if (!isHost(origin) && !isOwner(origin) && this.d.mayOperate && !(await this.d.mayOperate(child, origin))) {
       return fail('forbidden', `${personOf(origin) ?? 'this connection'} may not operate ${child}, so may not wait on it`);
     }
+    const actor = madeBy(origin);
     const until = f.until ?? (child.startsWith('run:') ? 'end' : 'turn');
+    const defaultEvents: readonly WaitEvent[] =
+      self !== undefined ? (child.startsWith('run:') ? ['needs_you', 'finished'] : ['needs_you', 'turn']) : WAIT_EVENTS;
     const from = typeof until === 'string' && !child.startsWith('run:') ? this.runningFrom(child) : undefined;
+    const waitId =
+      f.clientId !== undefined
+        ? `wt_${createHash('sha256').update(`${actor}\0${f.clientId}`).digest('hex').slice(0, 12)}`
+        : `wt_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const r = this.dispatcher.register({
-      id: `wt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      id: waitId,
       child: { sessionKey: child },
       waiter,
-      events: dedupe(f.events ?? [...WAIT_EVENTS]),
+      events: dedupe(f.events ?? [...defaultEvents]),
       until,
-      answerBy: f.answerBy ?? 'person',
-      madeBy: madeBy(origin),
+      answerBy: self !== undefined ? 'person' : (f.answerBy ?? 'person'),
+      madeBy: actor,
       // A turn going now is covered (`until: "turn"` is the running or next one): read from its start,
       // so it is mirrored on the person's route and a question it asks already is told.
       ...(from !== undefined ? { cursor: from } : {}),
@@ -362,7 +397,7 @@ export class KernelWaits {
     if (!r.ok) return fail(r.code, r.message);
     this.dispatcher.kick(r.wait.id);
     const stored = this.dispatcher.registry.get(r.wait.id) ?? r.wait;
-    if (stored.state === 'active' && !opts?.internal) this.d.onWaitAdded?.(stored);
+    if (stored.state === 'active' && !opts?.internal && r.created) this.d.onWaitAdded?.(stored);
     return ok(stored);
   }
 
@@ -388,7 +423,20 @@ export class KernelWaits {
 
   /** `wait.list`: an owner and a host see every wait, anyone else those whose waiter they are. */
   list(origin: Origin, f: { child?: string; waiter?: string }): Outcome {
-    const all = this.dispatcher.list({ ...(f.child !== undefined ? { child: f.child } : {}), ...(f.waiter !== undefined ? { waiter: f.waiter } : {}) });
+    const self = agentSessionOf(origin);
+    if (self !== undefined && f.waiter !== undefined && f.waiter !== self) {
+      return fail('forbidden', `session ${self} may only list waits for ${self}`);
+    }
+    let child = f.child;
+    if (child !== undefined && !child.startsWith('run:') && this.d.sessionExists && !this.d.sessionExists(child)) {
+      const runKey = `run:${child}`;
+      if (this.d.hub.log.head(runKey) > 0 || this.d.sessionExists(runKey)) child = runKey;
+    }
+    const all = this.dispatcher.list({
+      ...(child !== undefined ? { child } : {}),
+      ...(self !== undefined ? { waiter: self } : f.waiter !== undefined ? { waiter: f.waiter } : {}),
+    });
+    if (self !== undefined) return ok(all.filter((w) => 'session' in w.waiter && w.waiter.session === self));
     return ok(isHost(origin) || isOwner(origin) ? all : all.filter((w) => this.mayManage(origin, w)));
   }
 
@@ -433,6 +481,11 @@ export class KernelWaits {
    * for anyone else. Session waiters deliver through `onSessionWait` (e.g. `KernelListen`).
    */
   private refuseWaiter(origin: Origin, waiter: Waiter): { ok: false; code: string; message: string } | undefined {
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      if ('session' in waiter && waiter.session === self) return undefined;
+      return { ok: false, code: 'forbidden', message: `session ${self} may only name { session: ${self} } as waiter` };
+    }
     if ('session' in waiter) {
       if (isHost(origin) || isOwner(origin)) return undefined;
       return { ok: false, code: 'forbidden', message: `${personOf(origin) ?? 'this connection'} may not make ${waiterKey(waiter)} a waiter` };
@@ -447,6 +500,10 @@ export class KernelWaits {
 
   /** The waiter, an owner, a host, or whoever made it. */
   private mayManage(origin: Origin, w: Wait): boolean {
+    const self = agentSessionOf(origin);
+    if (self !== undefined) {
+      return 'session' in w.waiter && w.waiter.session === self && w.madeBy === madeBy(origin);
+    }
     if (isHost(origin) || isOwner(origin)) return true;
     if ('person' in w.waiter && w.waiter.person === personOf(origin)) return true;
     return w.madeBy === madeBy(origin);
@@ -494,6 +551,8 @@ export class KernelWaits {
 }
 
 function madeBy(o: Origin): string {
+  const self = agentSessionOf(o);
+  if (self !== undefined) return `session:${self}`;
   if (isHost(o)) return o.via;
   if (o.adapter === 'local') return 'cli';
   return o.principal?.id ?? o.via;
