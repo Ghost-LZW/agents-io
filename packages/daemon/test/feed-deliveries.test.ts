@@ -19,7 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { LarkBotAdapter } from '@agents-io/channel-lark-bot';
 import { Hub, MemoryOutboxStore, MemorySessionLog, Outbox, WaitDispatcher, WaitRegistry } from '@agents-io/session';
 import { FakeChannel, defaultChannelCaps, fakeEnvelope, type FakeTurnScript } from '@agents-io/testkit';
-import { FeedDeliverer, FEATURES, ModuleRegistry, resolveConfig } from '@agents-io/kernel';
+import { FeedDeliverer, FEATURES, ModuleRegistry, RequestWaitStore, resolveConfig } from '@agents-io/kernel';
 import { FakeLark } from '../../../channel/lark-bot/test/fake-lark.js';
 import { builtinModules } from '../src/bundle.js';
 import { formatDeliveryLines } from '../src/cli.js';
@@ -1403,6 +1403,530 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
     expect(cardCh.sent[1]!.edits).toHaveLength(0);
     const rows = db.prepare("SELECT status FROM feed_deliveries WHERE session_key = 's:reuse' AND request_id = '1' ORDER BY sent_at ASC").all() as { status: string }[];
     expect(rows).toEqual([{ status: 'closed' }, { status: 'sent' }]);
+    await fd.stop();
+  });
+
+  it('supports push: immediate vs push: on_reminder, remindAfterMs: [] headless guard, bare "1" DM reply after 2 reminders, quoted expired reply, !caps.edit close dedup in onRequestResolved and reconcileOpenRequests, and notice routing under when: [request] #FD-1 #FD-3 #FD-4 #FD-5 #RQ-7', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const outbox = new Outbox(new MemoryOutboxStore(), hub);
+    const waitStore = new RequestWaitStore({ db });
+    const waitReg = new WaitRegistry({ db });
+    const dispatcher = new WaitDispatcher({
+      registry: waitReg,
+      log,
+      onEvent: (fn) => hub.onEvent(fn),
+      agentOf: () => 'main',
+      ended: () => undefined,
+    });
+
+    const immCh = new FakeChannel('imm-bot', CARD_EDIT_CAPS);
+    const quietDmCh = new FakeChannel('quiet-dm', NO_BUTTONS_NO_EDIT_CAPS);
+    const pending = new Set<string>(['s:w/r1']);
+    const resolvedCalls: Array<{ sk: string; rid: string; decision: unknown }> = [];
+    const logs: Array<{ level: string; msg: string }> = [];
+
+    // Active turn running on quiet-dm to verify anti-mirror suppression for request.expired_parked / request.default_assumed notices.
+    const quietRoute: ReplyRoute = { channel: 'quiet-dm', account: 'default', conversationId: 'dm-owner' };
+    hub.append('s:w', {
+      ts: 100,
+      turnId: 't1',
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'turn.started', turnId: 't1', inputIds: [], replyRoute: quietRoute },
+    });
+
+    const mkReq = (requestId: string, title: string, kind: 'tool_approval' | 'question' = 'tool_approval'): BodyOf<'request.opened'> => ({
+      t: 'request.opened',
+      requestId,
+      kind,
+      title,
+      risk: kind === 'tool_approval' ? { writes: true, elevated: true } : {},
+      allowedDecisions: kind === 'question' ? ['answer', 'deny'] : ['allow_once', 'deny'],
+      allowAlways: false,
+      defaultDeny: kind === 'tool_approval',
+      resolver: { kind: 'human', principals: ['quiet-dm:alice'], routes: [] },
+    });
+
+    let remindersEnabled = true;
+    const makeFd = () =>
+      new FeedDeliverer({
+        db,
+        requestWait: waitStore,
+        hasReminders: () => remindersEnabled,
+        rules: [
+          {
+            id: 'r-imm',
+            enabled: true,
+            push: 'immediate',
+            when: ['request'],
+            to: { channel: 'imm-bot', account: 'default', conversationId: 'chat-imm' },
+          },
+          {
+            id: 'r-quiet',
+            enabled: true,
+            push: 'on_reminder',
+            when: ['request'],
+            to: quietRoute,
+          },
+        ],
+        owners: () => ['quiet-dm:alice'],
+        ownerRoute: () => quietRoute,
+        hub,
+        hasPendingRequest: (sk, rid) => pending.has(`${sk}/${rid}`),
+        resolveRequest: async (sk, rid, decision) => {
+          resolvedCalls.push({ sk, rid, decision });
+          pending.delete(`${sk}/${rid}`);
+          return { ok: true };
+        },
+        isOwnerObservedSession: () => false,
+        agentOf: () => 'main',
+        channelFor: (r) => {
+          if (r.channel === 'imm-bot') return { adapter: immCh, account: 'default' };
+          if (r.channel === 'quiet-dm') return { adapter: quietDmCh, account: 'default' };
+          return undefined;
+        },
+        configuredAccounts: () => ['default'],
+        outbox,
+        waits: { dispatcher, routeOf: () => undefined } as never,
+        turnNoticeAfterMs: () => 0,
+        log: (level, msg) => void logs.push({ level, msg }),
+      });
+
+    // 1. Headless guard when remindAfterMs is empty (`hasReminders() === false`):
+    //    `push: 'on_reminder'` alone must NOT upgrade headless restricted owner approval and logs startup warning.
+    {
+      const dbGuard = new DatabaseSync(':memory:');
+      const warnLogs: string[] = [];
+      const guardFd = new FeedDeliverer({
+        db: dbGuard,
+        hasReminders: () => false,
+        rules: [{ id: 'only-quiet', enabled: true, push: 'on_reminder', when: ['request'], to: quietRoute }],
+        owners: () => ['quiet-dm:alice'],
+        ownerRoute: () => null,
+        hub,
+        hasPendingRequest: () => false,
+        resolveRequest: async () => ({ ok: true }),
+        isOwnerObservedSession: () => false,
+        agentOf: () => 'main',
+        channelFor: (r) => (r.channel === 'quiet-dm' ? { adapter: quietDmCh, account: 'default' } : undefined),
+        configuredAccounts: () => ['default'],
+        outbox,
+        waits: { dispatcher, routeOf: () => undefined } as never,
+        turnNoticeAfterMs: () => 0,
+        log: (lvl, msg) => {
+          if (lvl === 'warn') warnLogs.push(msg);
+        },
+      });
+      guardFd.start();
+      expect(warnLogs.some((m) => m.includes('only-quiet') && m.includes('remindAfterMs is empty'))).toBe(true);
+      const localDeny = { kind: 'auto' as const, decision: { kind: 'deny' as const, message: 'restricted' } };
+      const ownerCtx = {
+        sessionKey: 's:h',
+        turnId: 't1',
+        run: { harness: 'h', model: 'm', profile: 'restricted' as const },
+        inputs: [{ inputId: 'i1', origin: { kind: 'human' as const, principal: { id: 'quiet-dm:alice', labels: ['owner'] }, evidence: 'local' as const }, content: [{ type: 'text' as const, text: 'hi' }], replyRoute: null }],
+        replyRoute: null,
+        deliveries: [],
+      };
+      expect(guardFd.resolveStep(mkReq('r_headless', 'Run cmd') as any, ownerCtx as any, localDeny)).toEqual(localDeny);
+      await guardFd.stop();
+    }
+
+    // 2. Default `push: 'immediate'` vs quiet `push: 'on_reminder'`:
+    //    at t=0: immCh receives 1 (initial), quietDmCh receives 0.
+    //    at Rem 1: both receive 1 (:rem:1); at Rem 2: both receive 1 (:rem:2).
+    const fd = makeFd();
+    fd.start();
+    const r1 = mkReq('r1', 'Deploy prod');
+    waitStore.upsertOpen({
+      sessionKey: 's:w',
+      turnKey: 't1',
+      requestId: 'r1',
+      state: 'open',
+      openedAt: 1000,
+      waitingSince: 1000,
+      riskLevel: 'high',
+      nextAction: 'remind',
+      nextActionAt: 601_000,
+      expiresAt: 86_401_000,
+      kind: 'tool_approval',
+      title: 'Deploy prod',
+    });
+    fd.onRequestOpened('s:w', r1, { openedAt: 1000, turnId: 't1' });
+    await until(() => immCh.sent.length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(quietDmCh.sent).toHaveLength(0);
+
+    // Fire Rem 1 and Rem 2 via deliverReminder.
+    fd.deliverReminder({
+      type: 'remind',
+      sessionKey: 's:w',
+      turnId: 't1',
+      turnKey: 't1',
+      requestId: 'r1',
+      request: r1,
+      stage: 1,
+      totalStages: 2,
+      openedAt: 1000,
+      waitingSince: 1000,
+      remindedAt: 601_000,
+      riskLevel: 'high',
+      nextAction: 'remind',
+      nextActionAt: 7_201_000,
+      nextReminderIndex: 2,
+      expiresAt: 86_401_000,
+    });
+    await until(() => immCh.sent.length === 2 && quietDmCh.sent.length === 1);
+    expect(waitStore.get('s:w', 't1', 'r1')?.reminderStage).toBe(1);
+
+    fd.deliverReminder({
+      type: 'remind',
+      sessionKey: 's:w',
+      turnId: 't1',
+      turnKey: 't1',
+      requestId: 'r1',
+      request: r1,
+      stage: 2,
+      totalStages: 2,
+      openedAt: 1000,
+      waitingSince: 1000,
+      remindedAt: 7_201_000,
+      riskLevel: 'high',
+      nextAction: 'expire_park',
+      nextActionAt: 86_401_000,
+      expiresAt: 86_401_000,
+    });
+    await until(() => immCh.sent.length === 3 && quietDmCh.sent.length === 2);
+    expect(waitStore.get('s:w', 't1', 'r1')?.reminderStage).toBe(2);
+
+    // FeedDelivery list carries additive stage / reminderIndex / waitState / nextAction / nextActionAt fields.
+    const ownerOrigin: Origin = {
+      kind: 'human',
+      principal: { id: 'quiet-dm:alice', labels: ['owner'] },
+      evidence: 'platform_signed',
+      via: 'quiet-dm',
+      adapter: 'quiet-dm',
+    };
+    const listOutcome = fd.list(ownerOrigin, { sessionKey: 's:w', requestId: 'r1' });
+    expect(listOutcome.ok).toBe(true);
+    const listed = (listOutcome.ok ? (listOutcome.value as { deliveries: FeedDelivery[] }).deliveries : []);
+    expect(listed.some((d) => d.stage === 'initial' && d.reminderIndex === undefined)).toBe(true);
+    const rem1 = listed.find((d) => d.channel === 'quiet-dm' && d.reminderIndex === 1);
+    const rem2 = listed.find((d) => d.channel === 'quiet-dm' && d.reminderIndex === 2);
+    expect(rem1).toMatchObject({ stage: 'reminder', reminderIndex: 1, waitState: 'reminded', nextAction: 'expire_park' });
+    expect(rem2).toMatchObject({ stage: 'reminder', reminderIndex: 2, waitState: 'reminded', nextAction: 'expire_park', nextActionAt: 86_401_000 });
+
+    // 3. Buttonless DM bare "1" reply after 2 reminders: shortNum reused & logical-request dedup resolves cleanly (never "Multiple open requests").
+    const dm1Meta = JSON.parse(
+      (db.prepare("SELECT meta_json FROM feed_deliveries WHERE id = ?").get(rem1!.id) as { meta_json: string }).meta_json,
+    ) as { shortNum?: number };
+    const dm2Meta = JSON.parse(
+      (db.prepare("SELECT meta_json FROM feed_deliveries WHERE id = ?").get(rem2!.id) as { meta_json: string }).meta_json,
+    ) as { shortNum?: number };
+    expect(dm1Meta.shortNum).toBe(1);
+    expect(dm2Meta.shortNum).toBe(1);
+
+    const bareReply = await fd.matchTextReply({
+      env: fakeEnvelope({
+        id: 'm-bare-1',
+        channel: 'quiet-dm',
+        account: 'default',
+        conversation: { id: 'dm-owner', kind: 'dm' },
+        sender: { channelUserId: 'alice', evidence: 'platform_signed' },
+        text: '1',
+      }),
+      origin: { kind: 'human', principal: { id: 'quiet-dm:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'quiet-dm', adapter: 'quiet-dm' },
+    });
+    expect(bareReply?.result).toEqual({ ok: true });
+    expect(resolvedCalls).toEqual([{ sk: 's:w', rid: 'r1', decision: { kind: 'allow_once' } }]);
+
+    // 4. Destination-grouped `!caps.edit` close dedup in onRequestResolved:
+    //    quietDmCh had 2 open reminder messages (rem1 & rem2), so closing sends ONLY ONE settlement follow-up line.
+    const quietSentBeforeClose = quietDmCh.sent.length;
+    fd.onRequestResolved('s:w', 'r1', { kind: 'allow_once' }, { kind: 'human', id: 'quiet-dm:alice', where: 'quiet-dm' }, undefined, 't1');
+    await until(() => immCh.sent.every((m) => m.edits.length === 1) && quietDmCh.sent.length === quietSentBeforeClose + 1);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(quietDmCh.sent.length).toBe(quietSentBeforeClose + 1);
+
+    // 5. Destination-grouped `!caps.edit` close dedup in reconcileOpenRequests AND quoted reply to expired receipt (Gate 5):
+    pending.add('s:w/r2');
+    const r2 = mkReq('r2', 'Run migration');
+    waitStore.upsertOpen({
+      sessionKey: 's:w',
+      turnKey: 't2',
+      requestId: 'r2',
+      state: 'open',
+      openedAt: 2000,
+      waitingSince: 2000,
+      riskLevel: 'high',
+      expiresAt: 86_402_000,
+      kind: 'tool_approval',
+      title: 'Run migration',
+    });
+    fd.deliverReminder({
+      type: 'remind',
+      sessionKey: 's:w',
+      turnId: 't2',
+      turnKey: 't2',
+      requestId: 'r2',
+      request: r2,
+      stage: 1,
+      totalStages: 2,
+      openedAt: 2000,
+      waitingSince: 2000,
+      remindedAt: 602_000,
+      riskLevel: 'high',
+      nextAction: 'remind',
+      nextActionAt: 7_202_000,
+      nextReminderIndex: 2,
+      expiresAt: 86_402_000,
+    });
+    fd.deliverReminder({
+      type: 'remind',
+      sessionKey: 's:w',
+      turnId: 't2',
+      turnKey: 't2',
+      requestId: 'r2',
+      request: r2,
+      stage: 2,
+      totalStages: 2,
+      openedAt: 2000,
+      waitingSince: 2000,
+      remindedAt: 7_202_000,
+      riskLevel: 'high',
+      nextAction: 'expire_park',
+      nextActionAt: 86_402_000,
+      expiresAt: 86_402_000,
+    });
+    await until(() => quietDmCh.sent.length === quietSentBeforeClose + 3);
+    const r2MsgId = quietDmCh.sent.at(-1)!.providerMessageId;
+    await fd.stop();
+
+    // Simulate expiry across restart: r2 is no longer pending, marked expired_parked in waitStore + log.
+    pending.delete('s:w/r2');
+    const hint = 'Request "Run migration" expired unanswered; send a message in s:w to resume.';
+    waitStore.markExpiredParked({
+      sessionKey: 's:w',
+      turnKey: 't2',
+      requestId: 'r2',
+      resumeHint: hint,
+      settledAt: 86_402_000,
+      settledReason: 'expired_parked',
+      kind: 'tool_approval',
+      title: 'Run migration',
+    });
+    hub.append('s:w', {
+      ts: 86_402_000,
+      turnId: 't2',
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      body: { t: 'request.resolved', requestId: 'r2', decision: null, by: 'timeout', reason: 'expired_parked' },
+    });
+
+    // Seed wait_notices with request.expired_parked and request.default_assumed to verify delivery under `when: ['request']` & anti-mirror backfill.
+    waitReg.putNotice(
+      'quiet-dm:alice',
+      'request_parked:s:w:t2:r2',
+      { code: 'request.expired_parked', text: hint, target: 's:w', requestKind: 'tool_approval' },
+      's:w',
+    );
+    waitReg.putNotice(
+      'quiet-dm:alice',
+      'default_assumed:s:w:t3:q1',
+      { code: 'request.default_assumed', text: 'Assumed default "staging" for Env?', target: 's:w', requestKind: 'question' },
+      's:w',
+    );
+
+    const quietCountBeforeRestart = quietDmCh.sent.length;
+    const fd2 = makeFd();
+    fd2.start();
+    // Expect: 1 deduplicated close line for r2 (not 2!) + 2 backfilled owner notices (expired_parked + default_assumed) = +3 messages.
+    await until(() => quietDmCh.sent.length === quietCountBeforeRestart + 3, 3000);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(quietDmCh.sent.length).toBe(quietCountBeforeRestart + 3);
+    const afterRestartTexts = quietDmCh.sent.slice(quietCountBeforeRestart).map((m) => m.msg.text);
+    expect(afterRestartTexts.filter((t) => t.includes('Expired — turn parked'))).toHaveLength(1);
+    expect(afterRestartTexts.some((t) => t.includes('send a message in s:w to resume'))).toBe(true);
+    expect(afterRestartTexts.some((t) => t.includes('Assumed default "staging"'))).toBe(true);
+
+    // Gate 5: Quoted DM reply to expired r2 receipt returns request_expired + resumeHint (never "Already resolved (via timeout).").
+    const quotedRes = await fd2.matchTextReply({
+      env: {
+        ...fakeEnvelope({
+          id: 'm-quote-exp',
+          channel: 'quiet-dm',
+          account: 'default',
+          conversation: { id: 'dm-owner', kind: 'dm' },
+          sender: { channelUserId: 'alice', evidence: 'platform_signed' },
+          text: '1',
+        }),
+        parentMessageId: r2MsgId,
+      },
+      origin: { kind: 'human', principal: { id: 'quiet-dm:alice', labels: ['owner'] }, evidence: 'platform_signed', via: 'quiet-dm', adapter: 'quiet-dm' },
+    });
+    expect(quotedRes?.result).toEqual({ ok: false, reason: 'request_expired', message: hint });
+    await until(() => quietDmCh.sent.length === quietCountBeforeRestart + 4);
+    expect(quietDmCh.sent.at(-1)!.msg.text).toContain(hint);
+    expect(quietDmCh.sent.at(-1)!.msg.text).not.toContain('Already resolved (via timeout)');
+
+    await fd2.stop();
+  });
+
+  it('crash-atomic reminder persistence (startupBuffer deferral, v1->v2 missing row upsert, rollback atomicity) and sequential idle requestId follow-ups #FD-5 #RQ-7 #RS-7', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const outbox = new Outbox(new MemoryOutboxStore());
+    const waitReg = new WaitRegistry({ db });
+    const dispatcher = new WaitDispatcher(waitReg);
+    const waitStore = new RequestWaitStore({ db });
+    const textCh = new FakeChannel('text-dm', {
+      ...defaultChannelCaps,
+      buttons: false,
+      edit: false,
+      approvals: 'none',
+      defaultTier: 'final',
+    });
+    const textRoute: ReplyRoute = { channel: 'text-dm', account: 'default', conversationId: 'dm-owner' };
+    const pending = new Set<string>();
+    const committedEvents: Array<{ requestId: string; stage: number }> = [];
+
+    const makeFd = () =>
+      new FeedDeliverer({
+        db,
+        requestWait: waitStore,
+        hasReminders: () => true,
+        onReminderCommitted: (ev) => committedEvents.push({ requestId: ev.requestId, stage: ev.stage }),
+        rules: [{ id: 'r-text', enabled: true, push: 'immediate', when: ['request'], to: textRoute }],
+        owners: () => ['text-dm:alice'],
+        ownerRoute: () => null,
+        hub,
+        hasPendingRequest: (sk, rid) => pending.has(`${sk}/${rid}`),
+        resolveRequest: async () => ({ ok: true }),
+        isOwnerObservedSession: () => false,
+        agentOf: () => 'main',
+        channelFor: (r) => (r.channel === 'text-dm' ? { adapter: textCh, account: 'default' } : undefined),
+        configuredAccounts: () => ['default'],
+        outbox,
+        waits: { dispatcher, routeOf: () => undefined } as never,
+        turnNoticeAfterMs: () => 0,
+        log: () => {},
+      });
+
+    const mkReq = (requestId: string, title: string) => ({
+      t: 'request.opened' as const,
+      requestId,
+      kind: 'tool_approval' as const,
+      title,
+      risk: { writes: true, elevated: true },
+      allowedDecisions: ['allow_once', 'deny'] as ('allow_once' | 'deny')[],
+      allowAlways: false,
+      defaultDeny: true,
+      resolver: { kind: 'human' as const, principals: ['text-dm:alice'], routes: [] },
+    });
+
+    // 1. Pre-start deliverReminder buffers and returns false without mutating feed_deliveries or request_wait_state.
+    //    Also tests v1->v2 upgrade (NO pre-existing row in request_wait_state): start() drains buffer and inserts both atomically.
+    const fd = makeFd();
+    pending.add('s:boot/r_v1');
+    const rV1 = mkReq('r_v1', 'Upgrade approval');
+    const bufferedResult = fd.deliverReminder({
+      type: 'remind',
+      sessionKey: 's:boot',
+      turnId: 't1',
+      turnKey: 't1',
+      requestId: 'r_v1',
+      request: rV1,
+      stage: 1,
+      totalStages: 2,
+      openedAt: 1000,
+      waitingSince: 1000,
+      remindedAt: 601_000,
+      riskLevel: 'high',
+      nextAction: 'remind',
+      nextActionAt: 7_201_000,
+      nextReminderIndex: 2,
+      expiresAt: 86_401_000,
+    });
+    const ownerOrigin: Origin = {
+      kind: 'human',
+      principal: { id: 'text-dm:alice', labels: ['owner'] },
+      evidence: 'platform_signed',
+      via: 'text-dm',
+      adapter: 'text-dm',
+    };
+    const listDeliveries = (sessionKey: string, requestId: string) => {
+      const r = fd.list(ownerOrigin, { sessionKey, requestId });
+      expect(r.ok).toBe(true);
+      return r.ok ? r.value.deliveries : [];
+    };
+
+    expect(bufferedResult).toBe(false);
+    expect(waitStore.get('s:boot', 't1', 'r_v1')).toBeUndefined();
+    expect(listDeliveries('s:boot', 'r_v1')).toEqual([]);
+    expect(committedEvents).toEqual([]);
+
+    // Now start() runs: drains buffer, inserts feed_deliveries + upserts request_wait_state in ONE tx.
+    fd.start();
+    await until(() => textCh.sent.length === 1);
+    const v1Wait = waitStore.get('s:boot', 't1', 'r_v1');
+    expect(v1Wait).toMatchObject({ state: 'reminded', reminderStage: 1, nextAction: 'remind', nextActionAt: 7_201_000 });
+    expect(listDeliveries('s:boot', 'r_v1')).toHaveLength(1);
+    expect(committedEvents).toEqual([{ requestId: 'r_v1', stage: 1 }]);
+
+    // 2. Rollback atomicity: if markReminderSent throws inside runInTx, feed_deliveries insert is rolled back too.
+    pending.add('s:boot/r_rb');
+    const origMark = waitStore.markReminderSent.bind(waitStore);
+    waitStore.markReminderSent = () => {
+      throw new Error('forced rollback');
+    };
+    expect(() =>
+      fd.deliverReminder({
+        type: 'remind',
+        sessionKey: 's:boot',
+        turnId: 't_rb',
+        turnKey: 't_rb',
+        requestId: 'r_rb',
+        request: mkReq('r_rb', 'Rollback test'),
+        stage: 1,
+        totalStages: 1,
+        openedAt: 2000,
+        waitingSince: 2000,
+        remindedAt: 602_000,
+        riskLevel: 'high',
+        nextAction: 'expire_park',
+        nextActionAt: 86_402_000,
+        expiresAt: 86_402_000,
+      }),
+    ).toThrow('forced rollback');
+    waitStore.markReminderSent = origMark;
+    expect(listDeliveries('s:boot', 'r_rb')).toEqual([]);
+    expect(waitStore.get('s:boot', 't_rb', 'r_rb')).toBeUndefined();
+
+    // 3. Sequential idle requests (turnId === undefined, distinct openedAt/turnKey) reusing the same requestId
+    //    on a `!caps.edit` channel must BOTH get their settlement follow-up line.
+    const sentBeforeIdle = textCh.sent.length;
+    pending.add('s:idle/same-id');
+    fd.onRequestOpened('s:idle', mkReq('same-id', 'First idle'), { openedAt: 10_000 });
+    await until(() => textCh.sent.length === sentBeforeIdle + 1);
+    pending.delete('s:idle/same-id');
+    fd.onRequestResolved('s:idle', 'same-id', { kind: 'allow_once' }, { kind: 'human', id: 'text-dm:alice', where: 'text-dm' });
+    await until(() => textCh.sent.length === sentBeforeIdle + 2);
+    expect(textCh.sent.at(-1)!.msg.text).toContain('Resolved: First idle');
+
+    // Second idle request reusing 'same-id' with a later openedAt (different idle:<openedAt> turnKey).
+    pending.add('s:idle/same-id');
+    fd.onRequestOpened('s:idle', mkReq('same-id', 'Second idle'), { openedAt: 20_000 });
+    await until(() => textCh.sent.length === sentBeforeIdle + 3);
+    pending.delete('s:idle/same-id');
+    fd.onRequestResolved('s:idle', 'same-id', { kind: 'allow_once' }, { kind: 'human', id: 'text-dm:alice', where: 'text-dm' });
+    await until(() => textCh.sent.length === sentBeforeIdle + 4);
+    expect(textCh.sent.at(-1)!.msg.text).toContain('Resolved: Second idle');
+
     await fd.stop();
   });
 });

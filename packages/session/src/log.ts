@@ -56,8 +56,8 @@ export interface SessionSnapshot {
   partialText: string;
   activeItems: ItemSummary[];
   pendingRequests: BodyOf<'request.opened'>[];
-  /** Per-pending-request metadata (`openedAt` epoch ms, `turnId`, and `itemId`), maintained alongside `pendingRequests`. */
-  pendingMeta?: Record<string, { openedAt: number; turnId?: string; itemId?: string }>;
+  /** Per-pending-request metadata (`openedAt` epoch ms, `turnId`, `itemId`, and optional `escalatedAt`), maintained alongside `pendingRequests`. */
+  pendingMeta?: Record<string, { openedAt: number; turnId?: string; itemId?: string; escalatedAt?: number }>;
   plan: BodyOf<'plan.updated'>['steps'] | null;
   headline: string | null;
   /** Inputs admitted but not yet started, consumed, cancelled or rejected. */
@@ -160,7 +160,7 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
         s.activeItems = [];
         if (s.pendingMeta) {
           const kept: BodyOf<'request.opened'>[] = [];
-          const nextMeta: Record<string, { openedAt: number; turnId?: string; itemId?: string }> = {};
+          const nextMeta: Record<string, { openedAt: number; turnId?: string; itemId?: string; escalatedAt?: number }> = {};
           for (const r of s.pendingRequests) {
             const m = s.pendingMeta[r.requestId];
             if (m && m.turnId !== b.turnId) {
@@ -190,17 +190,26 @@ export function foldSnapshot(s: SessionSnapshot, e: SessionEvent): void {
     case 'item.completed':
       s.activeItems = s.activeItems.filter((i) => i.itemId !== b.item.itemId);
       break;
-    case 'request.opened':
+    case 'request.opened': {
+      const prev = s.pendingMeta?.[b.requestId];
+      const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : Date.now();
+      const reqTurnId = e.turnId ?? s.turn?.turnId;
+      const samePending = prev !== undefined && prev.turnId === reqTurnId;
+      const openedAt = samePending ? prev.openedAt : ts;
+      const escalatedAt = samePending ? ts : undefined;
+      const itemId = e.itemId !== undefined ? e.itemId : samePending ? prev.itemId : undefined;
       s.pendingRequests = [...s.pendingRequests.filter((r) => r.requestId !== b.requestId), b];
       s.pendingMeta = {
         ...(s.pendingMeta ?? {}),
         [b.requestId]: {
-          openedAt: typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : Date.now(),
-          ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
-          ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+          openedAt,
+          ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}),
+          ...(itemId !== undefined ? { itemId } : {}),
+          ...(escalatedAt !== undefined ? { escalatedAt } : {}),
         },
       };
       break;
+    }
     case 'request.resolved':
       s.pendingRequests = s.pendingRequests.filter((r) => r.requestId !== b.requestId);
       if (s.pendingMeta) {

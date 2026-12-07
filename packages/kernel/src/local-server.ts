@@ -86,7 +86,7 @@ export interface LocalHost {
   /** Feature `session.item.diff` (SI-9): recorded changes to one file across the session or a turn. */
   sessionDiffFileQuery?(q: SessionDiffFileQuery, origin: Origin): Promise<Outcome>;
   /** Feature `requests.list`: open pending requests across sessions (or one session), as the connection's origin; without it the frame is `unsupported`. */
-  requestsList?(origin: Origin, opts?: { sessionKey?: string }): Outcome;
+  requestsList?(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Outcome;
   /** Feature `session.git` (SI-10): live working-tree git status. */
   sessionGitStatusQuery?(q: SessionGitStatusQuery, origin: Origin): Promise<Outcome>;
   /** Feature `session.git` (SI-10): live uncommitted git diff for one file. */
@@ -710,7 +710,10 @@ export class FrameConn implements Peer {
     if (f.type === 'requests.list') {
       if (!this.host.requestsList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'requests.list is not supported by this server' });
       try {
-        return this.result(f.id, this.host.requestsList(this.origin(f.sessionKey ?? ''), f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : undefined));
+        const reqOpts: { sessionKey?: string; includeParked?: boolean } = {};
+        if (f.sessionKey !== undefined) reqOpts.sessionKey = f.sessionKey;
+        if (f.includeParked === true) reqOpts.includeParked = true;
+        return this.result(f.id, this.host.requestsList(this.origin(f.sessionKey ?? ''), Object.keys(reqOpts).length > 0 ? reqOpts : undefined));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

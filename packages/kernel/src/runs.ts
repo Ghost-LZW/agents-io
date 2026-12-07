@@ -138,8 +138,14 @@ const CORRELATION = /^[^\u0000-\u001f\u007f]{1,256}$/;
 const timeoutError = () => ({ code: 'timeout', message: 'run.start timeoutMs elapsed' });
 /** The error of a run the daemon interrupted as it stopped. */
 const stoppingError = () => ({ code: 'daemon_stopping', message: 'the daemon stopped while the run was going' });
+/** The error of a run that timed out waiting on an unanswered request (`RQ-7`). */
+const requestExpiredError = () => ({ code: 'request_expired_parked', message: 'task run timed out waiting for a response to a request' });
 /** Notices (in the run's log) that say why a run was interrupted; the first one holds. */
-const CAUSES = { run_timeout: { status: 'timeout', error: timeoutError }, run_stopping: { status: 'interrupted', error: stoppingError } } as const;
+const CAUSES = {
+  run_timeout: { status: 'timeout', error: timeoutError },
+  run_stopping: { status: 'interrupted', error: stoppingError },
+  request_expired_parked: { status: 'timeout', error: requestExpiredError },
+} as const;
 
 export const runSessionKey = (runId: string) => `run:${runId}`;
 

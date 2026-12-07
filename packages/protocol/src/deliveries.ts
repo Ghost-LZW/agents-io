@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { RequestNextAction, RequestWaitState, ResolvedBy } from './requests.js';
 
 /*
  * Feed channel delivery receipts and routing categories (feature `feed.deliveries`,
@@ -58,6 +59,12 @@ export const FeedDelivery = Type.Object(
     closedAt: Type.Optional(Type.Number()),
     closedWhere: Type.Optional(Type.String()),
     error: Type.Optional(Type.String()),
+    stage: Type.Optional(Type.Union([Type.Literal('initial'), Type.Literal('reminder')])),
+    reminderIndex: Type.Optional(Type.Integer({ minimum: 1 })),
+    waitState: Type.Optional(RequestWaitState),
+    nextAction: Type.Optional(RequestNextAction),
+    nextActionAt: Type.Optional(Type.Number()),
+    answeredBy: Type.Optional(ResolvedBy),
   },
   { additionalProperties: true },
 );

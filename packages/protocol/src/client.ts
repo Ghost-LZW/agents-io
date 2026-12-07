@@ -514,7 +514,16 @@ export const ClientFrame = Type.Union([
    * console see all sessions; holder plugin sees only sessions it holds; backend key `forbidden`).
    * Value: `RequestsListAnswer`.
    */
-  Type.Object({ v: V, type: Type.Literal('requests.list'), id: Type.String(), sessionKey: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('requests.list'),
+      id: Type.String(),
+      sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+      includeParked: Type.Optional(Type.Boolean()),
+    },
+    { additionalProperties: false },
+  ),
   /**
    * Read live working-tree git status inside session `cwd` (feature `session.git`, docs/HOSTS.md
    * §4.39; INVARIANTS SI-10). Non-git directories return `{ isGit: false }`. Value: `SessionGitStatusAnswer`.

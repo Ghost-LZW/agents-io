@@ -106,8 +106,9 @@ local ends (as the local principal)
                                                                        --json: { dispatches }; 69 older daemon, 77 not allowed)
   aio notify    [--all] [--follow] [--json] [--no-ack]                (what the runs and sessions you wait on did; marks it read unless
                                                                        --no-ack; --json: one notice per line)
-  aio requests  [--session <key>] [--json]                            (open pending requests across sessions, oldest first;
-                                                                       --json: { requests }; 65 not_found, 69 older daemon, 77 not allowed)
+  aio requests  [--session <key>] [--parked] [--json]                 (open pending requests across sessions, oldest first;
+                                                                       --parked: also show recently expired/parked requests with resume hints;
+                                                                       --json: { requests, parked? }; 65 not_found, 69 older daemon, 77 not allowed)
   aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
                                                                       (durable feed channel delivery receipts, newest first;
                                                                        --json: { deliveries }; 69 older daemon, 77 not allowed)
@@ -514,6 +515,7 @@ export function parseCli(argv: string[]): CliArgs {
         json: { type: 'boolean' },
         pane: { type: 'boolean' },
         past: { type: 'boolean' },
+        parked: { type: 'boolean' },
         archived: { type: 'boolean' },
         'include-children': { type: 'boolean' },
         native: { type: 'boolean' },
@@ -1673,33 +1675,98 @@ function posIntOpt(a: CliArgs, name: string): number | undefined {
   return Number.parseInt(raw, 10);
 }
 
-async function requestsSupported(client: LocalClient): Promise<boolean> {
+async function requestsSupported(client: LocalClient, includeParked = false): Promise<boolean> {
   try {
     const f = await client.features();
-    if (f.includes('requests.list')) return true;
-    console.error('aio requests: this daemon is older: it has no requests.list (upgrade it)');
-    return false;
+    if (!f.includes('requests.list')) {
+      console.error('aio requests: this daemon is older: it has no requests.list (upgrade it)');
+      return false;
+    }
+    if (includeParked && !f.includes('requests.waiting')) {
+      console.error('aio requests: this daemon is older: it has no requests.waiting (--parked requires an upgraded daemon)');
+      return false;
+    }
+    return true;
   } catch (e) {
     if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
-      console.error('aio requests: this daemon is older: it has no requests.list (upgrade it)');
+      console.error(
+        includeParked
+          ? 'aio requests: this daemon is older: it has no requests.waiting (--parked requires an upgraded daemon)'
+          : 'aio requests: this daemon is older: it has no requests.list (upgrade it)',
+      );
       return false;
     }
     throw e;
   }
 }
 
-/** Human-readable lines for `aio requests` (feature `requests.list`). */
-export function formatRequestLines(r: RequestsListAnswer): string[] {
-  if (r.requests.length === 0) return ['(no open requests)'];
-  return r.requests.map((q: OpenRequest) => {
-    const title = escapeTerminalPath(q.title);
-    const meta = [q.kind, ...(q.answerable ? ['answerable'] : ['read-only']), ...(q.machine ? [q.machine] : [])].join(', ');
-    return `${q.sessionKey}\t${q.requestId}\t${meta}\t${title}`;
-  });
+function formatWaitCountdown(ms: number): string {
+  if (ms <= 0) return 'now';
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  if (hr < 48) return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`;
+  const days = Math.floor(hr / 24);
+  const remHr = hr % 24;
+  return remHr > 0 ? `${days}d${remHr}h` : `${days}d`;
+}
+
+function formatRequestNextAction(q: OpenRequest, now: number): string {
+  if (!q.nextAction || q.nextActionAt === undefined) return '-';
+  const rel = formatWaitCountdown(q.nextActionAt - now);
+  const when = rel === 'now' ? 'now' : `in ${rel}`;
+  switch (q.nextAction) {
+    case 'remind':
+      return `next: remind${q.nextReminderIndex !== undefined ? ` #${q.nextReminderIndex}` : ''} ${when}`;
+    case 'default_assume':
+      return `next: assume default ${when}`;
+    case 'expire_park':
+      return `next: park ${when}`;
+    case 'agent_timeout':
+      return `next: agent timeout ${when}`;
+  }
+}
+
+/** Human-readable lines for `aio requests` (feature `requests.list` / `requests.waiting`). */
+export function formatRequestLines(r: RequestsListAnswer, now = Date.now()): string[] {
+  const parked = r.parked ?? [];
+  if (r.requests.length === 0 && parked.length === 0) return ['(no open requests)'];
+  const lines: string[] = [];
+  if (r.requests.length === 0) {
+    lines.push('(no open requests)');
+  } else {
+    for (const q of r.requests) {
+      const title = escapeTerminalPath(q.title);
+      const waitCol =
+        q.waitState === 'reminded' && q.reminderStage !== undefined && q.reminderStage > 0
+          ? `reminded (#${q.reminderStage})`
+          : (q.waitState ?? 'open');
+      const nextCol = formatRequestNextAction(q, now);
+      const meta = [
+        q.kind,
+        ...(q.riskLevel ? [`risk:${q.riskLevel}`] : []),
+        ...(q.answerable ? ['answerable'] : ['read-only']),
+        ...(q.machine ? [q.machine] : []),
+      ].join(', ');
+      lines.push(`${q.sessionKey}\t${q.requestId}\t${waitCol}\t${nextCol}\t${meta}\t${title}`);
+    }
+  }
+  if (parked.length > 0) {
+    lines.push('Parked:');
+    for (const p of parked) {
+      lines.push(
+        `${p.sessionKey}\t${p.requestId}\texpired_parked\t${escapeTerminalPath(p.title)}\t${escapeTerminalPath(p.resumeHint)}`,
+      );
+    }
+  }
+  return lines;
 }
 
 /**
- * `aio requests [--session <key>] [--json]` (feature `requests.list`).
+ * `aio requests [--session <key>] [--parked] [--json]` (feature `requests.list` / `requests.waiting`).
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
  */
 async function deliveriesSupported(client: LocalClient): Promise<boolean> {
@@ -1722,8 +1789,16 @@ export function formatDeliveryLines(r: DeliveriesListAnswer): string[] {
   if (r.deliveries.length === 0) return ['(no deliveries)'];
   return r.deliveries.map((d: FeedDelivery) => {
     const where = d.closedWhere ? ` (${escapeTerminalPath(d.closedWhere)})` : '';
+    const stageTag = d.stage === 'reminder' ? ` [rem#${d.reminderIndex ?? '?'}]` : '';
+    const actor =
+      d.answeredBy === undefined
+        ? ''
+        : typeof d.answeredBy === 'string'
+          ? ` by:${escapeTerminalPath(d.answeredBy)}`
+          : ` by:${escapeTerminalPath(d.answeredBy.id ? `${d.answeredBy.kind}:${d.answeredBy.id}` : d.answeredBy.kind)}`;
+    const waitTag = d.waitState ? ` [${d.waitState}]` : '';
     const item = escapeTerminalPath(d.requestId ?? (d.noticeSeq !== undefined ? `notice:${d.noticeSeq}` : d.itemKey));
-    return `${escapeTerminalPath(d.id)}	${d.status}${where}	${d.category}	${escapeTerminalPath(d.target)}	${escapeTerminalPath(d.sessionKey)}	${item}`;
+    return `${escapeTerminalPath(d.id)}\t${d.status}${where}${actor}${waitTag}\t${d.category}${stageTag}\t${escapeTerminalPath(d.target)}\t${escapeTerminalPath(d.sessionKey)}\t${item}`;
   });
 }
 
@@ -1771,8 +1846,9 @@ async function deliveriesCmd(a: CliArgs): Promise<number> {
 }
 
 async function requestsCmd(a: CliArgs): Promise<number> {
-  if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--json]');
+  if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--parked] [--json]');
   const sessionKey = str(a, 'session');
+  const includeParked = a.values.parked === true;
   let client: LocalClient;
   try {
     client = await LocalClient.connect(socketOf(a));
@@ -1782,7 +1858,10 @@ async function requestsCmd(a: CliArgs): Promise<number> {
   }
   try {
     try {
-      const r = await client.requestsList(sessionKey ? { sessionKey } : {});
+      const r = await client.requestsList({
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(includeParked ? { includeParked: true } : {}),
+      });
       if (a.values.json) {
         console.log(JSON.stringify(r, null, 2));
       } else {
@@ -1792,7 +1871,7 @@ async function requestsCmd(a: CliArgs): Promise<number> {
     } catch (e) {
       if (!(e instanceof CommandError)) throw e;
       if (e.code === 'invalid_frame' || e.code === 'unsupported') {
-        if (!(await requestsSupported(client))) return 69;
+        if (!(await requestsSupported(client, includeParked))) return 69;
         return emitCliError(a, e, 65);
       }
       if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return emitCliError(a, e, 77);
@@ -3929,8 +4008,31 @@ async function answerCmd(a: CliArgs): Promise<number> {
     if (allow) decision = always ? { kind: 'allow_session' } : { kind: 'allow_once' };
     else if (a.values.deny === true) decision = { kind: 'deny', ...(why.length ? { message: why.join(' ') } : {}) };
     else {
-      const req = await openRequest(client, child, requestId);
+      const reqState = await openRequest(client, child, requestId);
+      const req = reqState.open;
       if (!req) {
+        if (reqState.lastResolvedReason === 'expired_parked' || reqState.lastResolvedReason === 'expired_unparkable') {
+          const parkedList = await client.requestsList({ sessionKey: child, includeParked: true }).catch(() => undefined);
+          const parkedHit =
+            parkedList?.parked?.find(
+              (p) => p.requestId === requestId && (reqState.lastTurnId === undefined || p.turnId === reqState.lastTurnId),
+            ) ?? parkedList?.parked?.find((p) => p.requestId === requestId);
+          const resumeHint =
+            parkedHit?.resumeHint ??
+            (child.startsWith('run:')
+              ? 'This task run timed out waiting for a response and cannot be resumed in place. Start a new run to try again.'
+              : reqState.lastResolvedReason === 'expired_unparkable'
+                ? 'Request expired and the session was closed. Send a new message to continue.'
+                : reqState.lastOpenedTitle
+                  ? `Request "${reqState.lastOpenedTitle}" expired unanswered and the turn was parked. Send a message in this conversation to resume.`
+                  : 'Request expired unanswered and the turn was parked. Send a message in this conversation to resume.');
+          if (a.values.json) {
+            print({ ok: false, code: 'request_expired', message: resumeHint, resumeHint });
+          } else {
+            console.error(`aio answer: request expired: ${resumeHint}`);
+          }
+          return 65;
+        }
         console.error(`aio answer: ${child} has no open request ${requestId} (answered already, or not asked)`);
         return 1;
       }
@@ -3942,6 +4044,15 @@ async function answerCmd(a: CliArgs): Promise<number> {
       await client.command({ type: 'resolve', sessionKey: child, requestId, decision });
     } catch (e) {
       if (e instanceof CommandError) {
+        if (e.code === 'request_expired') {
+          const rawMsg = e.message.startsWith(`${e.code}: `) ? e.message.slice(e.code.length + 2) : e.message;
+          if (a.values.json) {
+            print({ ok: false, code: 'request_expired', message: rawMsg, resumeHint: rawMsg });
+          } else {
+            console.error(`aio answer: request expired: ${rawMsg}`);
+          }
+          return 65;
+        }
         console.error(`aio answer: not answered: ${e.code}${e.message && e.message !== e.code ? ` (${e.message})` : ''}`);
         return 1;
       }
@@ -3955,28 +4066,49 @@ async function answerCmd(a: CliArgs): Promise<number> {
   }
 }
 
-/** The request as it was opened, while it is still open (the child's log, read to its head). */
-async function openRequest(c: LocalClient, sessionKey: string, requestId: string): Promise<BodyOf<'request.opened'> | undefined> {
+/** The request as it was opened, while it is still open, plus latest resolution metadata (the child's log, read to its head). */
+async function openRequest(
+  c: LocalClient,
+  sessionKey: string,
+  requestId: string,
+): Promise<{ open?: BodyOf<'request.opened'>; lastResolvedReason?: string; lastOpenedTitle?: string; lastTurnId?: string }> {
   const sub = await c.subscribe({ sessionKey, tier: 'full', fromSeq: 0 });
   let found: BodyOf<'request.opened'> | undefined;
+  let lastResolvedReason: string | undefined;
+  let lastOpenedTitle: string | undefined;
+  let lastTurnId: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    if (sub.head === 0) return undefined;
+    if (sub.head === 0) return {};
     const it = sub[Symbol.asyncIterator]();
     const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), 5000)));
     for (;;) {
       const next = await Promise.race([it.next(), late]);
       if (!next || next.done) break;
       const e = next.value;
-      if (e.body.t === 'request.opened' && e.body.requestId === requestId) found = e.body;
-      if (e.body.t === 'request.resolved' && e.body.requestId === requestId) found = undefined;
+      if (e.body.t === 'request.opened' && e.body.requestId === requestId) {
+        found = e.body;
+        lastOpenedTitle = e.body.title;
+        lastTurnId = e.turnId;
+        lastResolvedReason = undefined;
+      }
+      if (e.body.t === 'request.resolved' && e.body.requestId === requestId) {
+        found = undefined;
+        lastResolvedReason = e.body.reason;
+        if (e.turnId !== undefined) lastTurnId = e.turnId;
+      }
       if (e.seq >= sub.head) break;
     }
   } finally {
     if (timer) clearTimeout(timer);
     await sub.close();
   }
-  return found;
+  return {
+    ...(found !== undefined ? { open: found } : {}),
+    ...(lastResolvedReason !== undefined ? { lastResolvedReason } : {}),
+    ...(lastOpenedTitle !== undefined ? { lastOpenedTitle } : {}),
+    ...(lastTurnId !== undefined ? { lastTurnId } : {}),
+  };
 }
 
 const questionsOf = (req: BodyOf<'request.opened'>) => (req.questions?.length ? req.questions : [{ id: '0', text: req.title }]);

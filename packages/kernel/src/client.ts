@@ -660,8 +660,12 @@ export class LocalClient {
   }
 
   /** Open pending requests across sessions (or one session) (`requests.list`, feature `requests.list`). */
-  async requestsList(opts: { sessionKey?: string } = {}): Promise<RequestsListAnswer> {
-    const r = (await this.request({ type: 'requests.list', ...(opts.sessionKey !== undefined ? { sessionKey: opts.sessionKey } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+  async requestsList(opts: { sessionKey?: string; includeParked?: boolean } = {}): Promise<RequestsListAnswer> {
+    const r = (await this.request({
+      type: 'requests.list',
+      ...(opts.sessionKey !== undefined ? { sessionKey: opts.sessionKey } : {}),
+      ...(opts.includeParked !== undefined ? { includeParked: opts.includeParked } : {}),
+    })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as RequestsListAnswer;
   }

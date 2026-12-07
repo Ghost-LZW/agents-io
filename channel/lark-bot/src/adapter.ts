@@ -555,6 +555,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       if (typeof actionId === 'string' && actionId.startsWith('ask:') && result?.actionResult) {
         const outcome = result.actionResult;
         const content = outcome.ok ? '答案已提交' : outcome.reason === 'not_eligible' ? '你没有权限回答此问题'
+          : outcome.reason === 'request_expired' ? (outcome.message ?? 'Request expired; send a message to resume')
           : outcome.reason === 'already_resolved_or_unknown_request' ? '问题已结束，请勿重复提交'
           : outcome.reason?.startsWith('bad_answer:') ? '请填写全部答案后重试' : '提交失败，请重试';
         return { toast: { type: outcome.ok ? 'success' : 'error', content } };
@@ -563,6 +564,7 @@ export class LarkBotAdapter implements ChannelAdapter {
         const outcome = result.actionResult;
         const content = outcome.ok ? '已处理'
           : outcome.reason === 'not_eligible' ? '你没有权限操作此请求'
+          : outcome.reason === 'request_expired' ? (outcome.message ?? 'Request expired; send a message to resume')
           : outcome.reason === 'already_resolved' || outcome.reason === 'unknown_request' ? '请求已结束'
           : '操作失败，请重试';
         return { toast: { type: outcome.ok ? 'success' : 'error', content } };

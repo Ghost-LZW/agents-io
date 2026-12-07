@@ -25,7 +25,7 @@ import {
 import { causeFrom, type ProducingTurn } from './loop-guard.js';
 import { channelRefOf, type HostQueue } from './host-queue.js';
 import type { Hub } from './hub.js';
-import type { CommandResult, Lane } from './lane.js';
+import type { CommandResult, Lane, LookupExpiredRequest } from './lane.js';
 import { conversationRouteKey, withDefaults, type FullPolicy, type SessionPolicy } from './policy.js';
 import { Router, RouterError, actionIdOf as routedActionIdOf, defaultBindings, sourceOf, type Explanation, type RouteDelivery } from './router.js';
 import type { TopicRecord } from './topics.js';
@@ -240,6 +240,8 @@ export interface IngressOptions {
   titleOf?: (sessionKey: string, conversation: string) => Promise<string | undefined> | string | undefined;
   /** Settling a set-aside queue entry failed (the queue is closed): it stays set aside for `resolveDeferred`. */
   onEchoError?: (err: unknown) => void;
+  /** Look up an expired-parked request so stale `req:` / `ask:` clicks return `request_expired` + `resumeHint`. */
+  lookupExpiredRequest?: LookupExpiredRequest;
 }
 
 /**
@@ -382,7 +384,19 @@ export class Ingress {
       const r = await this.accept(env, source);
       // accept refuses only invalid envelopes: never taken, so `permanent` (IN-7).
       return r.accepted
-        ? { accepted: true, ...(r.inputId !== undefined ? { inputId: r.inputId } : {}), ...(r.action === 'resolve' && r.result ? { actionResult: { ok: r.result.ok, ...(!r.result.ok && r.result.reason ? { reason: r.result.reason } : {}) } } : {}) }
+        ? {
+            accepted: true,
+            ...(r.inputId !== undefined ? { inputId: r.inputId } : {}),
+            ...(r.action === 'resolve' && r.result
+              ? {
+                  actionResult: {
+                    ok: r.result.ok,
+                    ...(!r.result.ok && r.result.reason ? { reason: r.result.reason } : {}),
+                    ...(!r.result.ok && r.result.message ? { message: r.result.message } : {}),
+                  },
+                }
+              : {}),
+          }
         : { accepted: false, permanent: true, ...(r.error !== undefined ? { error: r.error } : {}) };
     };
   }
@@ -557,8 +571,22 @@ export class Ingress {
       const owner = click.kind === 'question' ? click.sessionKey
         : this.o.hub ? this.o.hub.locate(click.kind === 'interrupt' ? { turnId: click.turnId } : { requestId: click.requestId }) : conversationRouteKey(env);
       const action = click.kind === 'interrupt' ? ('interrupt' as const) : ('resolve' as const);
-      // Unknown id: answer without creating a lane for the click's conversation.
-      if (owner === undefined) return { accepted: true, action, origin, result: { ok: false, reason: click.kind === 'interrupt' ? 'stale_turn' : 'unknown_request' } };
+      // Unknown id: check expired-parked requests before answering unknown_request without creating a lane.
+      if (owner === undefined) {
+        if (click.kind !== 'interrupt' && click.kind !== 'question') {
+          const expired = this.o.lookupExpiredRequest?.({ requestId: click.requestId });
+          if (expired) {
+            return {
+              accepted: true,
+              action,
+              sessionKey: expired.sessionKey,
+              origin,
+              result: { ok: false, reason: 'request_expired', message: expired.resumeHint },
+            };
+          }
+        }
+        return { accepted: true, action, origin, result: { ok: false, reason: click.kind === 'interrupt' ? 'stale_turn' : 'unknown_request' } };
+      }
       let lane: Lane;
       try {
         lane = await this.o.lanes(owner);
@@ -569,7 +597,19 @@ export class Ingress {
       let answer: Decision | undefined;
       if (click.kind === 'question') {
         const req = this.o.hub?.snapshot(owner).pendingRequests.find((r) => r.requestId === click.requestId && r.kind === 'question');
-        if (!req) return { accepted: true, action, sessionKey: owner, origin, result: { ok: false, reason: 'already_resolved_or_unknown_request' } };
+        if (!req) {
+          const expired = this.o.lookupExpiredRequest?.({ sessionKey: owner, requestId: click.requestId });
+          if (expired) {
+            return {
+              accepted: true,
+              action,
+              sessionKey: owner,
+              origin,
+              result: { ok: false, reason: 'request_expired', message: expired.resumeHint },
+            };
+          }
+          return { accepted: true, action, sessionKey: owner, origin, result: { ok: false, reason: 'already_resolved_or_unknown_request' } };
+        }
         const event = env.content[0];
         const form = event?.type === 'event' && event.name === 'action' ? event.data.formValue : undefined;
         const parsed = questionFormAnswer(req, form && typeof form === 'object' && !Array.isArray(form) ? form as Record<string, unknown> : {});

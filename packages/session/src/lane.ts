@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   checkCompactedBody,
   checkLaunchRecord,
+  classifyRequestRisk,
   routeKey,
   type BodyOf,
   type CapturedItemDiff,
@@ -22,6 +23,9 @@ import {
   type Origin,
   type OutboundKind,
   type ReplyRoute,
+  type RequestNextAction,
+  type RequestRiskLevel,
+  type RequestWaitState,
   type ResolvedBy,
   type Resolver,
   type RunSpec,
@@ -51,6 +55,165 @@ export interface ModelReviewArgs {
  * `resolver` when given, else to the model resolver's `escalate`, else to `Policy.escalate`.
  */
 export type ModelReviewer = (args: ModelReviewArgs) => Promise<Decision | { escalate: true; reason?: string; resolver?: Resolver }>;
+
+/** Policy parameters governing request reminders, expiry/parking, and declared question defaults (`RQ-7`). */
+export interface RequestWaitPolicy {
+  /** Sorted strictly increasing reminder offsets (ms) from `waitingSince` (default `[600_000, 7_200_000]`). */
+  remindAfterMs?: readonly number[];
+  /** Expiry/parking timeout (ms) from `waitingSince` (default `86_400_000` = 24h). */
+  expireAfterMs?: number;
+  /** Default delay (ms) before assuming declared defaults on eligible non-high-risk questions (default `600_000` = 10m). */
+  questionDefaultAfterMs?: number;
+  /** Optional upper cap (ms) on asker-supplied `request.opened.defaultAfterMs`. */
+  questionDefaultMaxMs?: number;
+}
+
+/** Built-in standalone defaults for request waiting policy (`RQ-7`). */
+export const DEFAULT_REQUEST_WAIT_POLICY: Readonly<{
+  remindAfterMs: readonly number[];
+  expireAfterMs: number;
+  questionDefaultAfterMs: number;
+}> = {
+  remindAfterMs: [600_000, 7_200_000],
+  expireAfterMs: 86_400_000,
+  questionDefaultAfterMs: 600_000,
+};
+
+/** Grace window (ms) after `interrupt()` on request expiry before closing a local harness session. */
+export const PARK_INTERRUPT_GRACE_MS = 10_000;
+
+/** Persisted waiting-lifecycle state hydrated for a request across a daemon restart. */
+export interface InitialRequestWaitState {
+  state?: RequestWaitState;
+  openedAt?: number;
+  waitingSince?: number;
+  reminderStage?: number;
+  remindedAt?: number[];
+  defaultAt?: number;
+  expiresAt?: number;
+}
+
+/** Waiting-lifecycle state transition emitted by `Lane` for `RequestWaitStore` / `RequestChangeEvent`. */
+export interface RequestWaitStateUpdate {
+  sessionKey: string;
+  turnId?: string;
+  /** Stable turn key: `turnId` when in a turn, else `idle:<openedAt>`. */
+  turnKey: string;
+  requestId: string;
+  kind: BodyOf<'request.opened'>['kind'];
+  title: string;
+  state: RequestWaitState;
+  openedAt: number;
+  waitingSince: number;
+  riskLevel: RequestRiskLevel;
+  nextAction?: RequestNextAction;
+  nextActionAt?: number;
+  nextReminderIndex?: number;
+  reminderStage: number;
+  remindedAt: number[];
+  defaultAt?: number;
+  declaredDefaults?: Record<string, string | string[]>;
+  expiresAt?: number;
+  parkedResumeHint?: string;
+  settledAt?: number;
+  settledReason?: string;
+  /** True when this update is a state/milestone change after the initial open. */
+  updated?: boolean;
+  /** True when a reminder's durable stage advance was already committed atomically by `onRequestMilestone`. */
+  reminderCommitted?: boolean;
+}
+
+/** Milestone notification emitted by `Lane` when a waiting reminder fires. */
+export interface RequestMilestoneEvent {
+  type: 'remind';
+  sessionKey: string;
+  turnId?: string;
+  turnKey: string;
+  requestId: string;
+  request: BodyOf<'request.opened'>;
+  /** 1-based reminder stage that fired (`1`, `2`, ...). */
+  stage: number;
+  totalStages: number;
+  openedAt: number;
+  waitingSince: number;
+  remindedAt: number;
+  riskLevel: RequestRiskLevel;
+  nextAction?: RequestNextAction;
+  nextActionAt?: number;
+  nextReminderIndex?: number;
+  defaultAt?: number;
+  declaredDefaults?: Record<string, string | string[]>;
+  expiresAt?: number;
+  screen?: boolean;
+}
+
+/** Summary of an expired-parked request returned by `LookupExpiredRequest`. */
+export interface ExpiredRequestInfo {
+  sessionKey: string;
+  turnId?: string;
+  requestId: string;
+  resumeHint: string;
+  expiredAt?: number;
+}
+
+/** Lookup helper for expired-parked requests across `Lane`, `Ingress`, `Gateway`, and `FeedDeliverer`. */
+export type LookupExpiredRequest = (query: {
+  sessionKey?: string;
+  requestId: string;
+  turnId?: string;
+}) => ExpiredRequestInfo | undefined;
+
+/** Stable turn key for `request_wait_state` and `feed_deliveries`: `turnId` or `idle:<openedAt>`. */
+export function requestTurnKey(turnId: string | undefined, openedAt: number): string {
+  return turnId !== undefined ? turnId : `idle:${openedAt}`;
+}
+
+/** Concrete resume instruction returned when an expired request is parked or answered late. */
+export function buildResumeHint(sessionKey: string, title?: string, unparkable = false): string {
+  if (sessionKey.startsWith('run:')) {
+    return 'This task run timed out waiting for a response and cannot be resumed in place. Start a new run to try again.';
+  }
+  if (unparkable) {
+    return 'Request expired and the session was closed. Send a new message to continue.';
+  }
+  return title
+    ? `Request "${title}" expired unanswered and the turn was parked. Send a message in this conversation to resume.`
+    : 'Request expired unanswered and the turn was parked. Send a message in this conversation to resume.';
+}
+
+/**
+ * Validate declared defaults on a `request.opened` body (`RQ-6`, `RQ-7`).
+ * Returns a map of `question.id -> defaultAnswer` only when the request is an eligible non-high-risk
+ * `question` (never `elicitation`), has no `secret` questions, every question declares a valid
+ * non-empty `defaultAnswer` matching `options[].label` (when options exist), and `decisionAllowed` permits it.
+ */
+export function validateDeclaredDefaults(req: BodyOf<'request.opened'>): Record<string, string | string[]> | undefined {
+  if (req.kind !== 'question') return undefined;
+  if (classifyRequestRisk(req) === 'high') return undefined;
+  const questions = req.questions;
+  if (!questions || questions.length === 0) return undefined;
+  if (questions.some((q) => q.secret === true)) return undefined;
+
+  const answers: Record<string, string | string[]> = {};
+  for (const q of questions) {
+    const da = q.defaultAnswer;
+    const optLabels = q.options && q.options.length > 0 ? new Set(q.options.map((o) => o.label)) : undefined;
+    if (q.multiSelect === true) {
+      if (!Array.isArray(da) || da.length === 0) return undefined;
+      for (const v of da) {
+        if (typeof v !== 'string' || v.trim().length === 0) return undefined;
+        if (optLabels && !optLabels.has(v)) return undefined;
+      }
+      answers[q.id] = [...da];
+    } else {
+      if (typeof da !== 'string' || da.trim().length === 0) return undefined;
+      if (optLabels && !optLabels.has(da)) return undefined;
+      answers[q.id] = da;
+    }
+  }
+  if (!decisionAllowed(req, { kind: 'answer', answers })) return undefined;
+  return answers;
+}
 
 export interface LaneOptions {
   sessionKey: string;
@@ -110,8 +273,23 @@ export interface LaneOptions {
    * not in the turn's own conversation (e.g. the owner, about a guest's turn) gets its card there.
    */
   routeOf?: (routeKey: string) => ReplyRoute | undefined;
-  /** Human/host requests without `expiresAt` (or a human resolver's `timeoutMs`) are denied after this long (default 10 min). */
+  /**
+   * Optional per-request expiry override (ms) for standalone lanes and tests; honored as
+   * `expireAfterMs` override when provided (default waiting policy parks at 24h).
+   */
   requestTimeoutMs?: number;
+  /** Per-request waiting policy resolver (deployment / agent / binding precedence). */
+  requestWaitPolicy?: (req: BodyOf<'request.opened'>, ctx: TurnContext) => RequestWaitPolicy | undefined;
+  /** Called whenever a waiting request opens, updates milestones, or settles. */
+  onRequestWaitState?: (update: RequestWaitStateUpdate) => void;
+  /** Called when a waiting reminder milestone fires (at most once per overdue catch-up). Return `false` if deferred/uncommitted. */
+  onRequestMilestone?: (event: RequestMilestoneEvent) => boolean | void | Promise<boolean | void>;
+  /** Hydrate persisted waiting state for a request across a daemon restart. */
+  initialWaitState?: (args: { sessionKey: string; turnId?: string; turnKey: string; requestId: string }) => InitialRequestWaitState | undefined;
+  /** Look up a persisted expired-parked request so late answers return `request_expired` + `resumeHint`. */
+  lookupExpiredRequest?: LookupExpiredRequest;
+  /** Grace window (ms) waiting for `turn.completed` after `interrupt()` on request expiry before closing a local harness (default 10_000). */
+  parkInterruptGraceMs?: number;
   /** Grace window (ms) after local adopting harness reopen before withdrawing unconfirmed hydrated requests (default 2000). */
   requestConfirmGraceMs?: number;
   /** How many times an admitted-but-unconsumed input is re-queued before it is rejected (default 1). */
@@ -213,7 +391,7 @@ export interface LaneMcp {
 
 export type CommandResult =
   | { ok: true; disposition?: BodyOf<'input.admitted'>['disposition'] | 'duplicate' }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; message?: string };
 
 /**
  * What a caller learns while a command runs (`Lane.command`, `Lane.observe`): the daemon keeps a
@@ -322,10 +500,21 @@ interface ActiveTurn {
   context: InputRecord[];
   /** U20: the turn is checked (its reply route was in scope as it started, or a checked route was added). */
   checked?: boolean;
+  /** Set when an unanswered request expired and parked this turn (`RQ-7`). */
+  parkReason?: { code: string; message: string };
+  /** Grace timer waiting for `turn.completed` after interrupt-on-park (local harnesses only). */
+  parkTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** A turn the log shows open from a previous host process. */
-type Dangling = NonNullable<SessionSnapshot['turn']>;
+type Dangling = NonNullable<SessionSnapshot['turn']> & { parkReason?: { code: string; message: string } };
+
+interface ResolvedRequestWaitPolicy {
+  remindAfterMs: number[];
+  expireAfterMs: number;
+  questionDefaultAfterMs: number;
+  questionDefaultMaxMs?: number;
+}
 
 interface PendingRequest {
   body: BodyOf<'request.opened'>;
@@ -342,13 +531,39 @@ interface PendingRequest {
   screen?: boolean;
   /**
    * Hydrated from `SessionSnapshot.pendingRequests` across a restart (`RS-7`): `false` until the
-   * adopting harness re-offers / confirms `requestId`. Timeout timers are deferred while `false`.
+   * adopting harness re-offers / confirms `requestId`. Milestone timers are deferred while `false`.
    */
   confirmed?: boolean;
-  /** Original `request.opened` timestamp (epoch ms) on hydrated requests, for remaining-timeout arming on confirm. */
-  openedAt?: number;
+  /** Original `request.opened` timestamp (epoch ms). Never changes across escalation. */
+  openedAt: number;
+  /** Timestamp (epoch ms) when the request entered human/host waiting (reset on escalation). */
+  waitingSince: number;
   /** Harness item id carried by `request.opened`, used to verify identity on restart confirmation/replay. */
   itemId?: string;
+  /** Fail-closed risk level (`RQ-6`). */
+  riskLevel: RequestRiskLevel;
+  /** Current waiting-lifecycle state (`RQ-7`). */
+  waitState: RequestWaitState;
+  /** Number of reminder stages already delivered (`0` = none yet). */
+  reminderStage: number;
+  /** Epoch ms timestamps when each reminder stage fired. */
+  remindedAt: number[];
+  /** Epoch ms when declared defaults will be assumed automatically, if eligible. */
+  defaultAt?: number;
+  /** Validated declared defaults keyed by question id, if eligible. */
+  declaredDefaults?: Record<string, string | string[]>;
+  /** Effective expiry/park deadline (epoch ms); always `undefined` on observed screen cards. */
+  expiresAt?: number;
+  /** Next scheduled milestone action. */
+  nextAction?: RequestNextAction;
+  /** Epoch ms when `nextAction` is scheduled. */
+  nextActionAt?: number;
+  /** 1-based reminder index when `nextAction === 'remind'`. */
+  nextReminderIndex?: number;
+  /** Effective resolved waiting policy for this request. */
+  waitPolicy: ResolvedRequestWaitPolicy;
+  /** True once `onRequestWaitState` tracking has begun for this request. */
+  waitTracked?: boolean;
 }
 
 /** Content fingerprint of a `request.opened` body used to confirm a re-offer is the very same request (RQ-1, RS-7). */
@@ -397,6 +612,7 @@ function turnReqKey(turnId: string | undefined, requestId: string): string {
 interface ReplayableResolved {
   turnId: string | undefined;
   decision: Decision | null;
+  reason?: string;
   allowSessionAs?: 'allow_once';
   secret?: boolean;
   fingerprint: RequestFingerprint;
@@ -457,6 +673,19 @@ export class Lane {
   private resolvedIds = new Set<string>();
   /** `(turnId, requestId)` keys already resolved; used only to drop duplicate harness-side `request.resolved` for the same turn (RQ-1). */
   private resolvedByTurn = new Set<string>();
+  /**
+   * Latest expired-parked requests by `requestId` for returning `request_expired` + `resumeHint`
+   * on late answers. Cleared whenever a newer turn opens or settles non-expired for `requestId`
+   * (PR #138 reused-`requestId` invariant, `RQ-1`).
+   */
+  private expiredByRequest = new Map<string, { turnId: string | undefined; resumeHint: string; expiredAt?: number }>();
+  /**
+   * Request ids whose most recent resolution in this session was non-expired; prevents a stale
+   * `lookupExpiredRequest` hit from overriding `already_resolved` when a later turn reused `requestId`.
+   */
+  private nonExpiredResolvedIds = new Set<string>();
+  /** Grace timers waiting for `turn.completed` after interrupt-on-park (when not attached to `ActiveTurn`). */
+  private parkTimers = new Set<ReturnType<typeof setTimeout>>();
   /**
    * Resolutions whose delivery to an adopting harness is unconfirmed (pre-restart unsettled turn
    * or failed in-process `respond`), keyed by `(turnId, requestId)` and cleared on turn completion,
@@ -544,7 +773,7 @@ export class Lane {
     // `host_restarted` by the kernel: its observe session resumes from its cursor and ends the turn
     // when the transcript says so (or `process_exited` if the terminal exited).
     const observed = snap.turn && o.observable ? this.observeDeclaration() : null;
-    this.dangling = observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ?? undefined);
+    this.dangling = observed !== null && observed.origin !== 'pane' ? undefined : (snap.turn ? { ...snap.turn } : undefined);
     this.ctxLimits = {
       maxItems: Math.max(0, o.context?.maxItems ?? CONTEXT_DEFAULTS.maxItems),
       maxChars: Math.max(1, o.context?.maxChars ?? CONTEXT_DEFAULTS.maxChars),
@@ -982,15 +1211,45 @@ export class Lane {
       if (!resolver) continue;
       const meta = snap.pendingMeta?.[req.requestId];
       const screen = observed?.answers === 'screen' && req.allowedDecisions.length > 0;
+      const openedAt = meta?.openedAt ?? Date.now();
+      const turnId = meta?.turnId;
+      const tKey = requestTurnKey(turnId, openedAt);
+      const init = this.o.initialWaitState?.({
+        sessionKey: this.sessionKey,
+        ...(turnId !== undefined ? { turnId } : {}),
+        turnKey: tKey,
+        requestId: req.requestId,
+      });
+      const waitingSince = init?.waitingSince ?? meta?.escalatedAt ?? openedAt;
+      const reminderStage = Math.max(0, Math.floor(init?.reminderStage ?? 0));
+      const remindedAt = init?.remindedAt ? [...init.remindedAt] : [];
+      const riskLevel = classifyRequestRisk(req);
+      const waitPolicy = this.resolveWaitPolicy(req, this.context(turnId), resolver);
+      const declaredDefaults = !screen ? validateDeclaredDefaults(req) : undefined;
+      const expiresAt = screen ? undefined : (init?.expiresAt ?? this.computeEffectiveExpireAt(req, waitingSince, waitPolicy));
+      const defaultAt = screen
+        ? undefined
+        : (init?.defaultAt ?? this.computeDefaultAt(req, waitingSince, declaredDefaults, waitPolicy, expiresAt));
+      const waitState: RequestWaitState = init?.state ?? (reminderStage > 0 ? 'reminded' : 'open');
       const p: PendingRequest = {
         body: req,
         resolver,
-        turnId: meta?.turnId,
+        turnId,
         audience: audienceFor(resolver, 'approval'),
         confirmed: false,
-        ...(meta?.openedAt !== undefined ? { openedAt: meta.openedAt } : {}),
+        openedAt,
+        waitingSince,
         ...(meta?.itemId !== undefined ? { itemId: meta.itemId } : {}),
         ...(screen ? { screen: true } : {}),
+        riskLevel,
+        waitState,
+        reminderStage,
+        remindedAt,
+        ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
+        ...(defaultAt !== undefined ? { defaultAt } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        waitPolicy,
+        waitTracked: true,
       };
       this.requests.set(req.requestId, p);
       hydrated.push(req.requestId);
@@ -1186,20 +1445,30 @@ export class Lane {
     this.adoptionBarrier = undefined;
     clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
+    if (this.turn?.parkTimer) {
+      clearTimeout(this.turn.parkTimer);
+      this.turn.parkTimer = undefined;
+    }
+    for (const pt of this.parkTimers) clearTimeout(pt);
+    this.parkTimers.clear();
     if (!this.detached) {
       // On clean non-detach close, withdraw idle open requests immediately (and any open requests
       // with no live session to end a turn) so no dead request stays open in the log (RS-7).
+      const now = Date.now();
       for (const [id, p] of [...this.requests]) {
         const ownedByActiveTurn = this.turn !== undefined && p.turnId === this.turn.turnId && this.session !== undefined;
         if (ownedByActiveTurn) continue;
         this.dropPending(id, p);
         this.resolvedIds.add(id);
         this.resolvedByTurn.add(turnReqKey(p.turnId, id));
+        this.expiredByRequest.delete(id);
+        this.nonExpiredResolvedIds.add(id);
         this.emit({
           ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
           audience: p.audience,
           body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason: this.withdrawReason },
         });
+        this.notifySettledWaitState(p, 'withdrawn', now, this.withdrawReason);
       }
     }
     this.replayableResolved.clear();
@@ -1828,7 +2097,7 @@ export class Lane {
 
   private rebuildContext(events: SessionEvent[]): void {
     const records = new Map<string, InputRecord>();
-    const openedMeta = new Map<string, { allowSessionAs?: 'allow_once'; secret?: boolean; fingerprint: RequestFingerprint }>();
+    const openedMeta = new Map<string, { allowSessionAs?: 'allow_once'; secret?: boolean; title: string; fingerprint: RequestFingerprint }>();
     let activeTurnId: string | undefined;
     for (const e of events) {
       const b = e.body;
@@ -1851,20 +2120,35 @@ export class Lane {
         openedMeta.set(k, {
           ...(allowSessionAs ? { allowSessionAs } : {}),
           ...(secret ? { secret } : {}),
+          title: b.title,
           fingerprint: fingerprintOf(b, e.itemId),
         });
         this.replayableResolved.delete(k);
+        this.expiredByRequest.delete(b.requestId);
+        this.nonExpiredResolvedIds.delete(b.requestId);
       } else if (b.t === 'request.resolved') {
         this.resolvedIds.add(b.requestId);
         const reqTurnId = e.turnId ?? activeTurnId;
         const k = turnReqKey(reqTurnId, b.requestId);
         this.resolvedByTurn.add(k);
         const meta = openedMeta.get(k);
+        if (b.reason === 'expired_parked' || b.reason === 'expired_unparkable') {
+          this.expiredByRequest.set(b.requestId, {
+            turnId: reqTurnId,
+            resumeHint: buildResumeHint(this.sessionKey, meta?.title, b.reason === 'expired_unparkable'),
+            expiredAt: e.ts,
+          });
+          this.nonExpiredResolvedIds.delete(b.requestId);
+        } else {
+          this.expiredByRequest.delete(b.requestId);
+          this.nonExpiredResolvedIds.add(b.requestId);
+        }
         if (meta) {
           openedMeta.delete(k);
           this.replayableResolved.set(k, {
             turnId: reqTurnId,
             decision: b.decision,
+            ...(b.reason !== undefined ? { reason: b.reason } : {}),
             ...(meta.allowSessionAs ? { allowSessionAs: meta.allowSessionAs } : {}),
             ...(meta.secret ? { secret: true } : {}),
             fingerprint: meta.fingerprint,
@@ -2044,6 +2328,7 @@ export class Lane {
     const snap = this.o.hub.snapshot(this.sessionKey);
     const out: string[] = [];
     const seen = new Set<string>();
+    const now = Date.now();
     for (const [id, p] of [...this.requests]) {
       seen.add(id);
       const meta = snap.pendingMeta?.[id];
@@ -2053,12 +2338,15 @@ export class Lane {
       this.resolvedIds.add(id);
       this.resolvedByTurn.add(turnReqKey(turnId, id));
       this.replayableResolved.delete(turnReqKey(turnId, id));
+      this.expiredByRequest.delete(id);
+      this.nonExpiredResolvedIds.add(id);
       out.push(id);
       this.emit({
         ...(turnId !== undefined ? { turnId } : {}),
         audience: p.audience,
         body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason },
       });
+      this.notifySettledWaitState(p, 'withdrawn', now, reason);
     }
     for (const req of snap.pendingRequests) {
       if (seen.has(req.requestId)) continue;
@@ -2068,6 +2356,8 @@ export class Lane {
       this.resolvedIds.add(req.requestId);
       this.resolvedByTurn.add(turnReqKey(turnId, req.requestId));
       this.replayableResolved.delete(turnReqKey(turnId, req.requestId));
+      this.expiredByRequest.delete(req.requestId);
+      this.nonExpiredResolvedIds.add(req.requestId);
       seen.add(req.requestId);
       out.push(req.requestId);
       const audience = req.resolver ? audienceFor(req.resolver, 'approval') : 'approval';
@@ -2076,6 +2366,30 @@ export class Lane {
         audience,
         body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled', reason },
       });
+      if (this.o.onRequestWaitState) {
+        const openedAt = meta?.openedAt ?? now;
+        try {
+          this.o.onRequestWaitState({
+            sessionKey: this.sessionKey,
+            ...(turnId !== undefined ? { turnId } : {}),
+            turnKey: requestTurnKey(turnId, openedAt),
+            requestId: req.requestId,
+            kind: req.kind,
+            title: req.title,
+            state: 'withdrawn',
+            openedAt,
+            waitingSince: openedAt,
+            riskLevel: classifyRequestRisk(req),
+            reminderStage: 0,
+            remindedAt: [],
+            settledAt: now,
+            settledReason: reason,
+            updated: true,
+          });
+        } catch {
+          // Never let a state-observer error break lane execution.
+        }
+      }
     }
     if (out.length && !this.closed) this.refreshState();
     return out;
@@ -2470,15 +2784,19 @@ export class Lane {
     }
     if (!this.detached && this.requests.size > 0) {
       const reason = this.closed ? this.withdrawReason : 'harness_closed';
+      const now = Date.now();
       for (const [id, p] of [...this.requests]) {
         this.dropPending(id, p);
         this.resolvedIds.add(id);
         this.resolvedByTurn.add(turnReqKey(p.turnId, id));
+        this.expiredByRequest.delete(id);
+        this.nonExpiredResolvedIds.add(id);
         this.emit({
           ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
           audience: p.audience,
           body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', reason },
         });
+        this.notifySettledWaitState(p, 'withdrawn', now, reason);
       }
       if (!this.closed) this.refreshState();
     }
@@ -2552,6 +2870,7 @@ export class Lane {
             context: [],
             // U20: what the log said when the turn started survives the restart (replay keeps it).
             ...(d?.checked !== undefined ? { checked: d.checked } : {}),
+            ...(d?.parkReason !== undefined ? { parkReason: d.parkReason } : {}),
           };
           this.track(b.turnId, []);
         }
@@ -2598,24 +2917,54 @@ export class Lane {
           b.reason === undefined && this.closed && !this.detached && decision === null && by === 'runtime_cancelled'
             ? this.withdrawReason
             : b.reason;
+        if (reason === 'expired_parked' || reason === 'expired_unparkable') {
+          this.expiredByRequest.set(b.requestId, {
+            turnId: reqTurnId,
+            resumeHint: buildResumeHint(this.sessionKey, p?.body.title, reason === 'expired_unparkable'),
+            expiredAt: e.ts,
+          });
+          this.nonExpiredResolvedIds.delete(b.requestId);
+        } else {
+          this.expiredByRequest.delete(b.requestId);
+          this.nonExpiredResolvedIds.add(b.requestId);
+        }
         const body =
           by === b.by && decision === b.decision && reason === b.reason
             ? b
             : { ...b, decision, by, ...(reason !== undefined ? { reason } : {}) };
         this.emitHarness(e, gen, { ...(p ? { audience: p.audience } : {}), ...(body === b ? {} : { body }) });
+        if (p) {
+          const settledState: RequestWaitState =
+            reason === 'expired_parked' || reason === 'expired_unparkable'
+              ? 'expired_parked'
+              : typeof by === 'object' && by.kind === 'default'
+                ? 'default_assumed'
+                : by === 'runtime_cancelled'
+                  ? 'withdrawn'
+                  : 'answered';
+          this.notifySettledWaitState(p, settledState, e.ts, reason);
+        }
         this.refreshState();
         return;
       }
-      case 'turn.completed':
+      case 'turn.completed': {
         this.clearReplayableForTurn(b.turnId);
+        const danglingPark = this.dangling?.turnId === b.turnId ? this.dangling.parkReason : undefined;
         if (this.dangling?.turnId === b.turnId) this.dangling = undefined;
         if (t && t.turnId === b.turnId && t.checked) this.checkedPending = t.turnId;
         if (t && t.turnId === b.turnId) {
           this.endTurn(t, b, e, gen);
           return this.pump();
         }
-        this.emitHarness(e, gen);
+        if (danglingPark && !b.error) {
+          this.emitHarness(e, gen, {
+            body: { ...b, error: { code: danglingPark.code, retryable: false, message: danglingPark.message } },
+          });
+        } else {
+          this.emitHarness(e, gen);
+        }
         return;
+      }
       case 'session.state':
         // The lane derives state from the turn lifecycle; harness states only add 'stalled'/'error'.
         if (b.state === 'stalled' || b.state === 'error') {
@@ -2786,21 +3135,32 @@ export class Lane {
   /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
   private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
     this.clearReplayableForTurn(t.turnId);
+    if (t.parkTimer) {
+      clearTimeout(t.parkTimer);
+      t.parkTimer = undefined;
+    }
     const cancelReason = this.closed ? this.withdrawReason : b.error?.code === 'harness_closed' ? 'harness_closed' : undefined;
+    const settledNow = Date.now();
     for (const [id, p] of [...this.requests]) {
       if (p.turnId !== t.turnId) continue;
       this.dropPending(id, p);
       this.resolvedIds.add(id);
       this.resolvedByTurn.add(turnReqKey(t.turnId, id));
+      this.expiredByRequest.delete(id);
+      this.nonExpiredResolvedIds.add(id);
       this.emit({
         turnId: t.turnId,
         audience: p.audience,
         body: { t: 'request.resolved', requestId: id, decision: null, by: 'runtime_cancelled', ...(cancelReason ? { reason: cancelReason } : {}) },
       });
+      this.notifySettledWaitState(p, 'withdrawn', settledNow, cancelReason ?? 'turn_completed');
     }
     // admitted ≠ consumed: consuming inputs we never gave this turn means the harness merged on its own.
     const status = b.status === 'completed' && t.foreignConsumed ? 'ambiguous' : b.status;
-    const body = { ...b, status };
+    const error = t.parkReason
+      ? { code: t.parkReason.code, retryable: false, message: t.parkReason.message }
+      : b.error;
+    const body = error !== undefined ? { ...b, status, error } : { ...b, status };
     if (e) this.emitHarness(e, gen, { body });
     else this.emit({ turnId: t.turnId, body });
     this.o.onTurnCompleted?.(t.turnId, status, t.checked === true);
@@ -2881,6 +3241,29 @@ export class Lane {
       if (already.replayedGen === gen) return;
       already.replayedGen = gen;
       if (observed && (observed.answers === 'none' || observed.answers === 'screen')) return;
+      // Mid-expiry SIGKILL safety (RQ-7, RS-7): NEVER replay `{ kind: 'deny' }` on an expired-parked request.
+      // Instead mark `parkReason` and interrupt the turn cleanly so the model never sees a fake refusal.
+      if (already.reason === 'expired_parked' || already.reason === 'expired_unparkable') {
+        const resumeHint =
+          this.expiredByRequest.get(b.requestId)?.resumeHint ??
+          buildResumeHint(this.sessionKey, b.title, already.reason === 'expired_unparkable');
+        if (reqTurnId !== undefined) {
+          if (this.turn?.turnId === reqTurnId) {
+            this.turn.parkReason = { code: 'request_expired_parked', message: resumeHint };
+          } else if (this.dangling?.turnId === reqTurnId) {
+            this.dangling.parkReason = { code: 'request_expired_parked', message: resumeHint };
+          }
+        }
+        const s = this.session;
+        if (s) {
+          if (reqTurnId !== undefined && this.harnessStops()) {
+            await this.interruptForPark(s, reqTurnId, gen);
+          } else if (!this.isDurableBinding()) {
+            await s.close('request_expired_parked').catch(() => undefined);
+          }
+        }
+        return;
+      }
       const toHarness: Decision =
         already.decision === null
           ? { kind: 'deny', message: 'request already cancelled or secret answer unavailable after restart' }
@@ -2899,7 +3282,7 @@ export class Lane {
     }
     if (already) this.replayableResolved.delete(key);
     // Harnesses replay pending requests after a reconnect or restart adoption: confirm hydrated
-    // entries without duplicating `request.opened` and arm remaining timeout from `openedAt`.
+    // entries without duplicating `request.opened` and arm remaining milestones from `waitingSince`.
     const existing = this.requests.get(b.requestId);
     if (existing) {
       if (existing.confirmed === false) {
@@ -2910,14 +3293,35 @@ export class Lane {
           this.dropPending(b.requestId, existing);
           this.resolvedIds.add(b.requestId);
           this.resolvedByTurn.add(turnReqKey(existing.turnId, b.requestId));
+          this.expiredByRequest.delete(b.requestId);
+          this.nonExpiredResolvedIds.add(b.requestId);
           this.emit({
             ...(existing.turnId !== undefined ? { turnId: existing.turnId } : {}),
             audience: existing.audience,
             body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: 'runtime_cancelled', reason: HOST_RESTARTED },
           });
+          this.notifySettledWaitState(existing, 'withdrawn', Date.now(), HOST_RESTARTED);
         } else {
           existing.confirmed = true;
           if (e.itemId !== undefined) existing.itemId = e.itemId;
+          existing.waitPolicy = this.resolveWaitPolicy(existing.body, this.context(existing.turnId), existing.resolver);
+          // Refresh persisted wait state from RequestWaitStore if available.
+          const init = this.o.initialWaitState?.({
+            sessionKey: this.sessionKey,
+            ...(existing.turnId !== undefined ? { turnId: existing.turnId } : {}),
+            turnKey: requestTurnKey(existing.turnId, existing.openedAt),
+            requestId: b.requestId,
+          });
+          if (init) {
+            if (init.waitingSince !== undefined) existing.waitingSince = init.waitingSince;
+            if (init.reminderStage !== undefined) existing.reminderStage = Math.max(0, Math.floor(init.reminderStage));
+            if (init.remindedAt !== undefined) existing.remindedAt = [...init.remindedAt];
+            if (init.state !== undefined) existing.waitState = init.state;
+            if (!existing.screen) {
+              if (init.expiresAt !== undefined) existing.expiresAt = init.expiresAt;
+              if (init.defaultAt !== undefined) existing.defaultAt = init.defaultAt;
+            }
+          }
           if (
             ![...this.requests.values()].some((r) => r.confirmed === false) &&
             !this.o.hub.snapshot(this.sessionKey).pendingRequests.some((r) => !this.requests.has(r.requestId))
@@ -2934,8 +3338,21 @@ export class Lane {
             const owner = this.turn?.owner ?? null;
             if (!this.o.modelReviewer) {
               const next = existing.resolver.escalate ?? (await this.escalate(existing.body, ctx));
+              const escalatedAt = Date.now();
               existing.resolver = next;
               existing.audience = audienceFor(next, 'approval');
+              existing.waitingSince = escalatedAt;
+              existing.reminderStage = 0;
+              existing.remindedAt = [];
+              existing.waitState = 'open';
+              existing.waitPolicy = this.resolveWaitPolicy(existing.body, ctx, next);
+              existing.declaredDefaults = !existing.screen ? validateDeclaredDefaults(existing.body) : undefined;
+              existing.expiresAt = existing.screen ? undefined : this.computeEffectiveExpireAt(existing.body, escalatedAt, existing.waitPolicy);
+              existing.defaultAt = existing.screen
+                ? undefined
+                : this.computeDefaultAt(existing.body, escalatedAt, existing.declaredDefaults, existing.waitPolicy, existing.expiresAt);
+              const preNotified =
+                next.kind === 'human' || next.kind === 'host' ? this.prepareInitialWaitState(existing) : false;
               this.emit({
                 turnId: existing.turnId,
                 ...(existing.itemId !== undefined ? { itemId: existing.itemId } : {}),
@@ -2947,16 +3364,16 @@ export class Lane {
                 await this.settle(b.requestId, next.decision, { kind: 'auto' });
                 return;
               }
-              this.arm(b.requestId, existing);
+              await this.arm(b.requestId, existing, { initial: true, preNotified });
             } else {
               this.startReview(b.requestId, existing, existing.resolver, ctx, owner, gen, e.native);
             }
           } else if (
             (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
-            !existing.screen &&
             !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed)
           ) {
-            this.arm(b.requestId, existing);
+            existing.waitTracked = true;
+            await this.arm(b.requestId, existing);
           }
           this.refreshState();
           return;
@@ -2974,7 +3391,25 @@ export class Lane {
     if (observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
     if (observed && (observed.answers === 'none' || observed.answers === 'screen')) {
       const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
-      const p: PendingRequest = { body: b, resolver, turnId: reqTurnId, audience: audienceFor(resolver, e.audience), confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
+      const now = Date.now();
+      const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;
+      const p: PendingRequest = {
+        body: b,
+        resolver,
+        turnId: reqTurnId,
+        audience: audienceFor(resolver, e.audience),
+        confirmed: true,
+        openedAt,
+        waitingSince: now,
+        riskLevel: classifyRequestRisk(b),
+        waitState: 'open',
+        reminderStage: 0,
+        remindedAt: [],
+        waitPolicy: this.resolveWaitPolicy(b, this.context(reqTurnId), resolver),
+        ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+      };
+      this.expiredByRequest.delete(b.requestId);
+      this.nonExpiredResolvedIds.delete(b.requestId);
       this.requests.set(b.requestId, p);
       this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
       this.refreshState();
@@ -3007,8 +3442,37 @@ export class Lane {
       }
     }
     // A request without a turn id opened during a turn belongs to it; one opened while idle to no turn.
-    const p: PendingRequest = { body: b, resolver, turnId: reqTurnId, audience: audienceFor(resolver, e.audience), confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
+    const now = Date.now();
+    const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;
+    const waitingSince = now;
+    const riskLevel = classifyRequestRisk(b);
+    const waitPolicy = this.resolveWaitPolicy(b, ctx, resolver);
+    const declaredDefaults = validateDeclaredDefaults(b);
+    const expiresAt = this.computeEffectiveExpireAt(b, waitingSince, waitPolicy);
+    const defaultAt = this.computeDefaultAt(b, waitingSince, declaredDefaults, waitPolicy, expiresAt);
+    const p: PendingRequest = {
+      body: b,
+      resolver,
+      turnId: reqTurnId,
+      audience: audienceFor(resolver, e.audience),
+      confirmed: true,
+      openedAt,
+      waitingSince,
+      ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+      riskLevel,
+      waitState: 'open',
+      reminderStage: 0,
+      remindedAt: [],
+      ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
+      ...(defaultAt !== undefined ? { defaultAt } : {}),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      waitPolicy,
+    };
+    this.expiredByRequest.delete(b.requestId);
+    this.nonExpiredResolvedIds.delete(b.requestId);
     this.requests.set(b.requestId, p);
+    const preNotified =
+      resolver.kind === 'human' || resolver.kind === 'host' ? this.prepareInitialWaitState(p) : false;
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
 
     switch (resolver.kind) {
@@ -3020,7 +3484,7 @@ export class Lane {
         return;
       case 'human':
       case 'host':
-        this.arm(b.requestId, p);
+        await this.arm(b.requestId, p, { initial: true, preNotified });
         this.refreshState();
         return;
     }
@@ -3030,8 +3494,8 @@ export class Lane {
    * A card of a terminal agent's pane (observe-only §6, increment 5): the policy says who is asked
    * (its `human` or `host` resolver as it is); an automatic or model answer is never pressed in a
    * terminal, so then it waits for a person (the turn's owner, and any owner: `canAnswerScreen`), with
-   * the declaration's note. No deadline (the menu waits in the terminal; the executor closes the card
-   * when it is answered or changes there).
+   * the declaration's note. No expiry deadline (the menu waits in the terminal; the executor closes the card
+   * when it is answered or changes there), though reminders may still fire if configured.
    */
   private async openScreenCard(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
     const ctx = this.context(e.turnId);
@@ -3046,9 +3510,34 @@ export class Lane {
       const route = ctx.replyRoute;
       resolver = { kind: 'human', principals: owner ? [owner] : [], routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
     }
-    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true, confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
+    const now = Date.now();
+    const openedAt = typeof e.ts === 'number' && Number.isFinite(e.ts) ? e.ts : now;
+    const waitPolicy = this.resolveWaitPolicy(b, ctx, resolver);
+    const p: PendingRequest = {
+      body: b,
+      resolver,
+      turnId: e.turnId ?? this.turn?.turnId,
+      audience: audienceFor(resolver, e.audience),
+      screen: true,
+      confirmed: true,
+      openedAt,
+      waitingSince: now,
+      riskLevel: classifyRequestRisk(b),
+      waitState: 'open',
+      reminderStage: 0,
+      remindedAt: [],
+      waitPolicy,
+      ...(e.itemId !== undefined ? { itemId: e.itemId } : {}),
+    };
+    this.expiredByRequest.delete(b.requestId);
+    this.nonExpiredResolvedIds.delete(b.requestId);
     this.requests.set(b.requestId, p);
+    const trackWait = resolver.kind === 'host' || (resolver.kind === 'human' && resolver.principals.length > 0);
+    const preNotified = trackWait ? this.prepareInitialWaitState(p) : false;
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
+    if (trackWait) {
+      await this.arm(b.requestId, p, { initial: true, preNotified });
+    }
     this.refreshState();
   }
 
@@ -3064,7 +3553,7 @@ export class Lane {
   private startReview(id: string, p: PendingRequest, r: Resolver & { kind: 'model' }, ctx: TurnContext, owner: string | null, gen: number, native: unknown): void {
     const abort = new AbortController();
     p.abort = abort;
-    this.arm(id, p);
+    this.armModelTimeout(id, p);
     const reviewer = this.o.modelReviewer!;
     void reviewer({
       sessionKey: this.sessionKey,
@@ -3085,17 +3574,34 @@ export class Lane {
             // the resolve answer named for this case, else the policy's.
             const given = out.resolver && out.resolver.kind !== 'model' ? out.resolver : undefined;
             const next = given ?? r.escalate ?? (await this.escalate(p.body, ctx));
+            const escalatedAt = Date.now();
+            const waitPolicy = this.resolveWaitPolicy(p.body, ctx, next);
+            const declaredDefaults = !p.screen ? validateDeclaredDefaults(p.body) : undefined;
+            const expiresAt = p.screen ? undefined : this.computeEffectiveExpireAt(p.body, escalatedAt, waitPolicy);
+            const defaultAt = p.screen
+              ? undefined
+              : this.computeDefaultAt(p.body, escalatedAt, declaredDefaults, waitPolicy, expiresAt);
             const q: PendingRequest = {
               body: p.body,
               resolver: next,
               turnId: p.turnId,
               audience: audienceFor(next, 'approval'),
               confirmed: true,
-              ...(p.openedAt !== undefined ? { openedAt: p.openedAt } : {}),
+              openedAt: p.openedAt,
+              waitingSince: escalatedAt,
               ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+              riskLevel: p.riskLevel,
+              waitState: 'open',
+              reminderStage: 0,
+              remindedAt: [],
+              ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
+              ...(defaultAt !== undefined ? { defaultAt } : {}),
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+              waitPolicy,
             };
             this.requests.set(id, q);
-            // Re-open with the escalated resolver; subscribers upsert by requestId.
+            const preNotified = next.kind === 'human' || next.kind === 'host' ? this.prepareInitialWaitState(q) : false;
+            // Re-open with the escalated resolver; subscribers upsert by requestId while preserving `openedAt`.
             this.emit({
               turnId: p.turnId,
               ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
@@ -3105,7 +3611,7 @@ export class Lane {
             });
             if (next.kind === 'auto') await this.settle(id, next.decision, { kind: 'auto' });
             else {
-              this.arm(id, q);
+              await this.arm(id, q, { initial: true, preNotified });
               this.refreshState();
             }
             return;
@@ -3127,20 +3633,414 @@ export class Lane {
     }
   }
 
-  private arm(id: string, p: PendingRequest): void {
+  private resolveWaitPolicy(req: BodyOf<'request.opened'>, ctx: TurnContext, resolver: Resolver): ResolvedRequestWaitPolicy {
+    const custom = this.o.requestWaitPolicy?.(req, ctx);
+    const ownTimeout = resolver.kind === 'human' ? resolver.timeoutMs : undefined;
+    const rawExpire = ownTimeout ?? this.o.requestTimeoutMs ?? custom?.expireAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs;
+    const expireAfterMs = Number.isFinite(rawExpire) && rawExpire >= 1 ? Math.floor(rawExpire) : DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs;
+    const rawRemind = custom?.remindAfterMs !== undefined ? custom.remindAfterMs : DEFAULT_REQUEST_WAIT_POLICY.remindAfterMs;
+    const remindAfterMs = [...new Set(rawRemind.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.floor(n)))].sort((a, b) => a - b);
+    const rawDefault = custom?.questionDefaultAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.questionDefaultAfterMs;
+    const questionDefaultAfterMs = Number.isFinite(rawDefault) && rawDefault >= 1 ? Math.floor(rawDefault) : DEFAULT_REQUEST_WAIT_POLICY.questionDefaultAfterMs;
+    const questionDefaultMaxMs =
+      custom?.questionDefaultMaxMs !== undefined && Number.isFinite(custom.questionDefaultMaxMs) && custom.questionDefaultMaxMs >= 1
+        ? Math.floor(custom.questionDefaultMaxMs)
+        : undefined;
+    return {
+      remindAfterMs,
+      expireAfterMs,
+      questionDefaultAfterMs,
+      ...(questionDefaultMaxMs !== undefined ? { questionDefaultMaxMs } : {}),
+    };
+  }
+
+  private computeEffectiveExpireAt(req: BodyOf<'request.opened'>, waitingSince: number, policy: ResolvedRequestWaitPolicy): number {
+    const fromPolicy = waitingSince + policy.expireAfterMs;
+    return req.expiresAt !== undefined && Number.isFinite(req.expiresAt) ? Math.min(fromPolicy, req.expiresAt) : fromPolicy;
+  }
+
+  private computeDefaultAt(
+    req: BodyOf<'request.opened'>,
+    waitingSince: number,
+    declaredDefaults: Record<string, string | string[]> | undefined,
+    policy: ResolvedRequestWaitPolicy,
+    effectiveExpireAt: number | undefined,
+  ): number | undefined {
+    if (!declaredDefaults || effectiveExpireAt === undefined) return undefined;
+    let effectiveDefaultAfterMs = policy.questionDefaultAfterMs;
+    if (req.defaultAfterMs !== undefined && Number.isFinite(req.defaultAfterMs)) {
+      effectiveDefaultAfterMs = Math.max(1_000, Math.floor(req.defaultAfterMs));
+      if (policy.questionDefaultMaxMs !== undefined) {
+        effectiveDefaultAfterMs = Math.min(effectiveDefaultAfterMs, policy.questionDefaultMaxMs);
+      }
+      if (policy.expireAfterMs > 1_000) {
+        effectiveDefaultAfterMs = Math.min(effectiveDefaultAfterMs, policy.expireAfterMs - 1);
+      }
+    }
+    const candidate = waitingSince + effectiveDefaultAfterMs;
+    // Short harness `expiresAt` guard (§4.4): skip default_assume rather than compressing override window.
+    return candidate < effectiveExpireAt ? candidate : undefined;
+  }
+
+  /** Guard timeout while a `model` reviewer runs (never fires human reminders or declared defaults). */
+  private armModelTimeout(id: string, p: PendingRequest): void {
     if (p.timer) clearTimeout(p.timer);
-    const own = p.resolver.kind === 'human' ? p.resolver.timeoutMs : undefined;
-    const timeoutMs = own ?? this.o.requestTimeoutMs ?? 600_000;
-    const deadline = p.body.expiresAt !== undefined ? p.body.expiresAt : (p.openedAt ?? Date.now()) + timeoutMs;
-    const ms = Math.max(0, deadline - Date.now());
+    if (p.expiresAt === undefined) return;
+    const ms = Math.min(MAX_TIMER_MS, Math.max(0, p.expiresAt - Date.now()));
     p.timer = setTimeout(() => {
-      void this.serial(() => this.settle(id, { kind: 'deny', message: 'request timed out' }, 'timeout'));
+      void this.serial(async () => {
+        if (this.closed || this.requests.get(id) !== p) return;
+        if (p.expiresAt !== undefined && Date.now() < p.expiresAt) {
+          this.armModelTimeout(id, p);
+          return;
+        }
+        await this.expireRequest(id);
+      }).catch(() => undefined);
     }, ms);
     p.timer.unref?.();
   }
 
+  /** Compute the earliest remaining milestone (`expire_park` > `default_assume` > `remind`). */
+  private computeNextMilestone(p: PendingRequest): { action: RequestNextAction; at: number; reminderIndex?: number } | undefined {
+    const expiresAt = p.screen ? undefined : p.expiresAt;
+    const defaultAt = p.screen ? undefined : p.defaultAt;
+    let best: { action: RequestNextAction; at: number; reminderIndex?: number } | undefined;
+
+    const consider = (action: RequestNextAction, at: number, reminderIndex?: number) => {
+      if (!best || at < best.at) {
+        best = { action, at, ...(reminderIndex !== undefined ? { reminderIndex } : {}) };
+      }
+    };
+
+    // Strict priority on ties: expire_park first, then default_assume, then remind.
+    if (expiresAt !== undefined) consider('expire_park', expiresAt);
+    if (defaultAt !== undefined && (expiresAt === undefined || defaultAt < expiresAt)) {
+      consider('default_assume', defaultAt);
+    }
+    const nextStage = p.reminderStage + 1;
+    if (nextStage <= p.waitPolicy.remindAfterMs.length) {
+      const tRemind = p.waitingSince + p.waitPolicy.remindAfterMs[nextStage - 1]!;
+      const beforeExpire = expiresAt === undefined || tRemind < expiresAt;
+      const beforeDefault = defaultAt === undefined || tRemind < defaultAt;
+      if (beforeExpire && beforeDefault) {
+        consider('remind', tRemind, nextStage);
+      }
+    }
+    return best;
+  }
+
+  private scheduleMilestoneTimer(id: string, p: PendingRequest): void {
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = undefined;
+    }
+    if (p.nextActionAt === undefined) return;
+    const delay = Math.min(MAX_TIMER_MS, Math.max(0, p.nextActionAt - Date.now()));
+    p.timer = setTimeout(() => {
+      void this.serial(() => this.arm(id, p, { fromTimer: true })).catch(() => undefined);
+    }, delay);
+    p.timer.unref?.();
+  }
+
+  /**
+   * Compute and persist initial waiting-lifecycle metadata before emitting `request.opened`
+   * so synchronous `RequestChangeEvent` and initial `FeedDelivery` subscribers see `nextAction`,
+   * `nextActionAt`, `nextReminderIndex`, `defaultAt`, and `declaredDefaults` immediately.
+   * Returns `true` when the initial state was persisted (skipped when already overdue at open).
+   */
+  private prepareInitialWaitState(p: PendingRequest): boolean {
+    p.waitTracked = true;
+    const now = Date.now();
+    const expiresAt = p.screen ? undefined : p.expiresAt;
+    const defaultAt = p.screen ? undefined : p.defaultAt;
+    if ((expiresAt !== undefined && now >= expiresAt) || (defaultAt !== undefined && now >= defaultAt)) {
+      return false;
+    }
+    const next = this.computeNextMilestone(p);
+    p.nextAction = next?.action;
+    p.nextActionAt = next?.at;
+    p.nextReminderIndex = next?.reminderIndex;
+    this.notifyWaitState(p, { updated: false });
+    return true;
+  }
+
+  /**
+   * Schedule or catch up waiting milestones (`default_assume`, `remind`, `expire_park`) for `p` (`RQ-7`).
+   * Evaluates overdue milestones in strict priority order:
+   *   1. past `expiresAt` -> park immediately (0 reminders)
+   *   2. past `defaultAt` -> assume default immediately (0 reminders)
+   *   3. multiple reminders overdue -> jump to highest overdue stage and fire at most 1 reminder
+   */
+  private async arm(id: string, p: PendingRequest, opts?: { initial?: boolean; preNotified?: boolean; fromTimer?: boolean }): Promise<void> {
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = undefined;
+    }
+    if (this.closed || this.requests.get(id) !== p) return;
+    const now = Date.now();
+    const expiresAt = p.screen ? undefined : p.expiresAt;
+    const defaultAt = p.screen ? undefined : p.defaultAt;
+
+    if (expiresAt !== undefined && now >= expiresAt) {
+      await this.expireRequest(id);
+      return;
+    }
+    if (defaultAt !== undefined && now >= defaultAt) {
+      await this.assumeDefault(id);
+      return;
+    }
+
+    let highestOverdueStage = 0;
+    for (let k = p.reminderStage + 1; k <= p.waitPolicy.remindAfterMs.length; k++) {
+      const tRemind = p.waitingSince + p.waitPolicy.remindAfterMs[k - 1]!;
+      if (expiresAt !== undefined && tRemind >= expiresAt) break;
+      if (defaultAt !== undefined && tRemind >= defaultAt) break;
+      if (tRemind <= now) highestOverdueStage = k;
+      else break;
+    }
+
+    if (highestOverdueStage > 0) {
+      p.reminderStage = highestOverdueStage;
+      p.waitState = 'reminded';
+      p.remindedAt.push(now);
+      const next = this.computeNextMilestone(p);
+      p.nextAction = next?.action;
+      p.nextActionAt = next?.at;
+      p.nextReminderIndex = next?.reminderIndex;
+      const totalStages = p.waitPolicy.remindAfterMs.filter((offset) => {
+        const at = p.waitingSince + offset;
+        return (expiresAt === undefined || at < expiresAt) && (defaultAt === undefined || at < defaultAt);
+      }).length;
+      let delivered: boolean | void = true;
+      if (this.o.onRequestMilestone) {
+        try {
+          delivered = await this.o.onRequestMilestone({
+            type: 'remind',
+            sessionKey: this.sessionKey,
+            ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+            turnKey: requestTurnKey(p.turnId, p.openedAt),
+            requestId: id,
+            request: { ...p.body, resolver: p.resolver },
+            stage: highestOverdueStage,
+            totalStages: Math.max(totalStages, highestOverdueStage),
+            openedAt: p.openedAt,
+            waitingSince: p.waitingSince,
+            remindedAt: now,
+            riskLevel: p.riskLevel,
+            ...(p.nextAction !== undefined ? { nextAction: p.nextAction } : {}),
+            ...(p.nextActionAt !== undefined ? { nextActionAt: p.nextActionAt } : {}),
+            ...(p.nextReminderIndex !== undefined ? { nextReminderIndex: p.nextReminderIndex } : {}),
+            ...(defaultAt !== undefined ? { defaultAt } : {}),
+            ...(p.declaredDefaults !== undefined ? { declaredDefaults: p.declaredDefaults } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            ...(p.screen ? { screen: true } : {}),
+          });
+        } catch {
+          // Reminder delivery failures must not abort milestone scheduling, and must not advance durable stage.
+          delivered = false;
+        }
+      }
+      if (this.closed || this.requests.get(id) !== p) return;
+      if (delivered !== false) {
+        this.notifyWaitState(p, {
+          updated: true,
+          ...(this.o.onRequestMilestone ? { reminderCommitted: true } : {}),
+        });
+      }
+      this.scheduleMilestoneTimer(id, p);
+      return;
+    }
+
+    const next = this.computeNextMilestone(p);
+    const changed =
+      p.nextAction !== next?.action ||
+      p.nextActionAt !== next?.at ||
+      p.nextReminderIndex !== next?.reminderIndex;
+    p.nextAction = next?.action;
+    p.nextActionAt = next?.at;
+    p.nextReminderIndex = next?.reminderIndex;
+    if ((!opts?.preNotified && !opts?.fromTimer) || changed) {
+      this.notifyWaitState(p, { updated: opts?.initial !== true });
+    }
+    this.scheduleMilestoneTimer(id, p);
+  }
+
+  private notifyWaitState(
+    p: PendingRequest,
+    extra?: { parkedResumeHint?: string; settledAt?: number; settledReason?: string; updated?: boolean; reminderCommitted?: boolean },
+  ): void {
+    if (!p.waitTracked || !this.o.onRequestWaitState) return;
+    try {
+      this.o.onRequestWaitState({
+        sessionKey: this.sessionKey,
+        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+        turnKey: requestTurnKey(p.turnId, p.openedAt),
+        requestId: p.body.requestId,
+        kind: p.body.kind,
+        title: p.body.title,
+        state: p.waitState,
+        openedAt: p.openedAt,
+        waitingSince: p.waitingSince,
+        riskLevel: p.riskLevel,
+        ...(p.nextAction !== undefined ? { nextAction: p.nextAction } : {}),
+        ...(p.nextActionAt !== undefined ? { nextActionAt: p.nextActionAt } : {}),
+        ...(p.nextReminderIndex !== undefined ? { nextReminderIndex: p.nextReminderIndex } : {}),
+        reminderStage: p.reminderStage,
+        remindedAt: [...p.remindedAt],
+        ...(p.defaultAt !== undefined ? { defaultAt: p.defaultAt } : {}),
+        ...(p.declaredDefaults !== undefined ? { declaredDefaults: p.declaredDefaults } : {}),
+        ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+        ...(extra?.parkedResumeHint !== undefined ? { parkedResumeHint: extra.parkedResumeHint } : {}),
+        ...(extra?.settledAt !== undefined ? { settledAt: extra.settledAt } : {}),
+        ...(extra?.settledReason !== undefined ? { settledReason: extra.settledReason } : {}),
+        ...(extra?.updated !== undefined ? { updated: extra.updated } : {}),
+        ...(extra?.reminderCommitted !== undefined ? { reminderCommitted: extra.reminderCommitted } : {}),
+      });
+    } catch {
+      // Never let a state-observer error break lane execution.
+    }
+  }
+
+  private notifySettledWaitState(p: PendingRequest, state: RequestWaitState, settledAt: number, settledReason?: string, parkedResumeHint?: string): void {
+    p.waitState = state;
+    p.nextAction = undefined;
+    p.nextActionAt = undefined;
+    p.nextReminderIndex = undefined;
+    this.notifyWaitState(p, {
+      settledAt,
+      ...(settledReason !== undefined ? { settledReason } : {}),
+      ...(parkedResumeHint !== undefined ? { parkedResumeHint } : {}),
+      updated: true,
+    });
+  }
+
+  /**
+   * Expire an unanswered request and park the turn cleanly without feeding a fake denial to the model (`RQ-7`).
+   * Commits `request.resolved (expired_parked)` and durable `notice (request_expired_parked)` BEFORE any
+   * async harness I/O, then interrupts the turn (with a local close fallback only when `!isDurableBinding()`).
+   */
+  private async expireRequest(id: string): Promise<void> {
+    const p = this.requests.get(id);
+    if (!p || this.closed || p.screen) return;
+    const now = Date.now();
+    const t = p.turnId !== undefined && this.turn?.turnId === p.turnId ? this.turn : undefined;
+    const isRun = this.sessionKey.startsWith('run:');
+    const unparkable = t !== undefined && !this.harnessStops();
+    const reason = unparkable ? 'expired_unparkable' : 'expired_parked';
+    const resumeHint = buildResumeHint(this.sessionKey, p.body.title, unparkable);
+
+    // 1. Commit durable expiry first (before any async harness I/O).
+    this.dropPending(id, p);
+    const k = turnReqKey(p.turnId, id);
+    this.resolvedIds.add(id);
+    this.resolvedByTurn.add(k);
+    this.replayableResolved.delete(k);
+    this.expiredByRequest.set(id, { turnId: p.turnId, resumeHint, expiredAt: now });
+    this.nonExpiredResolvedIds.delete(id);
+
+    this.emit({
+      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+      audience: p.audience,
+      body: { t: 'request.resolved', requestId: id, decision: null, by: 'timeout', reason },
+    });
+
+    const noticeMsg = unparkable
+      ? `Request "${p.body.title}" expired unanswered; this harness could not be cleanly interrupted so the session is being closed. ${resumeHint}`
+      : isRun
+        ? `Request "${p.body.title}" expired unanswered; task run timed out. ${resumeHint}`
+        : `Request "${p.body.title}" expired unanswered; turn parked (not refused). ${resumeHint}`;
+    this.emit({
+      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+      level: 'primary',
+      audience: 'status',
+      body: { t: 'notice', code: 'request_expired_parked', message: noticeMsg },
+    });
+
+    this.notifySettledWaitState(p, 'expired_parked', now, reason, resumeHint);
+
+    if (t) {
+      t.parkReason = { code: 'request_expired_parked', message: resumeHint };
+    }
+
+    this.refreshState();
+
+    // 2. End the turn cleanly without calling `session.respond(id, { kind: 'deny' })`.
+    const s = this.session;
+    const gen = this.generation;
+    if (t && s) {
+      if (!unparkable) {
+        await this.interruptForPark(s, t.turnId, gen);
+      } else if (!this.isDurableBinding()) {
+        await s.close('request_expired_parked').catch(() => undefined);
+      }
+    }
+  }
+
+  private async interruptForPark(s: HarnessSession, turnId: string, gen: number): Promise<void> {
+    try {
+      if (this.turn?.turnId === turnId && this.turn.starting) {
+        this.turn.interruptRequested = true;
+      } else {
+        await s.interrupt(turnId);
+      }
+    } catch (err) {
+      this.emit({
+        turnId,
+        level: 'detail',
+        body: { t: 'notice', code: 'other', message: `park interrupt failed: ${errMsg(err)}` },
+      });
+    }
+    // Durable remote bindings enqueue a durable `interrupt` in the executor outbox and settle
+    // authoritatively on reconnect — never run a local close fallback ahead of the executor journal.
+    if (this.isDurableBinding()) return;
+
+    const graceMs = this.o.parkInterruptGraceMs ?? PARK_INTERRUPT_GRACE_MS;
+    const active = this.turn?.turnId === turnId ? this.turn : undefined;
+    if (active?.parkTimer) clearTimeout(active.parkTimer);
+    const timer = setTimeout(() => {
+      this.parkTimers.delete(timer);
+      void this.serial(async () => {
+        if (this.closed || this.session !== s || this.generation !== gen) return;
+        if (this.turn?.turnId !== turnId && this.dangling?.turnId !== turnId) return;
+        await s.close('request_expired_parked').catch(() => undefined);
+      }).catch(() => undefined);
+    }, Math.max(0, graceMs));
+    timer.unref?.();
+    if (active) active.parkTimer = timer;
+    else this.parkTimers.add(timer);
+  }
+
+  /** Settle an eligible non-high-risk `question` with its validated declared defaults (`RQ-6`, `RQ-7`). */
+  private async assumeDefault(id: string): Promise<void> {
+    const p = this.requests.get(id);
+    if (!p || this.closed) return;
+    const answers = p.declaredDefaults ?? validateDeclaredDefaults(p.body);
+    if (!answers || p.screen || classifyRequestRisk(p.body) === 'high' || !decisionAllowed(p.body, { kind: 'answer', answers })) {
+      p.defaultAt = undefined;
+      p.declaredDefaults = undefined;
+      await this.arm(id, p);
+      return;
+    }
+    const ok = await this.settle(id, { kind: 'answer', answers }, { kind: 'default', where: 'timeout' }, 'default_assumed');
+    if (!ok) return;
+    const summary = formatAssumedDefaults(p.body, answers);
+    this.emit({
+      ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+      level: 'primary',
+      audience: 'status',
+      body: {
+        t: 'notice',
+        code: 'request_default_assumed',
+        message: `Assumed declared default for "${p.body.title}": ${summary}`,
+      },
+    });
+  }
+
   private dropPending(id: string, p: PendingRequest): void {
-    if (p.timer) clearTimeout(p.timer);
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = undefined;
+    }
     p.abort?.abort();
     this.requests.delete(id);
   }
@@ -3149,6 +4049,21 @@ export class Lane {
   private async settle(id: string, decision: Decision, by: ResolvedBy, reason?: string): Promise<boolean> {
     const p = this.requests.get(id);
     if (!p) return false;
+    // RQ-6 fail-closed defense-in-depth: neither a timeout nor a declared default may ever allow or
+    // answer a high-risk request.
+    const automatedNonHuman = by === 'timeout' || (typeof by === 'object' && by.kind === 'default');
+    if (automatedNonHuman && decision.kind !== 'deny' && classifyRequestRisk(p.body) === 'high') {
+      this.emit({
+        ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
+        level: 'detail',
+        body: {
+          t: 'notice',
+          code: 'other',
+          message: `high_risk_human_only: rejected non-deny automated decision (${decision.kind}) for high-risk request ${id}`,
+        },
+      });
+      return false;
+    }
     // The native answer still goes to the harness, but a secret field never enters
     // the durable session event log or another channel's event stream.
     const secret = p.body.questions?.some((q) => q.secret) ? true : undefined;
@@ -3159,6 +4074,7 @@ export class Lane {
     // A pane's card gets keys only from a person (or the host on a named one's behalf): a cancelled or timed-out one presses nothing.
     const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
     const s = this.session;
+    const settledAt = Date.now();
     const body: BodyOf<'request.resolved'> = { t: 'request.resolved', requestId: id, decision: recorded, by, ...(reason !== undefined ? { reason } : {}) };
     if (pressed && s?.prepareRespond) {
       // Durable respond (host-executor §9.3, HX-11): `request.resolved` and the outbox row commit in one log transaction.
@@ -3175,6 +4091,15 @@ export class Lane {
     this.resolvedIds.add(id);
     this.resolvedByTurn.add(k);
     this.replayableResolved.delete(k);
+    this.expiredByRequest.delete(id);
+    this.nonExpiredResolvedIds.add(id);
+    const settledState: RequestWaitState =
+      typeof by === 'object' && by.kind === 'default'
+        ? 'default_assumed'
+        : by === 'runtime_cancelled'
+          ? 'withdrawn'
+          : 'answered';
+    this.notifySettledWaitState(p, settledState, settledAt, reason);
     try {
       if (pressed) await s?.respond(id, toHarness);
     } catch (err) {
@@ -3182,6 +4107,7 @@ export class Lane {
         this.replayableResolved.set(k, {
           turnId: p.turnId,
           decision: recorded,
+          ...(reason !== undefined ? { reason } : {}),
           ...(allowSessionAs ? { allowSessionAs } : {}),
           ...(secret ? { secret } : {}),
           fingerprint: fingerprintOf(p.body, p.itemId),
@@ -3196,7 +4122,17 @@ export class Lane {
 
   private async resolveCommand(requestId: string, decision: Decision, origin: Origin, onBehalfOf?: string): Promise<CommandResult> {
     const p = this.requests.get(requestId);
-    if (!p) return { ok: false, reason: this.resolvedIds.has(requestId) ? 'already_resolved' : 'unknown_request' };
+    if (!p) {
+      const expired =
+        this.expiredByRequest.get(requestId) ??
+        (!this.nonExpiredResolvedIds.has(requestId)
+          ? this.o.lookupExpiredRequest?.({ sessionKey: this.sessionKey, requestId })
+          : undefined);
+      if (expired) {
+        return { ok: false, reason: 'request_expired', message: expired.resumeHint };
+      }
+      return { ok: false, reason: this.resolvedIds.has(requestId) ? 'already_resolved' : 'unknown_request' };
+    }
     // Local adopting harness hydrated request not yet confirmed by harness re-offer: refuse
     // retryably instead of settling a potentially dead request or losing a secret answer (RS-7, RQ-1).
     if (p.confirmed === false && !this.isDurableBinding()) {
@@ -3240,6 +4176,26 @@ function sanitizeWhere(raw: unknown): string | undefined {
 function decisionAllowed(b: BodyOf<'request.opened'>, d: Decision): boolean {
   if (d.kind === 'allow_session' && !b.allowAlways) return false;
   return b.allowedDecisions.length === 0 || b.allowedDecisions.includes(d.kind);
+}
+
+/** Max safe 32-bit signed integer delay for `setTimeout` (~24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+function formatAssumedDefaults(req: BodyOf<'request.opened'>, answers: Record<string, string | string[]>): string {
+  const qs = req.questions ?? [];
+  if (!qs.length) {
+    return Object.entries(answers)
+      .map(([k, v]) => `${k} = ${Array.isArray(v) ? v.join(', ') : v}`)
+      .join('; ');
+  }
+  return qs
+    .map((q) => {
+      const v = answers[q.id];
+      const formatted = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+      const label = q.header || q.text || q.id;
+      return `${label}: ${formatted}`;
+    })
+    .join('; ');
 }
 
 /** HC-7: an item's `tool` stays only where it is asked for (`LaneOptions.itemTool`). */

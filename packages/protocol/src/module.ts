@@ -1062,7 +1062,7 @@ export interface KernelContext {
    * `ownerBy` see all sessions; peers see only sessions they hold.
    */
   readonly requests?: {
-    list(origin: Origin, opts?: { sessionKey?: string }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    list(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
   };
   /**

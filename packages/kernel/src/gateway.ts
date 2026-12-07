@@ -25,6 +25,7 @@ import {
   WaitAddRequest,
   watchSourceKind,
   check,
+  classifyRequestRisk,
   errors,
   type CallerWhoamiAnswer,
   filterLaunchFlags,
@@ -66,6 +67,7 @@ import {
   type ExecObservedChild,
   type NoticesReadResult,
   type OpenRequest,
+  type ParkedRequest,
   type RequestChangeEvent,
   type RequestsListAnswer,
   type WaitNotice,
@@ -210,6 +212,7 @@ import {
 } from '@agents-io/protocol';
 import {
   Compositor,
+  DEFAULT_REQUEST_WAIT_POLICY,
   FsBlobStore,
   HostQueue,
   Hub,
@@ -219,7 +222,13 @@ import {
   LiveTransportError,
   type LiveSpeakerOrigin,
   Outbox,
+  buildResumeHint,
+  requestTurnKey,
   sanitizeOutboxPreview,
+  validateDeclaredDefaults,
+  type RequestMilestoneEvent,
+  type RequestWaitPolicy,
+  type RequestWaitStateUpdate,
   Router,
   SqliteSessionLog,
   MIN_READER_VERSION,
@@ -309,6 +318,7 @@ import { DaemonRecords, type CauseRecord, type OutboundRecord } from './records.
 import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.js';
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
+import { RequestWaitStore } from './request-wait.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
@@ -899,7 +909,18 @@ export class Gateway {
   readonly runs: Runs;
   /** Waits (docs/design/waited-on): who is told how a session goes; a person's feed. */
   readonly waits: KernelWaits;
+  /** Durable request waiting lifecycle state (`RQ-7`, feature `requests.waiting`). */
+  readonly requestWait: RequestWaitStore;
   private readonly feedDeliverer: FeedDeliverer;
+  /** Original `request.opened` seq per `(sessionKey, turnId, requestId)` so wait-state update events preserve `seq`. */
+  private readonly openRequestSeq = new Map<string, number>();
+  /** Subscribers for `KernelContext.requests.onChange` receiving `{ type: 'opened', updated: true, ... }` updates. */
+  private readonly requestUpdateSubs = new Set<{
+    origin: Origin;
+    full: boolean;
+    principal: string | undefined;
+    fn: (ev: RequestChangeEvent) => void;
+  }>();
   /** Wake, listen, timers, tell/ask, and echo-proved pane consent (docs/design/agent-reach §13–§14). */
   readonly listen: KernelListen;
   /** Host-minted, machine-bound session bearer tokens (`HX-3`, `HX-12`). */
@@ -1077,6 +1098,8 @@ export class Gateway {
     });
     this.refs = new RefHandles(this.records.db);
     this.dispatches = new DispatchStore(this.records.db);
+    this.requestWait = new RequestWaitStore({ db: this.records.db });
+    this.requestWait.prune(Date.now() - 30 * 86_400_000);
     this.hub.onAppend((e) => {
       // Feature `session.archive`: an input it admitted puts an archived session back (the fold below does, by the same rule); its `session.archived` follows this append.
       const b = e.body;
@@ -1505,12 +1528,23 @@ export class Gateway {
       waits: this.waits,
       turnNoticeAfterMs: () => this.turnNoticeThresholdMs(),
       log: (level, msg, data) => this.log(level, msg, data),
+      requestWait: this.requestWait,
+      hasReminders: (sessionKey, req, ctx) => this.hasConfiguredReminders(sessionKey, req, ctx),
+      onReminderCommitted: (ev) => this.emitRequestWaitUpdated(ev.sessionKey, ev.requestId, ev.openedAt, ev.turnId),
     });
     this.hub.onEvent((e) => {
       if (e.visibility === 'internal' || !this.isOurSession(e.sessionKey)) return;
       if (e.body.t === 'request.opened') {
-        this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) });
+        const seqKey = `${e.sessionKey}\0${e.turnId ?? ''}\0${e.body.requestId}`;
+        if (!this.openRequestSeq.has(seqKey)) this.openRequestSeq.set(seqKey, e.seq);
+        const snapMeta = this.hub.snapshot(e.sessionKey).pendingMeta?.[e.body.requestId];
+        this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, {
+          openedAt: snapMeta?.openedAt ?? e.ts,
+          ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+        });
       } else if (e.body.t === 'request.resolved') {
+        this.openRequestSeq.delete(`${e.sessionKey}\0${e.turnId ?? ''}\0${e.body.requestId}`);
+        this.reconcileResolvedWaitState(e.sessionKey, e.body, e.ts, e.turnId);
         this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason, e.turnId);
       }
     });
@@ -1664,6 +1698,7 @@ export class Gateway {
       router: this.router,
       lanes: (key, agent, launch) => this.laneAfterClose(key, agent, launch),
       hub: this.hub,
+      lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
       watches: this.watches,
       onWatchError: (err) => this.log('warn', `watch fan-out failed: ${(err as Error).message}`),
       // `on: "host"` inputs wait in the durable queue until the host acks them.
@@ -3350,6 +3385,7 @@ export class Gateway {
       onLiveEnded: (liveId, reason) => this.liveEnded(sessionKey, liveId, reason),
       liveSpeaker: (a) => this.liveSpeaker(sessionKey, a.liveId, a.atMs),
       ...this.causeHooks(sessionKey),
+      ...this.requestWaitHooks(sessionKey),
       onHarnessEvent: (e) => {
         // A topic remembers its harness session id (switching back resumes it; the lane resumes from the log).
         if (e.body.t === 'session.bound') this.topics.setNativeId(sessionKey, e.body.nativeId);
@@ -3889,6 +3925,7 @@ export class Gateway {
       },
       ...(this.mcp && r.agent.tools ? { mcp: (a: { sessionKey: string; generation: number; harnessId: string }) => this.mcp!.mcpFor(a, r.agent.toolNames) } : {}),
       ...this.causeHooks(r.sessionKey),
+      ...this.requestWaitHooks(r.sessionKey),
       onHarnessEvent: (e) => this.o.onHarnessEvent?.(r.sessionKey, e),
       onItemDiff: (key, diff: CapturedItemDiff) => this.index.putItemDiff(key, diff),
       onCaps: (caps, harnessId, assumed, version) => this.keepCaps(r.sessionKey, caps, harnessId, assumed, version),
@@ -5704,7 +5741,15 @@ ${a.summary}` }],
           if (r.accepted) return {
             accepted: true,
             ...(r.inputId !== undefined ? { inputId: r.inputId } : {}),
-            ...(r.action === 'resolve' && r.result ? { actionResult: { ok: r.result.ok, ...(!r.result.ok && r.result.reason ? { reason: r.result.reason } : {}) } } : {}),
+            ...(r.action === 'resolve' && r.result
+              ? {
+                  actionResult: {
+                    ok: r.result.ok,
+                    ...(!r.result.ok && r.result.reason ? { reason: r.result.reason } : {}),
+                    ...(!r.result.ok && r.result.message ? { message: r.result.message } : {}),
+                  },
+                }
+              : {}),
           };
           // Starting or stopping is "not now" (retryable per IN-7); an invalid envelope is never taken.
           const retryableRefusal = r.error === GATEWAY_STOPPING || r.error === GATEWAY_STARTING;
@@ -6560,7 +6605,11 @@ ${a.summary}` }],
         const ref = parseQuestionActionId(code);
         if (!ref) return { ok: false, reason: 'invalid_question_code' };
         const req = this.hub.snapshot(ref.sessionKey).pendingRequests.find((r) => r.requestId === ref.requestId && r.kind === 'question');
-        if (!req) return { ok: false, reason: 'already_resolved_or_unknown_request' };
+        if (!req) {
+          const expired = this.requestWait.lookupExpired({ sessionKey: ref.sessionKey, requestId: ref.requestId });
+          if (expired) return { ok: false, reason: 'request_expired', message: expired.resumeHint };
+          return { ok: false, reason: 'already_resolved_or_unknown_request' };
+        }
         const decision = questionTextAnswer(req, text);
         if (typeof decision === 'string') return { ok: false, reason: `bad_answer: ${decision}` };
         const lane = await this.laneAfterClose(ref.sessionKey);
@@ -8401,9 +8450,10 @@ ${a.summary}` }],
    * Feature `requests.list` (docs/HOSTS.md §4.38): list open pending requests across sessions
    * (or one session) from in-memory session snapshots (zero log reads). Readers gated like `full`
    * tier: owner, host, console see all sessions; holder plugins see only sessions they hold;
-   * backend keys receive `forbidden`.
+   * backend keys receive `forbidden`. When `includeParked` is true, also returns recently expired
+   * requests whose turns were parked (`RQ-7`, feature `requests.waiting`).
    */
-  requestsList(origin: Origin, opts?: { sessionKey?: string }): Outcome {
+  requestsList(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Outcome {
     if (this.stopped) return fail('stopped', 'daemon is stopping');
     if (origin.principal?.id.startsWith('backend:') || (origin as { kind?: string }).kind === 'backend') {
       return refusal('forbidden', 'backend keys cannot call requests.list', { reason: 'backend_key' });
@@ -8436,7 +8486,22 @@ ${a.summary}` }],
       }
     }
     requests.sort((a, b) => a.openedAt - b.openedAt || (a.sessionKey < b.sessionKey ? -1 : a.sessionKey > b.sessionKey ? 1 : a.requestId < b.requestId ? -1 : 1));
-    const value: RequestsListAnswer = { requests };
+    let parked: ParkedRequest[] | undefined;
+    if (opts?.includeParked) {
+      parked = this.requestWait
+        .listParked(opts.sessionKey)
+        .filter((p) => this.isOurSession(p.sessionKey) && (full || (principal !== undefined && this.sessionHolder(p.sessionKey, owners) === principal)))
+        .map((p) => {
+          const agent = this.agentOfSession(p.sessionKey);
+          const machine = this.placement(p.sessionKey)?.machine;
+          return {
+            ...p,
+            ...(agent !== undefined ? { agent } : {}),
+            ...(machine !== undefined ? { machine } : {}),
+          };
+        });
+    }
+    const value: RequestsListAnswer = { requests, ...(parked !== undefined ? { parked } : {}) };
     return { ok: true, value };
   }
 
@@ -8473,6 +8538,15 @@ ${a.summary}` }],
     const harnessInstance = placement?.harness?.instance ?? row?.start?.instance ?? row?.origin?.instance;
     const harnessModel = placement?.model ?? row?.start?.model ?? row?.origin?.model;
     const openedAt = meta?.openedAt ?? row?.createdAt ?? 0;
+    const turnKey = requestTurnKey(meta?.turnId, openedAt);
+    const waitRec = this.requestWait.get(sessionKey, turnKey, req.requestId) ?? this.requestWait.getActive(sessionKey, req.requestId);
+    const riskLevel = waitRec?.riskLevel ?? classifyRequestRisk(req);
+    const isWaitingResolver = req.resolver?.kind === 'human' || req.resolver?.kind === 'host';
+    const waitState = waitRec?.state ?? (isWaitingResolver ? 'open' : undefined);
+    const reminderStage = waitRec?.reminderStage ?? (isWaitingResolver ? 0 : undefined);
+    const waitingSince = waitRec?.waitingSince ?? (isWaitingResolver ? openedAt : undefined);
+    const defaultAt = waitRec?.defaultAt;
+    const declaredDefaults = defaultAt !== undefined ? validateDeclaredDefaults(req) : undefined;
     return {
       sessionKey,
       requestId: req.requestId,
@@ -8502,6 +8576,16 @@ ${a.summary}` }],
         : {}),
       ...(placement?.machine !== undefined ? { machine: placement.machine } : {}),
       ...(placement?.cwd !== undefined ? { cwd: placement.cwd } : {}),
+      riskLevel,
+      ...(waitState !== undefined ? { waitState } : {}),
+      ...(reminderStage !== undefined ? { reminderStage } : {}),
+      ...(waitRec?.nextAction !== undefined ? { nextAction: waitRec.nextAction } : {}),
+      ...(waitRec?.nextActionAt !== undefined ? { nextActionAt: waitRec.nextActionAt } : {}),
+      ...(waitRec?.nextReminderIndex !== undefined ? { nextReminderIndex: waitRec.nextReminderIndex } : {}),
+      ...(waitingSince !== undefined ? { waitingSince } : {}),
+      ...(defaultAt !== undefined ? { defaultAt } : {}),
+      ...(declaredDefaults !== undefined ? { declaredDefaults } : {}),
+      ...(waitRec?.passUp !== undefined ? { passUp: waitRec.passUp } : {}),
     };
   }
 
@@ -8513,14 +8597,18 @@ ${a.summary}` }],
     const owners = this.ownerPrincipals();
     const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
-    return this.hub.onEvent((e) => {
+    const updateSub = { origin, full, principal, fn };
+    this.requestUpdateSubs.add(updateSub);
+    const unsubHub = this.hub.onEvent((e) => {
       const b = e.body;
       if (b.t !== 'request.opened' && b.t !== 'request.resolved') return;
       if (e.visibility === 'internal') return;
       if (!this.isOurSession(e.sessionKey)) return;
       if (!full && (principal === undefined || this.sessionHolder(e.sessionKey, owners) !== principal)) return;
       if (b.t === 'request.opened') {
-        const request = this.buildOpenRequest(e.sessionKey, b, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) }, origin, owners);
+        const snapMeta = this.hub.snapshot(e.sessionKey).pendingMeta?.[b.requestId];
+        const openedAt = snapMeta?.openedAt ?? e.ts;
+        const request = this.buildOpenRequest(e.sessionKey, b, { openedAt, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) }, origin, owners);
         fn({ type: 'opened', sessionKey: e.sessionKey, seq: e.seq, ts: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}), request });
       } else {
         fn({
@@ -8536,6 +8624,203 @@ ${a.summary}` }],
         });
       }
     });
+    return () => {
+      this.requestUpdateSubs.delete(updateSub);
+      unsubHub();
+    };
+  }
+
+  /** Lane hooks for request waiting policy, milestone reminders, and expiry/parking (`RQ-7`). */
+  private requestWaitHooks(sessionKey: string): Pick<
+    LaneOptions,
+    'requestWaitPolicy' | 'initialWaitState' | 'onRequestWaitState' | 'onRequestMilestone' | 'lookupExpiredRequest'
+  > {
+    return {
+      requestWaitPolicy: (req, ctx) => this.resolveRequestWaitPolicy(sessionKey, req, ctx),
+      initialWaitState: (args) => this.requestWait.initialWaitState(args),
+      onRequestWaitState: (update) => this.handleRequestWaitState(update),
+      onRequestMilestone: (event) => this.handleRequestMilestone(event),
+      lookupExpiredRequest: (q) => this.requestWait.lookupExpired(q),
+    };
+  }
+
+  /**
+   * Resolve waiting policy in precedence order:
+   * binding (`bindings[].requests`) -> agent (`agents.<name>.requests`) -> deployment (`policy.requests`) -> defaults.
+   */
+  private resolveRequestWaitPolicy(sessionKey: string, _req?: BodyOf<'request.opened'>, ctx?: TurnContext): RequestWaitPolicy {
+    const policyReq = this.o.config.policy.requests;
+    const agentName = this.agentOfSession(sessionKey);
+    const agentReq = agentName !== undefined ? this.o.config.agents[agentName]?.requests : undefined;
+    let bindingReq: RequestWaitPolicy | undefined;
+    const firstInputId = ctx?.inputs[0]?.inputId;
+    if (firstInputId) {
+      const ex = this.router.explain(firstInputId);
+      const matched = ex?.matched.find((m) => m.sessionKey === sessionKey) ?? ex?.matched[0];
+      if (matched) {
+        if (matched.source === 'host') {
+          bindingReq = this.router.hostTable()?.table.bindings.find((b) => b.id === matched.bindingId)?.requests;
+        } else if (matched.source === 'config') {
+          bindingReq = this.o.config.table?.bindings.find((b) => b.id === matched.bindingId)?.requests;
+        }
+      }
+    }
+    const merged: RequestWaitPolicy = {};
+    for (const layer of [policyReq, agentReq, bindingReq]) {
+      if (!layer) continue;
+      if (layer.remindAfterMs !== undefined) merged.remindAfterMs = layer.remindAfterMs;
+      if (layer.expireAfterMs !== undefined) merged.expireAfterMs = layer.expireAfterMs;
+      if (layer.questionDefaultAfterMs !== undefined) merged.questionDefaultAfterMs = layer.questionDefaultAfterMs;
+    }
+    return merged;
+  }
+
+  private hasConfiguredReminders(sessionKey: string, req?: BodyOf<'request.opened'>, ctx?: TurnContext): boolean {
+    if (!sessionKey) {
+      const policyReq = this.o.config.policy.requests;
+      const remind = policyReq?.remindAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.remindAfterMs;
+      const expireAfterMs = policyReq?.expireAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs;
+      return remind.some((ms) => Number.isFinite(ms) && ms > 0 && ms < expireAfterMs);
+    }
+    const p = this.resolveRequestWaitPolicy(sessionKey, req, ctx);
+    const remind = p.remindAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.remindAfterMs;
+    let effectiveExpireMs = p.expireAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs;
+    if (req?.expiresAt !== undefined && Number.isFinite(req.expiresAt)) {
+      effectiveExpireMs = Math.min(effectiveExpireMs, Math.max(0, req.expiresAt - Date.now()));
+    }
+    return remind.some((ms) => Number.isFinite(ms) && ms > 0 && ms < effectiveExpireMs);
+  }
+
+  private handleRequestMilestone(event: RequestMilestoneEvent): boolean {
+    if (this.stopped) return false;
+    if (event.type === 'remind') {
+      return this.feedDeliverer.deliverReminder(event);
+    }
+    return true;
+  }
+
+  /**
+   * Ensure `request_wait_state` transitions out of active states whenever `request.resolved`
+   * lands in the durable log — including non-adopting restart withdrawals (`withdrawLeftoverRequestsFromLog`),
+   * unhydrated `withdrawPending`, and harness-emitted resolutions — before `FeedDeliverer` closes receipts.
+   */
+  private reconcileResolvedWaitState(sessionKey: string, body: BodyOf<'request.resolved'>, ts: number, turnId?: string): void {
+    const rec =
+      turnId !== undefined
+        ? this.requestWait.get(sessionKey, turnId, body.requestId)
+        : this.requestWait.getActive(sessionKey, body.requestId);
+    if (!rec || (rec.state !== 'open' && rec.state !== 'pending_agent' && rec.state !== 'reminded')) return;
+    if (body.reason === 'expired_parked' || body.reason === 'expired_unparkable') {
+      this.requestWait.markExpiredParked({
+        sessionKey,
+        turnKey: rec.turnKey,
+        requestId: body.requestId,
+        resumeHint: buildResumeHint(sessionKey, rec.title, body.reason === 'expired_unparkable'),
+        settledAt: ts,
+        settledReason: body.reason,
+      });
+      return;
+    }
+    const settledState: 'answered' | 'default_assumed' | 'withdrawn' =
+      typeof body.by === 'object' && body.by.kind === 'default'
+        ? 'default_assumed'
+        : body.by === 'runtime_cancelled'
+          ? 'withdrawn'
+          : 'answered';
+    this.requestWait.markSettled({
+      sessionKey,
+      turnKey: rec.turnKey,
+      requestId: body.requestId,
+      state: settledState,
+      settledAt: ts,
+      ...(body.reason !== undefined ? { settledReason: body.reason } : {}),
+    });
+  }
+
+  private emitRequestWaitUpdated(sessionKey: string, requestId: string, openedAt: number, turnId?: string): void {
+    if (this.stopped || this.requestUpdateSubs.size === 0 || !this.isOurSession(sessionKey)) return;
+    const snap = this.hub.snapshot(sessionKey);
+    const req = snap.pendingRequests.find((r) => r.requestId === requestId);
+    if (!req) return;
+    const seqKey = `${sessionKey}\0${turnId ?? ''}\0${requestId}`;
+    const seq = this.openRequestSeq.get(seqKey) ?? this.hub.log.head(sessionKey);
+    const ts = Date.now();
+    const owners = this.ownerPrincipals();
+    for (const sub of [...this.requestUpdateSubs]) {
+      if (!sub.full && (sub.principal === undefined || this.sessionHolder(sessionKey, owners) !== sub.principal)) continue;
+      try {
+        const request = this.buildOpenRequest(
+          sessionKey,
+          req,
+          { openedAt, ...(turnId !== undefined ? { turnId } : {}) },
+          sub.origin,
+          owners,
+        );
+        sub.fn({
+          type: 'opened',
+          updated: true,
+          sessionKey,
+          seq,
+          ts,
+          ...(turnId !== undefined ? { turnId } : {}),
+          request,
+        });
+      } catch {
+        // subscriber failure must not break state progression
+      }
+    }
+  }
+
+  private handleRequestWaitState(update: RequestWaitStateUpdate): void {
+    // Reminder stage advances are committed atomically by `FeedDeliverer.deliverReminder`
+    // (which also triggers `emitRequestWaitUpdated` via `onReminderCommitted`).
+    if (update.reminderCommitted) return;
+    this.requestWait.applyUpdate(update);
+    if (this.stopped) return;
+    if (update.state === 'expired_parked') {
+      const agentLabel = this.agentOfSession(update.sessionKey) ?? update.sessionKey;
+      const resumeHint =
+        update.parkedResumeHint ??
+        buildResumeHint(update.sessionKey, update.title, update.settledReason === 'expired_unparkable');
+      this.waits.addOwnerNotice(
+        `request_parked:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
+        {
+          code: 'request.expired_parked',
+          text: `[${agentLabel}] ${resumeHint}`,
+          target: update.sessionKey,
+          requestKind: update.kind,
+        },
+        update.sessionKey,
+      );
+      return;
+    }
+    if (update.state === 'default_assumed') {
+      const agentLabel = this.agentOfSession(update.sessionKey) ?? update.sessionKey;
+      const vals = update.declaredDefaults
+        ? Object.values(update.declaredDefaults)
+            .map((v) => (Array.isArray(v) ? v.join(', ') : v))
+            .filter((s) => s.length > 0)
+            .join('; ')
+        : '';
+      const safeVals = vals ? redactLine(vals).trim().slice(0, 200) : '';
+      const text = safeVals
+        ? `[${agentLabel}] Assumed declared default for "${update.title}": ${safeVals}. Send a message to correct if needed.`
+        : `[${agentLabel}] Assumed declared default for "${update.title}". Send a message to correct if needed.`;
+      this.waits.addOwnerNotice(
+        `default_assumed:${update.sessionKey}:${update.turnKey}:${update.requestId}`,
+        {
+          code: 'request.default_assumed',
+          text,
+          target: update.sessionKey,
+          requestKind: 'question',
+        },
+        update.sessionKey,
+      );
+      return;
+    }
+    if (update.updated && (update.state === 'open' || update.state === 'reminded' || update.state === 'pending_agent')) {
+      this.emitRequestWaitUpdated(update.sessionKey, update.requestId, update.openedAt, update.turnId);
+    }
   }
 
   /** Subscribe to committed `Attention` updates visible to `origin` (`KernelContext.attention.onChange`, LN-11). */
@@ -10341,6 +10626,10 @@ ${a.summary}` }],
     let lane: Lane;
     try {
       const live = this.lanes.get(cmd.sessionKey);
+      if (!live && cmd.type === 'resolve') {
+        const expired = this.requestWait.lookupExpired({ sessionKey: cmd.sessionKey, requestId: cmd.requestId });
+        if (expired) return fail('request_expired', expired.resumeHint);
+      }
       if (!live && cmd.sessionKey.startsWith('run:')) return fail('no_run', `${cmd.sessionKey} is not running (task run sessions only take commands while their run runs)`);
       lane = live ?? (await this.laneAfterClose(cmd.sessionKey));
     } catch (e) {
@@ -10376,7 +10665,7 @@ ${a.summary}` }],
           // Field by field: a client never sets origin, cause, source or channelRef; `loopGuard` is the lane's label.
           channelContext: { channel: 'local', ...withoutKey(withoutKey(cmd.input.channelContext, 'loopGuard'), 'nativeCommand') },
         };
-        const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: { inputId: input.inputId, disposition: r.disposition } } : fail(r.reason));
+        const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: { inputId: input.inputId, disposition: r.disposition } } : fail(r.reason, r.message));
         // PR-3: the answer is kept with the admission (or rejection) that decides it.
         const hooks = op && { decided: (r: CommandResult, e: SessionEvent) => op.settle(answer(r), e.seq) };
         const r =
@@ -10393,7 +10682,7 @@ ${a.summary}` }],
       // falls through
       case 'interrupt':
       case 'control': {
-        const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: {} } : fail(r.reason));
+        const answer = (r: CommandResult): Outcome => (r.ok ? { ok: true, value: {} } : fail(r.reason, r.message));
         const r = await lane.command({ ...cmd, origin }, cmd.type === 'interrupt' && op ? interruptHooks(op, answer) : undefined);
         return answer(r);
       }

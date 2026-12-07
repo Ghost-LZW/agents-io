@@ -21,21 +21,21 @@ function sha256File(path: string): string {
 }
 
 describe('SQLite schema compatibility gate, monotonic metadata, and online backup', () => {
-  it('fresh DB initializes aio_schema_meta (1, 1), user_version = 1, and busy_timeout = 5000 #TS-7', () => {
-    expect(SCHEMA_VERSION).toBe(1);
+  it('fresh DB initializes aio_schema_meta (2, 1), user_version = 2, and busy_timeout = 5000 #TS-7', () => {
+    expect(SCHEMA_VERSION).toBe(2);
     expect(MIN_READER_VERSION).toBe(1);
 
     const dbPath = join(root, 'fresh.sqlite');
-    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v1' });
+    const log = new SqliteSessionLog({ path: dbPath, writtenBy: 'test-v2' });
     try {
       const meta = log.getSchemaMeta();
-      expect(meta.schemaVersion).toBe(1);
+      expect(meta.schemaVersion).toBe(2);
       expect(meta.minReaderVersion).toBe(1);
-      expect(meta.writtenBy).toBe('test-v1');
+      expect(meta.writtenBy).toBe('test-v2');
       expect(meta.updatedAt).toBeGreaterThan(0);
 
       const uv = log.db.prepare('PRAGMA user_version').get() as { user_version: number };
-      expect(uv.user_version).toBe(1);
+      expect(uv.user_version).toBe(2);
 
       const bt = log.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
       expect(bt.timeout ?? bt.busy_timeout).toBe(5000);
@@ -73,6 +73,69 @@ describe('SQLite schema compatibility gate, monotonic metadata, and online backu
       expect((back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2);
     } finally {
       back.close();
+    }
+  });
+
+  it('rollback compatibility: DB migrated to v2 with request_wait_state rows opens cleanly in a v1 reader #TS-7', () => {
+    const dbPath = join(root, 'v2-rollback-wait-state.sqlite');
+
+    // Start on v1 binary and write initial session events.
+    const v1 = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    v1.append('s1', draft({ t: 'headline', text: 'before-upgrade' }));
+    v1.close();
+
+    // Upgrade to default v2 binary (SCHEMA_VERSION = 2, MIN_READER_VERSION = 1) and add v2 additive table + row.
+    const v2 = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:2.0.0' });
+    expect(v2.getSchemaMeta()).toMatchObject({ schemaVersion: 2, minReaderVersion: 1, writtenBy: 'slot-b:2.0.0' });
+    v2.db.exec(`
+      CREATE TABLE IF NOT EXISTS request_wait_state (
+        session_key TEXT NOT NULL,
+        turn_key TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        waiting_since INTEGER NOT NULL,
+        risk_level TEXT NOT NULL,
+        reminder_stage INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_key, turn_key, request_id)
+      ) WITHOUT ROWID;
+    `);
+    v2.db
+      .prepare(
+        `INSERT INTO request_wait_state
+          (session_key, turn_key, request_id, state, opened_at, waiting_since, risk_level, reminder_stage, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('s1', 't1', 'r1', 'reminded', 1000, 1000, 'high', 1, 2000);
+    v2.append('s1', draft({ t: 'headline', text: 'during-v2' }));
+    v2.close();
+
+    // Roll back to v1 reader (schemaVersion = 1, minReaderVersion = 1): must open cleanly and keep reading/writing.
+    const v1Back = new SqliteSessionLog({ path: dbPath, schemaVersion: 1, minReaderVersion: 1, writtenBy: 'slot-a:1.0.0' });
+    try {
+      expect(v1Back.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual(['before-upgrade', 'during-v2']);
+      v1Back.append('s1', draft({ t: 'headline', text: 'after-rollback' }));
+      expect(v1Back.getSchemaMeta()).toMatchObject({ schemaVersion: 2, minReaderVersion: 1 });
+      expect((v1Back.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2);
+    } finally {
+      v1Back.close();
+    }
+
+    // Re-open on v2: both post-rollback events and additive v2 table rows remain intact.
+    const v2Again = new SqliteSessionLog({ path: dbPath, writtenBy: 'slot-b:2.0.1' });
+    try {
+      expect(v2Again.read('s1', 0).map((e) => (e.body as { text: string }).text)).toEqual([
+        'before-upgrade',
+        'during-v2',
+        'after-rollback',
+      ]);
+      const row = v2Again.db
+        .prepare('SELECT state, risk_level, reminder_stage FROM request_wait_state WHERE session_key = ? AND turn_key = ? AND request_id = ?')
+        .get('s1', 't1', 'r1') as { state: string; risk_level: string; reminder_stage: number } | undefined;
+      expect(row).toEqual({ state: 'reminded', risk_level: 'high', reminder_stage: 1 });
+    } finally {
+      v2Again.close();
     }
   });
 

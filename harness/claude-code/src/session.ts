@@ -491,13 +491,26 @@ export class ClaudeCodeSession implements HarnessSession {
     const inputPreview = approvalPreview(toolName, input, this.init.args.cwd);
     const parentItemId = this.items.get(opts.toolUseID)?.parentItemId;
     const questions = isQuestion && Array.isArray(input.questions)
-      ? (input.questions as Array<Record<string, unknown>>).map((q, index) => ({
-          id: String(index),
-          text: String(q.question ?? ''),
-          ...(typeof q.header === 'string' ? { header: q.header } : {}),
-          ...(Array.isArray(q.options) ? { options: q.options.map((o) => ({ label: String((o as Record<string, unknown>).label ?? ''), ...((o as Record<string, unknown>).description ? { description: String((o as Record<string, unknown>).description) } : {}) })) } : {}),
-          ...(q.multiSelect === true ? { multiSelect: true } : {}),
-        }))
+      ? (input.questions as Array<Record<string, unknown>>).map((q, index) => {
+          const options = Array.isArray(q.options)
+            ? q.options.map((o) => ({
+                label: String((o as Record<string, unknown>).label ?? ''),
+                ...((o as Record<string, unknown>).description ? { description: String((o as Record<string, unknown>).description) } : {}),
+              }))
+            : undefined;
+          const multiSelect = q.multiSelect === true;
+          const secret = q.secret === true;
+          const defaultAnswer = !secret ? extractQuestionDefault(q.default, multiSelect, options) : undefined;
+          return {
+            id: String(index),
+            text: String(q.question ?? ''),
+            ...(typeof q.header === 'string' ? { header: q.header } : {}),
+            ...(options ? { options } : {}),
+            ...(multiSelect ? { multiSelect: true } : {}),
+            ...(secret ? { secret: true } : {}),
+            ...(defaultAnswer !== undefined ? { defaultAnswer } : {}),
+          };
+        })
       : undefined;
     this.emit(
       {
@@ -2062,7 +2075,15 @@ export class ClaudeCodeSession implements HarnessSession {
   private cancelRequest(req: OpenRequest, by: 'runtime_cancelled' | 'timeout'): void {
     if (!this.requests.delete(req.requestId)) return;
     this.adoptedOpenRequestIds.delete(req.requestId);
-    req.resolve({ behavior: 'deny', message: 'Permission request was cancelled.' });
+    if (this.turn?.interrupting || by === 'timeout') {
+      req.resolve({
+        behavior: 'deny',
+        message: 'Turn parked while waiting for response (not refused).',
+        interrupt: true,
+      });
+    } else {
+      req.resolve({ behavior: 'deny', message: 'Permission request was cancelled.' });
+    }
     this.emit(
       { t: 'request.resolved', requestId: req.requestId, decision: null, by },
       req.turnId && this.turn?.turnId === req.turnId ? { turnId: req.turnId } : { turnId: undefined },
@@ -2278,4 +2299,27 @@ function buildClaudeContext(
     }
   }
   return { used, ...(limit !== undefined ? { limit, limitSource } : {}), updatedAt: Date.now() };
+}
+
+/** Extract an explicit non-empty `default` value from an `AskUserQuestion` item, validating against `options[].label` when present. */
+function extractQuestionDefault(
+  raw: unknown,
+  multiSelect: boolean,
+  options?: ReadonlyArray<{ label: string }>,
+): string | string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const labels = options && options.length > 0 ? new Set(options.map((o) => o.label)) : undefined;
+  if (multiSelect) {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const out: string[] = [];
+    for (const v of raw) {
+      if (typeof v !== 'string' || v.trim().length === 0) return undefined;
+      if (labels && !labels.has(v)) return undefined;
+      out.push(v);
+    }
+    return out;
+  }
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined;
+  if (labels && !labels.has(raw)) return undefined;
+  return raw;
 }

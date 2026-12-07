@@ -28,7 +28,7 @@ import {
   LaunchMaterialSection,
   launchMaterialSection,
 } from '@agents-io/protocol';
-import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownerPrincipalsOf, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
+import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_REQUEST_WAIT_POLICY, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownerPrincipalsOf, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
 import { CORE_CHANNEL_IDS, type ChannelRegistry } from './channel-registry.js';
@@ -295,6 +295,19 @@ function consoleSchema(harnesses: HarnessRegistry, channels: ChannelRegistry): C
   return s;
 }
 
+const MIN_REQUEST_EXPIRE_MS = 1_000;
+const MAX_REQUEST_EXPIRE_MS = 7 * 86_400_000;
+const MIN_REQUEST_DEFAULT_MS = 1_000;
+
+const RequestWaitPolicySection = Type.Object(
+  {
+    remindAfterMs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }))),
+    expireAfterMs: Type.Optional(Type.Integer({ minimum: MIN_REQUEST_EXPIRE_MS, maximum: MAX_REQUEST_EXPIRE_MS })),
+    questionDefaultAfterMs: Type.Optional(Type.Integer({ minimum: MIN_REQUEST_DEFAULT_MS })),
+  },
+  Closed,
+);
+
 const AgentEntry = Type.Object(
   {
     /** Harness instance (a name from `harnesses`). Give this or `preset`. */
@@ -376,6 +389,8 @@ const AgentEntry = Type.Object(
         Closed,
       ),
     ),
+    /** Optional per-agent request waiting policy override (`RQ-7`). */
+    requests: Type.Optional(RequestWaitPolicySection),
   },
   Closed,
 );
@@ -540,6 +555,7 @@ const KernelFile = Type.Object(
                     Closed,
                   ),
                   label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+                  push: Type.Optional(Type.Union([Type.Literal('immediate'), Type.Literal('on_reminder')])),
                   enabled: Type.Optional(Type.Boolean()),
                 },
                 Closed,
@@ -658,6 +674,8 @@ const KernelFile = Type.Object(
               ),
             ),
           ),
+          /** Request waiting lifecycle policy (`RQ-7`): reminders, parking timeout, declared question default delay. */
+          requests: Type.Optional(RequestWaitPolicySection),
         },
         Closed,
       ),
@@ -885,6 +903,8 @@ export interface AgentConfig {
   instructions?: string;
   /** Session launch bounds (decision 7); roots are absolute. */
   sessionParams?: SessionParams;
+  /** Optional per-agent request waiting policy override (`RQ-7`). */
+  requests?: RequestWaitPolicyConfig;
   /** From the config file's `agents` (false: the synthesized `default` agent of a config without agents). */
   configured: boolean;
 }
@@ -958,6 +978,8 @@ export interface Config {
     loopGuard: LoopGuardOptions;
     /** `policy.agentContacts` (none: every contact denied). */
     agentContacts: AgentContactRule[];
+    /** `policy.requests` (`RQ-7`): reminders, expiry/parking, declared question default delay. */
+    requests?: RequestWaitPolicyConfig;
   };
   /** Owner watches from the config file. */
   watches: (WatchDraft & { id: string })[];
@@ -1040,6 +1062,13 @@ export interface TenantsSettings {
   local: string[];
 }
 
+/** Request waiting policy (`policy.requests`, `agents.<name>.requests`, `bindings[].requests`, `RQ-7`). */
+export interface RequestWaitPolicyConfig {
+  remindAfterMs?: number[];
+  expireAfterMs?: number;
+  questionDefaultAfterMs?: number;
+}
+
 /** One configured feed channel delivery rule (`feed.routes[]`). */
 export interface FeedRouteRule {
   id: string;
@@ -1052,6 +1081,8 @@ export interface FeedRouteRule {
     threadId?: string;
   };
   label?: string;
+  /** When to push request items: `'immediate'` (default) at open + reminders, or `'on_reminder'` quiet at t=0. */
+  push?: 'immediate' | 'on_reminder';
   enabled: boolean;
 }
 
@@ -1476,9 +1507,21 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     }
   }
   const catalog = toolCatalog(listed, switches, entries.some((e) => !moduleRegistry.fromEntry(e)));
-  const { agents, defaultAgent } = resolveAgents(c, harnesses, runDefaults, defaultHarness, outputTools, tenantPath(tenant, 'agents', path), registry.configDirKeys(), catalog);
+  const policyRequests = validateRequestWaitPolicy(c.policy?.requests, 'policy.requests', DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs);
+  const { agents, defaultAgent } = resolveAgents(c, harnesses, runDefaults, defaultHarness, outputTools, tenantPath(tenant, 'agents', path), registry.configDirKeys(), catalog, policyRequests?.expireAfterMs ?? DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs);
   const identities = c.identities ?? [];
   const localSession = c.local?.session ?? ownerSessionKey ?? 'local:main';
+  if (c.bindings) {
+    for (const [i, b] of c.bindings.entries()) {
+      if (b.requests !== undefined) {
+        const parentExpire =
+          (b.agent ? agents[b.agent]?.requests?.expireAfterMs : undefined) ??
+          policyRequests?.expireAfterMs ??
+          DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs;
+        validateRequestWaitPolicy(b.requests, `bindings[${i}].requests`, parentExpire);
+      }
+    }
+  }
   const table: BindingTable | undefined = c.bindings ? { version: 'config', bindings: c.bindings, identities: [] } : undefined;
   const backends = resolveBackends(c.backends);
   checkTable({ agents, defaultAgent, owners, identities, table, ownerSessionKey, localSession, backends: Object.keys(backends) });
@@ -1530,6 +1573,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       answerOnBehalf: c.policy?.answerOnBehalf ?? false,
       loopGuard: c.policy?.loopGuard ?? {},
       agentContacts: (c.policy?.agentContacts ?? []) as AgentContactRule[],
+      ...(policyRequests !== undefined ? { requests: policyRequests } : {}),
     },
     watches: c.watches ?? [],
     schedules: c.schedules ?? [],
@@ -1864,6 +1908,51 @@ export const DEFAULT_AGENT = 'default';
  * providing named run defaults gives for it (`runDefaults`), its own `model` / `effort` over them; a
  * name it does not give, or no such module (a build without the presets), fails, saying which.
  */
+function validateRequestWaitPolicy(
+  raw: RequestWaitPolicyConfig | undefined,
+  where: string,
+  parentExpireAfterMs: number,
+): RequestWaitPolicyConfig | undefined {
+  if (raw === undefined) return undefined;
+  let expireAfterMs = parentExpireAfterMs;
+  if (raw.expireAfterMs !== undefined) {
+    if (!Number.isInteger(raw.expireAfterMs) || raw.expireAfterMs < MIN_REQUEST_EXPIRE_MS || raw.expireAfterMs > MAX_REQUEST_EXPIRE_MS) {
+      fail(`${where}.expireAfterMs must be an integer between ${MIN_REQUEST_EXPIRE_MS} and ${MAX_REQUEST_EXPIRE_MS}`);
+    }
+    expireAfterMs = raw.expireAfterMs;
+  }
+  if (raw.remindAfterMs !== undefined) {
+    let prev = 0;
+    for (let i = 0; i < raw.remindAfterMs.length; i++) {
+      const v = raw.remindAfterMs[i]!;
+      if (!Number.isInteger(v) || v <= 0) {
+        fail(`${where}.remindAfterMs[${i}] must be a positive integer`);
+      }
+      if (i > 0 && v <= prev) {
+        fail(`${where}.remindAfterMs must be sorted strictly ascending (${prev} >= ${v})`);
+      }
+      if (v >= expireAfterMs) {
+        fail(`${where}.remindAfterMs[${i}] (${v}) must be strictly less than expireAfterMs (${expireAfterMs})`);
+      }
+      prev = v;
+    }
+  }
+  if (raw.questionDefaultAfterMs !== undefined) {
+    if (
+      !Number.isInteger(raw.questionDefaultAfterMs) ||
+      raw.questionDefaultAfterMs < MIN_REQUEST_DEFAULT_MS ||
+      raw.questionDefaultAfterMs >= expireAfterMs
+    ) {
+      fail(`${where}.questionDefaultAfterMs must be an integer in [${MIN_REQUEST_DEFAULT_MS}, ${expireAfterMs - 1}]`);
+    }
+  }
+  return {
+    ...(raw.remindAfterMs !== undefined ? { remindAfterMs: [...raw.remindAfterMs] } : {}),
+    ...(raw.expireAfterMs !== undefined ? { expireAfterMs: raw.expireAfterMs } : {}),
+    ...(raw.questionDefaultAfterMs !== undefined ? { questionDefaultAfterMs: raw.questionDefaultAfterMs } : {}),
+  };
+}
+
 function resolveAgents(
   c: ConfigFile,
   harnesses: Record<string, HarnessInstance>,
@@ -1873,6 +1962,7 @@ function resolveAgents(
   path: (p: string) => string,
   configDirKeys: readonly string[],
   catalog: ToolCatalog,
+  defaultExpireAfterMs = DEFAULT_REQUEST_WAIT_POLICY.expireAfterMs,
 ): { agents: Record<string, AgentConfig>; defaultAgent: string | undefined } {
   if (!c.agents) {
     if (c.defaultAgent !== undefined && c.defaultAgent !== DEFAULT_AGENT) fail('`defaultAgent` needs `agents`');
@@ -1900,6 +1990,7 @@ function resolveAgents(
       }
     }
     const sessionParams = a.sessionParams && resolveSessionParams(a.sessionParams, `${where}.sessionParams`, a.mode ?? 'interactive', path, configDirKeys);
+    const agentRequests = validateRequestWaitPolicy(a.requests, `${where}.requests`, defaultExpireAfterMs);
     let toolNames: string[] | undefined;
     if (Array.isArray(a.tools)) {
       const unknown = catalog.open ? [] : a.tools.filter((t) => !catalog.names.includes(t) && !catalog.off.has(t));
@@ -1921,6 +2012,7 @@ function resolveAgents(
       ...(toolNames ? { tools: toolNames.length > 0, ...(toolNames.length ? { toolNames } : {}) } : a.tools !== undefined ? { tools: a.tools as boolean } : unsetTools(outputTools, catalog)),
       ...(instructions !== undefined ? { instructions } : {}),
       ...(sessionParams ? { sessionParams } : {}),
+      ...(agentRequests !== undefined ? { requests: agentRequests } : {}),
       configured: true,
     };
   }
@@ -2016,6 +2108,7 @@ function resolveFeed(raw: NonNullable<ConfigFile['feed']>, env: Record<string, s
         ...(threadId !== undefined ? { threadId } : {}),
       },
       ...(r.label !== undefined ? { label: r.label } : {}),
+      push: r.push ?? 'immediate',
       enabled: r.enabled ?? true,
     });
   }

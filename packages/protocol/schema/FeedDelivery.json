@@ -132,6 +132,136 @@
     },
     "error": {
       "type": "string"
+    },
+    "stage": {
+      "anyOf": [
+        {
+          "const": "initial",
+          "type": "string"
+        },
+        {
+          "const": "reminder",
+          "type": "string"
+        }
+      ]
+    },
+    "reminderIndex": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "waitState": {
+      "anyOf": [
+        {
+          "const": "open",
+          "type": "string"
+        },
+        {
+          "const": "pending_agent",
+          "type": "string"
+        },
+        {
+          "const": "reminded",
+          "type": "string"
+        },
+        {
+          "const": "expired_parked",
+          "type": "string"
+        },
+        {
+          "const": "default_assumed",
+          "type": "string"
+        },
+        {
+          "const": "answered",
+          "type": "string"
+        },
+        {
+          "const": "withdrawn",
+          "type": "string"
+        }
+      ]
+    },
+    "nextAction": {
+      "anyOf": [
+        {
+          "const": "agent_timeout",
+          "type": "string"
+        },
+        {
+          "const": "default_assume",
+          "type": "string"
+        },
+        {
+          "const": "remind",
+          "type": "string"
+        },
+        {
+          "const": "expire_park",
+          "type": "string"
+        }
+      ]
+    },
+    "nextActionAt": {
+      "type": "number"
+    },
+    "answeredBy": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "anyOf": [
+                {
+                  "const": "auto",
+                  "type": "string"
+                },
+                {
+                  "const": "model",
+                  "type": "string"
+                },
+                {
+                  "const": "human",
+                  "type": "string"
+                },
+                {
+                  "const": "host",
+                  "type": "string"
+                },
+                {
+                  "const": "harness",
+                  "type": "string"
+                },
+                {
+                  "const": "default",
+                  "type": "string"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "via": {
+              "type": "string"
+            },
+            "where": {
+              "minLength": 1,
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "const": "timeout",
+          "type": "string"
+        },
+        {
+          "const": "runtime_cancelled",
+          "type": "string"
+        }
+      ]
     }
   }
 }

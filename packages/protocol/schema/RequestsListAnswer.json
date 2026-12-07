@@ -157,6 +157,19 @@
                 },
                 "secret": {
                   "type": "boolean"
+                },
+                "defaultAnswer": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -220,6 +233,206 @@
             "type": "string"
           },
           "cwd": {
+            "type": "string"
+          },
+          "riskLevel": {
+            "anyOf": [
+              {
+                "const": "low",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "type": "string"
+              }
+            ]
+          },
+          "waitState": {
+            "anyOf": [
+              {
+                "const": "open",
+                "type": "string"
+              },
+              {
+                "const": "pending_agent",
+                "type": "string"
+              },
+              {
+                "const": "reminded",
+                "type": "string"
+              },
+              {
+                "const": "expired_parked",
+                "type": "string"
+              },
+              {
+                "const": "default_assumed",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "type": "string"
+              },
+              {
+                "const": "withdrawn",
+                "type": "string"
+              }
+            ]
+          },
+          "reminderStage": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nextAction": {
+            "anyOf": [
+              {
+                "const": "agent_timeout",
+                "type": "string"
+              },
+              {
+                "const": "default_assume",
+                "type": "string"
+              },
+              {
+                "const": "remind",
+                "type": "string"
+              },
+              {
+                "const": "expire_park",
+                "type": "string"
+              }
+            ]
+          },
+          "nextActionAt": {
+            "type": "number"
+          },
+          "nextReminderIndex": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "waitingSince": {
+            "type": "number"
+          },
+          "defaultAt": {
+            "type": "number"
+          },
+          "declaredDefaults": {
+            "type": "object",
+            "patternProperties": {
+              "^(.*)$": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "passUp": {
+            "additionalProperties": true,
+            "type": "object",
+            "required": [
+              "by",
+              "at",
+              "reason"
+            ],
+            "properties": {
+              "by": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "at": {
+                "type": "number"
+              },
+              "reason": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "note": {
+                "maxLength": 1000,
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "parked": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "sessionKey",
+          "requestId",
+          "kind",
+          "title",
+          "openedAt",
+          "expiredAt",
+          "resumeHint"
+        ],
+        "properties": {
+          "sessionKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "tool_approval",
+                "type": "string"
+              },
+              {
+                "const": "file_change",
+                "type": "string"
+              },
+              {
+                "const": "permissions",
+                "type": "string"
+              },
+              {
+                "const": "question",
+                "type": "string"
+              },
+              {
+                "const": "elicitation",
+                "type": "string"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "openedAt": {
+            "type": "number"
+          },
+          "expiredAt": {
+            "type": "number"
+          },
+          "resumeHint": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "machine": {
             "type": "string"
           }
         }

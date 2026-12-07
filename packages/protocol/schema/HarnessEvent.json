@@ -2852,6 +2852,19 @@
                   },
                   "secret": {
                     "type": "boolean"
+                  },
+                  "defaultAnswer": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    ]
                   }
                 }
               }
@@ -2871,6 +2884,10 @@
             },
             "expiresAt": {
               "type": "number"
+            },
+            "defaultAfterMs": {
+              "minimum": 1000,
+              "type": "integer"
             },
             "resolver": {
               "anyOf": [
@@ -3353,6 +3370,10 @@
                         {
                           "const": "harness",
                           "type": "string"
+                        },
+                        {
+                          "const": "default",
+                          "type": "string"
                         }
                       ]
                     },
@@ -3506,6 +3527,14 @@
                 },
                 {
                   "const": "launch_material",
+                  "type": "string"
+                },
+                {
+                  "const": "request_expired_parked",
+                  "type": "string"
+                },
+                {
+                  "const": "request_default_assumed",
                   "type": "string"
                 },
                 {

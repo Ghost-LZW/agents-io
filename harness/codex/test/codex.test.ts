@@ -661,6 +661,64 @@ describe('approvals', () => {
     assertConformingStream(c.events);
   });
 
+  it('Lane request expiry parks Codex turn via turn/interrupt without sending fake empty answers or permissions responses #RQ-2 #RQ-7', async () => {
+    const { fake, harness } = setup();
+    const answeredIds: Array<number | string> = [];
+    let currentThreadId = '';
+    fake.onTurnStart = (p, tid) => {
+      currentThreadId = p.threadId;
+      fake.echoUser(p.threadId, tid, p.clientUserMessageId);
+      void fake
+        .request('item/tool/requestUserInput', {
+          threadId: p.threadId,
+          turnId: tid,
+          itemId: 'q1',
+          questions: [{ id: 'env', header: 'Env', question: 'Which environment?' }],
+        })
+        .then(() => {
+          answeredIds.push('q1');
+        });
+    };
+    fake.handlers['turn/interrupt'] = (p: { turnId: string }) => {
+      queueMicrotask(() => fake.completeTurn(currentThreadId, p.turnId, 'interrupted'));
+      return {};
+    };
+
+    const hub = new Hub(new MemorySessionLog());
+    const lane = new Lane({
+      sessionKey: 'codex-park',
+      harness,
+      hub,
+      policy: {
+        ...defaultPolicy({ owners: ['fake:alice'], run }),
+        resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+      },
+      requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 60 }),
+      cwd: '/work',
+    });
+
+    await lane.command({ type: 'input', sessionKey: 'codex-park', input: input('i1', 'ask me'), mode: 'queue' });
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !hub.log.read('codex-park', 0).some((e) => e.body.t === 'turn.completed')) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // turn/interrupt was sent and settled the turn cleanly; NO fake { answers: {} } response was sent to Codex!
+    expect(fake.sent('turn/interrupt')).toHaveLength(1);
+    expect(answeredIds).toEqual([]);
+    const evs = hub.log.read('codex-park', 0);
+    expect(evs.find((e) => e.body.t === 'request.resolved')?.body).toMatchObject({
+      decision: null,
+      by: 'timeout',
+      reason: 'expired_parked',
+    });
+    expect(evs.find((e) => e.body.t === 'turn.completed')?.body).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'request_expired_parked', retryable: false },
+    });
+    await lane.close();
+  });
+
   const autoReview = (fake: FakeAppServer, th: string, tid: string, status: 'approved' | 'denied', rationale: string | null = null) => {
     const base = { threadId: th, turnId: tid, reviewId: 'rv1', targetItemId: 'c1', action: { type: 'command', source: 'shell', command: 'curl example.com', cwd: '/work' } };
     fake.notify('item/autoApprovalReview/started', { ...base, startedAtMs: 1, review: { status: 'inProgress', riskLevel: null, userAuthorization: null, rationale: null } });
