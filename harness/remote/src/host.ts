@@ -1260,14 +1260,37 @@ export class ExecutorHost {
     this.invalidateObserved();
   }
 
-  /** The session now holds another native id too (a `/clear` in the same terminal). */
-  observedNative(sessionKey: string, nativeId: string): void {
+  /** An active (non-forgotten) adoption row on `machineId` that already owns `nativeId`, other than `exceptSessionKey`. */
+  private activeOwnerOfNative(machineId: string, nativeId: string, exceptSessionKey?: string): ObserveRow | undefined {
+    const rows = this.db
+      .prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND machine_id = ? AND forgotten_at IS NULL')
+      .all(TENANT, machineId) as unknown as ObserveRow[];
+    for (const r of rows) {
+      if (exceptSessionKey && r.session_key === exceptSessionKey) continue;
+      try {
+        if ((JSON.parse(r.native_ids) as string[]).includes(nativeId)) return r;
+      } catch {}
+    }
+    return undefined;
+  }
+
+  /** The session now holds another native id too (a `/clear` in the same terminal).
+   *  Returns false when `nativeId` is already owned by a different active adoption row: merging it
+   *  here would cross two distinct conversations (a stale observed frame or a pane reused during a
+   *  restart), which previously left both rows containing both ids and mis-attributed panes. */
+  observedNative(sessionKey: string, nativeId: string): boolean {
     const row = this.observeRow(sessionKey);
-    if (!row) return;
+    if (!row) return false;
     const ids = JSON.parse(row.native_ids) as string[];
-    if (ids.includes(nativeId)) return;
+    if (ids.includes(nativeId)) return true;
+    const other = this.activeOwnerOfNative(row.machine_id, nativeId, sessionKey);
+    if (other) {
+      this.log('warn', `observe: not merging native id ${nativeId} into ${sessionKey}; already owned by ${other.session_key}`);
+      return false;
+    }
     this.db.prepare('UPDATE module_executors_observe SET native_ids = ? WHERE tenant = ? AND session_key = ?').run(JSON.stringify([...ids, nativeId]), TENANT, sessionKey);
     this.invalidateObserved();
+    return true;
   }
 
   /** Whether the owner explicitly forgot this native id on this machine (auto-adopt never resurrects it). */
