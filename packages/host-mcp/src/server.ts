@@ -36,6 +36,7 @@ export function toolCatalog(tools: HostTools): ToolEntry[] {
   for (const name of TOOL_NAMES) {
     if (name.startsWith('watch_') && !tools.hasWatches) continue;
     if (name.startsWith('schedule_') && !tools.hasSchedules) continue;
+    if (name.startsWith('timer_') && !tools.hasTimers) continue;
     if (name.startsWith('session_') && !tools.hasTopics) continue;
     if (name.startsWith('live_') && !tools.hasLive) continue;
     const def = TOOL_DEFS[name];

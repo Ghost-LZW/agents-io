@@ -11,6 +11,7 @@ import {
   TOOL_NAMES,
   liveToolHandlers,
   scheduleToolHandlers,
+  timerToolHandlers,
   topicToolHandlers,
   toolCatalog,
   watchToolHandlers,
@@ -39,11 +40,12 @@ const refuse = async (): Promise<never> => {
   throw new Error('not in this test');
 };
 
-/** Host tools with every control (watches, schedules, topics, live), or with `o` over none. */
+/** Host tools with every control (watches, schedules, timers, topics, live), or with `o` over none. */
 function hostTools(
   o: Partial<HostToolsOptions> = {
     watches: { add: refuse, remove: refuse, list: () => [] },
     schedules: { put: refuse, remove: refuse, list: () => [] },
+    timers: { add: refuse, list: () => ({ timers: [], streak: { count: 0, max: 5 } }), cancel: refuse },
     topics: { list: () => [], rotate: refuse, switch: refuse },
     live: { join: refuse, say: refuse, leave: refuse },
   },
@@ -71,7 +73,7 @@ describe('the host MCP tool catalog', () => {
     const listed = await toolsList(s);
     expect(JSON.stringify(listed, null, 2) + '\n').toBe(readFileSync(FIXTURE, 'utf8'));
     expect(listed.tools.map((t) => t.name)).toEqual(TOOL_NAMES);
-    expect(TOOL_NAMES).toHaveLength(18);
+    expect(TOOL_NAMES).toHaveLength(21);
   });
 
   it('the catalog is the kernel tools whose control the host passed, in TOOL_DEFS order, then nothing else; an agent list picks from it #CF-6', async () => {
@@ -87,6 +89,7 @@ describe('the host MCP tool catalog', () => {
     const groups: ModuleTools[] = [
       { module: 'tools.watch', tools: TOOL_GROUP_DEFS.watch, handlers: watchToolHandlers(undefined) },
       { module: 'tools.schedules', tools: TOOL_GROUP_DEFS.schedules, handlers: scheduleToolHandlers(undefined) },
+      { module: 'tools.timers', tools: TOOL_GROUP_DEFS.timers, handlers: timerToolHandlers(undefined) },
       { module: 'tools.live', tools: TOOL_GROUP_DEFS.live, handlers: liveToolHandlers(undefined) },
       { module: 'tools.topics', tools: TOOL_GROUP_DEFS.topics, handlers: topicToolHandlers(undefined) },
     ];
@@ -95,16 +98,18 @@ describe('the host MCP tool catalog', () => {
       ...KERNEL_TOOL_NAMES.map((n) => [n, undefined]),
       ...TOOL_GROUPS.watch.map((n) => [n, 'tools.watch']),
       ...TOOL_GROUPS.schedules.map((n) => [n, 'tools.schedules']),
+      ...TOOL_GROUPS.timers.map((n) => [n, 'tools.timers']),
       ...TOOL_GROUPS.live.map((n) => [n, 'tools.live']),
       ...TOOL_GROUPS.topics.map((n) => [n, 'tools.topics']),
     ]);
     const s = new HostMcpServer({ tools });
     servers.push(s);
     expect(JSON.stringify(await toolsList(s), null, 2) + '\n').toBe(readFileSync(FIXTURE, 'utf8'));
-    // The definitions are what TOOL_DEFS says; the watch and schedule tools and session_list need no turn.
+    // The definitions are what TOOL_DEFS says; the watch, schedule and timer tools and session_list need no turn.
     expect(Object.values(TOOL_GROUP_DEFS).flat().map((d) => [d.name, d.needsTurn])).toEqual([
       ['watch_add', false], ['watch_remove', false], ['watch_list', false],
       ['schedule_add', false], ['schedule_remove', false], ['schedule_list', false],
+      ['timer_set', false], ['timer_list', false], ['timer_cancel', false],
       ['live_join', true], ['live_say', true], ['live_leave', true],
       ['session_rotate', true], ['session_list', false], ['session_switch', true],
     ]);
@@ -112,6 +117,7 @@ describe('the host MCP tool catalog', () => {
     const b = { sessionKey: 's1', generation: 1 };
     await expect(tools.call(b, 'watch_list', {})).rejects.toThrow('watches are not available on this host');
     await expect(tools.call(b, 'schedule_list', {})).rejects.toThrow('schedules are not available on this host');
+    await expect(tools.call(b, 'timer_list', {})).rejects.toThrow('follow-up timers are not available on this host');
     await expect(tools.call(b, 'session_list', {})).rejects.toThrow('topics are not available on this host');
     await expect(tools.call(b, 'live_leave', {})).rejects.toThrow('no turn is running in this session');
     // With the host's control for a group, a module offering it clashes with the kernel's.
@@ -125,6 +131,7 @@ describe('the host MCP tool catalog', () => {
     const groups: ModuleTools[] = [
       { module: 'tools.watch', tools: TOOL_GROUP_DEFS.watch, handlers: watchToolHandlers(undefined) },
       { module: 'tools.schedules', tools: TOOL_GROUP_DEFS.schedules, handlers: scheduleToolHandlers(undefined) },
+      { module: 'tools.timers', tools: TOOL_GROUP_DEFS.timers, handlers: timerToolHandlers(undefined) },
       {
         module: 'tools.live',
         tools: TOOL_GROUP_DEFS.live,

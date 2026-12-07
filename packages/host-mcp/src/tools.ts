@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpath, readFile, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
+  LISTEN_LIMITS,
   WATCH_AGENT_EVENT_TYPES,
   agentRouteKey,
   routeKey,
@@ -11,6 +12,7 @@ import {
   type ContentBlock,
   mediaBlocks,
   type InboundEnvelope,
+  type ListenTimer,
   type Origin,
   type Policy,
   type RenderedMessage,
@@ -163,6 +165,13 @@ export interface HostToolsOptions {
    * `TOOL_GROUP_DEFS.schedules`, `scheduleToolHandlers`).
    */
   schedules?: ScheduleControl;
+  /**
+   * Timer control; absent = no timer tools of the kernel's (a module may offer them:
+   * `TOOL_GROUP_DEFS.timers`, `timerToolHandlers`).
+   */
+  timers?: SessionTimers;
+  /** Max active (armed + paused) timers per session for `get_channel_context` `abilities.timers.max` (default `LISTEN_LIMITS.maxTimersPerTarget`). */
+  maxTimersPerTarget?: number;
   /** The tools a session's agent has (its `tools` setting), for get_channel_context. */
   toolNames?(sessionKey: string): readonly string[] | undefined;
   /**
@@ -382,6 +391,7 @@ export class HostTools {
     const groups: { readonly [G in ToolGroup]: [Record<string, ModuleToolHandler>, boolean] } = {
       watch: [watchToolHandlers(o.watches ? sessionWatches(o.watches, o.agentOf) : undefined), !!o.watches],
       schedules: [scheduleToolHandlers(o.schedules ? sessionSchedules(o.schedules, o.agentOf, o.policy) : undefined), !!o.schedules],
+      timers: [timerToolHandlers(o.timers), !!o.timers],
       live: [liveToolHandlers(o.live), !!o.live],
       topics: [topicToolHandlers(o.topics), !!o.topics],
     };
@@ -442,6 +452,11 @@ export class HostTools {
   /** Whether the schedule tools are offered as the kernel's (the host passed `schedules`; a module may offer them otherwise). */
   get hasSchedules(): boolean {
     return !!this.o.schedules;
+  }
+
+  /** Whether the timer tools are offered as the kernel's (the host passed `timers`; a module may offer them otherwise). */
+  get hasTimers(): boolean {
+    return !!this.o.timers;
   }
 
   /** Whether the live_* tools are offered as the kernel's (the host passed `live`; a module may offer them otherwise). */
@@ -568,6 +583,14 @@ export class HostTools {
         tools: this.o.toolNames?.(b.sessionKey) ?? null,
         schedules: this.offers('schedule_list') ? { mine: this.o.schedules ? this.o.schedules.list(b.sessionKey).filter((x) => x.createdBy === agentIdentity(b.sessionKey)).length : (this.o.kept?.(b.sessionKey).schedules ?? 0) } : null,
         watches: this.offers('watch_list') ? { mine: this.o.watches ? this.o.watches.list(b.sessionKey).filter((x) => x.createdBy === agentIdentity(b.sessionKey)).length : (this.o.kept?.(b.sessionKey).watches ?? 0) } : null,
+        timers: this.offers('timer_list')
+          ? {
+              mine: this.o.timers
+                ? this.o.timers.list(b.sessionKey).timers.filter((t) => (t.state === 'armed' || t.state === 'paused') && t.madeBy === agentIdentity(b.sessionKey)).length
+                : (this.o.kept?.(b.sessionKey).timers ?? 0),
+              max: this.o.maxTimersPerTarget ?? LISTEN_LIMITS.maxTimersPerTarget,
+            }
+          : null,
       },
       allowedDestinations: {
         current: routeKey(r),
@@ -948,6 +971,7 @@ export class HostTools {
 
 type WatchToolName = (typeof TOOL_GROUPS.watch)[number];
 type ScheduleToolName = (typeof TOOL_GROUPS.schedules)[number];
+type TimerToolName = (typeof TOOL_GROUPS.timers)[number];
 type LiveToolName = (typeof TOOL_GROUPS.live)[number];
 type TopicToolName = (typeof TOOL_GROUPS.topics)[number];
 
@@ -955,7 +979,7 @@ type TopicToolName = (typeof TOOL_GROUPS.topics)[number];
 const GROUP_SHAPES = new Map<ModuleToolDef, z.ZodRawShape>();
 
 /** A group tool of `TOOL_DEFS` as a module tool definition (`TOOL_GROUP_DEFS`): its `input` the JSON Schema of its zod shape. */
-function groupDef(name: WatchToolName | ScheduleToolName | LiveToolName | TopicToolName, needsTurn: boolean): ModuleToolDef {
+function groupDef(name: WatchToolName | ScheduleToolName | TimerToolName | LiveToolName | TopicToolName, needsTurn: boolean): ModuleToolDef {
   const def = TOOL_DEFS[name];
   const { $schema: _s, ...input } = z.toJSONSchema(z.object(def.input), { target: 'draft-7', io: 'input' });
   const out: ModuleToolDef = Object.freeze({ name, description: def.description, input: input as unknown as ModuleToolDef['input'], ...('readOnly' in def && def.readOnly ? { readOnly: true } : {}), needsTurn });
@@ -976,6 +1000,7 @@ function groupDef(name: WatchToolName | ScheduleToolName | LiveToolName | TopicT
 export const TOOL_GROUP_DEFS: { readonly [G in ToolGroup]: readonly ModuleToolDef[] } = Object.freeze({
   watch: Object.freeze(TOOL_GROUPS.watch.map((n) => groupDef(n, false))),
   schedules: Object.freeze(TOOL_GROUPS.schedules.map((n) => groupDef(n, false))),
+  timers: Object.freeze(TOOL_GROUPS.timers.map((n) => groupDef(n, false))),
   live: Object.freeze(TOOL_GROUPS.live.map((n) => groupDef(n, true))),
   topics: Object.freeze(TOOL_GROUPS.topics.map((n) => groupDef(n, n !== 'session_list'))),
 });
@@ -1055,6 +1080,26 @@ export function sessionSchedules(c: ScheduleControl, agentOf: ((sessionKey: stri
 export function scheduleToolHandlers(s: SessionSchedules | undefined): Record<ScheduleToolName, ModuleToolHandler> {
   const tool = (name: ScheduleToolName): ModuleToolHandler => (c) => scheduleTool(s, c.sessionKey, name, c.args, c.turn);
   return { schedule_add: tool('schedule_add'), schedule_remove: tool('schedule_remove'), schedule_list: tool('schedule_list') };
+}
+
+/**
+ * What the timer tools need: durable follow-up timers of a session as its agent
+ * (the agent-scoped subset of `KernelContext.timers`).
+ */
+export interface SessionTimers {
+  add(sessionKey: string, draft: { delayMs?: number; fireAt?: number; note: string; clientId?: string }): Promise<ListenTimer>;
+  list(sessionKey: string, opts?: { includeEnded?: boolean }): { timers: ListenTimer[]; streak: { count: number; max: number } };
+  cancel(sessionKey: string, timerId: string): Promise<ListenTimer>;
+}
+
+/**
+ * The follow-up timer tools (`timer_set`, `timer_list`, `timer_cancel`) over `t`: a timer always
+ * targets the calling session; limits and streak caps are enforced by the kernel. Without `t` each
+ * says follow-up timers are not available.
+ */
+export function timerToolHandlers(t: SessionTimers | undefined): Record<TimerToolName, ModuleToolHandler> {
+  const tool = (name: TimerToolName): ModuleToolHandler => (c) => timerTool(t, c.sessionKey, name, c.args);
+  return { timer_set: tool('timer_set'), timer_list: tool('timer_list'), timer_cancel: tool('timer_cancel') };
 }
 
 /** The live tools (`live_join`, `live_say`, `live_leave`) over `live`; without it each says live sessions are not available. */
@@ -1268,6 +1313,110 @@ async function scheduleTool(s: SessionSchedules | undefined, sessionKey: string,
   const r = await s.add(sessionKey, draft, turn);
   if (!r.ok) throw new ToolError(r.message);
   return { ok: true, schedule: view(r.schedule) };
+}
+
+/** Parse a human duration string like "90s", "10m", "2h", "1d", "1h30m", or "500ms" into milliseconds. */
+function parseTimerDurationMs(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const partRe = /(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi;
+  let total = 0;
+  let consumed = '';
+  for (const m of trimmed.matchAll(partRe)) {
+    consumed += m[0];
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n < 0) return undefined;
+    switch (m[2]!.toLowerCase()) {
+      case 'ms':
+        total += n;
+        break;
+      case 's':
+        total += n * 1_000;
+        break;
+      case 'm':
+        total += n * 60_000;
+        break;
+      case 'h':
+        total += n * 3_600_000;
+        break;
+      case 'd':
+        total += n * 86_400_000;
+        break;
+    }
+  }
+  if (!consumed || consumed.replace(/\s+/g, '') !== trimmed.replace(/\s+/g, '')) return undefined;
+  return Math.round(total);
+}
+
+async function timerTool(t: SessionTimers | undefined, sessionKey: string, name: TimerToolName, args: Record<string, unknown>) {
+  if (!t) throw new ToolError('follow-up timers are not available on this host');
+  try {
+    if (name === 'timer_list') {
+      if (args.include_ended !== undefined && typeof args.include_ended !== 'boolean') {
+        throw new ToolError('include_ended must be a boolean');
+      }
+      const r = t.list(sessionKey, { ...(args.include_ended === true ? { includeEnded: true } : {}) });
+      return { timers: r.timers, streak: r.streak };
+    }
+    if (name === 'timer_cancel') {
+      const id = str(args.id, 'id')!.trim();
+      if (!id) throw new ToolError('id is required');
+      return await t.cancel(sessionKey, id);
+    }
+    // timer_set: always targets the calling session.
+    if (args.target !== undefined || args.sessionKey !== undefined) {
+      throw new ToolError('timer_set has no target: a timer always belongs to your own session; remove the target argument');
+    }
+    const note = str(args.note, 'note')!.trim();
+    if (!note) throw new ToolError('note is required');
+    const hasIn = args.in !== undefined;
+    const hasDelay = args.delay_ms !== undefined;
+    const hasAt = args.at !== undefined;
+    const count = (hasIn ? 1 : 0) + (hasDelay ? 1 : 0) + (hasAt ? 1 : 0);
+    if (count !== 1) {
+      throw new ToolError('give exactly one of in (e.g. "10m"), delay_ms, or at (ISO 8601 timestamp or Unix ms)');
+    }
+    let delayMs: number | undefined;
+    let fireAt: number | undefined;
+    if (hasIn) {
+      const rawIn = str(args.in, 'in')!;
+      const ms = parseTimerDurationMs(rawIn);
+      if (ms === undefined) throw new ToolError(`invalid duration for in: ${JSON.stringify(rawIn)} (expected e.g. "90s", "10m", "2h", "1d")`);
+      delayMs = ms;
+    } else if (hasDelay) {
+      const rawDelay = args.delay_ms;
+      if (typeof rawDelay !== 'number' || !Number.isFinite(rawDelay) || rawDelay < 0) {
+        throw new ToolError('delay_ms must be a non-negative finite number');
+      }
+      delayMs = Math.round(rawDelay);
+    } else {
+      const rawAt = args.at;
+      if (typeof rawAt === 'number') {
+        if (!Number.isFinite(rawAt) || rawAt < 0) throw new ToolError('at must be a non-negative finite Unix ms timestamp or ISO 8601 string');
+        fireAt = Math.round(rawAt);
+      } else if (typeof rawAt === 'string') {
+        const trimmed = rawAt.trim();
+        const isoRe = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+        const parsed = isoRe.test(trimmed) ? Date.parse(trimmed) : Number.NaN;
+        if (!Number.isFinite(parsed)) throw new ToolError(`invalid timestamp for at: ${JSON.stringify(rawAt)} (expected ISO 8601 like 2026-12-08T10:00:00Z or Unix ms)`);
+        fireAt = parsed;
+      } else {
+        throw new ToolError('at must be an ISO 8601 timestamp string or Unix ms number');
+      }
+    }
+    const clientId = str(args.id, 'id', true);
+    const timer = await t.add(sessionKey, {
+      ...(delayMs !== undefined ? { delayMs } : {}),
+      ...(fireAt !== undefined ? { fireAt } : {}),
+      note,
+      ...(clientId !== undefined ? { clientId } : {}),
+    });
+    return { ...timer, fireAtIso: new Date(timer.fireAt).toISOString() };
+  } catch (e) {
+    if (e instanceof ToolError) throw e;
+    const msg = (e as { message?: unknown })?.message;
+    throw new ToolError(typeof msg === 'string' && msg ? msg : String(e));
+  }
 }
 
 function topicsOf(control: TopicControl | undefined, sessionKey: string): { control: TopicControl; topics: Topic[] } {

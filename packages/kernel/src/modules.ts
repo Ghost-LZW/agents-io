@@ -1727,6 +1727,106 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       listAs: (origin) => live().listSchedulesAs(origin),
     },
+    timers: (() => {
+      const requireTimers = (): KernelTimers => {
+        const t = live().timers;
+        if (!t) throw Object.assign(new Error(`module ${id}: timers capability is not implemented by this kernel`), { code: 'not_implemented' });
+        return t;
+      };
+      const requireTimerOwner = (op: string, origin: Origin): void => {
+        if (!isObject(origin)) throw new Error(`module ${id}: timers.${op} takes the caller's origin`);
+        const owners = live().owner().principals;
+        const allOwners = live().allOwners?.();
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, owners, ownerBy, allOwners);
+          if (refused) throw new Error(`module ${id}: timers.${op} refused origin (${refused})`);
+        }
+        if (origin.kind !== 'human') throw new Error(`module ${id}: timers.${op} requires an owner origin`);
+        const p = origin.principal;
+        if (!p || typeof p.id !== 'string' || !p.id) throw new Error(`module ${id}: timers.${op} requires an owner principal`);
+        if (!Array.isArray(p.labels) || !p.labels.includes(OWNER_LABEL)) throw new Error(`module ${id}: timers.${op} requires the ${OWNER_LABEL} label`);
+        const allowed = builtin && allOwners && allOwners.length > 0 ? allOwners : owners;
+        if (allowed.length > 0 && !allowed.includes(p.id)) throw new Error(`module ${id}: timers.${op} refused origin (${p.id} is not one of policy.owners)`);
+      };
+      const resolveKind = (
+        t: KernelTimers,
+        origin: Origin,
+        targetId: string,
+        kind: 'timer' | 'schedule' | undefined,
+        op: string,
+      ): 'timer' | 'schedule' | undefined => {
+        if (kind !== undefined) {
+          if (kind !== 'timer' && kind !== 'schedule') {
+            throw Object.assign(new Error(`module ${id}: timers.${op}: kind must be "timer" or "schedule"`), { code: 'bad_request' });
+          }
+          return kind;
+        }
+        const listed = t.listAll(origin);
+        const hasTimer = listed.timers.some((x) => x.id === targetId);
+        const hasSchedule = listed.schedules.some((x) => x.id === targetId);
+        if (hasTimer && hasSchedule) {
+          throw Object.assign(
+            new Error(`id ${JSON.stringify(targetId)} matches both a timer and a schedule; specify kind "timer" or "schedule"`),
+            { code: 'ambiguous' },
+          );
+        }
+        return hasTimer ? 'timer' : hasSchedule ? 'schedule' : undefined;
+      };
+      return {
+        add: async (sessionKey, draft) => {
+          if (!isObject(draft)) throw new Error(`module ${id}: timers.add takes { delayMs?, fireAt?, note, clientId? }`);
+          if (draft.delayMs !== undefined && (typeof draft.delayMs !== 'number' || !Number.isFinite(draft.delayMs) || draft.delayMs < 0)) {
+            throw Object.assign(new Error(`module ${id}: timers.add: delayMs must be a non-negative finite number`), { code: 'bad_request' });
+          }
+          if (draft.fireAt !== undefined && (typeof draft.fireAt !== 'number' || !Number.isFinite(draft.fireAt) || draft.fireAt < 0)) {
+            throw Object.assign(new Error(`module ${id}: timers.add: fireAt must be a non-negative finite number`), { code: 'bad_request' });
+          }
+          return requireTimers().add(text(sessionKey, 'timers.add: sessionKey'), {
+            ...(draft.delayMs !== undefined ? { delayMs: draft.delayMs } : {}),
+            ...(draft.fireAt !== undefined ? { fireAt: draft.fireAt } : {}),
+            note: text(draft.note, 'timers.add: note'),
+            ...(draft.clientId !== undefined ? { clientId: text(draft.clientId, 'timers.add: clientId') } : {}),
+          });
+        },
+        list: (sessionKey, opts) => {
+          const o = isObject(opts) ? opts : {};
+          return requireTimers().list(text(sessionKey, 'timers.list: sessionKey'), {
+            ...(o.includeEnded === true ? { includeEnded: true } : {}),
+          });
+        },
+        cancel: async (sessionKey, timerId) =>
+          requireTimers().cancel(text(sessionKey, 'timers.cancel: sessionKey'), text(timerId, 'timers.cancel: timerId')),
+        listAll: (origin, filter) => {
+          requireTimerOwner('listAll', origin);
+          const f = isObject(filter) ? filter : {};
+          return requireTimers().listAll(origin, {
+            ...(typeof f.sessionKey === 'string' && f.sessionKey ? { sessionKey: f.sessionKey } : {}),
+            ...(f.includeEnded === true ? { includeEnded: true } : {}),
+          });
+        },
+        pause: async (origin, targetId, kind) => {
+          requireTimerOwner('pause', origin);
+          const cleanId = text(targetId, 'timers.pause: id');
+          const t = requireTimers();
+          const resolved = resolveKind(t, origin, cleanId, kind, 'pause');
+          return t.pause(origin, cleanId, resolved);
+        },
+        resume: async (origin, targetId, kind) => {
+          requireTimerOwner('resume', origin);
+          const cleanId = text(targetId, 'timers.resume: id');
+          const t = requireTimers();
+          const resolved = resolveKind(t, origin, cleanId, kind, 'resume');
+          return t.resume(origin, cleanId, resolved);
+        },
+        cancelAs: async (origin, targetId, kind) => {
+          requireTimerOwner('cancelAs', origin);
+          const cleanId = text(targetId, 'timers.cancelAs: id');
+          const t = requireTimers();
+          const resolved = resolveKind(t, origin, cleanId, kind, 'cancelAs');
+          return t.cancelAs(origin, cleanId, resolved);
+        },
+      };
+    })(),
     live: {
       join: async (sessionKey, turnId, a) => {
         const opt = (k: 'channel' | 'instructions' | 'voice') => (typeof a?.[k] === 'string' ? { [k]: a[k] } : {});

@@ -130,6 +130,30 @@ export const TOOL_DEFS = {
     input: {},
     readOnly: true,
   },
+  timer_set: {
+    description:
+      'Arm a durable one-shot follow-up timer for YOUR OWN session: when it fires, your session is woken with "[timer <id>] <note>" (on an observed terminal without echo consent, it queues for pull instead). Give exactly one of `in` (duration like "90s", "10m", "2h", "1d"), `delay_ms`, or `at` (ISO 8601 timestamp or Unix ms), plus a concise `note` (<=200 chars). Use a realistic delay (at least 60s), cancel timers you no longer need, and stop re-arming when nothing is pending (consecutive self-wakes are capped). Optional `id` deduplicates an already-armed timer with the same id.',
+    input: {
+      in: z.string().optional().describe('Relative delay like "90s", "10m", "2h", "1d"'),
+      delay_ms: z.number().nonnegative().optional().describe('Relative delay in milliseconds'),
+      at: z.union([z.string(), z.number()]).optional().describe('Fire time: ISO 8601 timestamp or Unix ms'),
+      note: z.string().describe('Short follow-up note delivered when the timer fires (<=200 chars)'),
+      id: z.string().optional().describe('Optional client id to deduplicate an armed timer'),
+    },
+  },
+  timer_list: {
+    description: 'List follow-up timers for your session (armed and paused by default; set include_ended=true to include fired and cancelled timers) along with your consecutive self-wake streak.',
+    input: {
+      include_ended: z.boolean().optional().describe('Include fired and cancelled timers (default false)'),
+    },
+    readOnly: true,
+  },
+  timer_cancel: {
+    description: 'Cancel an armed or paused follow-up timer by id (from timer_set or timer_list).',
+    input: {
+      id: z.string().describe('Timer id'),
+    },
+  },
   live_join: {
     description:
       'Join a live voice session (e.g. a meeting) yourself, as a realtime voice: you hear everyone there and speak with your own voice; it carries this conversation\'s history. `target` is the channel\'s own: on a channel with meetings a meeting number, or "new" to start a meeting (the result names it, with a link to share). `channel` picks another channel than the current one (a channel id, or channel:account). `instructions` tells the voice how to behave there (language, role, when to stay quiet). Use it only when the user asks you to join or call in. While in it, what people say comes to you as turns; those answers are spoken. Leave with live_leave.',
@@ -182,6 +206,7 @@ export const KERNEL_TOOL_NAMES = ['get_channel_context', 'send_file', 'ask_choic
 export const TOOL_GROUPS = {
   watch: ['watch_add', 'watch_remove', 'watch_list'],
   schedules: ['schedule_add', 'schedule_remove', 'schedule_list'],
+  timers: ['timer_set', 'timer_list', 'timer_cancel'],
   live: ['live_join', 'live_say', 'live_leave'],
   topics: ['session_rotate', 'session_list', 'session_switch'],
 } as const satisfies Record<string, readonly ToolName[]>;

@@ -126,7 +126,7 @@ describe('dev-gateway host output tools', () => {
       message = (e as Error).message;
     }
     expect(message).toBe(
-      'agents.chat.tools: unknown tool "nope", "x" (tools: get_channel_context, send_file, ask_choice, mention, reply_to, send_message, watch_add, watch_remove, watch_list, schedule_add, schedule_remove, schedule_list, live_join, live_say, live_leave, session_rotate, session_list, session_switch)',
+      'agents.chat.tools: unknown tool "nope", "x" (tools: get_channel_context, send_file, ask_choice, mention, reply_to, send_message, watch_add, watch_remove, watch_list, schedule_add, schedule_remove, schedule_list, timer_set, timer_list, timer_cancel, live_join, live_say, live_leave, session_rotate, session_list, session_switch)',
     );
   });
 });

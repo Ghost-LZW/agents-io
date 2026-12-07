@@ -509,6 +509,101 @@
       }
     },
     {
+      "name": "timer_set",
+      "description": "Arm a durable one-shot follow-up timer for YOUR OWN session: when it fires, your session is woken with \"[timer <id>] <note>\" (on an observed terminal without echo consent, it queues for pull instead). Give exactly one of `in` (duration like \"90s\", \"10m\", \"2h\", \"1d\"), `delay_ms`, or `at` (ISO 8601 timestamp or Unix ms), plus a concise `note` (<=200 chars). Use a realistic delay (at least 60s), cancel timers you no longer need, and stop re-arming when nothing is pending (consecutive self-wakes are capped). Optional `id` deduplicates an already-armed timer with the same id.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "in": {
+            "description": "Relative delay like \"90s\", \"10m\", \"2h\", \"1d\"",
+            "type": "string"
+          },
+          "delay_ms": {
+            "description": "Relative delay in milliseconds",
+            "type": "number",
+            "minimum": 0
+          },
+          "at": {
+            "description": "Fire time: ISO 8601 timestamp or Unix ms",
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "Short follow-up note delivered when the timer fires (<=200 chars)"
+          },
+          "id": {
+            "description": "Optional client id to deduplicate an armed timer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "timer_list",
+      "description": "List follow-up timers for your session (armed and paused by default; set include_ended=true to include fired and cancelled timers) along with your consecutive self-wake streak.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "include_ended": {
+            "description": "Include fired and cancelled timers (default false)",
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "timer_cancel",
+      "description": "Cancel an armed or paused follow-up timer by id (from timer_set or timer_list).",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Timer id"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "live_join",
       "description": "Join a live voice session (e.g. a meeting) yourself, as a realtime voice: you hear everyone there and speak with your own voice; it carries this conversation's history. `target` is the channel's own: on a channel with meetings a meeting number, or \"new\" to start a meeting (the result names it, with a link to share). `channel` picks another channel than the current one (a channel id, or channel:account). `instructions` tells the voice how to behave there (language, role, when to stay quiet). Use it only when the user asks you to join or call in. While in it, what people say comes to you as turns; those answers are spoken. Leave with live_leave.",
       "inputSchema": {
