@@ -165,6 +165,13 @@ function relPath(p: string, cwd?: string): string {
   return clipPath(r && r !== '..' && !r.startsWith('../') && !isAbsolute(r) ? r : p);
 }
 
+/** Count lines in full file content for create/delete changes (matches protocol `splitLines`). */
+function countTextLines(text: string): number {
+  if (!text) return 0;
+  const lines = text.split('\n');
+  return lines.length > 0 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
+}
+
 /** Count added / removed lines in one file's diff or hunk body. */
 function countDiffLines(diff: string): { added: number; removed: number } | undefined {
   if (!diff || !diff.trim()) return undefined;
@@ -688,64 +695,95 @@ export class CodexTranscriptParser {
         const turn = this.ensureTurn(ord, 'harness', rawTurnId);
         turn.interim = undefined;
         this.results += 1;
-        const changes = Array.isArray(item.changes) ? (item.changes as Line[]) : [];
+        const changesArray = Array.isArray(item.changes) ? (item.changes as Line[]) : [];
+        const changesMap =
+          !Array.isArray(item.changes) && item.changes && typeof item.changes === 'object'
+            ? Object.entries(item.changes as Record<string, unknown>)
+            : [];
         const rawPatch = typeof item.patch === 'string' ? item.patch : typeof item.diff === 'string' ? item.diff : '';
         const allFiles: ItemFileChange[] = [];
-        const isError = item.status === 'failed';
-        if (changes.length > 0) {
-          for (const c of changes) {
-            if (!c || typeof c !== 'object') continue;
-            const cPath = typeof c.path === 'string' ? c.path : '';
-            const cDiff = typeof c.diff === 'string' ? c.diff : typeof c.patch === 'string' ? c.patch : '';
-            if (!cPath && cDiff) {
-              for (const parsed of parseCodexPatch(cDiff, this.o.cwd)) {
-                allFiles.push(isError ? { path: parsed.path, op: parsed.op, ...(parsed.to ? { to: parsed.to } : {}) } : parsed);
-              }
-              continue;
+        const previewDiffs: string[] = [];
+        const isFailed = item.status === 'failed';
+        const isDeclined = item.status === 'declined';
+        const notApplied = isFailed || isDeclined;
+        const pushChange = (cPath: string, c: Line) => {
+          const cDiff =
+            typeof c.unified_diff === 'string' && c.unified_diff.trim()
+              ? c.unified_diff
+              : typeof c.diff === 'string' && c.diff.trim()
+                ? c.diff
+                : typeof c.patch === 'string' && c.patch.trim()
+                  ? c.patch
+                  : '';
+          if (cDiff) previewDiffs.push(cDiff);
+          if (!cPath && cDiff) {
+            for (const parsed of parseCodexPatch(cDiff, this.o.cwd)) {
+              allFiles.push(notApplied ? { path: parsed.path, op: parsed.op, ...(parsed.to ? { to: parsed.to } : {}) } : parsed);
             }
-            if (!cPath) continue;
-            const { op, to } = fileOpOfKind(c.kind);
-            const counts = !isError ? countDiffLines(cDiff) : undefined;
-            allFiles.push({
-              path: relPath(cPath, this.o.cwd),
-              op,
-              ...(to ? { to: relPath(to, this.o.cwd) } : {}),
-              ...(counts ? { added: counts.added, removed: counts.removed } : {}),
-            });
+            return;
+          }
+          if (!cPath) return;
+          const { op, to } = fileOpOfKind(c.kind ?? c);
+          const counts = notApplied
+            ? undefined
+            : countDiffLines(cDiff) ??
+              (typeof c.content === 'string' && (op === 'create' || op === 'delete')
+                ? op === 'create'
+                  ? { added: countTextLines(c.content), removed: 0 }
+                  : { added: 0, removed: countTextLines(c.content) }
+                : undefined);
+          allFiles.push({
+            path: relPath(cPath, this.o.cwd),
+            op,
+            ...(to ? { to: relPath(to, this.o.cwd) } : {}),
+            ...(counts ? { added: counts.added, removed: counts.removed } : {}),
+          });
+        };
+        if (changesArray.length > 0) {
+          for (const c of changesArray) {
+            if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
+            pushChange(typeof c.path === 'string' ? c.path : '', c);
+          }
+        } else if (changesMap.length > 0) {
+          for (const [keyPath, raw] of changesMap) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+            const c = raw as Line;
+            const cPath = typeof c.path === 'string' && c.path ? c.path : keyPath;
+            pushChange(cPath, c);
           }
         } else if (rawPatch) {
           for (const entry of parseCodexPatch(rawPatch, this.o.cwd)) {
-            allFiles.push(isError ? { path: entry.path, op: entry.op, ...(entry.to ? { to: entry.to } : {}) } : entry);
+            allFiles.push(notApplied ? { path: entry.path, op: entry.op, ...(entry.to ? { to: entry.to } : {}) } : entry);
           }
         } else if (typeof item.path === 'string' && item.path) {
-          const { op, to } = fileOpOfKind(item.kind);
+          const { op, to } = fileOpOfKind(item.kind ?? item);
           allFiles.push({ path: relPath(item.path, this.o.cwd), op, ...(to ? { to: relPath(to, this.o.cwd) } : {}) });
         }
         const cut = allFiles.length > DETAIL_MAX_FILES;
         const detailFiles = allFiles.slice(0, DETAIL_MAX_FILES);
-        const paths = changes.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
+        const paths = changesArray.map((c) => (typeof c?.path === 'string' ? c.path : '')).filter(Boolean);
         const allPaths = paths.length ? paths : allFiles.map((f) => f.path ?? '').filter(Boolean);
-        // Patch-only items must not embed extracted file paths in `title`, which survives card-tier projection (SI-4).
+        // Patch-only and map-keyed rollout items must not embed raw file paths in `title`, which survives card-tier projection (SI-4).
         const label = paths.length
           ? oneLine(paths.join(', '), 80)
-          : typeof item.path === 'string' && item.path
+          : changesMap.length === 0 && !rawPatch && typeof item.path === 'string' && item.path
             ? oneLine(item.path, 80)
             : allFiles.length
               ? `${allFiles.length} file${allFiles.length === 1 ? '' : 's'}`
               : 'files';
-        const diff = changes.map((c) => (typeof c?.diff === 'string' ? c.diff : '')).filter(Boolean).join('\n') || rawPatch;
-        const p = clipPreview(diff || `${changes.length || allFiles.length || 1} file change(s)`, maxPreview);
+        const diff = previewDiffs.join('\n') || rawPatch;
+        const p = clipPreview(diff || `${changesArray.length || changesMap.length || allFiles.length || 1} file change(s)`, maxPreview);
         const summary: ItemSummary = {
           itemId,
           type: 'file_change',
           title: `Edit: ${label}`,
-          status: isError ? 'failed' : 'completed',
+          status: isDeclined ? 'declined' : isFailed ? 'failed' : 'completed',
           ...(allPaths.length ? { inputSummary: oneLine(allPaths.join(', '), 120) } : {}),
-          result: { preview: p.preview, truncated: p.truncated, isError },
+          result: { preview: p.preview, truncated: p.truncated, isError: isFailed },
           ...(detailFiles.length ? { detail: { kind: 'file', files: detailFiles, ...(cut ? { cut: true } : {}) } } : {}),
         };
         this.emit({ t: 'item.completed', item: summary }, itemId);
-        if (!isError) {
+        if (!notApplied) {
           const counted = allFiles.filter((f) => (f.op === 'move' && f.to ? f.to : f.path) && (f.added !== undefined || f.removed !== undefined));
           if (counted.length > 0) {
             const turnDiff = (turn.diff ??= new Map<string, { added: number; removed: number }>());
