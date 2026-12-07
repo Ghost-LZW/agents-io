@@ -1,5 +1,15 @@
 import { isAbsolute, relative } from 'node:path';
-import { clipCompactionSummary, type Body, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemFileRead, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import {
+  clipCompactionSummary,
+  type Body,
+  type HarnessEvent,
+  type ItemDetail,
+  type ItemFileChange,
+  type ItemFileRead,
+  type ItemMedia,
+  type ItemSummary,
+  type RequestQuestion,
+} from '@agents-io/protocol';
 import type { ClaudeInputLine } from './parse-claude.js';
 
 /*
@@ -28,7 +38,73 @@ const CODEX_STRIP_BLOCKS = /<(system-reminder|environment_context|permissions in
 const CODEX_NOISE_RE = /^(?:<turn_aborted>[\s\S]*<\/turn_aborted>|# AGENTS\.md instructions for\b[\s\S]*)$/i;
 const CODEX_WAKE_RE = /^<(?:task-notification|subagent_notification)\b/i;
 const CODEX_SUMMARY_RE = /^(?:This session is being continued\b|Another language model started to solve this problem\b|<compaction_summary\b)/i;
+const CODEX_QUESTION_REPLY_RE = /^<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>$/i;
+const CODEX_SEND_USER_WRAPPER_RE = /^<(send_user_message_[a-z0-9_]+)>([\s\S]*?)<\/\1>$/i;
 const SHELL_WRAP = /^\/(?:usr\/)?bin\/(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/;
+
+interface CodexQuestionReplyEntry {
+  question: string;
+  answer: string | string[];
+  callId?: string;
+  index?: number;
+}
+
+type CodexWrapperParse =
+  | { kind: 'question_reply'; callId?: string; entries: CodexQuestionReplyEntry[] }
+  | { kind: 'wrapper_other' };
+
+function parseQuestionItemId(raw: unknown): { callId?: string; index?: number } {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const callId = typeof parsed[1] === 'string' && parsed[1].trim() ? parsed[1].trim() : undefined;
+      const idx = typeof parsed[2] === 'number' && Number.isInteger(parsed[2]) && parsed[2] >= 0 ? parsed[2] : undefined;
+      return { ...(callId ? { callId } : {}), ...(idx !== undefined ? { index: idx } : {}) };
+    }
+  } catch {
+    // Non-JSON questionItemId: fall back to positional ids.
+  }
+  return {};
+}
+
+function parseCodexQuestionReply(text: string): CodexWrapperParse | undefined {
+  const trimmed = text.trim();
+  const qMatch = CODEX_QUESTION_REPLY_RE.exec(trimmed);
+  if (!qMatch) {
+    return CODEX_SEND_USER_WRAPPER_RE.test(trimmed) ? { kind: 'wrapper_other' } : undefined;
+  }
+  const inner = qMatch[1]!.trim();
+  if (!inner) return { kind: 'wrapper_other' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(inner);
+  } catch {
+    return { kind: 'wrapper_other' };
+  }
+  const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : [];
+  const entries: CodexQuestionReplyEntry[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const question = typeof obj.question === 'string' ? obj.question.trim() : typeof obj.title === 'string' ? obj.title.trim() : '';
+    const answerRaw = obj.answer ?? obj.answers ?? obj.selected;
+    let answer: string | string[] | undefined;
+    if (typeof answerRaw === 'string') {
+      answer = answerRaw.trim();
+    } else if (Array.isArray(answerRaw)) {
+      const list = answerRaw.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
+      if (list.length) answer = list;
+    }
+    if (!question || answer === undefined) continue;
+    const meta = parseQuestionItemId(obj.questionItemId ?? obj.question_item_id);
+    entries.push({ question, answer, ...meta });
+  }
+  if (!entries.length) return { kind: 'wrapper_other' };
+  const callIds = new Set(entries.map((e) => e.callId).filter((c): c is string => !!c));
+  const callId = callIds.size === 1 ? [...callIds][0] : undefined;
+  return { kind: 'question_reply', ...(callId ? { callId } : {}), entries };
+}
 
 const oneLine = (s: string, max: number): string => {
   const t = s.replace(/\s+/g, ' ').trim();
@@ -90,7 +166,7 @@ export function codexInputLine(value: unknown): ClaudeInputLine | undefined {
     if (item.type === 'ContextCompaction') return { k: 'compact' };
     if (item.type !== 'UserMessage') return undefined;
     const text = extractUserPlainText(item);
-    if (!text) return undefined;
+    if (!text || parseCodexQuestionReply(text) !== undefined) return undefined;
     const slash = SLASH_CMD.exec(text)?.[1];
     return slash ? { k: 'command', name: slash } : { k: 'prompt', text };
   }
@@ -104,7 +180,7 @@ export function codexInputLine(value: unknown): ClaudeInputLine | undefined {
             ? extractUserPlainText(p)
             : '';
     const cleaned = raw.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
-    if (!cleaned || CODEX_NOISE_RE.test(cleaned) || CODEX_WAKE_RE.test(cleaned)) return undefined;
+    if (!cleaned || CODEX_NOISE_RE.test(cleaned) || CODEX_WAKE_RE.test(cleaned) || parseCodexQuestionReply(cleaned) !== undefined) return undefined;
     const slash = SLASH_CMD.exec(cleaned)?.[1];
     return slash ? { k: 'command', name: slash } : { k: 'prompt', text: cleaned };
   }
@@ -134,6 +210,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.completed':
     case 'plan.updated':
     case 'diff.updated':
+    case 'request.resolved':
     case 'usage':
       return 'detail';
     default:
@@ -331,10 +408,20 @@ interface CodexTurn {
   diff?: Map<string, { added: number; removed: number }>;
 }
 
-function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[] } {
+type ParsedCodexUser =
+  | { kind: 'user' | 'wake' | 'summary' | 'none'; title: string; fullText?: string; summaryChars?: number; media: ItemMedia[] }
+  | { kind: 'question_reply'; callId?: string; entries: CodexQuestionReplyEntry[]; media: ItemMedia[] };
+
+function parseUserMessage(item: Line): ParsedCodexUser {
   const texts: string[] = [];
   const rawTexts: string[] = [];
   const media: ItemMedia[] = [];
+  if (typeof item.text === 'string') {
+    const trimmed = item.text.trim();
+    if (trimmed) rawTexts.push(trimmed);
+    const cleaned = item.text.replace(BROWSER_CTX, '').replace(CODEX_STRIP_BLOCKS, '').trim();
+    if (cleaned && !CODEX_NOISE_RE.test(cleaned)) texts.push(cleaned);
+  }
   const content = Array.isArray(item.content) ? (item.content as Line[]) : [];
   for (const part of content) {
     if (!part || typeof part !== 'object') continue;
@@ -352,6 +439,11 @@ function parseUserMessage(item: Line): { kind: 'user' | 'wake' | 'summary' | 'no
   const plain = texts.join('\n').trim();
   const rawJoined = rawTexts.join('\n').trim();
   if (!media.length && !plain && rawJoined) return { kind: 'none', title: '', media };
+  if (!media.length && plain) {
+    const wrapped = parseCodexQuestionReply(plain);
+    if (wrapped?.kind === 'question_reply') return { kind: 'question_reply', ...(wrapped.callId ? { callId: wrapped.callId } : {}), entries: wrapped.entries, media };
+    if (wrapped?.kind === 'wrapper_other') return { kind: 'none', title: '', media };
+  }
   if (!media.length && CODEX_SUMMARY_RE.test(plain)) {
     return { kind: 'summary', title: 'compaction summary', summaryChars: plain.length, media };
   }
@@ -393,6 +485,10 @@ export class CodexTranscriptParser {
   private out: HarnessEvent[] = [];
   private ts = 0;
   private seq = 0;
+  /** Question metadata cached passively from `response_item` `request_user_input*` calls, keyed by `call_id`. */
+  private readonly pendingQuestions = new Map<string, Array<{ header?: string; options?: Array<{ label: string; description?: string }> }>>();
+  /** Request ids already emitted for `<send_user_message_question_reply>` (dedups `user_message` + `item_completed`). */
+  private readonly emittedReplies = new Set<string>();
 
   constructor(private readonly o: CodexParserOptions) {}
 
@@ -462,6 +558,9 @@ export class CodexTranscriptParser {
         break;
       case 'compacted':
         this.onCompactedLine(v.payload as Line | undefined, ord);
+        break;
+      case 'response_item':
+        this.cacheResponseQuestion(v.payload as Line | undefined);
         break;
       case 'event_msg':
         this.onEventMsg(v.payload as Line | undefined, ord);
@@ -605,6 +704,61 @@ export class CodexTranscriptParser {
       case 'UserMessage': {
         const u = parseUserMessage(item);
         if (u.kind === 'none') return;
+        if (u.kind === 'question_reply') {
+          this.activeCompaction = undefined;
+          const turn = this.ensureTurn(ord, 'foreign', rawTurnId);
+          const requestId = u.callId ? `q:${this.o.fileKey}:${u.callId}` : `q:${this.o.fileKey}:${itemId}`;
+          const contentSig = `sig:${turn.turnId}:${JSON.stringify(u.entries.map((e) => [e.question, e.answer, e.callId ?? null, e.index ?? null]))}`;
+          if (this.emittedReplies.has(requestId) || this.emittedReplies.has(contentSig)) return;
+          this.emittedReplies.add(requestId);
+          this.emittedReplies.add(contentSig);
+          while (this.emittedReplies.size > 400) {
+            const oldest = this.emittedReplies.values().next().value;
+            if (oldest !== undefined) this.emittedReplies.delete(oldest);
+          }
+          this.results += 1;
+          const cached = u.callId ? this.pendingQuestions.get(u.callId) : undefined;
+          if (u.callId) this.pendingQuestions.delete(u.callId);
+          const questions: RequestQuestion[] = [];
+          const answers: Record<string, string | string[]> = {};
+          const usedIds = new Set<string>();
+          u.entries.forEach((entry, i) => {
+            const baseIdx = entry.index ?? i;
+            let qid = `q${baseIdx}`;
+            if (usedIds.has(qid)) {
+              let next = i;
+              while (usedIds.has(`q${next}`)) next++;
+              qid = `q${next}`;
+            }
+            usedIds.add(qid);
+            const meta = cached?.[baseIdx] ?? cached?.[i];
+            questions.push({
+              id: qid,
+              text: entry.question,
+              ...(meta?.header ? { header: meta.header } : {}),
+              ...(meta?.options?.length ? { options: meta.options } : {}),
+            });
+            answers[qid] = entry.answer;
+          });
+          this.emit({
+            t: 'request.opened',
+            requestId,
+            kind: 'question',
+            title: oneLine(questions[0]!.text, TITLE_MAX) || 'Question',
+            risk: {},
+            questions,
+            allowedDecisions: [],
+            allowAlways: false,
+            defaultDeny: false,
+          });
+          this.emit({
+            t: 'request.resolved',
+            requestId,
+            decision: { kind: 'answer', answers },
+            by: { kind: 'human', where: 'terminal' },
+          });
+          return;
+        }
         if (u.kind === 'summary') {
           const msg = u.summaryChars && u.summaryChars > 0 ? `compaction summary (${u.summaryChars} chars)` : 'compaction summary';
           this.emitDetailNotice(msg, `summary:${itemId}`);
@@ -675,7 +829,8 @@ export class CodexTranscriptParser {
         const rawCmd = typeof item.command === 'string' ? item.command : Array.isArray(item.command) ? item.command.join(' ') : '';
         const cmd = stripShellWrapper(rawCmd);
         const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
-        const isError = item.status === 'failed' || (exitCode !== undefined && exitCode !== 0);
+        const isDeclined = item.status === 'declined';
+        const isError = !isDeclined && (item.status === 'failed' || (exitCode !== undefined && exitCode !== 0));
         const out = typeof item.aggregated_output === 'string' ? item.aggregated_output : typeof item.formatted_output === 'string' ? item.formatted_output : '';
         const p = clipPreview(out, maxPreview);
         const detail = commandActionsDetail(item.command_actions ?? item.commandActions, this.o.cwd);
@@ -683,7 +838,7 @@ export class CodexTranscriptParser {
           itemId,
           type: 'command',
           title: cmd ? `Bash: ${oneLine(cmd, 80)}` : 'Bash',
-          status: isError ? 'failed' : 'completed',
+          status: isDeclined ? 'declined' : isError ? 'failed' : 'completed',
           ...(cmd ? { inputSummary: oneLine(cmd, 120) } : {}),
           result: { preview: p.preview, truncated: p.truncated, isError },
           ...(detail ? { detail } : {}),
@@ -882,6 +1037,47 @@ export class CodexTranscriptParser {
       }
       default:
         return;
+    }
+  }
+
+  private cacheResponseQuestion(payload: Line | undefined): void {
+    if (!payload || typeof payload !== 'object' || payload.type !== 'function_call') return;
+    const name = typeof payload.name === 'string' ? payload.name : '';
+    if (name !== 'request_user_input' && name !== 'request_user_input_async') return;
+    const callId = typeof payload.call_id === 'string' && payload.call_id.trim() ? payload.call_id.trim() : undefined;
+    if (!callId) return;
+    let args: Record<string, unknown> | undefined;
+    if (typeof payload.arguments === 'string') {
+      try {
+        const parsed = JSON.parse(payload.arguments) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+      } catch {}
+    } else if (payload.arguments && typeof payload.arguments === 'object' && !Array.isArray(payload.arguments)) {
+      args = payload.arguments as Record<string, unknown>;
+    }
+    const rawQs = Array.isArray(args?.questions) ? (args!.questions as Line[]) : [];
+    if (!rawQs.length) return;
+    const metas = rawQs.map((q) => {
+      const header = typeof q?.header === 'string' && q.header.trim() ? q.header.trim().slice(0, 200) : undefined;
+      const options: Array<{ label: string; description?: string }> = [];
+      if (Array.isArray(q?.options)) {
+        for (const opt of q.options as unknown[]) {
+          if (typeof opt === 'string' && opt.trim()) {
+            options.push({ label: opt.trim() });
+          } else if (opt && typeof opt === 'object') {
+            const o = opt as Record<string, unknown>;
+            const label = typeof o.label === 'string' && o.label.trim() ? o.label.trim() : typeof o.title === 'string' && o.title.trim() ? o.title.trim() : '';
+            const desc = typeof o.description === 'string' && o.description.trim() ? o.description.trim() : undefined;
+            if (label) options.push({ label, ...(desc ? { description: desc } : {}) });
+          }
+        }
+      }
+      return { ...(header ? { header } : {}), ...(options.length ? { options } : {}) };
+    });
+    this.pendingQuestions.set(callId, metas);
+    if (this.pendingQuestions.size > 100) {
+      const oldest = this.pendingQuestions.keys().next().value;
+      if (oldest !== undefined) this.pendingQuestions.delete(oldest);
     }
   }
 

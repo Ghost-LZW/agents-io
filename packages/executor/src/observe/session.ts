@@ -1009,7 +1009,14 @@ export class ObserveSession implements HarnessSession {
     const list = await this.o.observer.snapshot(this.o.pace.scanMs);
     const owner = this.target?.owner ?? this.awaiting?.owner;
     const now = owner !== undefined ? list.find((l) => l.owner === owner) : list.find((l) => l.entry.bound && l.entry.nativeId === this.native && l.path !== undefined);
-    if (!now) return this.o.observer.failed ? 'wait' : 'gone';
+    if (!now) {
+      if (this.o.observer.failed) return 'wait';
+      // Never declare a process exited while the exact `pid:startSec` owner is still in the latest `ps`
+      // snapshot and alive (handles transient discovery/herdr/subagent unlisting while staying immune to PID reuse).
+      const pid = this.target?.pid ?? this.awaiting?.pid;
+      if (owner !== undefined && pid !== undefined && this.o.observer.ownerAlive(owner) && this.o.alive(pid)) return 'wait';
+      return 'gone';
+    }
     if (!this.target && !(now.entry.bound && now.path && now.entry.nativeId)) return 'wait';
     return now;
   }

@@ -136,6 +136,21 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     expect(lines).toContain('item.completed user:u-0301:0 user_message completed Which database should we use? [1 image]');
     expect(lines).toContain('item.started toolu_ask1 tool AskUserQuestion: Which one do you prefer?');
     expect(lines.filter((l) => l.startsWith('item.completed toolu_ask1'))).toHaveLength(1);
+    // Falls back to tool_use.input.questions when toolUseResult.questions is empty.
+    expect(events.find((e) => e.body.t === 'request.opened')?.body).toMatchObject({
+      kind: 'question',
+      questions: [
+        {
+          id: 'q0',
+          text: 'Which one do you prefer?',
+          header: 'Database',
+          options: [
+            { label: 'SQLite', description: 'one file' },
+            { label: 'Postgres', description: 'a server' },
+          ],
+        },
+      ],
+    });
     expect(events.find((e) => e.body.t === 'session.compacted')?.body).toEqual({
       t: 'session.compacted',
       scope: 'context',
@@ -478,5 +493,92 @@ describe('Claude Code transcript parser (observe-only §4.3)', () => {
     ]);
     expect(onceKey(diffs[0]!)).toBeDefined();
     expect(onceKey(diffs[0]!)).not.toBe(onceKey(diffs[1]!));
+  });
+
+  it('emits structured request.opened + request.resolved (human/terminal) when AskUserQuestion completes, with deterministic onceKey', () => {
+    const p = new ClaudeTranscriptParser({ fileKey: 'asktest1', cwd: '/home/dev/repo', now: () => 2000 });
+    const events = [
+      { type: 'user', uuid: 'u1', promptId: 'p-ask', message: { role: 'user', content: 'Help me choose' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_ask_9',
+              name: 'AskUserQuestion',
+              input: {
+                questions: [
+                  {
+                    question: 'Which cache backend?',
+                    header: 'Cache',
+                    options: [
+                      { label: 'Redis', description: 'In-memory' },
+                      { label: 'SQLite', description: 'Embedded' },
+                    ],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'u2',
+        toolUseResult: {
+          questions: [
+            {
+              question: 'Which cache backend?',
+              header: 'Cache',
+              options: [
+                { label: 'Redis', description: 'In-memory' },
+                { label: 'SQLite', description: 'Embedded' },
+              ],
+            },
+          ],
+          answers: { 'Which cache backend?': 'SQLite' },
+        },
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_ask_9', content: 'Your questions have been answered: "Which cache backend?"="SQLite".' }],
+        },
+      },
+      { type: 'assistant', uuid: 'a2', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Using SQLite.' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', durationMs: 300, uuid: 's1' },
+    ].flatMap((l) => p.line(l));
+
+    const opened = events.find((e) => e.body.t === 'request.opened')!;
+    const resolved = events.find((e) => e.body.t === 'request.resolved')!;
+    expect(opened.body).toMatchObject({
+      t: 'request.opened',
+      requestId: 'q:asktest1:toolu_ask_9',
+      kind: 'question',
+      title: 'Which cache backend?',
+      questions: [
+        {
+          id: 'q0',
+          text: 'Which cache backend?',
+          header: 'Cache',
+          options: [
+            { label: 'Redis', description: 'In-memory' },
+            { label: 'SQLite', description: 'Embedded' },
+          ],
+        },
+      ],
+      allowedDecisions: [],
+    });
+    expect(resolved.body).toEqual({
+      t: 'request.resolved',
+      requestId: 'q:asktest1:toolu_ask_9',
+      decision: { kind: 'answer', answers: { q0: 'SQLite' } },
+      by: { kind: 'human', where: 'terminal' },
+    });
+    expect(onceKey(opened)).toBe('request.opened:q:asktest1:toolu_ask_9');
+    expect(onceKey(resolved)).toBe('request.resolved:q:asktest1:toolu_ask_9');
   });
 });

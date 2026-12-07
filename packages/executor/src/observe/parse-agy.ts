@@ -1,7 +1,19 @@
 import { createHash } from 'node:crypto';
 import { extname, isAbsolute, relative } from 'node:path';
 import { countLineDiff } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, parseModelContextWindow, type Body, type BodyOf, type ContextUsage, type HarnessEvent, type ItemDetail, type ItemFileChange, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import {
+  clipCompactionSummary,
+  parseModelContextWindow,
+  type Body,
+  type BodyOf,
+  type ContextUsage,
+  type HarnessEvent,
+  type ItemDetail,
+  type ItemFileChange,
+  type ItemMedia,
+  type ItemSummary,
+  type RequestQuestion,
+} from '@agents-io/protocol';
 
 type PlanStep = BodyOf<'plan.updated'>['steps'][number];
 
@@ -285,6 +297,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.completed':
     case 'plan.updated':
     case 'diff.updated':
+    case 'request.resolved':
     case 'usage':
       return 'detail';
     default:
@@ -549,8 +562,64 @@ function classifyTool(name: string, args: Record<string, unknown>, rawArgs?: unk
 
 interface OpenTool {
   item: ItemSummary;
+  name?: string;
   readPath?: string;
   completeDetail?: ItemDetail;
+  askQuestions?: Array<{ index: number; question: RequestQuestion }>;
+}
+
+function parseAgyAskQuestions(args: Record<string, unknown>): Array<{ index: number; question: RequestQuestion }> | undefined {
+  const raw = args.questions;
+  const arr = typeof raw === 'string' ? (() => { try { return JSON.parse(raw) as unknown; } catch { return undefined; } })() : raw;
+  if (!Array.isArray(arr) || !arr.length) return undefined;
+  const out: Array<{ index: number; question: RequestQuestion }> = [];
+  arr.forEach((entry, i) => {
+    if (!entry || typeof entry !== 'object') return;
+    const q = entry as Record<string, unknown>;
+    const text = typeof q.question === 'string' && q.question.trim() ? q.question.trim() : '';
+    if (!text) return;
+    const options: Array<{ label: string; description?: string }> = [];
+    if (Array.isArray(q.options)) {
+      for (const opt of q.options as unknown[]) {
+        if (typeof opt === 'string' && opt.trim()) options.push({ label: opt.trim() });
+        else if (opt && typeof opt === 'object') {
+          const o = opt as Record<string, unknown>;
+          const label = typeof o.label === 'string' && o.label.trim() ? o.label.trim() : '';
+          const description = typeof o.description === 'string' && o.description.trim() ? o.description.trim() : undefined;
+          if (label) options.push({ label, ...(description ? { description } : {}) });
+        }
+      }
+    }
+    out.push({
+      index: i,
+      question: {
+        id: `q${i}`,
+        text,
+        ...(options.length ? { options } : {}),
+        ...(q.is_multi_select === true || q.multiSelect === true ? { multiSelect: true } : {}),
+      },
+    });
+  });
+  return out.length ? out : undefined;
+}
+
+function parseAgyAskAnswers(
+  content: string,
+  questions: Array<{ index: number; question: RequestQuestion }>,
+): Record<string, string | string[]> | undefined {
+  const byIndex = new Map(questions.map((entry) => [entry.index, entry.question.id]));
+  const answers: Record<string, string | string[]> = {};
+  const re = /^A(\d+):\s*(.+)$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const idx = Number(m[1]) - 1;
+    const val = m[2]!.trim();
+    if (!val || !Number.isInteger(idx) || idx < 0) continue;
+    const qid = byIndex.get(idx);
+    if (!qid) continue;
+    answers[qid] = val;
+  }
+  return Object.keys(answers).length ? answers : undefined;
 }
 
 interface AgyTurn {
@@ -588,6 +657,8 @@ export class AgyTranscriptParser {
   private runningCheckpoints = new Set<number>();
   /** Settled `CHECKPOINT` step indices already emitted (prevents duplicate emission on duplicate/rewritten lines). */
   private emittedCheckpoints = new Set<number>();
+  /** True right after a turn ended `interrupted`, so a trailing canceled step from the same cancel does not open a second turn. */
+  private lastTurnInterrupted = false;
 
   constructor(private readonly o: AgyParserOptions) {}
 
@@ -682,6 +753,7 @@ export class AgyTranscriptParser {
 
   private openTurn(stepIdx: number, initiator: 'foreign' | 'harness'): AgyTurn {
     if (this.turn) this.complete('completed');
+    this.lastTurnInterrupted = false;
     const turnId = `o:${this.o.fileKey}:s${stepIdx}`;
     const turn: AgyTurn = {
       turnId,
@@ -752,6 +824,9 @@ export class AgyTranscriptParser {
 
   private onPlannerResponse(v: Line, stepIdx: number): void {
     if (typeof v.model === 'string' && v.model.trim()) this.model = v.model.trim();
+    const cancelled = isAgyCancelledStatus(v.status);
+    // If a preceding canceled tool step already closed the turn as interrupted, a trailing canceled planner step is the same cancellation.
+    if (cancelled && !this.turn && this.lastTurnInterrupted) return;
     const turn = this.ensureTurn(stepIdx, 'harness');
     turn.hadPlanner = true;
     this.recordUsage(turn, stepIdx, v);
@@ -766,6 +841,23 @@ export class AgyTranscriptParser {
     const calls = Array.isArray(v.tool_calls) ? (v.tool_calls as Line[]).filter((c) => !!c && typeof c === 'object') : [];
     const text = typeof v.content === 'string' ? v.content.trim() : '';
     const running = isAgyRunningStatus(v.status);
+    const failed = !cancelled && isAgyFailedStatus(v.status);
+
+    if (cancelled) {
+      if (text && turn.emittedText.get(stepIdx) !== text) {
+        turn.emittedText.set(stepIdx, text);
+        turn.lastWords = text;
+        this.emit({ t: 'text.snapshot', text, final: false });
+      }
+      this.complete('interrupted');
+      return;
+    }
+
+    if (failed) {
+      const errText = (typeof v.error === 'string' && v.error.trim()) || text || 'planner error';
+      this.complete('failed', { code: 'api_error', retryable: false, message: oneLine(errText, 300) });
+      return;
+    }
 
     if (calls.length > 0) {
       // Emit this step's interim text before its tool calls (never accumulated across earlier steps).
@@ -780,6 +872,7 @@ export class AgyTranscriptParser {
           const name = typeof call.name === 'string' && call.name.trim() ? call.name.trim() : 'tool';
           const args = decodeAgyArgs(call.args);
           const info = classifyTool(name, args, call.args, this.o.cwd);
+          const askQuestions = name === 'ask_question' ? parseAgyAskQuestions(args) : undefined;
           const itemId = `ag:${this.o.fileKey}:s${stepIdx}:t${k}`;
           const item: ItemSummary = {
             itemId,
@@ -792,8 +885,10 @@ export class AgyTranscriptParser {
           };
           this.tools.set(itemId, {
             item,
+            name,
             ...(info.readPath ? { readPath: info.readPath } : {}),
             ...(info.completeDetail ? { completeDetail: info.completeDetail } : {}),
+            ...(askQuestions ? { askQuestions } : {}),
           });
           this.expectedTools.set(stepIdx + 1 + k, itemId);
           this.pendingQueue.push(itemId);
@@ -831,6 +926,9 @@ export class AgyTranscriptParser {
   private onGeneric(v: Line, stepIdx: number): void {
     // Still running: wait for the completed/error line (or in-place rewrite) before completing the tool item.
     if (isAgyRunningStatus(v.status)) return;
+    const cancelled = isAgyCancelledStatus(v.status);
+    // A trailing canceled tool step after the turn was already interrupted should not open a fresh turn.
+    if (cancelled && !this.turn) return;
     const turn = this.ensureTurn(stepIdx, 'harness');
     if (turn.completedGeneric.has(stepIdx)) return;
     turn.completedGeneric.add(stepIdx);
@@ -860,7 +958,8 @@ export class AgyTranscriptParser {
 
     const errText = typeof v.error === 'string' && v.error.trim() ? v.error.trim() : '';
     const rawContent = typeof v.content === 'string' ? stripToolTimestamps(v.content) : '';
-    const isError = errText !== '' || (typeof v.status === 'string' && v.status.trim().toUpperCase() === 'ERROR');
+    const isError = !cancelled && (errText !== '' || isAgyFailedStatus(v.status));
+    const isDeclined = isError && /\b(?:denied by user|user denied|rejected by user|user rejected)\b/i.test(errText || rawContent);
     const previewSource = errText || rawContent;
     const p = clipPreview(previewSource, this.o.previewChars ?? 400);
 
@@ -872,8 +971,8 @@ export class AgyTranscriptParser {
 
     const finalId = itemId ?? `ag:${this.o.fileKey}:s${stepIdx}:res`;
     const baseItem: ItemSummary = open?.item ?? { itemId: finalId, type: 'tool', title: 'tool', status: 'running' };
-    let detail: ItemDetail | undefined = isError ? baseItem.detail : (open?.completeDetail ?? baseItem.detail);
-    if (!isError && detail?.kind === 'file' && detail.files.length === 1) {
+    let detail: ItemDetail | undefined = isError || cancelled ? baseItem.detail : (open?.completeDetail ?? baseItem.detail);
+    if (!isError && !cancelled && detail?.kind === 'file' && detail.files.length === 1) {
       const f = detail.files[0]!;
       if (f.added === undefined && f.removed === undefined && !TRUNCATION_RE.test(rawContent)) {
         const fromOut = countUnifiedDiffOutput(rawContent);
@@ -882,13 +981,37 @@ export class AgyTranscriptParser {
     }
     const completedItem: ItemSummary = {
       ...baseItem,
-      status: isError ? 'failed' : 'completed',
+      status: cancelled ? 'skipped' : isDeclined ? 'declined' : isError ? 'failed' : 'completed',
       result: { preview: p.preview, truncated: p.truncated, isError },
       ...(media.length ? { media } : {}),
       ...(detail ? { detail } : {}),
     };
     this.emit({ t: 'item.completed', item: completedItem }, finalId);
-    if (!isError && detail?.kind === 'file') {
+    if (!isError && !cancelled && open?.askQuestions?.length) {
+      const answers = parseAgyAskAnswers(rawContent, open.askQuestions);
+      if (answers) {
+        const questions = open.askQuestions.map((entry) => entry.question);
+        const requestId = `q:${this.o.fileKey}:s${stepIdx}`;
+        this.emit({
+          t: 'request.opened',
+          requestId,
+          kind: 'question',
+          title: oneLine(questions[0]!.text, TITLE_MAX) || 'Question',
+          risk: {},
+          questions,
+          allowedDecisions: [],
+          allowAlways: false,
+          defaultDeny: false,
+        });
+        this.emit({
+          t: 'request.resolved',
+          requestId,
+          decision: { kind: 'answer', answers },
+          by: { kind: 'human', where: 'terminal' },
+        });
+      }
+    }
+    if (!isError && !cancelled && detail?.kind === 'file') {
       const counted = detail.files.filter((f) => f.path && (f.added !== undefined || f.removed !== undefined));
       if (counted.length > 0) {
         const turnDiff = (turn.diff ??= new Map<string, { added: number; removed: number }>());
@@ -903,6 +1026,9 @@ export class AgyTranscriptParser {
         }
         if (moved) this.emit({ t: 'diff.updated', files: [...turnDiff].slice(0, 500).map(([fp, c]) => ({ path: fp, ...c })) });
       }
+    }
+    if (cancelled && this.tools.size === 0) {
+      this.complete('interrupted');
     }
   }
 
@@ -1035,6 +1161,7 @@ export class AgyTranscriptParser {
     const context = t.lastContext;
     if (usage || context) this.emit({ t: 'usage', usage: usage ?? {}, ...(context ? { context } : {}) });
     this.emit({ t: 'turn.completed', turnId: t.turnId, status, ...(usage ? { usage } : {}), ...(error ? { error } : {}) });
+    this.lastTurnInterrupted = status === 'interrupted';
     this.turn = undefined;
   }
 

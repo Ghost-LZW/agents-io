@@ -80,6 +80,29 @@ describe('an observe binding on the host (observe-only §2.3)', () => {
     expect(filterExecutorEvent(ev(1, { t: 'notice', code: 'continuity', message: 'x' }), JID, c).event?.body).toMatchObject({ code: 'other' });
     expect(filterExecutorEvent(ev(2, { t: 'notice', code: 'session_ended', message: 'x' } as never), JID, c).event?.body).toMatchObject({ code: 'other' });
   });
+
+  it('preserves by { kind: human, where: terminal } on observed request.resolved while stripping spoofed principal fields', () => {
+    const obs = ctx(new FakeLog(), true);
+    const driven = ctx(new FakeLog(), false);
+    const resolvedBody = {
+      t: 'request.resolved' as const,
+      requestId: 'q:fk:call_1',
+      decision: { kind: 'answer' as const, answers: { q0: 'Option A' } },
+      by: { kind: 'human' as const, id: 'spoofed-principal', via: 'spoofed-via', where: 'terminal' },
+    };
+    expect(filterExecutorEvent(ev(1, resolvedBody), JID, obs).event?.body).toMatchObject({
+      t: 'request.resolved',
+      requestId: 'q:fk:call_1',
+      decision: { kind: 'answer', answers: { q0: 'Option A' } },
+      by: { kind: 'human', where: 'terminal' },
+    });
+    expect((filterExecutorEvent(ev(1, resolvedBody), JID, obs).event?.body as { by: Record<string, unknown> }).by).not.toHaveProperty('id');
+    expect((filterExecutorEvent(ev(1, resolvedBody), JID, obs).event?.body as { by: Record<string, unknown> }).by).not.toHaveProperty('via');
+    // Driven sessions (and non-terminal `by`) still rewrite to `harness`.
+    expect(filterExecutorEvent(ev(2, resolvedBody), JID, driven).event?.body).toMatchObject({
+      by: { kind: 'harness', id: `executor:${MACHINE}` },
+    });
+  });
 });
 
 describe('adopting a terminal agent the host already follows (observe-only §2.3)', () => {

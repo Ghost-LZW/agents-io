@@ -442,4 +442,148 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     expect(fail.item.result?.isError).toBe(true);
     expect(evs2.filter((e) => e.body.t === 'diff.updated')).toHaveLength(0);
   });
+
+  it('maps <send_user_message_question_reply> to structured request.opened + request.resolved (human/terminal), never a raw user_message or receipt', () => {
+    const replyText = `<send_user_message_question_reply>\n${JSON.stringify([
+      {
+        questionItemId: JSON.stringify(['request_user_input_async', 'call_q123', 0]),
+        question: 'Which deployment target should we use?',
+        answer: 'Staging first',
+      },
+    ])}\n</send_user_message_question_reply>`;
+    const itemLine = {
+      timestamp: '2026-12-06T10:02:05.000Z',
+      ordinal: 12,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        turn_id: 't-q1',
+        item: {
+          type: 'UserMessage',
+          id: 'um-reply-1',
+          content: [{ type: 'text', text: replyText }],
+        },
+      },
+    };
+    const legacyLine = {
+      timestamp: '2026-12-06T10:02:05.100Z',
+      ordinal: 13,
+      type: 'event_msg',
+      payload: { type: 'user_message', turn_id: 't-q1', message: replyText },
+    };
+
+    // Never a typed-input prompt receipt.
+    expect(codexInputLine(itemLine)).toBeUndefined();
+    expect(codexInputLine(legacyLine)).toBeUndefined();
+
+    const evs = parseLines([
+      { timestamp: '2026-12-06T10:02:00.000Z', ordinal: 10, type: 'event_msg', payload: { type: 'task_started', turn_id: 't-q1' } },
+      {
+        timestamp: '2026-12-06T10:02:01.000Z',
+        ordinal: 11,
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'request_user_input_async',
+          call_id: 'call_q123',
+          arguments: JSON.stringify({
+            questions: [{ title: 'Which deployment target should we use?', options: ['Staging first', 'Production directly'] }],
+          }),
+        },
+      },
+      itemLine,
+      // Duplicate legacy user_message for the same reply must be deduplicated.
+      legacyLine,
+      {
+        timestamp: '2026-12-06T10:02:06.000Z',
+        ordinal: 14,
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't-q1',
+          item: { type: 'UserMessage', id: 'um-unknown-wrap', content: [{ type: 'text', text: '<send_user_message_internal_ack>not-json</send_user_message_internal_ack>' }] },
+        },
+      },
+      {
+        timestamp: '2026-12-06T10:02:07.000Z',
+        ordinal: 15,
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't-q1',
+          item: { type: 'CommandExecution', id: 'cmd-declined', command: 'rm -rf tmp', status: 'declined' },
+        },
+      },
+      { timestamp: '2026-12-06T10:02:08.000Z', ordinal: 16, type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-q1', last_agent_message: 'Deploying to staging.' } },
+    ]);
+
+    // Zero raw wrapper text or user_message items.
+    expect(JSON.stringify(evs)).not.toContain('send_user_message_question_reply');
+    expect(JSON.stringify(evs)).not.toContain('send_user_message_internal_ack');
+    expect(evs.filter((e) => e.body.t === 'item.completed' && e.body.item.type === 'user_message')).toHaveLength(0);
+
+    // Exactly one request.opened + one request.resolved with structured question and answer.
+    const opened = evs.filter((e) => e.body.t === 'request.opened');
+    const resolved = evs.filter((e) => e.body.t === 'request.resolved');
+    expect(opened).toHaveLength(1);
+    expect(resolved).toHaveLength(1);
+    expect(opened[0]!.body).toMatchObject({
+      t: 'request.opened',
+      requestId: 'q:cx123456:call_q123',
+      kind: 'question',
+      title: 'Which deployment target should we use?',
+      questions: [
+        {
+          id: 'q0',
+          text: 'Which deployment target should we use?',
+          options: [{ label: 'Staging first' }, { label: 'Production directly' }],
+        },
+      ],
+      allowedDecisions: [],
+      allowAlways: false,
+      defaultDeny: false,
+    });
+    expect(resolved[0]!.body).toEqual({
+      t: 'request.resolved',
+      requestId: 'q:cx123456:call_q123',
+      decision: { kind: 'answer', answers: { q0: 'Staging first' } },
+      by: { kind: 'human', where: 'terminal' },
+    });
+
+    // Declined CommandExecution preserves declined status.
+    const cmd = evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'cmd-declined')!.body as { item: ItemSummary };
+    expect(cmd.item.status).toBe('declined');
+    expect(cmd.item.result?.isError).toBe(false);
+
+    // Non-question wrapper with question-shaped JSON is dropped (never falsely resolved), and replies without callId deduplicate & avoid duplicate qN keys.
+    const noCallReply = `<send_user_message_question_reply>${JSON.stringify([
+      { questionItemId: JSON.stringify(['req', '', 1]), question: 'First?', answer: 'Alpha' },
+      { questionItemId: JSON.stringify(['req', '', 1]), question: 'Second?', answer: 'Beta' },
+    ])}</send_user_message_question_reply>`;
+    const evsDup = parseLines([
+      { timestamp: '2026-12-06T10:03:00.000Z', ordinal: 1, type: 'event_msg', payload: { type: 'task_started', turn_id: 't-q2' } },
+      {
+        timestamp: '2026-12-06T10:03:01.000Z',
+        ordinal: 2,
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't-q2',
+          item: { type: 'UserMessage', id: 'um-ack', content: [{ type: 'text', text: '<send_user_message_internal_ack>[{"question":"Ack?","answer":"ok"}]</send_user_message_internal_ack>' }] },
+        },
+      },
+      { timestamp: '2026-12-06T10:03:02.000Z', ordinal: 3, type: 'event_msg', payload: { type: 'user_message', turn_id: 't-q2', message: noCallReply } },
+      {
+        timestamp: '2026-12-06T10:03:02.100Z',
+        ordinal: 4,
+        type: 'event_msg',
+        payload: { type: 'item_completed', turn_id: 't-q2', item: { type: 'UserMessage', id: 'um-nocall', content: [{ type: 'text', text: noCallReply }] } },
+      },
+      { timestamp: '2026-12-06T10:03:03.000Z', ordinal: 5, type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-q2' } },
+    ]);
+    expect(evsDup.filter((e) => e.body.t === 'request.opened')).toHaveLength(1);
+    const resDup = evsDup.filter((e) => e.body.t === 'request.resolved');
+    expect(resDup).toHaveLength(1);
+    expect(resDup[0]!.body).toMatchObject({ decision: { kind: 'answer', answers: { q1: 'Alpha', q2: 'Beta' } } });
+  });
 });

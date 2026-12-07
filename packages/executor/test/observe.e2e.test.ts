@@ -248,6 +248,7 @@ describe('a terminal agent adopted into the host (observe-only 1b)', () => {
     const end = await waitFor('the second turn to end', () => bodiesOf(key, 'turn.completed').find((b) => b.turnId === 'o:p-0002'), 30_000, logs);
     expect(end).toMatchObject({ status: 'ambiguous', error: { code: 'process_exited' } });
     await waitFor('session_ended', () => bodiesOf(key, 'notice').find((b) => b.code === 'session_ended'), 30_000, logs);
+    expect(bodiesOf(key, 'notice').filter((b) => b.code === 'other' && b.message === 'the terminal agent exited')).toHaveLength(0);
     checkLog(key);
   }, 120_000);
 });

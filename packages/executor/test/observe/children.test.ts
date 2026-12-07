@@ -520,4 +520,67 @@ describe('harness-spawned subagents are children, never standalone agents (EX-9)
     expect(isClaudeSubagentPath('/tmp/subagents/claude-home/projects/demo/parent-uuid.jsonl', 'parent-uuid')).toBe(false);
     expect(isClaudeSubagentPath('/tmp/claude-home/projects/demo/parent-uuid/subagents/agent-aprompt_suggestion-1.jsonl')).toBe(true);
   });
+
+  it('keeps an already-bound parent agy process listed and bound when herdr transiently reports its in-process subagent on the same pane #EX-9', async () => {
+    const base = workDir();
+    const agyHome = join(base, 'agy');
+    const parentId = '99999999-9999-4999-8999-999999999999';
+    const childId = '88888888-8888-4888-8888-888888888888';
+
+    writeJsonl(
+      join(agyHome, 'brain', parentId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(T * 1000).toISOString(), content: '<USER_REQUEST>\nWork\n</USER_REQUEST>' }],
+      T + 10,
+    );
+    writeJsonl(
+      join(agyHome, 'brain', childId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        {
+          step_index: 0,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          role: 'Reviewer',
+          created_at: new Date((T + 5) * 1000).toISOString(),
+          content: `[Message] timestamp=2026-12-07T00:00:00Z sender=${parentId} content=Review`,
+        },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', content: 'Reviewing' },
+      ],
+      T + 15,
+    );
+
+    const procs: FakeProc[] = [
+      { pid: 100, ppid: 1, tty: null, startSec: T - 50, command: 'herdr' },
+      { pid: 101, ppid: 100, tty: 'ttys001', startSec: T - 10, command: '-zsh' },
+      { pid: 200, ppid: 101, tty: 'ttys001', startSec: T + 1, command: 'agy' },
+    ];
+    let reportedSession = parentId;
+    const herdrExec: HerdrExec = async (_path, args) => {
+      return fakeHerdrExec({
+        agents: [{ paneId: 'p1', shellPid: 101, agent: 'agy', status: 'working', session: { kind: 'id', value: reportedSession } }],
+      })(_path, args, 1000);
+    };
+    const observer = new Observer({
+      claudeConfigDirs: [],
+      codexHomes: [],
+      agyHomes: [agyHome],
+      ps: () => psText(procs),
+      uid: 501,
+      herdrExec,
+      now: () => (T + 20) * 1000,
+    });
+
+    // Scan 1: parent binds normally.
+    const first = await observer.scan();
+    expect(first).toHaveLength(1);
+    expect(first[0]!.entry).toMatchObject({ kind: 'agy', nativeId: parentId, bound: true });
+
+    // Scan 2: herdr momentarily flips to the in-process subagent id on the SAME pane/process.
+    reportedSession = childId;
+    const second = await observer.scan();
+    expect(second).toHaveLength(1);
+    expect(second[0]!.owner).toBe(first[0]!.owner);
+    expect(second[0]!.entry).toMatchObject({ kind: 'agy', nativeId: parentId, bound: true, runningChildren: 1 });
+    expect(second[0]!.entry.children).toEqual([expect.objectContaining({ id: childId, parent: parentId, state: 'running' })]);
+  });
 });

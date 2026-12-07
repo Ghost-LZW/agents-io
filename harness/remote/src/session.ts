@@ -473,7 +473,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
       if (fx.deny !== undefined) this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
-      if (!out.event) {
+      const redundantObserveExit =
+        ev.closed &&
+        this.observe &&
+        out.event?.body.t === 'notice' &&
+        out.event.body.code === 'other' &&
+        out.event.body.message === 'the terminal agent exited';
+      if (!out.event || redundantObserveExit) {
         this.host.droppedX(this.bid, ev.x);
       } else {
         yield out.event;

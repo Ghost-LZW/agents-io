@@ -416,4 +416,110 @@ describe('Antigravity CLI (agy) passive transcript parser (observe-only §15)', 
       },
     ]);
   });
+
+  it('maps CANCELED PLANNER_RESPONSE and GENERIC steps to turn.completed interrupted once (not failed, not process_exited) and continues cleanly', () => {
+    const evs = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-07T01:00:00Z', content: '<USER_REQUEST>\nFirst task\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'CANCELED', created_at: '2026-12-07T01:00:05Z', model: 'model-a', input_tokens: 100, output_tokens: 12, thinking: 'Starting work', tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 10"' } }] },
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-07T01:00:10Z', content: '<USER_REQUEST>\nSecond task\n</USER_REQUEST>' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-07T01:00:11Z', model: 'model-a', tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 30"' } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'CANCELED', created_at: '2026-12-07T01:00:13Z', content: 'Command canceled by user' },
+      // A stray trailing canceled tool step or planner step after the turn already closed must not open another turn.
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'CANCELED', created_at: '2026-12-07T01:00:13Z', content: 'Canceled' },
+      { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'CANCELED', created_at: '2026-12-07T01:00:13Z', model: 'model-a', content: '' },
+      { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-07T01:00:15Z', content: '<USER_REQUEST>\nThird task\n</USER_REQUEST>' },
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-07T01:00:16Z', model: 'model-a', content: 'All set.' },
+    ]);
+
+    const completions = evs.filter((e) => e.body.t === 'turn.completed').map((e) => e.body);
+    expect(completions).toEqual([
+      expect.objectContaining({ turnId: 'o:ag123456:s0', status: 'interrupted' }),
+      expect.objectContaining({ turnId: 'o:ag123456:s2', status: 'interrupted' }),
+      expect.objectContaining({ turnId: 'o:ag123456:s7', status: 'completed' }),
+    ]);
+    for (const c of completions) expect(c).not.toHaveProperty('error');
+    expect(evs.filter((e) => e.body.t === 'notice')).toHaveLength(0);
+    // Canceled PLANNER_RESPONSE does not emit item.started for its unexecuted tool_calls.
+    expect(evs.some((e) => e.body.t === 'item.started' && e.body.item.itemId === 'ag:ag123456:s1:t0')).toBe(false);
+    // Canceled GENERIC tool step completes as skipped (not failed/completed).
+    const skipped = evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'ag:ag123456:s3:t0')!.body as { item: ItemSummary };
+    expect(skipped.item.status).toBe('skipped');
+  });
+
+  it('emits structured request.opened + request.resolved (human/terminal) when ask_question completes', () => {
+    const evs = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-07T01:01:00Z', content: '<USER_REQUEST>\nPick one\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-07T01:01:01Z',
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: { questions: JSON.stringify([{ question: 'Pick a color', options: ['Red', 'Blue'], is_multi_select: false }]) },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-07T01:01:05Z',
+        content: 'Created At: 2026-12-07T01:01:01Z\nCompleted At: 2026-12-07T01:01:05Z\nDuration: 4s\nA1: Blue',
+      },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-07T01:01:06Z', content: 'You picked Blue.' },
+    ]);
+
+    const opened = evs.find((e) => e.body.t === 'request.opened')!;
+    const resolved = evs.find((e) => e.body.t === 'request.resolved')!;
+    expect(opened.body).toMatchObject({
+      t: 'request.opened',
+      requestId: 'q:ag123456:s2',
+      kind: 'question',
+      title: 'Pick a color',
+      questions: [{ id: 'q0', text: 'Pick a color', options: [{ label: 'Red' }, { label: 'Blue' }] }],
+      allowedDecisions: [],
+    });
+    expect(resolved.body).toEqual({
+      t: 'request.resolved',
+      requestId: 'q:ag123456:s2',
+      decision: { kind: 'answer', answers: { q0: 'Blue' } },
+      by: { kind: 'human', where: 'terminal' },
+    });
+
+    // Skipped invalid question entry preserves original A2 -> q1 alignment and drops out-of-range labels.
+    const evsAligned = parseLines([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-07T01:02:00Z', content: '<USER_REQUEST>\nAnswer\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-07T01:02:01Z',
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: { questions: JSON.stringify([{ question: '' }, { question: 'Second question', options: ['Yes', 'No'] }]) },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-07T01:02:02Z',
+        content: 'A2: Yes\nA9: Out of range',
+      },
+    ]);
+    expect(evsAligned.find((e) => e.body.t === 'request.resolved')!.body).toEqual({
+      t: 'request.resolved',
+      requestId: 'q:ag123456:s2',
+      decision: { kind: 'answer', answers: { q1: 'Yes' } },
+      by: { kind: 'human', where: 'terminal' },
+    });
+  });
 });

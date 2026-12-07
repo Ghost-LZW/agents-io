@@ -638,4 +638,46 @@ describe('an adopted terminal agent (observe-only §4.6)', () => {
     await s2.close('test');
     expect(afterReopen.filter((e) => e.body.t !== 'session.bound')).toEqual([]);
   });
+
+  it('never declares a live process exited when transiently unlisted while pid:startSec is still in ps, and still exits on PID reuse', async () => {
+    const base = tmp();
+    const c = claudeDir(base);
+    const regPath = c.registry(PID, { sessionId: SESSION, cwd: CWD, procStartSec: T, status: 'busy' });
+    const path = c.transcript(CWD, SESSION, []);
+    appendFileSync(path, lines.slice(0, cut).join('\n') + '\n');
+    let procStart = T;
+    let procAlive = true;
+    const ps = () =>
+      procAlive
+        ? psText([
+            { pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' },
+            { pid: 200, ppid: 100, startSec: T - 50, command: '-zsh' },
+            { pid: PID, ppid: 200, startSec: procStart, command: 'claude' },
+          ])
+        : psText([{ pid: 100, ppid: 1, startSec: T - 100, command: '/Applications/iTerm.app/Contents/MacOS/iTerm2' }]);
+    const observer = new Observer({ claudeConfigDirs: [c.dir], ps, herdr: 'off', scanMs: 25 });
+    const harness = new ObserveHarness({ name: 'observe-claude', observer, pace: { runningMs: 10, idleMs: 20, scanMs: 25 }, alive: () => procAlive });
+    stops.push(() => harness.dispose());
+
+    const s = await harness.open({ sessionKey: 'b-live-wait', generation: 1, cwd: '/', run, resume: SESSION });
+    await collect(s, (evs) => evs.some((e) => e.body.t === 'turn.started'));
+
+    // Exact pid:startSec stays alive in ps, but discovery transiently hides it (`notOurs`).
+    writeFileSync(regPath, JSON.stringify({ ...JSON.parse(readFileSync(regPath, 'utf8')), entrypoint: 'sdk' }));
+    await observer.scan();
+    const duringBlip = await collect(s, () => false, 150);
+    expect(duringBlip.filter((e) => e.body.t === 'turn.completed')).toEqual([]);
+
+    // Registry recovers and turn finishes cleanly without any false process_exited.
+    writeFileSync(regPath, JSON.stringify({ ...JSON.parse(readFileSync(regPath, 'utf8')), entrypoint: 'cli' }));
+    appendFileSync(path, lines.slice(cut).join('\n') + '\n');
+    const done = await collect(s, completed, 2000);
+    expect(done.filter((e) => e.body.t === 'turn.completed').map((e) => e.body)).toEqual([expect.objectContaining({ turnId: 'o:p-0001', status: 'completed' })]);
+
+    // PID reuse: numeric PID is still alive (`procAlive = true`), but ps shows a new `startSec` -> old owner is gone.
+    procStart = T + 500;
+    await observer.scan();
+    await collect(s, () => false, 1000);
+    await s.ended;
+  });
 });
