@@ -392,12 +392,13 @@ export class FeedDeliverer {
 
   /**
    * Policy step after `waits.resolveStep`: expands owner principals and upgrades headless owner
-   * questions denied by local defaultPolicy when an enabled feed rule matches a running channel.
+   * requests (questions and restricted-profile approvals) denied by local defaultPolicy when an
+   * enabled feed rule matches a running channel. Never overrides explicit host denials or non-owner turns.
    */
   resolveStep(req: BodyOf<'request.opened'>, ctx: TurnContext, r: Resolver, opts: { hostDenied?: boolean } = {}): Resolver {
     const owners = this.ownersSet();
     if (
-      req.kind === 'question' &&
+      (req.kind === 'question' || req.kind === 'tool_approval' || req.kind === 'file_change' || req.kind === 'permissions') &&
       r.kind === 'auto' &&
       r.decision.kind === 'deny' &&
       !opts.hostDenied &&

@@ -1086,4 +1086,67 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
     expect(pendingSet.has('s:th/req-th')).toBe(true);
     await fd.stop();
   });
+
+  it('upgrades restricted headless owner approvals when a matching feed rule is running, without overriding non-owners or host denials #FD-4', async () => {
+    const db = new DatabaseSync(':memory:');
+    const hub = new Hub(new MemorySessionLog());
+    const outbox = new Outbox({ hub });
+    const ch = new FakeChannel('bot-a', { ...defaultChannelCaps, buttons: true, edit: true });
+    const fd = new FeedDeliverer({
+      db,
+      outbox,
+      rules: [{ id: 'r-app', when: ['approval'], to: { channel: 'bot-a', account: 'default', conversationId: 'c_owner' }, label: 'bot-a', enabled: true }],
+      owners: () => ['local:owner', 'bot-a:alice'],
+      ownerRoute: () => null,
+      channelFor: (r) => (r.channel === 'bot-a' ? { adapter: ch, account: 'default' } : undefined),
+      configuredAccounts: () => ['default'],
+      agentOfSession: () => 'main',
+      snapshot: () => ({ pendingRequests: [], turn: null }) as any,
+      hasPendingRequest: () => false,
+      laneFor: async () => undefined,
+      waitsRouteFor: () => null,
+      log: () => undefined,
+    });
+    fd.start();
+
+    const approvalReq = {
+      t: 'request.opened' as const,
+      requestId: 'req-app-1',
+      kind: 'tool_approval' as const,
+      title: 'Run shell command',
+      risk: {},
+      allowedDecisions: ['allow_once', 'deny'] as const,
+      allowAlways: false,
+      defaultDeny: true,
+    };
+    const localDeny = { kind: 'auto' as const, decision: { kind: 'deny' as const, message: 'not allowed in restricted profile' } };
+    const ownerCtx = {
+      sessionKey: 's:restricted',
+      turnId: 't1',
+      run: { harness: 'h', model: 'm', profile: 'restricted' as const },
+      inputs: [{ inputId: 'i1', origin: { kind: 'human' as const, principal: { id: 'local:owner', labels: ['owner'] }, evidence: 'local' as const }, content: [{ type: 'text' as const, text: 'hi' }], replyRoute: null }],
+      replyRoute: null,
+      deliveries: [],
+    };
+
+    const upgraded = fd.resolveStep(approvalReq as any, ownerCtx as any, localDeny);
+    expect(upgraded.kind).toBe('human');
+    if (upgraded.kind === 'human') {
+      expect(upgraded.principals).toEqual(expect.arrayContaining(['local:owner', 'bot-a:alice']));
+    }
+
+    // Explicit host denial must never be overridden.
+    const hostDenied = fd.resolveStep(approvalReq as any, ownerCtx as any, localDeny, { hostDenied: true });
+    expect(hostDenied).toEqual(localDeny);
+
+    // Non-owner peer turn must never be upgraded.
+    const peerCtx = {
+      ...ownerCtx,
+      inputs: [{ inputId: 'i2', origin: { kind: 'peer' as const, principal: { id: 'external:peer', labels: [] }, evidence: 'none' as const }, content: [{ type: 'text' as const, text: 'hi' }], replyRoute: null }],
+    };
+    const peerRes = fd.resolveStep(approvalReq as any, peerCtx as any, localDeny);
+    expect(peerRes).toEqual(localDeny);
+
+    await fd.stop();
+  });
 });
