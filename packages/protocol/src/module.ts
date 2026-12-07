@@ -13,6 +13,7 @@ import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEn
 import type { InboundEnvelope, InputRecord, Origin } from './inbound.js';
 import type { IdentifyArgs, Identity, Policy, TurnContext, TurnDraft } from './policy.js';
 import type { RequestChangeEvent, RequestsListAnswer, Resolver } from './requests.js';
+import type { ListenTimer } from './reach.js';
 import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
 import type { Topic } from './topic.js';
@@ -863,6 +864,25 @@ export interface KernelDispatches {
 }
 
 /**
+ * Durable follow-up timers and owner-scoped timer/schedule controls (`KernelContext.timers`,
+ * feature `timers.wake`). Agent-scoped methods target the session itself; owner-scoped methods
+ * enforce ID-10 `moduleOriginRefusal` and `origin.kind === 'human'`.
+ */
+export interface KernelTimers {
+  // Agent-scoped (used by built-in tool modules such as tools.timers):
+  add(sessionKey: string, draft: { delayMs?: number; fireAt?: number; note: string; clientId?: string }): Promise<ListenTimer>;
+  list(sessionKey: string, opts?: { includeEnded?: boolean }): { timers: ListenTimer[]; streak: { count: number; max: number } };
+  cancel(sessionKey: string, timerId: string): Promise<ListenTimer>;
+
+  // Owner-scoped (strictly gated by ID-10 `moduleOriginRefusal` + `origin.kind === 'human'`):
+  // When `kind` is omitted and `id` matches both a timer and a schedule, rejects with `code: 'ambiguous'`.
+  listAll(origin: Origin, filter?: { sessionKey?: string; includeEnded?: boolean }): { timers: ListenTimer[]; schedules: ScheduleView[] };
+  pause(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; schedule: ScheduleView }>;
+  resume(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; schedule: ScheduleView }>;
+  cancelAs(origin: Origin, id: string, kind?: 'timer' | 'schedule'): Promise<{ kind: 'timer'; timer: ListenTimer } | { kind: 'schedule'; scheduleId: string; removed: boolean }>;
+}
+
+/**
  * What a module gets of the kernel: views of the host's core objects, each an existing capability
  * of the host (nothing a built-in feature could not already do). A module is in-process code the
  * composition root, the embedder or the deployment's config file (the daemon's `modules` entries)
@@ -1203,6 +1223,11 @@ export interface KernelContext {
     /** The schedules `origin`'s principal set. */
     listAs(origin: Origin): ScheduleView[];
   };
+  /**
+   * Durable follow-up timers and unified owner-scoped timer/schedule controls (feature `timers.wake`).
+   * Exposed to modules declaring `needs: ['kernel:timers']`.
+   */
+  readonly timers?: KernelTimers;
   /**
    * The live (realtime voice) mechanism of a session's harness (decision 11): its protocol, events
    * and LN invariants are the kernel's; the module only asks. Errors the model should read are named

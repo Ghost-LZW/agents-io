@@ -267,4 +267,106 @@ describe('host protocol', () => {
     };
     expect(errors(SessionEvent, itemEv)).toEqual([]);
   });
+
+  it('validates self-wake timer schemas, additive ScheduleView pause fields, and disjoint client/host frames #PR-1', async () => {
+    const {
+      CLIENT_FRAME_TYPES,
+      ClientFrame,
+      HOST_REQUEST_FRAME_TYPES,
+      HOST_RESULT_VALUES,
+      HostRequestFrame,
+      LISTEN_LIMITS,
+      ListenTimer,
+      ListenTimerAddRequest,
+      ListenTimerPauseRequest,
+      ListenTimerResumeRequest,
+      ListenTimerState,
+      SchedulePauseResult,
+      ScheduleResumeResult,
+      ScheduleView,
+      TimerCancelResult,
+      TimerPauseReason,
+      TimerPauseResult,
+      TimerResumeResult,
+      TimersListAnswer,
+    } = await import('../src/index.js');
+
+    expect(LISTEN_LIMITS.maxTimersPerTarget).toBe(16);
+    expect(LISTEN_LIMITS.minTimerDelayMs).toBe(60_000);
+    expect(LISTEN_LIMITS.maxConsecutiveSelfWakes).toBe(5);
+
+    // Disjointness between CLIENT_FRAME_TYPES and HOST_REQUEST_FRAME_TYPES.
+    const clientSet = new Set<string>(CLIENT_FRAME_TYPES);
+    const hostSet = new Set<string>(HOST_REQUEST_FRAME_TYPES);
+    for (const t of hostSet) expect(clientSet.has(t)).toBe(false);
+
+    for (const t of ['listen.timer.pause', 'listen.timer.resume'] as const) {
+      expect(CLIENT_FRAME_TYPES).toContain(t);
+      expect(hostSet.has(t)).toBe(false);
+    }
+    for (const t of ['timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'schedule.pause', 'schedule.resume'] as const) {
+      expect(HOST_REQUEST_FRAME_TYPES).toContain(t);
+      expect(clientSet.has(t)).toBe(false);
+      expect(HOST_RESULT_VALUES[t]).toBeDefined();
+    }
+
+    // ListenTimerState and TimerPauseReason
+    for (const s of ['armed', 'paused', 'fired', 'cancelled']) expect(check(ListenTimerState, s)).toBe(true);
+    expect(check(ListenTimerState, 'expired')).toBe(false);
+    for (const r of ['owner', 'self_wake_limit']) expect(check(TimerPauseReason, r)).toBe(true);
+    expect(check(TimerPauseReason, 'other')).toBe(false);
+
+    // Additive ListenTimer fields (old and new shapes both valid)
+    const baseTimer = { id: 'lt_1', target: 's:main', fireAt: 2000, note: 'check build', state: 'armed', createdAt: 1000, madeBy: 'session:s:main' };
+    expect(errors(ListenTimer, baseTimer)).toEqual([]);
+    const pausedTimer = { ...baseTimer, state: 'paused', pausedAt: 1500, pauseReason: 'self_wake_limit', deliveredAt: 2100, deliveryError: 'session_ended' };
+    expect(errors(ListenTimer, pausedTimer)).toEqual([]);
+    expect(check(ListenTimer, { ...baseTimer, pauseReason: 'invalid' })).toBe(false);
+
+    // ListenTimerAdd: optional target, delayMs minimum 0
+    expect(errors(ListenTimerAddRequest, { delayMs: 0, note: 'now' })).toEqual([]);
+    expect(errors(ListenTimerAddRequest, { target: 's:main', delayMs: 60_000, note: 'later' })).toEqual([]);
+    expect(check(ListenTimerAddRequest, { delayMs: -1, note: 'bad' })).toBe(false);
+    expect(errors(ClientFrame, { v: 1, type: 'listen.timer.add', id: '1', delayMs: 0, note: 'now' })).toEqual([]);
+
+    // Client pause/resume frames
+    expect(errors(ListenTimerPauseRequest, { timerId: 'lt_1' })).toEqual([]);
+    expect(errors(ListenTimerResumeRequest, { timerId: 'lt_1' })).toEqual([]);
+    expect(errors(ClientFrame, { v: 1, type: 'listen.timer.pause', id: '2', timerId: 'lt_1' })).toEqual([]);
+    expect(errors(ClientFrame, { v: 1, type: 'listen.timer.resume', id: '3', timerId: 'lt_1' })).toEqual([]);
+    expect(check(ClientFrame, { v: 1, type: 'listen.timer.pause', id: '2', timerId: '' })).toBe(false);
+    expect(check(ClientFrame, { v: 1, type: 'listen.timer.resume', id: '3', timerId: '' })).toBe(false);
+
+    // Host frames and answers
+    expect(errors(HostRequestFrame, { v: 1, type: 'timers.list', id: '10' })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'timers.list', id: '11', sessionKey: 's:main', includeEnded: true })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'timer.pause', id: '12', timerId: 'lt_1' })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'timer.resume', id: '13', timerId: 'lt_1' })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'timer.cancel', id: '14', timerId: 'lt_1' })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'schedule.pause', id: '15', scheduleId: 'sc_1' })).toEqual([]);
+    expect(errors(HostRequestFrame, { v: 1, type: 'schedule.resume', id: '16', scheduleId: 'sc_1' })).toEqual([]);
+    expect(check(HostRequestFrame, { v: 1, type: 'timer.pause', id: '12', timerId: '' })).toBe(false);
+    expect(check(HostRequestFrame, { v: 1, type: 'schedule.pause', id: '15', scheduleId: '' })).toBe(false);
+
+    // ScheduleView additive pause fields + answers
+    const sched = {
+      id: 'sc_1',
+      when: { everyMinutes: 15 },
+      text: 'ping',
+      action: 'turn',
+      createdBy: 'owner',
+      createdAt: 1000,
+      nextAt: 2000,
+      paused: true,
+      pausedAt: 1500,
+      pauseReason: 'owner',
+    };
+    expect(errors(ScheduleView, sched)).toEqual([]);
+    expect(errors(TimersListAnswer, { timers: [pausedTimer], schedules: [sched] })).toEqual([]);
+    expect(errors(TimerPauseResult, { timer: pausedTimer })).toEqual([]);
+    expect(errors(TimerResumeResult, { timer: baseTimer })).toEqual([]);
+    expect(errors(TimerCancelResult, { timer: { ...baseTimer, state: 'cancelled', cancelledAt: 1600 } })).toEqual([]);
+    expect(errors(SchedulePauseResult, { schedule: sched })).toEqual([]);
+    expect(errors(ScheduleResumeResult, { schedule: { ...sched, paused: false } })).toEqual([]);
+  });
 });

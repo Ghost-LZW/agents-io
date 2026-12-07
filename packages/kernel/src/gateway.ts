@@ -4684,10 +4684,10 @@ ${a.summary}` }],
       });
   }
 
-  /** How many watches and schedules a session's agent keeps (created as `agentIdentity`): get_channel_context's `abilities`. */
-  private kept(sessionKey: string): { watches: number; schedules: number } {
+  /** How many watches, schedules, and timers a session's agent keeps (created as `agentIdentity`): get_channel_context's `abilities`. */
+  private kept(sessionKey: string): { watches: number; schedules: number; timers: number } {
     const me = agentIdentity(sessionKey);
-    return { watches: this.listWatches(sessionKey).filter((w) => w.createdBy === me).length, schedules: this.listSchedules(sessionKey).filter((s) => s.createdBy === me).length };
+    return { watches: this.listWatches(sessionKey).filter((w) => w.createdBy === me).length, schedules: this.listSchedules(sessionKey).filter((s) => s.createdBy === me).length, timers: 0 };
   }
 
   /**

@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DeliveriesListQuery,
-  type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+  type DispatchedQuery, type ListenTimerPauseRequest, type ListenTimerResumeRequest, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -116,8 +116,11 @@ export interface LocalHost {
   tuiAttach?(sessionKey: string | undefined): Promise<Outcome>;
   /** `wait.*` and `notices.*` frames (feature `waits`); without it they are answered `unsupported`. */
   readonly waitFrames?: Pick<KernelWaits, 'add' | 'remove' | 'resume' | 'list' | 'read' | 'ack'>;
-  /** `session.tell`, `session.ask`, and `listen.*` frames (features `reach.tell`, `reach.listen`, `reach.listen.line`). */
-  readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'>;
+  /** `session.tell`, `session.ask`, and `listen.*` frames (features `reach.tell`, `reach.listen`, `reach.listen.line`, `timers.wake`). */
+  readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'> & {
+    pauseTimer?(origin: Origin, f: ListenTimerPauseRequest): Promise<Outcome>;
+    resumeTimer?(origin: Origin, f: ListenTimerResumeRequest): Promise<Outcome>;
+  };
   /** Feature `dispatches` (EX-9): the `dispatched.list` frame; without it answered `unsupported`. */
   dispatchedList?(q: DispatchedQuery, origin: Origin): Outcome;
   /** Feature `feed.deliveries` (FD-2): the `deliveries.list` frame; without it answered `unsupported`. */
@@ -846,7 +849,9 @@ export class FrameConn implements Peer {
       f.type === 'listen.consent' ||
       f.type === 'listen.timer.add' ||
       f.type === 'listen.timer.list' ||
-      f.type === 'listen.timer.cancel'
+      f.type === 'listen.timer.cancel' ||
+      f.type === 'listen.timer.pause' ||
+      f.type === 'listen.timer.resume'
     ) {
       const l = this.host.listenFrames;
       if (!l) return this.result(f.id, { ok: false, code: 'unsupported', message: `${f.type} is not supported by this server` });
@@ -868,11 +873,25 @@ export class FrameConn implements Peer {
           case 'listen.consent':
             return this.result(f.id, await l.consent(this.origin(f.target), body as Parameters<KernelListen['consent']>[1]));
           case 'listen.timer.add':
-            return this.result(f.id, await l.addTimer(this.origin(f.target), body as Parameters<KernelListen['addTimer']>[1]));
+            return this.result(f.id, await l.addTimer(this.origin(f.target ?? ''), body as Parameters<KernelListen['addTimer']>[1]));
           case 'listen.timer.list':
             return this.result(f.id, l.listTimers(this.origin(f.target ?? ''), body as Parameters<KernelListen['listTimers']>[1]));
           case 'listen.timer.cancel':
             return this.result(f.id, await l.cancelTimer(this.origin(''), body as Parameters<KernelListen['cancelTimer']>[1]));
+          case 'listen.timer.pause':
+            return this.result(
+              f.id,
+              l.pauseTimer
+                ? await l.pauseTimer(this.origin(''), body as ListenTimerPauseRequest)
+                : { ok: false, code: 'not_implemented', message: 'listen.timer.pause is not implemented' },
+            );
+          case 'listen.timer.resume':
+            return this.result(
+              f.id,
+              l.resumeTimer
+                ? await l.resumeTimer(this.origin(''), body as ListenTimerResumeRequest)
+                : { ok: false, code: 'not_implemented', message: 'listen.timer.resume is not implemented' },
+            );
         }
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });

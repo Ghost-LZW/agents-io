@@ -180,6 +180,24 @@
               "type": "string"
             }
           }
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pausedAt": {
+          "type": "number"
+        },
+        "pauseReason": {
+          "anyOf": [
+            {
+              "const": "owner",
+              "type": "string"
+            },
+            {
+              "const": "self_wake_limit",
+              "type": "string"
+            }
+          ]
         }
       }
     }

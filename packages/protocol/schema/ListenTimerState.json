@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ListenTimerState",
+  "anyOf": [
+    {
+      "const": "armed",
+      "type": "string"
+    },
+    {
+      "const": "paused",
+      "type": "string"
+    },
+    {
+      "const": "fired",
+      "type": "string"
+    },
+    {
+      "const": "cancelled",
+      "type": "string"
+    }
+  ]
+}

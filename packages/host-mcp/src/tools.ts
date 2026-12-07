@@ -166,11 +166,11 @@ export interface HostToolsOptions {
   /** The tools a session's agent has (its `tools` setting), for get_channel_context. */
   toolNames?(sessionKey: string): readonly string[] | undefined;
   /**
-   * How many watches and schedules the session's agent keeps (created as `agentIdentity`), for
+   * How many watches, schedules, and timers the session's agent keeps (created as `agentIdentity`), for
    * get_channel_context's `abilities` while a module offers those tools (the host passed no control
    * for them); with the control the count comes from its `list`.
    */
-  kept?(sessionKey: string): { watches: number; schedules: number };
+  kept?(sessionKey: string): { watches: number; schedules: number; timers?: number };
   /** Provenance of a session's turn (`Lane.provenance`), attached to every write the turn makes. */
   provenance?(sessionKey: string, turnId: string): TurnProvenance | undefined;
   /**

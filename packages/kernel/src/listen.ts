@@ -538,10 +538,12 @@ export class KernelListen {
   // ---- Durable follow-up timers -------------------------------------------
 
   async addTimer(origin: Origin, f: ListenTimerAddRequest): Promise<Outcome> {
-    const authErr = await this.checkAccess(origin, f.target);
+    const target = f.target ?? agentSessionOf(origin);
+    if (!target) return fail('bad_request', 'target is required');
+    const authErr = await this.checkAccess(origin, target);
     if (authErr) return authErr;
     const r = this.manager.addTimer({
-      target: f.target,
+      target,
       ...(f.delayMs !== undefined ? { delayMs: f.delayMs } : {}),
       ...(f.fireAt !== undefined ? { fireAt: f.fireAt } : {}),
       note: f.note,
