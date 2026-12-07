@@ -177,6 +177,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "outside": {
+                "const": true,
+                "type": "boolean"
+              },
               "secret": {
                 "const": true,
                 "type": "boolean"

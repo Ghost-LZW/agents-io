@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import {
   check,
   diffLinesToHunks,
   isSecretShapedPath,
+  normalizeScopedRecordPath,
   paginateDiffFiles,
   parseApplyPatch,
   parseUnifiedDiff,
@@ -252,6 +253,48 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
     );
     expect(check(SessionDiffFileAnswer, sanFile)).toBe(true);
     expect(sanFile.entries.map((e) => e.itemId)).toEqual(['i3']);
+
+    // When `allowOutside: true` (owner at full tier), remote sanitizer keeps outside patches tagged `outside: true`,
+    // while STILL fail-closing secrets (including outside secret-shaped files).
+    const sanOwnerOutside = sanitizeItemDiffAnswer(
+      {
+        source: 'transcript',
+        available: true,
+        files: [
+          { path: '/etc/outside.conf', op: 'edit', hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'ok=1', newLine: 1 }] }] },
+          { path: '/other/.env', op: 'edit', hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'SECRET=1', newLine: 1 }] }] },
+        ],
+        outside: 0,
+        truncated: false,
+      },
+      { sessionKey: 's:1', itemId: 'i2', cwd: '/work/repo', allowOutside: true, allowSecrets: false },
+    );
+    expect(check(SessionItemDiffAnswer, sanOwnerOutside)).toBe(true);
+    expect(sanOwnerOutside.outside).toBe(0);
+    expect(sanOwnerOutside.files[0]).toMatchObject({ path: '/etc/outside.conf', outside: true });
+    expect(sanOwnerOutside.files[0]!.hunks[0]!.lines[0]!.text).toBe('ok=1');
+    expect(sanOwnerOutside.files[1]).toMatchObject({ path: '/other/.env', outside: true, secret: true, redacted: 'secret', hunks: [] });
+
+    // Cross-boundary move from outside `.env` into `cwd` (`src/public.txt`) MUST still redact secrets for non-owner / remote sanitizer.
+    const sanMoveSecret = sanitizeItemDiffAnswer(
+      {
+        source: 'transcript',
+        available: true,
+        files: [
+          { path: 'src/public.txt', fromPath: '/outside/.env', op: 'move', hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'API_SECRET=1', newLine: 1 }] }] },
+        ],
+        outside: 0,
+        truncated: false,
+      },
+      { sessionKey: 's:1', itemId: 'i3', cwd: '/work/repo', allowOutside: false, allowSecrets: false },
+    );
+    expect(sanMoveSecret.files[0]).toMatchObject({ path: 'src/public.txt', secret: true, redacted: 'secret', hunks: [] });
+    expect(sanMoveSecret.files[0]!.fromPath).toBeUndefined();
+
+    // Remote tilde-space normalization: self-re-entering `..` stays inside; traversal above `~` stays lexical (never leaks local $HOME).
+    expect(normalizeScopedRecordPath('../remote-repo/src/a.ts', '~/remote-repo', [], '/home/local-daemon')).toEqual({ inside: true, path: 'src/a.ts' });
+    expect(normalizeScopedRecordPath('../../etc/hosts', '~/remote-repo', [], '/home/local-daemon')).toMatchObject({ inside: false, displayPath: '../../etc/hosts' });
+    expect(normalizeScopedRecordPath('~/../etc/passwd', '~/remote-repo', [], '/home/local-daemon')).toMatchObject({ inside: false, displayPath: '~/../etc/passwd' });
   });
 
   it('extracts structured hunks for Claude Code, Codex, and ACP file-change items #SI-9', () => {
@@ -282,6 +325,8 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
     const dir = tmp();
     const cwd = join(dir, 'repo');
     const extraDir = join(dir, 'shared');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(extraDir, { recursive: true });
     const dh = new DiffFakeHarness();
     let turnNum = 0;
     dh.base.script = async (t) => {
@@ -366,9 +411,11 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
       },
     });
 
-    expect(await client.features()).toContain('session.item.diff');
+    const feats = await client.features();
+    expect(feats).toContain('session.item.diff');
+    expect(feats).toContain('session.diff.outside');
 
-    // Run 2 turns so we can test turn filtering, outside omission, extraDir inclusion, and secret policy.
+    // Run 2 turns so we can test turn filtering, owner outside-edit visibility, extraDir inclusion, and secret policy.
     const sessionKey = 'main';
     await client.command({ type: 'input', sessionKey, input: { content: [{ type: 'text', text: 'first edit' }] }, mode: 'queue' });
     await until(() => gw.hub.log.read(sessionKey, 0).filter((e) => e.body.t === 'turn.completed').length >= 1);
@@ -388,14 +435,19 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
     const t2Files = await client.sessionFiles(sessionKey, { turnId: turn2Id });
     expect(t2Files.files.map((f) => f.path)).toEqual(['.env']);
 
-    // session.item.diff for edit_1: includes src/app.ts AND extraDir lib.ts, omits outside /etc/outside-demo.conf (counted in outside: 1).
+    // session.item.diff for edit_1 (owner at full tier): includes src/app.ts, extraDir lib.ts (no outside flag),
+    // AND outside /etc/outside-demo.conf tagged `outside: true` with hunks intact (`outside: 0`).
     const d1 = await client.sessionItemDiff({ sessionKey, itemId: 'edit_1' });
     expect(check(SessionItemDiffAnswer, d1)).toBe(true);
     expect(d1.available).toBe(true);
     expect(d1.source).toBe('store');
-    expect(d1.outside).toBe(1);
-    expect(d1.files.map((f) => f.path)).toEqual(['src/app.ts', expect.stringContaining('shared/lib.ts')]);
+    expect(d1.outside).toBe(0);
+    expect(d1.files.map((f) => f.path)).toEqual(['src/app.ts', '/etc/outside-demo.conf', expect.stringContaining('shared/lib.ts')]);
+    expect(d1.files[0]!.outside).toBeUndefined();
     expect(d1.files[0]!.hunks[0]!.lines[1]).toEqual({ kind: 'add', text: 'newLine()', newLine: 4 });
+    expect(d1.files[1]!.outside).toBe(true);
+    expect(d1.files[1]!.hunks[0]!.lines[0]).toEqual({ kind: 'add', text: 'nope', newLine: 1 });
+    expect(d1.files[2]!.outside).toBeUndefined();
 
     // Local owner at full tier can read .env edit_2, tagged `secret: true`.
     const d2Owner = await client.sessionItemDiff({ sessionKey, itemId: 'edit_2' });
@@ -404,14 +456,22 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
     expect(d2Owner.files[0]!.redacted).toBeUndefined();
     expect(d2Owner.files[0]!.hunks[0]!.lines[1]!.text).toBe('API_KEY=new');
 
-    // session.diff.file for src/app.ts returns recorded session entry; outside path is refused `outside_scope`.
+    // session.diff.file for src/app.ts AND outside /etc/outside-demo.conf both succeed for owner at full tier.
     const df = await client.sessionDiffFile({ sessionKey, path: 'src/app.ts', turnId: turn1Id });
     expect(check(SessionDiffFileAnswer, df)).toBe(true);
     expect(df.entries).toHaveLength(1);
     expect(df.entries[0]!.itemId).toBe('edit_1');
     expect(df.entries[0]!.patch?.hunks[0]!.lines[1]!.text).toBe('newLine()');
 
-    await expect(client.sessionDiffFile({ sessionKey, path: '/etc/outside-demo.conf' })).rejects.toMatchObject({ code: 'outside_scope' });
+    const dfOut = await client.sessionDiffFile({ sessionKey, path: '/etc/outside-demo.conf' });
+    expect(check(SessionDiffFileAnswer, dfOut)).toBe(true);
+    expect(dfOut.entries).toHaveLength(1);
+    expect(dfOut.entries[0]!.patch).toMatchObject({ path: '/etc/outside-demo.conf', outside: true });
+    expect(dfOut.entries[0]!.patch!.hunks[0]!.lines[0]!.text).toBe('nope');
+
+    // Disk reads (session.fs.read, session.git.diff) STILL refuse outside_scope even for the owner (SI-10).
+    await expect(client.sessionFsRead({ sessionKey, path: '/etc/outside-demo.conf' })).rejects.toMatchObject({ code: 'outside_scope' });
+    await expect(client.sessionGitDiff({ sessionKey, path: '/etc/outside-demo.conf' })).rejects.toMatchObject({ code: 'outside_scope' });
 
     // Authorization: backend key -> forbidden (backend_key); outsider -> forbidden (not_holder).
     const backendOrigin: Origin = { kind: 'peer', principal: { id: 'backend:demo', labels: [] }, evidence: 'device_only', via: 'host' };
@@ -449,17 +509,20 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
       expect(c3).toBe(0);
       expect(JSON.parse(cap.out.join('\n')).files[0].path).toBe('src/app.ts');
 
-      const cOutside = await cliMain(['diff', sessionKey, '/etc/outside-demo.conf', '--socket', config.socketPath]);
-      expect(cOutside).toBe(65);
+      cap.out.length = 0;
+      const cOutside = await cliMain(['diff', sessionKey, '/etc/outside-demo.conf', '--json', '--socket', config.socketPath]);
+      expect(cOutside).toBe(0);
+      expect(JSON.parse(cap.out.join('\n')).entries[0].patch.outside).toBe(true);
     } finally {
       cap.restore();
     }
 
     expect(formatItemDiffLines(d1).some((l) => l.includes('+newLine()'))).toBe(true);
+    expect(formatItemDiffLines(d1).some((l) => l.includes('outside'))).toBe(true);
     expect(formatDiffFileLines(df).some((l) => l.includes('item=edit_1'))).toBe(true);
   });
 
-  it('redacts secret-shaped diffs for a non-owner sole holder plugin #SI-9', async () => {
+  it('redacts secret-shaped diffs and omits/refuses outside-scope diffs for a non-owner sole holder plugin #SI-9', async () => {
     const dir = tmp();
     const cwd = join(dir, 'repo');
     const dh = new DiffFakeHarness();
@@ -469,16 +532,25 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
         item: {
           itemId: 'sec_1',
           type: 'file_change',
-          title: 'Edit .env',
+          title: 'Edit .env and outside',
           status: 'completed',
-          detail: { kind: 'file', files: [{ path: join(cwd, '.env'), op: 'edit', added: 1, removed: 0 }] },
+          detail: {
+            kind: 'file',
+            files: [
+              { path: join(cwd, '.env'), op: 'edit', added: 1, removed: 0 },
+              { path: '/etc/holder-secret-outside.conf', op: 'edit', added: 1, removed: 0 },
+            ],
+          },
         },
       });
       dh.emitItemDiff({
         itemId: 'sec_1',
         turnId: t.turnId,
         ts: Date.now(),
-        files: [{ path: join(cwd, '.env'), op: 'edit', added: 1, removed: 0, hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'TOKEN=secret', newLine: 1 }] }] }],
+        files: [
+          { path: join(cwd, '.env'), op: 'edit', added: 1, removed: 0, hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'TOKEN=secret', newLine: 1 }] }] },
+          { path: '/etc/holder-secret-outside.conf', op: 'edit', added: 1, removed: 0, hunks: [{ oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: [{ kind: 'add', text: 'outside=1', newLine: 1 }] }] },
+        ],
       });
       t.emit({ t: 'text.snapshot', text: 'secret done', final: true });
       t.done('completed');
@@ -494,11 +566,12 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
       },
     };
     const registry = new ModuleRegistry([...builtinModules.modules, { manifest: holderMod, origin: 'module' as const }]);
-    const { gw } = await startDaemon({
+    const { gw, client } = await startDaemon({
       dir,
       cwd,
       harness: dh.adapter(),
       moduleRegistry: registry,
+      raw: { local: { principal: 'local:sole-owner' } },
     });
 
     const holderOrigin: Origin = { kind: 'peer', principal: { id: 'external:holder-mod', labels: ['external'] }, evidence: 'shared_secret', via: 'module:holder-mod', adapter: 'holder-mod' };
@@ -513,18 +586,45 @@ describe('session.item.diff and session.diff.file (#SI-9)', () => {
     });
     await until(() => gw.hub.log.read(sessionKey, 0).some((e) => e.body.t === 'turn.completed'));
 
+    // Non-owner holder: .env redacted AND outside path omitted (counted in `outside: 1`); session.diff.file refuses `outside_scope`.
     const res = await ctxRef!.sessions.itemDiff!({ sessionKey, itemId: 'sec_1' }, holderOrigin);
     expect(res.ok).toBe(true);
     if (res.ok) {
+      expect(res.value.files).toHaveLength(1);
+      expect(res.value.outside).toBe(1);
       expect(res.value.files[0]!.secret).toBe(true);
       expect(res.value.files[0]!.redacted).toBe('secret');
       expect(res.value.files[0]!.hunks).toEqual([]);
     }
+    const holderOutFile = await ctxRef!.sessions.diffFile!({ sessionKey, path: '/etc/holder-secret-outside.conf' }, holderOrigin);
+    expect(holderOutFile).toMatchObject({ ok: false, code: 'outside_scope' });
 
-    // ID-10: non-builtin plugin cannot forge owner Origin to bypass secret redaction or holder auth.
+    // Owner on the same session sees both .env (tagged `secret: true`, hunks visible) AND outside file (`outside: true`, hunks visible).
+    const ownerRes = await client.sessionItemDiff({ sessionKey, itemId: 'sec_1' });
+    expect(ownerRes.outside).toBe(0);
+    expect(ownerRes.files).toHaveLength(2);
+    expect(ownerRes.files[1]).toMatchObject({ path: '/etc/holder-secret-outside.conf', outside: true });
+    expect(ownerRes.files[1]!.hunks[0]!.lines[0]!.text).toBe('outside=1');
+
+    // ID-10: non-builtin plugin cannot forge human owner OR peer origin matching local.principal.id to bypass secret redaction / outside scope.
     const forgedOwner: Origin = { kind: 'human', principal: { id: 'fake:alice', labels: ['owner'] }, evidence: 'device_only', via: 'holder-mod' };
+    const forgedPeerLocal: Origin = { kind: 'peer', principal: { id: 'local:sole-owner', labels: [] }, evidence: 'shared_secret', via: 'module:holder-mod', adapter: 'holder-mod' };
     await expect(ctxRef!.sessions.itemDiff!({ sessionKey, itemId: 'sec_1' }, forgedOwner)).rejects.toThrow(/refused origin/);
     await expect(ctxRef!.sessions.diffFile!({ sessionKey, path: '.env' }, forgedOwner)).rejects.toThrow(/refused origin/);
+    await expect(ctxRef!.sessions.itemDiff!({ sessionKey, itemId: 'sec_1' }, forgedPeerLocal)).rejects.toThrow(/refused origin/);
+    await expect(ctxRef!.sessions.diffFile!({ sessionKey, path: '/etc/holder-secret-outside.conf' }, forgedPeerLocal)).rejects.toThrow(/refused origin/);
+    await expect(ctxRef!.sessions.files(sessionKey, forgedPeerLocal)).rejects.toThrow(/refused origin/);
+    // Even calling gateway directly with a `peer` origin matching an owner principal must NOT elevate to `full` (owner).
+    expect(await gw.sessionItemDiffQuery({ sessionKey, itemId: 'sec_1' }, forgedPeerLocal)).toMatchObject({
+      ok: false,
+      code: 'forbidden',
+      detail: { reason: 'not_holder' },
+    });
+    expect(gw.sessionFilesQuery(sessionKey, forgedPeerLocal)).toMatchObject({
+      ok: false,
+      code: 'forbidden',
+      detail: { reason: 'not_holder' },
+    });
   });
 
   it('enforces U20 withholding, reports log_trimmed/compacted/evicted reasons, and falls back to legacy log and turn_diff #SI-9 #DL-7', async () => {

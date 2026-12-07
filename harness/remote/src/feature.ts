@@ -552,6 +552,10 @@ export async function queryMachine(host: ExecutorHost, machine: string, op: Exec
   if (args.namedModel !== undefined && !features.includes(EXEC_FEATURES.models)) throw no('model_unavailable', `${machine}'s executor is too old to resolve model names; update it`, { reason: 'executor_too_old', machine });
   // A session's binding there (host-side names, never sent): its `bid`, so the answer says whether the name needs a new process for it.
   const { sessionKey, instance, ...sent } = args;
+  // Never forward `allowOutside` to an older executor that does not advertise `item.diff.outside`.
+  if ((op === 'session.item.diff' || op === 'session.diff.file') && !features.includes(EXEC_FEATURES.itemDiffOutside)) {
+    delete sent.allowOutside;
+  }
   if (typeof sessionKey === 'string' && typeof instance === 'string') {
     const row = host.bindingOf(sessionKey, instance);
     if (row && row.machine_id === m.machine_id) sent.bid = row.bid;

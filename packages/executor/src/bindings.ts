@@ -11,6 +11,7 @@ import {
   applyScopeAndSecretsToPatches,
   execError,
   filterLaunchFlags,
+  normalizeScopedRecordPath,
   paginateDiffEntries,
   paginateDiffFiles,
   type CapturedItemDiff,
@@ -1507,6 +1508,7 @@ export class HostRuntime {
           ...(this.paneDeps ? [EXEC_FEATURES.paneTab, EXEC_FEATURES.listenLine] : []),
           EXEC_FEATURES.pastInfo,
           EXEC_FEATURES.itemDiff,
+          EXEC_FEATURES.itemDiffOutside,
           EXEC_FEATURES.workspace,
         ],
       },
@@ -2372,6 +2374,7 @@ export class HostRuntime {
     const maxBytes = typeof args.maxBytes === 'number' ? args.maxBytes : undefined;
     // Secrets never cross the executor link by default (SI-9).
     const allowSecrets = false;
+    const allowOutside = args.allowOutside === true;
 
     let source: ItemDiffSource = 'none';
     let turnId: string | undefined;
@@ -2396,7 +2399,7 @@ export class HostRuntime {
       }
     }
 
-    const scoped = applyScopeAndSecretsToPatches(rawFiles, { cwd, extraDirs, allowSecrets, filterPath });
+    const scoped = applyScopeAndSecretsToPatches(rawFiles, { cwd, extraDirs, allowSecrets, allowOutside, filterPath });
     const paged = paginateDiffFiles(scoped.files, { cursor, maxLines, maxBytes });
     const hasContent = paged.files.some((f) => f.hunks.length > 0 || f.binary || f.oversized || f.redacted === 'secret' || f.op === 'move');
     const available = hasContent || (rawFiles.length > 0 && scoped.outside > 0 && !filterPath);
@@ -2439,13 +2442,29 @@ export class HostRuntime {
     const maxLines = typeof args.maxLines === 'number' ? args.maxLines : undefined;
     const maxBytes = typeof args.maxBytes === 'number' ? args.maxBytes : undefined;
     const allowSecrets = false;
+    const allowOutside = args.allowOutside === true;
+
+    const normWant = normalizeScopedRecordPath(path, cwd, extraDirs);
+    if (!normWant.inside && !allowOutside) {
+      return {
+        ok: true,
+        value: {
+          sessionKey: typeof args.sessionKey === 'string' ? args.sessionKey : '',
+          path,
+          ...(turnId ? { turnId } : {}),
+          source: 'session_record',
+          entries: [],
+          truncated: false,
+        },
+      };
+    }
 
     const entries: SessionDiffFileEntry[] = [];
     const seenItems = new Set<string>();
 
     if (bid) {
       for (const d of this.itemDiffs.list(bid, turnId)) {
-        const scoped = applyScopeAndSecretsToPatches(d.files, { cwd, extraDirs, allowSecrets, filterPath: path });
+        const scoped = applyScopeAndSecretsToPatches(d.files, { cwd, extraDirs, allowSecrets, allowOutside, filterPath: path });
         for (const p of scoped.files) {
           seenItems.add(d.itemId);
           entries.push({
@@ -2468,7 +2487,7 @@ export class HostRuntime {
           if (turnId !== undefined && e.turnId !== turnId) continue;
           if (e.itemId && seenItems.has(e.itemId)) continue;
           if (e.patch) {
-            const scoped = applyScopeAndSecretsToPatches([e.patch], { cwd, extraDirs, allowSecrets, filterPath: path });
+            const scoped = applyScopeAndSecretsToPatches([e.patch], { cwd, extraDirs, allowSecrets, allowOutside, filterPath: path });
             const p = scoped.files[0];
             if (!p) continue;
             entries.push({

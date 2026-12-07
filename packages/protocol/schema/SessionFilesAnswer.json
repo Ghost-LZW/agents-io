@@ -44,6 +44,10 @@
             "const": true,
             "type": "boolean"
           },
+          "outside": {
+            "const": true,
+            "type": "boolean"
+          },
           "lastAt": {
             "type": "number"
           },

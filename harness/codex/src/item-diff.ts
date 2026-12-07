@@ -80,7 +80,7 @@ export async function readCodexItemDiffFile(
   const wantRelOf = () => {
     if (!q.path) return undefined;
     const wantNorm = normalizeScopedRecordPath(q.path, rolloutCwd);
-    return wantNorm.inside ? wantNorm.path : q.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    return wantNorm.inside ? wantNorm.path : wantNorm.displayPath ?? q.path.replace(/\\/g, '/').replace(/^\.\//, '');
   };
 
   const stream = createReadStream(filePath, { encoding: 'utf8' });
@@ -145,9 +145,9 @@ export async function readCodexItemDiffFile(
         const wantRel = wantRelOf();
         for (const patch of patches) {
           const pNorm = normalizeScopedRecordPath(patch.path, rolloutCwd);
-          const pRel = pNorm.inside ? pNorm.path : patch.path;
+          const pRel = pNorm.inside ? pNorm.path : pNorm.displayPath ?? patch.path;
           const fNorm = patch.fromPath ? normalizeScopedRecordPath(patch.fromPath, rolloutCwd) : undefined;
-          const fRel = fNorm?.inside ? fNorm.path : patch.fromPath;
+          const fRel = fNorm ? (fNorm.inside ? fNorm.path : fNorm.displayPath ?? patch.fromPath) : undefined;
           if (pRel === wantRel || fRel === wantRel || patch.path === q.path) {
             entries.push({
               ...(rawId ? { itemId: rawId } : {}),

@@ -29,7 +29,7 @@ export async function readClaudeItemDiffFile(
   const wantRelOf = () => {
     if (!q.path) return undefined;
     const wantNorm = normalizeScopedRecordPath(q.path, transcriptCwd);
-    return wantNorm.inside ? wantNorm.path : q.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    return wantNorm.inside ? wantNorm.path : wantNorm.displayPath ?? q.path.replace(/\\/g, '/').replace(/^\.\//, '');
   };
 
   const stream = createReadStream(filePath, { encoding: 'utf8' });
@@ -106,7 +106,7 @@ export async function readClaudeItemDiffFile(
           if (q.path && patch) {
             const wantRel = wantRelOf();
             const pNorm = normalizeScopedRecordPath(patch.path, transcriptCwd);
-            const pRel = pNorm.inside ? pNorm.path : patch.path;
+            const pRel = pNorm.inside ? pNorm.path : pNorm.displayPath ?? patch.path;
             if (pRel === wantRel || patch.path === q.path) {
               entries.push({
                 itemId: id,

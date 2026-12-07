@@ -34,10 +34,12 @@ The two classes of answers deliberately come from different sources on the sessi
 ### Features
 - Host / client features (`FEATURES` in `client.features` / `host.hello`):
   - `session.item.diff` — `session.item.diff`, `session.diff.file`, and optional `turnId` on `session.files`.
+  - `session.diff.outside` — owner at `full` tier sees recorded edits outside `cwd` + `extraDirs` (with `outside: true` on `SessionFileEntry` and `DiffFilePatch`, hunks included, no `outside_scope` refusal); non-owners and live disk reads (`session.fs.*`, `session.git.*`) remain strictly scoped.
   - `session.git` — `session.git.status`, `session.git.diff`.
   - `session.fs` — `session.fs.list`, `session.fs.read`, `session.fs.find`.
 - Executor features (`EXEC_FEATURES` / `EXEC_QUERY_OPS`):
   - `item.diff` — ops `session.item.diff`, `session.diff.file`.
+  - `item.diff.outside` — executor honors `allowOutside: true` on `session.item.diff` / `session.diff.file` for owner queries (still fail-closed by default and `allowSecrets: false`).
   - `workspace` — ops `workspace.git.status`, `workspace.git.diff`, `workspace.fs.list`, `workspace.fs.read`, `workspace.fs.find`.
 
 ### Shared hunk shape
@@ -53,6 +55,7 @@ type DiffFilePatch = {
   binary?: true;
   oversized?: true;
   size?: number;
+  outside?: true;
   secret?: true;
   redacted?: 'secret';
   hunks: DiffHunk[];
@@ -116,9 +119,8 @@ type DiffFilePatch = {
 - Side-store (`item_diffs`): max 256 KiB per item, max 500 items and 8 MiB per session (FIFO eviction).
 
 ### Scope
-- Allowed roots are strictly the session's `cwd` plus its declared `extraDirs` (e.g., configured `additionalDirectories`).
-- Every path is rejected on NUL bytes, resolved against the realpaths of allowed roots, and checked after `realpath` (or nearest existing ancestor's `realpath` for deleted files). Symlinks pointing outside allowed roots and `..` traversals are refused (`outside_scope`) and never followed during `list` or `find`.
-- Paths counted as `outside` by `session.files` remain unreadable in `session.fs.*` and `session.git.*`, and their hunks are omitted (counted in `outside`) in `session.item.diff` / `session.diff.file`.
+- **Live disk reads (`session.fs.*`, `session.git.*`, SI-10)**: allowed roots are strictly the session's `cwd` plus its declared `extraDirs` (e.g., configured `additionalDirectories`) for every caller including the owner. Every path is rejected on NUL bytes, resolved against the realpaths of allowed roots, and checked after `realpath` (or nearest existing ancestor's `realpath` for deleted files). Symlinks pointing outside allowed roots and `..` traversals are refused (`outside_scope`) and never followed during `list` or `find`.
+- **Recorded session edits (`session.files`, `session.item.diff`, `session.diff.file`, SI-4 / SI-9 / `session.diff.outside`)**: this is the session's own recorded history, not a disk read. The owner/host at `full` tier sees recorded edits wherever the file is (home-shortened `~/…` under `$HOME`, else normalized `/…`, tagged `outside: true` when outside `cwd` + `extraDirs`), with hunks returned and never refused `outside_scope`. Non-owner holders, `card`-tier readers, peer hubs, and fail-closed defaults still omit outside paths (counted in `outside`) and refuse `outside_scope` on `session.diff.file`. Secret-shaped paths keep their own rule both inside and outside `cwd`: tagged `secret: true` for a local owner at `full` tier (allowing UIs to gate behind an explicit click), and redacted (`redacted: 'secret'`, empty hunks) for non-owner holders and across executor links.
 
 ### Secrets-shaped files
 Paths matching `.env`, `.env.*` (excluding `.env.example` / `.env.sample` / `.env.template`), private keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `*.ppk`), and credential files (`.npmrc`, `.netrc`, `.pypirc`, `.pgpass`, `.aws/credentials`, `.docker/config.json`, `.ssh/id_*`, `.kube/config`, `kubeconfig`, `*credentials*.json`, `*secret*.{json,yaml,yml,toml}`):
@@ -131,5 +133,5 @@ Paths matching `.env`, `.env.*` (excluding `.env.example` / `.env.sample` / `.en
 Identical to `session.files` (**SI-4**): `full`-tier callers only (owner, host, console, or sole holder plugin); backend keys receive `forbidden { reason: 'backend_key' }`; outsiders receive `forbidden { reason: 'not_holder' }`; unknown sessions receive `not_found`. Non-owner holders respect U20 withholding (`withholding()`). Remote executor answers are strictly re-validated, clamped, and sanitized on the host before returning.
 
 ### Invariants
-- **SI-9**: On-demand item and session file diffs (`session.item.diff`, `session.diff.file`) are never pushed in the event stream, stay bounded with continuation, gate as `full` tier, omit `outside` paths, obey the secret-file policy, sanitize remote answers, and report missing/compacted/rewritten content honestly.
+- **SI-9**: On-demand item and session file diffs (`session.item.diff`, `session.diff.file`) are never pushed in the event stream, stay bounded with continuation, gate as `full` tier, return outside-cwd recorded edits tagged `outside: true` for the owner/host at `full` tier while omitting/refusing outside paths for non-owners and fail-closed defaults, obey the secret-file policy inside and outside `cwd`, sanitize remote answers, and report missing/compacted/rewritten content honestly.
 - **SI-10**: On-demand read-only git status/diff and workspace browse (`session.git.*`, `session.fs.*`) stay strictly within session `cwd` and declared `extraDirs` (no symlink or `..` escape), enforce the secret-file policy, answer binary and oversized files by kind and size only (never bytes), disable git external diff/textconv drivers, stay bounded with continuation, gate as `full` tier, and sanitize remote answers.

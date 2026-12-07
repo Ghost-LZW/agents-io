@@ -6721,7 +6721,7 @@ ${a.summary}` }],
       return refusal('forbidden', 'backend keys cannot call session.info', { reason: 'backend_key' });
     }
     const owners = this.ownerPrincipals();
-    const full = this.ownerOrHost(origin, owners);
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
 
     if ('sessionKey' in q) {
@@ -7080,11 +7080,17 @@ ${a.summary}` }],
       return refusal('not_found', `no session ${sessionKey}`, { sessionKey });
     }
     const owners = this.ownerPrincipals();
-    const full = this.ownerOrHost(origin, owners);
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
     if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) {
       return refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' });
     }
+    const extraDirs = this.sessionExtraDirs(sessionKey);
+    const cwd =
+      this.laneInfo.get(sessionKey)?.cwd ??
+      this.placement(sessionKey)?.cwd ??
+      this.index.get(sessionKey)?.cwd ??
+      this.indexTables(sessionKey).cwd;
     const turnId = opts?.turnId;
     const needsFold = turnId !== undefined || (!full && Boolean(this.hub.log.hasChecked?.(sessionKey)));
     if (needsFold) {
@@ -7094,14 +7100,16 @@ ${a.summary}` }],
         return {
           ok: true,
           value: foldEventsToSessionFiles(all, {
-            initialCwd: this.indexTables(sessionKey).cwd,
+            initialCwd: (all.length > 0 && all[0]!.seq > 1 ? cwd : undefined) ?? this.indexTables(sessionKey).cwd,
+            allowOutside: full,
+            extraDirs,
             ...(turnId !== undefined ? { turnId } : {}),
             ...(w && !w.none ? { allow: (e) => w.of(e) === undefined } : {}),
           }),
         };
       }
     }
-    return { ok: true, value: this.index.files(sessionKey) };
+    return { ok: true, value: this.index.files(sessionKey, { allowOutside: full, extraDirs, cwd }) };
   }
 
   /** Extra directories declared for a session's harness instance/profile (never arbitrary cwdRoots). */
@@ -7154,7 +7162,7 @@ ${a.summary}` }],
       return { ok: false, outcome: refusal('not_found', `no session ${sessionKey}`, { sessionKey }) };
     }
     const owners = this.ownerPrincipals();
-    const full = this.ownerOrHost(origin, owners);
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
     if (!full && (principal === undefined || this.sessionHolder(sessionKey, owners) !== principal)) {
       return { ok: false, outcome: refusal('forbidden', `reading ${sessionKey} is not allowed for ${principal ?? 'this caller'}`, { sessionKey, reason: 'not_holder' }) };
@@ -7185,6 +7193,7 @@ ${a.summary}` }],
     const all = this.hub.log.read(q.sessionKey, 0);
     const w = !auth.full && this.hub.log.hasChecked?.(q.sessionKey) ? withholding(all) : undefined;
     const allowSecrets = auth.full && auth.machine === LOCAL_MACHINE;
+    const allowOutside = auth.full;
     const stored = this.index.getItemDiff(q.sessionKey, q.itemId);
 
     const answer = await resolveSessionItemDiff({
@@ -7197,6 +7206,7 @@ ${a.summary}` }],
       cwd: auth.cwd,
       extraDirs: auth.extraDirs,
       allowSecrets,
+      allowOutside,
       stored,
       evicted: this.index.hasEvictedItemDiffs(q.sessionKey),
       logFloor: this.hub.log.floor?.(q.sessionKey) ?? 0,
@@ -7221,6 +7231,7 @@ ${a.summary}` }],
               ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
               ...(auth.cwd ? { cwd: auth.cwd } : {}),
               ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+              ...(allowOutside ? { allowOutside: true } : {}),
               itemId: q.itemId,
               ...(q.path ? { path: q.path } : {}),
               ...(q.cursor ? { cursor: q.cursor } : {}),
@@ -7236,6 +7247,7 @@ ${a.summary}` }],
                 extraDirs: auth.extraDirs,
                 filterPath: q.path,
                 allowSecrets: false,
+                allowOutside,
                 maxLines: q.maxLines,
                 maxBytes: q.maxBytes,
               }),
@@ -7271,6 +7283,7 @@ ${a.summary}` }],
     const all = this.hub.log.read(q.sessionKey, 0);
     const w = !auth.full && this.hub.log.hasChecked?.(q.sessionKey) ? withholding(all) : undefined;
     const allowSecrets = auth.full && auth.machine === LOCAL_MACHINE;
+    const allowOutside = auth.full;
     const storedList = this.index.listItemDiffs(q.sessionKey, q.turnId);
 
     const res = await resolveSessionDiffFile({
@@ -7283,6 +7296,7 @@ ${a.summary}` }],
       cwd: auth.cwd,
       extraDirs: auth.extraDirs,
       allowSecrets,
+      allowOutside,
       storedList,
       evicted: this.index.hasEvictedItemDiffs(q.sessionKey),
       logEvents: all,
@@ -7305,6 +7319,7 @@ ${a.summary}` }],
             ...(auth.nativeId ? { nativeId: auth.nativeId } : {}),
             ...(auth.cwd ? { cwd: auth.cwd } : {}),
             ...(auth.extraDirs.length ? { extraDirs: auth.extraDirs } : {}),
+            ...(allowOutside ? { allowOutside: true } : {}),
             path: q.path,
             ...(q.turnId ? { turnId: q.turnId } : {}),
             ...(q.cursor ? { cursor: q.cursor } : {}),
@@ -7320,6 +7335,7 @@ ${a.summary}` }],
               cwd: auth.cwd,
               extraDirs: auth.extraDirs,
               allowSecrets: false,
+              allowOutside,
               maxLines: q.maxLines,
               maxBytes: q.maxBytes,
             }),
@@ -8577,7 +8593,7 @@ ${a.summary}` }],
       return refusal('invalid_frame', `limit is 1 to ${DISPATCH_LIMIT_MAX}`, { limit: q.limit });
     }
     const owners = this.ownerPrincipals();
-    const full = this.ownerOrHost(origin, owners);
+    const full = origin.kind !== 'peer' && this.ownerOrHost(origin, owners);
     const principal = origin.principal?.id;
     const visible = full
       ? undefined

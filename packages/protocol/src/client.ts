@@ -1462,6 +1462,8 @@ export const SessionFileEntry = Type.Object(
     path: Type.String(),
     changed: Type.Optional(Type.Object({ added: Type.Integer({ minimum: 0 }), removed: Type.Integer({ minimum: 0 }) })),
     read: Type.Optional(Type.Literal(true)),
+    /** Present on owner `full`-tier views when the recorded file is outside session `cwd` and declared `extraDirs` (feature `session.diff.outside`, SI-4). */
+    outside: Type.Optional(Type.Literal(true)),
     lastAt: Type.Number(),
     lastItemId: Type.Optional(Type.String()),
   },
