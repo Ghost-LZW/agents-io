@@ -434,14 +434,14 @@ describe('session index', () => {
     expect(healed.get('observe:m1/s1')!.firstLine).toBe('Fix restart bug');
   });
 
-  it('folds item.detail (file/read) and diff.updated without double-counting, normalizes paths (cwd-relative, ~/…, outside), caps at 500, and rebuilds identically #SI-4 #PL-6', () => {
-    // Path normalization rules.
+  it('folds item.detail (file/read) and diff.updated without double-counting, normalizes paths (cwd-relative, ~/…, outside), scopes owner vs non-owner views, migrates legacy hashes, caps at 500, and rebuilds identically #SI-4 #PL-6', () => {
+    // Path normalization rules: inside cwd vs outside cwd (home-shortened or normalized absolute).
     expect(normalizeSessionPath('/home/dev/repo/src/app.ts', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: 'src/app.ts' });
     expect(normalizeSessionPath('~/repo/src/app.ts', '~/repo', '/home/dev')).toEqual({ kind: 'inside', path: 'src/app.ts' });
-    expect(normalizeSessionPath('/home/dev/notes/todo.md', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: '~/notes/todo.md' });
-    expect(normalizeSessionPath('/etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
-    expect(normalizeSessionPath('~/../etc/passwd', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
-    expect(normalizeSessionPath('../../etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside' });
+    expect(normalizeSessionPath('/home/dev/notes/todo.md', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside', path: '~/notes/todo.md' });
+    expect(normalizeSessionPath('/etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside', path: '/etc/hosts' });
+    expect(normalizeSessionPath('~/../etc/passwd', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside', path: '/home/etc/passwd' });
+    expect(normalizeSessionPath('../../etc/hosts', '/home/dev/repo', '/home/dev')).toMatchObject({ kind: 'outside', path: '/home/etc/hosts' });
 
     const db = new DatabaseSync(':memory:');
     const log = new MemorySessionLog();
@@ -474,28 +474,117 @@ describe('session index', () => {
     add(3000, { t: 'diff.updated', files: [{ path: 'src/acp.ts', added: 3, removed: 1 }] }, 't3', 'acp1');
     add(3001, { t: 'item.completed', item: { itemId: 'acp1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: 'src/acp.ts', op: 'edit', added: 3, removed: 1 }] } } }, 't3', 'acp1');
 
-    const ans = idx.files('s');
-    expect(ans).toEqual({
+    // Default (fail-closed / non-owner holder): omits every path outside cwd (both ~/notes.md and /etc/hosts, /var/log/sys.log) and counts them in `outside`.
+    const nonOwnerAns = idx.files('s');
+    expect(nonOwnerAns).toEqual({
       files: [
         { path: 'src/acp.ts', changed: { added: 3, removed: 1 }, lastAt: 3001, lastItemId: 'acp1' },
         { path: 'src/app.ts', changed: { added: 20, removed: 5 }, read: true, lastAt: 2002, lastItemId: 'cx1' },
-        { path: '~/notes.md', read: true, lastAt: 1050, lastItemId: 'r2' },
       ],
-      outside: 2,
+      outside: 3,
       truncated: false,
     });
-    // Outside paths never appear in the DB or answer.
-    expect(JSON.stringify(ans)).not.toContain('/etc/hosts');
-    expect(JSON.stringify(ans)).not.toContain('sys.log');
+    expect(JSON.stringify(nonOwnerAns)).not.toContain('/etc/hosts');
+    expect(JSON.stringify(nonOwnerAns)).not.toContain('sys.log');
+    expect(JSON.stringify(nonOwnerAns)).not.toContain('notes.md');
 
-    // Full rebuild from log gives identical answer (#PL-6).
+    // Owner view (`allowOutside: true`): shows all recorded paths with `outside: true` on outside entries and `outside: 0`.
+    const ownerAns = idx.files('s', { allowOutside: true });
+    expect(ownerAns).toEqual({
+      files: [
+        { path: 'src/acp.ts', changed: { added: 3, removed: 1 }, lastAt: 3001, lastItemId: 'acp1' },
+        { path: 'src/app.ts', changed: { added: 20, removed: 5 }, read: true, lastAt: 2002, lastItemId: 'cx1' },
+        { path: '/etc/hosts', read: true, outside: true, lastAt: 1050, lastItemId: 'r2' },
+        { path: '/var/log/sys.log', read: true, outside: true, lastAt: 1050, lastItemId: 'r2' },
+        { path: '~/notes.md', read: true, outside: true, lastAt: 1050, lastItemId: 'r2' },
+      ],
+      outside: 0,
+      truncated: false,
+    });
+
+    // ExtraDir elevates ~/notes.md (under /home/dev) into scope for non-owners too and drops `outside: true` for owner.
+    const withExtraNonOwner = idx.files('s', { allowOutside: false, extraDirs: ['/home/dev'] });
+    expect(withExtraNonOwner.files.map((f) => f.path)).toEqual(['src/acp.ts', 'src/app.ts', '~/notes.md']);
+    expect(withExtraNonOwner.outside).toBe(2);
+    const withExtraOwner = idx.files('s', { allowOutside: true, extraDirs: ['/home/dev'] });
+    expect(withExtraOwner.files.find((f) => f.path === '~/notes.md')?.outside).toBeUndefined();
+    expect(withExtraOwner.files.find((f) => f.path === '/etc/hosts')?.outside).toBe(true);
+
+    // Full rebuild from log gives identical answers for both owner and non-owner (#PL-6).
     const rebuilt = new SessionIndex(new DatabaseSync(':memory:'), sources(log));
-    expect(rebuilt.files('s')).toEqual(ans);
+    expect(rebuilt.files('s')).toEqual(nonOwnerAns);
+    expect(rebuilt.files('s', { allowOutside: true })).toEqual(ownerAns);
 
-    // Existing DB upgrade (missing files_seq / session_files) catches up cleanly.
-    db.exec('DELETE FROM session_files; DELETE FROM session_files_outside; UPDATE session_index SET files_seq = NULL, files_turn_json = NULL');
+    // Pre-migration DB upgrade (old schema had hashed `/etc/hosts` & `/var/log/sys.log` in session_files_outside and `files_outside_seq = NULL`):
+    // opening automatically re-folds untrimmed logs and recovers real outside paths without manual rebuild (#PL-6).
+    db.exec("DELETE FROM session_files WHERE path IN ('/etc/hosts', '/var/log/sys.log')");
+    db.exec('UPDATE session_files SET outside = 0');
+    db.exec("INSERT INTO session_files_outside (session_key, path_hash) VALUES ('s', 'legacyhash1'), ('s', 'legacyhash2')");
+    db.exec('UPDATE session_index SET files_outside_seq = NULL');
     const upgraded = new SessionIndex(db, sources(log));
-    expect(upgraded.files('s')).toEqual(ans);
+    expect(upgraded.files('s')).toEqual(nonOwnerAns);
+    expect(upgraded.files('s', { allowOutside: true })).toEqual(ownerAns);
+
+    // Trimmed pre-migration log preserves unrecoverable pre-trim hashes in `session_files_outside`,
+    // marks legacy `~/...` rows as `outside = 1`, and recovers retained outside paths without double-counting (#PL-6).
+    const trimmedDb = new DatabaseSync(':memory:');
+    const trimmedLog = new MemorySessionLog({ retain: 1 });
+    const tIdx = new SessionIndex(trimmedDb, sources(trimmedLog));
+    const addT = (ts: number, body: HarnessEvent['body'], turnId?: string) =>
+      tIdx.fold(trimmedLog.append('tr', { ...ev(ts, body), harness: 'cc', ...(turnId ? { turnId } : {}) }));
+    addT(1000, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo', kind: 'claude-code', instance: 'cc' });
+    addT(1010, { t: 'item.completed', item: { itemId: 'p1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/home/dev/repo/old.ts', op: 'edit', added: 2, removed: 0 }, { path: '/etc/pruned.conf', op: 'edit', added: 1, removed: 0 }] } } }, 't1');
+    addT(1020, { t: 'item.completed', item: { itemId: 'p2', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/etc/retained.conf', op: 'edit', added: 3, removed: 1 }, { path: '/home/dev/other.md', op: 'edit', added: 4, removed: 0 }] } } }, 't2');
+    // Simulate pre-migration state where /etc/pruned.conf & /etc/retained.conf were hashed and seq 1..2 were trimmed from log (retain: 1 keeps only seq 3).
+    const prunedHash = (normalizeSessionPath('/etc/pruned.conf', '/home/dev/repo', '/home/dev') as { hash: string }).hash;
+    const retainedHash = (normalizeSessionPath('/etc/retained.conf', '/home/dev/repo', '/home/dev') as { hash: string }).hash;
+    trimmedDb.exec("DELETE FROM session_files WHERE path IN ('/etc/pruned.conf', '/etc/retained.conf')");
+    trimmedDb.exec('UPDATE session_files SET outside = 0');
+    trimmedDb.prepare('INSERT INTO session_files_outside (session_key, path_hash) VALUES (?, ?)').run('tr', prunedHash);
+    trimmedDb.prepare('INSERT INTO session_files_outside (session_key, path_hash) VALUES (?, ?)').run('tr', retainedHash);
+    trimmedDb.exec('UPDATE session_index SET files_outside_seq = NULL');
+    const trimmedUpgraded = new SessionIndex(trimmedDb, sources(trimmedLog));
+    const trimmedOwner = trimmedUpgraded.files('tr', { allowOutside: true });
+    // Pre-trim inside file old.ts preserved; ~/other.md preserved & tagged outside: true; retained /etc/retained.conf recovered; pruned /etc/pruned.conf stays counted in `outside: 1`.
+    expect(trimmedOwner.files.find((f) => f.path === 'old.ts')?.changed).toEqual({ added: 2, removed: 0 });
+    expect(trimmedOwner.files.find((f) => f.path === '~/other.md')).toMatchObject({ outside: true, changed: { added: 4, removed: 0 } });
+    expect(trimmedOwner.files.find((f) => f.path === '/etc/retained.conf')).toMatchObject({ outside: true, changed: { added: 3, removed: 1 } });
+    expect(trimmedOwner.outside).toBe(1);
+    const trimmedNonOwner = trimmedUpgraded.files('tr', { allowOutside: false });
+    expect(trimmedNonOwner.files.map((f) => f.path)).toEqual(['old.ts']);
+    expect(trimmedNonOwner.outside).toBe(3);
+
+    // Rollback-then-re-upgrade on a trimmed log must NOT double-count earlier retained events <= filesOutsideTo (#PL-6).
+    const rbDb = new DatabaseSync(':memory:');
+    const rbLog = new MemorySessionLog({ retain: 2 });
+    const rbIdx = new SessionIndex(rbDb, sources(rbLog));
+    const addRb = (ts: number, body: HarnessEvent['body'], turnId?: string) =>
+      rbIdx.fold(rbLog.append('rb', { ...ev(ts, body), harness: 'cc', ...(turnId ? { turnId } : {}) }));
+    addRb(1000, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo', kind: 'claude-code', instance: 'cc' });
+    addRb(1010, { t: 'item.completed', item: { itemId: 'rb1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/etc/rb.conf', op: 'edit', added: 5, removed: 0 }] } } }, 't1');
+    addRb(1020, { t: 'item.completed', item: { itemId: 'rb2', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: '/etc/rb.conf', op: 'edit', added: 3, removed: 0 }] } } }, 't2');
+    // Simulate new daemon folded seq 2 (files_outside_seq=2), then older daemon rolled back and folded seq 3 (files_seq=3, hashed /etc/rb.conf into session_files_outside, left /etc/rb.conf at +5).
+    const rbHash = (normalizeSessionPath('/etc/rb.conf', '/home/dev/repo', '/home/dev') as { hash: string }).hash;
+    rbDb.prepare("UPDATE session_files SET added = 5 WHERE session_key = 'rb' AND path = '/etc/rb.conf'").run();
+    rbDb.prepare('INSERT OR IGNORE INTO session_files_outside (session_key, path_hash) VALUES (?, ?)').run('rb', rbHash);
+    rbDb.prepare("UPDATE session_index SET files_outside_seq = 2, files_seq = 3 WHERE session_key = 'rb'").run();
+    const rbUpgraded = new SessionIndex(rbDb, sources(rbLog));
+    // Must add ONLY seq 3 (+3 -> total +8), NOT double-count seq 2 (+5 -> +13).
+    expect(rbUpgraded.files('rb', { allowOutside: true }).files.find((f) => f.path === '/etc/rb.conf')?.changed).toEqual({ added: 8, removed: 0 });
+    expect(rbUpgraded.files('rb', { allowOutside: true }).outside).toBe(0);
+
+    // Completely-trimmed pre-migration session (!heads.has(key)) still marks legacy ~/… rows as outside = 1 (#PL-6).
+    const goneDb = new DatabaseSync(':memory:');
+    const goneLog = new MemorySessionLog();
+    const goneIdx = new SessionIndex(goneDb, sources(goneLog));
+    goneIdx.fold(goneLog.append('gone', { ...ev(1000, { t: 'session.placed', machine: 'local', cwd: '/home/dev/repo' }), harness: 'cc' }));
+    goneIdx.fold(goneLog.append('gone', { ...ev(1010, { t: 'item.completed', item: { itemId: 'g1', type: 'tool', title: 'Read', status: 'completed', detail: { kind: 'read', files: [{ path: '/home/dev/outside.md', op: 'read' }] } } }), harness: 'cc' }));
+    goneDb.exec("UPDATE session_files SET outside = 0 WHERE session_key = 'gone'");
+    goneDb.exec("UPDATE session_index SET files_outside_seq = NULL WHERE session_key = 'gone'");
+    const emptyLog = new MemorySessionLog();
+    const goneUpgraded = new SessionIndex(goneDb, sources(emptyLog));
+    expect(goneUpgraded.files('gone', { allowOutside: false })).toEqual({ files: [], outside: 1, truncated: false });
+    expect(goneUpgraded.files('gone', { allowOutside: true }).files[0]).toMatchObject({ path: '~/outside.md', outside: true });
 
     // 500-file cap and `truncated: true`, sorted newest first.
     const bigLog = new MemorySessionLog();
@@ -526,7 +615,11 @@ describe('session index', () => {
     expect(normalizeSessionPath('..env', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: '..env' });
     expect(normalizeSessionPath(' leading-space.txt ', '/home/dev/repo', '/home/dev')).toEqual({ kind: 'inside', path: ' leading-space.txt ' });
     expect(normalizeSessionPath('~/remote-repo/src/a.ts', '~/remote-repo', '/home/local-daemon')).toEqual({ kind: 'inside', path: 'src/a.ts' });
-    expect(normalizeSessionPath('~/other.md', '~/remote-repo', '/home/local-daemon')).toEqual({ kind: 'inside', path: '~/other.md' });
+    expect(normalizeSessionPath('~/other.md', '~/remote-repo', '/home/local-daemon')).toMatchObject({ kind: 'outside', path: '~/other.md' });
+    // Remote tilde-space `..` edge cases: self-re-entering stays inside; traversing above `~` never leaks local $HOME.
+    expect(normalizeSessionPath('../remote-repo/src/a.ts', '~/remote-repo', '/home/local-daemon')).toEqual({ kind: 'inside', path: 'src/a.ts' });
+    expect(normalizeSessionPath('../../etc/hosts', '~/remote-repo', '/home/local-daemon')).toMatchObject({ kind: 'outside', path: '../../etc/hosts' });
+    expect(normalizeSessionPath('~/../etc/passwd', '~/remote-repo', '/home/local-daemon')).toMatchObject({ kind: 'outside', path: '~/../etc/passwd' });
 
     const db = new DatabaseSync(':memory:');
     const log = new MemorySessionLog();

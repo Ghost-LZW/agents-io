@@ -1048,6 +1048,7 @@ export const FEATURES = [
   'session.files',
   'dispatches',
   'session.item.diff',
+  'session.diff.outside',
   'requests.list',
   'session.git',
   'session.fs',

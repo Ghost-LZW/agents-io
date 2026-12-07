@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ExecutorItemDiffStore } from '../../src/item-diff-store.js';
@@ -229,5 +229,92 @@ describe('executor observe item diff readers (#SI-9)', () => {
     expect(store.list('b1')).toHaveLength(500);
     store.drop('b1');
     expect(store.list('b1')).toEqual([]);
+  });
+
+  it('matches outside-cwd paths across Claude Code, Codex, and Agy transcripts whether queried as ~/… or absolute #SI-9', async () => {
+    const dir = tmp();
+    const home = homedir();
+    const homeOutAbs = join(home, 'demo-outside-notes', 'plan.md');
+    const homeOutTilde = '~/demo-outside-notes/plan.md';
+    const tmpOutAbs = '/tmp/demo-outside-edit.txt';
+
+    // Claude Code transcript editing outside files (under $HOME and /tmp)
+    const claudeFile = join(dir, 'claude.jsonl');
+    writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', cwd: '/work/proj', message: { role: 'user', content: 'edit outside' } }),
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'tool_use', id: 'tu_home', name: 'Edit', input: { file_path: homeOutAbs, old_string: 'v1', new_string: 'v2' } },
+              { type: 'tool_use', id: 'tu_tmp', name: 'Write', input: { file_path: tmpOutAbs, content: 'hello\n' } },
+            ],
+          },
+        }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_home', content: 'ok' }] } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_tmp', content: 'ok' }] } }),
+      ].join('\n') + '\n',
+    );
+    const clByTilde = await readObservedItemDiff('claude-code', claudeFile, { path: homeOutTilde, cwd: '/work/proj' });
+    expect(clByTilde.found).toBe(true);
+    expect(clByTilde.entries![0]!.itemId).toBe('tu_home');
+    const clByTmp = await readObservedItemDiff('claude-code', claudeFile, { path: tmpOutAbs, cwd: '/work/proj' });
+    expect(clByTmp.found).toBe(true);
+    expect(clByTmp.entries![0]!.itemId).toBe('tu_tmp');
+
+    // Codex rollout editing an outside file under $HOME
+    const codexFile = join(dir, 'codex.jsonl');
+    writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'thr_out', cwd: '/work/proj' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: {
+              type: 'FileChange',
+              id: 'fc_out',
+              changes: [
+                {
+                  path: homeOutAbs,
+                  kind: { type: 'update', move_path: null },
+                  diff: `--- a/${homeOutAbs}\n+++ b/${homeOutAbs}\n@@ -1,1 +1,1 @@\n-before\n+after\n`,
+                },
+              ],
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    const cxByTilde = await readObservedItemDiff('codex', codexFile, { path: homeOutTilde, cwd: '/work/proj' });
+    expect(cxByTilde.found).toBe(true);
+    expect(cxByTilde.entries![0]!.itemId).toBe('fc_out');
+
+    // Agy transcript editing an outside file under $HOME
+    const agyFile = join(dir, 'transcript.jsonl');
+    writeFileSync(
+      agyFile,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'edit outside' }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'edit_file', args: { Path: JSON.stringify(homeOutAbs), Target: '"old"', Replacement: '"new"' } },
+          ],
+        }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: 'Made 1 replacement' }),
+      ].join('\n') + '\n',
+    );
+    const agByTilde = await readObservedItemDiff('agy', agyFile, { path: homeOutTilde, cwd: '/work/proj', nativeId: 'conv-out' });
+    expect(agByTilde.found).toBe(true);
+    expect(agByTilde.entries).toHaveLength(1);
+    expect(agByTilde.entries![0]!.patch!.hunks[0]!.lines.some((l) => l.kind === 'add' && l.text === 'new')).toBe(true);
   });
 });

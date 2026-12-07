@@ -90,6 +90,7 @@ export const DiffFilePatch = Type.Object({
   binary: Type.Optional(Type.Literal(true)),
   oversized: Type.Optional(Type.Literal(true)),
   size: Type.Optional(Type.Integer({ minimum: 0 })),
+  outside: Type.Optional(Type.Literal(true)),
   secret: Type.Optional(Type.Literal(true)),
   redacted: Type.Optional(Type.Literal('secret')),
   hunks: Type.Array(DiffHunk),
@@ -403,26 +404,21 @@ export function shortenToHome(absPath: string, home: string = homedir()): string
  * Pure lexical path normalization against `cwd` and `extraDirs` (for historical diff records
  * that may refer to paths on a remote machine or files deleted long ago).
  * Returns `{ inside: true, path }` when under `cwd` (relative) or an `extraDir` (`~/…` or normalized),
- * else `{ inside: false, hash }` (counted as `outside`, never leaked).
+ * else `{ inside: false, hash, displayPath? }` where `displayPath` is the home-shortened (`~/…`) or
+ * normalized POSIX path for owner recorded-edit views (never used for disk reads or non-owners).
  */
 export function normalizeScopedRecordPath(
   rawPath: string,
   cwd: string | undefined,
   extraDirs: readonly string[] = [],
   home: string = homedir(),
-): { inside: true; path: string } | { inside: false; hash: string } {
+): { inside: true; path: string } | { inside: false; hash: string; displayPath?: string } {
   const hash = createHash('sha256').update(rawPath).digest('hex').slice(0, 32);
   if (!rawPath || rawPath.trim() === '' || rawPath.includes('\0')) return { inside: false, hash };
 
+  const clip = (p: string): string => p.slice(0, WORKSPACE_LIMITS.maxPathChars);
   const cleanSlash = rawPath.replace(/\\/g, '/').trim();
   const insideRel = (rel: string) => rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('/'));
-
-  // Relative paths in diff records are relative to cwd unless they traverse above it with `..`.
-  if (!cleanSlash.startsWith('/') && cleanSlash !== '~' && !cleanSlash.startsWith('~/')) {
-    const norm = posix.normalize(cleanSlash).replace(/^\.\//, '');
-    if (!insideRel(norm)) return { inside: false, hash };
-    return { inside: true, path: norm === '' ? '.' : norm };
-  }
 
   const normHome = home && home !== '/' ? posix.normalize(home.replace(/\\/g, '/')).replace(/\/+$/, '') : '';
   const expand = (p: string): string => {
@@ -431,48 +427,99 @@ export function normalizeScopedRecordPath(
     if (normHome && s.startsWith('~/')) return normHome + s.slice(1);
     return s;
   };
-
-  // Handle tilde-space comparison when both cwd and rawPath start with `~` (remote machines).
   const cwdIsTilde = cwd !== undefined && (cwd === '~' || cwd.startsWith('~/'));
   const pathIsTilde = cleanSlash === '~' || cleanSlash.startsWith('~/');
+
+  const classifyAbs = (absTarget: string): { inside: true; path: string } | { inside: false; hash: string; displayPath?: string } => {
+    const clean = posix.normalize(absTarget);
+    if (!clean.startsWith('/')) return { inside: false, hash };
+    if (cwd) {
+      const absCwd = posix.normalize(expand(cwd)).replace(/\/+$/, '') || '/';
+      if (absCwd.startsWith('/')) {
+        const rel = posix.relative(absCwd, clean);
+        if (insideRel(rel)) return { inside: true, path: clip(rel || '.') };
+      }
+    }
+    for (const ex of extraDirs) {
+      if (!ex) continue;
+      const absEx = posix.normalize(expand(ex)).replace(/\/+$/, '') || '/';
+      if (!absEx.startsWith('/')) continue;
+      const rel = posix.relative(absEx, clean);
+      if (insideRel(rel)) return { inside: true, path: clip(shortenToHome(clean, home)) };
+    }
+    return { inside: false, hash, displayPath: clip(shortenToHome(clean, home)) };
+  };
+
+  // Relative paths in diff records are relative to cwd unless they traverse above it with `..`.
+  if (!cleanSlash.startsWith('/') && !pathIsTilde) {
+    const norm = posix.normalize(cleanSlash).replace(/^\.\//, '');
+    if (insideRel(norm)) return { inside: true, path: clip(norm === '' ? '.' : norm) };
+    if (cwdIsTilde) {
+      const cTail = cwd === '~' ? '' : posix.normalize(cwd.slice(2));
+      if (cTail !== '..' && !cTail.startsWith('../')) {
+        const cleanCTail = cTail === '.' ? '' : cTail.replace(/^\/+/, '');
+        const combined = posix.normalize(`${cleanCTail ? `${cleanCTail}/` : ''}${norm}`);
+        if (combined !== '..' && !combined.startsWith('../')) {
+          const cleanComb = combined === '.' ? '' : combined.replace(/^\/+/, '');
+          const rel = posix.relative(`/${cleanCTail}`, `/${cleanComb}`);
+          if (insideRel(rel)) return { inside: true, path: clip(rel || '.') };
+          const tildePath = clip(cleanComb ? `~/${cleanComb}` : '~');
+          for (const ex of extraDirs) {
+            if (ex === '~' || ex.startsWith('~/')) {
+              const eTail = ex === '~' ? '' : posix.normalize(ex.slice(2));
+              if (eTail !== '..' && !eTail.startsWith('../')) {
+                const relEx = posix.relative(`/${eTail === '.' ? '' : eTail}`, `/${cleanComb}`);
+                if (insideRel(relEx)) return { inside: true, path: tildePath };
+              }
+            }
+          }
+          return { inside: false, hash, displayPath: tildePath };
+        }
+      }
+      // Never expand local $HOME against a remote tilde-prefixed cwd when traversing above `~`.
+      return { inside: false, hash, displayPath: clip(norm) };
+    }
+    if (cwd) {
+      const absCwd = posix.normalize(expand(cwd)).replace(/\/+$/, '') || '/';
+      if (absCwd.startsWith('/')) return classifyAbs(`${absCwd}/${norm}`);
+    }
+    return { inside: false, hash, displayPath: clip(norm) };
+  }
+
+  // Handle tilde-space comparison when both cwd and rawPath start with `~` (remote machines).
   if (cwdIsTilde && pathIsTilde) {
     const cTail = cwd === '~' ? '' : posix.normalize(cwd.slice(2));
     const pTail = cleanSlash === '~' ? '' : posix.normalize(cleanSlash.slice(2));
-    if (pTail === '..' || pTail.startsWith('../')) return { inside: false, hash };
-    if (cTail !== '..' && !cTail.startsWith('../')) {
-      const rel = posix.relative(`/${cTail === '.' ? '' : cTail}`, `/${pTail === '.' ? '' : pTail}`);
-      if (insideRel(rel)) return { inside: true, path: rel || '.' };
+    if (pTail === '..' || pTail.startsWith('../')) {
+      // Stay in lexical form rather than leaking the local daemon's $HOME into remote tilde space.
+      return { inside: false, hash, displayPath: clip(`~/${pTail}`) };
     }
+    const cleanTail = pTail === '.' ? '' : pTail.replace(/^\/+/, '');
+    if (cTail !== '..' && !cTail.startsWith('../')) {
+      const rel = posix.relative(`/${cTail === '.' ? '' : cTail}`, `/${cleanTail}`);
+      if (insideRel(rel)) return { inside: true, path: clip(rel || '.') };
+    }
+    const tildePath = clip(cleanTail ? `~/${cleanTail}` : '~');
     for (const ex of extraDirs) {
       if (ex === '~' || ex.startsWith('~/')) {
         const eTail = ex === '~' ? '' : posix.normalize(ex.slice(2));
         if (eTail !== '..' && !eTail.startsWith('../')) {
-          const rel = posix.relative(`/${eTail === '.' ? '' : eTail}`, `/${pTail === '.' ? '' : pTail}`);
-          if (insideRel(rel)) return { inside: true, path: pTail ? `~/${pTail}` : '~' };
+          const rel = posix.relative(`/${eTail === '.' ? '' : eTail}`, `/${cleanTail}`);
+          if (insideRel(rel)) return { inside: true, path: tildePath };
         }
       }
     }
-    return { inside: false, hash };
+    return { inside: false, hash, displayPath: tildePath };
   }
 
-  const absTarget = posix.normalize(expand(cleanSlash));
-  if (!absTarget.startsWith('/')) return { inside: false, hash };
+  if (pathIsTilde && !normHome) {
+    const pTail = cleanSlash === '~' ? '' : posix.normalize(cleanSlash.slice(2));
+    if (pTail === '..' || pTail.startsWith('../')) return { inside: false, hash, displayPath: clip(`~/${pTail}`) };
+    const cleanTail = pTail === '.' ? '' : pTail.replace(/^\/+/, '');
+    return { inside: false, hash, displayPath: clip(cleanTail ? `~/${cleanTail}` : '~') };
+  }
 
-  if (cwd) {
-    const absCwd = posix.normalize(expand(cwd)).replace(/\/+$/, '') || '/';
-    if (absCwd.startsWith('/')) {
-      const rel = posix.relative(absCwd, absTarget);
-      if (insideRel(rel)) return { inside: true, path: rel || '.' };
-    }
-  }
-  for (const ex of extraDirs) {
-    if (!ex) continue;
-    const absEx = posix.normalize(expand(ex)).replace(/\/+$/, '') || '/';
-    if (!absEx.startsWith('/')) continue;
-    const rel = posix.relative(absEx, absTarget);
-    if (insideRel(rel)) return { inside: true, path: shortenToHome(absTarget, home) };
-  }
-  return { inside: false, hash };
+  return classifyAbs(expand(cleanSlash));
 }
 
 // ---- Hunk & Diff pure builders/parsers -------------------------------------
@@ -1111,53 +1158,79 @@ export function applyScopeAndSecretsToPatches(
     extraDirs?: readonly string[];
     home?: string;
     allowSecrets: boolean;
+    /** When true (owner at full tier on recorded edits), include outside-scope patches tagged `outside: true` instead of omitting them. Default false (fail-closed). */
+    allowOutside?: boolean;
     filterPath?: string;
   },
 ): { files: DiffFilePatch[]; outside: number; cut: boolean } {
+  const allowOutside = opts.allowOutside === true;
   const outsideHashes = new Set<string>();
   const out: DiffFilePatch[] = [];
   let cut = false;
   const normFilter = opts.filterPath
     ? normalizeScopedRecordPath(opts.filterPath, opts.cwd, opts.extraDirs, opts.home)
     : undefined;
-  const wantPath = normFilter?.inside ? normFilter.path : opts.filterPath?.replace(/\\/g, '/').replace(/^\.\//, '');
+  const wantPath = normFilter
+    ? normFilter.inside
+      ? normFilter.path
+      : allowOutside
+        ? normFilter.displayPath
+        : undefined
+    : undefined;
 
   for (const p of patches) {
     const norm = normalizeScopedRecordPath(p.path, opts.cwd, opts.extraDirs, opts.home);
-    if (!norm.inside) {
+    let resolvedPath: string;
+    let isOutside = false;
+    if (norm.inside) {
+      resolvedPath = norm.path;
+    } else if (allowOutside && norm.displayPath) {
+      resolvedPath = norm.displayPath;
+      isOutside = true;
+    } else {
       outsideHashes.add(norm.hash);
       continue;
     }
+
     let fromPath: string | undefined;
     if (p.fromPath) {
       const nf = normalizeScopedRecordPath(p.fromPath, opts.cwd, opts.extraDirs, opts.home);
       if (nf.inside) fromPath = nf.path;
+      else if (allowOutside && nf.displayPath) fromPath = nf.displayPath;
     }
-    if (wantPath !== undefined && norm.path !== wantPath && fromPath !== wantPath) continue;
+    if (opts.filterPath !== undefined && (wantPath === undefined || (resolvedPath !== wantPath && fromPath !== wantPath))) {
+      continue;
+    }
 
     if (out.length >= WORKSPACE_LIMITS.maxDiffFilesPerItem) {
       cut = true;
       continue;
     }
 
-    const secret = isSecretShapedPath(norm.path) || (fromPath !== undefined && isSecretShapedPath(fromPath));
+    const secret =
+      isSecretShapedPath(resolvedPath) ||
+      (fromPath !== undefined && isSecretShapedPath(fromPath)) ||
+      (p.fromPath !== undefined && isSecretShapedPath(p.fromPath));
     if (secret && !opts.allowSecrets) {
       out.push({
-        path: norm.path,
+        path: resolvedPath,
         op: p.op,
         ...(fromPath ? { fromPath } : {}),
         ...(p.added !== undefined ? { added: p.added } : {}),
         ...(p.removed !== undefined ? { removed: p.removed } : {}),
+        ...(isOutside ? { outside: true as const } : {}),
         secret: true,
         redacted: 'secret',
         hunks: [],
       });
       continue;
     }
+    const { outside: _prevOutside, ...restPatch } = p;
     out.push({
-      ...p,
-      path: norm.path,
+      ...restPatch,
+      path: resolvedPath,
       ...(fromPath ? { fromPath } : {}),
+      ...(isOutside ? { outside: true as const } : {}),
       ...(secret ? { secret: true as const } : {}),
     });
   }
@@ -1392,26 +1465,36 @@ function sanitizeHunks(raw: unknown, budget: { lines: number; bytes: number }): 
 export function sanitizeDiffFilePatch(
   raw: unknown,
   budget: { lines: number; bytes: number },
-  opts: { allowSecrets?: boolean; cwd?: string; extraDirs?: readonly string[]; filterPath?: string } = {},
+  opts: { allowSecrets?: boolean; allowOutside?: boolean; cwd?: string; extraDirs?: readonly string[]; filterPath?: string } = {},
 ): { patch?: DiffFilePatch; outside?: boolean; truncated: boolean } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { truncated: false };
   const r = raw as Record<string, unknown>;
   if (typeof r.path !== 'string' || !r.path || r.path.includes('\0')) return { truncated: false };
+  const allowOutside = opts.allowOutside === true;
   const rawPath = r.path.slice(0, WORKSPACE_LIMITS.maxPathChars);
   const norm = normalizeScopedRecordPath(rawPath, opts.cwd, opts.extraDirs);
-  if (!norm.inside) return { outside: true, truncated: false };
-  const path = norm.path;
+  let path: string;
+  let isOutside = false;
+  if (norm.inside) {
+    path = norm.path;
+  } else if (allowOutside && norm.displayPath) {
+    path = norm.displayPath;
+    isOutside = true;
+  } else {
+    return { outside: true, truncated: false };
+  }
 
   let fromPath: string | undefined;
   if (typeof r.fromPath === 'string' && r.fromPath && !r.fromPath.includes('\0')) {
     const nf = normalizeScopedRecordPath(r.fromPath.slice(0, WORKSPACE_LIMITS.maxPathChars), opts.cwd, opts.extraDirs);
     if (nf.inside) fromPath = nf.path;
+    else if (allowOutside && nf.displayPath) fromPath = nf.displayPath;
   }
 
   if (opts.filterPath) {
     const nf = normalizeScopedRecordPath(opts.filterPath, opts.cwd, opts.extraDirs);
-    const want = nf.inside ? nf.path : opts.filterPath.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (path !== want && fromPath !== want) return { truncated: false };
+    const want = nf.inside ? nf.path : allowOutside ? nf.displayPath : undefined;
+    if (want === undefined || (path !== want && fromPath !== want)) return { truncated: false };
   }
 
   const metaCost = Buffer.byteLength(path, 'utf8') + 128;
@@ -1424,7 +1507,10 @@ export function sanitizeDiffFilePatch(
   const size = clampNonNegInt(r.size, Number.MAX_SAFE_INTEGER);
   const binary = r.binary === true ? (true as const) : undefined;
   const oversized = r.oversized === true ? (true as const) : undefined;
-  const secretPath = isSecretShapedPath(path) || (fromPath !== undefined && isSecretShapedPath(fromPath));
+  const secretPath =
+    isSecretShapedPath(path) ||
+    (fromPath !== undefined && isSecretShapedPath(fromPath)) ||
+    (typeof r.fromPath === 'string' && isSecretShapedPath(r.fromPath));
   const secret = r.secret === true || secretPath ? (true as const) : undefined;
   // Fail-closed: secret-shaped files are always redacted unless explicitly permitted.
   const redacted = r.redacted === 'secret' || (secret && opts.allowSecrets !== true) ? ('secret' as const) : undefined;
@@ -1440,6 +1526,7 @@ export function sanitizeDiffFilePatch(
         ...(binary ? { binary } : {}),
         ...(oversized ? { oversized } : {}),
         ...(size !== undefined ? { size } : {}),
+        ...(isOutside ? { outside: true as const } : {}),
         ...(secret ? { secret } : {}),
         ...(redacted ? { redacted } : {}),
         hunks: [],
@@ -1457,6 +1544,7 @@ export function sanitizeDiffFilePatch(
       ...(added !== undefined ? { added } : {}),
       ...(removed !== undefined ? { removed } : {}),
       ...(size !== undefined ? { size } : {}),
+      ...(isOutside ? { outside: true as const } : {}),
       ...(secret ? { secret } : {}),
       hunks,
     },
@@ -1473,6 +1561,7 @@ export function sanitizeItemDiffAnswer(
     extraDirs?: readonly string[];
     filterPath?: string;
     allowSecrets?: boolean;
+    allowOutside?: boolean;
     maxLines?: number;
     maxBytes?: number;
   },
@@ -1496,6 +1585,7 @@ export function sanitizeItemDiffAnswer(
       }
       const res = sanitizeDiffFilePatch(entry, budget, {
         allowSecrets: expected.allowSecrets,
+        allowOutside: expected.allowOutside,
         cwd: expected.cwd,
         extraDirs: expected.extraDirs,
         filterPath: expected.filterPath,
@@ -1540,6 +1630,7 @@ export function sanitizeDiffFileAnswer(
     cwd?: string;
     extraDirs?: readonly string[];
     allowSecrets?: boolean;
+    allowOutside?: boolean;
     maxLines?: number;
     maxBytes?: number;
   },
@@ -1565,6 +1656,7 @@ export function sanitizeDiffFileAnswer(
         ir.patch !== undefined
           ? sanitizeDiffFilePatch(ir.patch, budget, {
               allowSecrets: expected.allowSecrets,
+              allowOutside: expected.allowOutside,
               cwd: expected.cwd,
               extraDirs: expected.extraDirs,
               filterPath: expected.path,
@@ -1595,9 +1687,15 @@ export function sanitizeDiffFileAnswer(
   const truncated = r.truncated === true || hostTruncated;
   const nextCursor =
     !hostTruncated && truncated && typeof r.nextCursor === 'string' && r.nextCursor.length <= 64 ? r.nextCursor : undefined;
+  const normExpectedPath = normalizeScopedRecordPath(expected.path, expected.cwd, expected.extraDirs);
+  const canonicalPath = normExpectedPath.inside
+    ? normExpectedPath.path
+    : expected.allowOutside === true && normExpectedPath.displayPath
+      ? normExpectedPath.displayPath
+      : expected.path;
   return {
     sessionKey: expected.sessionKey,
-    path: expected.path,
+    path: canonicalPath,
     ...(expected.turnId ? { turnId: expected.turnId } : {}),
     source: 'session_record',
     entries,

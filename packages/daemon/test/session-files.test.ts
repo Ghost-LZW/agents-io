@@ -187,13 +187,15 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
       files: [{ path: join(cwd, 'src/app.ts'), op: 'create', added: 10, removed: 0 }],
     });
 
-    // session.files RPC returns exact folded SessionFilesAnswer without double-counting.
+    // session.files RPC for owner at full tier returns all recorded paths, tagging outside entries with `outside: true` and `outside: 0` (feature `session.diff.outside`).
+    expect(feats).toContain('session.diff.outside');
     const ans = await w.client.sessionFiles('main');
-    expect(ans.outside).toBe(1);
+    expect(ans.outside).toBe(0);
     expect(ans.truncated).toBe(false);
     expect(ans.files).toEqual([
+      expect.objectContaining({ path: '/etc/aio-demo-outside.conf', read: true, outside: true, lastItemId: 'r1' }),
       expect.objectContaining({ path: 'src/app.ts', changed: { added: 12, removed: 3 }, read: true, lastItemId: 'r1' }),
-      expect.objectContaining({ path: '~/.aio-test-demo-note.md', read: true, lastItemId: 'r1' }),
+      expect.objectContaining({ path: '~/.aio-test-demo-note.md', read: true, outside: true, lastItemId: 'r1' }),
     ]);
 
     // CLI `aio files main` human-readable and `--json`.
@@ -203,8 +205,8 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
       expect(rc1).toBe(0);
       expect(c1.out.join('\n')).toContain('+12 −3 (read)');
       expect(c1.out.join('\n')).toContain('src/app.ts');
-      expect(c1.out.join('\n')).toContain('~/.aio-test-demo-note.md');
-      expect(c1.out.join('\n')).toContain('1 outside cwd/home');
+      expect(c1.out.join('\n')).toContain('~/.aio-test-demo-note.md [outside]');
+      expect(c1.out.join('\n')).toContain('/etc/aio-demo-outside.conf [outside]');
     } finally {
       c1.restore();
     }
@@ -325,7 +327,19 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
     h.script = async (t) => {
       t.emit({
         t: 'item.completed',
-        item: { itemId: 'e1', type: 'file_change', title: 'Edit', status: 'completed', detail: { kind: 'file', files: [{ path: 'README.md', op: 'edit', added: 1, removed: 0 }] } },
+        item: {
+          itemId: 'e1',
+          type: 'file_change',
+          title: 'Edit',
+          status: 'completed',
+          detail: {
+            kind: 'file',
+            files: [
+              { path: 'README.md', op: 'edit', added: 1, removed: 0 },
+              { path: '/etc/holder-outside.conf', op: 'edit', added: 2, removed: 0 },
+            ],
+          },
+        },
       });
       t.say('ok');
     };
@@ -352,17 +366,22 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
     });
     await until(() => w.gw.sessionFilesQuery(key, ownerOrigin).ok && ((w.gw.sessionFilesQuery(key, ownerOrigin) as { ok: true; value: SessionFilesAnswer }).value.files.length > 0));
 
-    // Owner via gateway and holder plugin via KernelContext succeed; module spoofing human origin without ownerBy is refused (ID-10).
+    // Owner via gateway sees both README.md and outside /etc/holder-outside.conf (tagged outside: true);
+    // module spoofing human origin without ownerBy is refused (ID-10).
     const asOwner = w.gw.sessionFilesQuery(key, ownerOrigin);
     expect(asOwner.ok).toBe(true);
-    expect((asOwner as { ok: true; value: SessionFilesAnswer }).value.files).toHaveLength(1);
+    expect((asOwner as { ok: true; value: SessionFilesAnswer }).value.files).toHaveLength(2);
+    expect((asOwner as { ok: true; value: SessionFilesAnswer }).value.files.find((f) => f.path === '/etc/holder-outside.conf')?.outside).toBe(true);
+    expect((asOwner as { ok: true; value: SessionFilesAnswer }).value.outside).toBe(0);
     await expect(ctx.sessions.files(key, ownerOrigin)).rejects.toThrow(/refused origin/);
     await expect(ctx.sessions.info({ sessionKey: key }, ownerOrigin)).rejects.toThrow(/refused origin/);
     await expect(ctx.sessions.rename(key, 'spoof', ownerOrigin)).rejects.toThrow(/refused origin/);
 
+    // Non-owner holder plugin sees ONLY inside README.md; outside file is omitted and counted in `outside: 1`.
     const asHolder = await ctx.sessions.files(key, holderOrigin);
     expect(asHolder.ok).toBe(true);
-    expect((asHolder as { ok: true; value: SessionFilesAnswer }).value.files[0]!.path).toBe('README.md');
+    expect((asHolder as { ok: true; value: SessionFilesAnswer }).value.files.map((f) => f.path)).toEqual(['README.md']);
+    expect((asHolder as { ok: true; value: SessionFilesAnswer }).value.outside).toBe(1);
 
     // Non-holder plugin is forbidden.
     const asOutsider = await ctx.sessions.files(key, outsiderOrigin);
@@ -372,13 +391,14 @@ describe('session.diff and session.files (#SI-4, #PL-6)', () => {
     const asBackend = await ctx.sessions.files(key, backendOrigin);
     expect(asBackend).toMatchObject({ ok: false, code: 'forbidden', detail: { reason: 'backend_key' } });
 
-    // Host token connection succeeds via LocalClient.
+    // Host token connection succeeds via LocalClient (full tier: sees both inside and outside files).
     const hostToken = readTokenFile(tokenPath(w.config.socketPath));
     const hostClient = await LocalClient.connect(w.config.socketPath);
     cleanups.push(() => hostClient.close());
     await hostClient.hello({ token: hostToken, name: 'test-host' });
     const asHost = await hostClient.sessionFiles(key);
-    expect(asHost.files[0]!.path).toBe('README.md');
+    expect(asHost.files.map((f) => f.path)).toEqual(['/etc/holder-outside.conf', 'README.md']);
+    expect(asHost.outside).toBe(0);
   });
 
   it('aio files exits 69 on an older daemon without feature session.files #SI-4', async () => {

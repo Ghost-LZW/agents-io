@@ -1551,12 +1551,12 @@ export function formatFilesLines(r: SessionFilesAnswer): string[] {
       : f.read
         ? 'read'
         : '';
-    return { stat, path: escapeTerminalPath(f.path) };
+    return { stat, path: `${escapeTerminalPath(f.path)}${f.outside ? ' [outside]' : ''}` };
   });
   const width = rows.reduce((m, row) => Math.max(m, row.stat.length), 0);
   const lines = rows.map((row) => `${row.stat.padEnd(width)}  ${row.path}`);
   const notes: string[] = [];
-  if (r.outside > 0) notes.push(`${r.outside} outside cwd/home`);
+  if (r.outside > 0) notes.push(`${r.outside} outside scope`);
   if (r.truncated) notes.push(`truncated at ${r.files.length} files`);
   if (notes.length) lines.push(`(${notes.join('; ')})`);
   return lines;
@@ -1575,6 +1575,7 @@ function formatPatchLines(p: DiffFilePatch): string[] {
   const label = p.op === 'move' && p.fromPath ? `${escapeTerminalPath(p.fromPath)} -> ${escapeTerminalPath(p.path)}` : escapeTerminalPath(p.path);
   const tags: string[] = [p.op];
   if (p.added !== undefined || p.removed !== undefined) tags.push(`+${p.added ?? 0} -${p.removed ?? 0}`);
+  if (p.outside) tags.push('outside');
   if (p.binary) tags.push('binary');
   if (p.oversized) tags.push(`oversized (${p.size ?? 0} bytes)`);
   if (p.redacted === 'secret') tags.push('secret redacted');

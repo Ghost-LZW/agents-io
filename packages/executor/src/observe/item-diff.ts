@@ -290,14 +290,14 @@ export async function readAgyItemDiffFile(
   }
 
   const wantNorm = q.path ? normalizeScopedRecordPath(q.path, q.cwd) : undefined;
-  const wantRel = wantNorm?.inside ? wantNorm.path : q.path?.replace(/\\/g, '/').replace(/^\.\//, '');
+  const wantRel = wantNorm ? (wantNorm.inside ? wantNorm.path : wantNorm.displayPath ?? q.path?.replace(/\\/g, '/').replace(/^\.\//, '')) : undefined;
   const entries: NonNullable<NativeItemDiffResult['entries']> = [];
   for (const r of resolved) {
     const res = extractAgyToolPatch(r.name, r.rawArgs, r.resultText);
     const rawPath = res.patch?.path ?? strArg(decodeArgs(r.rawArgs), 'Path', 'TargetFile', 'file_path', 'path');
     if (!rawPath) continue;
     const pNorm = normalizeScopedRecordPath(rawPath, q.cwd);
-    const pRel = pNorm.inside ? pNorm.path : rawPath;
+    const pRel = pNorm.inside ? pNorm.path : pNorm.displayPath ?? rawPath;
     if (wantRel !== undefined && pRel !== wantRel && rawPath !== q.path) continue;
     entries.push({
       itemId: fileKey ? `ag:${fileKey}:s${r.stepIdx}:t${r.toolIdx}` : `ag:s${r.stepIdx}:t${r.toolIdx}`,

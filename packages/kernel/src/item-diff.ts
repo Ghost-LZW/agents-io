@@ -85,6 +85,8 @@ export interface ResolveItemDiffContext {
   cwd?: string;
   extraDirs: readonly string[];
   allowSecrets: boolean;
+  /** True only for owner at `full` tier (feature `session.diff.outside`, SI-9). Default false (fail-closed). */
+  allowOutside?: boolean;
   stored?: CapturedItemDiff;
   evicted: boolean;
   logFloor: number;
@@ -186,6 +188,7 @@ export async function resolveSessionItemDiff(ctx: ResolveItemDiffContext): Promi
         cwd: ctx.cwd,
         extraDirs: ctx.extraDirs,
         allowSecrets: ctx.allowSecrets,
+        allowOutside: ctx.allowOutside,
         filterPath: ctx.filterPath,
       });
       const pagedMeta = paginateDiffFiles(scopedMeta.files, {
@@ -246,6 +249,7 @@ export async function resolveSessionItemDiff(ctx: ResolveItemDiffContext): Promi
     cwd: ctx.cwd,
     extraDirs: ctx.extraDirs,
     allowSecrets: ctx.allowSecrets,
+    allowOutside: ctx.allowOutside,
     filterPath: ctx.filterPath,
   });
   const paged = paginateDiffFiles(scoped.files, {
@@ -285,6 +289,8 @@ export interface ResolveDiffFileContext {
   cwd?: string;
   extraDirs: readonly string[];
   allowSecrets: boolean;
+  /** True only for owner at `full` tier (feature `session.diff.outside`, SI-9). Default false (fail-closed). */
+  allowOutside?: boolean;
   storedList: readonly CapturedItemDiff[];
   evicted?: boolean;
   logEvents: readonly SessionEvent[];
@@ -303,9 +309,16 @@ export interface ResolveDiffFileContext {
 export async function resolveSessionDiffFile(
   ctx: ResolveDiffFileContext,
 ): Promise<SessionDiffFileAnswer | { outsideScope: true } | { remoteError: 'machine_away' | 'unsupported' }> {
+  const allowOutside = ctx.allowOutside === true;
   const normWant = normalizeScopedRecordPath(ctx.path, ctx.cwd, ctx.extraDirs);
-  if (!normWant.inside) return { outsideScope: true };
-  const targetPath = normWant.path;
+  let targetPath: string;
+  if (normWant.inside) {
+    targetPath = normWant.path;
+  } else if (allowOutside && normWant.displayPath) {
+    targetPath = normWant.displayPath;
+  } else {
+    return { outsideScope: true };
+  }
 
   const entries: SessionDiffFileEntry[] = [];
   const seenItems = new Set<string>();
@@ -329,6 +342,7 @@ export async function resolveSessionDiffFile(
           cwd: ctx.cwd,
           extraDirs: ctx.extraDirs,
           allowSecrets: ctx.allowSecrets,
+          allowOutside,
           filterPath: targetPath,
         });
         if (scoped.files[0]) {
@@ -346,6 +360,7 @@ export async function resolveSessionDiffFile(
             cwd: ctx.cwd,
             extraDirs: ctx.extraDirs,
             allowSecrets: ctx.allowSecrets,
+            allowOutside,
             filterPath: targetPath,
           }).files
         : [];
@@ -373,6 +388,7 @@ export async function resolveSessionDiffFile(
           cwd: ctx.cwd,
           extraDirs: ctx.extraDirs,
           allowSecrets: ctx.allowSecrets,
+          allowOutside,
           filterPath: targetPath,
         }).files;
         if (scoped.length > 0) {
@@ -400,6 +416,7 @@ export async function resolveSessionDiffFile(
           cwd: ctx.cwd,
           extraDirs: ctx.extraDirs,
           allowSecrets: ctx.allowSecrets,
+          allowOutside,
           filterPath: targetPath,
         }).files;
         if (scopedMeta[0]) {
@@ -424,6 +441,7 @@ export async function resolveSessionDiffFile(
         cwd: ctx.cwd,
         extraDirs: ctx.extraDirs,
         allowSecrets: ctx.allowSecrets,
+        allowOutside,
         filterPath: targetPath,
       }).files;
       for (const p of scoped) {
@@ -465,6 +483,7 @@ export async function resolveSessionDiffFile(
             cwd: ctx.cwd,
             extraDirs: ctx.extraDirs,
             allowSecrets: ctx.allowSecrets,
+            allowOutside,
             filterPath: targetPath,
           }).files[0];
           if (!scoped) continue;

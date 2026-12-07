@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   WORKSPACE_LIMITS,
+  normalizeScopedRecordPath,
   paginateDiffFiles,
   routeKey,
   type BodyOf,
@@ -168,8 +169,8 @@ const ENDED_COLUMNS = ['ended_at INTEGER', 'ended_seq INTEGER'] as const;
 /** Columns added for `session.context` and extended counts (`compactions`, `outputTokens`, cumulative output watermark, dedup compaction id, catch-up seqs). */
 const CONTEXT_COLUMNS = ['context_json TEXT', 'context_seq INTEGER', 'counts_ext_seq INTEGER', 'output_cum INTEGER', 'last_compaction_id TEXT'] as const;
 
-/** Columns added for `session.files` (SI-4): per-turn diff/detail reconciliation state, producer truncation flag, and catch-up seq. */
-const FILES_COLUMNS = ['files_seq INTEGER', 'files_turn_json TEXT', 'files_truncated INTEGER NOT NULL DEFAULT 0'] as const;
+/** Columns added for `session.files` (SI-4): per-turn diff/detail reconciliation state, producer truncation flag, and catch-up seqs. */
+const FILES_COLUMNS = ['files_seq INTEGER', 'files_turn_json TEXT', 'files_truncated INTEGER NOT NULL DEFAULT 0', 'files_outside_seq INTEGER'] as const;
 
 /** Column added for durable learned context windows (SI-8): last harness-confirmed wire model id (distinct from unconfirmed `model_planned`). */
 const MODEL_CONFIRMED_COLUMNS = ['model_confirmed TEXT'] as const;
@@ -183,6 +184,7 @@ const FILES_DDL = `CREATE TABLE IF NOT EXISTS session_files (
   read INTEGER NOT NULL DEFAULT 0,
   last_at INTEGER NOT NULL DEFAULT 0,
   last_item_id TEXT,
+  outside INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_key, path)
 ) WITHOUT ROWID`;
 
@@ -323,16 +325,19 @@ function cwdOfEvent(e: SessionEvent): string | undefined {
 
 /**
  * Normalize a file path for `session.files` (docs/design/session-info §4.5, INVARIANTS SI-4):
- * - relative to the session's `cwd` when inside it (segment-aware, so `..env` is never misclassified);
- * - else `~/…` when under `home` (or compared in `~/` space when both `cwd` and path are tilde-prefixed);
- * - else `{ kind: 'outside', hash }` (only counted in `outside`, never storing outside paths).
+ * - `{ kind: 'inside', path }` relative to the session's `cwd` when inside it (segment-aware, so `..env` is never misclassified);
+ * - `{ kind: 'outside', path, hash }` when outside `cwd` — `path` is home-shortened (`~/…`) if under `home`
+ *   (or compared in `~/` space when both `cwd` and path are tilde-prefixed), else normalized POSIX `/…`
+ *   (or `../…` when `cwd` is unknown). Stored in `session_files` with `outside = 1`: visible with `outside: true`
+ *   to the owner at `full` tier, omitted (counted in `outside`) for non-owner callers.
  */
 export function normalizeSessionPath(
   rawPath: string,
   cwd: string | undefined,
   home: string = homedir(),
-): { kind: 'inside'; path: string } | { kind: 'outside'; hash: string } | undefined {
-  if (!rawPath || rawPath.trim() === '') return undefined;
+): { kind: 'inside'; path: string } | { kind: 'outside'; path: string; hash: string } | undefined {
+  if (!rawPath || rawPath.trim() === '' || rawPath.includes('\0')) return undefined;
+  const clip = (p: string): string => p.slice(0, WORKSPACE_LIMITS.maxPathChars);
   const normHome = home && home !== '/' ? posix.normalize(home).replace(/\/+$/, '') : '';
   const hashOf = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32);
   const insideRel = (rel: string): boolean => rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('/'));
@@ -348,19 +353,6 @@ export function normalizeSessionPath(
   const cwdIsTilde = rawCwd !== undefined && (rawCwd === '~' || rawCwd.startsWith('~/'));
   const pathIsTilde = rawPath === '~' || rawPath.startsWith('~/');
 
-  // Compare tilde-prefixed paths against a tilde-prefixed cwd directly in `~/` space so remote
-  // executors' `~/` paths are never mis-expanded against the daemon's local homedir.
-  if (pathIsTilde && cwdIsTilde) {
-    const ct = normTildeTail(rawCwd);
-    const pt = normTildeTail(rawPath);
-    if (!pt.ok) return { kind: 'outside', hash: hashOf(rawPath) };
-    if (ct.ok) {
-      const rel = posix.relative(`/${ct.tail}`, `/${pt.tail}`);
-      if (insideRel(rel)) return { kind: 'inside', path: rel || '.' };
-    }
-    return { kind: 'inside', path: pt.tail ? `~/${pt.tail}` : '~' };
-  }
-
   const expandTilde = (p: string): string => {
     if (!normHome) return p;
     if (p === '~') return normHome;
@@ -374,24 +366,45 @@ export function normalizeSessionPath(
       })()
     : undefined;
 
-  const classifyAbs = (abs: string): { kind: 'inside'; path: string } | { kind: 'outside'; hash: string } => {
+  const classifyAbs = (abs: string): { kind: 'inside'; path: string } | { kind: 'outside'; path: string; hash: string } => {
     const clean = posix.normalize(abs);
     if (absCwd) {
       const rel = posix.relative(absCwd, clean);
-      if (insideRel(rel)) return { kind: 'inside', path: rel || '.' };
+      if (insideRel(rel)) return { kind: 'inside', path: clip(rel || '.') };
     }
     if (normHome) {
-      if (clean === normHome) return { kind: 'inside', path: '~' };
-      if (clean.startsWith(`${normHome}/`)) return { kind: 'inside', path: `~${clean.slice(normHome.length)}` };
+      if (clean === normHome) return { kind: 'outside', path: '~', hash: hashOf(clean) };
+      if (clean.startsWith(`${normHome}/`)) return { kind: 'outside', path: clip(`~${clean.slice(normHome.length)}`), hash: hashOf(clean) };
     }
-    return { kind: 'outside', hash: hashOf(clean) };
+    return { kind: 'outside', path: clip(clean), hash: hashOf(clean) };
   };
+
+  // Compare tilde-prefixed paths against a tilde-prefixed cwd directly in `~/` space so remote
+  // executors' `~/` paths are never mis-expanded against the daemon's local homedir.
+  if (pathIsTilde && cwdIsTilde) {
+    const ct = normTildeTail(rawCwd);
+    const pt = normTildeTail(rawPath);
+    if (!pt.ok) {
+      const pTail = posix.normalize(rawPath.slice(2));
+      return { kind: 'outside', path: clip(`~/${pTail}`), hash: hashOf(rawPath) };
+    }
+    if (ct.ok) {
+      const rel = posix.relative(`/${ct.tail}`, `/${pt.tail}`);
+      if (insideRel(rel)) return { kind: 'inside', path: clip(rel || '.') };
+    }
+    const tildePath = clip(pt.tail ? `~/${pt.tail}` : '~');
+    return { kind: 'outside', path: tildePath, hash: hashOf(tildePath) };
+  }
 
   if (pathIsTilde) {
     if (normHome) return classifyAbs(normHome + rawPath.slice(1));
     const pt = normTildeTail(rawPath);
-    if (!pt.ok) return { kind: 'outside', hash: hashOf(rawPath) };
-    return { kind: 'inside', path: pt.tail ? `~/${pt.tail}` : '~' };
+    if (!pt.ok) {
+      const pTail = posix.normalize(rawPath.slice(2));
+      return { kind: 'outside', path: clip(`~/${pTail}`), hash: hashOf(rawPath) };
+    }
+    const tildePath = clip(pt.tail ? `~/${pt.tail}` : '~');
+    return { kind: 'outside', path: tildePath, hash: hashOf(tildePath) };
   }
   if (rawPath.startsWith('/')) return classifyAbs(rawPath);
 
@@ -403,34 +416,58 @@ export function normalizeSessionPath(
       if (ct.ok) {
         const combined = posix.normalize(`${ct.tail ? `${ct.tail}/` : ''}${norm}`);
         if (combined !== '..' && !combined.startsWith('../')) {
-          return { kind: 'inside', path: combined === '.' || !combined ? '~' : `~/${combined}` };
+          const cleanComb = combined === '.' ? '' : combined.replace(/^\/+/, '');
+          const rel = posix.relative(`/${ct.tail}`, `/${cleanComb}`);
+          if (insideRel(rel)) return { kind: 'inside', path: clip(rel || '.') };
+          const tildePath = clip(cleanComb ? `~/${cleanComb}` : '~');
+          return { kind: 'outside', path: tildePath, hash: hashOf(tildePath) };
         }
       }
-      return { kind: 'outside', hash: hashOf(norm) };
+      // Never expand local $HOME when traversing above `~` in remote tilde space.
+      return { kind: 'outside', path: clip(norm), hash: hashOf(norm) };
     }
     if (absCwd) return classifyAbs(`${absCwd}/${norm}`);
-    return { kind: 'outside', hash: hashOf(norm) };
+    return { kind: 'outside', path: clip(norm), hash: hashOf(norm) };
   }
-  return { kind: 'inside', path: norm };
+  return { kind: 'inside', path: clip(norm) };
 }
 
 /**
  * Pure fold of durable events into `SessionFilesAnswer` (shared for U20-filtered external reads
- * when a session has checked turns; matches `SessionIndex.foldFiles` / `files` semantics).
+ * and per-turn `--turn` queries; matches `SessionIndex.foldFiles` / `files` semantics).
+ * Fail-closed: `allowOutside` defaults to `false` (omitting outside paths and counting them in `outside`).
  */
 export function foldEventsToSessionFiles(
   events: readonly SessionEvent[],
-  opts: { initialCwd?: string; home?: string; limit?: number; turnId?: string; allow?: (e: SessionEvent) => boolean } = {},
+  opts: {
+    initialCwd?: string;
+    home?: string;
+    limit?: number;
+    turnId?: string;
+    allow?: (e: SessionEvent) => boolean;
+    allowOutside?: boolean;
+    extraDirs?: readonly string[];
+  } = {},
 ): SessionFilesAnswer {
   const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(opts.limit ?? FILES_LIMIT)));
   const home = opts.home ?? homedir();
+  const allowOutside = opts.allowOutside === true;
+  const extraDirs = opts.extraDirs ?? [];
   let cwd = opts.initialCwd;
-  const filesMap = new Map<string, { changed: boolean; added: number; removed: number; read: boolean; lastAt: number; lastItemId?: string }>();
-  const outside = new Set<string>();
+  const filesMap = new Map<
+    string,
+    { changed: boolean; added: number; removed: number; read: boolean; lastAt: number; lastItemId?: string; outside: boolean }
+  >();
   const turnAccs = new Map<string, TurnFileAcc>();
   let producerTruncated = false;
 
-  const upsertChange = (p: string, deltaA: number, deltaR: number, ts: number, itemId: string | undefined) => {
+  const isOutsideEntry = (norm: { kind: 'inside'; path: string } | { kind: 'outside'; path: string; hash: string }): boolean => {
+    if (norm.kind === 'inside') return false;
+    if (extraDirs.length === 0) return true;
+    return !normalizeScopedRecordPath(norm.path, cwd, extraDirs, home).inside;
+  };
+
+  const upsertChange = (p: string, deltaA: number, deltaR: number, ts: number, itemId: string | undefined, outsideFlag: boolean) => {
     const cur = filesMap.get(p);
     if (!cur) {
       filesMap.set(p, {
@@ -440,11 +477,13 @@ export function foldEventsToSessionFiles(
         read: false,
         lastAt: ts,
         ...(itemId ? { lastItemId: itemId } : {}),
+        outside: outsideFlag,
       });
     } else {
       cur.changed = true;
       cur.added = clampSafe(cur.added + deltaA);
       cur.removed = clampSafe(cur.removed + deltaR);
+      if (!outsideFlag) cur.outside = false;
       if (ts >= cur.lastAt) {
         cur.lastAt = ts;
         if (itemId) cur.lastItemId = itemId;
@@ -452,7 +491,7 @@ export function foldEventsToSessionFiles(
     }
   };
 
-  const upsertRead = (p: string, ts: number, itemId: string | undefined) => {
+  const upsertRead = (p: string, ts: number, itemId: string | undefined, outsideFlag: boolean) => {
     const cur = filesMap.get(p);
     if (!cur) {
       filesMap.set(p, {
@@ -462,9 +501,11 @@ export function foldEventsToSessionFiles(
         read: true,
         lastAt: ts,
         ...(itemId ? { lastItemId: itemId } : {}),
+        outside: outsideFlag,
       });
     } else {
       cur.read = true;
+      if (!outsideFlag) cur.outside = false;
       if (ts >= cur.lastAt) {
         cur.lastAt = ts;
         if (itemId) cur.lastItemId = itemId;
@@ -495,11 +536,8 @@ export function foldEventsToSessionFiles(
           if (!targetPath) continue;
           const norm = normalizeSessionPath(targetPath, cwd, home);
           if (!norm) continue;
-          if (norm.kind === 'outside') {
-            outside.add(norm.hash);
-            continue;
-          }
           const p = norm.path;
+          const outFlag = isOutsideEntry(norm);
           const add = clampDelta(f.added);
           const rem = clampDelta(f.removed);
           const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
@@ -511,18 +549,14 @@ export function foldEventsToSessionFiles(
           const deltaA = want.added - prevApplied.added;
           const deltaR = want.removed - prevApplied.removed;
           acc.applied.set(p, want);
-          upsertChange(p, deltaA, deltaR, ts, itemId);
+          upsertChange(p, deltaA, deltaR, ts, itemId, outFlag);
         }
       } else if (d.kind === 'read') {
         for (const f of d.files) {
           if (!f.path) continue;
           const norm = normalizeSessionPath(f.path, cwd, home);
           if (!norm) continue;
-          if (norm.kind === 'outside') {
-            outside.add(norm.hash);
-            continue;
-          }
-          upsertRead(norm.path, ts, itemId);
+          upsertRead(norm.path, ts, itemId, isOutsideEntry(norm));
         }
       }
     } else if (b.t === 'diff.updated' && b.files.length > 0) {
@@ -534,11 +568,8 @@ export function foldEventsToSessionFiles(
         if (!f.path) continue;
         const norm = normalizeSessionPath(f.path, cwd, home);
         if (!norm) continue;
-        if (norm.kind === 'outside') {
-          outside.add(norm.hash);
-          continue;
-        }
         const p = norm.path;
+        const outFlag = isOutsideEntry(norm);
         const a = clampDelta(f.added);
         const r = clampDelta(f.removed);
         acc.diff.set(p, { added: a, removed: r });
@@ -548,21 +579,31 @@ export function foldEventsToSessionFiles(
         const deltaA = want.added - prevApplied.added;
         const deltaR = want.removed - prevApplied.removed;
         acc.applied.set(p, want);
-        upsertChange(p, deltaA, deltaR, ts, itemId);
+        upsertChange(p, deltaA, deltaR, ts, itemId, outFlag);
       }
     }
   }
 
-  const sorted = [...filesMap.entries()].sort((a, b) => (b[1].lastAt !== a[1].lastAt ? b[1].lastAt - a[1].lastAt : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  let omittedOutside = 0;
+  const visible: Array<[string, { changed: boolean; added: number; removed: number; read: boolean; lastAt: number; lastItemId?: string; outside: boolean }]> = [];
+  for (const entry of filesMap.entries()) {
+    if (entry[1].outside && !allowOutside) {
+      omittedOutside++;
+      continue;
+    }
+    visible.push(entry);
+  }
+  const sorted = visible.sort((a, b) => (b[1].lastAt !== a[1].lastAt ? b[1].lastAt - a[1].lastAt : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const truncated = sorted.length > cap || producerTruncated;
   const files: SessionFileEntry[] = sorted.slice(0, cap).map(([path, r]) => ({
     path,
     ...(r.changed ? { changed: { added: r.added, removed: r.removed } } : {}),
     ...(r.read ? { read: true as const } : {}),
+    ...(r.outside ? { outside: true as const } : {}),
     lastAt: r.lastAt,
     ...(r.lastItemId ? { lastItemId: r.lastItemId } : {}),
   }));
-  return { files, outside: outside.size, truncated };
+  return { files, outside: omittedOutside, truncated };
 }
 
 /** A listing's position (`sessions.past`): newest first by `last_at`, then by key. */
@@ -641,11 +682,18 @@ export class SessionIndex {
     | 'contexted'
     | 'countsExted'
     | 'filesSeq'
+    | 'filesOutsideSeq'
     | 'upsertFileChange'
     | 'upsertFileRead'
     | 'addOutside'
     | 'listFiles'
+    | 'listInsideFiles'
+    | 'listAllFiles'
+    | 'countStoredOutside'
     | 'countOutside'
+    | 'listOutsideHashes'
+    | 'delOutsideHash'
+    | 'markLegacyOutsideFiles'
     | 'dropFiles'
     | 'dropOutside'
     | 'putItemDiff'
@@ -708,16 +756,18 @@ export class SessionIndex {
              OR json_extract(start_json, '$.modelFrom') = 'reported')`,
       );
     }
+    const fileCols = new Set((this.db.prepare('PRAGMA table_info(session_files)').all() as { name: string }[]).map((c) => c.name));
+    if (!fileCols.has('outside')) this.db.exec('ALTER TABLE session_files ADD COLUMN outside INTEGER NOT NULL DEFAULT 0');
     // The listing's order (`page`), without a scan and sort of the whole table.
     this.db.exec('CREATE INDEX IF NOT EXISTS session_index_listing ON session_index (last_at DESC, session_key ASC)');
     this.q = {
       get: this.db.prepare('SELECT * FROM session_index WHERE session_key = ?'),
       // Every durable event: the row exists and its seq moves on (so does how far archiving, routes, info, end, context, extended counts, and files are folded: `foldOne` folds them too).
       touch: this.db.prepare(
-        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq)',
+        'INSERT INTO session_index (session_key, seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq) VALUES (?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2) ON CONFLICT(session_key) DO UPDATE SET seq = MAX(seq, excluded.seq), archived_seq = MAX(COALESCE(archived_seq, 0), excluded.seq), route_seq = MAX(COALESCE(route_seq, 0), excluded.seq), info_seq = MAX(COALESCE(info_seq, 0), excluded.seq), ended_seq = MAX(COALESCE(ended_seq, 0), excluded.seq), context_seq = MAX(COALESCE(context_seq, 0), excluded.seq), counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), excluded.seq), files_seq = MAX(COALESCE(files_seq, 0), excluded.seq), files_outside_seq = MAX(COALESCE(files_outside_seq, 0), excluded.seq)',
       ),
       ensure: this.db.prepare('INSERT OR IGNORE INTO session_index (session_key) VALUES (?)'),
-      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, observe_json, model_planned, first_line FROM session_index'),
+      all: this.db.prepare('SELECT session_key, seq, dirty, listed_seq, archived_seq, route_seq, info_seq, ended_seq, context_seq, counts_ext_seq, files_seq, files_outside_seq, observe_json, model_planned, first_line FROM session_index'),
       dirty: this.db.prepare('INSERT INTO session_index (session_key, dirty) VALUES (?, 1) ON CONFLICT(session_key) DO UPDATE SET dirty = 1'),
       drop: this.db.prepare('DELETE FROM session_index WHERE session_key = ?'),
       // Every durable event's time: the first is when the session began, the latest when it last changed.
@@ -736,27 +786,36 @@ export class SessionIndex {
       contexted: this.db.prepare('UPDATE session_index SET context_seq = MAX(COALESCE(context_seq, 0), ?1) WHERE session_key = ?2'),
       countsExted: this.db.prepare('UPDATE session_index SET counts_ext_seq = MAX(COALESCE(counts_ext_seq, 0), ?1) WHERE session_key = ?2'),
       filesSeq: this.db.prepare('UPDATE session_index SET files_seq = MAX(COALESCE(files_seq, 0), ?1) WHERE session_key = ?2'),
+      filesOutsideSeq: this.db.prepare('UPDATE session_index SET files_outside_seq = MAX(COALESCE(files_outside_seq, 0), ?1) WHERE session_key = ?2'),
       upsertFileChange: this.db.prepare(
-        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id)
-         VALUES (?1, ?2, 1, MIN(9007199254740991, MAX(0, ?3)), MIN(9007199254740991, MAX(0, ?4)), 0, ?5, ?6)
+        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id, outside)
+         VALUES (?1, ?2, 1, MIN(9007199254740991, MAX(0, ?3)), MIN(9007199254740991, MAX(0, ?4)), 0, ?5, ?6, ?7)
          ON CONFLICT(session_key, path) DO UPDATE SET
            changed = 1,
            added = MIN(9007199254740991, MAX(0, added + ?3)),
            removed = MIN(9007199254740991, MAX(0, removed + ?4)),
            last_at = MAX(last_at, ?5),
-           last_item_id = CASE WHEN ?6 IS NOT NULL AND ?5 >= last_at THEN ?6 ELSE last_item_id END`,
+           last_item_id = CASE WHEN ?6 IS NOT NULL AND ?5 >= last_at THEN ?6 ELSE last_item_id END,
+           outside = CASE WHEN outside = 0 OR ?7 = 0 THEN 0 ELSE 1 END`,
       ),
       upsertFileRead: this.db.prepare(
-        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id)
-         VALUES (?1, ?2, 0, 0, 0, 1, ?3, ?4)
+        `INSERT INTO session_files (session_key, path, changed, added, removed, read, last_at, last_item_id, outside)
+         VALUES (?1, ?2, 0, 0, 0, 1, ?3, ?4, ?5)
          ON CONFLICT(session_key, path) DO UPDATE SET
            read = 1,
            last_at = MAX(last_at, ?3),
-           last_item_id = CASE WHEN ?4 IS NOT NULL AND ?3 >= last_at THEN ?4 ELSE last_item_id END`,
+           last_item_id = CASE WHEN ?4 IS NOT NULL AND ?3 >= last_at THEN ?4 ELSE last_item_id END,
+           outside = CASE WHEN outside = 0 OR ?5 = 0 THEN 0 ELSE 1 END`,
       ),
       addOutside: this.db.prepare('INSERT OR IGNORE INTO session_files_outside (session_key, path_hash) VALUES (?1, ?2)'),
-      listFiles: this.db.prepare('SELECT path, changed, added, removed, read, last_at, last_item_id FROM session_files WHERE session_key = ?1 ORDER BY last_at DESC, path ASC LIMIT ?2'),
+      listFiles: this.db.prepare('SELECT path, changed, added, removed, read, last_at, last_item_id, outside FROM session_files WHERE session_key = ?1 ORDER BY last_at DESC, path ASC LIMIT ?2'),
+      listInsideFiles: this.db.prepare('SELECT path, changed, added, removed, read, last_at, last_item_id, outside FROM session_files WHERE session_key = ?1 AND outside = 0 ORDER BY last_at DESC, path ASC LIMIT ?2'),
+      listAllFiles: this.db.prepare('SELECT path, changed, added, removed, read, last_at, last_item_id, outside FROM session_files WHERE session_key = ?1 ORDER BY last_at DESC, path ASC'),
+      countStoredOutside: this.db.prepare('SELECT COUNT(*) AS n FROM session_files WHERE session_key = ?1 AND outside = 1'),
       countOutside: this.db.prepare('SELECT COUNT(*) AS n FROM session_files_outside WHERE session_key = ?1'),
+      listOutsideHashes: this.db.prepare('SELECT path_hash FROM session_files_outside WHERE session_key = ?1'),
+      delOutsideHash: this.db.prepare('DELETE FROM session_files_outside WHERE session_key = ?1 AND path_hash = ?2'),
+      markLegacyOutsideFiles: this.db.prepare("UPDATE session_files SET outside = 1 WHERE session_key = ?1 AND (path LIKE '~/%' OR path = '~' OR path LIKE '/%' OR path = '..' OR path LIKE '../%')"),
       dropFiles: this.db.prepare('DELETE FROM session_files WHERE session_key = ?1'),
       dropOutside: this.db.prepare('DELETE FROM session_files_outside WHERE session_key = ?1'),
       putItemDiff: this.db.prepare(
@@ -826,7 +885,7 @@ export class SessionIndex {
    */
   private build(fresh: boolean): void {
     const have = new Map(
-      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
+      (this.q.all.all() as { session_key: string; seq: number; dirty: number; listed_seq: number | null; archived_seq: number | null; route_seq: number | null; info_seq: number | null; ended_seq: number | null; context_seq: number | null; counts_ext_seq: number | null; files_seq: number | null; files_outside_seq: number | null; observe_json: string | null; model_planned: string | null; first_line: string | null }[]).map((r) => [r.session_key, r]),
     );
     const heads = this.src.heads();
     for (const [key, head] of heads) {
@@ -868,9 +927,47 @@ export class SessionIndex {
             if (countsExtTo < row.seq) {
               for (const e of this.src.read(key, countsExtTo)) if (e.seq <= row.seq && e.durability !== 'ephemeral') this.foldCountsExt(e, true);
             }
-            // File activity (`files_seq`): replay with historical cwd so upgrades across cwd changes match live folding.
+            // File activity (`files_seq`, `files_outside_seq`): replay with historical cwd so upgrades
+            // across cwd changes and from pre-outside-path databases match live folding (SI-4, PL-6).
             const filesTo = row.files_seq ?? 0;
-            if (filesTo < row.seq) {
+            const filesOutsideTo = row.files_outside_seq ?? 0;
+            if (filesOutsideTo < row.seq) {
+              const retained = this.src.read(key, 0).filter((e) => e.seq <= row.seq && e.durability !== 'ephemeral');
+              const trimmed = row.seq > 0 && (retained.length === 0 || retained[0]!.seq > 1);
+              if (!trimmed) {
+                this.q.dropFiles.run(key);
+                this.q.dropOutside.run(key);
+                this.update(key, { files_turn_json: null, files_truncated: 0 });
+                let histCwd: string | undefined = this.src.tables(key).cwd;
+                for (const e of retained) {
+                  const nextCwd = cwdOfEvent(e);
+                  if (nextCwd !== undefined) histCwd = nextCwd;
+                  this.foldFiles(e, true, histCwd);
+                }
+              } else {
+                this.q.markLegacyOutsideFiles.run(key);
+                const legacyHashes = new Set((this.q.listOutsideHashes.all(key) as Array<{ path_hash: string }>).map((r) => r.path_hash));
+                const recoveredHashes = new Set<string>();
+                const recoveryTurnAccs = new Map<string, TurnFileAcc>();
+                const curRow = this.raw(key);
+                let histCwd: string | undefined =
+                  (typeof curRow?.cwd === 'string' && curRow.cwd ? curRow.cwd : undefined) ?? this.src.tables(key).cwd;
+                for (const e of retained) {
+                  const nextCwd = cwdOfEvent(e);
+                  if (nextCwd !== undefined) histCwd = nextCwd;
+                  if (e.seq <= filesTo) {
+                    if (legacyHashes.size > 0 && e.seq > filesOutsideTo) {
+                      this.foldFiles(e, false, histCwd, legacyHashes, recoveredHashes, recoveryTurnAccs);
+                    }
+                  } else {
+                    this.foldFiles(e, true, histCwd);
+                  }
+                }
+                for (const h of recoveredHashes) this.q.delOutsideHash.run(key, h);
+              }
+              this.q.filesSeq.run(row.seq, key);
+              this.q.filesOutsideSeq.run(row.seq, key);
+            } else if (filesTo < row.seq) {
               let histCwd: string | undefined = this.src.tables(key).cwd;
               for (const e of this.src.read(key, 0)) {
                 if (e.seq > row.seq) break;
@@ -879,6 +976,7 @@ export class SessionIndex {
                 if (nextCwd !== undefined) histCwd = nextCwd;
                 if (e.seq > filesTo) this.foldFiles(e, true, histCwd);
               }
+              this.q.filesOutsideSeq.run(row.seq, key);
             }
             if (head > row.seq) for (const e of this.src.read(key, row.seq)) this.fold(e);
             // Backfill `first_line` for observed rows folded before `user_message` items populated it.
@@ -902,10 +1000,16 @@ export class SessionIndex {
         this.src.warn?.(key, (e as Error).message);
       }
     }
-    // Stale observed rows whose log was trimmed away completely: drop the poisoned plan without waiting for a log entry.
+    // Sessions whose log was trimmed away completely (`!heads.has(key)`): still heal stale observed
+    // planned models and mark legacy `~/…` / `/…` `session_files` rows as `outside = 1`.
     if (!fresh) {
       for (const [key, row] of have) {
-        if (heads.has(key) || row.model_planned === null || !isObserved(parse<ObserveDeclaration>(row.observe_json))) continue;
+        if (heads.has(key)) continue;
+        if ((row.files_outside_seq ?? 0) < row.seq || row.files_outside_seq == null) {
+          this.q.markLegacyOutsideFiles.run(key);
+          this.q.filesOutsideSeq.run(row.seq, key);
+        }
+        if (row.model_planned === null || !isObserved(parse<ObserveDeclaration>(row.observe_json))) continue;
         const old = this.raw(key);
         if (!old) continue;
         const sets: Record<string, string | number | null> = { model_planned: null };
@@ -1019,8 +1123,32 @@ export class SessionIndex {
     if (typeof old.last_at === 'number' && (typeof now.last_at !== 'number' || old.last_at > now.last_at)) sets.last_at = old.last_at;
     this.update(key, sets);
     if (trimmed) {
+      this.q.markLegacyOutsideFiles.run(key);
       const oldSeq = typeof old.files_seq === 'number' ? old.files_seq : typeof old.seq === 'number' ? old.seq : 0;
-      for (const e of retained) if (e.seq > oldSeq) this.foldFiles(e, true);
+      const oldOutsideSeq = typeof old.files_outside_seq === 'number' ? old.files_outside_seq : 0;
+      const legacyHashes =
+        oldOutsideSeq < oldSeq
+          ? new Set((this.q.listOutsideHashes.all(key) as Array<{ path_hash: string }>).map((r) => r.path_hash))
+          : new Set<string>();
+      const recoveredHashes = new Set<string>();
+      const recoveryTurnAccs = new Map<string, TurnFileAcc>();
+      let histCwd: string | undefined =
+        (typeof old.cwd === 'string' && old.cwd ? old.cwd : undefined) ?? this.src.tables(key).cwd;
+      for (const e of retained) {
+        const nextCwd = cwdOfEvent(e);
+        if (nextCwd !== undefined) histCwd = nextCwd;
+        if (e.seq <= oldSeq) {
+          if (legacyHashes.size > 0 && e.seq > oldOutsideSeq) {
+            this.foldFiles(e, false, histCwd, legacyHashes, recoveredHashes, recoveryTurnAccs);
+          }
+        } else {
+          this.foldFiles(e, true, histCwd);
+        }
+      }
+      for (const h of recoveredHashes) this.q.delOutsideHash.run(key, h);
+      const finalSeq = typeof now.seq === 'number' ? now.seq : oldSeq;
+      this.q.filesSeq.run(finalSeq, key);
+      this.q.filesOutsideSeq.run(finalSeq, key);
     }
   }
 
@@ -1455,15 +1583,26 @@ export class SessionIndex {
    *   cumulative turn-level counts without double-counting even across interleaved turns.
    * - Producer truncation (`detail.cut === true` or `diff.updated` hitting 500) sets `files_truncated = 1`.
    */
-  private foldFiles(e: SessionEvent, catchUp: boolean, cwdOverride?: string): void {
+  private foldFiles(
+    e: SessionEvent,
+    catchUp: boolean,
+    cwdOverride?: string,
+    onlyLegacyHashes?: ReadonlySet<string>,
+    recoveredHashes?: Set<string>,
+    turnAccsOverride?: Map<string, TurnFileAcc>,
+  ): void {
     const key = e.sessionKey;
     const b = e.body;
     if (b.t === 'turn.completed') {
-      const raw = this.raw(key);
-      if (typeof raw?.files_turn_json === 'string' && raw.files_turn_json) {
-        const accs = parseTurnAccs(raw.files_turn_json);
-        if (accs.delete(`${e.generation}:${b.turnId}`)) {
-          this.update(key, { files_turn_json: serializeTurnAccs(accs) });
+      if (turnAccsOverride) {
+        turnAccsOverride.delete(`${e.generation}:${b.turnId}`);
+      } else if (!onlyLegacyHashes) {
+        const raw = this.raw(key);
+        if (typeof raw?.files_turn_json === 'string' && raw.files_turn_json) {
+          const accs = parseTurnAccs(raw.files_turn_json);
+          if (accs.delete(`${e.generation}:${b.turnId}`)) {
+            this.update(key, { files_turn_json: serializeTurnAccs(accs) });
+          }
         }
       }
       if (catchUp) this.q.filesSeq.run(e.seq, key);
@@ -1477,9 +1616,9 @@ export class SessionIndex {
       const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
       const itemId = b.item.itemId || null;
       const sets: Record<string, string | number | null> = {};
-      if (d.cut === true && raw?.files_truncated !== 1) sets.files_truncated = 1;
+      if (!onlyLegacyHashes && d.cut === true && raw?.files_truncated !== 1) sets.files_truncated = 1;
       if (d.kind === 'file') {
-        const accs = parseTurnAccs(raw?.files_turn_json);
+        const accs = turnAccsOverride ?? parseTurnAccs(raw?.files_turn_json);
         const acc = touchTurnAcc(accs, `${e.generation}:${e.turnId ?? '__none__'}`);
         let touched = false;
         for (const f of d.files) {
@@ -1487,11 +1626,12 @@ export class SessionIndex {
           if (!targetPath) continue;
           const norm = normalizeSessionPath(targetPath, cwd, home);
           if (!norm) continue;
-          if (norm.kind === 'outside') {
-            this.q.addOutside.run(key, norm.hash);
-            continue;
+          if (onlyLegacyHashes) {
+            if (norm.kind !== 'outside' || !onlyLegacyHashes.has(norm.hash)) continue;
+            recoveredHashes?.add(norm.hash);
           }
           const p = norm.path;
+          const outsideFlag = norm.kind === 'outside' ? 1 : 0;
           const add = clampDelta(f.added);
           const rem = clampDelta(f.removed);
           const prevItem = acc.item.get(p) ?? { added: 0, removed: 0 };
@@ -1503,20 +1643,21 @@ export class SessionIndex {
           const deltaA = want.added - prevApplied.added;
           const deltaR = want.removed - prevApplied.removed;
           acc.applied.set(p, want);
-          this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId);
+          this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId, outsideFlag);
           touched = true;
         }
-        if (touched) sets.files_turn_json = serializeTurnAccs(accs);
+        if (touched && !turnAccsOverride) sets.files_turn_json = serializeTurnAccs(accs);
       } else if (d.kind === 'read') {
         for (const f of d.files) {
           if (!f.path) continue;
           const norm = normalizeSessionPath(f.path, cwd, home);
           if (!norm) continue;
-          if (norm.kind === 'outside') {
-            this.q.addOutside.run(key, norm.hash);
-            continue;
+          if (onlyLegacyHashes) {
+            if (norm.kind !== 'outside' || !onlyLegacyHashes.has(norm.hash)) continue;
+            recoveredHashes?.add(norm.hash);
           }
-          this.q.upsertFileRead.run(key, norm.path, ts, itemId);
+          const outsideFlag = norm.kind === 'outside' ? 1 : 0;
+          this.q.upsertFileRead.run(key, norm.path, ts, itemId, outsideFlag);
         }
       }
       this.update(key, sets);
@@ -1527,19 +1668,20 @@ export class SessionIndex {
       const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? Math.floor(e.ts) : 0;
       const itemId = e.itemId ?? null;
       const sets: Record<string, string | number | null> = {};
-      if (b.files.length >= FILES_LIMIT && raw?.files_truncated !== 1) sets.files_truncated = 1;
-      const accs = parseTurnAccs(raw?.files_turn_json);
+      if (!onlyLegacyHashes && b.files.length >= FILES_LIMIT && raw?.files_truncated !== 1) sets.files_truncated = 1;
+      const accs = turnAccsOverride ?? parseTurnAccs(raw?.files_turn_json);
       const acc = touchTurnAcc(accs, `${e.generation}:${e.turnId ?? '__none__'}`);
       let touched = false;
       for (const f of b.files) {
         if (!f.path) continue;
         const norm = normalizeSessionPath(f.path, cwd, home);
         if (!norm) continue;
-        if (norm.kind === 'outside') {
-          this.q.addOutside.run(key, norm.hash);
-          continue;
+        if (onlyLegacyHashes) {
+          if (norm.kind !== 'outside' || !onlyLegacyHashes.has(norm.hash)) continue;
+          recoveredHashes?.add(norm.hash);
         }
         const p = norm.path;
+        const outsideFlag = norm.kind === 'outside' ? 1 : 0;
         const a = clampDelta(f.added);
         const r = clampDelta(f.removed);
         acc.diff.set(p, { added: a, removed: r });
@@ -1549,19 +1691,36 @@ export class SessionIndex {
         const deltaA = want.added - prevApplied.added;
         const deltaR = want.removed - prevApplied.removed;
         acc.applied.set(p, want);
-        this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId);
+        this.q.upsertFileChange.run(key, p, deltaA, deltaR, ts, itemId, outsideFlag);
         touched = true;
       }
-      if (touched) sets.files_turn_json = serializeTurnAccs(accs);
+      if (touched && !turnAccsOverride) sets.files_turn_json = serializeTurnAccs(accs);
       this.update(key, sets);
     }
     if (catchUp) this.q.filesSeq.run(e.seq, key);
   }
 
-  /** Feature `session.files` (SI-4): folded file changes and reads for `key`, newest first, capped at `limit` (default 500). */
-  files(key: string, limit = FILES_LIMIT): SessionFilesAnswer {
-    const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(limit)));
-    const rows = this.q.listFiles.all(key, cap + 1) as Array<{
+  /**
+   * Feature `session.files` (SI-4, `session.diff.outside`): folded file changes and reads for `key`,
+   * newest first, capped at `limit` (default 500).
+   * Fail-closed: `allowOutside` defaults to `false` (omitting entries outside `cwd + extraDirs` and
+   * counting them in `outside`). Owners at `full` tier pass `allowOutside: true` and receive outside
+   * entries tagged `outside: true`.
+   */
+  files(
+    key: string,
+    limitOrOpts: number | { limit?: number; allowOutside?: boolean; extraDirs?: readonly string[]; cwd?: string } = FILES_LIMIT,
+  ): SessionFilesAnswer {
+    const opts = typeof limitOrOpts === 'number' ? { limit: limitOrOpts } : limitOrOpts;
+    const cap = Math.max(1, Math.min(FILES_LIMIT, Math.floor(opts.limit ?? FILES_LIMIT)));
+    const allowOutside = opts.allowOutside === true;
+    const extraDirs = opts.extraDirs ?? [];
+    const raw = this.raw(key);
+    const cwd = opts.cwd ?? (typeof raw?.cwd === 'string' && raw.cwd ? raw.cwd : undefined) ?? this.src.tables(key).cwd;
+    const home = this.src.home ?? homedir();
+    const legacyOutside = Number((this.q.countOutside.get(key) as { n?: number } | undefined)?.n ?? 0);
+
+    type FileRow = {
       path: string;
       changed: number;
       added: number;
@@ -1569,18 +1728,53 @@ export class SessionIndex {
       read: number;
       last_at: number;
       last_item_id: string | null;
-    }>;
-    const raw = this.raw(key);
-    const truncated = rows.length > cap || raw?.files_truncated === 1;
-    const files: SessionFileEntry[] = rows.slice(0, cap).map((r) => ({
+      outside: number;
+    };
+
+    const rowIsOutside = (r: FileRow): boolean => {
+      if (r.outside === 0) return false;
+      if (extraDirs.length === 0) return true;
+      return !normalizeScopedRecordPath(r.path, cwd, extraDirs, home).inside;
+    };
+
+    const toEntry = (r: FileRow, isOut: boolean): SessionFileEntry => ({
       path: r.path,
       ...(r.changed ? { changed: { added: r.added, removed: r.removed } } : {}),
       ...(r.read ? { read: true as const } : {}),
+      ...(isOut ? { outside: true as const } : {}),
       lastAt: r.last_at,
       ...(r.last_item_id ? { lastItemId: r.last_item_id } : {}),
-    }));
-    const outside = Number((this.q.countOutside.get(key) as { n?: number } | undefined)?.n ?? 0);
-    return { files, outside, truncated };
+    });
+
+    if (allowOutside) {
+      const rows = this.q.listFiles.all(key, cap + 1) as FileRow[];
+      const truncated = rows.length > cap || raw?.files_truncated === 1;
+      const files = rows.slice(0, cap).map((r) => toEntry(r, rowIsOutside(r)));
+      return { files, outside: legacyOutside, truncated };
+    }
+
+    if (extraDirs.length === 0) {
+      const rows = this.q.listInsideFiles.all(key, cap + 1) as FileRow[];
+      const truncated = rows.length > cap || raw?.files_truncated === 1;
+      const storedOutside = Number((this.q.countStoredOutside.get(key) as { n?: number } | undefined)?.n ?? 0);
+      const files = rows.slice(0, cap).map((r) => toEntry(r, false));
+      return { files, outside: legacyOutside + storedOutside, truncated };
+    }
+
+    const allRows = this.q.listAllFiles.all(key) as FileRow[];
+    const included: SessionFileEntry[] = [];
+    let omittedOutside = 0;
+    let hasMore = false;
+    for (const r of allRows) {
+      if (rowIsOutside(r)) {
+        omittedOutside++;
+        continue;
+      }
+      if (included.length < cap) included.push(toEntry(r, false));
+      else hasMore = true;
+    }
+    const truncated = hasMore || raw?.files_truncated === 1;
+    return { files: included, outside: legacyOutside + omittedOutside, truncated };
   }
 
   /**

@@ -1363,7 +1363,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.info takes ({ sessionKey } | { machine, kind, nativeId }, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.info takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.info refused origin (${refused})`);
         }
         return live().sessionInfoQuery(q as SessionInfoQuery, origin);
@@ -1371,7 +1371,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       files: async (sessionKey, origin, opts) => {
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.files takes (sessionKey, origin)`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.files refused origin (${refused})`);
         }
         const o = isObject(opts) && typeof opts.turnId === 'string' && opts.turnId ? { turnId: opts.turnId } : undefined;
@@ -1381,7 +1381,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.itemDiff takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.itemDiff takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.itemDiff refused origin (${refused})`);
         }
         return live().sessionItemDiff(q as SessionItemDiffQuery, origin);
@@ -1390,7 +1390,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.diffFile takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.diffFile takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.diffFile refused origin (${refused})`);
         }
         return live().sessionDiffFile(q as SessionDiffFileQuery, origin);
@@ -1399,7 +1399,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.gitStatus takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.gitStatus takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.gitStatus refused origin (${refused})`);
         }
         return live().sessionGitStatus(q as SessionGitStatusQuery, origin);
@@ -1408,7 +1408,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.gitDiff takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.gitDiff takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.gitDiff refused origin (${refused})`);
         }
         return live().sessionGitDiff(q as SessionGitDiffQuery, origin);
@@ -1417,7 +1417,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.fsList takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsList takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsList refused origin (${refused})`);
         }
         return live().sessionFsList(q as SessionFsListQuery, origin);
@@ -1426,7 +1426,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.fsRead takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsRead takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsRead refused origin (${refused})`);
         }
         return live().sessionFsRead(q as SessionFsReadQuery, origin);
@@ -1435,7 +1435,7 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
         if (!isObject(q)) throw new Error(`module ${id}: sessions.fsFind takes (query, origin)`);
         if (!isObject(origin)) throw new Error(`module ${id}: sessions.fsFind takes the caller's origin`);
         if (!builtin) {
-          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy);
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: sessions.fsFind refused origin (${refused})`);
         }
         return live().sessionFsFind(q as SessionFsFindQuery, origin);
