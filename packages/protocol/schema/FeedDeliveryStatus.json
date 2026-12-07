@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/FeedDeliveryStatus",
+  "anyOf": [
+    {
+      "const": "sending",
+      "type": "string"
+    },
+    {
+      "const": "sent",
+      "type": "string"
+    },
+    {
+      "const": "closed",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "type": "string"
+    }
+  ]
+}

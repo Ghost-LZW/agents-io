@@ -539,15 +539,15 @@ describe('a chat that shows no process: while the turn runs its card says only �
     expect(JSON.stringify(lark.messages)).not.toContain('我先翻');
   });
 
-  it('in English the line is Working…; a card without progress keeps its text and says Working… on its status line', async () => {
+  it('in English the line is Working…; a standalone card without progress keeps its text and status line', async () => {
     const { lark, adapter } = await started({ ...config, locale: 'en' });
     await lark.fire('im.message.receive_v1', messageEvent({ chatType: 'group', id: 'om_g1' }));
     const t = turn();
     t.p.answer = INTERIM;
     const { providerMessageId: id } = await adapter.send(route, t.msg({ sections: [{ kind: 'status', text: '▶ Bash: chatlog read dm' }] }), { operationId: 'o' });
     expect(versions(lark, id!)).toEqual([['Working…']]);
-    const { providerMessageId: other } = await adapter.send(route, { text: 'A note from the host', sections: [{ kind: 'status', text: '▶ Bash: chatlog read dm' }] }, { operationId: 'n' });
-    expect(versions(lark, other!)).toEqual([['A note from the host', 'Working…']]);
+    const { providerMessageId: other } = await adapter.send(route, { text: 'A note from the host', sections: [{ kind: 'status', text: 'Resolved cleanly' }] }, { operationId: 'n' });
+    expect(versions(lark, other!)).toEqual([['A note from the host', 'Resolved cleanly']]);
   });
 
   it('the DM of the one listed: as before (the process card streams the answer, and a flat card keeps its text and status line)', async () => {

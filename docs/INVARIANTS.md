@@ -1959,6 +1959,47 @@
 
 ---
 
+## 14e. Feed Channel Delivery (FD)
+
+方案见 `docs/design/channel-delivery/README.md`（feature `feed.deliveries`）。
+
+### FD-1 Declarative routing & deduplication
+
+- **承诺**：Feed items (`request.opened` and owner `WaitNotice` rows) deliver only to enabled `feed.routes` destinations whose `when` category and optional `agents` allowlist match, strictly for owner-eligible requests (never peer or guest requests) and owner feed notices. Each `(itemKey, channel, account, conversationId, threadId)` sends at most once: duplicate matching rules collapse to the first match, active turn mirrors/reply routes where `Compositor` renders controls are recorded (`mirrored: true`) without double-sending, and `WaitDispatcher` channel sends (`waits.routeOf(w)` on final or stalled notices) are recorded (`viaWait: true`) without duplicate lines, while feed-only watches (`route: "none"`) fan out to matching rules.
+- **实现**：`packages/kernel/src/config.ts` (`resolveFeed`, `FeedConfig`, `FeedRouteRule`); `packages/kernel/src/feed-deliverer.ts` (`FeedDeliverer.onRequestOpened`, `onOwnerNotice`, `ruleMatches`, `resolveDestination`); `packages/kernel/src/gateway.ts`; `packages/protocol/src/channel.ts` (`SendResult.providerConversationId`); `channel/lark-bot/src/adapter.ts` (`sendOne`, `doSend`).
+- **测试**：标签 `#FD-1`；`packages/daemon/test/feed-deliveries.test.ts` (`when`, `agents`, `enabled: false`, duplicate rule dedup, active turn mirror dedup, `WaitDispatcher` dedup, non-owner request non-leakage); `channel/lark-bot/test/outbound.test.ts` (`providerConversationId`).
+- **状态**：已覆盖。
+
+### FD-2 Durable delivery receipts & owner-only ACL
+
+- **承诺**：Every feed channel delivery persists a durable receipt in `feed_deliveries` (writing `status: "sending"` with deterministic `operationId = "feed:" + id` before calling `Outbox.send`, surviving restarts, and remaining idempotent across replays), exposed via `deliveries.list`, `KernelContext.deliveries` (`list`, `onChange`), and `aio deliveries [--session] [--request] [--item] [--limit] [--json]` under feature `feed.deliveries`. Access is strictly limited to owners and the host: backend keys (`backend_key`), non-owner peers, and ID-10-violating modules are refused (`forbidden` / error) and never observe owner channel topology.
+- **实现**：`packages/protocol/src/deliveries.ts` (`FeedDelivery`, `DeliveriesListQuery`, `DeliveriesListAnswer`); `packages/protocol/src/client.ts` (`deliveries.list`); `packages/protocol/src/module.ts` (`KernelContext.deliveries`); `packages/kernel/src/feed-deliverer.ts` (`feed_deliveries`, `list`, `onChange`, `authorize`); `packages/kernel/src/host.ts` (`FEATURES`); `packages/kernel/src/local-server.ts`; `packages/kernel/src/client.ts` (`deliveriesList`); `packages/kernel/src/modules.ts`; `packages/daemon/src/cli.ts` (`aio deliveries`).
+- **测试**：标签 `#FD-2`；`packages/daemon/test/feed-deliveries.test.ts` (durable receipts across restart, `deliveries.list`, `KernelContext.deliveries` owner vs non-owner/forged ID-10/backend refusal, `aio deliveries --json`).
+- **状态**：已覆盖。
+
+### FD-3 Quiet default holds in channels
+
+- **承诺**：With default `waits.turnNoticeAfterMs === 0`, completed turns of unwatched conversations never produce a feed notice and never send to any `feed.routes` channel; watched conversations (including feed-only waits `--route none`) and failed turns deliver to matching rules, and `session.tell` targeting `"owner"` delivers as category `"letter"`.
+- **实现**：`packages/kernel/src/feed-deliverer.ts` (`onOwnerNotice`, `classifyNotice`); `packages/kernel/src/gateway.ts` (`maybeWriteTurnFeedNotice`, `onOwnerNotice`).
+- **测试**：标签 `#FD-3`；`packages/daemon/test/feed-deliveries.test.ts` (unwatched completed turn silence, watched `--route none` delivery, failed turn delivery, `session.tell` `"owner"` letter delivery).
+- **状态**：已覆盖。
+
+### FD-4 Exact-once channel resolution & ResolvedBy.where
+
+- **承诺**：Owner approvals and single-choice questions answered via interactive channel buttons or safe plain-text numbered replies (`IngressOptions.onTextReply`) settle through `Lane.resolveCommand` exactly once (`RQ-1`), record `ResolvedBy.where` as the channel adapter ID, expand owner eligibility across all owner principals (including escalations, headless owner questions, and screen cards), disambiguate when multiple interactive requests are open in the same DM without guessing, reject non-owners without leaking request or resolution metadata, and never leak secret answers or previews.
+- **实现**：`packages/session/src/ingress.ts` (`IngressOptions.onTextReply`, `Ingress.process`); `packages/kernel/src/feed-deliverer.ts` (`resolveStep`, `expandOwnerResolver`, `matchTextReply`, `renderRequest`); `packages/kernel/src/gateway.ts` (`policy.resolve`, `policy.escalate`, `buildOpenRequest`); `channel/lark-bot/src/adapter.ts` (`req:` toast).
+- **测试**：标签 `#FD-4`；`packages/daemon/test/feed-deliveries.test.ts` (interactive button resolution, buttonless numbered approval & single-choice question resolution, single-settlement `RQ-1`, multi-open `#n choice` disambiguation & quote-reply, non-owner rejection without metadata leak, secret question non-leakage); `packages/session/test/ingress.test.ts` (`onTextReply`); `channel/lark-bot/test/outbound.test.ts` (`req:` toast).
+- **状态**：已覆盖。
+
+### FD-5 Race-free cross-surface closing
+
+- **承诺**：When a request settles on any surface (or while an outbound send is in flight, or across a daemon restart), every open `feed_deliveries` receipt for that request transitions to `closed`: editable channels (`caps.edit === true`) edit the original card or plain-text message to remove interactive actions/forms and show the settled summary, and non-editable channels (`caps.edit === false`) receive one concise settlement follow-up line.
+- **实现**：`packages/kernel/src/feed-deliverer.ts` (`onRequestResolved`, `sendRequestReceipt` race guard, `closeReceipt`, `reconcile`); `packages/kernel/src/gateway.ts` (`start`, `stop`).
+- **测试**：标签 `#FD-5`；`packages/daemon/test/feed-deliveries.test.ts` (cross-surface close via edit on editable card/plain channels, follow-up line on non-editable channels, in-flight send/resolve race guard, restart reconciliation closing stale `sent` receipts).
+- **状态**：已覆盖。
+
+---
+
 ## 15. 缺口
 
 按风险从高到低。"不成立"指读代码确认、与文档承诺相反；"未测"指承诺可能成立但没有测试守着。

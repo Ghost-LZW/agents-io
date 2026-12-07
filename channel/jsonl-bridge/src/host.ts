@@ -292,9 +292,20 @@ class Bridge implements BridgedChannel {
   async send(route: Parameters<ChannelAdapter['send']>[0], msg: Parameters<ChannelAdapter['send']>[1], op: Parameters<ChannelAdapter['send']>[2]) {
     const v = await this.request('send', { route, msg, op });
     if (v === undefined || v === null) return {};
-    if (!isObject(v) || (v.providerMessageId !== undefined && typeof v.providerMessageId !== 'string'))
+    if (
+      !isObject(v) ||
+      (v.providerMessageId !== undefined && typeof v.providerMessageId !== 'string') ||
+      (v.providerMessageIds !== undefined && (!Array.isArray(v.providerMessageIds) || !v.providerMessageIds.every((x) => typeof x === 'string'))) ||
+      (v.providerThreadId !== undefined && typeof v.providerThreadId !== 'string') ||
+      (v.providerConversationId !== undefined && typeof v.providerConversationId !== 'string')
+    )
       throw new ChannelBridgeError('bad_result', 'send returned a malformed SendResult', false);
-    return v.providerMessageId === undefined ? {} : { providerMessageId: v.providerMessageId as string };
+    return {
+      ...(v.providerMessageId !== undefined ? { providerMessageId: v.providerMessageId } : {}),
+      ...(v.providerMessageIds !== undefined ? { providerMessageIds: v.providerMessageIds } : {}),
+      ...(v.providerThreadId !== undefined ? { providerThreadId: v.providerThreadId } : {}),
+      ...(v.providerConversationId !== undefined ? { providerConversationId: v.providerConversationId } : {}),
+    };
   }
 
   async start(ctx: ChannelContext): Promise<void> {

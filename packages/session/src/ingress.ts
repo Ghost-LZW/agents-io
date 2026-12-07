@@ -130,6 +130,12 @@ export interface IngressOptions {
    */
   onAction?: (a: { actionId: string; env: InboundEnvelope; origin: Origin }) => Promise<IngressResult | undefined> | IngressResult | undefined;
   /**
+   * Optional plain-text reply intercept (e.g. numbered channel replies to open feed requests),
+   * invoked right after `actionClick` and `onAction` and before router dispatch when
+   * `env.admission !== "drop"`, `!origin.self`, and `clickOf === undefined`.
+   */
+  onTextReply?: (a: { env: InboundEnvelope; origin: Origin }) => Promise<IngressResult | undefined> | IngressResult | undefined;
+  /**
    * An input no table rule dispatched and no host took (dropped, or only recorded as context).
    * The embedder may still act on it, e.g. ask the owner about a stranger's message. Errors it
    * throws go to `onReplyError`.
@@ -581,6 +587,10 @@ export class Ingress {
     if (embedderAction !== undefined) {
       const handled = await this.o.onAction!({ actionId: embedderAction, env, origin });
       if (handled) return handled;
+    }
+    if (env.admission !== 'drop' && !origin.self && clickOf === undefined && routedActionIdOf(env) === undefined && this.o.onTextReply) {
+      const handled = await this.o.onTextReply({ env, origin });
+      if (handled !== undefined) return handled;
     }
 
     // The original's id: remembered, else (default ids) derived from it, so a revision still finds it after the window or a restart.

@@ -801,4 +801,33 @@ describe('Ingress dedup beyond one process and one delivery (IN-5)', () => {
     expect(bodies(hub.log.read('fake:default:c1', 0), 'input.admitted').filter((b) => (b as { inputId: string }).inputId === first.inputId)).toHaveLength(1);
     expect(lanes.get('fake:default:g1')!.observed().map((i) => i.content)).toEqual([seg('hello')]);
   });
+
+  it('invokes onTextReply before router dispatch for non-drop non-self non-click envelopes #FD-4', async () => {
+    const hub = new Hub(new MemorySessionLog());
+    const policy = defaultPolicy({ owners: ['fake:alice'], run: RUN });
+    const seen: string[] = [];
+    let laneCalls = 0;
+    const ingress = new Ingress({
+      policy,
+      lanes: (k) => {
+        laneCalls++;
+        return new Lane({ sessionKey: k, harness: new FakeHarness(async () => {}), hub, policy, thinkingHeadline: null });
+      },
+      onTextReply: async ({ env, origin }) => {
+        const text = env.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
+        seen.push(`${origin.principal?.id}:${text}`);
+        if (text === '1') return { accepted: true, action: 'resolve', sessionKey: 's:main', origin, result: { ok: true } };
+        return undefined;
+      },
+    });
+    const handled = await ingress.accept(fakeEnvelope({ id: 'tr-1', sender: alice, text: '1' }));
+    expect(handled.action).toBe('resolve');
+    expect(handled.sessionKey).toBe('s:main');
+    expect(laneCalls).toBe(0);
+
+    // Self / drop / action clicks must NOT invoke onTextReply.
+    await ingress.accept(fakeEnvelope({ id: 'tr-self', sender: { channelUserId: 'alice', evidence: 'platform_signed' }, admission: 'drop', text: '1' }));
+    await ingress.accept(fakeEnvelope({ id: 'tr-act', sender: alice, content: [{ type: 'event', name: 'action', data: { actionId: 'x:1' } }] }));
+    expect(seen).toEqual(['fake:alice:1']);
+  });
 });

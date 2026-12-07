@@ -196,13 +196,30 @@ describe('config', () => {
     expect(() => resolve({ channels: [{ type: 'lark-bot', openOnProcess: 'yes' }] }, env)).toThrow(/invalid config: \/channels\/0/);
   });
 
-  it('substitutes env:NAME in mail and bridge config', () => {
+  it('substitutes env:NAME in mail, bridge, and feed.routes[].to config', () => {
     const c = resolve(
-      { channels: [{ type: 'mail', config: { imap: { auth: { user: 'me', pass: 'env:MAIL_PASS' } } } }, { type: 'bridge', command: 'python3', args: ['x.py'], env: { TOKEN: 'env:TOK' }, cwd: 'ch' }] },
-      { MAIL_PASS: 'p', TOK: 't' },
+      {
+        channels: [{ type: 'mail', config: { imap: { auth: { user: 'me', pass: 'env:MAIL_PASS' } } } }, { type: 'bridge', command: 'python3', args: ['x.py'], env: { TOKEN: 'env:TOK' }, cwd: 'ch' }],
+        feed: {
+          routes: [
+            {
+              id: 'r1',
+              to: { channel: 'lark-bot', account: 'env:FEED_ACCT', conversationId: 'env:FEED_CONV', threadId: 'env:FEED_THREAD' },
+            },
+          ],
+        },
+      },
+      { MAIL_PASS: 'p', TOK: 't', FEED_ACCT: 'acct-1', FEED_CONV: 'oc_feed_chat', FEED_THREAD: 'omt_1' },
     );
     expect(c.channels[0]).toMatchObject({ config: { imap: { auth: { user: 'me', pass: 'p' } } } });
     expect(c.channels[1]).toMatchObject({ env: { TOKEN: 't' }, cwd: '/base/ch' });
+    expect(c.feed?.routes[0]?.to).toEqual({ channel: 'lark-bot', account: 'acct-1', conversationId: 'oc_feed_chat', threadId: 'omt_1' });
+    expect(() => resolve({ feed: { routes: [{ to: { channel: 'lark-bot', conversationId: 'env:MISSING_CONV' } }] } }, {})).toThrow(
+      'feed.routes[0].to.conversationId: environment variable MISSING_CONV is not set',
+    );
+    expect(() => resolve({ feed: { routes: [{ to: { channel: 'lark-bot', conversationId: 'env:EMPTY_CONV' } }] } }, { EMPTY_CONV: '' })).toThrow(
+      'feed.routes[0].to.conversationId must be a non-empty string',
+    );
     expect(() => substituteEnv({ a: ['env:NOPE'] }, {}, 'x')).toThrow('x.a[0]: environment variable NOPE is not set');
   });
 

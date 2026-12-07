@@ -6,6 +6,7 @@ import type { ChannelAdapter, RenderedMessage } from './channel.js';
 import type { ClientCommand, ModelsAnswer, ModelsQuery, Placement, PlacementMachine, RunConfigApplies, SessionAdoptAnswer, SessionAdoptArgs, SessionConfig, SessionConfigSet, SessionCreateAnswer, SessionCreateArgs, SessionArchiveAnswer, SessionCloseAnswer, SessionFilesAnswer, SessionHistoryPage, SessionInfoAnswer, SessionInfoQuery, SessionRenameAnswer, SessionsPastAnswer, SessionsPastQuery, WatchDraft } from './client.js';
 import type { ReplyRoute } from './common.js';
 import type { DispatchedAnswer, DispatchedQuery } from './dispatch.js';
+import type { DeliveriesListAnswer, DeliveriesListQuery, FeedDelivery } from './deliveries.js';
 import type { Audience, BodyOf, Level, SessionEvent } from './events.js';
 import type { HarnessAdapter } from './harness.js';
 import type { ExternalCallout, ExternalCalloutAnswer, ExternalSender, IdentityEntry, InboundItem, RouteExplanation, ScheduleView, SessionScope } from './host.js';
@@ -1041,6 +1042,14 @@ export interface KernelContext {
     read(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     ack(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  };
+  /**
+   * Durable feed channel delivery receipts (feature `feed.deliveries`, INVARIANTS FD-2).
+   * Enforces ID-10 origin checks and strict owner-only standing (`origin.kind === 'human'` and owner principal).
+   */
+  readonly deliveries?: {
+    list(origin: Origin, opts?: DeliveriesListQuery): Promise<{ ok: true; value: DeliveriesListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    onChange(origin: Origin, fn: (receipt: FeedDelivery) => void): () => void;
   };
   /**
    * Durable waits (feature `waits`): register, stop, or list waits for a session.

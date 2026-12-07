@@ -245,4 +245,15 @@ describe('channel id pinning (channel-stamping)', () => {
     ctl.abort();
     await started;
   });
+
+  it('forwards providerConversationId, providerMessageIds, and providerThreadId from bridge send results #FD-1', async () => {
+    const ch = await rawChild('richsend');
+    const r = await ch.send(route, { text: 'hello' }, { operationId: 'op-rich' });
+    expect(r).toEqual({
+      providerMessageId: 'raw-1',
+      providerMessageIds: ['raw-1', 'raw-2'],
+      providerThreadId: 'th-1',
+      providerConversationId: 'conv-canon',
+    });
+  });
 });

@@ -74,6 +74,8 @@ import {
   type TopicSwitchResult,
   type TuiAttach,
   type NoticesReadResult,
+  type DeliveriesListAnswer,
+  type DeliveriesListQuery,
   type DispatchedAnswer,
   type DispatchedQuery,
   type Wait,
@@ -489,6 +491,13 @@ export class LocalClient {
     const r = (await this.request({ type: 'requests.list', ...(opts.sessionKey !== undefined ? { sessionKey: opts.sessionKey } : {}) })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
     if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
     return r.value as RequestsListAnswer;
+  }
+
+  /** Durable feed channel delivery receipts (`deliveries.list`, feature `feed.deliveries`, FD-2). */
+  async deliveriesList(q: DeliveriesListQuery = {}): Promise<DeliveriesListAnswer> {
+    const r = (await this.request({ type: 'deliveries.list', ...q })) as ResultFrame & { error?: { detail?: Record<string, unknown> } };
+    if (!r.ok) throw new CommandError(r.error?.code ?? 'error', r.error?.message ?? 'error', r.error?.detail);
+    return r.value as DeliveriesListAnswer;
   }
 
   /** Live working-tree git status (`session.git.status`, feature `session.git`, SI-10). */

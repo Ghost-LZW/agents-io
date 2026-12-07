@@ -26,6 +26,7 @@ export * from './host.js';
 export * from './watch.js';
 export * from './wait.js';
 export * from './dispatch.js';
+export * from './deliveries.js';
 export * from './schedule.js';
 export * from './topic.js';
 export * from './admin.js';

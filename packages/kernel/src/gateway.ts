@@ -40,8 +40,10 @@ import {
   type DispatchRecord,
   type DispatchState,
   type DispatchWaiter,
+  type DeliveriesListQuery,
   type DispatchedAnswer,
   type DispatchedQuery,
+  type FeedDelivery,
   type ExecObservedChild,
   type NoticesReadResult,
   type OpenRequest,
@@ -277,6 +279,7 @@ import { checkLaunch, launchView, sameLaunch, type LaunchCheck } from './launch.
 import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
+import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
@@ -785,6 +788,7 @@ export class Gateway {
   readonly runs: Runs;
   /** Waits (docs/design/waited-on): who is told how a session goes; a person's feed. */
   readonly waits: KernelWaits;
+  private readonly feedDeliverer: FeedDeliverer;
   /** Wake, listen, timers, tell/ask, and echo-proved pane consent (docs/design/agent-reach §13–§14). */
   readonly listen: KernelListen;
   /** Topics of flat conversations (decision 6), in the log's database. */
@@ -1032,17 +1036,22 @@ export class Gateway {
       // Then the waits step (docs/design/waited-on §8.1, WN-6): a waited child's question nobody
       // was found for is asked of its person waiters; nothing else the chain answered changes.
       resolve: async (req, ctx, extra) => {
+        let hostDenied = false;
         const chain = async () => {
           if (!this.host.answers('resolve')) return local.resolve(req, ctx, extra);
           try {
-            return await this.host.resolveCallout(req, ctx, extra?.native);
+            const r = await this.host.resolveCallout(req, ctx, extra?.native);
+            if (r.kind === 'auto' && r.decision.kind === 'deny') hostDenied = true;
+            return r;
           } catch (e) {
             this.log('warn', `${ctx.sessionKey}: host resolve callout for ${req.requestId} failed (${(e as Error).message}); the local policy decides`);
             return local.resolve(req, ctx, extra);
           }
         };
-        return this.waits.resolveStep(req, ctx, await chain());
+        const waited = this.waits.resolveStep(req, ctx, await chain());
+        return this.feedDeliverer.resolveStep(req, ctx, waited, { hostDenied });
       },
+      escalate: async (req, ctx) => this.feedDeliverer.expandOwnerResolver(await local.escalate(req, ctx)),
       // A connected host whose hello lists `contact` decides which agent may contact which; when it
       // cannot answer, the local policy does (`policy.agentContacts`, default deny), as for resolve.
       contact: async (a: ContactArgs) => {
@@ -1313,6 +1322,36 @@ export class Gateway {
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
     });
+    // Feed channel delivery (INVARIANTS FD-1..FD-5): fan out owner requests and feed notices to configured feed.routes.
+    this.feedDeliverer = new FeedDeliverer({
+      db: this.records.db,
+      rules: c.feed?.routes ?? [],
+      owners: () => this.ownerPrincipals(),
+      ownerRoute: () => this.ownerRoute(),
+      hub: this.hub,
+      hasPendingRequest: (sessionKey, requestId) => this.lanes.get(sessionKey)?.hasPendingRequest(requestId) === true,
+      resolveRequest: async (sessionKey, requestId, decision, origin) => {
+        const lane = this.lanes.get(sessionKey) ?? (await this.laneAfterClose(sessionKey));
+        return lane.command({ type: 'resolve', sessionKey, requestId, decision, origin });
+      },
+      isOwnerObservedSession: (sessionKey) => this.isObservedSession(sessionKey) && !this.isSharedListenSession(sessionKey),
+      agentOf: (sessionKey) => this.agentOfSession(sessionKey),
+      channelFor: (route) => this.channelFor(route),
+      configuredAccounts: (channel) => this.configuredAccounts(channel),
+      outbox: this.outbox,
+      waits: this.waits,
+      turnNoticeAfterMs: () => this.turnNoticeThresholdMs(),
+      log: (level, msg, data) => this.log(level, msg, data),
+    });
+    this.hub.onEvent((e) => {
+      if (e.visibility === 'internal' || !this.isOurSession(e.sessionKey)) return;
+      if (e.body.t === 'request.opened') {
+        this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) });
+      } else if (e.body.t === 'request.resolved') {
+        this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by);
+      }
+    });
+    this.onOwnerNotice(this.localOrigin(''), (notice) => this.feedDeliverer.onOwnerNotice(notice));
     // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
     this.hub.onEvent((e) => {
       const b = e.body;
@@ -1462,6 +1501,7 @@ export class Gateway {
       // The waits' buttons (`wait:<id>:stop|resume`, kernel-owned like `req:`), then the modules'
       // clicks (the stranger cards' buttons) when a module hooks them; inputs nothing dispatched (a
       // stranger's message) only when a module hooks them.
+      onTextReply: (a) => this.feedDeliverer.matchTextReply(a),
       onAction: async (a: { actionId: string; env: InboundEnvelope; origin: Origin }) => {
         const wait = parseWaitActionId(a.actionId);
         if (wait) return this.waitAction(a, wait);
@@ -1553,6 +1593,8 @@ export class Gateway {
       noticesRead: async (origin, opts) => gw().noticesReadOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesRead']>>,
       noticesAck: async (origin, opts) => gw().noticesAckOwner(origin, opts) as Awaited<ReturnType<KernelBackend['noticesAck']>>,
       onNoticeChange: (origin, fn) => gw().onOwnerNotice(origin, fn),
+      deliveriesList: async (origin, opts) => gw().deliveriesList(opts ?? {}, origin) as Awaited<ReturnType<KernelBackend['deliveriesList']>>,
+      onDeliveryChange: (origin, fn) => gw().onDeliveryChange(origin, fn),
       turnNoticeAfterMs: () => gw().turnNoticeThresholdMs(),
       waitsAdd: async (origin, req) => {
         const key = req.child.sessionKey;
@@ -1802,6 +1844,7 @@ export class Gateway {
       gw.loadConfigSchedules();
       await gw.startChannels();
       await gw.adoptRunningTurns();
+      gw.feedDeliverer.start();
       if (o.listen !== false) {
         gw.server = new LocalServer(gw, o.config.socketPath);
         await gw.server.listen();
@@ -7589,8 +7632,10 @@ ${a.summary}` }],
         if (req.resolver.principals.length === 0) {
           // Screen-card requests have empty principals and allow owner resolution via Policy.control.
           answerable = isOwner && req.allowedDecisions.length > 0;
+        } else if (req.resolver.principals.some((p) => owners.includes(p))) {
+          answerable = isOwner && req.allowedDecisions.length > 0;
         } else if (principal !== undefined && req.resolver.principals.includes(principal)) {
-          answerable = true;
+          answerable = req.allowedDecisions.length > 0;
         }
       } else if (req.resolver?.kind === 'host') {
         answerable = origin.kind === 'system';
@@ -8582,6 +8627,16 @@ ${a.summary}` }],
    * Owner and host see all; non-owner sees only dispatches involving sessions they hold, dispatched,
    * or wait on; backend keys receive `forbidden`.
    */
+  /** Durable feed channel delivery receipts (feature `feed.deliveries`, FD-2). */
+  deliveriesList(q: DeliveriesListQuery, origin: Origin): Outcome {
+    return this.feedDeliverer.list(origin, q);
+  }
+
+  /** Subscribe to live feed channel delivery receipt updates (FD-2). */
+  onDeliveryChange(origin: Origin, fn: (receipt: FeedDelivery) => void): () => void {
+    return this.feedDeliverer.onChange(origin, fn);
+  }
+
   dispatchedList(q: DispatchedQuery, origin: Origin): Outcome {
     if (isBackendOrigin(origin)) return fail('forbidden', 'a backend key cannot list dispatches');
     if (q.limit !== undefined && (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > DISPATCH_LIMIT_MAX)) {
@@ -10919,6 +10974,8 @@ ${a.summary}` }],
       3000,
     );
     await within(Promise.all(this.compositors.map((c) => c.stop())), 5000);
+    // Close any feed receipts for requests cancelled as lanes shut down, while channels and DB are open.
+    await within(this.feedDeliverer.stop(), 3000);
     // Sends still running settle while their channel and the records are open; no more retries.
     await this.outbox.drain(5000);
     for (const ch of this.channels) ch.ac.abort();

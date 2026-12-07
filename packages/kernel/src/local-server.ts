@@ -2,7 +2,8 @@ import { chmodSync, lstatSync, mkdirSync, statSync, unlinkSync, type Stats } fro
 import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
+import { FrameDecoder, HOST_REQUEST_FRAME_TYPES, HostRequestFrame, PROTOCOL_VERSION, check, encodeFrame, errors, type BackendAccess, type DeliveriesListQuery,
+  type DispatchedQuery, type ModuleConnection, type ModelsQuery, type Origin, type Placement, type PlacementMachine, type ResultFrame, type SessionAdoptArgs, type SessionConfigSet, type SessionCreateArgs, type SessionDiffFileQuery, type SessionFsFindQuery, type SessionFsListQuery, type SessionFsReadQuery, type SessionGitDiffQuery, type SessionGitStatusQuery, type SessionInfoQuery, type SessionItemDiffQuery, type SessionsPastQuery, type SessionReadQuery, type ArchivedFilter, type SessionCaps, type Tier, type Topic, type TopicSwitchFrame, type Watch, type WatchDraft, type WatchListFilter } from '@agents-io/protocol';
 import type { AddWatchResult, RemoveWatchResult } from '@agents-io/session';
 import type { Hub, Subscription } from '@agents-io/session';
 import type { OpFrame, OpOutcome } from './client-ops.js';
@@ -118,6 +119,8 @@ export interface LocalHost {
   readonly listenFrames?: Pick<KernelListen, 'tell' | 'ask' | 'add' | 'list' | 'stopListener' | 'next' | 'consent' | 'addTimer' | 'listTimers' | 'cancelTimer'>;
   /** Feature `dispatches` (EX-9): the `dispatched.list` frame; without it answered `unsupported`. */
   dispatchedList?(q: DispatchedQuery, origin: Origin): Outcome;
+  /** Feature `feed.deliveries` (FD-2): the `deliveries.list` frame; without it answered `unsupported`. */
+  deliveriesList?(q: DeliveriesListQuery, origin: Origin): Outcome;
   /** Topic frames; without it they are answered `unsupported`. */
   readonly topicFrames?: {
     topicList(f: { conversation?: string; sessionKey?: string }): Topic[];
@@ -769,6 +772,16 @@ export class FrameConn implements Peer {
       const { v: _v, type: _t, id: _i, ...q } = f;
       try {
         return this.result(f.id, this.host.dispatchedList(q, this.origin(q.of ?? q.by ?? '')));
+      } catch (e) {
+        return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
+      }
+    }
+    // Durable feed channel delivery receipts (feature `feed.deliveries`, FD-2): owner or host only.
+    if (f.type === 'deliveries.list') {
+      if (!this.host.deliveriesList) return this.result(f.id, { ok: false, code: 'unsupported', message: 'deliveries.list is not supported by this server' });
+      const { v: _v, type: _t, id: _i, ...q } = f;
+      try {
+        return this.result(f.id, this.host.deliveriesList(q, this.origin(q.sessionKey ?? '')));
       } catch (e) {
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }

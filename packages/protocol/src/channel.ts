@@ -199,6 +199,8 @@ export const SendResult = Type.Object({
   providerMessageIds: Type.Optional(Type.Array(Type.String())),
   /** The platform thread (topic) the message is in, when the platform says (Lark `thread_id`). */
   providerThreadId: Type.Optional(Type.String()),
+  /** Canonical platform conversation id when the target was a user handle or alias. */
+  providerConversationId: Type.Optional(Type.String()),
 });
 export type SendResult = Static<typeof SendResult>;
 

@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/FeedDelivery",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "id",
+    "itemKey",
+    "kind",
+    "category",
+    "sessionKey",
+    "ruleId",
+    "target",
+    "channel",
+    "account",
+    "conversationId",
+    "status",
+    "sentAt"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "itemKey": {
+      "type": "string"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "const": "request",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "type": "string"
+        }
+      ]
+    },
+    "category": {
+      "anyOf": [
+        {
+          "const": "approval",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "type": "string"
+        },
+        {
+          "const": "letter",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "type": "string"
+        },
+        {
+          "const": "stalled",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "type": "string"
+        }
+      ]
+    },
+    "sessionKey": {
+      "type": "string"
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "noticeSeq": {
+      "type": "integer"
+    },
+    "eventId": {
+      "type": "string"
+    },
+    "ruleId": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "channel": {
+      "type": "string"
+    },
+    "account": {
+      "type": "string"
+    },
+    "conversationId": {
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    },
+    "providerMessageId": {
+      "type": "string"
+    },
+    "status": {
+      "anyOf": [
+        {
+          "const": "sending",
+          "type": "string"
+        },
+        {
+          "const": "sent",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "type": "string"
+        }
+      ]
+    },
+    "sentAt": {
+      "type": "number"
+    },
+    "closedAt": {
+      "type": "number"
+    },
+    "closedWhere": {
+      "type": "string"
+    },
+    "error": {
+      "type": "string"
+    }
+  }
+}

@@ -549,6 +549,14 @@ export class LarkBotAdapter implements ChannelAdapter {
           : outcome.reason?.startsWith('bad_answer:') ? '请填写全部答案后重试' : '提交失败，请重试';
         return { toast: { type: outcome.ok ? 'success' : 'error', content } };
       }
+      if (typeof actionId === 'string' && actionId.startsWith('req:') && result?.actionResult) {
+        const outcome = result.actionResult;
+        const content = outcome.ok ? '已处理'
+          : outcome.reason === 'not_eligible' ? '你没有权限操作此请求'
+          : outcome.reason === 'already_resolved' || outcome.reason === 'unknown_request' ? '请求已结束'
+          : '操作失败，请重试';
+        return { toast: { type: outcome.ok ? 'success' : 'error', content } };
+      }
     }
     return {};
   }
@@ -566,8 +574,8 @@ export class LarkBotAdapter implements ChannelAdapter {
     return res;
   }
 
-  /** One platform message: its id, and the topic it is in when Lark says (`thread_id`). */
-  private async sendOne(route: ReplyRoute, out: OutMessage, uuid: string): Promise<{ id?: string; threadId?: string }> {
+  /** One platform message: its id, topic (`thread_id`), and canonical chat (`chat_id`) when Lark says. */
+  private async sendOne(route: ReplyRoute, out: OutMessage, uuid: string): Promise<{ id?: string; threadId?: string; conversationId?: string }> {
     const msg = this.client.im.v1.message;
     const res = route.replyToMessageId
       ? await this.api('message.reply', () =>
@@ -583,7 +591,8 @@ export class LarkBotAdapter implements ChannelAdapter {
           }),
         );
     const threadId = res.data?.thread_id || undefined;
-    return { id: res.data?.message_id, ...(threadId ? { threadId } : {}) };
+    const conversationId = res.data?.chat_id || undefined;
+    return { id: res.data?.message_id, ...(threadId ? { threadId } : {}), ...(conversationId ? { conversationId } : {}) };
   }
 
   private attachmentParts(msg: RenderedMessage): { out: OutMessage; kind: MsgKind }[] {
@@ -687,11 +696,13 @@ export class LarkBotAdapter implements ChannelAdapter {
     const { parts, primary } = this.plan(msg);
     let providerMessageId: string | undefined;
     let providerThreadId: string | undefined;
+    let providerConversationId: string | undefined;
     const all: string[] = [];
     for (const [i, p] of parts.entries()) {
       // Same operationId -> same uuid per part, so Lark itself drops a duplicate within its dedup window.
-      const { id, threadId } = await this.sendOne(route, p.out, uuidFor(this.account, op.operationId, i));
+      const { id, threadId, conversationId } = await this.sendOne(route, p.out, uuidFor(this.account, op.operationId, i));
       providerThreadId ??= threadId;
+      providerConversationId ??= conversationId;
       if (id) all.push(id);
       if (id && op.as) await this.store.set(id, op.as);
       if (i === primary) {
@@ -704,6 +715,7 @@ export class LarkBotAdapter implements ChannelAdapter {
       ...(providerMessageId ? { providerMessageId } : {}),
       ...(all.length > 1 ? { providerMessageIds: all } : {}),
       ...(providerThreadId ? { providerThreadId } : {}),
+      ...(providerConversationId ? { providerConversationId } : {}),
     };
   }
 
@@ -976,8 +988,8 @@ export class LarkBotAdapter implements ChannelAdapter {
    * completed saying nothing a harness took as its answer — `text` is what was said along the way:
    * the card says only how it ended (「没答完」, 「被打断了」…), as its body and summary.
    *
-   * A card without `progress` cannot tell an ask from a running line: its status line says
-   * 「处理中…」 too.
+   * Standalone cards without `progress` are left untouched so their `status` / `details`
+   * sections are not overwritten as a running turn.
    */
   private flat(route: ReplyRoute, msg: RenderedMessage): RenderedMessage {
     if (this.processFor(route) !== 'off') return msg;
@@ -991,8 +1003,8 @@ export class LarkBotAdapter implements ChannelAdapter {
       const ended = labels(this.cfg.locale).ended[status];
       return { ...msg, text: ended, sections: [{ kind: 'body', text: ended }] };
     }
-    if (!msg.sections?.length) return msg;
-    const sections = msg.sections.flatMap((s) => (s.kind === 'details' ? [] : s.kind === 'status' && status === undefined ? [{ ...s, text: working }] : [s]));
+    if (status === undefined || !msg.sections?.length) return msg;
+    const sections = msg.sections.flatMap((s) => (s.kind === 'details' ? [] : [s]));
     return { ...msg, sections };
   }
 
@@ -1157,13 +1169,14 @@ export class LarkBotAdapter implements ChannelAdapter {
     this.feedCot(st, p, false);
     let id: string | undefined;
     let threadId: string | undefined;
+    let conversationId: string | undefined;
     while (id === undefined) {
       if (level === 'patch') {
         st.level = 'patch';
         pending.level = 'patch';
         const card = fitProcessCard(this.model(msg, p, st), this.cfg.maxCardBytes);
         st.lastCard = JSON.stringify(card);
-        ({ id, threadId } = await this.sendOne(route, cardMessage(card), uuid));
+        ({ id, threadId, conversationId } = await this.sendOne(route, cardMessage(card), uuid));
         if (id) bounded(this.kinds, id, 'card');
         break;
       }
@@ -1186,7 +1199,7 @@ export class LarkBotAdapter implements ChannelAdapter {
         continue;
       }
       try {
-        ({ id, threadId } = await this.sendOne(route, { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: card.cardId } }) }, uuid));
+        ({ id, threadId, conversationId } = await this.sendOne(route, { msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: card.cardId } }) }, uuid));
       } catch (err) {
         // Only an explicit rejection is safe to retry as another message under the same uuid.
         if (!(err instanceof LarkApiError) || err.code === undefined) throw err;
@@ -1214,7 +1227,7 @@ export class LarkBotAdapter implements ChannelAdapter {
     this.initSent(st, first);
     for (const [i, part] of this.attachmentParts(msg).entries()) await this.sendOne(route, part.out, uuidFor(this.account, op.operationId, i + 1));
     this.pendingProcs.delete(op.operationId);
-    return { providerMessageId: id, ...(threadId ? { providerThreadId: threadId } : {}) };
+    return { providerMessageId: id, ...(threadId ? { providerThreadId: threadId } : {}), ...(conversationId ? { providerConversationId: conversationId } : {}) };
   }
 
   /** What a freshly created card already shows, so the first edit only sends differences. */

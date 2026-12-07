@@ -25,6 +25,8 @@ export interface DeliveryRecord {
   providerMessageIds?: string[];
   /** The platform thread (topic) the message is in, when the adapter reports one (`SendResult.providerThreadId`). */
   providerThreadId?: string;
+  /** Canonical platform conversation id when the adapter reports one (`SendResult.providerConversationId`). */
+  providerConversationId?: string;
   error?: string;
   /** `held` (and a denied exit check): why, as the agent is told (never content). */
   reason?: string;
@@ -401,6 +403,7 @@ export class Outbox {
         ...(r && r.providerMessageId !== undefined ? { providerMessageId: r.providerMessageId } : {}),
         ...(r && r.providerMessageIds?.length ? { providerMessageIds: [...r.providerMessageIds] } : {}),
         ...(r && r.providerThreadId !== undefined ? { providerThreadId: r.providerThreadId } : {}),
+        ...(r && r.providerConversationId !== undefined ? { providerConversationId: r.providerConversationId } : {}),
       });
     }
     return settle(rec);
