@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/HandoverMetrics",
+  "type": "object",
+  "required": [
+    "at",
+    "from",
+    "to",
+    "outcome",
+    "handoverMs"
+  ],
+  "properties": {
+    "at": {
+      "type": "number"
+    },
+    "from": {
+      "type": "string"
+    },
+    "to": {
+      "type": "string"
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "const": "probation",
+          "type": "string"
+        },
+        {
+          "const": "confirmed",
+          "type": "string"
+        },
+        {
+          "const": "stepped_back",
+          "type": "string"
+        },
+        {
+          "const": "rescued",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "type": "string"
+        }
+      ]
+    },
+    "handoverMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "consumerGapMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "reason": {
+      "type": "string"
+    }
+  }
+}

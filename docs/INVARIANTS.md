@@ -2046,6 +2046,26 @@
 
 ---
 
+## 14f. Two-Slot Host Updates (TS)
+
+方案见 `docs/design/two-slot/README.md`（Part 1 foundation: `TS-7`, `TS-10`; remaining `TS-*` invariants land with Parts 2–4）。
+
+### TS-7 Rollback-safe SQLite migrations, monotonic schema metadata, and online `VACUUM INTO` backups
+
+- **承诺**：`SqliteSessionLog` exports `SCHEMA_VERSION` and `MIN_READER_VERSION` (both starting at `1`), sets `PRAGMA busy_timeout = 5000` on open, and maintains the singleton `aio_schema_meta` row (`id = 1`, `schema_version`, `min_reader_version`, `written_by`, `updated_at`) together with `PRAGMA user_version`. Before running WAL mode, DDL, or any write, startup checks `aio_schema_meta.min_reader_version <= this.schemaVersion` and fails fast with `SchemaIncompatibleError` (`code: "incompatible_schema"`) while writing zero bytes (and leaving zero WAL/SHM sidecar files). After passing the gate, `schema_version`, `min_reader_version`, and `PRAGMA user_version` update strictly monotonically via `MAX(existing, current)` so stepping back from an additive schema bump never downgrades metadata and preserves all live rows. `readSchemaMeta(dbPath)` inspects metadata read-only without modifying the DB or creating WAL/SHM sidecars (returning `null` for missing or pre-meta DBs). `checkpoint()` and `backupTo(destPath)` produce a consistent `VACUUM INTO` snapshot including WAL rows in a `0700` parent directory with `0600` file permissions via atomic temp-file rename and safe path escaping.
+- **实现**：`packages/session/src/sqlite-log.ts` (`SCHEMA_VERSION`, `MIN_READER_VERSION`, `SchemaMeta`, `SchemaIncompatibleError`, `readSchemaMeta`, `SqliteSessionLog` startup fail-fast gate, monotonic `aio_schema_meta` / `user_version` update, `getSchemaMeta`, `checkpoint`, `backupTo`).
+- **测试**：标签 `#TS-7`；`packages/session/test/schema-compat.test.ts` (fresh DB metadata & `busy_timeout = 5000`, additive upgrade v1→v2, monotonic step-back v2→v1 preserving v2 data without downgrade, fail-fast `SchemaIncompatibleError` with zero bytes written on `min_reader_version > readerSchemaVersion`, read-only `readSchemaMeta`, `checkpoint`, and `0700`/`0600` `VACUUM INTO` `backupTo` including WAL rows and quoted paths).
+- **状态**：部分覆盖（Part 1：SQLite 兼容性门禁、只读检查与备份；Part 2–4 补充 keeper/CLI 门禁与回退端到端测试）。
+
+### TS-10 Agent-readable two-slot status and additive host/admin/executor handover protocol
+
+- **承诺**：`packages/protocol/src/slots.ts` defines `KEEPER_PROTOCOL_VERSION = 1` and strictly additive TypeBox schemas for `SlotId`, `SlotState` (`steady`, `prewarming`, `handing_over`, `probation`, `stepping_back`, `rescuing`, `degraded`), `SlotEntry`, `FailedVersion`, `HandoverMetrics`, `ProbationState`, `HostSlotsStatus`, `SlotsChanged`, `KeeperToDaemonMsg`, and `DaemonToKeeperMsg`. `HostRequestFrame` / `HOST_REQUEST_FRAME_TYPES` / `HOST_RESULT_VALUES` include read-only `host.slots.status` (`HostSlotsStatus`), `HostEventFrame` / `HOST_EVENT_FRAME_TYPES` include opt-in `slots.changed` (`SlotsChanged`), `AdminStatus` carries optional `slots?: HostSlotsStatus`, `ModuleInstance` adds optional `prepareHandover?()` and `ModuleStopOptions` (`{ handover?: boolean }`) on `stop?`, and `exec-wire.ts` defines `EXEC_CLOSE.handover = 1012` alongside `bye.reason = "host_handover"`.
+- **实现**：`packages/protocol/src/slots.ts` (`KEEPER_PROTOCOL_VERSION`, `SlotId`, `SlotState`, `SlotEntry`, `FailedVersion`, `HandoverOutcome`, `HandoverMetrics`, `ProbationState`, `HostSlotsStatus`, `SlotsChanged`, `KeeperToDaemonMsg`, `DaemonToKeeperMsg`); `packages/protocol/src/module.ts` (`ModuleStopOptions`, `ModuleInstance.prepareHandover`, `ModuleInstance.stop`); `packages/protocol/src/host.ts` (`HostSlotsStatusRequest`, `HOST_REQUEST_FRAME_TYPES`, `HOST_EVENT_FRAME_TYPES`, `HOST_RESULT_VALUES`); `packages/protocol/src/admin.ts` (`AdminStatus.slots`); `packages/protocol/src/exec-wire.ts` (`EXEC_CLOSE.handover`, `EXEC_BYE_REASONS`); `scripts/emit-schema.mjs`.
+- **测试**：标签 `#TS-10`；`packages/protocol/test/slots-schema.test.ts` (`HostSlotsStatus` steady/probation/degraded, `KeeperToDaemonMsg`, `DaemonToKeeperMsg`, `host.slots.status`, `slots.changed`, `AdminStatus.slots`, `EXEC_CLOSE.handover === 1012`, `host_handover` bye reason, malformed payload rejection).
+- **状态**：部分覆盖（Part 1：协议与 JSON Schema；Part 2–4 补充运行时 `host.slots` feature、`aio host status --json` 与多进程 E2E 测试）。
+
+---
+
 ## 15. 缺口
 
 按风险从高到低。"不成立"指读代码确认、与文档承诺相反；"未测"指承诺可能成立但没有测试守着。

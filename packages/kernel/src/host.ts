@@ -434,6 +434,8 @@ export class HostService implements HostFrames {
       case 'tenant.stop':
       case 'tenant.remove':
         return this.d.tenants ? this.d.tenants.handle(f) : fail('unsupported', 'this daemon serves no tenants (a tenant\'s own kernel, or not `aio serve`)');
+      case 'host.slots.status':
+        return fail('unsupported', 'this daemon is not running under a two-slot keeper');
       case 'overview.read': {
         if (this.d.overview) return this.d.overview();
         const scopes = this.d.router.listAgentScopes();

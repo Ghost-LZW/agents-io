@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/FailedVersion",
+  "type": "object",
+  "required": [
+    "version",
+    "at",
+    "stage",
+    "reason"
+  ],
+  "properties": {
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "at": {
+      "type": "number"
+    },
+    "stage": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "reason": {
+      "minLength": 1,
+      "type": "string"
+    }
+  }
+}

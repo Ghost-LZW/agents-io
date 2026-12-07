@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ProbationState",
+  "type": "object",
+  "required": [
+    "version",
+    "fromVersion",
+    "irreversible",
+    "startedAt",
+    "endsAt",
+    "remainingMs",
+    "healthyProbes",
+    "consecutiveMisses"
+  ],
+  "properties": {
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "fromVersion": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "irreversible": {
+      "type": "boolean"
+    },
+    "startedAt": {
+      "type": "number"
+    },
+    "endsAt": {
+      "type": "number"
+    },
+    "remainingMs": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "healthyProbes": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "consecutiveMisses": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  }
+}

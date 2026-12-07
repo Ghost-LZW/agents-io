@@ -319,6 +319,340 @@
           }
         }
       }
+    },
+    "slots": {
+      "type": "object",
+      "required": [
+        "keeperVersion",
+        "keeperProtocol",
+        "keeperPid",
+        "keeperRestartNeeded",
+        "state",
+        "activeSlot",
+        "currentSymlink",
+        "dbMinReaderVersion",
+        "slots",
+        "failed"
+      ],
+      "properties": {
+        "keeperVersion": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "keeperProtocol": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "keeperPid": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "keeperRestartNeeded": {
+          "type": "boolean"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "steady",
+              "type": "string"
+            },
+            {
+              "const": "prewarming",
+              "type": "string"
+            },
+            {
+              "const": "handing_over",
+              "type": "string"
+            },
+            {
+              "const": "probation",
+              "type": "string"
+            },
+            {
+              "const": "stepping_back",
+              "type": "string"
+            },
+            {
+              "const": "rescuing",
+              "type": "string"
+            },
+            {
+              "const": "degraded",
+              "type": "string"
+            }
+          ]
+        },
+        "activeSlot": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "a",
+                  "type": "string"
+                },
+                {
+                  "const": "b",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currentSymlink": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "a",
+                  "type": "string"
+                },
+                {
+                  "const": "b",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dbMinReaderVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "slots": {
+          "type": "object",
+          "properties": {
+            "a": {
+              "type": "object",
+              "required": [
+                "version",
+                "schemaVersion",
+                "minReaderVersion",
+                "stagedAt"
+              ],
+              "properties": {
+                "version": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "schemaVersion": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minReaderVersion": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "stagedAt": {
+                  "type": "number"
+                },
+                "lastServedAt": {
+                  "type": "number"
+                },
+                "pid": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "entry": {
+                  "type": "string"
+                }
+              }
+            },
+            "b": {
+              "type": "object",
+              "required": [
+                "version",
+                "schemaVersion",
+                "minReaderVersion",
+                "stagedAt"
+              ],
+              "properties": {
+                "version": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "schemaVersion": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "minReaderVersion": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "stagedAt": {
+                  "type": "number"
+                },
+                "lastServedAt": {
+                  "type": "number"
+                },
+                "pid": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "entry": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "probation": {
+          "type": "object",
+          "required": [
+            "version",
+            "fromVersion",
+            "irreversible",
+            "startedAt",
+            "endsAt",
+            "remainingMs",
+            "healthyProbes",
+            "consecutiveMisses"
+          ],
+          "properties": {
+            "version": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "fromVersion": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "irreversible": {
+              "type": "boolean"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "endsAt": {
+              "type": "number"
+            },
+            "remainingMs": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "healthyProbes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "consecutiveMisses": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "version",
+              "at",
+              "stage",
+              "reason"
+            ],
+            "properties": {
+              "version": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "at": {
+                "type": "number"
+              },
+              "stage": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "reason": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        },
+        "lastHandover": {
+          "type": "object",
+          "required": [
+            "at",
+            "from",
+            "to",
+            "outcome",
+            "handoverMs"
+          ],
+          "properties": {
+            "at": {
+              "type": "number"
+            },
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "const": "probation",
+                  "type": "string"
+                },
+                {
+                  "const": "confirmed",
+                  "type": "string"
+                },
+                {
+                  "const": "stepped_back",
+                  "type": "string"
+                },
+                {
+                  "const": "rescued",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "type": "string"
+                },
+                {
+                  "const": "degraded",
+                  "type": "string"
+                }
+              ]
+            },
+            "handoverMs": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "consumerGapMs": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        "degradedReason": {
+          "type": "string"
+        },
+        "backupPath": {
+          "type": "string"
+        }
+      }
     }
   }
 }

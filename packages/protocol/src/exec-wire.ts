@@ -116,6 +116,8 @@ export const EXEC_LIMITS = {
 
 /** WebSocket close codes of a live link. A refused token never gets this far: the upgrade answers `EXEC_UPGRADE_STATUS`. */
 export const EXEC_CLOSE = {
+  /** Planned two-slot host handover (RFC 6455 Service Restart): executor fast-reconnects. */
+  handover: 1012,
   protocol: 4400,
   /** The machine was revoked, or re-joined with a new token (§4.5, §4.6). */
   revoked: 4403,
@@ -328,8 +330,8 @@ export type ExecPing = Static<typeof ExecPing>;
 export const ExecPong = Type.Object({ t: Type.Literal('pong'), ts: Count });
 export type ExecPong = Static<typeof ExecPong>;
 
-/** Why a side ends the link. A reason a side does not know is a plain close. */
-export const EXEC_BYE_REASONS = ['host_stopping', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch'] as const;
+/** Why a side ends the link (`host_handover` pairs with `EXEC_CLOSE.handover` = 1012). A reason a side does not know is a plain close. */
+export const EXEC_BYE_REASONS = ['host_stopping', 'host_handover', 'executor_stopping', 'revoked', 'superseded', 'stale_host_epoch'] as const;
 export type ExecByeReason = (typeof EXEC_BYE_REASONS)[number];
 
 /** Either side, before it closes. `seen`: with `stale_host_epoch`, the highest `hostEpoch` the executor has seen. */

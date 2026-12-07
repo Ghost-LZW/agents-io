@@ -1,6 +1,7 @@
 import { Type, type Static, type TSchema } from '@sinclair/typebox';
 import { SessionInfo } from './client.js';
 import { BackendAccess, BackendsForgetResult, BackendsKeyResult, BackendsListResult, RouteExplanation } from './host.js';
+import { HostSlotsStatus } from './slots.js';
 import { Topic } from './topic.js';
 import { Watch } from './watch.js';
 
@@ -162,6 +163,8 @@ export const AdminStatus = Type.Object({
       observed: Type.Object({ total: Type.Integer(), hops: Type.Integer(), pair: Type.Integer() }),
     }),
   ),
+  /** Two-slot keeper status when running under `aio host keep` (absent for standalone daemons). */
+  slots: Type.Optional(HostSlotsStatus),
 });
 export type AdminStatus = Static<typeof AdminStatus>;
 

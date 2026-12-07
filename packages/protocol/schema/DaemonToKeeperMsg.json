@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/DaemonToKeeperMsg",
+  "anyOf": [
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
+        "version",
+        "protocol",
+        "schemaVersion",
+        "minReaderVersion",
+        "dataDir",
+        "logPath",
+        "tenants"
+      ],
+      "properties": {
+        "t": {
+          "const": "prewarmed",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "version": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "protocol": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "minReaderVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "dataDir": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "logPath": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "tenants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "t": {
+          "const": "backup.done",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
+        "pid",
+        "startedAt",
+        "dbMinReaderVersion",
+        "channels",
+        "listeners",
+        "handoverReadyMs"
+      ],
+      "properties": {
+        "t": {
+          "const": "serving",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pid": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "startedAt": {
+          "type": "number"
+        },
+        "dbMinReaderVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "account",
+              "state",
+              "connected"
+            ],
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "account": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "const": "starting",
+                    "type": "string"
+                  },
+                  {
+                    "const": "running",
+                    "type": "string"
+                  },
+                  {
+                    "const": "failed",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stopped",
+                    "type": "string"
+                  }
+                ]
+              },
+              "connected": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "listeners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "handoverReadyMs": {
+          "minimum": 0,
+          "type": "number"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "id",
+        "ok",
+        "eventLoopLagMs",
+        "sqliteOk",
+        "channelsFailed",
+        "channelsDisconnected",
+        "channelsTotal",
+        "tenantsFailed"
+      ],
+      "properties": {
+        "t": {
+          "const": "healthy",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "eventLoopLagMs": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "sqliteOk": {
+          "type": "boolean"
+        },
+        "channelsFailed": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channelsDisconnected": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channelsTotal": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tenantsFailed": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
+        "clean",
+        "drainedMs"
+      ],
+      "properties": {
+        "t": {
+          "const": "released",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "clean": {
+          "type": "boolean"
+        },
+        "timedOut": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "drainedMs": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "channelsClosedAt": {
+          "type": "number"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "t",
+        "gen",
+        "stage",
+        "message"
+      ],
+      "properties": {
+        "t": {
+          "const": "fatal",
+          "type": "string"
+        },
+        "gen": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stage": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  ]
+}

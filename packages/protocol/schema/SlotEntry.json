@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/SlotEntry",
+  "type": "object",
+  "required": [
+    "version",
+    "schemaVersion",
+    "minReaderVersion",
+    "stagedAt"
+  ],
+  "properties": {
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "schemaVersion": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "minReaderVersion": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "stagedAt": {
+      "type": "number"
+    },
+    "lastServedAt": {
+      "type": "number"
+    },
+    "pid": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "source": {
+      "type": "string"
+    },
+    "sha256": {
+      "type": "string"
+    },
+    "entry": {
+      "type": "string"
+    }
+  }
+}

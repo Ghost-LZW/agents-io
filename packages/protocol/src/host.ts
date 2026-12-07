@@ -7,6 +7,7 @@ import { RunSpec } from './run.js';
 import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ScheduleDraft } from './schedule.js';
+import { HostSlotsStatus, SlotsChanged } from './slots.js';
 import { WaitEvent, Waiter } from './wait.js';
 import { Watch, WatchAgentEventSource, WatchSourceKind } from './watch.js';
 import { BLOB_FRAME_MAX_BYTES, ResultFrame } from './wire.js';
@@ -398,7 +399,9 @@ export const HostHello = Type.Object({
    * host is away, cleared by a host hello without it): an MCP tool item keeps `tool { server, name }`
    * (HC-7), and nothing else changes. `attention` (feature `attention`, LN-11): this connection gets
    * an `attention.changed` frame whenever a session's attention changes, while it is the host
-   * (nothing is kept for it while it is away: list `sessions` again on reconnect). Unknown names are
+   * (nothing is kept for it while it is away: list `sessions` again on reconnect). `slots`
+   * (feature `host.slots`, TS-10): this connection gets a `slots.changed` frame whenever the
+   * two-slot keeper status changes, while it is the host. Unknown names are
    * ignored; the result's `optIn` lists what was granted.
    */
   optIn: Type.Optional(Type.Array(Type.String())),
@@ -793,7 +796,11 @@ export const TenantStop = Type.Object({ ...Req('tenant.stop'), name: TenantName 
 /** `tenant.remove`: stop it, release its platform accounts (TN-6), move its directory to `<tenants dir>/.removed/` (`purge`: delete it). */
 export const TenantRemove = Type.Object({ ...Req('tenant.remove'), name: TenantName, purge: Type.Optional(Type.Boolean()) });
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove]);
+/** Query two-slot keeper status (feature `host.slots`, TS-10; read-only, host token / console only). */
+export const HostSlotsStatusRequest = Type.Object({ ...Req('host.slots.status') });
+export type HostSlotsStatusRequest = Static<typeof HostSlotsStatusRequest>;
+
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1044,12 +1051,12 @@ export const FrontCalloutAnswer = Type.Union([
 ]);
 export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 
-/** `attention.changed` (`AttentionChanged`): only to a host whose hello asked `optIn: ["attention"]`. */
-export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, ResultFrame]);
+/** `attention.changed` (`AttentionChanged`): only to a host whose hello asked `optIn: ["attention"]`; `slots.changed` (`SlotsChanged`): only to a host whose hello asked `optIn: ["slots"]`. */
+export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove'] as const;
-export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'result'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
+export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
 // The `value` of the `result` frame that answers each host request, and of the
@@ -1654,4 +1661,5 @@ export const HOST_RESULT_VALUES = {
   'tenant.apply': TenantApplyResult,
   'tenant.stop': TenantApplyResult,
   'tenant.remove': TenantRemoveResult,
+  'host.slots.status': HostSlotsStatus,
 } as const satisfies Record<(typeof HOST_REQUEST_FRAME_TYPES)[number], TSchema>;
