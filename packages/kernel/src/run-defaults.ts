@@ -66,14 +66,15 @@ export class NamedRuns {
     const d: unknown = this.ask(`resolve(${JSON.stringify(name)})`, () => p.runDefaults.resolve(p.config, name));
     if (d === undefined || d === null) return undefined;
     const where = `runDefaults.resolve(${JSON.stringify(name)})`;
-    if (!isObject(d) || typeof d.harness !== 'string' || !d.harness) throw this.bad(`${where} must answer { harness, model?, effort?, description? }`);
-    for (const k of ['model', 'effort', 'description'] as const) if (d[k] !== undefined && typeof d[k] !== 'string') throw this.bad(`${where}: ${k} must be a string`);
+    if (!isObject(d) || typeof d.harness !== 'string' || !d.harness) throw this.bad(`${where} must answer { harness, model?, effort?, profile?, description? }`);
+    for (const k of ['model', 'effort', 'profile', 'description'] as const) if (d[k] !== undefined && typeof d[k] !== 'string') throw this.bad(`${where}: ${k} must be a string`);
     if (!this.configured(d.harness)) throw this.bad(`${where}: harness instance ${JSON.stringify(d.harness)} is not configured`);
     return {
       name,
       harness: d.harness,
       ...(d.model !== undefined ? { model: d.model as string } : {}),
       ...(d.effort !== undefined ? { effort: d.effort as string } : {}),
+      ...(d.profile !== undefined ? { profile: d.profile as string } : {}),
       ...(d.description !== undefined ? { description: d.description as string } : {}),
     };
   }

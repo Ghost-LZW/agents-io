@@ -1514,7 +1514,7 @@ export const SessionConfig = Type.Object(
     overridden: Type.Boolean(),
     presets: Type.Array(
       Type.Object(
-        { name: Type.String(), harness: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()), description: Type.Optional(Type.String()) },
+        { name: Type.String(), harness: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), model: Type.Optional(Type.String()), effort: Type.Optional(Type.String()), profile: Type.Optional(Type.String()), description: Type.Optional(Type.String()) },
         { additionalProperties: true },
       ),
     ),
