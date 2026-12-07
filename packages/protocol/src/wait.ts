@@ -122,7 +122,7 @@ export const WaitNotice = Type.Object({
   source: Type.Optional(Type.Union([Type.Literal('wait'), Type.Literal('notice')])),
   /**
    * Deterministic: `turn:<child>:<turnId>`, `ended:<child>:<seq>`, `rejected:<child>:<inputId>`,
-   * `needs_you:<child>:<requestId>`, `needs_you:<child>:stalled:<seq>`, or a wait-free notice id.
+   * `needs_you:<child>:<turnId>:<requestId>` (or `needs_you:<child>:<requestId>` when idle), `needs_you:<child>:stalled:<seq>`, or a wait-free notice id.
    * One row per (wait, eventId), or per (principal, eventId) when `wait` is `null`.
    */
   eventId: Type.String(),

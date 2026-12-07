@@ -871,7 +871,7 @@ export const execCid = {
   startTurn: (turnId: string) => `t:${turnId}`,
   interrupt: (turnId: string) => `i:${turnId}`,
   close: (bid: string, he: number, gen: number) => `x:${bid}:${he}:${gen}`,
-  respond: (requestId: string) => `r:${requestId}`,
+  respond: (requestId: string, scope?: string) => (scope ? `r:${scope}:${requestId}` : `r:${requestId}`),
   /** One close request (its `opId`, or a fresh id): a copy of it gets the stored answer. */
   paneClose: (id: string) => `c:${id}`,
 } as const satisfies Record<ExecOp, (...a: never[]) => string>;

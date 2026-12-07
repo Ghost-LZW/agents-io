@@ -82,6 +82,8 @@ export class Hub {
   private subs = new Map<string, Set<Sub>>();
   /** `turn:<id>` / `req:<id>` → session key, from what was appended in this process. */
   private where = new Map<string, string>();
+  /** `requestId` → sessions that currently hold an open request with that id (for disambiguation). */
+  private openReqSessions = new Map<string, Set<string>>();
   /** The innermost `batch` in progress: what it appended (published when the outermost commits) and what waits on its outcome. */
   private frame: Frame | undefined;
   /** Subscribers made inside the outermost `batch` in progress: they start reading once it has ended (`subscribe`). */
@@ -277,11 +279,13 @@ export class Hub {
    * immediately after a daemon restart (RS-7).
    */
   rebuildIndex(): void {
+    this.openReqSessions.clear();
     for (const sessionKey of this.log.sessions()) {
       const snap = this.log.snapshot(sessionKey);
       if (snap.turn) this.setWhere(`turn:${snap.turn.turnId}`, sessionKey);
       for (const req of snap.pendingRequests) {
         this.setWhere(`req:${req.requestId}`, sessionKey);
+        this.addOpenReq(req.requestId, sessionKey);
       }
     }
   }
@@ -291,26 +295,62 @@ export class Hub {
    * turns started or adopted, and requests opened, through this hub, with a lazy
    * snapshot fallback on miss so durable open requests and turns remain locatable
    * across restarts even before an explicit `rebuildIndex()`.
+   *
+   * When more than one session simultaneously holds an open request with the same
+   * bare `requestId`, returns `undefined` instead of routing a click to the wrong session.
    */
   locate(ref: { turnId: string } | { requestId: string }): string | undefined {
-    const k = 'turnId' in ref ? `turn:${ref.turnId}` : `req:${ref.requestId}`;
-    const hit = this.where.get(k);
-    if (hit !== undefined) return hit;
-    // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
-    if (this.frame) return undefined;
-    for (const sessionKey of this.log.sessions()) {
-      const snap = this.log.snapshot(sessionKey);
-      if ('turnId' in ref) {
+    if ('turnId' in ref) {
+      const k = `turn:${ref.turnId}`;
+      const hit = this.where.get(k);
+      if (hit !== undefined) return hit;
+      // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
+      if (this.frame) return undefined;
+      for (const sessionKey of this.log.sessions()) {
+        const snap = this.log.snapshot(sessionKey);
         if (snap.turn?.turnId === ref.turnId) {
           this.setWhere(k, sessionKey);
           return sessionKey;
         }
-      } else if (snap.pendingRequests.some((r) => r.requestId === ref.requestId)) {
-        this.setWhere(k, sessionKey);
-        return sessionKey;
+      }
+      return undefined;
+    }
+    const open = this.openReqSessions.get(ref.requestId);
+    if (open && open.size > 1) return undefined;
+    if (open && open.size === 1) return open.values().next().value;
+    // Never expose uncommitted appends from a batch in progress via the snapshot fallback.
+    if (!this.frame) {
+      const matches: string[] = [];
+      for (const sessionKey of this.log.sessions()) {
+        const snap = this.log.snapshot(sessionKey);
+        if (snap.pendingRequests.some((r) => r.requestId === ref.requestId)) {
+          matches.push(sessionKey);
+        }
+      }
+      if (matches.length > 1) {
+        for (const s of matches) this.addOpenReq(ref.requestId, s);
+        return undefined;
+      }
+      if (matches.length === 1) {
+        this.addOpenReq(ref.requestId, matches[0]!);
+        this.setWhere(`req:${ref.requestId}`, matches[0]!);
+        return matches[0]!;
       }
     }
-    return undefined;
+    return this.where.get(`req:${ref.requestId}`);
+  }
+
+  private addOpenReq(requestId: string, sessionKey: string): void {
+    let set = this.openReqSessions.get(requestId);
+    if (!set) this.openReqSessions.set(requestId, (set = new Set()));
+    set.add(sessionKey);
+  }
+
+  private removeOpenReq(requestId: string, sessionKey: string): void {
+    const set = this.openReqSessions.get(requestId);
+    if (!set) return;
+    set.delete(sessionKey);
+    if (set.size === 0) this.openReqSessions.delete(requestId);
   }
 
   private setWhere(k: string, sessionKey: string): void {
@@ -324,9 +364,19 @@ export class Hub {
 
   private index(e: SessionEvent): void {
     const b = e.body;
-    const k = b.t === 'turn.started' || b.t === 'turn.adopted' ? `turn:${b.turnId}` : b.t === 'request.opened' ? `req:${b.requestId}` : undefined;
-    if (!k) return;
-    this.setWhere(k, e.sessionKey);
+    if (b.t === 'turn.started' || b.t === 'turn.adopted') {
+      this.setWhere(`turn:${b.turnId}`, e.sessionKey);
+    } else if (b.t === 'request.opened') {
+      this.setWhere(`req:${b.requestId}`, e.sessionKey);
+      this.addOpenReq(b.requestId, e.sessionKey);
+    } else if (b.t === 'request.resolved') {
+      this.removeOpenReq(b.requestId, e.sessionKey);
+    } else if (b.t === 'turn.completed') {
+      const stillOpen = new Set(this.log.snapshot(e.sessionKey).pendingRequests.map((r) => r.requestId));
+      for (const [reqId, set] of [...this.openReqSessions]) {
+        if (set.has(e.sessionKey) && !stillOpen.has(reqId)) this.removeOpenReq(reqId, e.sessionKey);
+      }
+    }
   }
 
   snapshot(sessionKey: string): SessionSnapshot {

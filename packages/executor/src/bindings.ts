@@ -2438,6 +2438,7 @@ export class HostRuntime {
       if (ev.body.t === 'request.opened') {
         const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => t.state === 'running' || t.state === 'accepted' || t.state === 'intent')?.turnId;
         live.openRequests.set(ev.body.requestId, activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev);
+        live.answeredRequests.delete(ev.body.requestId);
       } else if (ev.body.t === 'request.resolved') {
         live.openRequests.delete(ev.body.requestId);
         if (ev.body.decision !== null) {

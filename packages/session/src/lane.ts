@@ -347,13 +347,61 @@ interface PendingRequest {
   confirmed?: boolean;
   /** Original `request.opened` timestamp (epoch ms) on hydrated requests, for remaining-timeout arming on confirm. */
   openedAt?: number;
+  /** Harness item id carried by `request.opened`, used to verify identity on restart confirmation/replay. */
+  itemId?: string;
 }
 
-/** Durable resolution record kept in memory (rebuilt from the session log at construction, RQ-1 / RS-7). */
-interface ResolvedRecord {
+/** Content fingerprint of a `request.opened` body used to confirm a re-offer is the very same request (RQ-1, RS-7). */
+interface RequestFingerprint {
+  kind: BodyOf<'request.opened'>['kind'];
+  title: string;
+  inputPreview?: string;
+  questionsJson?: string;
+  allowedDecisionsJson: string;
+  allowAlways: boolean;
+  itemId?: string;
+}
+
+function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): RequestFingerprint {
+  return {
+    kind: b.kind,
+    title: b.title,
+    ...(b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
+    ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
+    allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
+    allowAlways: b.allowAlways === true,
+    ...(itemId !== undefined ? { itemId } : {}),
+  };
+}
+
+function sameRequestFingerprint(a: RequestFingerprint, b: RequestFingerprint): boolean {
+  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways) return false;
+  if (a.allowedDecisionsJson !== b.allowedDecisionsJson) return false;
+  if (a.questionsJson !== b.questionsJson) return false;
+  if (a.itemId !== undefined && b.itemId !== undefined && a.itemId !== b.itemId) return false;
+  // Codex `file_change` derives `inputPreview` from in-memory `fileItems` which may be absent after restart;
+  // when both carry `itemId` on a `file_change`, `itemId` + `kind` + `title` identify the request.
+  if (a.kind === 'file_change' && a.itemId !== undefined && b.itemId !== undefined) return true;
+  return a.inputPreview === b.inputPreview;
+}
+
+function turnReqKey(turnId: string | undefined, requestId: string): string {
+  return `${turnId ?? ''}\u0000${requestId}`;
+}
+
+/**
+ * Unconfirmed resolution kept in memory strictly for replaying the very same request of an
+ * unsettled turn after a crash between committing `request.resolved` and delivering `respond`
+ * to an adopting harness (RQ-1, RS-7). Never reused across turns or harness processes.
+ */
+interface ReplayableResolved {
+  turnId: string | undefined;
   decision: Decision | null;
   allowSessionAs?: 'allow_once';
   secret?: boolean;
+  fingerprint: RequestFingerprint;
+  /** Rebuilt from the pre-restart durable log (delivery to the harness was not confirmed before crash). */
+  fromLog: boolean;
   /** Binding generation in which we already forwarded this decision on a harness re-offer. */
   replayedGen?: number;
 }
@@ -400,10 +448,21 @@ export class Lane {
   /** The adapter of the open session (or the last one, or `o.harness` before any). */
   private adapter: HarnessAdapter;
   private generation = 0;
+  /** How many harness sessions this Lane instance has opened (`1` = the initial post-restart adoption open). */
+  private sessionOpens = 0;
   private lastRun: RunSpec | undefined;
   private state: SessionState = 'idle';
   private requests = new Map<string, PendingRequest>();
-  private resolved = new Map<string, ResolvedRecord>();
+  /** Request ids resolved in this session (rebuilt from log); used only to distinguish `already_resolved` from `unknown_request` when no pending request matches. */
+  private resolvedIds = new Set<string>();
+  /** `(turnId, requestId)` keys already resolved; used only to drop duplicate harness-side `request.resolved` for the same turn (RQ-1). */
+  private resolvedByTurn = new Set<string>();
+  /**
+   * Resolutions whose delivery to an adopting harness is unconfirmed (pre-restart unsettled turn
+   * or failed in-process `respond`), keyed by `(turnId, requestId)` and cleared on turn completion,
+   * dangling settlement, or harness process close/replacement (RQ-1, RS-7).
+   */
+  private replayableResolved = new Map<string, ReplayableResolved>();
   private known = new Set<string>();
   private observedInputs = new Map<string, InputRecord>();
   private chain: Promise<unknown> = Promise.resolve();
@@ -918,7 +977,7 @@ export class Lane {
     const observed = this.observeDeclaration();
     const hydrated: string[] = [];
     for (const req of snap.pendingRequests) {
-      if (this.requests.has(req.requestId) || this.resolved.has(req.requestId)) continue;
+      if (this.requests.has(req.requestId)) continue;
       const resolver = req.resolver;
       if (!resolver) continue;
       const meta = snap.pendingMeta?.[req.requestId];
@@ -930,6 +989,7 @@ export class Lane {
         audience: audienceFor(resolver, 'approval'),
         confirmed: false,
         ...(meta?.openedAt !== undefined ? { openedAt: meta.openedAt } : {}),
+        ...(meta?.itemId !== undefined ? { itemId: meta.itemId } : {}),
         ...(screen ? { screen: true } : {}),
       };
       this.requests.set(req.requestId, p);
@@ -1133,7 +1193,8 @@ export class Lane {
         const ownedByActiveTurn = this.turn !== undefined && p.turnId === this.turn.turnId && this.session !== undefined;
         if (ownedByActiveTurn) continue;
         this.dropPending(id, p);
-        this.resolved.set(id, { decision: null });
+        this.resolvedIds.add(id);
+        this.resolvedByTurn.add(turnReqKey(p.turnId, id));
         this.emit({
           ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
           audience: p.audience,
@@ -1141,6 +1202,7 @@ export class Lane {
         });
       }
     }
+    this.replayableResolved.clear();
     for (const p of this.requests.values()) {
       if (p.timer) clearTimeout(p.timer);
       p.abort?.abort();
@@ -1750,25 +1812,57 @@ export class Lane {
    * its record) that no turn's inputs took is pending again, and what turns were handed
    * (context, watched inputs) restores the provenance carried into later turns.
    */
+  private clearReplayableForTurn(turnId: string | undefined): void {
+    for (const [k, rec] of [...this.replayableResolved]) {
+      if (rec.turnId === turnId) this.replayableResolved.delete(k);
+    }
+  }
+
   private rebuildContext(events: SessionEvent[]): void {
     const records = new Map<string, InputRecord>();
-    const reqAllowSessionAs = new Map<string, 'allow_once'>();
-    const reqSecret = new Map<string, boolean>();
+    const openedMeta = new Map<string, { allowSessionAs?: 'allow_once'; secret?: boolean; fingerprint: RequestFingerprint }>();
+    let activeTurnId: string | undefined;
     for (const e of events) {
       const b = e.body;
       // Admitted by an earlier host: the same input id again is a duplicate (IN-5 across restarts).
       if (b.t === 'input.admitted' && b.disposition !== 'observe_only') this.known.add(b.inputId);
-      if (b.t === 'request.opened') {
-        if (b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once') reqAllowSessionAs.set(b.requestId, 'allow_once');
-        if (b.questions?.some((q) => q.secret)) reqSecret.set(b.requestId, true);
-      } else if (b.t === 'request.resolved' && !this.resolved.has(b.requestId)) {
-        const allowSessionAs = reqAllowSessionAs.get(b.requestId);
-        const secret = reqSecret.get(b.requestId);
-        this.resolved.set(b.requestId, {
-          decision: b.decision,
+      if (b.t === 'turn.started' || b.t === 'turn.adopted') {
+        activeTurnId = b.turnId;
+        this.clearReplayableForTurn(undefined);
+      } else if (b.t === 'turn.completed') {
+        if (activeTurnId === b.turnId) activeTurnId = undefined;
+        this.clearReplayableForTurn(b.turnId);
+        for (const k of [...openedMeta.keys()]) {
+          if (k.startsWith(`${b.turnId}\u0000`)) openedMeta.delete(k);
+        }
+      } else if (b.t === 'request.opened') {
+        const reqTurnId = e.turnId ?? activeTurnId;
+        const k = turnReqKey(reqTurnId, b.requestId);
+        const allowSessionAs = b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
+        const secret = b.questions?.some((q) => q.secret) ? true : undefined;
+        openedMeta.set(k, {
           ...(allowSessionAs ? { allowSessionAs } : {}),
-          ...(secret ? { secret: true } : {}),
+          ...(secret ? { secret } : {}),
+          fingerprint: fingerprintOf(b, e.itemId),
         });
+        this.replayableResolved.delete(k);
+      } else if (b.t === 'request.resolved') {
+        this.resolvedIds.add(b.requestId);
+        const reqTurnId = e.turnId ?? activeTurnId;
+        const k = turnReqKey(reqTurnId, b.requestId);
+        this.resolvedByTurn.add(k);
+        const meta = openedMeta.get(k);
+        if (meta) {
+          openedMeta.delete(k);
+          this.replayableResolved.set(k, {
+            turnId: reqTurnId,
+            decision: b.decision,
+            ...(meta.allowSessionAs ? { allowSessionAs: meta.allowSessionAs } : {}),
+            ...(meta.secret ? { secret: true } : {}),
+            fingerprint: meta.fingerprint,
+            fromLog: true,
+          });
+        }
       }
       if (b.t === 'input.admitted' && b.input) {
         records.set(b.inputId, b.input);
@@ -1830,6 +1924,7 @@ export class Lane {
       this.unsubItemDiff?.();
       this.unsubItemDiff = undefined;
       this.session = undefined;
+      this.replayableResolved.clear();
       const same = adapter.id === this.adapter.id;
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: same ? `reopening harness ${adapter.id} on the same session: its model or effort changed` : `switching harness ${this.adapter.id} → ${adapter.id}` } });
       await old.close(same ? `reopening harness ${adapter.id}` : `switching to harness ${adapter.id}`).catch(() => undefined);
@@ -1846,6 +1941,8 @@ export class Lane {
     this.adapter = adapter;
     const resume = this.o.resumeFor ? this.o.resumeFor(adapter.id) : this.o.resume;
     const gen = ++this.generation;
+    const openNum = ++this.sessionOpens;
+    if (adapter.adopts !== true || openNum > 1) this.replayableResolved.clear();
     const mcp = typeof this.o.mcp === 'function' ? this.o.mcp({ sessionKey: this.sessionKey, generation: gen, harnessId: adapter.id }) : this.o.mcp;
     const s = await adapter.open({
       sessionKey: this.sessionKey,
@@ -1897,6 +1994,7 @@ export class Lane {
     const d = this.dangling;
     if (!d) return;
     this.dangling = undefined;
+    this.replayableResolved.clear();
     clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
     this.withdrawPending(
@@ -1943,9 +2041,11 @@ export class Lane {
       const meta = snap.pendingMeta?.[id];
       if (!predicate(id, p, meta)) continue;
       this.dropPending(id, p);
-      this.resolved.set(id, { decision: null });
-      out.push(id);
       const turnId = p.turnId ?? meta?.turnId ?? fallbackTurnId;
+      this.resolvedIds.add(id);
+      this.resolvedByTurn.add(turnReqKey(turnId, id));
+      this.replayableResolved.delete(turnReqKey(turnId, id));
+      out.push(id);
       this.emit({
         ...(turnId !== undefined ? { turnId } : {}),
         audience: p.audience,
@@ -1953,13 +2053,15 @@ export class Lane {
       });
     }
     for (const req of snap.pendingRequests) {
-      if (seen.has(req.requestId) || this.resolved.has(req.requestId)) continue;
+      if (seen.has(req.requestId)) continue;
       const meta = snap.pendingMeta?.[req.requestId];
       if (!predicate(req.requestId, undefined, meta)) continue;
-      this.resolved.set(req.requestId, { decision: null });
+      const turnId = meta?.turnId ?? fallbackTurnId;
+      this.resolvedIds.add(req.requestId);
+      this.resolvedByTurn.add(turnReqKey(turnId, req.requestId));
+      this.replayableResolved.delete(turnReqKey(turnId, req.requestId));
       seen.add(req.requestId);
       out.push(req.requestId);
-      const turnId = meta?.turnId ?? fallbackTurnId;
       const audience = req.resolver ? audienceFor(req.resolver, 'approval') : 'approval';
       this.emit({
         ...(turnId !== undefined ? { turnId } : {}),
@@ -2025,6 +2127,7 @@ export class Lane {
       const ctx = isNativeCommand(inputs[0]!) ? { records: [], taken: [] } : this.takeContext(t.turnId, t.replyRoute);
       t.context = ctx.records;
       this.turn = t;
+      this.clearReplayableForTurn(undefined);
       this.track(t.turnId, inputs, ctx.records);
       try {
         const run = await this.policy.plan({ sessionKey: this.sessionKey, inputs, ...(this.lastRun ? { previous: this.lastRun } : {}) });
@@ -2349,6 +2452,7 @@ export class Lane {
     this.unsubItemDiff?.();
     this.unsubItemDiff = undefined;
     this.session = undefined;
+    this.replayableResolved.clear();
     clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
     const t = this.turn;
@@ -2360,7 +2464,8 @@ export class Lane {
       const reason = this.closed ? this.withdrawReason : 'harness_closed';
       for (const [id, p] of [...this.requests]) {
         this.dropPending(id, p);
-        this.resolved.set(id, { decision: null });
+        this.resolvedIds.add(id);
+        this.resolvedByTurn.add(turnReqKey(p.turnId, id));
         this.emit({
           ...(p.turnId !== undefined ? { turnId: p.turnId } : {}),
           audience: p.audience,
@@ -2404,6 +2509,7 @@ export class Lane {
         this.o.onLiveEnded?.(b.liveId, b.reason);
         return;
       case 'turn.started': {
+        this.clearReplayableForTurn(undefined);
         if (!t && b.initiator === 'harness') return this.onDelegatedStart(e, b, gen);
         const ours = t && t.turnId === b.turnId;
         if (ours && t.logged) return;
@@ -2460,14 +2566,18 @@ export class Lane {
       case 'request.opened':
         return this.openRequest(e, b, gen);
       case 'request.resolved': {
-        if (this.resolved.has(b.requestId)) return; // we already answered it (first wins)
         const p = this.requests.get(b.requestId);
+        if (p && e.turnId !== undefined && p.turnId !== undefined && e.turnId !== p.turnId) return; // stale turn cannot close a newer turn's reused requestId
+        const reqTurnId = e.turnId ?? p?.turnId ?? this.turn?.turnId;
+        const k = turnReqKey(reqTurnId, b.requestId);
+        if (!p && this.resolvedByTurn.has(k)) return; // we already answered it in this turn (first wins)
         if (p) this.dropPending(b.requestId, p);
         // Secret question answers must never enter the durable log or external streams, even if resolved harness-side.
         const secret = p?.body.questions?.some((q) => q.secret) ? true : undefined;
         const decision = secret && b.decision?.kind === 'answer' ? null : b.decision;
-        const allowSessionAs = p?.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
-        this.resolved.set(b.requestId, { decision, ...(allowSessionAs ? { allowSessionAs } : {}), ...(secret ? { secret } : {}) });
+        this.resolvedIds.add(b.requestId);
+        this.resolvedByTurn.add(k);
+        this.replayableResolved.delete(k);
         let by = b.by;
         if (typeof b.by === 'object') {
           const cleanWhere = sanitizeWhere(b.by.where) ?? (b.by.kind === 'harness' && Boolean(this.observeDecl) ? 'terminal' : undefined);
@@ -2489,6 +2599,7 @@ export class Lane {
         return;
       }
       case 'turn.completed':
+        this.clearReplayableForTurn(b.turnId);
         if (this.dangling?.turnId === b.turnId) this.dangling = undefined;
         if (t && t.turnId === b.turnId && t.checked) this.checkedPending = t.turnId;
         if (t && t.turnId === b.turnId) {
@@ -2666,11 +2777,13 @@ export class Lane {
 
   /** The synchronous part of ending a turn: every row it writes, then the queue is ready for `pump`. */
   private endTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): void {
+    this.clearReplayableForTurn(t.turnId);
     const cancelReason = this.closed ? this.withdrawReason : b.error?.code === 'harness_closed' ? 'harness_closed' : undefined;
     for (const [id, p] of [...this.requests]) {
       if (p.turnId !== t.turnId) continue;
       this.dropPending(id, p);
-      this.resolved.set(id, { decision: null });
+      this.resolvedIds.add(id);
+      this.resolvedByTurn.add(turnReqKey(t.turnId, id));
       this.emit({
         turnId: t.turnId,
         audience: p.audience,
@@ -2739,11 +2852,24 @@ export class Lane {
 
   private async openRequest(e: HarnessEvent, b: BodyOf<'request.opened'>, gen: number): Promise<void> {
     const observed = this.observeDeclaration();
-    // Already resolved (including from an earlier host's durable log after a crash between
-    // logging `request.resolved` and writing `respond` to the harness socket): never re-open to
-    // humans; forward the logged decision once so the harness never deadlocks (RQ-1, RS-7).
-    const already = this.resolved.get(b.requestId);
-    if (already) {
+    const reqTurnId = e.turnId ?? this.turn?.turnId;
+    const fp = fingerprintOf(b, e.itemId);
+    const key = turnReqKey(reqTurnId, b.requestId);
+    // Replay a logged decision ONLY for the very same request of the same adopting turn/process
+    // after a crash between committing `request.resolved` and delivering `respond` (RQ-1, RS-7).
+    // Never replay for another turn, another harness process, or a different request reusing the id.
+    const already = this.replayableResolved.get(key);
+    const canReplay =
+      already !== undefined &&
+      this.adapter.adopts === true &&
+      sameRequestFingerprint(already.fingerprint, fp) &&
+      (already.fromLog
+        ? this.sessionOpens === 1 &&
+          (reqTurnId === undefined
+            ? !this.turn
+            : (this.turn?.turnId === reqTurnId && this.turn.adopted !== undefined) || this.dangling?.turnId === reqTurnId)
+        : this.turn?.turnId === reqTurnId);
+    if (canReplay) {
       if (already.replayedGen === gen) return;
       already.replayedGen = gen;
       if (observed && (observed.answers === 'none' || observed.answers === 'screen')) return;
@@ -2763,49 +2889,73 @@ export class Lane {
       }
       return;
     }
+    if (already) this.replayableResolved.delete(key);
     // Harnesses replay pending requests after a reconnect or restart adoption: confirm hydrated
     // entries without duplicating `request.opened` and arm remaining timeout from `openedAt`.
     const existing = this.requests.get(b.requestId);
     if (existing) {
       if (existing.confirmed === false) {
-        existing.confirmed = true;
-        if (
-          ![...this.requests.values()].some((r) => r.confirmed === false) &&
-          !this.o.hub.snapshot(this.sessionKey).pendingRequests.some((r) => !this.requests.has(r.requestId))
-        ) {
-          clearTimeout(this.confirmTimer);
-          this.confirmTimer = undefined;
-        }
-        if (existing.resolver.kind === 'auto') {
-          await this.settle(b.requestId, existing.resolver.decision, { kind: 'auto' });
+        const sameHydrated = existing.turnId === reqTurnId && sameRequestFingerprint(fingerprintOf(existing.body, existing.itemId), fp);
+        if (!sameHydrated) {
+          // A different request reused the id while an unconfirmed hydrated entry was still waiting:
+          // withdraw the stale entry and open the new request normally.
+          this.dropPending(b.requestId, existing);
+          this.resolvedIds.add(b.requestId);
+          this.resolvedByTurn.add(turnReqKey(existing.turnId, b.requestId));
+          this.emit({
+            ...(existing.turnId !== undefined ? { turnId: existing.turnId } : {}),
+            audience: existing.audience,
+            body: { t: 'request.resolved', requestId: b.requestId, decision: null, by: 'runtime_cancelled', reason: HOST_RESTARTED },
+          });
+        } else {
+          existing.confirmed = true;
+          if (e.itemId !== undefined) existing.itemId = e.itemId;
+          if (
+            ![...this.requests.values()].some((r) => r.confirmed === false) &&
+            !this.o.hub.snapshot(this.sessionKey).pendingRequests.some((r) => !this.requests.has(r.requestId))
+          ) {
+            clearTimeout(this.confirmTimer);
+            this.confirmTimer = undefined;
+          }
+          if (existing.resolver.kind === 'auto') {
+            await this.settle(b.requestId, existing.resolver.decision, { kind: 'auto' });
+            return;
+          }
+          if (existing.resolver.kind === 'model') {
+            const ctx = this.context(existing.turnId ?? e.turnId);
+            const owner = this.turn?.owner ?? null;
+            if (!this.o.modelReviewer) {
+              const next = existing.resolver.escalate ?? (await this.escalate(existing.body, ctx));
+              existing.resolver = next;
+              existing.audience = audienceFor(next, 'approval');
+              this.emit({
+                turnId: existing.turnId,
+                ...(existing.itemId !== undefined ? { itemId: existing.itemId } : {}),
+                generation: gen,
+                audience: existing.audience,
+                body: { ...existing.body, resolver: next },
+              });
+              if (next.kind === 'auto') {
+                await this.settle(b.requestId, next.decision, { kind: 'auto' });
+                return;
+              }
+              this.arm(b.requestId, existing);
+            } else {
+              this.startReview(b.requestId, existing, existing.resolver, ctx, owner, gen, e.native);
+            }
+          } else if (
+            (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
+            !existing.screen &&
+            !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed)
+          ) {
+            this.arm(b.requestId, existing);
+          }
+          this.refreshState();
           return;
         }
-        if (existing.resolver.kind === 'model') {
-          const ctx = this.context(existing.turnId ?? e.turnId);
-          const owner = this.turn?.owner ?? null;
-          if (!this.o.modelReviewer) {
-            const next = existing.resolver.escalate ?? (await this.escalate(existing.body, ctx));
-            existing.resolver = next;
-            existing.audience = audienceFor(next, 'approval');
-            this.emit({ turnId: existing.turnId, generation: gen, audience: existing.audience, body: { ...existing.body, resolver: next } });
-            if (next.kind === 'auto') {
-              await this.settle(b.requestId, next.decision, { kind: 'auto' });
-              return;
-            }
-            this.arm(b.requestId, existing);
-          } else {
-            this.startReview(b.requestId, existing, existing.resolver, ctx, owner, gen, e.native);
-          }
-        } else if (
-          (existing.resolver.kind === 'human' || existing.resolver.kind === 'host') &&
-          !existing.screen &&
-          !(existing.resolver.kind === 'human' && existing.resolver.principals.length === 0 && observed)
-        ) {
-          this.arm(b.requestId, existing);
-        }
-        this.refreshState();
+      } else {
+        return;
       }
-      return;
     }
     // An observed terminal agent that takes no answers from here (docs/design/observe-only §6, herdr's
     // `blocked`): its request is answered in its terminal only. Not the policy's: it waits, shown as
@@ -2816,7 +2966,7 @@ export class Lane {
     if (observed && observed.answers === 'screen' && b.allowedDecisions.length > 0) return this.openScreenCard(e, b, gen);
     if (observed && (observed.answers === 'none' || observed.answers === 'screen')) {
       const resolver: Resolver = { kind: 'human', principals: [], routes: [], note: (observed.note ?? 'answer in its terminal').slice(0, 500) };
-      const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), confirmed: true };
+      const p: PendingRequest = { body: b, resolver, turnId: reqTurnId, audience: audienceFor(resolver, e.audience), confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
       this.requests.set(b.requestId, p);
       this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
       this.refreshState();
@@ -2849,7 +2999,7 @@ export class Lane {
       }
     }
     // A request without a turn id opened during a turn belongs to it; one opened while idle to no turn.
-    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), confirmed: true };
+    const p: PendingRequest = { body: b, resolver, turnId: reqTurnId, audience: audienceFor(resolver, e.audience), confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
     this.requests.set(b.requestId, p);
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
 
@@ -2888,7 +3038,7 @@ export class Lane {
       const route = ctx.replyRoute;
       resolver = { kind: 'human', principals: owner ? [owner] : [], routes: route ? [routeKey(route)] : [], note: (this.observeDeclaration()?.note ?? 'or answer it in its terminal').slice(0, 500) };
     }
-    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true, confirmed: true };
+    const p: PendingRequest = { body: b, resolver, turnId: e.turnId ?? this.turn?.turnId, audience: audienceFor(resolver, e.audience), screen: true, confirmed: true, ...(e.itemId !== undefined ? { itemId: e.itemId } : {}) };
     this.requests.set(b.requestId, p);
     this.emitHarness(e, gen, { body: { ...b, resolver }, audience: p.audience });
     this.refreshState();
@@ -2927,10 +3077,24 @@ export class Lane {
             // the resolve answer named for this case, else the policy's.
             const given = out.resolver && out.resolver.kind !== 'model' ? out.resolver : undefined;
             const next = given ?? r.escalate ?? (await this.escalate(p.body, ctx));
-            const q: PendingRequest = { body: p.body, resolver: next, turnId: p.turnId, audience: audienceFor(next, 'approval') };
+            const q: PendingRequest = {
+              body: p.body,
+              resolver: next,
+              turnId: p.turnId,
+              audience: audienceFor(next, 'approval'),
+              confirmed: true,
+              ...(p.openedAt !== undefined ? { openedAt: p.openedAt } : {}),
+              ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+            };
             this.requests.set(id, q);
             // Re-open with the escalated resolver; subscribers upsert by requestId.
-            this.emit({ turnId: p.turnId, generation: gen, audience: q.audience, body: { ...p.body, resolver: next } });
+            this.emit({
+              turnId: p.turnId,
+              ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+              generation: gen,
+              audience: q.audience,
+              body: { ...p.body, resolver: next },
+            });
             if (next.kind === 'auto') await this.settle(id, next.decision, { kind: 'auto' });
             else {
               this.arm(id, q);
@@ -2999,10 +3163,23 @@ export class Lane {
       this.emit({ turnId: p.turnId, audience: p.audience, body });
     }
     this.dropPending(id, p);
-    this.resolved.set(id, { decision: recorded, ...(allowSessionAs ? { allowSessionAs } : {}), ...(secret ? { secret } : {}) });
+    const k = turnReqKey(p.turnId, id);
+    this.resolvedIds.add(id);
+    this.resolvedByTurn.add(k);
+    this.replayableResolved.delete(k);
     try {
       if (pressed) await s?.respond(id, toHarness);
     } catch (err) {
+      if (this.adapter.adopts === true && !this.closed && s === this.session) {
+        this.replayableResolved.set(k, {
+          turnId: p.turnId,
+          decision: recorded,
+          ...(allowSessionAs ? { allowSessionAs } : {}),
+          ...(secret ? { secret } : {}),
+          fingerprint: fingerprintOf(p.body, p.itemId),
+          fromLog: false,
+        });
+      }
       this.emit({ turnId: p.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: `respond failed: ${errMsg(err)}` } });
     }
     this.refreshState();
@@ -3011,7 +3188,7 @@ export class Lane {
 
   private async resolveCommand(requestId: string, decision: Decision, origin: Origin, onBehalfOf?: string): Promise<CommandResult> {
     const p = this.requests.get(requestId);
-    if (!p) return { ok: false, reason: this.resolved.has(requestId) ? 'already_resolved' : 'unknown_request' };
+    if (!p) return { ok: false, reason: this.resolvedIds.has(requestId) ? 'already_resolved' : 'unknown_request' };
     // Local adopting harness hydrated request not yet confirmed by harness re-offer: refuse
     // retryably instead of settling a potentially dead request or losing a secret answer (RS-7, RQ-1).
     if (p.confirmed === false && !this.isDurableBinding()) {

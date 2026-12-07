@@ -1344,4 +1344,65 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
     expect(goneRows.every((r) => r.status === 'closed' && r.closed_where === 'runtime_cancelled')).toBe(true);
     await fd2.stop();
   });
+
+  it('delivers and tracks a reused requestId in turn 2 without deduping against turn 1 or closing it with turn 1 cached outcome #FD-5 #RQ-1', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const outbox = new Outbox(new MemoryOutboxStore(), hub);
+    const cardCh = new FakeChannel('card-bot', CARD_EDIT_CAPS);
+    let pendingTurn: string | undefined = 't1';
+
+    const fd = new FeedDeliverer({
+      db,
+      rules: [{ id: 'c1', enabled: true, when: ['request'], to: { channel: 'card-bot', account: 'default', conversationId: 'chat-c' } }],
+      owners: () => ['owner:alice'],
+      ownerRoute: () => null,
+      hub,
+      hasPendingRequest: (sk, rid) => sk === 's:reuse' && rid === '1' && pendingTurn !== undefined,
+      resolveRequest: async () => ({ ok: true }),
+      isOwnerObservedSession: () => false,
+      agentOf: () => 'dev',
+      channelFor: (r) => (r.channel === 'card-bot' ? { adapter: cardCh, account: 'default' } : undefined),
+      configuredAccounts: () => ['default'],
+      outbox,
+      waits: { dispatcher: { registry: { db, get: () => undefined } }, routeOf: () => undefined } as never,
+      turnNoticeAfterMs: () => 0,
+      log: () => {},
+    });
+
+    fd.start();
+    const mkReq = (title: string): BodyOf<'request.opened'> => ({
+      t: 'request.opened',
+      requestId: '1',
+      kind: 'tool_approval',
+      title,
+      risk: {},
+      allowedDecisions: ['allow_once', 'deny'],
+      allowAlways: false,
+      defaultDeny: true,
+      resolver: { kind: 'human', principals: ['owner:alice'], routes: [] },
+    });
+
+    // Turn 1 opens and resolves requestId "1".
+    hub.append('s:reuse', { ts: 1, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: mkReq('Turn 1 ls') });
+    fd.onRequestOpened('s:reuse', mkReq('Turn 1 ls'), { openedAt: 1, turnId: 't1' });
+    await until(() => cardCh.sent.length === 1);
+    pendingTurn = undefined;
+    hub.append('s:reuse', { ts: 2, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: '1', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'owner:alice' } } });
+    fd.onRequestResolved('s:reuse', '1', { kind: 'allow_once' }, { kind: 'human', id: 'owner:alice' }, undefined, 't1');
+    await until(() => cardCh.sent[0]!.edits.length === 1);
+
+    // Turn 2 opens a different request with the SAME requestId "1": must deliver a second card and keep it open!
+    pendingTurn = 't2';
+    hub.append('s:reuse', { ts: 3, turnId: 't2', level: 'primary', audience: 'approval', durability: 'durable', body: mkReq('Turn 2 deploy') });
+    fd.onRequestOpened('s:reuse', mkReq('Turn 2 deploy'), { openedAt: 3, turnId: 't2' });
+    await until(() => cardCh.sent.length === 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(cardCh.sent[1]!.edits).toHaveLength(0);
+    const rows = db.prepare("SELECT status FROM feed_deliveries WHERE session_key = 's:reuse' AND request_id = '1' ORDER BY sent_at ASC").all() as { status: string }[];
+    expect(rows).toEqual([{ status: 'closed' }, { status: 'sent' }]);
+    await fd.stop();
+  });
 });

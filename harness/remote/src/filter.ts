@@ -1,4 +1,4 @@
-import { checkCompactedBody, checkLaunchRecord, execSrc, type Decision, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import { checkCompactedBody, checkLaunchRecord, execSrc, type BodyOf, type Decision, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -12,6 +12,42 @@ import { checkCompactedBody, checkLaunchRecord, execSrc, type Decision, type Exe
  * decision resent through `respond` (RQ-1, HX-11); a duplicate `request.resolved` is dropped.
  */
 
+/** Content fingerprint of a `request.opened` body used to confirm a re-offer is the very same request (RQ-1, RS-7). */
+export interface RequestFingerprint {
+  kind: BodyOf<'request.opened'>['kind'];
+  title: string;
+  inputPreview?: string;
+  questionsJson?: string;
+  allowedDecisionsJson: string;
+  allowAlways: boolean;
+  itemId?: string;
+}
+
+function fingerprintOf(b: BodyOf<'request.opened'>, itemId?: string): RequestFingerprint {
+  return {
+    kind: b.kind,
+    title: b.title,
+    ...(b.inputPreview !== undefined ? { inputPreview: b.inputPreview } : {}),
+    ...(b.questions !== undefined ? { questionsJson: JSON.stringify(b.questions) } : {}),
+    allowedDecisionsJson: JSON.stringify(b.allowedDecisions),
+    allowAlways: b.allowAlways === true,
+    ...(itemId !== undefined ? { itemId } : {}),
+  };
+}
+
+function sameRequestFingerprint(a: RequestFingerprint, b: RequestFingerprint): boolean {
+  if (a.kind !== b.kind || a.title !== b.title || a.allowAlways !== b.allowAlways) return false;
+  if (a.allowedDecisionsJson !== b.allowedDecisionsJson) return false;
+  if (a.questionsJson !== b.questionsJson) return false;
+  if (a.itemId !== undefined && b.itemId !== undefined && a.itemId !== b.itemId) return false;
+  if (a.kind === 'file_change' && a.itemId !== undefined && b.itemId !== undefined) return true;
+  return a.inputPreview === b.inputPreview;
+}
+
+export function turnReqKey(turnId: string | undefined, requestId: string): string {
+  return `${turnId ?? ''}\u0000${requestId}`;
+}
+
 /** What the session's log says about turns and requests, read incrementally (`LogTurns.refresh`). */
 export interface TurnView {
   /** The log holds this turn's `turn.started` or `turn.adopted`. */
@@ -20,10 +56,12 @@ export interface TurnView {
   settled(turnId: string): string | undefined;
   /** A host turn of the log carries this `nativeTurnId` (an observed delivery's turn, observe-only §4.6). */
   nativeTurn?(nativeTurnId: string): boolean;
-  /** The first logged resolution of `requestId`, if `request.resolved` already exists in the log (RQ-1). */
-  resolvedRequest?(requestId: string): { decision: Decision | null } | undefined;
+  /** The currently active unsettled turn in the log, if any (used to align omitted `turnId` on request events). */
+  activeTurn?(): string | undefined;
+  /** The logged resolution of `(turnId, requestId)`, if `request.resolved` already exists for that turn in the log (RQ-1). */
+  resolvedRequest?(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: RequestFingerprint } | undefined;
   /** Requests opened in the log with no `request.resolved` yet (and whose turn is not settled). */
-  openRequests?(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }>;
+  openRequests?(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }>;
 }
 
 export interface FilterContext {
@@ -35,6 +73,13 @@ export interface FilterContext {
   dispatched(turnId: string): boolean;
   /** Turns already fenced with their one notice. */
   fenced: Set<string>;
+  /**
+   * Expected compute-binding `esid` for `(turnId, requestId)` when checking whether a re-offered
+   * `request.opened` comes from the same harness process (RQ-1, RS-7). When defined and different
+   * from `ev.esid`, `resendRespond` is suppressed so a restarted harness process is never answered
+   * from an earlier process's log.
+   */
+  resolvedEsid?(turnId: string | undefined, requestId: string): string | undefined;
   /**
    * The binding adopts a terminal agent (an observe instance, observe-only §2.3): a turn the host did
    * not dispatch must be `o:<native turn id>`, started `foreign` or `harness`.
@@ -195,9 +240,6 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       delete b.resolver;
       break;
     case 'request.resolved': {
-      if (typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId) !== undefined) {
-        return { effects };
-      }
       if (b.reason !== undefined) {
         if (typeof b.reason === 'string' && b.reason.trim().length > 0) b.reason = b.reason.trim().slice(0, 64);
         else delete b.reason;
@@ -296,8 +338,14 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       break;
     }
   }
-  const turnId = typeof b.turnId === 'string' ? b.turnId : e.turnId;
-  if (turnId === undefined) return { event: e, effects };
+  const rawTurnId = typeof b.turnId === 'string' ? b.turnId : e.turnId;
+  const turnId = rawTurnId ?? (b.t === 'request.opened' || b.t === 'request.resolved' ? ctx.turns.activeTurn?.() : undefined);
+  if (turnId === undefined) {
+    if (b.t === 'request.resolved' && typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId, undefined) !== undefined) {
+      return { effects };
+    }
+    return { event: e, effects };
+  }
 
   const settled = ctx.turns.settled(turnId);
   if (b.t === 'turn.started') {
@@ -326,12 +374,24 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     return { event: e, effects };
   }
   if (!ctx.turns.opened(turnId)) return fence(e, b, turnId, ctx.observe && !ctx.dispatched(turnId) ? 'not_observed' : 'backup', ctx, effects);
-  // Check already-resolved `request.opened` only after the turn fence so a late request on a settled turn always gets `deny`.
+  // Drop duplicate `request.resolved` only for the same `(turnId, requestId)` (RQ-1).
+  if (b.t === 'request.resolved' && typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId, turnId) !== undefined) {
+    return { effects };
+  }
+  // Check already-resolved `request.opened` only after the turn fence so a late request on a settled turn always gets `deny`,
+  // and only replay when `(turnId, requestId)`, the request fingerprint, and the harness process (`esid`) all match (RQ-1, RS-7).
   if (b.t === 'request.opened' && typeof b.requestId === 'string') {
-    const resolved = ctx.turns.resolvedRequest?.(b.requestId);
+    const resolved = ctx.turns.resolvedRequest?.(b.requestId, turnId);
     if (resolved !== undefined) {
-      effects.resendRespond = { requestId: b.requestId, decision: resolved.decision };
-      return { effects };
+      const expectedEsid = ctx.resolvedEsid?.(turnId, b.requestId);
+      const sameProcess = expectedEsid === undefined || expectedEsid === ev.esid;
+      const sameReq =
+        resolved.fingerprint === undefined ||
+        sameRequestFingerprint(resolved.fingerprint, fingerprintOf(b as unknown as BodyOf<'request.opened'>, e.itemId));
+      if (sameProcess && sameReq) {
+        effects.resendRespond = { requestId: b.requestId, decision: resolved.decision };
+        return { effects };
+      }
     }
   }
   if (b.t === 'turn.completed') effects.turnDone = turnId;
@@ -368,10 +428,9 @@ export class LogTurns implements TurnView {
   private readonly open = new Set<string>();
   private readonly done = new Map<string, string>();
   private readonly natives = new Set<string>();
-  private readonly resolvedReqs = new Map<string, { decision: Decision | null }>();
-  private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }>();
-  private readonly allowSessionAsOnce = new Set<string>();
-  private activeTurn: string | undefined;
+  private readonly resolvedReqs = new Map<string, { decision: Decision | null; fingerprint?: RequestFingerprint }>();
+  private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience']; allowSessionAs?: 'allow_once'; fingerprint: RequestFingerprint; seq: number }>();
+  private currentTurn: string | undefined;
 
   constructor(
     private readonly read: (sessionKey: string, fromSeq: number) => SessionEvent[],
@@ -385,34 +444,40 @@ export class LogTurns implements TurnView {
       const b = e.body;
       if (b.t === 'turn.started' || b.t === 'turn.adopted') {
         this.open.add(b.turnId);
-        this.activeTurn = b.turnId;
+        this.currentTurn = b.turnId;
         if (b.nativeTurnId !== undefined && !b.turnId.startsWith('o:')) this.natives.add(b.nativeTurnId);
       } else if (b.t === 'turn.completed') {
         this.done.set(b.turnId, b.status);
-        if (this.activeTurn === b.turnId) this.activeTurn = undefined;
-        for (const [id, r] of [...this.openReqs]) if (r.turnId === b.turnId) this.openReqs.delete(id);
+        if (this.currentTurn === b.turnId) this.currentTurn = undefined;
+        for (const [k, r] of [...this.openReqs]) if (r.turnId === b.turnId) this.openReqs.delete(k);
       } else if (b.t === 'request.opened') {
-        if (b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once') {
-          this.allowSessionAsOnce.add(b.requestId);
-        }
-        if (!this.resolvedReqs.has(b.requestId)) {
-          const turnId = e.turnId ?? this.activeTurn;
-          this.openReqs.set(b.requestId, {
-            requestId: b.requestId,
-            ...(turnId !== undefined ? { turnId } : {}),
-            ...(e.audience !== undefined ? { audience: e.audience } : {}),
-          });
-        }
+        const turnId = e.turnId ?? this.currentTurn;
+        const k = turnReqKey(turnId, b.requestId);
+        const allowSessionAs = b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once' ? ('allow_once' as const) : undefined;
+        this.resolvedReqs.delete(k);
+        this.openReqs.set(k, {
+          requestId: b.requestId,
+          ...(turnId !== undefined ? { turnId } : {}),
+          ...(e.audience !== undefined ? { audience: e.audience } : {}),
+          ...(allowSessionAs ? { allowSessionAs } : {}),
+          fingerprint: fingerprintOf(b, e.itemId),
+          seq: e.seq,
+        });
       } else if (b.t === 'request.resolved') {
-        if (!this.resolvedReqs.has(b.requestId)) {
+        const turnId = e.turnId ?? this.currentTurn;
+        const k = turnReqKey(turnId, b.requestId);
+        const openReq = this.openReqs.get(k);
+        if (openReq || !this.resolvedReqs.has(k)) {
           const decision: Decision | null =
-            b.decision?.kind === 'allow_session' && this.allowSessionAsOnce.has(b.requestId)
+            b.decision?.kind === 'allow_session' && openReq?.allowSessionAs === 'allow_once'
               ? { kind: 'allow_once' }
               : b.decision;
-          this.resolvedReqs.set(b.requestId, { decision });
+          this.resolvedReqs.set(k, {
+            decision,
+            ...(openReq ? { fingerprint: openReq.fingerprint } : {}),
+          });
         }
-        this.openReqs.delete(b.requestId);
-        this.allowSessionAsOnce.delete(b.requestId);
+        this.openReqs.delete(k);
       }
     }
     return this;
@@ -426,15 +491,24 @@ export class LogTurns implements TurnView {
     return this.done.get(turnId);
   }
 
+  activeTurn(): string | undefined {
+    return this.currentTurn;
+  }
+
   nativeTurn(nativeTurnId: string): boolean {
     return this.natives.has(nativeTurnId);
   }
 
-  resolvedRequest(requestId: string): { decision: Decision | null } | undefined {
-    return this.resolvedReqs.get(requestId);
+  resolvedRequest(requestId: string, turnId?: string): { decision: Decision | null; fingerprint?: RequestFingerprint } | undefined {
+    return this.resolvedReqs.get(turnReqKey(turnId, requestId));
   }
 
-  openRequests(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }> {
-    return [...this.openReqs.values()];
+  openRequests(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience']; seq?: number }> {
+    return [...this.openReqs.values()].map(({ requestId, turnId, audience, seq }) => ({
+      requestId,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(audience !== undefined ? { audience } : {}),
+      seq,
+    }));
   }
 }

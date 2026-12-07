@@ -1376,7 +1376,7 @@ export class Gateway {
       if (e.body.t === 'request.opened') {
         this.feedDeliverer.onRequestOpened(e.sessionKey, e.body, { openedAt: e.ts, ...(e.turnId !== undefined ? { turnId: e.turnId } : {}) });
       } else if (e.body.t === 'request.resolved') {
-        this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason);
+        this.feedDeliverer.onRequestResolved(e.sessionKey, e.body.requestId, e.body.decision, e.body.by, e.body.reason, e.turnId);
       }
     });
     this.onOwnerNotice(this.localOrigin(''), (notice) => this.feedDeliverer.onOwnerNotice(notice));

@@ -321,7 +321,7 @@ describe('wait dispatcher: needs_you (increment 2)', () => {
     await settle();
     expect(w.feed()).toEqual([
       expect.objectContaining({
-        eventId: 'needs_you:s:q1',
+        eventId: 'needs_you:s:t1:q1',
         event: 'needs_you',
         final: false,
         block: expect.objectContaining({ event: 'agent.needs_you', turnId: 't1', request: { requestId: 'q1', kind: 'question', title: 'Which branch?', questions: [expect.objectContaining({ text: 'Rebase onto which branch?' })], answerable: true } }),
@@ -332,7 +332,7 @@ describe('wait dispatcher: needs_you (increment 2)', () => {
     w.add({ t: 'text.snapshot', text: 'on main now', final: true }, { turnId: 't1', audience: 'answer' });
     w.add({ t: 'turn.completed', turnId: 't1', status: 'completed' }, { turnId: 't1' });
     await settle();
-    expect(w.feed().map((n) => n.eventId)).toEqual(['needs_you:s:q1', 'turn:s:t1']);
+    expect(w.feed().map((n) => n.eventId)).toEqual(['needs_you:s:t1:q1', 'turn:s:t1']);
     expect(w.feed()[1]!.block.lastText).toBe('on main now');
 
     // Read late (after a restart): a request already answered is not told.
@@ -343,6 +343,20 @@ describe('wait dispatcher: needs_you (increment 2)', () => {
     w.add({ t: 'request.resolved', requestId: 'q2', decision: null, by: 'timeout' }, { turnId: 't2' });
     w.waits.start();
     expect(w.feed().filter((n) => n.wait === 'wt_late').map((n) => n.eventId)).toEqual([]);
+
+    // Reused requestId in a later turn (including when turn 1's resolution and turn 2's opening
+    // are read in the same pump batch) must NOT be masked or deduplicated against turn 1 (RQ-1).
+    w.person('wt_reuse', { child: 's', until: 'end' });
+    w.waits.stop();
+    w.add({ t: 'turn.started', turnId: 't3', inputIds: [], replyRoute: null }, { turnId: 't3' });
+    w.add(question('q1'), { turnId: 't3' });
+    w.add({ t: 'request.resolved', requestId: 'q1', decision: { kind: 'answer', answers: { '0': 'ok' } }, by: { kind: 'human', id: 'me' } }, { turnId: 't3' });
+    w.add({ t: 'turn.completed', turnId: 't3', status: 'completed' }, { turnId: 't3' });
+    w.add({ t: 'turn.started', turnId: 't4', inputIds: [], replyRoute: null }, { turnId: 't4' });
+    w.add(question('q1'), { turnId: 't4' });
+    w.waits.start();
+    await settle();
+    expect(w.feed().filter((n) => n.wait === 'wt_reuse' && n.event === 'needs_you').map((n) => n.eventId)).toEqual(['needs_you:s:t4:q1']);
   });
 
   it('a run child\'s question is needs_you, then its end is finished; only an observed child\'s stall is needs_you with no request #WN-2', async () => {

@@ -662,8 +662,20 @@ export class WaitDispatcher {
       return (info = { sessionKey: child, ...(agent !== undefined ? { agent } : {}) });
     };
     const events = this.o.log.read(child, cursor);
-    // Requests answered (or gone) by the end of what is read: a late read does not tell them.
-    const closed = new Set(events.flatMap((e) => (e.body.t === 'request.resolved' ? [e.body.requestId] : [])));
+    // Track whether a `request.opened` at index `i` is already closed later in this slice (same turn
+    // or settled turn), so an earlier turn's resolution never masks a later turn reusing the same id.
+    const isClosedLater = (fromIdx: number, requestId: string, turnId: string | undefined): boolean => {
+      for (let j = fromIdx + 1; j < events.length; j++) {
+        const later = events[j]!;
+        if (later.body.t === 'request.resolved' && later.body.requestId === requestId && (turnId === undefined || later.turnId === undefined || later.turnId === turnId)) {
+          return true;
+        }
+        if (turnId !== undefined && later.body.t === 'turn.completed' && later.body.turnId === turnId) {
+          return true;
+        }
+      }
+      return false;
+    };
     /** `advance`: the cursor moves to `seq` (a turn's end, the wait's end); else it stays and the claim dedupes. */
     const tell = (d: Omit<WaitDelivery, 'tell'>, seq: number, advance = true): boolean => {
       const delivery: WaitDelivery = { ...d, tell: d.final || w.events.includes(d.event) };
@@ -699,7 +711,8 @@ export class WaitDispatcher {
       return d.final;
     };
     const covers = (turnId: string) => w.until === 'end' || w.until === 'turn' || (inputId !== undefined && inputTurn === turnId);
-    for (const e of events) {
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i]!;
       const b = e.body;
       switch (b.t) {
         case 'text.snapshot':
@@ -738,7 +751,7 @@ export class WaitDispatcher {
           }
         case 'request.opened': {
           // The attention rule (attention.ts): a request a person is asked is `needs_you`.
-          if (b.resolver?.kind !== 'human' || closed.has(b.requestId)) break;
+          if (b.resolver?.kind !== 'human' || isClosedLater(i, b.requestId, e.turnId)) break;
           if (!run && e.turnId !== undefined && !covers(e.turnId)) break;
           const block: WaitNoticeBlock = {
             event: 'agent.needs_you',
@@ -758,7 +771,8 @@ export class WaitDispatcher {
             },
             ...(lastAnswer !== undefined ? { lastText: this.cut(lastAnswer) } : {}),
           };
-          tell({ eventId: `needs_you:${child}:${b.requestId}`, event: 'needs_you', block, final: false }, e.seq, false);
+          const eventId = e.turnId !== undefined ? `needs_you:${child}:${e.turnId}:${b.requestId}` : `needs_you:${child}:${b.requestId}`;
+          tell({ eventId, event: 'needs_you', block, final: false }, e.seq, false);
           break;
         }
         case 'session.state': {

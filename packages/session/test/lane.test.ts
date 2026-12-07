@@ -1869,4 +1869,188 @@ describe('Lane: durable open requests & withdrawal across restarts (RS-7, RQ-1, 
     await runCase('stop_gw', ['gateway stopping', { preserveQueue: true, withdrawReason: 'host_restarted' }], 'host_restarted');
     await runCase('stop_perm', ['session closed'], 'lane_closed');
   });
+
+  it('reused requestId in a later turn (without restart, after host restart, and after harness process restart) is always opened, asked, and answered only by its own decision #RQ-1 #RQ-2 #RS-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // (a) Same host, same harness session: turn 1 resolves requestId "1" with allow_once;
+    //     turn 2 opens a different request with requestId "1" -> must open, ask, and deliver only deny.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const h = new ManualHarness();
+      const lane = new Lane({ sessionKey: 's_same', harness: h, hub, policy: humanPolicy });
+
+      await lane.command({ type: 'input', sessionKey: 's_same', input: input('turn 1', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(req('1', { title: 'Run ls' }), { turnId: t1 });
+      await until(() => bodies(log.read('s_same', 0), 'request.opened').length === 1);
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_same', requestId: '1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      h.session!.push({ t: 'turn.completed', turnId: t1, status: 'completed' }, { turnId: t1 });
+      await until(() => bodies(log.read('s_same', 0), 'turn.completed').length === 1);
+
+      await lane.command({ type: 'input', sessionKey: 's_same', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
+      await until(() => h.session!.starts.length === 2);
+      const t2 = h.session!.starts[1]!.turnId;
+      h.session!.push(req('1', { title: 'Run rm -rf /tmp/x' }), { turnId: t2 });
+      await until(() => bodies(log.read('s_same', 0), 'request.opened').length === 2);
+      expect(lane.hasPendingRequest('1')).toBe(true);
+      // Turn 1's allow_once must NOT have been replayed to turn 2.
+      expect(h.session!.responses).toEqual([{ requestId: '1', decision: { kind: 'allow_once' } }]);
+
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_same', requestId: '1', decision: { kind: 'deny', message: 'nope' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      expect(h.session!.responses).toEqual([
+        { requestId: '1', decision: { kind: 'allow_once' } },
+        { requestId: '1', decision: { kind: 'deny', message: 'nope' } },
+      ]);
+      await lane.close();
+    }
+
+    // (b) Host restart in between (new Lane over the same durable SQLite log):
+    //     turn 1 resolves requestId "1" with allow_once; host restarts; turn 2 opens "1" -> must open and ask.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const h1 = new ManualHarness();
+      (h1 as unknown as { adopts: boolean }).adopts = true;
+      const lane1 = new Lane({ sessionKey: 's_host_restart', harness: h1, hub, policy: humanPolicy });
+
+      await lane1.command({ type: 'input', sessionKey: 's_host_restart', input: input('turn 1', { id: 'i1' }), mode: 'queue' });
+      await until(() => h1.session?.starts.length === 1);
+      const t1 = h1.session!.starts[0]!.turnId;
+      h1.session!.push(req('1', { title: 'Run ls' }), { turnId: t1 });
+      await until(() => bodies(log.read('s_host_restart', 0), 'request.opened').length === 1);
+      expect(await lane1.command({ type: 'resolve', sessionKey: 's_host_restart', requestId: '1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      h1.session!.push({ t: 'turn.completed', turnId: t1, status: 'completed' }, { turnId: t1 });
+      await until(() => bodies(log.read('s_host_restart', 0), 'turn.completed').length === 1);
+      lane1.detach('restart');
+      await h1.session!.close();
+
+      const h2 = new ManualHarness();
+      (h2 as unknown as { adopts: boolean }).adopts = true;
+      const lane2 = new Lane({ sessionKey: 's_host_restart', harness: h2, hub, policy: humanPolicy });
+      await lane2.command({ type: 'input', sessionKey: 's_host_restart', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
+      await until(() => h2.session?.starts.length === 1);
+      const t2 = h2.session!.starts[0]!.turnId;
+      h2.session!.push(req('1', { title: 'Run deploy' }), { turnId: t2 });
+      await until(() => bodies(log.read('s_host_restart', 0), 'request.opened').length === 2);
+      expect(lane2.hasPendingRequest('1')).toBe(true);
+      expect(h2.session!.responses).toEqual([]);
+
+      expect(await lane2.command({ type: 'resolve', sessionKey: 's_host_restart', requestId: '1', decision: { kind: 'deny', message: 'stop' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      expect(h2.session!.responses).toEqual([{ requestId: '1', decision: { kind: 'deny', message: 'stop' } }]);
+      await lane2.close();
+    }
+
+    // (c) Harness process restart in between (mid-turn crash / non-adopted restart):
+    //     turn 1 resolves "1" before crash; harness process restarts (does NOT adopt turn 1);
+    //     turn 2 opens "1" -> must open, ask, and deliver only turn 2's decision.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const h1 = new ManualHarness();
+      (h1 as unknown as { adopts: boolean }).adopts = true;
+      const lane1 = new Lane({ sessionKey: 's_proc_restart', harness: h1, hub, policy: humanPolicy });
+
+      await lane1.command({ type: 'input', sessionKey: 's_proc_restart', input: input('turn 1', { id: 'i1' }), mode: 'queue' });
+      await until(() => h1.session?.starts.length === 1);
+      const t1 = h1.session!.starts[0]!.turnId;
+      h1.session!.push(req('1', { title: 'Run ls' }), { turnId: t1 });
+      await until(() => bodies(log.read('s_proc_restart', 0), 'request.opened').length === 1);
+      expect(await lane1.command({ type: 'resolve', sessionKey: 's_proc_restart', requestId: '1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      // Crash BEFORE turn 1 completes, AND the harness process itself dies/restarts (does not adopt t1).
+      lane1.detach('crash');
+      await h1.session!.close();
+
+      const h2 = new ManualHarness();
+      (h2 as unknown as { adopts: boolean }).adopts = true;
+      const lane2 = new Lane({ sessionKey: 's_proc_restart', harness: h2, hub, policy: humanPolicy });
+      await lane2.open(undefined, { settleNow: true });
+      await lane2.command({ type: 'input', sessionKey: 's_proc_restart', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
+      await until(() => h2.session?.starts.length === 1);
+      const t2 = h2.session!.starts[0]!.turnId;
+      h2.session!.push(req('1', { title: 'Run dangerous' }), { turnId: t2 });
+      await until(() => bodies(log.read('s_proc_restart', 0), 'request.opened').length === 2);
+      expect(lane2.hasPendingRequest('1')).toBe(true);
+      expect(h2.session!.responses).toEqual([]);
+
+      expect(await lane2.command({ type: 'resolve', sessionKey: 's_proc_restart', requestId: '1', decision: { kind: 'deny', message: 'blocked' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      expect(h2.session!.responses).toEqual([{ requestId: '1', decision: { kind: 'deny', message: 'blocked' } }]);
+      await lane2.close();
+    }
+
+    // (d) Same-process harness crash & reopen (onHarnessClosed -> new harness process gen 2):
+    //     turn 1 resolves "1", harness dies mid-turn, new harness process opens for turn 2 and reuses "1".
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const h = new ManualHarness();
+      (h as unknown as { adopts: boolean }).adopts = true;
+      const lane = new Lane({ sessionKey: 's_inproc_proc_restart', harness: h, hub, policy: humanPolicy });
+
+      await lane.command({ type: 'input', sessionKey: 's_inproc_proc_restart', input: input('turn 1', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const s1 = h.session!;
+      const t1 = s1.starts[0]!.turnId;
+      s1.push(req('1', { title: 'Run ls' }), { turnId: t1 });
+      await until(() => bodies(log.read('s_inproc_proc_restart', 0), 'request.opened').length === 1);
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_inproc_proc_restart', requestId: '1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      // Harness process dies abruptly mid-turn.
+      await s1.close();
+      await until(() => bodies(log.read('s_inproc_proc_restart', 0), 'turn.completed').length === 1);
+
+      await lane.command({ type: 'input', sessionKey: 's_inproc_proc_restart', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
+      await until(() => h.session !== undefined && h.session !== s1 && h.session.starts.length === 1);
+      const s2 = h.session!;
+      const t2 = s2.starts[0]!.turnId;
+      s2.push(req('1', { title: 'Run drop db' }), { turnId: t2 });
+      await until(() => bodies(log.read('s_inproc_proc_restart', 0), 'request.opened').length === 2);
+      expect(lane.hasPendingRequest('1')).toBe(true);
+      expect(s2.responses).toEqual([]);
+
+      expect(await lane.command({ type: 'resolve', sessionKey: 's_inproc_proc_restart', requestId: '1', decision: { kind: 'deny' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      expect(s2.responses).toEqual([{ requestId: '1', decision: { kind: 'deny' } }]);
+      await lane.close();
+    }
+
+    // (e) Hydrated file_change request with itemId confirms cleanly across restart even if
+    //     in-memory file-path inputPreview is omitted on re-offer (no false withdrawal/duplicate).
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const h1 = new ManualHarness();
+      (h1 as unknown as { adopts: boolean }).adopts = true;
+      const lane1 = new Lane({ sessionKey: 's_fc', harness: h1, hub, policy: humanPolicy });
+      await lane1.command({ type: 'input', sessionKey: 's_fc', input: input('edit', { id: 'i1' }), mode: 'queue' });
+      await until(() => h1.session?.starts.length === 1);
+      const t1 = h1.session!.starts[0]!.turnId;
+      h1.session!.push(req('fc1', { kind: 'file_change', title: 'Apply file changes', inputPreview: 'src/a.ts, src/b.ts' }), { turnId: t1, itemId: 'item_fc1' });
+      await until(() => bodies(log.read('s_fc', 0), 'request.opened').length === 1);
+      expect(hub.snapshot('s_fc').pendingMeta?.fc1?.itemId).toBe('item_fc1');
+      lane1.detach('crash');
+      await h1.session!.close();
+
+      const h2 = new ManualHarness();
+      (h2 as unknown as { adopts: boolean }).adopts = true;
+      const origOpen = h2.open.bind(h2);
+      h2.open = async (args) => {
+        const s = await origOpen(args);
+        s.push({ t: 'turn.adopted', turnId: t1, inputIds: ['i1'] }, { turnId: t1 });
+        // Re-offer after restart without cached file-path inputPreview, carrying the same itemId.
+        s.push(req('fc1', { kind: 'file_change', title: 'Apply file changes', inputPreview: undefined }), { turnId: t1, itemId: 'item_fc1' });
+        return s;
+      };
+      const lane2 = new Lane({ sessionKey: 's_fc', harness: h2, hub, policy: humanPolicy });
+      await lane2.open(undefined, { settleNow: true, confirmGraceMs: 50 });
+      expect(bodies(log.read('s_fc', 0), 'request.opened')).toHaveLength(1);
+      expect(bodies(log.read('s_fc', 0), 'request.resolved')).toHaveLength(0);
+      expect(lane2.isRequestAnswerable('fc1')).toBe(true);
+      expect(await lane2.command({ type: 'resolve', sessionKey: 's_fc', requestId: 'fc1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
+      expect(h2.session!.responses).toEqual([{ requestId: 'fc1', decision: { kind: 'allow_once' } }]);
+      await lane2.close();
+    }
+  });
 });
