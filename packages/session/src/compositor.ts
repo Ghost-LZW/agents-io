@@ -16,7 +16,7 @@ import {
 import type { Hub, Subscription } from './hub.js';
 import { actionId, interruptActionId } from './ingress.js';
 import { QUESTION_KEY, questionActionId, questionPrompt, type QuestionData } from './question.js';
-import type { Outbox } from './outbox.js';
+import { sanitizeOutboxPreview, type Outbox } from './outbox.js';
 
 /** What one turn looks like to a rendering end. */
 export interface TurnView {
@@ -522,10 +522,25 @@ export class Compositor {
       // U20: a title where an outbound.scoped host checks is asked of it first (`kind: title`); held: the card keeps its title.
       const edit = this.o.adapter.edit.bind(this.o.adapter);
       const operationId = `${base}:title:${Date.now()}`;
-      await this.o.outbox.deliver({ operationId, sessionKey: this.o.sessionKey, turnId, route, kind: 'title', content: msg, ...(checked ? { checked: true } : {}) }, async () => {
-        await edit(route, id, msg, { operationId, sequence: Date.now() });
-        return { providerMessageId: id };
-      });
+      const preview = sanitizeOutboxPreview(msg.text);
+      await this.o.outbox.deliver(
+        {
+          operationId,
+          sessionKey: this.o.sessionKey,
+          turnId,
+          route,
+          kind: 'title',
+          content: msg,
+          msg,
+          edit: { providerMessageId: id, kind: 'edit' },
+          ...(preview !== undefined ? { preview } : {}),
+          ...(checked ? { checked: true } : {}),
+        },
+        async () => {
+          await edit(route, id, msg, { operationId, sequence: Date.now() });
+          return { providerMessageId: id };
+        },
+      );
       return;
     }
     await this.o.adapter.edit(route, id, msg, { operationId: `${base}:title:${Date.now()}`, sequence: Date.now() });
@@ -695,10 +710,26 @@ export class Compositor {
       if (sent?.status !== 'delivered' || !sent.providerMessageId || !this.o.adapter.edit) return;
       const data: QuestionData = { actionId: questionActionId(this.o.sessionKey, requestId), title: req.title, questions: req.questions?.length ? req.questions : [{ id: '0', text: req.title }], state };
       const msg: RenderedMessage = { text: questionPrompt(req, data.actionId), channelData: { [QUESTION_KEY]: data } };
-      await this.o.outbox.deliver({ operationId: `${this.base(r)}:question:${requestId}:closed`, sessionKey: this.o.sessionKey, turnId: r.view.turnId, route: r.route, kind: 'question', requestId, exitChecked: true }, async () => {
-        await this.o.adapter.edit!(r.route, sent.providerMessageId!, msg, { operationId: `${this.base(r)}:question:${requestId}:closed`, sequence: ++r.editSeq });
-        return { providerMessageId: sent.providerMessageId };
-      });
+      const preview = sanitizeOutboxPreview(msg.text);
+      await this.o.outbox.deliver(
+        {
+          operationId: `${this.base(r)}:question:${requestId}:closed`,
+          sessionKey: this.o.sessionKey,
+          turnId: r.view.turnId,
+          route: r.route,
+          kind: 'question',
+          requestId,
+          exitChecked: true,
+          msg,
+          ...(this.o.as !== undefined ? { as: this.o.as } : {}),
+          edit: { providerMessageId: sent.providerMessageId, kind: 'edit' },
+          ...(preview !== undefined ? { preview } : {}),
+        },
+        async () => {
+          await this.o.adapter.edit!(r.route, sent.providerMessageId!, msg, { operationId: `${this.base(r)}:question:${requestId}:closed`, sequence: ++r.editSeq });
+          return { providerMessageId: sent.providerMessageId };
+        },
+      );
     });
   }
 
@@ -719,7 +750,9 @@ export class Compositor {
       if (e.body.t === 'render.anchor' && e.body.turnId === turn.turnId) anchors.set(routeKey(e.body.route), e.body.providerMessageId);
     }
     for (const route of routes) {
-      const messageId = anchors.get(routeKey(route));
+      const base = `${this.o.sessionKey}:${turn.turnId}:${routeKey(route)}`;
+      const openRec = this.o.outbox.get(`${base}:open`);
+      const messageId = anchors.get(routeKey(route)) ?? (openRec?.status === 'delivered' ? openRec.providerMessageId : undefined);
       // U20: which of its routes made the turn checked is not in the snapshot: all of them are (fail closed).
       this.track(turn.turnId, route, Date.now(), messageId ?? null, turn.checked === true);
       const r = this.routes.get(this.key(turn.turnId, route));
@@ -935,17 +968,34 @@ export class Compositor {
     }
     this.enqueue(r, async () => {
       const msg = this.render(r);
-      const d = { operationId: `${this.base(r)}:final`, sessionKey: this.o.sessionKey, turnId: r.view.turnId, route: r.route, kind: 'reply' as const, ...(r.checked ? { checked: true } : {}) };
+      const preview = sanitizeOutboxPreview(msg.text);
+      const d = {
+        operationId: `${this.base(r)}:final`,
+        sessionKey: this.o.sessionKey,
+        turnId: r.view.turnId,
+        route: r.route,
+        kind: 'reply' as const,
+        ...(r.checked ? { checked: true } : {}),
+        ...(preview !== undefined ? { preview } : {}),
+      };
       const id = r.messageId;
       const adapter = this.o.adapter;
       // A turn that moved to another topic, with nothing sent yet (final-only channels): no message at all.
       if (r.view.movedTo && !id) return;
       if (r.streaming && id) {
-        await this.o.outbox.deliver(d, async () => {
-          if (adapter.finalize) await adapter.finalize(r.route, id, msg);
-          else await adapter.edit!(r.route, id, msg, { operationId: d.operationId, sequence: ++r.editSeq });
-          return { providerMessageId: id };
-        });
+        await this.o.outbox.deliver(
+          {
+            ...d,
+            msg,
+            ...(this.o.as !== undefined ? { as: this.o.as } : {}),
+            edit: { providerMessageId: id, kind: adapter.finalize ? 'finalize' : 'edit' },
+          },
+          async () => {
+            if (adapter.finalize) await adapter.finalize(r.route, id, msg);
+            else await adapter.edit!(r.route, id, msg, { operationId: d.operationId, sequence: ++r.editSeq });
+            return { providerMessageId: id };
+          },
+        );
       } else {
         await this.o.outbox.send(adapter, { ...d, msg, ...(this.o.as !== undefined ? { as: this.o.as } : {}) });
       }

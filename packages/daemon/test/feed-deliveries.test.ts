@@ -17,7 +17,7 @@ import {
 } from '@agents-io/protocol';
 import { DatabaseSync } from 'node:sqlite';
 import { LarkBotAdapter } from '@agents-io/channel-lark-bot';
-import { Hub, MemorySessionLog, Outbox } from '@agents-io/session';
+import { Hub, MemoryOutboxStore, MemorySessionLog, Outbox, WaitDispatcher, WaitRegistry } from '@agents-io/session';
 import { FakeChannel, defaultChannelCaps, fakeEnvelope, type FakeTurnScript } from '@agents-io/testkit';
 import { FeedDeliverer, FEATURES, ModuleRegistry, resolveConfig } from '@agents-io/kernel';
 import { FakeLark } from '../../../channel/lark-bot/test/fake-lark.js';
@@ -1148,5 +1148,105 @@ describe('feed.deliveries routing, dedup, quiet default, ACL, channel resolution
     expect(peerRes).toEqual(localDeny);
 
     await fd.stop();
+  });
+
+  it('never suppresses delivery_uncertain/turn_cut as mirrored, backfills wait_notices on start(), tags suppressUncertainNotice, and reconciles replayed sending rows #DL-1 #DL-2 #FD-5', async () => {
+    const db = new DatabaseSync(':memory:');
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const store = new MemoryOutboxStore();
+    const outbox = new Outbox({ hub, store, sleep: async () => {} });
+    const ownerDmCh = new FakeChannel('dm-bot', NO_BUTTONS_NO_EDIT_CAPS);
+
+    // Put an active turn running on the exact same owner DM route to verify anti-mirror suppression.
+    const dmRoute = { channel: 'dm-bot', account: 'default', conversationId: 'dm-owner' };
+    hub.append('s:active', {
+      ts: Date.now(),
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { t: 'turn.started', turnId: 't-active', inputIds: [], replyRoute: dmRoute },
+    });
+
+    // Seed wait_notices with wait-free delivery_uncertain and turn_cut rows (simulating a crash between addOwnerNotice and FeedDeliverer.start()).
+    const waitReg = new WaitRegistry({ db });
+    waitReg.putNotice('dm-bot:alice', 'delivery_uncertain:op-lost-1', {
+      code: 'delivery_uncertain',
+      text: 'A message to mail/default (c1) may not have arrived. Preview: hello',
+      target: 's:active',
+    }, 's:active');
+    waitReg.putNotice('dm-bot:alice', 'turn_cut:t-prev', {
+      code: 'turn_cut',
+      text: 'Turn t-prev was interrupted by a restart.',
+      target: 's:active',
+    }, 's:active');
+    const dispatcher = new WaitDispatcher({ registry: waitReg, log, onEvent: (fn) => hub.onEvent(fn), agentOf: () => 'main', ended: () => undefined });
+
+    // Capture in-flight marks written by outbox during feed sends to assert suppressUncertainNotice: true.
+    const seenMarks: Array<{ opId: string; kind?: string; suppress?: boolean }> = [];
+    const origBegin = store.begin.bind(store);
+    store.begin = (rec) => {
+      seenMarks.push({ opId: rec.operationId, kind: rec.kind, suppress: rec.suppressUncertainNotice });
+      origBegin(rec);
+    };
+
+    const makeFd = () =>
+      new FeedDeliverer({
+        db,
+        rules: [
+          { id: 'r-owner', when: ['request', 'failed', 'letter', 'finished'], to: { channel: 'dm-bot', account: 'default', conversationId: 'dm-owner' }, enabled: true },
+        ],
+        owners: () => ['dm-bot:alice'],
+        ownerRoute: () => dmRoute,
+        hub,
+        hasPendingRequest: () => false,
+        resolveRequest: async () => ({ ok: true }),
+        isOwnerObservedSession: () => false,
+        agentOf: () => 'main',
+        channelFor: (r) => (r.channel === 'dm-bot' && r.account === 'default' ? { adapter: ownerDmCh, account: 'default' } : undefined),
+        configuredAccounts: () => ['default'],
+        outbox,
+        waits: { dispatcher, routeOf: () => undefined } as unknown as ConstructorParameters<typeof FeedDeliverer>[0]['waits'],
+        turnNoticeAfterMs: () => 0,
+        log: () => {},
+      });
+
+    // Seed two 'sending' feed_deliveries rows: one whose outbox replay succeeded ('delivered'), one settled 'unknown'.
+    const fdInit = makeFd();
+    db.prepare(`
+      INSERT INTO feed_deliveries (id, item_key, kind, category, session_key, rule_id, target, channel, account, conversation_id, status, sent_at)
+      VALUES
+        ('fd_replayed', 'notice:notice|prev-1', 'notice', 'failed', 's:1', 'r-owner', 'dm-bot', 'dm-bot', 'default', 'dm-owner', 'sending', ?),
+        ('fd_unknown',  'notice:notice|prev-2', 'notice', 'failed', 's:1', 'r-owner', 'dm-bot', 'dm-bot', 'default', 'dm-owner', 'sending', ?)
+    `).run(Date.now(), Date.now());
+    store.put({ operationId: 'feed:fd_replayed', sessionKey: 's:1', route: dmRoute, status: 'delivered', attempts: 2, providerMessageId: 'pm-replayed' });
+    store.put({ operationId: 'feed:fd_unknown', sessionKey: 's:1', route: dmRoute, status: 'unknown', attempts: 1, error: 'not resent' });
+
+    fdInit.start();
+    await until(() => ownerDmCh.sent.length === 2);
+
+    // 1. Reconciled sending rows against outbox.get(opId)
+    const rowReplayed = db.prepare("SELECT status, provider_message_id FROM feed_deliveries WHERE id = 'fd_replayed'").get() as { status: string; provider_message_id: string | null };
+    const rowUnknown = db.prepare("SELECT status, error FROM feed_deliveries WHERE id = 'fd_unknown'").get() as { status: string; error: string | null };
+    expect(rowReplayed).toEqual({ status: 'sent', provider_message_id: 'pm-replayed' });
+    expect(rowUnknown).toEqual({ status: 'failed', error: 'not resent' });
+
+    // 2. Both backfilled notices reached owner DM (NOT suppressed as mirrored: true despite active turn on dmRoute)
+    const texts = ownerDmCh.sent.map((m) => m.msg.text);
+    expect(texts.some((t) => t.includes('may not have arrived'))).toBe(true);
+    expect(texts.some((t) => t.includes('Turn t-prev was interrupted'))).toBe(true);
+
+    // 3. delivery_uncertain feed send carried kind: 'notice' and suppressUncertainNotice: true
+    const uncertainRow = db.prepare("SELECT id FROM feed_deliveries WHERE event_id = 'delivery_uncertain:op-lost-1'").get() as { id: string };
+    const uncertainMark = seenMarks.find((m) => m.opId === `feed:${uncertainRow.id}`);
+    expect(uncertainMark).toEqual({ opId: `feed:${uncertainRow.id}`, kind: 'notice', suppress: true });
+    await fdInit.stop();
+
+    // 4. Starting a second FeedDeliverer over the same DB does not duplicate the backfilled notices.
+    const fd2 = makeFd();
+    fd2.start();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ownerDmCh.sent).toHaveLength(2);
+    await fd2.stop();
   });
 });

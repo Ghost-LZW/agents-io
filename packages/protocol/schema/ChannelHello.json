@@ -242,6 +242,17 @@
               "type": "boolean"
             }
           }
+        },
+        "outboundDedup": {
+          "type": "object",
+          "required": [
+            "windowMs"
+          ],
+          "properties": {
+            "windowMs": {
+              "type": "number"
+            }
+          }
         }
       }
     },

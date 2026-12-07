@@ -270,4 +270,80 @@ describe('providerConversationId and req: card toast', () => {
     expect(patched).not.toContain('Working…');
     expect(patched).toContain('Allowed once');
   });
+
+  it('declares outboundDedup windowMs (45 min) and uses operationId-derived dedupKey for sendProcess overflow #DL-2', async () => {
+    const lark = new FakeLark();
+    delete (lark.client as { cardkit?: unknown }).cardkit;
+    const adapter = new LarkBotAdapter({ ...cfg, process: 'panels', maxCardBytes: 4000 }, { deps: lark.deps });
+    expect(adapter.caps('acct').outboundDedup).toEqual({ windowMs: 45 * 60_000 });
+
+    const longAnswer = Array.from({ length: 120 }, (_, i) => `Line ${i}: ${'x'.repeat(60)}`).join('\n');
+    const msg = {
+      text: longAnswer,
+      progress: { turnId: 't1', status: 'completed' as const, steps: [], answer: longAnswer, answerFinal: true, finalAnswer: true },
+    };
+    const r1 = await adapter.send(route, msg, { operationId: 'op-ovf' });
+    expect(r1.providerMessageId).toBeDefined();
+    expect(lark.messages.length).toBeGreaterThan(1);
+    expect(lark.messages[1]!.uuid).toBe(uuidFor('default', 'op-ovf:overflow', 0));
+
+    // Replaying with a fresh adapter (simulated restart) reuses exact same uuids for both primary and overflow pages.
+    const countAfterFirst = lark.messages.length;
+    const fresh = new LarkBotAdapter({ ...cfg, process: 'panels', maxCardBytes: 4000 }, { deps: lark.deps });
+    const r2 = await fresh.send(route, msg, { operationId: 'op-ovf' });
+    expect(r2.providerMessageId).toBe(r1.providerMessageId);
+    expect(lark.messages).toHaveLength(countAfterFirst);
+  });
+
+  it('CardKit sendProcess replay with replay:true adopts original card_id via idConvert on finalize and opens no duplicate CoT bubble #DL-1 #DL-2', async () => {
+    const lark = new FakeLark();
+    // Keep lark.client.cardkit intact and enable auto CoT + CardKit streaming.
+    const a1 = new LarkBotAdapter({ ...cfg, process: 'auto', cotOn: 'tool' }, { deps: lark.deps });
+    const openMsg = {
+      text: 'Working…',
+      progress: {
+        turnId: 't-ck',
+        status: 'running' as const,
+        steps: [{ kind: 'tool' as const, itemId: 'i1', type: 'command' as const, title: 'ls', status: 'running' as const }],
+        answer: '',
+        answerFinal: false,
+      },
+    };
+    const r1 = await a1.send(route, openMsg, { operationId: 'op-ck-open' });
+    expect(r1.providerMessageId).toBe('om_1');
+    expect(lark.messages).toHaveLength(1);
+    expect(lark.cots).toHaveLength(1);
+    const originalCardId = JSON.parse(lark.messages[0]!.content).data.card_id as string;
+    expect(originalCardId).toBe('card_1');
+
+    // Simulate crash before settlement: fresh adapter replays the same :open send with replay: true.
+    const a2 = new LarkBotAdapter({ ...cfg, process: 'auto', cotOn: 'tool' }, { deps: lark.deps });
+    const r2 = await a2.send(route, openMsg, { operationId: 'op-ck-open', replay: true });
+    expect(r2.providerMessageId).toBe('om_1');
+    expect(lark.messages).toHaveLength(1);
+    // No duplicate CoT bubble opened on replay.
+    expect(lark.cots).toHaveLength(1);
+
+    // Compositor.restore() adopts om_1 and calls finalize: MUST update original card_1, never orphan card_2.
+    const finalMsg = {
+      text: 'Final CardKit answer',
+      progress: {
+        turnId: 't-ck',
+        status: 'completed' as const,
+        steps: [{ kind: 'tool' as const, itemId: 'i1', type: 'command' as const, title: 'ls', status: 'completed' as const }],
+        answer: 'Final CardKit answer',
+        answerFinal: true,
+        finalAnswer: true,
+      },
+    };
+    await a2.finalize(route, 'om_1', finalMsg);
+
+    const card1 = lark.cards.get('card_1')!;
+    const card2 = lark.cards.get('card_2');
+    expect(FakeLark.element(card1.json, 'answer')?.content).toBe('Final CardKit answer');
+    expect(card1.ops.some((o) => o.op === 'card.update')).toBe(true);
+    if (card2) {
+      expect(card2.ops).toEqual([]);
+    }
+  });
 });

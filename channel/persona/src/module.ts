@@ -59,6 +59,8 @@ export const personaEntrySchema = {
   stateDir: Type.Optional(Type.String({ minLength: 1 })),
   dedupWindowMs: Type.Optional(Type.Number({ minimum: 1000 })),
   dedupMaxEntries: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Opt-in cross-restart outbound deduplication window (ms); default 0 (omitted). */
+  outboundDedupWindowMs: Type.Optional(Type.Number({ minimum: 0 })),
 } as const;
 
 const PersonaEntryObject = Type.Object(personaEntrySchema);
