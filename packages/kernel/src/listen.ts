@@ -25,6 +25,7 @@ import {
   type SessionTellResult,
   type Wait,
   type Waiter,
+  type WakeStandingKind,
 } from '@agents-io/protocol';
 import {
   ListenManager,
@@ -72,6 +73,23 @@ export interface KernelListenDeps {
   isHostedTarget?(target: string): boolean;
   /** Classify whether a hosted target can be resumed for a due follow-up timer (aligned with `adoptRunningTurns`). */
   canResumeForTimer?(target: string): TimerResumeCheck;
+  /**
+   * Resolve the wake standing for a timer being armed by `origin` for `target`, and refuse with an
+   * actionable error (`profile_mismatch`) when a non-owner targets an open fixed-profile session
+   * whose launch profile is stronger than the caller's standing (`WN-3`, `ID-6`).
+   */
+  resolveTimerStanding?(
+    target: string,
+    origin: Origin,
+  ): Promise<
+    | { ok: true; wakeStanding: WakeStandingKind; wakeProfile?: string }
+    | { ok: false; code: string; message: string }
+  >;
+  /**
+   * Defense-in-depth delivery check for non-owner timers: refuse starting a turn if `target` is
+   * currently open under a stronger fixed profile than the timer's standing (`WN-3`, `ID-6`).
+   */
+  checkTimerDeliveryProfile?(target: string, timer: ListenTimer): Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Whether `machine` (undefined or `'local'` is always live) currently has a live executor connection. */
   isMachineLive?(machine: string | undefined): boolean;
   /**
@@ -192,6 +210,18 @@ export class KernelListen {
       },
       timer.target,
     );
+  }
+
+  /**
+   * Record a post-admission wake start failure (e.g. `start_failed` / `input.rejected`) on the
+   * timer's durable state and notify the owner's feed once (`WN-3`, `WN-9`).
+   */
+  recordWakeStartFailure(timerId: string, reason: string): void {
+    const recorded = this.manager.recordTimerStartFailure(timerId, reason);
+    const timer = this.manager.getTimer(timerId);
+    if (timer && recorded) {
+      this.emitUndeliverableNotice(timer, reason);
+    }
   }
 
   /** Write one wait-free owner feed notice (`WN-9`) when a session hits `maxConsecutiveSelfWakes`. */
@@ -615,12 +645,22 @@ export class KernelListen {
     if (this.d.isSharedSession(target)) {
       return fail('shared_session', `${target} is a shared conversation; follow-up timers are refused (RF-16)`);
     }
+    let wakeStanding: WakeStandingKind | undefined;
+    let wakeProfile: string | undefined;
+    if (this.d.resolveTimerStanding) {
+      const standingRes = await this.d.resolveTimerStanding(target, origin);
+      if (!standingRes.ok) return fail(standingRes.code, standingRes.message);
+      wakeStanding = standingRes.wakeStanding;
+      wakeProfile = standingRes.wakeProfile;
+    }
     const r = this.manager.addTimer({
       target,
       ...(f.delayMs !== undefined ? { delayMs: f.delayMs } : {}),
       ...(f.fireAt !== undefined ? { fireAt: f.fireAt } : {}),
       note: f.note,
       madeBy: madeBy(origin),
+      ...(wakeStanding !== undefined ? { wakeStanding } : {}),
+      ...(wakeProfile !== undefined ? { wakeProfile } : {}),
       bypassMinDelay: agentSessionOf(origin) === undefined,
       ...(f.clientId !== undefined ? { clientId: f.clientId } : {}),
     });
@@ -761,6 +801,13 @@ export class KernelListen {
       if (!check.resumable) {
         this.emitUndeliverableNotice(timer, check.reason);
         return { settled: 'dropped', reason: check.reason };
+      }
+    }
+    if (this.d.checkTimerDeliveryProfile) {
+      const profCheck = await this.d.checkTimerDeliveryProfile(target, timer);
+      if (!profCheck.ok) {
+        this.emitUndeliverableNotice(timer, profCheck.reason);
+        return { settled: 'dropped', reason: profCheck.reason };
       }
     }
 

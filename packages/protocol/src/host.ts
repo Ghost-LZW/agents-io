@@ -4,7 +4,7 @@ import { ContentBlock, Evidence, OriginEvidence, ReplyRoute, V } from './common.
 import { Body } from './events.js';
 import { Decision, Resolver } from './requests.js';
 import { RunSpec } from './run.js';
-import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
+import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind, WakeStanding } from './inbound.js';
 import { RenderedMessage } from './channel.js';
 import { ListenTimer, TimerPauseReason } from './reach.js';
 import { ScheduleDraft } from './schedule.js';
@@ -1234,6 +1234,7 @@ export const ScheduleView = Type.Object({
   paused: Type.Optional(Type.Boolean()),
   pausedAt: Type.Optional(Type.Number()),
   pauseReason: Type.Optional(TimerPauseReason),
+  wakeStanding: Type.Optional(WakeStanding),
 });
 export type ScheduleView = Static<typeof ScheduleView>;
 /** `schedule.put`. */

@@ -703,6 +703,10 @@ const principalId = (i: InputRecord) => i.origin.principal?.id;
  * Unknown senders (principal null) never merge with anything.
  */
 function batchKey(i: InputRecord): string | null {
+  // Never batch timer or schedule wakes together (or with other inputs): each wake carries its own standing.
+  if (i.wakeStanding !== undefined || (i.origin.kind === 'system' && (i.origin.adapter === 'timer' || i.origin.adapter === 'schedule'))) {
+    return null;
+  }
   const p = principalId(i);
   if (p === undefined) return null;
   return `${p}\u0000${i.replyRoute ? routeKey(i.replyRoute) : '-'}`;
@@ -741,6 +745,10 @@ export class Lane {
   /** How many harness sessions this Lane instance has opened (`1` = the initial post-restart adoption open). */
   private sessionOpens = 0;
   private lastRun: RunSpec | undefined;
+  /** Profile the currently open `this.session` was launched with (cleared whenever `this.session` is cleared). */
+  private sessionOpenedProfile: string | undefined;
+  /** Profile of the most recent turn verified to have started/consumed inputs (never overwritten by `start_failed`). */
+  private lastVerifiedProfile: string | undefined;
   private state: SessionState = 'idle';
   private requests = new Map<string, PendingRequest>();
   /** Request ids resolved in this session (rebuilt from log); used only to distinguish `already_resolved` from `unknown_request` when no pending request matches. */
@@ -1110,6 +1118,29 @@ export class Lane {
   activeTurn(): { turnId: string; owner: string | null; inputIds: string[] } | undefined {
     const t = this.turn;
     return t && { turnId: t.turnId, owner: t.owner, inputIds: t.inputs.map((i) => i.inputId) };
+  }
+
+  /**
+   * Profile of the currently open harness session, if live.
+   * On a fixed-profile harness (`switchProfileMidSession === false`), always returns the launch
+   * profile (`sessionOpenedProfile`) so a failed `start_failed` attempt can never corrupt it.
+   */
+  openProfile(): string | undefined {
+    if (!this.session) return undefined;
+    if (this.caps?.switchProfileMidSession === false) return this.sessionOpenedProfile;
+    if (this.turn && !this.turn.starting && this.turn.run?.profile) return this.turn.run.profile;
+    return this.sessionOpenedProfile;
+  }
+
+  /** Most recent verified running/open profile on this lane (never an unstarted `start_failed` attempt). */
+  lastProfile(): string | undefined {
+    return this.openProfile() ?? this.lastVerifiedProfile;
+  }
+
+  /** Whether the lane's probed harness supports switching profiles mid-session (`undefined` before real probe or when caps are assumed). */
+  canSwitchProfileMidSession(): boolean | undefined {
+    if (!this.caps || this.capsAssumed) return undefined;
+    return this.caps.switchProfileMidSession;
   }
 
   /**
@@ -1486,6 +1517,7 @@ export class Lane {
       this.unsubItemDiff?.();
       this.unsubItemDiff = undefined;
       this.session = undefined;
+      this.sessionOpenedProfile = undefined;
       this.generation++;
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: `harness binding released: ${reason}` } });
       await s.close(reason).catch(() => undefined);
@@ -2339,6 +2371,7 @@ export class Lane {
       this.unsubItemDiff?.();
       this.unsubItemDiff = undefined;
       this.session = undefined;
+      this.sessionOpenedProfile = undefined;
       this.replayableResolved.clear();
       const same = adapter.id === this.adapter.id;
       this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: same ? `reopening harness ${adapter.id} on the same session: its model or effort changed` : `switching harness ${this.adapter.id} → ${adapter.id}` } });
@@ -2369,6 +2402,7 @@ export class Lane {
       ...(this.o.harnessOptions ? { options: this.o.harnessOptions } : {}),
     });
     this.session = s;
+    this.sessionOpenedProfile = run.profile;
     this.unsubItemDiff?.();
     this.unsubItemDiff =
       this.o.onItemDiff && typeof s.onItemDiff === 'function'
@@ -2897,6 +2931,7 @@ export class Lane {
     this.unsubItemDiff?.();
     this.unsubItemDiff = undefined;
     this.session = undefined;
+    this.sessionOpenedProfile = undefined;
     this.replayableResolved.clear();
     clearTimeout(this.confirmTimer);
     this.confirmTimer = undefined;
@@ -3009,6 +3044,12 @@ export class Lane {
             if (this.stoppedHandoffs.has(id)) continue; // a stopped delegation is context too
             if (t.inputs.some((i) => i.inputId === id) || t.adopted?.has(id)) t.consumed.add(id);
             else t.foreignConsumed = true;
+          }
+          if (t.consumed.size > 0 && t.run?.profile) {
+            this.lastVerifiedProfile = t.run.profile;
+            if (this.session && this.caps?.switchProfileMidSession !== false) {
+              this.sessionOpenedProfile = t.run.profile;
+            }
           }
         }
         this.emitHarness(e, gen);
@@ -3225,6 +3266,12 @@ export class Lane {
   }
 
   private async finishTurn(t: ActiveTurn, b: BodyOf<'turn.completed'>, e: HarnessEvent | undefined, gen: number): Promise<void> {
+    if (b.status === 'completed' && t.run?.profile) {
+      this.lastVerifiedProfile = t.run.profile;
+      if (this.session && this.caps?.switchProfileMidSession !== false) {
+        this.sessionOpenedProfile = t.run.profile;
+      }
+    }
     this.endTurn(t, b, e, gen);
     await this.pump();
   }

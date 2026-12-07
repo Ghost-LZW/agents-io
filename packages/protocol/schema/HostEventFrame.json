@@ -586,6 +586,45 @@
                     "type": "string"
                   }
                 },
+                "wakeStanding": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner",
+                          "type": "string"
+                        },
+                        {
+                          "const": "self",
+                          "type": "string"
+                        },
+                        {
+                          "const": "other",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "profile": {
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "type": "string"
+                    },
+                    "timerId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "scheduleId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  }
+                },
                 "channelContext": {
                   "type": "object",
                   "patternProperties": {
@@ -1699,6 +1738,45 @@
                     "type": "string"
                   }
                 },
+                "wakeStanding": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner",
+                          "type": "string"
+                        },
+                        {
+                          "const": "self",
+                          "type": "string"
+                        },
+                        {
+                          "const": "other",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "profile": {
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "type": "string"
+                    },
+                    "timerId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "scheduleId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  }
+                },
                 "channelContext": {
                   "type": "object",
                   "patternProperties": {
@@ -2810,6 +2888,45 @@
                   "items": {
                     "minLength": 1,
                     "type": "string"
+                  }
+                },
+                "wakeStanding": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "anyOf": [
+                        {
+                          "const": "owner",
+                          "type": "string"
+                        },
+                        {
+                          "const": "self",
+                          "type": "string"
+                        },
+                        {
+                          "const": "other",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "profile": {
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "type": "string"
+                    },
+                    "timerId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "scheduleId": {
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "type": "string"
+                    }
                   }
                 },
                 "channelContext": {
@@ -4607,6 +4724,45 @@
                           "type": "string"
                         }
                       },
+                      "wakeStanding": {
+                        "type": "object",
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "owner",
+                                "type": "string"
+                              },
+                              {
+                                "const": "self",
+                                "type": "string"
+                              },
+                              {
+                                "const": "other",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "profile": {
+                            "minLength": 1,
+                            "maxLength": 256,
+                            "type": "string"
+                          },
+                          "timerId": {
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "type": "string"
+                          },
+                          "scheduleId": {
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "type": "string"
+                          }
+                        }
+                      },
                       "channelContext": {
                         "type": "object",
                         "patternProperties": {
@@ -6077,6 +6233,45 @@
                           "type": "string"
                         }
                       },
+                      "wakeStanding": {
+                        "type": "object",
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "const": "owner",
+                                "type": "string"
+                              },
+                              {
+                                "const": "self",
+                                "type": "string"
+                              },
+                              {
+                                "const": "other",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "profile": {
+                            "minLength": 1,
+                            "maxLength": 256,
+                            "type": "string"
+                          },
+                          "timerId": {
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "type": "string"
+                          },
+                          "scheduleId": {
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "type": "string"
+                          }
+                        }
+                      },
                       "channelContext": {
                         "type": "object",
                         "patternProperties": {
@@ -6916,6 +7111,45 @@
                             "items": {
                               "minLength": 1,
                               "type": "string"
+                            }
+                          },
+                          "wakeStanding": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "anyOf": [
+                                  {
+                                    "const": "owner",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "self",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "other",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "profile": {
+                                "minLength": 1,
+                                "maxLength": 256,
+                                "type": "string"
+                              },
+                              "timerId": {
+                                "minLength": 1,
+                                "maxLength": 128,
+                                "type": "string"
+                              },
+                              "scheduleId": {
+                                "minLength": 1,
+                                "maxLength": 128,
+                                "type": "string"
+                              }
                             }
                           },
                           "channelContext": {
@@ -8269,6 +8503,45 @@
                             "items": {
                               "minLength": 1,
                               "type": "string"
+                            }
+                          },
+                          "wakeStanding": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "anyOf": [
+                                  {
+                                    "const": "owner",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "self",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "other",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "profile": {
+                                "minLength": 1,
+                                "maxLength": 256,
+                                "type": "string"
+                              },
+                              "timerId": {
+                                "minLength": 1,
+                                "maxLength": 128,
+                                "type": "string"
+                              },
+                              "scheduleId": {
+                                "minLength": 1,
+                                "maxLength": 128,
+                                "type": "string"
+                              }
                             }
                           },
                           "channelContext": {

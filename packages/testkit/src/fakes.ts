@@ -200,23 +200,44 @@ export const fakeHarnessCaps: HarnessCaps = {
   switchProfileMidSession: true,
 };
 
+export interface FakeHarnessOptions {
+  /** Override reported capabilities (merged over `fakeHarnessCaps`). */
+  caps?: Partial<HarnessCaps>;
+  /**
+   * Like real Claude Code (`switchProfileMidSession: false`): fixes the session's profile when
+   * `open()` runs and refuses any subsequent `startTurn()` whose `run.profile` differs from the
+   * opened profile (throwing the same error shape that produces `start_failed`).
+   */
+  fixedProfile?: boolean;
+}
+
 /** Scripted harness for testing the session layer. */
 export class FakeHarness implements HarnessAdapter {
   readonly sessions: FakeHarnessSession[] = [];
+  private readonly capsValue: HarnessCaps;
+  private readonly fixedProfile: boolean;
   constructor(
     private readonly script: FakeTurnScript = async (t) => {
       const text = t.inputs.flatMap((i) => i.content).map((c) => (c.type === 'text' ? c.text : '')).join(' ');
       t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
     },
     readonly id = 'fake',
-  ) {}
+    options: FakeHarnessOptions = {},
+  ) {
+    this.fixedProfile = options.fixedProfile === true;
+    this.capsValue = {
+      ...fakeHarnessCaps,
+      ...(this.fixedProfile ? { switchProfileMidSession: false } : {}),
+      ...options.caps,
+    };
+  }
 
   async probe() {
-    return { version: '0.0.0', caps: fakeHarnessCaps };
+    return { version: '0.0.0', caps: this.capsValue };
   }
 
   async open(args: HarnessOpenArgs): Promise<HarnessSession> {
-    const s = new FakeHarnessSession(args, this.script);
+    const s = new FakeHarnessSession(args, this.script, { fixedProfile: this.fixedProfile, harnessId: this.id });
     this.sessions.push(s);
     return s;
   }
@@ -225,13 +246,22 @@ export class FakeHarness implements HarnessAdapter {
 export class FakeHarnessSession implements HarnessSession {
   readonly queue = new AsyncQueue<HarnessEvent>();
   readonly events: AsyncIterable<HarnessEvent> = this.queue;
+  readonly openedProfile: string;
+  readonly startedRuns: RunSpec[] = [];
   private pending = new Map<string, (d: Decision) => void>();
   private active: { turnId: string; ctl: AbortController } | undefined;
+  private readonly fixedProfile: boolean;
+  private readonly harnessId: string;
 
   constructor(
     readonly args: HarnessOpenArgs,
     private readonly script: FakeTurnScript,
-  ) {}
+    opts: { fixedProfile?: boolean; harnessId?: string } = {},
+  ) {
+    this.openedProfile = args.run.profile;
+    this.fixedProfile = opts.fixedProfile === true;
+    this.harnessId = opts.harnessId ?? args.run.harness;
+  }
 
   nativeId() {
     return `native-${this.args.sessionKey}`;
@@ -250,9 +280,16 @@ export class FakeHarnessSession implements HarnessSession {
 
   async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
     if (this.active) throw new Error('turn already active');
+    const effectiveRun = run ?? this.args.run;
+    if (this.fixedProfile && effectiveRun.profile !== this.openedProfile) {
+      throw new Error(
+        `profile "${effectiveRun.profile}" changes tool permissions; ${this.harnessId} fixes them at launch (opened with "${this.openedProfile}"), reopen the session instead`,
+      );
+    }
+    this.startedRuns.push(effectiveRun);
     const ctl = new AbortController();
     this.active = { turnId, ctl };
-    this.push({ t: 'turn.started', turnId, inputIds: inputs.map((i) => i.inputId), replyRoute: inputs[0]?.replyRoute ?? null, run: run ?? this.args.run }, { turnId });
+    this.push({ t: 'turn.started', turnId, inputIds: inputs.map((i) => i.inputId), replyRoute: inputs[0]?.replyRoute ?? null, run: effectiveRun }, { turnId });
     void (async () => {
       let status: 'completed' | 'interrupted' | 'failed' = 'completed';
       let usage: unknown;

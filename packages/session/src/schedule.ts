@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { InputRecord, Origin, ReplyRoute, ScheduleDraft, ScheduleWhen, TimerPauseReason } from '@agents-io/protocol';
+import type { InputRecord, Origin, ReplyRoute, ScheduleDraft, ScheduleWhen, TimerPauseReason, WakeStanding } from '@agents-io/protocol';
 import type { CommandHooks, CommandResult, Lane } from './lane.js';
 
 /*
@@ -50,6 +50,8 @@ export interface Schedule extends Required<Pick<ScheduleDraft, 'when' | 'text'>>
   paused?: boolean;
   pausedAt?: number;
   pauseReason?: TimerPauseReason;
+  /** Kernel-computed wake standing captured at arm time for `action: 'turn'` schedules. */
+  wakeStanding?: WakeStanding;
 }
 
 /** Why a firing did not go out (`Schedule.lastFailure`). */
@@ -308,7 +310,7 @@ export class ScheduleRegistry {
   }
 
   /** Adds or replaces a schedule; returns it with its first `nextAt`. `module`: a peer's, the module it is set through (`Schedule.module`). */
-  put(d: ScheduleDraft, createdBy: string, id?: string, module?: string): Schedule {
+  put(d: ScheduleDraft, createdBy: string, id?: string, module?: string, wakeStanding?: WakeStanding): Schedule {
     checkDraft(d, this.timeZone);
     const now = this.now();
     const s: Schedule = {
@@ -324,6 +326,7 @@ export class ScheduleRegistry {
       ...(d.meta ? { meta: d.meta } : {}),
       createdBy,
       ...(module !== undefined ? { module } : {}),
+      ...(wakeStanding !== undefined ? { wakeStanding } : {}),
       createdAt: now,
       nextAt: null,
     };
@@ -476,8 +479,15 @@ export class ScheduleRegistry {
         }
         if (next === null) this.db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
         else if (fired) {
-          const { lastFailure: _f, ...rest } = s;
-          this.db.prepare('UPDATE schedules SET next_at = ?, last_fired_at = ?, def = ? WHERE id = ?').run(next, at, definition(rest), id);
+          // Preserve a post-admission wake start failure (`recordWakeFailure`) recorded synchronously for this same `scheduledAt`.
+          const preserveFailure = s.lastFailure !== undefined && s.lastFailure.scheduledAt === scheduledAt;
+          const nextDef = preserveFailure ? s : (({ lastFailure: _f, ...rest }) => rest)(s);
+          this.db.prepare('UPDATE schedules SET next_at = ?, last_fired_at = ?, def = ? WHERE id = ?').run(
+            next,
+            preserveFailure ? (s.lastFiredAt ?? null) : at,
+            definition(nextDef),
+            id,
+          );
         } else if (reason !== undefined) {
           this.db.prepare('UPDATE schedules SET next_at = ?, def = ? WHERE id = ?').run(next, definition({ ...s, lastFailure: { scheduledAt, at, reason } }), id);
         } else this.db.prepare('UPDATE schedules SET next_at = ? WHERE id = ?').run(next, id);
@@ -489,6 +499,18 @@ export class ScheduleRegistry {
       throw e;
     }
     return stays;
+  }
+
+  /**
+   * Record a post-admission turn start failure (`input.rejected` / `start_failed`) onto `lastFailure`
+   * if the schedule still exists (e.g. recurring or kept). Returns `true` if updated.
+   */
+  recordWakeFailure(id: string, scheduledAt: number, at: number, reason: string): boolean {
+    const s = this.get(id);
+    if (!s) return false;
+    if (s.lastFailure && s.lastFailure.scheduledAt === scheduledAt) return false;
+    this.db.prepare('UPDATE schedules SET def = ? WHERE id = ?').run(definition({ ...s, lastFailure: { scheduledAt, at, reason } }), id);
+    return true;
   }
 
   /** A missed firing that is skipped: the schedule moves on without firing. */
@@ -538,9 +560,9 @@ export interface ScheduleDispatcherOptions {
     s: Schedule,
     scheduledAt: number,
   ) =>
-    | { action: 'allow'; footer?: string; decided?: CommandHooks['decided'] }
+    | { action: 'allow'; footer?: string; decided?: CommandHooks['decided']; wakeStanding?: WakeStanding }
     | { action: 'skip' }
-    | Promise<{ action: 'allow'; footer?: string; decided?: CommandHooks['decided'] } | { action: 'skip' }>;
+    | Promise<{ action: 'allow'; footer?: string; decided?: CommandHooks['decided']; wakeStanding?: WakeStanding } | { action: 'skip' }>;
   /** Called if `decided` throws a `self_wake_limit` error inside `Hub.batch`, so the host can trip the circuit breaker cleanly. */
   onTurnSelfWakeLimit?: (s: Schedule, err: unknown) => void;
   /** The wait before a failed firing is tried again: `minMs` (default 10 s), doubled each time, at most `maxMs` (default 15 min). */
@@ -795,13 +817,23 @@ export class ScheduleDispatcher {
       return true;
     }
     let decided: CommandHooks['decided'] | undefined;
+    let wakeStanding: WakeStanding | undefined = s.wakeStanding;
     if (this.o.beforeTurnFire) {
       const decision = await this.o.beforeTurnFire(s, scheduledAt);
       if (decision.action === 'skip') return false;
       if (decision.footer) text += `\n${decision.footer}`;
       decided = decision.decided;
+      if (decision.wakeStanding !== undefined) wakeStanding = decision.wakeStanding;
     }
-    const input: InputRecord = { inputId, origin, content: [{ type: 'text', text }], replyRoute, source: { kind: 'timer' }, channelContext };
+    const input: InputRecord = {
+      inputId,
+      origin,
+      content: [{ type: 'text', text }],
+      replyRoute,
+      source: { kind: 'timer' },
+      ...(wakeStanding !== undefined ? { wakeStanding: { ...wakeStanding, scheduleId: s.id } } : {}),
+      channelContext,
+    };
     const key = s.target!.sessionKey;
     const lane = await this.o.lanes(key);
     await lane.notice(`schedule ${s.id}: ${missed ? 'missed firing, ' : ''}due ${new Date(scheduledAt).toISOString()}`, 'primary');

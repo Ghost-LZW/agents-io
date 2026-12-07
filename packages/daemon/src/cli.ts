@@ -3618,6 +3618,7 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
       e.code === 'no_waiter' ||
       e.code === 'bad_request' ||
       e.code === 'self_wake_limit' ||
+      e.code === 'profile_mismatch' ||
       e.code === 'expired' ||
       e.code === 'ambiguous' ||
       e.code === 'consent_required' ||

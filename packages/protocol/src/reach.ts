@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ObservePane } from './events.js';
+import { WakeStandingKind } from './inbound.js';
 import { Waiter } from './wait.js';
 
 /*
@@ -175,6 +176,8 @@ export const ListenTimer = Type.Object({
   pauseReason: Type.Optional(TimerPauseReason),
   deliveredAt: Type.Optional(Type.Number()),
   deliveryError: Type.Optional(Type.String()),
+  wakeStanding: Type.Optional(WakeStandingKind),
+  wakeProfile: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   madeBy: Type.String(),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 });

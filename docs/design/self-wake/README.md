@@ -698,5 +698,73 @@ rows (`WN-9`) delivered through existing `notices.read` / `KernelContext.notices
 
 | Notice `code` | Deterministic `eventId` | When emitted | Suggested UI / relay action |
 |---|---|---|---|
-| `timer.undeliverable` | `timer_undeliverable:<timerId>` | A due timer's target cannot be resumed (`session_ended`, `session_archived`, `machine_revoked`, `agent_unavailable`, `shared_session`). | Show one-line status with session key, timer note, and reason; no retry action needed (timer is settled). |
+| `timer.undeliverable` | `timer_undeliverable:<timerId>` | A due timer's target cannot be resumed (`session_ended`, `session_archived`, `machine_revoked`, `agent_unavailable`, `shared_session`), a non-owner wake mismatches a stronger fixed open profile (`profile_mismatch`), or the admitted wake turn fails to start (`start_failed` / `input.rejected`). | Show one-line status with session key, timer note, and reason; no retry action needed (timer is settled with `deliveryError`). |
+| `schedule.undeliverable` | `schedule_undeliverable:<scheduleId>:<scheduledAt>` | A due turn-schedule cannot start (profile mismatch on a fixed-profile session, or post-admission `start_failed` / `input.rejected`). | Show one-line status with session key, schedule id, and reason. |
 | `timer.self_wake_limit` | `self_wake_limit:<sessionKey>:<trippedAt>` | A session reached `maxConsecutiveSelfWakes` without human or external-channel input and its remaining self-set timers (and agent self-turn schedules) were auto-paused. | Show session key, streak count, paused count, and quick actions for **Resume** (`timer.resume` / `schedule.resume`) or **Cancel** (`timer.cancel` / `schedule.remove`). |
+
+---
+
+## 7. Wake Standing, Fixed-Profile Harnesses, and Start-Failure Visibility
+
+### 7.1 The standing rule (timers and turn schedules)
+
+Some harnesses fix tool permissions at process launch (`HarnessCaps.switchProfileMidSession === false`,
+e.g. Claude Code) and refuse any later turn whose planned `RunSpec.profile` differs from the open
+session's launch profile (`start_failed`). A wake input (`system:timer` or `schedule:<id>`) must
+therefore carry the standing of whoever set it, **never more**, while keeping `origin.kind === 'system'`
+so `ID-1`, `ID-2`, `ID-7`, `HC-4`, `observedRefusal`, and self-wake streak accounting remain honest:
+
+1. **Owner / host / config (`wakeStanding: { kind: 'owner' }`):**
+   Wakes with owner standing (`defaultPolicy.plan` → `'bypass'`, `Gateway.withRunOverride` applies
+   session/preset/agent owner profile overrides while still respecting `forcedIsolated`, and
+   `defaultPolicy.outbound` treats it as owner standing).
+2. **Self (`wakeStanding: { kind: 'self', profile }`):**
+   A timer or turn schedule set by a session for itself captures the session's open/last profile at
+   arm time (stored durably in `listen_timers.wake_standing` / `wake_profile` and
+   `Schedule.wakeStanding`; `'restricted'` if no turn has run yet or `forcedIsolated` is active).
+   It wakes under that captured profile — adding no power (the session already runs there and the
+   note is its own text) and never escalating if a restricted session later receives an owner turn
+   on a switchable harness.
+3. **Anyone else (`wakeStanding: { kind: 'other', profile }`):**
+   Never lets a non-owner's text run under a stronger profile than that party has (`defaultPolicy.plan`
+   always resolves `'restricted'`, `withRunOverride` never applies owner overrides).
+   - **Arm-time refusal on fixed-profile sessions:** if the target session is currently open on a
+     harness with `switchProfileMidSession === false` under a different profile than the caller's
+     standing allows, `addTimer` and `putSchedule` (`action: 'turn'`) refuse immediately with
+     `code: 'profile_mismatch'` (CLI exit `65`), stating both profiles, why it is refused, and what
+     to do (ask the owner, reopen under the weaker profile, or send a notice without starting a turn).
+   - **Delivery-time defense-in-depth:** if a non-owner timer or turn schedule was armed while the
+     session was closed and the session later opened under a stronger fixed profile before firing,
+     delivery refuses starting a turn (`profile_mismatch`), settles the timer as `'dropped'` with
+     `deliveryError` (or fails the schedule firing with `FinalFiringError` + `lastFailure`), and
+     emits one owner feed notice.
+   - **Switchable harnesses (`switchProfileMidSession === true`):** allowed at arm time and runs
+     the wake turn under the caller's weaker profile (`'restricted'`).
+4. **Isolation & anti-spoofing:**
+   - `InputRecord.wakeStanding` is strictly kernel-stamped (never accepted from `ClientInput` or
+     `InboundEnvelope`) and honored by `trustedWakeStanding` **only** when `origin.kind === 'system'`
+     and `origin.adapter` is `'timer'` or `'schedule'`.
+   - `Lane.batchKey` returns `null` for timer and schedule wakes so each wake runs as its own turn
+     and never mixes standing with another input.
+
+### 7.2 Start-failure visibility and self-wake streak accounting
+
+If an admitted wake (`wake:timer:<id>` or `schedule:<id>:<scheduledAt>`) still cannot start for any
+reason after Phase 2 admission (e.g. `start_failed` locally or on a remote executor, `ensureSession` /
+`policy.plan` error, or `input.rejected` with `not_consumed` / `ambiguous`):
+
+- **Durable state updated:** `ListenManager.recordTimerStartFailure(timerId, reason)` records the
+  sanitized error in `listen_timers.delivery_error`, clears `delivered_at`, and marks the
+  corresponding `listen_items` row `'dropped'` (idempotently). For turn schedules,
+  `ScheduleRegistry.recordWakeFailure` records `lastFailure` (when the schedule row still exists)
+  and logs a `notice` on `schedule:<id>`.
+- **Single owner feed notice:** `Gateway` correlates the failed/ambiguous `turn.completed.error`
+  with the immediately following `input.rejected`, suppresses the generic `turn.failed` notice when
+  every input of the failed turn was an unconsumed wake, and emits **exactly one** idempotent `WN-9`
+  notice (`timer.undeliverable` / `schedule.undeliverable`) naming the timer/schedule, target, and
+  reason.
+- **Self-wake streak decision:** A failed self-wake **still counts** toward `maxConsecutiveSelfWakes`
+  (it is not refunded). Keeping the counter monotonic guarantees that a broken harness or
+  misconfigured session with pre-armed timers or a recurring self-turn schedule still trips the
+  circuit-breaker after `maxConsecutiveSelfWakes` attempts instead of looping forever and flooding
+  the owner's feed; any human message or owner `resume` resets the streak cleanly.

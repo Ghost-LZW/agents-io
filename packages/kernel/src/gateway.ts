@@ -194,7 +194,10 @@ import {
   type TopicSwitchFrame,
   type TurnContext,
   type TurnProvenance,
+  type WakeStanding,
+  type WakeStandingKind,
   type Watch,
+  cleanOneLine,
   type WatchAgentEventType,
   type WatchDraft,
   type WatchListFilter,
@@ -257,6 +260,7 @@ import {
   WatchDispatcher,
   WatchRegistry,
   defaultPolicy,
+  trustedWakeStanding,
   OWNER_LABEL,
   ownerPrincipalsOf,
   parseQuestionActionId,
@@ -327,7 +331,7 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { RequestWaitStore } from './request-wait.js';
 import { AppointedAgentManager, type ExecutionInspection } from './appointed.js';
-import { DEFAULT_WAITS, KernelWaits } from './waits.js';
+import { DEFAULT_WAITS, KernelWaits, agentSessionOf } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
 import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
 import { SessionTokenStore } from './session-tokens.js';
@@ -1017,8 +1021,12 @@ export class Gateway {
   /** Live active turns observed in this daemon process (`sessionKey` -> turn tracking for feature `feed.turns`). */
   private readonly liveTurns = new Map<
     string,
-    { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; lastAnswer?: string }
+    { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; consumedInputIds: Set<string>; lastAnswer?: string }
   >();
+  /** Recent turn start failure error per `(sessionKey, inputId)` to enrich the immediately following `input.rejected`. */
+  private readonly recentWakeTurnFailures = new Map<string, { code?: string; message?: string; at: number }>();
+  /** Latest failed/ambiguous turn error per session (fallback when `turn.started` predated this daemon process). */
+  private readonly recentSessionTurnErrors = new Map<string, { code?: string; message?: string; at: number }>();
   /** Parked topic sessions whose lane closes when this fires (`topics.parkedIdleMs`). */
   private readonly parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -1551,6 +1559,8 @@ export class Gateway {
         return this.isHostedTarget(target);
       },
       canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
+      resolveTimerStanding: (target, origin) => this.resolveTimerStanding(target, origin),
+      checkTimerDeliveryProfile: (target, timer) => this.checkTimerDeliveryProfile(target, timer),
       isMachineLive: (machine) => (rl?.isMachineLive ? rl.isMachineLive(machine) : this.isMachineLive(machine)),
       deliverSystemInput: (target, text, items, markDelivered) => this.deliverListenSystemInput(target, text, items, markDelivered),
       deliverTimerInput: (target, text, item, timer, channelContext, markDelivered) =>
@@ -1707,24 +1717,32 @@ export class Gateway {
       if (b.t === 'notice' && b.code === 'session_ended') {
         this.listen.markTargetDead(e.sessionKey);
         this.liveTurns.delete(e.sessionKey);
+        this.recentSessionTurnErrors.delete(e.sessionKey);
       } else if ((b.t === 'turn.completed' || (b.t === 'session.state' && b.state === 'idle')) && this.listen.manager.pendingCount(e.sessionKey) > 0) {
         this.listen.manager.triggerDelivery(e.sessionKey);
       }
       if (b.t === 'turn.started') {
+        this.recentSessionTurnErrors.delete(e.sessionKey);
+        for (const id of b.inputIds) this.recentWakeTurnFailures.delete(`${e.sessionKey}\0${id}`);
         if (e.ts >= this.startedAt && this.isOurSession(e.sessionKey)) {
           this.liveTurns.set(e.sessionKey, {
             turnId: b.turnId,
             startedAt: e.ts,
             wallAt: Date.now(),
             inputIds: [...b.inputIds],
+            consumedInputIds: new Set(),
           });
         } else {
           this.liveTurns.delete(e.sessionKey);
         }
       } else if (b.t === 'input.consumed') {
+        for (const id of b.inputIds) this.recentWakeTurnFailures.delete(`${e.sessionKey}\0${id}`);
         const live = this.liveTurns.get(e.sessionKey);
         if (live && live.turnId === b.turnId) {
-          live.inputIds.push(...b.inputIds);
+          for (const id of b.inputIds) {
+            live.consumedInputIds.add(id);
+            if (!live.inputIds.includes(id)) live.inputIds.push(id);
+          }
         }
       } else if (b.t === 'text.snapshot') {
         const live = this.liveTurns.get(e.sessionKey);
@@ -1739,12 +1757,34 @@ export class Gateway {
         ) {
           live.lastAnswer = b.text.trim();
         }
+      } else if (b.t === 'input.rejected') {
+        this.handleWakeInputRejected(e.sessionKey, b, e.ts);
       }
       if (b.t === 'turn.completed') {
         this.dispatches.settleDoneRequests((id) => this.waits.dispatcher.registry.get(id)?.state === 'done', e.ts);
+        if ((b.status === 'failed' || b.status === 'ambiguous') && b.error) {
+          this.recentSessionTurnErrors.set(e.sessionKey, {
+            ...(b.error.code !== undefined ? { code: b.error.code } : {}),
+            ...(b.error.message !== undefined ? { message: b.error.message } : {}),
+            at: e.ts,
+          });
+          if (this.recentSessionTurnErrors.size > 256) {
+            const oldest = this.recentSessionTurnErrors.keys().next().value;
+            if (oldest !== undefined) this.recentSessionTurnErrors.delete(oldest);
+          }
+        } else {
+          this.recentSessionTurnErrors.delete(e.sessionKey);
+        }
         const live = this.liveTurns.get(e.sessionKey);
         if (live && live.turnId === b.turnId) {
           this.liveTurns.delete(e.sessionKey);
+          if ((b.status === 'failed' || b.status === 'ambiguous') && b.error) {
+            for (const id of live.inputIds) {
+              if (!live.consumedInputIds.has(id) && (id.startsWith('wake:timer:') || id.startsWith('schedule:'))) {
+                this.rememberWakeTurnFailure(e.sessionKey, id, b.error, e.ts);
+              }
+            }
+          }
           this.maybeWriteTurnFeedNotice(e, b, live);
         } else {
           this.liveTurns.delete(e.sessionKey);
@@ -1760,9 +1800,22 @@ export class Gateway {
       toHost: (s, input) => this.scheduledToHost(s, input),
       beforeTurnFire: (s) => {
         const key = s.target?.sessionKey;
-        if (!key || s.action !== 'turn' || s.createdBy !== `session:${key}`) return { action: 'allow' };
+        if (!key || s.action !== 'turn') return { action: 'allow' };
+        const standing = this.scheduleWakeStanding(key, s);
+        if (standing.kind === 'other') {
+          const openInfo = this.sessionOpenProfile(key);
+          const wanted = standing.profile ?? 'restricted';
+          if (openInfo.open && openInfo.profile !== undefined && openInfo.fixedProfile && wanted !== openInfo.profile) {
+            throw new FinalFiringError(
+              `profile_mismatch: session ${key} is open under "${openInfo.profile}" on a fixed-profile harness and cannot run a non-owner schedule under "${wanted}"`,
+            );
+          }
+        }
+        if (s.createdBy !== `session:${key}`) {
+          return { action: 'allow', wakeStanding: { ...standing, scheduleId: s.id } };
+        }
         const max = this.listen.manager.limits.maxConsecutiveSelfWakes;
-        if (max <= 0) return { action: 'allow' };
+        if (max <= 0) return { action: 'allow', wakeStanding: { ...standing, scheduleId: s.id } };
         const streak = this.listen.manager.getStreak(key);
         if (streak.count >= max) {
           const trip = this.listen.manager.tripSelfWakeLimit(key);
@@ -1781,6 +1834,7 @@ export class Gateway {
             : undefined;
         return {
           action: 'allow',
+          wakeStanding: { ...standing, scheduleId: s.id },
           ...(footer ? { footer } : {}),
           decided: (res) => {
             if (res.ok) this.listen.manager.incrementSelfWakeStreakInTx(key);
@@ -3975,7 +4029,10 @@ export class Gateway {
       ...policy,
       plan: async (draft) => {
         const p = await policy.plan(draft);
-        return { ...agentRun(agent, inst), profile: agent.profile ?? p.profile };
+        // Preserve the captured open profile on a self-wake so `agent.profile` neither escalates a
+        // downgraded session nor breaks an owner-upgraded session on a fixed-profile harness (`ID-6`, `WN-3`).
+        const isSelfWake = draft.inputs.length > 0 && draft.inputs.every((i) => trustedWakeStanding(i)?.kind === 'self');
+        return { ...agentRun(agent, inst), profile: isSelfWake ? p.profile : (agent.profile ?? p.profile) };
       },
     };
   }
@@ -6247,7 +6304,8 @@ ${a.summary}` }],
   private loadConfigSchedules(): void {
     for (const d of this.o.config.schedules) {
       try {
-        const s = this.schedules.registry.put(d, 'config');
+        const wakeStanding: WakeStanding | undefined = (d.action ?? 'turn') === 'turn' ? { kind: 'owner' } : undefined;
+        const s = this.schedules.registry.put(d, 'config', undefined, undefined, wakeStanding);
         this.log('info', `schedule ${s.id}: ${s.action}${s.target ? ` → ${s.target.sessionKey}` : ''}, next ${s.nextAt === null ? 'never' : new Date(s.nextAt).toISOString()}`);
       } catch (e) {
         this.log('warn', `config schedule ${d.id}: ${(e as Error).message}`);
@@ -6296,12 +6354,25 @@ ${a.summary}` }],
    * Logged, and recorded in the schedule's log (`schedule:<id>`, where its sends settle) as a notice (best effort).
    */
   private scheduleFailed(s: Schedule, scheduledAt: number, err: unknown, kept = false): void {
-    const message = `schedule ${s.id}: the firing due ${new Date(scheduledAt).toISOString()} was not delivered, not tried again${kept ? ' until the next start' : ''}: ${(err as Error)?.message ?? String(err)}`;
+    const rawReason = (err as Error)?.message ?? String(err);
+    const message = `schedule ${s.id}: the firing due ${new Date(scheduledAt).toISOString()} was not delivered, not tried again${kept ? ' until the next start' : ''}: ${rawReason}`;
     this.log('warn', message);
     try {
       this.hub.append(`schedule:${s.id}`, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', visibility: 'operators', body: { t: 'notice', code: 'other', message } });
     } catch (e) {
       this.log('warn', `schedule ${s.id}: could not record the failed firing: ${(e as Error).message}`);
+    }
+    if (s.action === 'turn' && s.target?.sessionKey) {
+      const safeReason = cleanOneLine(redactLine(rawReason), 300) || 'delivery_failed';
+      this.waits.addOwnerNotice(
+        `schedule_undeliverable:${s.id}:${scheduledAt}`,
+        {
+          code: 'schedule.undeliverable',
+          text: `Scheduled wake ${s.id} for ${s.target.sessionKey} could not start (${safeReason}): "${cleanOneLine(s.text, 160)}"`,
+          target: s.target.sessionKey,
+        },
+        s.target.sessionKey,
+      );
     }
   }
 
@@ -6566,7 +6637,10 @@ ${a.summary}` }],
           const effort = r.effort ?? inst?.effort;
           run = { ...run, ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) };
         }
-        const allOwner = d.inputs.length > 0 && d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL));
+        const allOwner =
+          d.inputs.length > 0 &&
+          d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL) || trustedWakeStanding(i)?.kind === 'owner');
+        const allSelfWake = d.inputs.length > 0 && d.inputs.every((i) => trustedWakeStanding(i)?.kind === 'self');
         const forcedIsolated = this.moduleSessionIsolated.get(sessionKey) === true;
         const agent = this.sessionAgent(sessionKey);
         const useAgentDefaults = !set && namedInstance(o) === undefined && o.named?.source !== 'catalog';
@@ -6577,7 +6651,10 @@ ${a.summary}` }],
           ? 'restricted'
           : ((allOwner ? (o.profile ?? (set ? set.preset.profile : useAgentDefaults ? agentDefaultProfile : undefined)) : undefined) ?? run.profile);
         const remoteProfiles = remoteInst ? remoteLaunchOf(remoteInst)?.profiles : undefined;
-        const rp = remoteProfiles && Object.hasOwn(remoteProfiles, hostProfile) ? remoteProfiles[hostProfile] : undefined;
+        let rp = remoteProfiles && Object.hasOwn(remoteProfiles, hostProfile) ? remoteProfiles[hostProfile] : undefined;
+        if (!rp && allSelfWake && remoteProfiles && hostProfile !== 'restricted') {
+          rp = Object.values(remoteProfiles).find((entry) => entry?.profile === hostProfile);
+        }
         const model = (o.model || undefined) ?? set?.preset.model ?? (sameAsAgent ? agent?.model : undefined) ?? rp?.model ?? run.model;
         const effort = o.effort ?? set?.preset.effort ?? (sameAsAgent ? agent?.effort : undefined) ?? rp?.effort ?? run.effort;
         const mode = o.mode ?? rp?.mode ?? run.mode;
@@ -8554,12 +8631,22 @@ ${a.summary}` }],
   private maybeWriteTurnFeedNotice(
     e: SessionEvent,
     b: BodyOf<'turn.completed'>,
-    live: { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; lastAnswer?: string },
+    live: { turnId: string; startedAt: number; wallAt: number; inputIds: string[]; consumedInputIds: Set<string>; lastAnswer?: string },
   ): void {
     if (this.stopped) return;
     if (e.visibility !== 'participants') return;
     if (b.status !== 'completed' && b.status !== 'failed') return;
     const failed = b.status === 'failed';
+    if (
+      failed &&
+      live.consumedInputIds.size === 0 &&
+      live.inputIds.some((id) => id.startsWith('wake:timer:') || id.startsWith('schedule:'))
+    ) {
+      // Unconsumed wake turn failures (even when passive context records were handed alongside the
+      // single unbatched wake input) are reported once by `handleWakeInputRejected` with the
+      // timer/schedule id and reason (never duplicated with a generic `turn.failed` notice).
+      return;
+    }
     if (!failed) {
       const thresholdMs = this.turnNoticeThresholdMs();
       if (thresholdMs <= 0) return;
@@ -10128,6 +10215,298 @@ ${a.summary}` }],
     return 'deferred';
   }
 
+  /** Whether `origin` carries owner standing for timers/schedules (owner principal, host connection, or system config). */
+  private isOwnerStanding(origin: Origin): boolean {
+    if (origin.kind === 'peer') return false;
+    if (isHostOrigin(origin) || (origin.kind === 'system' && origin.adapter === 'config')) return true;
+    const owners = this.ownerPrincipals();
+    return this.ownerOrHost(origin, owners);
+  }
+
+  /**
+   * Latest verified logged `turn.started.run.profile` for `target`, scanning backwards from the log head.
+   * Ignores any `turn.started` whose `turn.completed` ended in `start_failed` or failed/ambiguous with
+   * zero consumed inputs so an unstarted turn can never escalate or corrupt wake standing.
+   */
+  private sessionLastLoggedProfile(target: string): string | undefined {
+    const log = this.hub.log;
+    const head = log.head(target);
+    const floor = log.floor(target);
+    const consumedTurns = new Set<string>();
+    const startFailedTurns = new Set<string>();
+    const failedOrAmbiguousTurns = new Set<string>();
+    for (let to = head; to > floor; to -= HOLDER_SCAN) {
+      const from = Math.max(floor, to - HOLDER_SCAN);
+      const events = log.read(target, from, to - from).filter((e) => e.seq <= to);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const b = events[i]!.body;
+        if (b.t === 'input.consumed') {
+          consumedTurns.add(b.turnId);
+        } else if (b.t === 'turn.completed') {
+          if (b.error?.code === 'start_failed') startFailedTurns.add(b.turnId);
+          else if (b.status === 'failed' || b.status === 'ambiguous') failedOrAmbiguousTurns.add(b.turnId);
+        } else if (b.t === 'turn.started' && b.run?.profile) {
+          const unstarted = startFailedTurns.has(b.turnId) || (failedOrAmbiguousTurns.has(b.turnId) && !consumedTurns.has(b.turnId));
+          if (!unstarted) return b.run.profile;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /** Current open/last verified profile of `target` and whether its harness fixes profile at launch. */
+  private sessionOpenProfile(target: string): { open: boolean; profile?: string; fixedProfile: boolean } {
+    const forcedIsolated = this.moduleSessionIsolated.get(target) === true;
+    const lane = this.lanes.get(target);
+    const openProf = lane?.openProfile();
+    const lastProf = openProf ?? lane?.lastProfile() ?? this.sessionLastLoggedProfile(target);
+    const canSwitch = lane?.canSwitchProfileMidSession();
+    let fixedProfile = false;
+    if (canSwitch !== undefined) {
+      fixedProfile = !canSwitch;
+    } else if (openProf !== undefined) {
+      // Fail closed while a session is open and harness caps are unprobed/assumed (e.g. remote before hello.inventory).
+      fixedProfile = true;
+    } else {
+      const info = this.listenTargetInfo(target);
+      if (info?.observed) fixedProfile = true;
+    }
+    return {
+      open: openProf !== undefined,
+      ...(forcedIsolated ? { profile: 'restricted' } : lastProf !== undefined ? { profile: lastProf } : {}),
+      fixedProfile,
+    };
+  }
+
+  /** Side-effect-free profile resolution for `origin` targeting `target` (mirrors `agentPolicy` + `withRunOverride`). */
+  private async planProfileForOrigin(target: string, origin: Origin): Promise<string> {
+    if (this.moduleSessionIsolated.get(target) === true) return 'restricted';
+    try {
+      const agent = this.laneInfo.get(target)?.agent ?? this.pickAgent(target, undefined);
+      const basePolicy = this.agentPolicy(agent);
+      const probe: InputRecord = {
+        inputId: 'wake_probe',
+        origin,
+        content: [{ type: 'text', text: '' }],
+        replyRoute: null,
+        channelContext: {},
+      };
+      const run = await basePolicy.plan({ sessionKey: target, inputs: [probe] });
+      const o = this.runOverride(target);
+      const set = this.overridePreset(o);
+      const chosen = this.chosenRun(target, o, set);
+      const allOwner = origin.kind !== 'peer' && origin.principal?.labels.includes(OWNER_LABEL) === true;
+      const useAgentDefaults = !set && namedInstance(o) === undefined && o.named?.source !== 'catalog';
+      const remoteInst = this.remoteInstanceForSession(target, o, set, chosen?.run.harness ?? run.harness, agent);
+      const agentDefaultProfile = agent?.profile ?? agent?.presetProfile;
+      const hostProfile =
+        (allOwner ? (o.profile ?? (set ? set.preset.profile : useAgentDefaults ? agentDefaultProfile : undefined)) : undefined) ??
+        run.profile;
+      const remoteProfiles = remoteInst ? remoteLaunchOf(remoteInst)?.profiles : undefined;
+      const rp = remoteProfiles && Object.hasOwn(remoteProfiles, hostProfile) ? remoteProfiles[hostProfile] : undefined;
+      return rp?.profile ?? hostProfile;
+    } catch {
+      return 'restricted';
+    }
+  }
+
+  /**
+   * Resolve the standing a timer or turn-schedule will carry when it wakes `target` (`WN-3`, `ID-6`, `SC-3`):
+   * - Owner / host / config -> `{ kind: 'owner' }` (wakes as owner).
+   * - Target session itself -> `{ kind: 'self', profile }` where `profile` is the session's open/last profile
+   *   (adds no power: the session already runs there and the note is its own text).
+   * - Anyone else -> `{ kind: 'other', profile: wanted }` (never stronger than that party's standing); if the
+   *   target session is currently open on a fixed-profile harness under a different profile, refuse at arm time
+   *   with an actionable error saying why and what to do.
+   */
+  private async resolveWakeStanding(
+    target: string,
+    origin: Origin,
+    kindLabel: 'timer' | 'schedule',
+  ): Promise<{ ok: true; standing: WakeStanding } | { ok: false; code: string; message: string }> {
+    if (this.isOwnerStanding(origin)) {
+      return { ok: true, standing: { kind: 'owner' } };
+    }
+    const self = agentSessionOf(origin);
+    if (self !== undefined && self === target) {
+      const info = this.sessionOpenProfile(target);
+      return { ok: true, standing: { kind: 'self', profile: info.profile ?? 'restricted' } };
+    }
+    const wanted = await this.planProfileForOrigin(target, origin);
+    const info = this.sessionOpenProfile(target);
+    if (info.open && info.profile !== undefined && info.fixedProfile && wanted !== info.profile) {
+      return {
+        ok: false,
+        code: 'profile_mismatch',
+        message: `cannot set ${kindLabel} for ${target}: session is open under profile "${info.profile}" on a harness that fixes permissions at launch, while your standing only allows "${wanted}"; ask the owner to set the ${kindLabel}, reopen the session under "${wanted}", or send a notice without starting a turn`,
+      };
+    }
+    return { ok: true, standing: { kind: 'other', profile: wanted } };
+  }
+
+  private async resolveTimerStanding(
+    target: string,
+    origin: Origin,
+  ): Promise<{ ok: true; wakeStanding: WakeStandingKind; wakeProfile?: string } | { ok: false; code: string; message: string }> {
+    const r = await this.resolveWakeStanding(target, origin, 'timer');
+    if (!r.ok) return r;
+    return {
+      ok: true,
+      wakeStanding: r.standing.kind,
+      ...(r.standing.profile !== undefined ? { wakeProfile: r.standing.profile } : {}),
+    };
+  }
+
+  /** Reconstruct wake standing for a timer (including legacy DB rows written before `wake_standing` existed). */
+  private timerWakeStanding(target: string, timer: ListenTimer): WakeStanding {
+    if (timer.wakeStanding !== undefined) {
+      return {
+        kind: timer.wakeStanding,
+        ...(timer.wakeProfile !== undefined ? { profile: timer.wakeProfile } : {}),
+      };
+    }
+    if (timer.madeBy === `session:${target}`) {
+      const info = this.sessionOpenProfile(target);
+      return { kind: 'self', profile: info.profile ?? 'restricted' };
+    }
+    const owners = new Set(this.ownerPrincipals());
+    if (
+      timer.madeBy === 'config' ||
+      timer.madeBy === 'cli' ||
+      timer.madeBy.startsWith('host:') ||
+      owners.has(timer.madeBy)
+    ) {
+      return { kind: 'owner' };
+    }
+    return { kind: 'other', profile: 'restricted' };
+  }
+
+  /** Reconstruct wake standing for a turn schedule (including legacy rows without `wakeStanding`). */
+  private scheduleWakeStanding(target: string, s: Schedule): WakeStanding {
+    if (s.wakeStanding !== undefined) return s.wakeStanding;
+    if (s.createdBy === `session:${target}`) {
+      const info = this.sessionOpenProfile(target);
+      return { kind: 'self', profile: info.profile ?? 'restricted' };
+    }
+    const owners = new Set(this.ownerPrincipals());
+    if (s.createdBy === 'config' || s.createdBy.startsWith('host:') || owners.has(s.createdBy)) {
+      return { kind: 'owner' };
+    }
+    return { kind: 'other', profile: 'restricted' };
+  }
+
+  /** Defense-in-depth delivery check: never start a non-owner wake turn under a stronger fixed open profile. */
+  private async checkTimerDeliveryProfile(target: string, timer: ListenTimer): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const standing = this.timerWakeStanding(target, timer);
+    if (standing.kind !== 'other') return { ok: true };
+    const info = this.sessionOpenProfile(target);
+    const wanted = standing.profile ?? 'restricted';
+    if (info.open && info.profile !== undefined && info.fixedProfile && wanted !== info.profile) {
+      return {
+        ok: false,
+        reason: `profile_mismatch: session is open under "${info.profile}" on a fixed-profile harness and cannot run a non-owner wake under "${wanted}"`,
+      };
+    }
+    return { ok: true };
+  }
+
+  private rememberWakeTurnFailure(
+    sessionKey: string,
+    inputId: string,
+    error: { code?: string; message?: string },
+    at: number,
+  ): void {
+    const key = `${sessionKey}\0${inputId}`;
+    this.recentWakeTurnFailures.set(key, {
+      ...(error.code !== undefined ? { code: error.code } : {}),
+      ...(error.message !== undefined ? { message: error.message } : {}),
+      at,
+    });
+    if (this.recentWakeTurnFailures.size > 256) {
+      const oldest = this.recentWakeTurnFailures.keys().next().value;
+      if (oldest !== undefined) this.recentWakeTurnFailures.delete(oldest);
+    }
+  }
+
+  private consumeWakeTurnFailure(
+    sessionKey: string,
+    inputId: string,
+    reason: string,
+    ts: number,
+  ): { code?: string; message?: string } | undefined {
+    const key = `${sessionKey}\0${inputId}`;
+    const exact = this.recentWakeTurnFailures.get(key);
+    if (exact) {
+      this.recentWakeTurnFailures.delete(key);
+      return exact;
+    }
+    if (reason === 'not_consumed' || reason === 'ambiguous') {
+      const fallback = this.recentSessionTurnErrors.get(sessionKey);
+      if (fallback && Math.abs(ts - fallback.at) <= 5000) {
+        this.recentSessionTurnErrors.delete(sessionKey);
+        return fallback;
+      }
+    }
+    return undefined;
+  }
+
+  private handleWakeInputRejected(sessionKey: string, body: BodyOf<'input.rejected'>, ts: number): void {
+    if (this.stopped) return;
+    for (const inputId of body.inputIds) {
+      if (!inputId.startsWith('wake:timer:') && !inputId.startsWith('schedule:')) continue;
+      const failErr = this.consumeWakeTurnFailure(sessionKey, inputId, body.reason, ts);
+      const rawReason =
+        failErr && (body.reason === 'not_consumed' || body.reason === 'ambiguous')
+          ? failErr.code && failErr.message
+            ? `${failErr.code}: ${failErr.message}`
+            : (failErr.message ?? failErr.code ?? body.reason)
+          : body.reason;
+      const safeReason = cleanOneLine(redactLine(rawReason), 300) || body.reason;
+      if (inputId.startsWith('wake:timer:')) {
+        const timerId = inputId.slice('wake:timer:'.length);
+        if (timerId) this.listen.recordWakeStartFailure(timerId, safeReason);
+      } else if (inputId.startsWith('schedule:')) {
+        const m = /^schedule:(.+):(\d+)$/.exec(inputId);
+        if (m) {
+          this.recordScheduleWakeFailure(m[1]!, Number(m[2]!), sessionKey, ts, safeReason);
+        }
+      }
+    }
+  }
+
+  private recordScheduleWakeFailure(
+    scheduleId: string,
+    scheduledAt: number,
+    sessionKey: string,
+    ts: number,
+    reason: string,
+  ): void {
+    this.schedules.registry.recordWakeFailure(scheduleId, scheduledAt, ts, reason);
+    const message = `schedule ${scheduleId}: wake for ${sessionKey} could not start: ${reason}`;
+    this.log('warn', message);
+    try {
+      this.hub.append(`schedule:${scheduleId}`, {
+        ts,
+        level: 'detail',
+        audience: 'status',
+        durability: 'durable',
+        visibility: 'operators',
+        body: { t: 'notice', code: 'other', message },
+      });
+    } catch {
+      // best effort
+    }
+    this.waits.addOwnerNotice(
+      `schedule_undeliverable:${scheduleId}:${scheduledAt}`,
+      {
+        code: 'schedule.undeliverable',
+        text: `Scheduled wake ${scheduleId} for ${sessionKey} could not start (${reason})`,
+        target: sessionKey,
+      },
+      sessionKey,
+    );
+  }
+
   /**
    * Deliver ONE direct follow-up timer wake as a queued `system` input (`wake:timer:<timerId>`)
    * with atomic SQLite commit of `input.admitted` + `listen_items.state = 'delivered'` +
@@ -10156,6 +10535,7 @@ ${a.summary}` }],
       return 'deferred';
     }
     const inputId = `wake:timer:${item.timerId ?? timer.id}`;
+    const wakeStanding: WakeStanding = { ...this.timerWakeStanding(target, timer), timerId: timer.id };
     const input: InputRecord = {
       inputId,
       origin: {
@@ -10168,6 +10548,7 @@ ${a.summary}` }],
       content: [{ type: 'text', text }],
       replyRoute: this.homeRoute(target) ?? localRoute(target),
       source: { kind: 'timer' },
+      wakeStanding,
       channelContext,
     };
     try {
@@ -10401,8 +10782,14 @@ ${a.summary}` }],
         return { ok: false, code: 'invalid', message: (e as Error).message };
       }
     }
+    let wakeStanding: WakeStanding | undefined;
+    if ((d.action ?? 'turn') === 'turn' && d.target?.sessionKey) {
+      const standingRes = await this.resolveWakeStanding(d.target.sessionKey, by, 'schedule');
+      if (!standingRes.ok) return { ok: false, code: standingRes.code, message: standingRes.message };
+      wakeStanding = standingRes.standing;
+    }
     try {
-      const s = reg.put(d, who, undefined, by.kind === 'peer' ? module : undefined);
+      const s = reg.put(d, who, undefined, by.kind === 'peer' ? module : undefined, wakeStanding);
       this.schedules.changed();
       return { ok: true, schedule: s };
     } catch (e) {
