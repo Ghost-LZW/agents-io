@@ -202,11 +202,12 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       if (b.context !== undefined) {
         const c = b.context as { used?: unknown; limit?: unknown; limitSource?: unknown; updatedAt?: unknown } | null;
         if (c && typeof c === 'object' && !Array.isArray(c) && typeof c.used === 'number' && Number.isInteger(c.used) && c.used >= 0) {
-          const limit = typeof c.limit === 'number' && Number.isInteger(c.limit) && c.limit >= 1 ? c.limit : undefined;
-          const limitSource =
-            limit !== undefined && (c.limitSource === 'harness' || c.limitSource === 'model' || c.limitSource === 'config')
-              ? c.limitSource
-              : undefined;
+          const validSrc = c.limitSource === 'harness' || c.limitSource === 'model' || c.limitSource === 'config';
+          // Only allow explicit `'harness' | 'model' | 'config'` (or omitted `limitSource` for legacy executors).
+          // A forged or unrecognized `limitSource` (including `'learned'`, which is host-derived only) drops `limit` too so it cannot be promoted to `'harness'`.
+          const srcAllowed = c.limitSource === undefined || validSrc;
+          const limit = srcAllowed && typeof c.limit === 'number' && Number.isInteger(c.limit) && c.limit >= 1 ? c.limit : undefined;
+          const limitSource = limit !== undefined && validSrc ? c.limitSource : undefined;
           const updatedAt = typeof c.updatedAt === 'number' && Number.isFinite(c.updatedAt) ? c.updatedAt : undefined;
           b.context = { used: c.used, ...(limit !== undefined ? { limit, ...(limitSource !== undefined ? { limitSource } : {}) } : {}), ...(updatedAt !== undefined ? { updatedAt } : {}) };
         } else {

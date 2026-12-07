@@ -572,12 +572,18 @@ describe('context fullness (feature session.context)', () => {
       updatedAt: 2500,
     });
 
-    // 7. Non-harness sources ("model", "config") and unconfirmed planned aliases NEVER teach `learned_context_windows`.
+    // 7. Non-harness sources ("model", "config", forged "learned") and unconfirmed planned aliases NEVER teach `learned_context_windows`.
     seed('s:from-model-src', {
       machine: 'local',
       kind: 'claude-code',
       modelId: 'synthetic-never-learn-1',
       ctx: { used: 10000, limit: 300000, limitSource: 'model', updatedAt: 4000 },
+    });
+    seed('s:from-forged-learned', {
+      machine: 'local',
+      kind: 'claude-code',
+      modelId: 'synthetic-never-learn-2',
+      ctx: { used: 10000, limit: 300000, limitSource: 'learned', updatedAt: 4050 },
     });
     seed('s:from-planned-only', {
       machine: 'local',
@@ -586,7 +592,74 @@ describe('context fullness (feature session.context)', () => {
       ctx: { used: 10000, limit: 200000, limitSource: 'harness', updatedAt: 4100 },
     });
     expect(w.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-never-learn-1')).toBeUndefined();
+    expect(w.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-never-learn-2')).toBeUndefined();
     expect(w.gw.index.learnedContextWindow('local', 'claude-code', 'unconfirmed-alias')).toBeUndefined();
+    // Forged `limitSource: 'learned'` on a usage event drops `limit` too (never promoted to `'harness'`).
+    expect((await c.sessionInfo({ sessionKey: 's:from-forged-learned' })).context).toEqual({ used: 10000, updatedAt: 4050 });
+
+    // 7b. Hosted session where planned `turn.started.run.model` EQUALS harness-confirmed `session.ready.model` STILL learns!
+    seed('s:hosted-same-plan-and-ready', {
+      machine: 'local',
+      kind: 'claude-code',
+      plannedModel: 'synthetic-exact-pin',
+      modelId: 'synthetic-exact-pin',
+      version: '2.1.322',
+      ctx: { used: 12000, limit: 256000, limitSource: 'harness', updatedAt: 4200 },
+    });
+    expect(w.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-exact-pin')).toEqual({
+      machine: 'local',
+      kind: 'claude-code',
+      modelId: 'synthetic-exact-pin',
+      window: 256000,
+      reportedAt: 4200,
+      harnessVersion: '2.1.322',
+    });
+    // Also verify reverse ordering (`session.ready` BEFORE `turn.started` with the same model) keeps confirmation,
+    // and cross-kind non-default harness (`codex` on a `claude-code` defaultAgent daemon) never contaminates `claude-code`!
+    seed('s:hosted-codex-nondefault', {
+      machine: 'local',
+      kind: 'codex',
+      modelId: 'synthetic-codex-only',
+      ctx: { used: 20000, limit: 475000, limitSource: 'harness', updatedAt: 4300 },
+    });
+    expect(w.gw.index.learnedContextWindow('local', 'codex', 'synthetic-codex-only')?.window).toBe(475000);
+    expect(w.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-codex-only')).toBeUndefined();
+
+    // 7c. Precedence check: harness > model marker > learned > config.
+    // Even if a conflicting learned window exists for `synthetic-mark[1m]`, explicit bracketed marker wins.
+    w.gw.index.recordLearnedContextWindow({
+      machine: 'local',
+      kind: 'claude-code',
+      modelId: 'synthetic-mark[1m]',
+      window: 200000,
+      reportedAt: 4400,
+    });
+    seed('observe:m1/obs-mark-wins', {
+      machine: 'local',
+      kind: 'claude-code',
+      modelId: 'synthetic-mark[1m]',
+      observed: true,
+      ctx: { used: 50000, updatedAt: 4401 },
+    });
+    expect((await c.sessionInfo({ sessionKey: 'observe:m1/obs-mark-wins' })).context).toEqual({
+      used: 50000,
+      limit: 1_000_000,
+      limitSource: 'model',
+      updatedAt: 4401,
+    });
+    // Direct `"harness"` report beats `"learned"` (475k learned vs 500k harness).
+    seed('s:harness-beats-learned', {
+      machine: 'local',
+      kind: 'codex',
+      modelId: 'synthetic-codex-only',
+      ctx: { used: 50000, limit: 500000, limitSource: 'harness', updatedAt: 4500 },
+    });
+    expect((await c.sessionInfo({ sessionKey: 's:harness-beats-learned' })).context).toEqual({
+      used: 50000,
+      limit: 500000,
+      limitSource: 'harness',
+      updatedAt: 4500,
+    });
 
     // 8. Survives daemon restart on the same SQLite database.
     await w.stop();
@@ -626,7 +699,62 @@ describe('context fullness (feature session.context)', () => {
       reportedAt: 3000,
       harnessVersion: '2.2.0',
     });
+    expect(upgraded.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-exact-pin')).toMatchObject({
+      window: 256000,
+      reportedAt: 4200,
+      harnessVersion: '2.1.322',
+    });
     expect(upgraded.gw.index.learnedContextWindow('local', 'claude-code', 'synthetic-never-learn-1')).toBeUndefined();
     await upgraded.stop();
+    // 10. Precedence: `"learned"` beats operator `contextWindows` config.
+    const wCfg = await daemon({
+      dir: w.dir,
+      raw: {
+        harnesses: { cc: { use: 'claude-code' }, cx: { use: 'codex' } },
+        agents: { dev: { harness: 'cc' } },
+        defaultAgent: 'dev',
+        contextWindows: {
+          'claude-code:synthetic-exact-pin': 128000,
+        },
+      },
+    });
+    const cCfg = await wCfg.client();
+    wCfg.gw.hub.append('observe:m1/obs-learned-over-cfg', {
+      ts: 1_765_200_000_000,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'claude-code',
+      generation: 1,
+      body: { t: 'session.placed', machine: 'local', kind: 'claude-code', cwd: '/tmp/demo' },
+    });
+    wCfg.gw.hub.append('observe:m1/obs-learned-over-cfg', {
+      ts: 1_765_200_000_001,
+      level: 'detail',
+      audience: 'status',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'claude-code',
+      generation: 1,
+      body: { t: 'session.ready', nativeId: 'n_loc', model: 'synthetic-exact-pin' },
+    });
+    wCfg.gw.hub.append('observe:m1/obs-learned-over-cfg', {
+      ts: 1_765_200_000_002,
+      level: 'debug',
+      audience: 'internal',
+      durability: 'durable',
+      visibility: 'operators',
+      harness: 'claude-code',
+      generation: 1,
+      body: { t: 'usage', usage: { input_tokens: 50000 }, context: { used: 50000, updatedAt: 5000 } },
+    });
+    expect((await cCfg.sessionInfo({ sessionKey: 'observe:m1/obs-learned-over-cfg' })).context).toEqual({
+      used: 50000,
+      limit: 256000,
+      limitSource: 'learned',
+      updatedAt: 5000,
+    });
+    await wCfg.stop();
   });
 });

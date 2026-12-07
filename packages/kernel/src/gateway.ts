@@ -9775,14 +9775,21 @@ ${a.summary}` }],
   private recordLearnedFromUsage(e: SessionEvent): void {
     if (e.durability === 'ephemeral' || e.body.t !== 'usage') return;
     const ctx = e.body.context;
-    if (!ctx || typeof ctx.limit !== 'number' || !Number.isInteger(ctx.limit) || ctx.limit < 1) return;
+    if (!ctx || typeof ctx.used !== 'number' || !Number.isInteger(ctx.used) || ctx.used < 0) return;
+    if (typeof ctx.limit !== 'number' || !Number.isInteger(ctx.limit) || ctx.limit < 1) return;
     if (ctx.limitSource !== undefined && ctx.limitSource !== 'harness') return;
     const modelId = this.index.confirmedModelId(e.sessionKey);
     if (!modelId) return;
     const row = this.index.get(e.sessionKey);
-    const placement = this.placement(e.sessionKey);
-    const machine = placement?.machine ?? row?.machine ?? LOCAL_MACHINE;
-    const kind = placement?.harness?.kind ?? row?.kind;
+    const place = this.placeRecord(e.sessionKey);
+    // Prefer the event/row's own recorded `(machine, kind)` and explicit instance/place metadata —
+    // never fall back to `defaultAgent` or guess `LOCAL_MACHINE` for an unplaced session (SI-8).
+    const instCfg =
+      typeof e.harness === 'string' && Object.hasOwn(this.o.config.harnesses, e.harness)
+        ? this.o.config.harnesses[e.harness]
+        : undefined;
+    const machine = row?.start?.machine ?? row?.origin?.machine ?? row?.machine ?? place?.machine ?? (instCfg && instCfg.kind !== 'remote' ? LOCAL_MACHINE : undefined);
+    const kind = row?.start?.kind ?? row?.origin?.kind ?? row?.kind ?? place?.kind ?? (instCfg && instCfg.kind !== 'remote' ? instCfg.kind : undefined);
     if (!machine || !kind) return;
     const reportedAt =
       typeof ctx.updatedAt === 'number' && Number.isFinite(ctx.updatedAt)
@@ -9790,7 +9797,13 @@ ${a.summary}` }],
         : typeof e.ts === 'number' && Number.isFinite(e.ts)
           ? Math.floor(e.ts)
           : Date.now();
-    const harnessVersion = placement?.harness?.version ?? row?.start?.version ?? row?.origin?.version;
+    const placement = this.placement(e.sessionKey);
+    const pickVer = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() && v.trim() !== 'observe' && v.trim() !== 'unknown' ? v.trim() : undefined;
+    const harnessVersion =
+      pickVer(row?.start?.version) ??
+      pickVer(row?.origin?.version) ??
+      (placement?.machine === machine && placement?.harness?.kind === kind ? pickVer(placement.harness.version) : undefined);
     this.index.recordLearnedContextWindow({
       machine,
       kind,
