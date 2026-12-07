@@ -204,6 +204,25 @@ export class ExecutorHost {
   /** Queries (`q`) waiting for their `qr`, by `qid`: the machine asked and how to answer the asker. */
   private readonly queries = new Map<string, { machineId: string; done: (r: ExecQueryResult) => void }>();
   private querySeq = 0;
+  /**
+   * Cached placement read models. `observedLists()` is a full scan (two table queries plus every
+   * machine's `list_json` parse) and sits on every machines list and every session placement;
+   * `inventoryOf`/`execInfo` each query and parse a machine row. The caches are rebuilt only when
+   * a write or a link transition changes their inputs (see the `invalidate*` call sites).
+   */
+  private observedSnapshot: ObservedView[] | undefined;
+  private readonly machineReadCache = new Map<string, { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined }>();
+
+  /** Drop the cached observed placement scan (rows, adoption links, adopt errors or live flags changed). */
+  private invalidateObserved(): void {
+    this.observedSnapshot = undefined;
+  }
+
+  /** Drop one machine's cached inventory/exec row and the enrollment list that carries its state. */
+  private invalidateMachineRead(machineId: string): void {
+    this.machineReadCache.delete(machineId);
+    this.enroll.invalidateList();
+  }
 
   private constructor(
     private readonly db: KernelDatabase,
@@ -315,6 +334,8 @@ export class ExecutorHost {
   }
 
   private tell(machineId: string, state: 'ready' | 'away'): void {
+    // `observedLists` embeds each entry's `machineLive`; a link transition changes it.
+    this.invalidateObserved();
     for (const cb of [...(this.watchers.get(machineId) ?? [])]) {
       try {
         cb(state);
@@ -401,19 +422,33 @@ export class ExecutorHost {
 
   /** A machine's whole cached inventory (from its last `hello`; none before one). */
   inventoryOf(machineId: string): ExecInventoryEntry[] {
-    const r = this.db.prepare('SELECT inventory_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as { inventory_json: string | null } | undefined;
-    return r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
+    return this.machineRead(machineId).inventory;
   }
 
   /** What a machine's last `hello` said of its executor: its default directory (as its config writes it), features, and whether it opens herdr tabs (`pane`). */
   execInfo(machineId: string): { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined {
-    const r = this.db.prepare('SELECT exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, machineId) as { exec_json: string | null } | undefined;
-    if (!r?.exec_json) return undefined;
-    try {
-      return JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo };
-    } catch {
-      return undefined;
+    return this.machineRead(machineId).exec;
+  }
+
+  /** The inventory/exec row of one machine, parsed once per hello and cached until that hello is replaced. */
+  private machineRead(machineId: string): { inventory: ExecInventoryEntry[]; exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined } {
+    const cached = this.machineReadCache.get(machineId);
+    if (cached) return cached;
+    const r = this.db
+      .prepare('SELECT inventory_json, exec_json FROM module_executors_machines WHERE tenant = ? AND machine_id = ?')
+      .get(TENANT, machineId) as { inventory_json: string | null; exec_json: string | null } | undefined;
+    const inventory = r?.inventory_json ? (JSON.parse(r.inventory_json) as ExecInventoryEntry[]) : [];
+    let exec: { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo } | undefined;
+    if (r?.exec_json) {
+      try {
+        exec = JSON.parse(r.exec_json) as { defaultCwd?: string; features?: string[]; pane?: ExecPaneInfo };
+      } catch {
+        exec = undefined;
+      }
     }
+    const value = { inventory, exec };
+    this.machineReadCache.set(machineId, value);
+    return value;
   }
 
   /**
@@ -646,6 +681,7 @@ export class ExecutorHost {
     }
     this.links.set(link.machineId, link);
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
+    this.enroll.invalidateList();
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
     return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted] };
   }
@@ -659,6 +695,7 @@ export class ExecutorHost {
     // Its open questions get no answer now: they are refused, never resent.
     for (const [qid, q] of [...this.queries]) if (q.machineId === link.machineId) q.done({ t: 'qr', qid, ok: false, error: { code: 'machine_away', message: 'the machine went away before it answered', retryable: true } });
     this.db.prepare('UPDATE module_executors_machines SET last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
+    this.enroll.invalidateList();
     for (const r of this.routes.values()) {
       if (r.machineId !== link.machineId) continue;
       // Not pulled yet: the next link's replay brings them again, from the acked cursor.
@@ -712,6 +749,7 @@ export class ExecutorHost {
     this.db
       .prepare('UPDATE module_executors_machines SET inventory_json = ?, inventory_at = ?, last_seen = ?, exec_json = ? WHERE tenant = ? AND machine_id = ?')
       .run(JSON.stringify(hello.inventory), Date.now(), Date.now(), JSON.stringify(exec), TENANT, machineId);
+    this.invalidateMachineRead(machineId);
     // An executor that observes nothing (off, or older) has no terminal agents: its last list goes.
     this.storeObserved(machineId, hello.observedRev ?? 0, hello.observed ?? []);
 
@@ -1022,6 +1060,7 @@ export class ExecutorHost {
       .run(TENANT, machineId, rev, JSON.stringify(filtered), Date.now());
     const present = new Set(filtered.flatMap((e) => (e.nativeId !== undefined ? [`${machineId}/${e.nativeId}`] : [])));
     for (const k of [...this.adoptErrors.keys()]) if (k.startsWith(`${machineId}/`) && !present.has(k)) this.adoptErrors.delete(k);
+    this.invalidateObserved();
     const m = this.enroll.machineById(machineId);
     if (m && m.state === 'approved') {
       try {
@@ -1032,8 +1071,19 @@ export class ExecutorHost {
     }
   }
 
-  /** Every approved machine's last list, machines by name, each list in the executor's order. */
+  /** Every approved machine's last list, machines by name, each list in the executor's order.
+   *  The aggregate scan (two table queries plus every list's JSON parse) is cached until a write
+   *  or link transition changes its inputs; the optional machine filter applies to the snapshot.
+   *  `machineLive` is overlaid on every read from the live link map, so a link whose `live` flag
+   *  flips without a cache invalidation (e.g. during SYNC, before `becameLive`) is still current. */
   observedLists(machineName?: string): ObservedView[] {
+    const snapshot = this.observedSnapshot ?? (this.observedSnapshot = this.buildObservedLists());
+    // Copy per read: callers may keep/mutate the view, and the live flag must not be cached.
+    const all = snapshot.map((e) => ({ ...e, machineLive: this.isLive(e.machineId) }));
+    return machineName === undefined ? all : all.filter((e) => e.machine === machineName);
+  }
+
+  private buildObservedLists(): ObservedView[] {
     const rows = this.db.prepare('SELECT * FROM module_executors_observed WHERE tenant = ?').all(TENANT) as { machine_id: string; rev: number; list_json: string; at: number }[];
     const adopted = new Map<string, string>();
     for (const r of this.db.prepare('SELECT * FROM module_executors_observe WHERE tenant = ? AND ended_at IS NULL AND forgotten_at IS NULL').all(TENANT) as unknown as ObserveRow[]) {
@@ -1042,7 +1092,7 @@ export class ExecutorHost {
     const out: ObservedView[] = [];
     const machines = rows
       .map((r) => ({ r, m: this.enroll.machineById(r.machine_id) }))
-      .filter((x): x is { r: (typeof rows)[number]; m: MachineRow } => !!x.m && x.m.state === 'approved' && (machineName === undefined || x.m.name === machineName))
+      .filter((x): x is { r: (typeof rows)[number]; m: MachineRow } => !!x.m && x.m.state === 'approved')
       .sort((a, b) => (a.m.name < b.m.name ? -1 : a.m.name > b.m.name ? 1 : 0));
     for (const { r, m } of machines) {
       let list: ExecObserved[] = [];
@@ -1081,11 +1131,13 @@ export class ExecutorHost {
   /** Record a failed automatic adoption so displays and `aio observe` never stay silent. */
   recordAdoptError(machineId: string, nativeId: string, code: string, message: string): void {
     this.adoptErrors.set(`${machineId}/${nativeId}`, { code, message, at: Date.now() });
+    this.invalidateObserved();
   }
 
   /** Clear any recorded auto-adopt refusal once the agent is adopted or forgotten. */
   clearAdoptError(machineId: string, nativeId: string): void {
     this.adoptErrors.delete(`${machineId}/${nativeId}`);
+    this.invalidateObserved();
   }
 
   /** Record an adoption (again: a re-follow of a forgotten or ended one starts a new life of the same session). */
@@ -1096,10 +1148,12 @@ export class ExecutorHost {
       this.db
         .prepare('INSERT INTO module_executors_observe (tenant, session_key, machine_id, harness, native_ids, adopted_by, adopted_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(TENANT, o.sessionKey, o.machineId, o.harness, JSON.stringify([o.nativeId]), o.by, Date.now());
+      this.invalidateObserved();
       return;
     }
     this.db.prepare('UPDATE module_executors_observe SET ended_at = NULL, forgotten_at = NULL, adopted_by = ?, adopted_at = ? WHERE tenant = ? AND session_key = ?').run(o.by, Date.now(), TENANT, o.sessionKey);
     this.observedNative(o.sessionKey, o.nativeId);
+    this.invalidateObserved();
   }
 
   /** The session now holds another native id too (a `/clear` in the same terminal). */
@@ -1109,6 +1163,7 @@ export class ExecutorHost {
     const ids = JSON.parse(row.native_ids) as string[];
     if (ids.includes(nativeId)) return;
     this.db.prepare('UPDATE module_executors_observe SET native_ids = ? WHERE tenant = ? AND session_key = ?').run(JSON.stringify([...ids, nativeId]), TENANT, sessionKey);
+    this.invalidateObserved();
   }
 
   /** Whether the owner explicitly forgot this native id on this machine (auto-adopt never resurrects it). */
@@ -1136,11 +1191,13 @@ export class ExecutorHost {
   /** Remove a brand-new adoption row whose initial open failed before anything was followed. */
   unadoptObserved(sessionKey: string): void {
     this.db.prepare('DELETE FROM module_executors_observe WHERE tenant = ? AND session_key = ?').run(TENANT, sessionKey);
+    this.invalidateObserved();
   }
 
   /** The terminal agent exited (`closed`), or the owner forgot it. */
   observeEnded(sessionKey: string, how: 'ended' | 'forgotten'): void {
     this.db.prepare(`UPDATE module_executors_observe SET ${how === 'ended' ? 'ended_at' : 'forgotten_at'} = ? WHERE tenant = ? AND session_key = ?`).run(Date.now(), TENANT, sessionKey);
+    this.invalidateObserved();
   }
 
   /**
