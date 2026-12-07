@@ -218,6 +218,13 @@ local ends (as the local principal)
                                                                        65 not_found or a bad value, 69 not readable here yet or an older
                                                                        daemon, 77 not allowed)
   aio watch     add [--session <target>] key=value… | list [--session <target>] | remove <id>   [--json]
+                                                                      (subscribe a session to channel, provider, webhook, schedule or agent events)
+  aio timer     set [--target <session>] [--at <iso>] [--id <clientId>] [--json] <delay|at> <note…>
+  aio timer     list [--target <session>] [--all] [--json] | cancel <id> [--json] | pause <id> [--json] | resume <id> [--json]
+                                                                      (durable one-shot follow-up timers: inside a session no --target is
+                                                                       needed; delay like 90s, 10m, 2h, 1d or ISO timestamp; aliases:
+                                                                       add, ls, rm, aio listen timer …; 65 bad_request/self_wake_limit/expired/ambiguous,
+                                                                       75 limit, 77 forbidden/shared_session)
 
 host commands (authenticate with the token file next to the socket; docs/HOSTS.md §5)
   aio run       --agent <task agent> [--run-id <id>] [--cwd <dir>] [--env K=V …] [--timeout 10m]
@@ -255,6 +262,10 @@ host commands (authenticate with the token file next to the socket; docs/HOSTS.m
   aio schedule  add --id <id> (--cron "<m h dom mon dow>" [--tz <zone>] | --at <time> | --every <minutes>)
                 [--session <key> | --route <route json> | --to-host] --text <text>  | list [--session <key>] [--json] | remove <id> [--json]
                                                                       (docs/design/schedules)
+  aio timers    [list] [--session <key>] [--all] [--json]
+  aio timers    (pause | resume | cancel) <id> [--kind timer|schedule] [--json]
+                                                                      (owner overview & pause/resume/cancel across all follow-up timers
+                                                                       and schedules; aliases: ls, remove, rm; 65 ambiguous/expired)
   aio bindings  put [--file table.json|-] | get
   aio explain   <inputId | operationId> [--chain]                    (routing record; a delivery's turn and inputs;
                                                                        --chain: an agent input back to the root of its chain)
@@ -318,6 +329,8 @@ const EXAMPLES: Record<string, string[]> = {
   deliveries: ['aio deliveries --session local:main --json', 'aio deliveries --request req_1 --limit 20'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
+  timer: ['aio timer set 10m "check CI build" --json', 'aio timer set --target main --at 2026-12-08T10:00:00Z "follow up"', 'aio timer list --json', 'aio timer cancel lt_1'],
+  timers: ['aio timers', 'aio timers --session main --json', 'aio timers pause lt_1', 'aio timers resume standup --kind schedule'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
   unarchive: ['aio unarchive s:coder:abc123'],
   rename: ['aio rename s:coder:abc123 "release prep"', 'aio rename s:coder:abc123 --clear --json'],
@@ -3062,6 +3075,9 @@ function listenErrorExit(e: CommandError, a?: CliArgs): number {
       e.code === 'self' ||
       e.code === 'no_waiter' ||
       e.code === 'bad_request' ||
+      e.code === 'self_wake_limit' ||
+      e.code === 'expired' ||
+      e.code === 'ambiguous' ||
       e.code === 'consent_required' ||
       e.code === 'consent_invalid' ||
       e.code === 'consent_expired' ||
@@ -3394,60 +3410,378 @@ async function listenCmd(a: CliArgs): Promise<number> {
         return 0;
       }
       case 'timer': {
-        const [top, ...targs] = args;
-        switch (top) {
-          case 'add': {
-            let ttarget: string | undefined;
-            let delayRaw: string | undefined;
-            let noteWords: string[] = [];
-            const explicitTarget = str(a, 'target') ?? str(a, 'session');
-            if (explicitTarget !== undefined) {
-              ttarget = explicitTarget;
-              [delayRaw, ...noteWords] = targs;
-            } else {
-              [ttarget, delayRaw, ...noteWords] = targs;
-            }
-            const note = noteWords.join(' ').trim() || str(a, 'note') || '';
-            if (!ttarget || !delayRaw || !note) throw new ConfigError('usage: aio listen timer add <target> <delay> <note…>');
-            const delayMs = parseDuration(delayRaw);
-            const t = await client.listenTimerAdd({
-              target: ttarget,
-              delayMs,
-              note,
-              ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
-            });
-            if (a.values.json) print(t);
-            else console.log(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}`);
-            return 0;
-          }
-          case 'list':
-          case 'ls': {
-            const target = targs[0] ?? str(a, 'target') ?? str(a, 'session');
-            const ts = await client.listenTimerList({
-              ...(target !== undefined ? { target } : {}),
-              ...(a.values.all === true ? { includeEnded: true } : {}),
-            });
-            if (a.values.json) print(ts);
-            else {
-              for (const t of ts) console.log(`${t.id}\t${t.state}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}`);
-              if (!ts.length) console.error('no timers');
-            }
-            return 0;
-          }
-          case 'cancel': {
-            const id = targs[0];
-            if (!id) throw new ConfigError('usage: aio listen timer cancel <timerId>');
-            const t = await client.listenTimerCancel({ timerId: id });
-            if (a.values.json) print(t);
-            else console.log(`${t.id} ${t.state}`);
-            return 0;
-          }
-          default:
-            throw new ConfigError('usage: aio listen timer (add|list|cancel) …');
-        }
+        return await runTimerSubcommand(a, client, args, { listenAlias: true });
       }
       default:
         throw new ConfigError(`unknown listen subcommand ${JSON.stringify(op)} (add, status, stop, next, wait, consent, timer)`);
+    }
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
+const STRICT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/** Parse a single or compound duration like "90s", "10m", "2h", "1d", "1h30m", "500ms". */
+function parseTimerDuration(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const partRe = /(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi;
+  let total = 0;
+  let consumed = '';
+  for (const m of trimmed.matchAll(partRe)) {
+    consumed += m[0];
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n < 0) return undefined;
+    switch (m[2]!.toLowerCase()) {
+      case 'ms':
+        total += n;
+        break;
+      case 's':
+        total += n * 1_000;
+        break;
+      case 'm':
+        total += n * 60_000;
+        break;
+      case 'h':
+        total += n * 3_600_000;
+        break;
+      case 'd':
+        total += n * 86_400_000;
+        break;
+    }
+  }
+  if (!consumed || consumed.replace(/\s+/g, '') !== trimmed.replace(/\s+/g, '')) return undefined;
+  const rounded = Math.round(total);
+  return Number.isFinite(rounded) && rounded >= 0 ? rounded : undefined;
+}
+
+/** Parse a timer `--at` value (strict ISO-8601 string or non-negative Unix ms) into Unix ms. */
+function parseAtTimestamp(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  if (STRICT_ISO_DATE_RE.test(trimmed)) {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return ms;
+  }
+  throw new ConfigError(`invalid timestamp ${JSON.stringify(raw)} (expected ISO-8601 like 2026-12-08T10:00:00Z or Unix ms)`);
+}
+
+/** Parse a positional `<delay|at>` value into `{ delayMs }` or `{ fireAt }`. */
+function parseTimerWhen(raw: string): { delayMs: number } | { fireAt: number } {
+  const trimmed = raw.trim();
+  const dur = parseTimerDuration(trimmed);
+  if (dur !== undefined) return { delayMs: dur };
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= 0) {
+      return n >= 1_000_000_000_000 ? { fireAt: n } : { delayMs: n };
+    }
+  }
+  if (STRICT_ISO_DATE_RE.test(trimmed)) {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return { fireAt: ms };
+  }
+  throw new ConfigError(`bad delay or timestamp ${JSON.stringify(raw)} (use e.g. 90s, 10m, 1h30m, 2h, 1d, or ISO-8601 timestamp)`);
+}
+
+function looksLikeTimerWhen(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (parseTimerDuration(trimmed) !== undefined) return true;
+  if (/^\d+$/.test(trimmed)) return Number.isFinite(Number(trimmed));
+  if (STRICT_ISO_DATE_RE.test(trimmed) && Number.isFinite(Date.parse(trimmed))) return true;
+  return false;
+}
+
+async function runTimerSubcommand(
+  a: CliArgs,
+  client: LocalClient,
+  args: string[],
+  opts: { listenAlias: boolean },
+): Promise<number> {
+  const [top, ...targs] = args;
+  const prefix = opts.listenAlias ? 'aio listen timer' : 'aio timer';
+  switch (top) {
+    case 'set':
+    case 'add': {
+      const explicitTarget = str(a, 'target') ?? str(a, 'session');
+      const atFlag = str(a, 'at');
+      let ttarget: string | undefined = explicitTarget;
+      let when: { delayMs: number } | { fireAt: number } | undefined;
+      let noteWords: string[] = [];
+
+      if (atFlag !== undefined) {
+        when = { fireAt: parseAtTimestamp(atFlag) };
+        if (opts.listenAlias && ttarget === undefined && !client.isSessionTokenMode && targs.length >= 2) {
+          [ttarget, ...noteWords] = targs;
+        } else {
+          noteWords = targs;
+        }
+      } else if (opts.listenAlias && ttarget === undefined) {
+        // Backward-compatible `aio listen timer add <target> <delay> <note…>`;
+        // in session-token mode also allow omitting `<target>` when first arg is a delay/timestamp.
+        if (client.isSessionTokenMode && looksLikeTimerWhen(targs[0])) {
+          const [whenRaw, ...rest] = targs;
+          if (whenRaw) when = parseTimerWhen(whenRaw);
+          noteWords = rest;
+        } else {
+          const [posTarget, whenRaw, ...rest] = targs;
+          ttarget = posTarget;
+          if (whenRaw) when = parseTimerWhen(whenRaw);
+          noteWords = rest;
+        }
+      } else {
+        const [whenRaw, ...rest] = targs;
+        if (whenRaw) when = parseTimerWhen(whenRaw);
+        noteWords = rest;
+      }
+
+      const note = noteWords.join(' ').trim() || str(a, 'note') || '';
+      if (!when || !note) {
+        throw new ConfigError(
+          opts.listenAlias
+            ? 'usage: aio listen timer add <target> <delay> <note…>'
+            : 'usage: aio timer set [--target <session>] [--at <iso>] [--id <clientId>] [--json] <delay|at> <note…>',
+        );
+      }
+
+      if (ttarget === undefined && !client.isSessionTokenMode) {
+        try {
+          ttarget = sessionOf(a);
+        } catch {
+          throw new ConfigError(`usage: ${prefix} ${top} --target <session> <delay|at> <note…>`);
+        }
+      }
+
+      const t = await client.listenTimerAdd({
+        ...(ttarget !== undefined ? { target: ttarget } : {}),
+        ...when,
+        note,
+        ...(str(a, 'id') !== undefined ? { clientId: str(a, 'id')! } : {}),
+      });
+      if (a.values.json) print(t);
+      else console.log(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}`);
+      return 0;
+    }
+    case 'list':
+    case 'ls': {
+      const target = targs[0] ?? str(a, 'target') ?? str(a, 'session');
+      const ts = await client.listenTimerList({
+        ...(target !== undefined ? { target } : {}),
+        ...(a.values.all === true ? { includeEnded: true } : {}),
+      });
+      if (a.values.json) print(ts);
+      else {
+        for (const t of ts) {
+          const st = t.pauseReason ? `${t.state}(${t.pauseReason})` : t.state;
+          console.log(`${t.id}\t${st}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}`);
+        }
+        if (!ts.length) console.error('no timers');
+      }
+      return 0;
+    }
+    case 'cancel':
+    case 'rm': {
+      const id = targs[0];
+      if (!id) throw new ConfigError(`usage: ${prefix} cancel <timerId>`);
+      const t = await client.listenTimerCancel({ timerId: id });
+      if (a.values.json) print(t);
+      else console.log(`${t.id} ${t.state}`);
+      return 0;
+    }
+    case 'pause': {
+      const id = targs[0];
+      if (!id) throw new ConfigError(`usage: ${prefix} pause <timerId>`);
+      const t = await client.listenTimerPause(id);
+      if (a.values.json) print(t);
+      else console.log(`${t.id} ${t.state}${t.pauseReason ? ` (${t.pauseReason})` : ''}`);
+      return 0;
+    }
+    case 'resume': {
+      const id = targs[0];
+      if (!id) throw new ConfigError(`usage: ${prefix} resume <timerId>`);
+      const t = await client.listenTimerResume(id);
+      if (a.values.json) print(t);
+      else console.log(`${t.id} ${t.state}`);
+      return 0;
+    }
+    default:
+      throw new ConfigError(`usage: ${prefix} (set|list|cancel|pause|resume) …`);
+  }
+}
+
+/**
+ * Primary agent/local timer CLI:
+ * `aio timer set|add [--target <session>] [--at <iso>] [--id <clientId>] [--json] <delay|at> <note…>`
+ * `aio timer list|ls [--target <session>] [--all] [--json]`
+ * `aio timer cancel|rm|pause|resume <id> [--json]`
+ */
+async function timerCmd(a: CliArgs): Promise<number> {
+  if (!a.rest.length) throw new ConfigError('usage: aio timer (set|list|cancel|pause|resume) …');
+  let client: LocalClient;
+  try {
+    client = await LocalClient.connect(socketOf(a));
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
+  try {
+    return await runTimerSubcommand(a, client, a.rest, { listenAlias: false });
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * Owner unified overview and pause/resume/cancel command across all timers and schedules (feature `timers.wake`):
+ * `aio timers [list] [--session <key>] [--all] [--json]`
+ * `aio timers (pause|resume|cancel|remove|rm) <id> [--kind timer|schedule] [--json]`
+ */
+async function timersCmd(a: CliArgs): Promise<number> {
+  const [sub = 'list', ...args] = a.rest;
+  let client: LocalClient;
+  try {
+    client = await hostClient(a);
+  } catch (e) {
+    if (e instanceof CommandError) return listenErrorExit(e, a);
+    throw e;
+  }
+  try {
+    switch (sub) {
+      case 'list':
+      case 'ls': {
+        if (args.length) throw new ConfigError('usage: aio timers [list] [--session <key>] [--all] [--json]');
+        const sessionKey = str(a, 'session') ?? str(a, 'target');
+        const r = await client.timersList({
+          ...(sessionKey !== undefined ? { sessionKey } : {}),
+          ...(a.values.all === true ? { includeEnded: true } : {}),
+        });
+        if (a.values.json) {
+          print(r);
+          return 0;
+        }
+        type Row = {
+          group: number; // 0 = active/armed, 1 = paused, 2 = ended
+          dueAt: number;
+          kind: 'timer' | 'schedule';
+          id: string;
+          target: string;
+          state: string;
+          due: string;
+          by: string;
+          text: string;
+        };
+        const rows: Row[] = [];
+        for (const t of r.timers) {
+          const extras: string[] = [];
+          if (t.pauseReason) extras.push(`pauseReason=${t.pauseReason}`);
+          if (t.deliveryError) extras.push(`error=${t.deliveryError}`);
+          rows.push({
+            group: t.state === 'armed' ? 0 : t.state === 'paused' ? 1 : 2,
+            dueAt: t.fireAt,
+            kind: 'timer',
+            id: t.id,
+            target: t.target,
+            state: t.state,
+            due: new Date(t.fireAt).toISOString(),
+            by: t.madeBy,
+            text: extras.length ? `${t.note} (${extras.join(', ')})` : t.note,
+          });
+        }
+        for (const s of r.schedules) {
+          const extras: string[] = [];
+          if (s.pauseReason) extras.push(`pauseReason=${s.pauseReason}`);
+          if (s.lastFailure) extras.push(`lastFailure=${s.lastFailure.reason}`);
+          const target = s.target?.sessionKey ?? (s.route ? `${s.route.channel}:${s.route.account}:${s.route.conversationId}` : s.action);
+          rows.push({
+            group: s.paused ? 1 : 0,
+            dueAt: s.nextAt ?? Number.POSITIVE_INFINITY,
+            kind: 'schedule',
+            id: s.id,
+            target,
+            state: s.paused ? 'paused' : 'active',
+            due: s.nextAt === null ? 'never' : new Date(s.nextAt).toISOString(),
+            by: s.createdBy,
+            text: extras.length ? `${s.text} (${extras.join(', ')})` : s.text,
+          });
+        }
+        rows.sort((x, y) => x.group - y.group || x.dueAt - y.dueAt || x.id.localeCompare(y.id));
+        if (!rows.length) {
+          console.error('no timers or schedules');
+          return 0;
+        }
+        console.log('KIND\tID\tTARGET\tSTATE\tDUE\tBY\tTEXT');
+        for (const row of rows) {
+          console.log(`${row.kind}\t${row.id}\t${row.target}\t${row.state}\t${row.due}\t${row.by}\t${row.text}`);
+        }
+        return 0;
+      }
+      case 'pause':
+      case 'resume':
+      case 'cancel':
+      case 'remove':
+      case 'rm': {
+        const id = args[0];
+        if (!id || args.length > 1) throw new ConfigError(`usage: aio timers ${sub} <id> [--kind timer|schedule] [--json]`);
+        const rawKind = str(a, 'kind');
+        if (rawKind !== undefined && rawKind !== 'timer' && rawKind !== 'schedule') {
+          throw new ConfigError('--kind must be timer or schedule');
+        }
+        let kind: 'timer' | 'schedule';
+        if (rawKind === 'timer' || rawKind === 'schedule') {
+          kind = rawKind;
+        } else {
+          const listed = await client.timersList();
+          const hasTimer = listed.timers.some((t) => t.id === id);
+          const hasSchedule = listed.schedules.some((s) => s.id === id);
+          if (hasTimer && hasSchedule) {
+            throw new CommandError(
+              'ambiguous',
+              `id ${JSON.stringify(id)} matches both a timer and a schedule; pass --kind timer or --kind schedule`,
+              undefined,
+              false,
+            );
+          }
+          if (!hasTimer && !hasSchedule) {
+            throw new CommandError('not_found', `no timer or schedule ${JSON.stringify(id)}`, undefined, false);
+          }
+          kind = hasTimer ? 'timer' : 'schedule';
+        }
+        if (kind === 'timer') {
+          const r = sub === 'pause' ? await client.timerPause(id) : sub === 'resume' ? await client.timerResume(id) : await client.timerCancel(id);
+          if (a.values.json) print(r);
+          else console.log(`timer\t${r.timer.id}\t${r.timer.state}`);
+          return 0;
+        }
+        if (sub === 'pause') {
+          const r = await client.schedulePause(id);
+          if (a.values.json) print(r);
+          else console.log(`schedule\t${r.schedule.id}\tpaused`);
+          return 0;
+        }
+        if (sub === 'resume') {
+          const r = await client.scheduleResume(id);
+          if (a.values.json) print(r);
+          else console.log(`schedule\t${r.schedule.id}\tactive`);
+          return 0;
+        }
+        const r = await client.scheduleRemove(id);
+        if (a.values.json) print(r);
+        else console.log(`schedule\t${r.scheduleId}\t${r.removed ? 'removed' : 'not_found'}`);
+        return r.removed ? 0 : 1;
+      }
+      default:
+        throw new ConfigError(`unknown timers subcommand ${JSON.stringify(sub)} (list, pause, resume, cancel)`);
     }
   } catch (e) {
     if (e instanceof CommandError) return listenErrorExit(e, a);
@@ -4793,7 +5127,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, timer: timerCmd, timers: timersCmd, whoami: whoamiCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its

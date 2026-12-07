@@ -376,17 +376,17 @@ export class HostService implements HostFrames {
       case 'schedule.list':
         return this.d.schedule(peer.auth!.name, f);
       case 'timers.list':
-        return this.d.timers ? this.d.timers.list(f) : fail('not_implemented', 'timers.list is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.list(f)) : fail('not_implemented', 'timers.list is not implemented');
       case 'timer.pause':
-        return this.d.timers ? this.d.timers.pauseTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.pause is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.pauseTimer(peer.auth!.name, f)) : fail('not_implemented', 'timer.pause is not implemented');
       case 'timer.resume':
-        return this.d.timers ? this.d.timers.resumeTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.resume is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.resumeTimer(peer.auth!.name, f)) : fail('not_implemented', 'timer.resume is not implemented');
       case 'timer.cancel':
-        return this.d.timers ? this.d.timers.cancelTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.cancel is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.cancelTimer(peer.auth!.name, f)) : fail('not_implemented', 'timer.cancel is not implemented');
       case 'schedule.pause':
-        return this.d.timers ? this.d.timers.pauseSchedule(peer.auth!.name, f) : fail('not_implemented', 'schedule.pause is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.pauseSchedule(peer.auth!.name, f)) : fail('not_implemented', 'schedule.pause is not implemented');
       case 'schedule.resume':
-        return this.d.timers ? this.d.timers.resumeSchedule(peer.auth!.name, f) : fail('not_implemented', 'schedule.resume is not implemented');
+        return this.d.timers ? this.runTimerOp(() => this.d.timers!.resumeSchedule(peer.auth!.name, f)) : fail('not_implemented', 'schedule.resume is not implemented');
       case 'conversation.create':
         return this.d.createConversation(f);
       case 'input.verify':
@@ -483,6 +483,25 @@ export class HostService implements HostFrames {
           externalClients: [],
         });
       }
+    }
+  }
+
+  /** Dispatch a `timers.wake` host operation, turning thrown structured errors (`code`) into `Outcome`. */
+  private async runTimerOp(fn: () => Outcome | Promise<Outcome>): Promise<Outcome> {
+    try {
+      return await fn();
+    } catch (e) {
+      const err = e as { code?: unknown; message?: unknown; detail?: Record<string, unknown>; retryable?: boolean };
+      if (typeof err?.code === 'string' && err.code) {
+        return {
+          ok: false,
+          code: err.code,
+          message: typeof err.message === 'string' && err.message ? err.message : err.code,
+          ...(err.detail ? { detail: err.detail } : {}),
+          ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
+        };
+      }
+      throw e;
     }
   }
 
@@ -1114,6 +1133,7 @@ export const FEATURES = [
   'feed.deliveries',
   'remote.respond',
   'agent.rpc',
+  'timers.wake',
 ];
 
 /** The kernel's too, advertised after `FEATURES` while a backend is configured (PB-1): no module's feature may be it. */

@@ -21,7 +21,7 @@ import { externalMcpModule, type ExternalMcpSection } from './external-mcp.js';
 import { ownerCommandsModule, type OwnerCommandsSection } from './owner-commands.js';
 import { presetsModule, type PresetsSection } from './presets.js';
 import { strangersModule, type StrangersSection } from './strangers.js';
-import { liveToolsModule, scheduleToolsModule, topicToolsModule, watchToolsModule, type ToolModuleSection } from './tool-modules.js';
+import { liveToolsModule, scheduleToolsModule, timerToolsModule, topicToolsModule, watchToolsModule, type ToolModuleSection } from './tool-modules.js';
 import { topicTitleModule, type TopicTitleSection } from './topic-title.js';
 
 /*
@@ -109,7 +109,7 @@ export const builtinChannels = new ChannelRegistry(
  * kind's adapter does (`HarnessAdapter.takeover`, with the `tui-bridge` command its kind adds to the
  * CLI), and the gateway's part of it names no harness.
  */
-export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule], {
+export const builtinModules = new ModuleRegistry([topicTitleModule, watchToolsModule, scheduleToolsModule, timerToolsModule, liveToolsModule, topicToolsModule, strangersModule, presetsModule, ownerCommandsModule, acpServerModule, agUiModule, nativeDispatchModule, personaRuntimeModule, executorsModuleWith({ program: localExecutorProgram }), mailboxModule, externalMcpModule], {
   origin: 'builtin',
   fields: {
     [strangersModule.id]: { switch: { path: 'policy.strangers', on: 'ask', off: 'drop' } },
@@ -124,6 +124,7 @@ export interface BuiltinModuleSections {
   topicTitles?: TopicTitleSection;
   watchTools?: ToolModuleSection;
   scheduleTools?: ToolModuleSection;
+  timerTools?: ToolModuleSection;
   liveTools?: ToolModuleSection;
   topicTools?: ToolModuleSection;
   strangers?: StrangersSection;

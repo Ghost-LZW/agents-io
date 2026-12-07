@@ -78,6 +78,7 @@ describe('the watch, live and topic tools as modules', () => {
     expect(w.gw.adminStatus().modules.filter((m) => m.id.startsWith('tools.'))).toEqual([
       { id: 'tools.watch', origin: 'builtin', enabled: true },
       { id: 'tools.schedules', origin: 'builtin', enabled: true },
+      { id: 'tools.timers', origin: 'builtin', enabled: true },
       { id: 'tools.live', origin: 'builtin', enabled: true },
       { id: 'tools.topics', origin: 'builtin', enabled: true },
     ]);
@@ -135,6 +136,7 @@ describe('the watch, live and topic tools as modules', () => {
     const groups = [
       ['watchTools', 'tools.watch', TOOL_GROUPS.watch],
       ['scheduleTools', 'tools.schedules', TOOL_GROUPS.schedules],
+      ['timerTools', 'tools.timers', TOOL_GROUPS.timers],
       ['liveTools', 'tools.live', TOOL_GROUPS.live],
       ['topicTools', 'tools.topics', TOOL_GROUPS.topics],
     ] as const;
@@ -151,8 +153,8 @@ describe('the watch, live and topic tools as modules', () => {
       // An unknown name's error lists the tools there are: the kernel's, then the groups that are on.
       expect(() => resolve(['nope'])).toThrow(`agents.chat.tools: unknown tool "nope" (tools: ${TOOL_NAMES.filter((n) => !(names as readonly string[]).includes(n)).join(', ')})`);
     }
-    // All four off: the kernel's own six, nothing else.
-    const { listed, input } = await offered({ outputTools: true, watchTools: { enabled: false }, scheduleTools: { enabled: false }, liveTools: { enabled: false }, topicTools: { enabled: false } }, { canLive: true });
+    // All five off: the kernel's own six, nothing else.
+    const { listed, input } = await offered({ outputTools: true, watchTools: { enabled: false }, scheduleTools: { enabled: false }, timerTools: { enabled: false }, liveTools: { enabled: false }, topicTools: { enabled: false } }, { canLive: true });
     expect(listed.tools.map((t) => t.name)).toEqual(KERNEL_TOOL_NAMES);
     expect(input.channelContext).not.toHaveProperty('topicTools');
   });

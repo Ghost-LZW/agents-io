@@ -1,5 +1,5 @@
 import type { KernelContext, ModuleConfig, ModuleManifest } from '@agents-io/protocol';
-import { TOOL_GROUP_DEFS, liveToolHandlers, scheduleToolHandlers, topicToolHandlers, watchToolHandlers } from '@agents-io/host-mcp';
+import { TOOL_GROUP_DEFS, liveToolHandlers, scheduleToolHandlers, timerToolHandlers, topicToolHandlers, watchToolHandlers } from '@agents-io/host-mcp';
 import { TOPIC_TOOLS_HINT } from '@agents-io/session';
 
 /*
@@ -23,7 +23,7 @@ import { TOPIC_TOOLS_HINT } from '@agents-io/session';
  * (`KernelContext.live.running`), which may outlive its channel (LN-4).
  */
 
-/** The section of one of the tool modules (`watchTools`, `scheduleTools`, `liveTools`, `topicTools`): only `enabled` (the daemon's). */
+/** The section of one of the tool modules (`watchTools`, `scheduleTools`, `timerTools`, `liveTools`, `topicTools`): only `enabled` (the daemon's). */
 export interface ToolModuleSection {
   enabled?: boolean;
 }
@@ -66,6 +66,22 @@ export const scheduleToolsModule: ModuleManifest<ToolModuleConfig> = {
       list: (sessionKey) => k.schedules.list(sessionKey),
     }),
   }),
+};
+
+/**
+ * `timer_*`: an agent sets durable one-shot follow-up timers for its own session (`timer_set`,
+ * `timer_list`, `timer_cancel`), within the owner's limits (`policy.timerLimit`, `timerMinSeconds`,
+ * `maxConsecutiveSelfWakes`).
+ */
+export const timerToolsModule: ModuleManifest<ToolModuleConfig> = {
+  id: 'tools.timers',
+  kind: 'feature',
+  // Kernel logic only: spawns, binds and reads nothing on the host (docs/design/tenants §2.5).
+  tenantSafe: true,
+  needs: ['kernel:timers'],
+  config: section('timerTools'),
+  mcpTools: TOOL_GROUP_DEFS.timers,
+  setup: (k) => ({ tools: timerToolHandlers(k.timers) }),
 };
 
 /** The live tools' names (`live_join`, `live_say`, `live_leave`). */

@@ -894,6 +894,16 @@ export class FrameConn implements Peer {
             );
         }
       } catch (e) {
+        const err = e as { code?: unknown; message?: unknown; detail?: Record<string, unknown>; retryable?: boolean };
+        if (typeof err?.code === 'string' && err.code) {
+          return this.result(f.id, {
+            ok: false,
+            code: err.code,
+            message: typeof err.message === 'string' && err.message ? err.message : err.code,
+            ...(err.detail ? { detail: err.detail } : {}),
+            ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
+          });
+        }
         return this.result(f.id, { ok: false, code: 'internal', message: (e as Error).message });
       }
     }

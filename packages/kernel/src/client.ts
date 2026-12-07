@@ -63,7 +63,13 @@ import {
   type MessageAckResult,
   type InboundEnvelope,
   type ScheduleDraft,
+  type SchedulePauseResult,
+  type ScheduleResumeResult,
   type ScheduleView,
+  type TimerCancelResult,
+  type TimerPauseResult,
+  type TimerResumeResult,
+  type TimersListAnswer,
   type SessionLaunch,
   type SessionScope,
   type RenderedMessage,
@@ -108,6 +114,8 @@ import {
   type ListenTimerAddRequest,
   type ListenTimerCancelRequest,
   type ListenTimerListRequest,
+  type ListenTimerPauseRequest,
+  type ListenTimerResumeRequest,
   type Listener,
   type SessionAskRequest,
   type SessionAskResult,
@@ -574,9 +582,25 @@ export class LocalClient {
     return r.value as ListenTimer[];
   }
 
-  /** Cancel an armed follow-up timer (`listen.timer.cancel`, feature `reach.listen`). */
+  /** Cancel an armed or paused follow-up timer (`listen.timer.cancel`, feature `reach.listen`). */
   async listenTimerCancel(req: ListenTimerCancelRequest): Promise<ListenTimer> {
     const r = await this.request({ type: 'listen.timer.cancel', ...req });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as ListenTimer;
+  }
+
+  /** Pause an armed follow-up timer (`listen.timer.pause`, feature `timers.wake`). */
+  async listenTimerPause(req: string | ListenTimerPauseRequest): Promise<ListenTimer> {
+    const body = typeof req === 'string' ? { timerId: req } : req;
+    const r = await this.request({ type: 'listen.timer.pause', ...body });
+    if (!r.ok) throw LocalClient.failError(r);
+    return r.value as ListenTimer;
+  }
+
+  /** Resume a paused follow-up timer (`listen.timer.resume`, feature `timers.wake`). */
+  async listenTimerResume(req: string | ListenTimerResumeRequest): Promise<ListenTimer> {
+    const body = typeof req === 'string' ? { timerId: req } : req;
+    const r = await this.request({ type: 'listen.timer.resume', ...body });
     if (!r.ok) throw LocalClient.failError(r);
     return r.value as ListenTimer;
   }
@@ -869,6 +893,39 @@ export class LocalClient {
 
   scheduleList(sessionKey?: string): Promise<{ schedules: ScheduleView[] }> {
     return this.call('schedule.list', sessionKey !== undefined ? { sessionKey } : {});
+  }
+
+  /** Pause a schedule (`schedule.pause`, feature `timers.wake`). */
+  schedulePause(scheduleId: string): Promise<SchedulePauseResult> {
+    return this.call('schedule.pause', { scheduleId });
+  }
+
+  /** Resume a paused schedule (`schedule.resume`, feature `timers.wake`). */
+  scheduleResume(scheduleId: string): Promise<ScheduleResumeResult> {
+    return this.call('schedule.resume', { scheduleId });
+  }
+
+  /** Unified list of follow-up timers and schedules (`timers.list`, feature `timers.wake`). */
+  timersList(opts: { sessionKey?: string; includeEnded?: boolean } = {}): Promise<TimersListAnswer> {
+    return this.call('timers.list', {
+      ...(opts.sessionKey !== undefined ? { sessionKey: opts.sessionKey } : {}),
+      ...(opts.includeEnded !== undefined ? { includeEnded: opts.includeEnded } : {}),
+    });
+  }
+
+  /** Pause a follow-up timer (`timer.pause`, feature `timers.wake`). */
+  timerPause(timerId: string): Promise<TimerPauseResult> {
+    return this.call('timer.pause', { timerId });
+  }
+
+  /** Resume a paused follow-up timer (`timer.resume`, feature `timers.wake`). */
+  timerResume(timerId: string): Promise<TimerResumeResult> {
+    return this.call('timer.resume', { timerId });
+  }
+
+  /** Cancel an armed or paused follow-up timer (`timer.cancel`, feature `timers.wake`). */
+  timerCancel(timerId: string): Promise<TimerCancelResult> {
+    return this.call('timer.cancel', { timerId });
   }
 
   /** The channel's mark on a message, e.g. a reaction (`message.ack`). */

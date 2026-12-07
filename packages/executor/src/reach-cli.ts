@@ -31,6 +31,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'tell',
   'ask',
   'listen',
+  'timer',
   'wait',
   'schedule',
   'notify',
@@ -71,6 +72,9 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'self' ||
     code === 'no_waiter' ||
     code === 'bad_request' ||
+    code === 'self_wake_limit' ||
+    code === 'expired' ||
+    code === 'ambiguous' ||
     code === 'consent_required' ||
     code === 'consent_invalid' ||
     code === 'consent_expired' ||
@@ -94,6 +98,80 @@ function parseDurationMs(raw: string): number {
   const val = Math.round(n * mult);
   if (!Number.isFinite(val) || val < 0) throw new ReachCliError('usage', `invalid duration ${JSON.stringify(raw)}`, 2);
   return val;
+}
+
+const STRICT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function parseTimerDurationMs(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const partRe = /(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi;
+  let total = 0;
+  let consumed = '';
+  for (const m of trimmed.matchAll(partRe)) {
+    consumed += m[0];
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n < 0) return undefined;
+    switch (m[2]!.toLowerCase()) {
+      case 'ms':
+        total += n;
+        break;
+      case 's':
+        total += n * 1_000;
+        break;
+      case 'm':
+        total += n * 60_000;
+        break;
+      case 'h':
+        total += n * 3_600_000;
+        break;
+      case 'd':
+        total += n * 86_400_000;
+        break;
+    }
+  }
+  if (!consumed || consumed.replace(/\s+/g, '') !== trimmed.replace(/\s+/g, '')) return undefined;
+  const rounded = Math.round(total);
+  return Number.isFinite(rounded) && rounded >= 0 ? rounded : undefined;
+}
+
+function parseAtTimestamp(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  if (STRICT_ISO_DATE_RE.test(trimmed)) {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return ms;
+  }
+  throw new ReachCliError('usage', `invalid timestamp ${JSON.stringify(raw)} (expected ISO-8601 like 2026-12-08T10:00:00Z or Unix ms)`, 2);
+}
+
+function parseTimerWhen(raw: string): { delayMs: number } | { fireAt: number } {
+  const trimmed = raw.trim();
+  const dur = parseTimerDurationMs(trimmed);
+  if (dur !== undefined) return { delayMs: dur };
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= 0) {
+      return n >= 1_000_000_000_000 ? { fireAt: n } : { delayMs: n };
+    }
+  }
+  if (STRICT_ISO_DATE_RE.test(trimmed)) {
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return { fireAt: ms };
+  }
+  throw new ReachCliError('usage', `invalid delay or timestamp ${JSON.stringify(raw)} (use e.g. 90s, 10m, 1h30m, 2h, 1d, or ISO-8601 timestamp)`, 2);
+}
+
+function looksLikeTimerWhen(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (parseTimerDurationMs(trimmed) !== undefined) return true;
+  if (/^\d+$/.test(trimmed)) return Number.isFinite(Number(trimmed));
+  if (STRICT_ISO_DATE_RE.test(trimmed) && Number.isFinite(Date.parse(trimmed))) return true;
+  return false;
 }
 
 function parseKinds(raw: string): ListenKind[] {
@@ -349,7 +427,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   const [cmd, ...rest] = parsed.positionals;
   const jsonOut = values.json === true;
   if (!cmd || values.help) {
-    process.stdout.write(`usage: aio (whoami | tell | ask | listen | wait | schedule) [options]\n`);
+    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule) [options]\n`);
     return cmd ? 0 : 2;
   }
 
@@ -370,6 +448,97 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
       const w = await client!.call<CallerWhoamiAnswer>('caller.whoami', {});
       if (!w.session) throw new ReachCliError('unauthorized', 'session token required', 77, false);
       return w.session;
+    };
+
+    const runTimerOp = async (timerArgs: string[], listenAlias: boolean): Promise<number> => {
+      const [top, ...targs] = timerArgs;
+      const prefix = listenAlias ? 'aio listen timer' : 'aio timer';
+      switch (top) {
+        case 'set':
+        case 'add': {
+          const explicit = values.target ?? values.session;
+          let ttarget: string | undefined = explicit;
+          let when: { delayMs: number } | { fireAt: number } | undefined;
+          let noteWords: string[] = [];
+
+          if (values.at !== undefined) {
+            when = { fireAt: parseAtTimestamp(values.at) };
+            noteWords = targs;
+          } else if (listenAlias && explicit === undefined && !looksLikeTimerWhen(targs[0])) {
+            const [posTarget, whenRaw, ...more] = targs;
+            ttarget = posTarget;
+            if (whenRaw) when = parseTimerWhen(whenRaw);
+            noteWords = more;
+          } else {
+            const [whenRaw, ...more] = targs;
+            if (whenRaw) when = parseTimerWhen(whenRaw);
+            noteWords = more;
+          }
+
+          const note = noteWords.join(' ').trim() || values.note || '';
+          if (!when || !note) {
+            throw new ReachCliError(
+              'usage',
+              listenAlias
+                ? 'usage: aio listen timer add <target> <delay> <note…>'
+                : 'usage: aio timer set [--at <iso>] [--id <clientId>] [--json] <delay|at> <note…>',
+              2,
+            );
+          }
+          const t = await client!.call<ListenTimer>('listen.timer.add', {
+            ...(ttarget !== undefined ? { target: ttarget } : {}),
+            ...when,
+            note,
+            ...(values.id !== undefined ? { clientId: values.id } : {}),
+          });
+          if (jsonOut) print(t);
+          else process.stdout.write(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}\n`);
+          return 0;
+        }
+        case 'list':
+        case 'ls': {
+          const target = targs[0] ?? values.target ?? values.session;
+          const ts = await client!.call<ListenTimer[]>('listen.timer.list', {
+            ...(target !== undefined ? { target } : {}),
+            ...(values.all ? { includeEnded: true } : {}),
+          });
+          if (jsonOut) print(ts);
+          else {
+            for (const t of ts) {
+              const st = t.pauseReason ? `${t.state}(${t.pauseReason})` : t.state;
+              process.stdout.write(`${t.id}\t${st}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}\n`);
+            }
+          }
+          return 0;
+        }
+        case 'cancel':
+        case 'rm': {
+          const id = targs[0];
+          if (!id) throw new ReachCliError('usage', `usage: ${prefix} cancel <timerId>`, 2);
+          const t = await client!.call<ListenTimer>('listen.timer.cancel', { timerId: id });
+          if (jsonOut) print(t);
+          else process.stdout.write(`${t.id} ${t.state}\n`);
+          return 0;
+        }
+        case 'pause': {
+          const id = targs[0];
+          if (!id) throw new ReachCliError('usage', `usage: ${prefix} pause <timerId>`, 2);
+          const t = await client!.call<ListenTimer>('listen.timer.pause', { timerId: id });
+          if (jsonOut) print(t);
+          else process.stdout.write(`${t.id} ${t.state}${t.pauseReason ? ` (${t.pauseReason})` : ''}\n`);
+          return 0;
+        }
+        case 'resume': {
+          const id = targs[0];
+          if (!id) throw new ReachCliError('usage', `usage: ${prefix} resume <timerId>`, 2);
+          const t = await client!.call<ListenTimer>('listen.timer.resume', { timerId: id });
+          if (jsonOut) print(t);
+          else process.stdout.write(`${t.id} ${t.state}\n`);
+          return 0;
+        }
+        default:
+          throw new ReachCliError('usage', `usage: ${prefix} (set|list|cancel|pause|resume)`, 2);
+      }
     };
 
     switch (cmd) {
@@ -527,52 +696,16 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
             else process.stdout.write(`${c.target}\t${c.state}\n`);
             return 0;
           }
-          case 'timer': {
-            const [top, ...targs] = args;
-            switch (top) {
-              case 'add': {
-                const explicit = values.target ?? values.session;
-                const ttarget = explicit ?? targs[0];
-                const delayRaw = explicit !== undefined ? targs[0] : targs[1];
-                const noteWords = explicit !== undefined ? targs.slice(1) : targs.slice(2);
-                const note = noteWords.join(' ').trim() || values.note || '';
-                if (!ttarget || !delayRaw || !note) throw new ReachCliError('usage', 'usage: aio listen timer add <target> <delay> <note…>', 2);
-                const t = await client.call<ListenTimer>('listen.timer.add', {
-                  target: ttarget,
-                  delayMs: parseDurationMs(delayRaw),
-                  note,
-                  ...(values.id !== undefined ? { clientId: values.id } : {}),
-                });
-                if (jsonOut) print(t);
-                else process.stdout.write(`${t.id}\t${t.target}\t${new Date(t.fireAt).toISOString()}\t${t.note}\n`);
-                return 0;
-              }
-              case 'list':
-              case 'ls': {
-                const target = targs[0] ?? values.target ?? values.session;
-                const ts = await client.call<ListenTimer[]>('listen.timer.list', {
-                  ...(target !== undefined ? { target } : {}),
-                  ...(values.all ? { includeEnded: true } : {}),
-                });
-                if (jsonOut) print(ts);
-                else for (const t of ts) process.stdout.write(`${t.id}\t${t.state}\t${t.target}\t${t.note}\n`);
-                return 0;
-              }
-              case 'cancel': {
-                const id = targs[0];
-                if (!id) throw new ReachCliError('usage', 'usage: aio listen timer cancel <timerId>', 2);
-                const t = await client.call<ListenTimer>('listen.timer.cancel', { timerId: id });
-                if (jsonOut) print(t);
-                else process.stdout.write(`${t.id} ${t.state}\n`);
-                return 0;
-              }
-              default:
-                throw new ReachCliError('usage', 'usage: aio listen timer (add|list|cancel)', 2);
-            }
-          }
+          case 'timer':
+            return await runTimerOp(args, true);
           default:
             throw new ReachCliError('usage', `unknown listen subcommand ${JSON.stringify(op)}`, 2);
         }
+      }
+
+      case 'timer': {
+        if (!rest.length) throw new ReachCliError('usage', 'usage: aio timer (set|list|cancel|pause|resume)', 2);
+        return await runTimerOp(rest, false);
       }
 
       case 'wait': {

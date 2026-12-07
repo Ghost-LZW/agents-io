@@ -343,30 +343,54 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(askRes.code, askRes.err).toBe(0);
     expect(JSON.parse(askRes.out)).toMatchObject({ delivery: expect.stringMatching(/^(queued|delivered)$/), requestId: expect.any(String) });
 
-    // Timer add -> fire -> listen wait captures it.
-    const tAdd = await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '120ms', 'ping-timer', '--id', 'tm-1', '--json'], {
+    // Agent timer below default policy.timerMinSeconds (60s) is refused with exit 65 bad_request.
+    const tTooShort = await runCli('exec-aio', ['timer', 'set', '30s', 'too-soon', '--json'], {
       cwd: execBase,
       env: alphaEnv,
       aioSymlink: aioLink,
     });
-    expect(tAdd.code, tAdd.err).toBe(0);
-    expect(JSON.parse(tAdd.out).state).toBe('armed');
+    expect(tTooShort.code).toBe(65);
+    expect(JSON.parse(tTooShort.out)).toMatchObject({ ok: false, error: { code: 'bad_request' } });
 
-    const lWait = await runCli('exec-aio', ['listen', 'wait', '--for', 'timer', '--timeout', '5s', '--json'], {
+    // Owner timer (bypasses minDelayMs) wakes remote hosted s:alpha directly as a system input.
+    const hasPingTimer = (c: Record<string, any>) =>
+      c.call === 'startTurn' &&
+      Array.isArray(c.inputs) &&
+      c.inputs.some((i: { text?: string }) => typeof i.text === 'string' && i.text.includes('ping-timer'));
+    const turnsBefore = calls(record).filter(hasPingTimer).length;
+    const ownerTimer = await withOwnerClient((c) => c.listenTimerAdd({ target: 's:alpha', delayMs: 120, note: 'ping-timer', clientId: 'tm-1' }));
+    expect(ownerTimer.state).toBe('armed');
+    await waitFor('remote timer wake delivered as system turn', () => calls(record).filter(hasPingTimer).length > turnsBefore);
+
+    // Long-poll `listen wait` still captures incoming tell items over agent.rpc.
+    const waitTellPromise = runCli('exec-aio', ['listen', 'wait', '--for', 'tell', '--timeout', '5s', '--json'], {
       cwd: execBase,
       env: alphaEnv,
       aioSymlink: aioLink,
     });
+    const tBeta2 = await runCli('exec-aio', ['tell', 's:alpha', 'wake-waiter', '--json'], {
+      cwd: execBase,
+      env: betaEnv,
+      aioSymlink: aioLink,
+    });
+    expect(tBeta2.code, tBeta2.err).toBe(0);
+    const lWait = await waitTellPromise;
     expect(lWait.code, lWait.err).toBe(0);
-    expect(JSON.parse(lWait.out).items[0]).toMatchObject({ kind: 'timer', summary: 'ping-timer' });
+    expect(JSON.parse(lWait.out).items[0]).toMatchObject({ kind: 'tell', summary: 'wake-waiter' });
 
-    // List armed timer & cancel it, then stop listener.
+    // List armed timer, pause, resume, & cancel via both `aio listen timer` alias and `aio timer`, then stop listener.
     const tCancelable = JSON.parse(
       (await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '60s', 'later', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out,
     );
     const tList = await runCli('exec-aio', ['listen', 'timer', 'list', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
     expect(tList.code).toBe(0);
     expect(JSON.parse(tList.out).some((t: { id: string }) => t.id === tCancelable.id)).toBe(true);
+    const tPaused = await runCli('exec-aio', ['timer', 'pause', tCancelable.id, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(tPaused.code, tPaused.err).toBe(0);
+    expect(JSON.parse(tPaused.out)).toMatchObject({ id: tCancelable.id, state: 'paused' });
+    const tResumed = await runCli('exec-aio', ['timer', 'resume', tCancelable.id, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(tResumed.code, tResumed.err).toBe(0);
+    expect(JSON.parse(tResumed.out)).toMatchObject({ id: tCancelable.id, state: 'armed' });
     const tCancelled = await runCli('exec-aio', ['listen', 'timer', 'cancel', tCancelable.id, '--json'], {
       cwd: execBase,
       env: alphaEnv,
@@ -508,12 +532,27 @@ describe('remote agent reach over executor link (A1-A4)', () => {
     expect(la2.id).toBe(la1.id);
 
     const lt1 = JSON.parse(
-      (await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '30s', 'survive-both', '--id', 'idem-t', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out,
+      (await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '60s', 'survive-both', '--id', 'idem-t', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out,
     );
     const lt2 = JSON.parse(
-      (await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '30s', 'survive-both', '--id', 'idem-t', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out,
+      (await runCli('exec-aio', ['listen', 'timer', 'add', 's:alpha', '60s', 'survive-both', '--id', 'idem-t', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink })).out,
     );
     expect(lt2.id).toBe(lt1.id);
+
+    // Primary `aio timer` command over reach.sock WITHOUT a session key:
+    const rtSet = await runCli('exec-aio', ['timer', 'set', '2m', 'remote check', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(rtSet.code, rtSet.err).toBe(0);
+    const rtTimer = JSON.parse(rtSet.out) as { id: string; target: string; state: string; note: string };
+    expect(rtTimer).toMatchObject({ target: 's:alpha', state: 'armed', note: 'remote check' });
+
+    const rtList = await runCli('exec-aio', ['timer', 'list', '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(rtList.code, rtList.err).toBe(0);
+    const listedTimers = JSON.parse(rtList.out) as Array<{ id: string }>;
+    expect(listedTimers.some((t) => t.id === rtTimer.id)).toBe(true);
+
+    const rtCancel = await runCli('exec-aio', ['timer', 'cancel', rtTimer.id, '--json'], { cwd: execBase, env: alphaEnv, aioSymlink: aioLink });
+    expect(rtCancel.code, rtCancel.err).toBe(0);
+    expect(JSON.parse(rtCancel.out)).toMatchObject({ id: rtTimer.id, state: 'cancelled' });
 
     // A2 Host link down: fails fast (< 2s) with host_unreachable, retryable: true, exit 75.
     proxy.blackhole = true;

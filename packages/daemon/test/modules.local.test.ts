@@ -75,9 +75,9 @@ function probe(
 }
 
 /** The watch, live and topic tools as a file without their sections resolves them (on). */
-const TOOL_MODULES_RESOLVED = [{ id: 'tools.watch', enabled: true, config: {} }, { id: 'tools.schedules', enabled: true, config: {} }, { id: 'tools.live', enabled: true, config: {} }, { id: 'tools.topics', enabled: true, config: {} }];
-/** The watch, live and topic tools in `GET /api/status` `modules`, on. */
-const TOOL_MODULES = [{ id: 'tools.watch', origin: 'builtin', enabled: true }, { id: 'tools.schedules', origin: 'builtin', enabled: true }, { id: 'tools.live', origin: 'builtin', enabled: true }, { id: 'tools.topics', origin: 'builtin', enabled: true }];
+const TOOL_MODULES_RESOLVED = [{ id: 'tools.watch', enabled: true, config: {} }, { id: 'tools.schedules', enabled: true, config: {} }, { id: 'tools.timers', enabled: true, config: {} }, { id: 'tools.live', enabled: true, config: {} }, { id: 'tools.topics', enabled: true, config: {} }];
+/** The watch, schedule, timer, live and topic tools in `GET /api/status` `modules`, on. */
+const TOOL_MODULES = [{ id: 'tools.watch', origin: 'builtin', enabled: true }, { id: 'tools.schedules', origin: 'builtin', enabled: true }, { id: 'tools.timers', origin: 'builtin', enabled: true }, { id: 'tools.live', origin: 'builtin', enabled: true }, { id: 'tools.topics', origin: 'builtin', enabled: true }];
 /** The stranger approval as a file without `policy.strangers` (or its section) resolves it, and in `GET /api/status` `modules`: off. */
 const STRANGERS_RESOLVED = { id: 'strangers', enabled: false };
 const STRANGERS = { id: 'strangers', origin: 'builtin', enabled: false };
@@ -111,9 +111,9 @@ const thrown = (f: () => unknown): string => {
 
 describe('the module registry', () => {
   it('the built-in ones are the topic titles and the watch, live and topic tools, on by default, the stranger approval, off by default, the presets and the owner\'s run-config commands, on, the north projections (ACP server, AG-UI endpoint), off, and the external MCP endpoint, off: their sections are in ConfigFile where externalMcp always was (presets where it was before it was a module\'s); an empty registry has no modules', () => {
-    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin']]);
+    expect(builtinModules.modules.map((m) => [m.manifest.id, m.origin])).toEqual([['topic-title', 'builtin'], ['tools.watch', 'builtin'], ['tools.schedules', 'builtin'], ['tools.timers', 'builtin'], ['tools.live', 'builtin'], ['tools.topics', 'builtin'], ['strangers', 'builtin'], ['presets', 'builtin'], ['owner-commands', 'builtin'], ['acp-server', 'builtin'], ['ag-ui', 'builtin'], ['native-dispatch', 'builtin'], ['persona-runtime', 'builtin'], ['executors', 'builtin'], ['mailbox', 'builtin'], ['external-mcp', 'builtin']]);
     expect(configFileSchema(builtinHarnesses)).toBe(ConfigFile);
-    expect(Object.keys(ConfigFile.properties).slice(-16)).toEqual(['host', 'tenants', 'topicTitles', 'watchTools', 'scheduleTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'executors', 'externalMcp', 'local']);
+    expect(Object.keys(ConfigFile.properties).slice(-17)).toEqual(['host', 'tenants', 'topicTitles', 'watchTools', 'scheduleTools', 'timerTools', 'liveTools', 'topicTools', 'strangers', 'ownerCommands', 'acpServer', 'agUi', 'nativeDispatch', 'personaRuntime', 'executors', 'externalMcp', 'local']);
     // The presets' section is where it was in the file before it was a module's: after harness, before agents.
     const keys = Object.keys(ConfigFile.properties);
     expect(keys.slice(keys.indexOf('harness'), keys.indexOf('harness') + 3)).toEqual(['harness', 'presets', 'agents']);
@@ -361,7 +361,7 @@ const KERNEL_HELLO = [
   'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
   'session.prewarm', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
   'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc',
+  'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
 ];
 
 describe('modules in the daemon (lifecycle steps 2-4)', () => {
@@ -371,7 +371,7 @@ describe('modules in the daemon (lifecycle steps 2-4)', () => {
       'inbound.redispatch', 'host.takeover', 'explain.chain', 'run.overrides', 'run.ended.usage', 'run.correlation', 'callouts.external', 'session.compact',
       'session.prewarm', 'test.hooks', 'callouts.outbound.content', 'callouts.outbound.scope', 'reply.check', 'callout.history', 'item.tool', 'deliver.update',
       'conversation.create', 'message.ack', 'schedules', 'history', 'host-mcp.send_file.blob_scoped', 'client.opId', 'attention', 'binding.tag', 'blobs', 'session.front',
-      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc',
+      'inbox.scopes', 'overview.read', 'waits', 'session.caps', 'session.placement', 'session.create.place', 'models', 'session.pane', 'session.config', 'sessions.past', 'session.archive', 'session.close', 'sessions.where', 'session.running', 'session.adopt', 'session.history', 'session.rename', 'session.info', 'session.compacted', 'session.context', 'session.context.limit', 'session.state', 'reach.tell', 'reach.listen', 'reach.listen.line', 'session.diff', 'session.files', 'dispatches', 'session.item.diff', 'session.diff.outside', 'requests.list', 'session.git', 'session.fs', 'feed.turns', 'feed.deliveries', 'remote.respond', 'agent.rpc', 'timers.wake',
     ]);
     const w = await daemon(new ModuleRegistry([]));
     expect(await features(w.socketPath)).toEqual(KERNEL_HELLO);
