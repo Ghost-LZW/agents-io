@@ -48,6 +48,8 @@ export interface KernelWaitsDeps {
   /** The log's database (waits live next to the session log); absent: in memory. */
   db?: DatabaseSync;
   agentOf(sessionKey: string): string | undefined;
+  /** True when `sessionKey` names an existing session of this daemon (used to validate session waiters). */
+  sessionExists?(sessionKey: string): boolean;
   /** How a run that is not running now ended (`Runs.settled`). */
   runSettled(runId: string): { status: string; exitCode: number; error?: { code: string; message?: string } } | undefined;
   /** The owner's own chat with the deployment (their DM), if known yet. */
@@ -332,6 +334,14 @@ export class KernelWaits {
     }
     const refused = this.refuseWaiter(origin, waiter);
     if (refused) return refused;
+    if ('session' in waiter) {
+      if (waiter.session === child) {
+        return fail('bad_request', `a session cannot wait on itself (${child})`);
+      }
+      if (this.d.sessionExists && !this.d.sessionExists(waiter.session)) {
+        return fail('not_found', `no waiter session ${waiter.session}`);
+      }
+    }
     if (!isHost(origin) && !isOwner(origin) && this.d.mayOperate && !(await this.d.mayOperate(child, origin))) {
       return fail('forbidden', `${personOf(origin) ?? 'this connection'} may not operate ${child}, so may not wait on it`);
     }

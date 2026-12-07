@@ -87,12 +87,14 @@ local ends (as the local principal)
                                                                        --notify: you are told when its turn ends, also after this command: aio notify)
   aio wait      <session key | run id> [--for needs_you,turn,finished] [--timeout 30m] [--route owner] [--detach [--until turn|end] [--waiter <session key>]] [--json]
                                                                       (blocks until the run ends, or the session's turn does; prints it;
-                                                                       --detach registers a durable watch and returns at once (--until turn:
-                                                                       once, the default; --until end: every turn until stopped);
+                                                                       --detach registers a durable watch and returns at once: sessions default
+                                                                       to --until turn (one-shot) or --until end (every turn until stopped),
+                                                                       runs default to --until end (run completion); person waiters write to
+                                                                       aio notify, --waiter <session> delivers to that session's queue;
                                                                        exit 0 completed/registered, 1 failed, 124 timeout, 69 no daemon (or one without waits),
                                                                        75 too many waits, 10 needs you (it says how to answer). Ctrl-C or a daemon
                                                                        restart loses nothing; --json: the notice, the wait (--detach), or {status: "timeout"})
-  aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove|stop <id | session key> | resume <id>   [--json]
+  aio wait      list [--child <key>] [--waiter <person | session key | me>] | remove|stop <id | session key> [--waiter <session key>] | resume <id>   [--json]
   aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]
                                                                       (durable dispatch records: who dispatched whom, who waits, and
                                                                        how it ended; --by: dispatched by a session or principal;
@@ -2526,7 +2528,7 @@ function showNotice(a: CliArgs, n: WaitNotice): void {
 async function waitCmd(a: CliArgs): Promise<number> {
   const [first, ...more] = a.rest;
   if (first === 'list' || first === 'ls' || first === 'remove' || first === 'rm' || first === 'stop' || first === 'resume') return waitManage(a, first, more);
-  if (!first) throw new ConfigError('usage: aio wait <session key | run id> [--for …] [--timeout …] [--detach [--until turn|end]] | aio wait list | stop|remove <id | session key> | resume <id>');
+  if (!first || more.length > 0) throw new ConfigError('usage: aio wait <session key | run id> [--for …] [--timeout …] [--detach [--until turn|end] [--waiter <session key>]] | aio wait list | stop|remove <id | session key> [--waiter <session key>] | resume <id>');
   const events = str(a, 'for') !== undefined ? parseWaitEvents(str(a, 'for')!) : undefined;
   if (typeof events === 'string') throw new ConfigError(events);
   const route = str(a, 'route');
@@ -2564,23 +2566,34 @@ async function waitCmd(a: CliArgs): Promise<number> {
         throw new ConfigError('aio wait --detach: --route applies to person waiters, not --waiter <session>');
       }
       const waiterKeyId = asSession ?? person;
-      const waiterSpec = asSession !== undefined ? { session: asSession } : { person, route: (route ?? 'none') as 'owner' | 'none' };
-      const existing = (await waitsCall(client.waitList({ child, waiter: waiterKeyId }))).filter((w) => w.state === 'active');
-      const exact = existing.find(
-        (w) =>
-          w.until === until &&
-          w.events.length === want.length &&
-          want.every((ev) => w.events.includes(ev)) &&
-          (asSession !== undefined || ('person' in w.waiter && (w.waiter.route ?? 'none') === (route ?? 'none'))),
-      );
+      const expectedRoute = (route ?? 'none') as 'owner' | 'none';
+      const waiterSpec = asSession !== undefined ? { session: asSession } : { person, route: expectedRoute };
+      const sameWaiter = (w: Wait): boolean =>
+        asSession !== undefined ? 'session' in w.waiter && w.waiter.session === asSession : 'person' in w.waiter && w.waiter.person === person;
+      const sameRoute = (w: Wait): boolean =>
+        asSession !== undefined || ('person' in w.waiter && (w.waiter.route ?? 'none') === expectedRoute);
+      const sameEvents = (w: Wait): boolean => w.events.length === want.length && want.every((ev) => w.events.includes(ev));
+      const allMine = (await waitsCall(client.waitList({ child, waiter: waiterKeyId }))).filter(sameWaiter);
+      const active = allMine.filter((w) => w.state === 'active');
+      const exact = active.find((w) => w.until === until && sameEvents(w) && sameRoute(w));
+      // For an already-ended run, reuse a matching terminal `done` wait so repeated `--detach` never duplicates notices.
+      const doneRun =
+        !exact && isRun
+          ? allMine.find((w) => w.state === 'done' && w.until === until && sameEvents(w) && sameRoute(w))
+          : undefined;
       let wait: Wait;
       if (exact) {
         wait = exact;
+      } else if (doneRun) {
+        wait = doneRun;
       } else {
-        for (const prior of existing) {
-          if (typeof prior.until === 'string') await waitsCall(client.waitRemove(prior.id));
+        // Add the replacement watch FIRST so a failed add or concurrent completion never leaves the child unwatched.
+        wait = await waitsCall(client.waitAdd({ child: { sessionKey: child }, waiter: waiterSpec, until, events: want }));
+        for (const prior of active) {
+          if (prior.id === wait.id || typeof prior.until !== 'string' || !sameRoute(prior)) continue;
+          const isPriorWatch = isRun ? prior.until === 'end' : prior.until === 'turn' || prior.events.includes('turn');
+          if (isPriorWatch) await waitsCall(client.waitRemove(prior.id));
         }
-        wait = await client.waitAdd({ child: { sessionKey: child }, waiter: waiterSpec, until, events: want });
       }
       if (a.values.json) print(wait);
       else console.log(formatWait(wait));
@@ -2661,6 +2674,22 @@ async function waitCmd(a: CliArgs): Promise<number> {
 }
 
 async function waitManage(a: CliArgs, op: string, args: string[]): Promise<number> {
+  // Validate positional counts and subcommand-specific flags before connecting to the daemon.
+  if (a.values.detach === true || str(a, 'until') !== undefined || str(a, 'for') !== undefined || str(a, 'route') !== undefined || str(a, 'timeout') !== undefined) {
+    throw new ConfigError(`aio wait ${op}: --detach, --until, --for, --route and --timeout do not apply to ${op}`);
+  }
+  if (op === 'list' || op === 'ls') {
+    if (args.length > 0) throw new ConfigError('usage: aio wait list [--child <key>] [--waiter <person | session key | me>] [--json]');
+  } else if (op === 'resume') {
+    if (args.length !== 1 || !args[0]) throw new ConfigError('usage: aio wait resume <id> [--json]');
+    if (str(a, 'waiter') !== undefined || str(a, 'child') !== undefined) {
+      throw new ConfigError('aio wait resume: --waiter and --child do not apply to resume');
+    }
+  } else {
+    if (args.length !== 1 || !args[0]) throw new ConfigError(`usage: aio wait ${op} <id | session key> [--waiter <session key>] [--json]`);
+    if (str(a, 'child') !== undefined) throw new ConfigError(`aio wait ${op}: --child does not apply to ${op}`);
+  }
+
   const client = await LocalClient.connect(socketOf(a));
   try {
     if (op === 'list' || op === 'ls') {
@@ -2672,41 +2701,68 @@ async function waitManage(a: CliArgs, op: string, args: string[]): Promise<numbe
       if (!ws.length && !a.values.json) console.error('no waits');
       return 0;
     }
-    const id = args[0];
-    if (!id) throw new ConfigError(`usage: aio wait ${op} <id${op === 'resume' ? '' : ' | session key'}>`);
-    if (op !== 'resume' && !id.startsWith('wt_')) {
-      let waiter = str(a, 'waiter');
-      if (waiter === undefined || waiter === 'me') waiter = await whoAmI(client);
-      const active = (await waitsCall(client.waitList({ child: id, waiter }))).filter((w) => w.state === 'active');
-      const activeRun =
-        active.length === 0 && !id.startsWith('run:')
-          ? (await waitsCall(client.waitList({ child: `run:${id}`, waiter }))).filter((w) => w.state === 'active')
-          : [];
-      const targets = active.length > 0 ? active : activeRun;
-      const targetChild = active.length > 0 ? id : activeRun.length > 0 ? `run:${id}` : id;
-      if (targets.length > 0 || (await client.sessions({ archived: 'include' })).some((s) => s.sessionKey === targetChild)) {
-        const stopped: Wait[] = [];
-        for (const w of targets) {
-          stopped.push(await waitsCall(client.waitRemove(w.id)));
-        }
-        if (a.values.json) print({ child: targetChild, stopped });
-        else if (stopped.length === 0) console.error(`no active waits on ${targetChild}`);
-        else for (const w of stopped) console.log(`${w.id} ${w.state}`);
+    const target = args[0]!;
+    if (op === 'resume') {
+      try {
+        const w = await waitsCall(client.waitResume(target));
+        if (a.values.json) print(w);
+        else console.log(`${w.id} ${w.state}`);
         return 0;
+      } catch (e) {
+        if (e instanceof CommandError && (e.code === 'not_found' || e.code === 'bad_state' || e.code === 'forbidden')) {
+          console.error(`aio wait ${op}: ${e.message}`);
+          return 1;
+        }
+        throw e;
       }
     }
-    try {
-      const w = await waitsCall(op === 'resume' ? client.waitResume(id) : client.waitRemove(id));
-      if (a.values.json) print(w);
-      else console.log(`${w.id} ${w.state}`);
+
+    const waiterFlag = str(a, 'waiter');
+    const allWaits = await waitsCall(client.waitList({}));
+    // Exact wait ID match takes precedence over session resolution (so session keys starting with `wt_` still work).
+    const exactId = allWaits.find((w) => w.id === target);
+    if (exactId) {
+      if (waiterFlag !== undefined) {
+        throw new ConfigError(`aio wait ${op}: --waiter applies to a session key, not a wait id`);
+      }
+      try {
+        const w = await waitsCall(client.waitRemove(exactId.id));
+        if (a.values.json) print(w);
+        else console.log(`${w.id} ${w.state}`);
+        return 0;
+      } catch (e) {
+        if (e instanceof CommandError && (e.code === 'not_found' || e.code === 'bad_state' || e.code === 'forbidden')) {
+          console.error(`aio wait ${op}: ${e.message}`);
+          return 1;
+        }
+        throw e;
+      }
+    }
+
+    // Resolve session/run target identically to `aio wait <target> --detach` (prefer exact session key before `run:<id>`).
+    const keys = new Set((await client.sessions({ archived: 'include' })).map((x) => x.sessionKey));
+    const resolvedChild = keys.has(target) ? target : keys.has(`run:${target}`) ? `run:${target}` : undefined;
+    if (resolvedChild !== undefined) {
+      const asSession = waiterFlag !== undefined && waiterFlag !== 'me' ? waiterFlag : undefined;
+      const person = asSession === undefined ? await whoAmI(client) : undefined;
+      const targets = allWaits.filter(
+        (w) =>
+          w.state === 'active' &&
+          w.child.sessionKey === resolvedChild &&
+          (asSession !== undefined ? 'session' in w.waiter && w.waiter.session === asSession : 'person' in w.waiter && w.waiter.person === person),
+      );
+      const stopped: Wait[] = [];
+      for (const w of targets) {
+        stopped.push(await waitsCall(client.waitRemove(w.id)));
+      }
+      if (a.values.json) print({ child: resolvedChild, stopped });
+      else if (stopped.length === 0) console.error(`no active waits on ${resolvedChild}`);
+      else for (const w of stopped) console.log(`${w.id} ${w.state}`);
       return 0;
-    } catch (e) {
-      if (e instanceof CommandError && (e.code === 'not_found' || e.code === 'bad_state' || e.code === 'forbidden')) {
-        console.error(`aio wait ${op}: ${e.message}`);
-        return 1;
-      }
-      throw e;
     }
+
+    console.error(`aio wait ${op}: no wait, session, or run ${JSON.stringify(target)}`);
+    return 1;
   } finally {
     client.close();
   }

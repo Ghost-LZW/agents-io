@@ -1,4 +1,4 @@
-import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import { WaitAddRequest, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
@@ -23,7 +23,6 @@ import type {
   SessionItemDiffAnswer,
   SessionItemDiffQuery,
   Wait,
-  WaitAddRequest,
   WaitNotice,
   AdminModule,
   AdminSession,
@@ -1548,8 +1547,8 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       add: async (origin, req) => {
         if (!isObject(origin)) throw new Error(`module ${id}: waits.add takes the caller's origin`);
-        if (!isObject(req) || !isObject(req.child) || typeof req.child.sessionKey !== 'string' || !req.child.sessionKey) {
-          throw new Error(`module ${id}: waits.add requires child.sessionKey`);
+        if (!Value.Check(WaitAddRequest, req)) {
+          throw new Error(`module ${id}: waits.add takes a valid WaitAddRequest`);
         }
         if (!builtin) {
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
@@ -1570,15 +1569,23 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
       },
       list: async (origin, filter) => {
         if (!isObject(origin)) throw new Error(`module ${id}: waits.list takes the caller's origin`);
+        if (filter !== undefined) {
+          if (!isObject(filter)) throw new Error(`module ${id}: waits.list filter must be an object`);
+          if (filter.child !== undefined && (typeof filter.child !== 'string' || !filter.child)) {
+            throw new Error(`module ${id}: waits.list filter.child must be a non-empty string`);
+          }
+          if (filter.waiter !== undefined && (typeof filter.waiter !== 'string' || !filter.waiter)) {
+            throw new Error(`module ${id}: waits.list filter.waiter must be a non-empty string`);
+          }
+        }
         if (!builtin) {
           const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
           if (refused) throw new Error(`module ${id}: waits.list refused origin (${refused})`);
           if (origin.kind !== 'human') throw new Error(`module ${id}: waits.list requires an owner origin`);
         }
-        const f = isObject(filter) ? filter : {};
         return live().waitsList(origin, {
-          ...(typeof f.child === 'string' && f.child ? { child: f.child } : {}),
-          ...(typeof f.waiter === 'string' && f.waiter ? { waiter: f.waiter } : {}),
+          ...(filter?.child ? { child: filter.child } : {}),
+          ...(filter?.waiter ? { waiter: filter.waiter } : {}),
         });
       },
     },

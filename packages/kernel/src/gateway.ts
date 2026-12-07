@@ -1219,6 +1219,7 @@ export class Gateway {
       hub: this.hub,
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       agentOf: (key) => this.agentOfSession(key),
+      sessionExists: (key) => this.isOurSession(key) && this.sessionExists(key),
       runSettled: (runId) => this.runs.settled(runId),
       // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
       // mirrored there, one end line through the outbox.
@@ -7477,7 +7478,13 @@ ${a.summary}` }],
       if (!covers) continue;
       const willDeliver = w.until !== 'end' || w.events.includes('turn');
       if (!willDeliver) continue;
-      if ('session' in w.waiter || owners.has(w.waiter.person)) return;
+      if ('session' in w.waiter) {
+        if (w.waiter.session !== e.sessionKey && this.isOurSession(w.waiter.session) && this.sessionExists(w.waiter.session)) {
+          return;
+        }
+      } else if (owners.has(w.waiter.person)) {
+        return;
+      }
     }
 
     const safeAnswer = live.lastAnswer

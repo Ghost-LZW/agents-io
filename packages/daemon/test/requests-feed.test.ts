@@ -399,6 +399,17 @@ describe('requests.list, ResolvedBy.where, owner tell, and module request/attent
       adapter: 'display-relay',
     } as Origin;
     await expect(modCtx.waits!.list(peerOrigin)).rejects.toThrow(/requires an owner origin|refused origin/);
+    await expect(modCtx.waits!.list(ownerOrigin, { child: '' as never })).rejects.toThrow(/filter\.child/);
+    await expect(modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, until: 'bogus' as never })).rejects.toThrow(/valid WaitAddRequest/);
+    // Self-wait and unknown session waiter are rejected (never suppress owner failure notices).
+    const selfWait = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, waiter: { session: 's:unwatched' }, until: 'turn', events: ['turn'] });
+    expect(selfWait).toMatchObject({ ok: false, code: 'bad_request' });
+    const unknownWaiter = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, waiter: { session: 's:ghost' }, until: 'turn', events: ['turn'] });
+    expect(unknownWaiter).toMatchObject({ ok: false, code: 'not_found' });
+    // Invalid management flags and missing operands throw ConfigError (exit code 2 in CLI entrypoint).
+    await expect(cli(['wait', 'stop', 's:unwatched', '--until', 'end', '--socket', wDef.config.socketPath])).rejects.toThrow(/do not apply to stop/);
+    await expect(cli(['wait', 'stop', '--socket', wDef.config.socketPath])).rejects.toThrow(/usage: aio wait stop/);
+    await expect(cli(['wait', 'stop', 's:unwatched', 'extra', '--socket', wDef.config.socketPath])).rejects.toThrow(/usage: aio wait stop/);
     const missingAdd = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:no-such' }, until: 'turn', events: ['turn', 'finished'] });
     expect(missingAdd).toMatchObject({ ok: false, code: 'not_found' });
     const modAdded = await modCtx.waits!.add(ownerOrigin, { child: { sessionKey: 's:unwatched' }, until: 'turn', events: ['turn', 'finished'] });
