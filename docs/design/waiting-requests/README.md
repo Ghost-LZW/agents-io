@@ -208,23 +208,23 @@ There are two distinct delivery surfaces for a human request:
    - **At `2h` unanswered (`remindAfterMs[1]`)**: If still unanswered, `FeedDeliverer` pushes Reminder 2 once to every matching enabled `feed.routes` destination (clearly prefixed e.g. `Reminder (2h waiting): ` and noting when the turn will park).
    - **At `24h` unanswered (`expireAfterMs`)**: The turn parks; all open `feed_deliveries` receipts close, and one idempotent `request.expired_parked` owner feed notice is delivered with resume instructions.
 
-### 3.2 Explicit Config, Intentional Default Migration & Headless Guard (`FeedRouteRule.push`)
+### 3.2 Explicit Config, Backwards-Compatible Default & Headless Guard (`FeedRouteRule.push`)
 
 Add one optional field on `FeedRouteRule` (`packages/kernel/src/config.ts:528-546`):
 
 ```ts
-push?: 'on_reminder' | 'immediate'; // default: 'on_reminder'
+push?: 'immediate' | 'on_reminder'; // default: 'immediate'
 ```
 
 | `rule.push` | `t = 0` (`request.opened`) | `t = 10m` (Reminder 1) | `t = 2h` (Reminder 2) | Use Case |
 |---|---|---|---|---|
-| `'on_reminder'` **(new default)** | Quiet (no out-of-band push). | Push once (`:rem:1`) if still open. | Push once (`:rem:2`) if still open. | Quiet-by-default owner channel notifications matching the waiting policy. |
-| `'immediate'` | Push immediately (`stage: 'initial'`), respecting `isMirrored` suppression (`FD-1`). | Push once (`:rem:1`) if still open (and `remindAfterMs` non-empty). | Push once (`:rem:2`) if still open. | Channels where the owner explicitly wants immediate `t = 0` cards plus reminders (or immediate-only when `remindAfterMs: []`). |
+| `'immediate'` **(default)** | Push immediately (`stage: 'initial'`), respecting `isMirrored` suppression (`FD-1`). | Push once (`:rem:1`) if still open (and `remindAfterMs` non-empty). | Push once (`:rem:2`) if still open. | Backwards-compatible default for existing `feed.routes` rules (`when: ['request']`), plus follow-up reminders while unanswered (or immediate-only when `remindAfterMs: []`). |
+| `'on_reminder'` | Quiet (no out-of-band push at `t = 0`). | Push once (`:rem:1`) if still open. | Push once (`:rem:2`) if still open. | Quiet-at-`t = 0` owner channel notifications that deliver only on reminders (`10m`, `2h`) and terminal notices (`request.expired_parked`, `request.default_assumed`). |
 
-**Intentional default change & migration notes (`FD-1`, `FD-3`, `FD-4`, `FD-5`, `docs/HOSTS.md`)**:
-- Switching the default of `FeedRouteRule.push` from immediate (`t = 0`) to `'on_reminder'` is an **intentional behavioral change** so out-of-band `feed.routes` stay quiet at `t = 0` by default.
-- Deployments upgrading that want immediate `t = 0` pushes set `push: 'immediate'` on those rules (documented prominently in `docs/HOSTS.md`).
-- In Part A, update `FD-1`, `FD-3`, `FD-4`, `FD-5` in `docs/INVARIANTS.md` and migrate existing `feed-deliveries.test.ts`, `owner-principals.test.ts`, and `restart-requests.e2e.test.ts` so both paths (default quiet `'on_reminder'` and explicit `push: 'immediate'`) are explicitly covered.
+**Backwards-compatible default & quiet-at-open opt-in (`FD-1`, `FD-3`, `FD-4`, `FD-5`, `docs/HOSTS.md`)**:
+- Defaulting `FeedRouteRule.push` to `'immediate'` keeps existing `feed.routes` deployments and tests with `when: ['request']` 100% backwards-compatible while automatically gaining follow-up reminders when requests remain unanswered.
+- Deployments wanting quiet-at-`t = 0` out-of-band routing set `push: 'on_reminder'` on those rules (documented in `docs/HOSTS.md`).
+- In Part A, update `FD-1`, `FD-3`, `FD-4`, `FD-5` in `docs/INVARIANTS.md` and cover both `'immediate'` (default) and `'on_reminder'` thoroughly in `feed-deliveries.test.ts`, `owner-principals.test.ts`, and `restart-requests.e2e.test.ts`.
 - **Headless black-hole guard (`FeedDeliverer.resolveStep`, `feed-deliverer.ts:437-456`)**: A rule with `push === 'on_reminder'` counts as an active delivery path for headless owner upgrades **only when** effective `remindAfterMs.length > 0`. If `push === 'on_reminder'` AND `remindAfterMs` is empty (`[]`), `resolveStep` does **not** treat that rule as delivering headless requests (and `FeedDeliverer.start()` logs a startup warning) so headless requests never silently hang for 24h with zero channel path.
 
 **Interaction with `isMirrored` (`FD-1`) & observed terminal screen cards**:
@@ -515,7 +515,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
    - Add `'default'` to `ResolvedBy` object `kind` union.
    - Extend `OpenRequest` (`additionalProperties: true`) with optional fields: `riskLevel?`, `waitState?`, `reminderStage?`, `nextAction?`, `nextActionAt?`, `nextReminderIndex?`, `waitingSince?`, `defaultAt?`, `declaredDefaults?`, `passUp?`.
    - Add `ParkedRequest` schema (`sessionKey`, `turnId?`, `requestId`, `kind`, `title`, `openedAt`, `expiredAt`, `resumeHint`, `agent?`, `machine?`) and extend `RequestsListAnswer` (`additionalProperties: true`) with optional `parked?: ParkedRequest[]`.
-   - Extend `RequestChangeEvent` union with `{ type: 'updated'; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }`.
+   - Keep `RequestChangeEvent` as a 2-variant union (`type: 'opened' | 'resolved'`) for backwards compatibility with existing `KernelContext.requests.onChange` consumers; add optional `updated?: boolean` to the `'opened'` variant and emit `{ type: 'opened', updated: true, sessionKey, seq, ts, turnId?, request }` when wait state / reminder stage / `nextAction` advances (preserving the original `request.opened` `seq` so later `'resolved'` events always have `resolved.seq >= opened.seq`).
 2. **`packages/protocol/src/events.ts`**:
    - Extend `request.opened` with optional `defaultAfterMs?: number` (integer `>= 1000`).
    - Extend `notice.code` union with `'request_expired_parked' | 'request_default_assumed'`.
@@ -535,7 +535,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
   - `policy.requests?: { remindAfterMs?: number[]; expireAfterMs?: number; questionDefaultAfterMs?: number }` (defaults: `[600_000, 7_200_000]`, `86_400_000`, `600_000`).
   - `agents.<name>.requests?: Partial<RequestWaitPolicyConfig>`.
   - `bindings[].requests?: Partial<RequestWaitPolicyConfig>`.
-- Additive `FeedRouteRule.push?: 'on_reminder' | 'immediate'` (default `'on_reminder'`; startup warning if `push === 'on_reminder'` while `policy.requests.remindAfterMs` is empty).
+- Additive `FeedRouteRule.push?: 'immediate' | 'on_reminder'` (default `'immediate'` for backwards compatibility; `'on_reminder'` suppresses the `t = 0` push and delivers only on reminders and terminal notices; startup warning if `push === 'on_reminder'` while `policy.requests.remindAfterMs` is empty).
 
 ### 6.3 SQLite Changes (Rollback-Safe per `TS-7`)
 
@@ -563,7 +563,6 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
     agent_deadline_at INTEGER,
     review_token_hash TEXT,
     review_input_id TEXT,
-    wait_id TEXT,
     dispatch_id TEXT,
     pass_up_note TEXT,
     pass_up_reason TEXT,
@@ -578,7 +577,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
   CREATE INDEX IF NOT EXISTS request_wait_state_state
     ON request_wait_state (state, updated_at);
   ```
-  - Nullable Part B columns (`agent_*`, `appointment_*`, `review_token_hash`, `review_input_id`, `wait_id`, `dispatch_id`, `pass_up_*`) are included upfront so Part B needs zero `ALTER TABLE` migrations on `request_wait_state`.
+  - Nullable Part B columns (`agent_*`, `appointment_*`, `review_token_hash`, `review_input_id`, `dispatch_id`, `pass_up_*`) are included upfront so Part B needs zero `ALTER TABLE` migrations on `request_wait_state`.
   - Primary key `(session_key, turn_key, request_id)` preserves strict isolation across reused `requestId` values (`RQ-1`, `RS-7`).
   - Terminal rows older than `retainMs` (default `30d`) prune alongside `feed_deliveries`; active rows are never pruned.
 
@@ -597,7 +596,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
    - Wire `binding.requests` lookup into `LaneOptions.requestWaitPolicy(req, ctx)`.
    - Wire `RequestWaitStore` before `adoptRunningTurns()` (Step 6 of `Gateway.start()`).
 3. **`FeedDeliverer` (`packages/kernel/src/feed-deliverer.ts`)**:
-   - Implement `rule.push` (`'on_reminder'` default vs `'immediate'`), headless `remindAfterMs.length > 0` guard in `resolveStep`, atomic single-transaction `feed_deliveries` insert + `reminder_stage` update in `deliverReminder`, `shortNum` reuse + logical-request dedup in `matchTextReply`, destination-grouped `!caps.edit` close deduplication in both `onRequestResolved` and `reconcileOpenRequests`, clean `outcomeSummary` branches, and `classifyNotice` / `isCriticalRecoveryNotice` / `backfillCriticalNotices` updates for `request_parked:` / `default_assumed:` / `agent_answered:`.
+   - Implement `rule.push` (`'immediate'` default vs `'on_reminder'` quiet-at-`t = 0`), headless `remindAfterMs.length > 0` guard in `resolveStep`, atomic single-transaction `feed_deliveries` insert + `reminder_stage` update in `deliverReminder`, `shortNum` reuse + logical-request dedup in `matchTextReply`, destination-grouped `!caps.edit` close deduplication in both `onRequestResolved` and `reconcileOpenRequests`, clean `outcomeSummary` branches, and `classifyNotice` / `isCriticalRecoveryNotice` / `backfillCriticalNotices` updates for `request_parked:` / `default_assumed:` / `agent_answered:`.
 4. **`Runs` (`packages/kernel/src/runs.ts`)**:
    - Add `request_expired_parked` to `CAUSES` (`runs.ts:405-424`) mapping to `status: 'timeout'` so expiring a `run:*` request settles `run.ended` as `timeout`.
 
@@ -628,7 +627,7 @@ Because appointed agents are forbidden from issuing `allow_session`, they can ne
    - Fail-closed `classifyRequestRisk` matrix: Claude Code `Bash` (`rm -rf ~`, `python3 -c ...`), ACP `execute`, ACP/bridge omitted-risk `defaultDeny: true`, `permissions`, `writes && network`, `secret` question, workspace `file_change` (`medium`), plain `question` (`low`).
    - `RQ-6`: timeout, declared default, and policy errors can never allow a `high`-risk request; observed screen cards never arm expiry timers.
    - `RQ-7`: milestone progression `open → reminded (1) → reminded (2) → expired_parked`; overdue catch-up precedence (past `24h` → 0 reminders + park; past both `10m` & `2h` → single Reminder 2); declared defaults validation (`multiSelect` non-empty & option-checked, short `expiresAt` skips default, `elicitation` excluded); late-answer `request_expired` + `resumeHint` across ALL 5 entry points (`resolveCommand`, `req:` click, `ask:` click, `/answer`, quoted DM reply) + reused-`requestId` Turn 2 non-collision (`RQ-1`); `run:*` settles `status: 'timeout'`.
-   - `FD-1`–`FD-5`: default `push: 'on_reminder'` quiet at `t = 0`, single `:rem:1` / `:rem:2`, `remindAfterMs: []` headless guard, `push: 'immediate'` migration coverage, buttonless DM bare `"1"` reply after 2 reminders, destination-grouped `!caps.edit` close dedup in both `onRequestResolved` and `reconcileOpenRequests`, and `request.expired_parked` / `request.default_assumed` delivery under standard `when: ['request', ...]`.
+   - `FD-1`–`FD-5`: default `push: 'immediate'` initial + follow-up reminders, `push: 'on_reminder'` quiet at `t = 0`, single `:rem:1` / `:rem:2`, `remindAfterMs: []` headless guard, buttonless DM bare `"1"` reply after 2 reminders, destination-grouped `!caps.edit` close dedup in both `onRequestResolved` and `reconcileOpenRequests`, and `request.expired_parked` / `request.default_assumed` delivery under standard `when: ['request', ...]`.
    - `TS-7`: rollback compatibility test (`SCHEMA_VERSION = 2`, `MIN_READER_VERSION = 1` opened cleanly by a `v1` reader; updated `schema-compat.test.ts`).
 2. **Per-harness expiry/park tests**:
    - Claude Code (`stdio` & `hold`, verifying `interrupt: true` in `cancelRequest`), Codex (`stdio` & `unix`, verifying `turn/interrupt` without fake `{ answers: {} }` / `{ permissions: {} }`), ACP, Remote (online & offline executor — verifying offline does NOT run local `session.close`), Observed screen card (no expiry), `run:*` task run.
@@ -731,7 +730,7 @@ Any external display plugin, web console, mobile app, or northbound UI consuming
 1. **Request state & next-event display**:
    - Read `OpenRequest.waitState` (`open`, `pending_agent`, `reminded`, `expired_parked`, `default_assumed`) and `reminderStage`.
    - Render a live countdown or timestamp from `OpenRequest.nextAction` (`remind`, `default_assume`, `expire_park`, `agent_timeout`), `nextReminderIndex`, and `nextActionAt`.
-   - Subscribe to `RequestChangeEvent` `type: 'updated'` (in addition to `'opened'` and `'resolved'`) to update state badges and countdowns in place without polling.
+   - Handle `RequestChangeEvent` `{ type: 'opened', updated: true, ... }` upserts (preserving the 2-variant `'opened' | 'resolved'` union) to update state badges and countdowns in place without polling.
 2. **Declared defaults on questions**:
    - When `OpenRequest.declaredDefaults` and `defaultAt` are present, show which option/value will be assumed automatically and when.
    - When `request.resolved` carries `by: { kind: 'default' }` / `reason: 'default_assumed'`, display an explicit **"Assumed default"** badge (never styled as a human answer).

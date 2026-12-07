@@ -488,6 +488,27 @@
                     "type": "string"
                   },
                   "tag": {},
+                  "requests": {
+                    "type": "object",
+                    "properties": {
+                      "remindAfterMs": {
+                        "type": "array",
+                        "items": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "expireAfterMs": {
+                        "minimum": 1000,
+                        "maximum": 604800000,
+                        "type": "integer"
+                      },
+                      "questionDefaultAfterMs": {
+                        "minimum": 1000,
+                        "type": "integer"
+                      }
+                    }
+                  },
                   "note": {
                     "type": "string"
                   }

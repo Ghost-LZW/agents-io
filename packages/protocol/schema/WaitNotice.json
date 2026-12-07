@@ -210,6 +210,19 @@
                           },
                           "secret": {
                             "type": "boolean"
+                          },
+                          "defaultAnswer": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
+                            ]
                           }
                         }
                       }
@@ -256,6 +269,30 @@
             "target": {
               "maxLength": 512,
               "type": "string"
+            },
+            "requestKind": {
+              "anyOf": [
+                {
+                  "const": "tool_approval",
+                  "type": "string"
+                },
+                {
+                  "const": "file_change",
+                  "type": "string"
+                },
+                {
+                  "const": "permissions",
+                  "type": "string"
+                },
+                {
+                  "const": "question",
+                  "type": "string"
+                },
+                {
+                  "const": "elicitation",
+                  "type": "string"
+                }
+              ]
             }
           }
         }

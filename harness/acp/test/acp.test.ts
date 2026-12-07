@@ -538,6 +538,81 @@ describe('the ACP harness: questions', () => {
     await ev.done;
     expect(checkEventStream(ev.all, { turnInputs: { t1: ['in-1'], t2: ['in-2'] } })).toEqual([]);
   });
+
+  it('riskOf(execute) sets elevated: true (high risk) while edit/delete/move stay medium; elicitationDefaultAnswer maps enum/oneOf/anyOf/array labels and strips secret defaults #RQ-6 #RQ-7', async () => {
+    const { classifyRequestRisk } = await import('@agents-io/protocol');
+    const { elicitationDefaultAnswer, permissionKind, riskOf } = await import('../src/map.js');
+
+    // Risk classification for ACP tool kinds
+    expect(riskOf('execute')).toEqual({ writes: true, elevated: true });
+    expect(classifyRequestRisk({ kind: permissionKind('execute'), risk: riskOf('execute'), defaultDeny: true })).toBe('high');
+    expect(riskOf('edit')).toEqual({ writes: true });
+    expect(classifyRequestRisk({ kind: permissionKind('edit'), risk: riskOf('edit'), defaultDeny: true })).toBe('medium');
+    expect(riskOf('delete')).toEqual({ writes: true });
+    expect(riskOf('move')).toEqual({ writes: true });
+    expect(riskOf('fetch')).toEqual({ network: true });
+    expect(riskOf(undefined)).toEqual({});
+    expect(classifyRequestRisk({ kind: permissionKind(undefined), risk: riskOf(undefined), defaultDeny: true })).toBe('high');
+
+    // Elicitation default extraction with oneOf/anyOf title??const label mapping
+    expect(
+      elicitationDefaultAnswer(
+        {
+          type: 'string',
+          default: 'g',
+          oneOf: [
+            { const: 'r', title: 'Red' },
+            { const: 'g', title: 'Green' },
+          ],
+        },
+        [{ label: 'Red' }, { label: 'Green' }],
+      ),
+    ).toBe('Green');
+
+    expect(
+      elicitationDefaultAnswer(
+        {
+          type: 'string',
+          default: 'beta',
+          anyOf: [
+            { const: 'alpha', title: 'Alpha' },
+            { const: 'beta', title: 'Beta' },
+          ],
+        },
+        [{ label: 'Alpha' }, { label: 'Beta' }],
+      ),
+    ).toBe('Beta');
+
+    expect(
+      elicitationDefaultAnswer(
+        { type: 'string', enum: ['staging', 'prod'], default: 'staging' },
+        [{ label: 'staging' }, { label: 'prod' }],
+      ),
+    ).toBe('staging');
+
+    expect(
+      elicitationDefaultAnswer(
+        {
+          type: 'array',
+          default: ['l', 't'],
+          items: {
+            oneOf: [
+              { const: 'l', title: 'Lint' },
+              { const: 't', title: 'Test' },
+            ],
+          },
+        },
+        [{ label: 'Lint' }, { label: 'Test' }],
+      ),
+    ).toEqual(['Lint', 'Test']);
+
+    // Invalid, empty, and secret defaults are rejected
+    expect(elicitationDefaultAnswer({ type: 'string', enum: ['a'], default: 'nope' }, [{ label: 'a' }])).toBeUndefined();
+    expect(elicitationDefaultAnswer({ type: 'array', default: [], items: { enum: ['a'] } }, [{ label: 'a' }])).toBeUndefined();
+    expect(elicitationDefaultAnswer({ type: 'string', format: 'password', default: 'pw' })).toBeUndefined();
+    expect(elicitationDefaultAnswer({ type: 'string', writeOnly: true, default: 'tok' })).toBeUndefined();
+    expect(elicitationDefaultAnswer({ type: 'string', secret: true, default: 'sec' })).toBeUndefined();
+  });
 });
 
 describe('the ACP harness: sessions across processes', () => {

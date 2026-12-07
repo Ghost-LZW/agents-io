@@ -194,8 +194,8 @@ export function riskOf(tool: string, input: unknown, blockedPath?: string): Body
   const risk: BodyOf<'request.opened'>['risk'] = {};
   if (SHELL_TOOLS.has(tool)) {
     risk.writes = true;
+    risk.elevated = true;
     const cmd = str((input as Record<string, unknown> | undefined)?.command) ?? '';
-    if (/(^|[\s;&|(])(sudo|doas|su)\s/.test(cmd)) risk.elevated = true;
     if (/(^|[\s;&|(])(curl|wget|ssh|scp|rsync|git\s+(push|pull|fetch|clone)|npm\s+(publish|install)|pnpm\s+(publish|install|add))\b/.test(cmd))
       risk.network = true;
   } else if (FILE_TOOLS.has(tool)) risk.writes = true;

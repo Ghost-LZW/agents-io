@@ -614,6 +614,8 @@ export const Body = Type.Union([
     allowAlways: Type.Boolean(),
     defaultDeny: Type.Boolean(),
     expiresAt: Type.Optional(Type.Number()),
+    /** Optional asker-requested delay (ms, >= 1000) before assuming declared defaults on eligible `question` requests (clamped by policy). */
+    defaultAfterMs: Type.Optional(Type.Integer({ minimum: 1000 })),
     /** Filled by the session layer from Policy.resolve; harness adapters leave it out. */
     resolver: Type.Optional(Resolver),
   }),
@@ -656,6 +658,10 @@ export const Body = Type.Union([
       Type.Literal('model_warn'),
       /** Launch material was skipped at a launch (docs/design/launch-material): why, never its text; the agent started without it. */
       Type.Literal('launch_material'),
+      /** An unanswered request expired and the turn was parked rather than denied (`RQ-7`). */
+      Type.Literal('request_expired_parked'),
+      /** An eligible non-high-risk question with declared defaults settled automatically (`RQ-7`). */
+      Type.Literal('request_default_assumed'),
       Type.Literal('other'),
     ]),
     message: Type.String(),

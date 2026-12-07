@@ -830,4 +830,79 @@ describe('Ingress dedup beyond one process and one delivery (IN-5)', () => {
     await ingress.accept(fakeEnvelope({ id: 'tr-act', sender: alice, content: [{ type: 'event', name: 'action', data: { actionId: 'x:1' } }] }));
     expect(seen).toEqual(['fake:alice:1']);
   });
+
+  it('returns request_expired with resumeHint for late req: and ask: button clicks via lookupExpiredRequest (gates 2 & 3) #RQ-7', async () => {
+    const hub = new Hub(new MemorySessionLog());
+    const policy = defaultPolicy({ owners: ['fake:alice'], run: RUN });
+    const lanes = new Map<string, Lane>();
+    const harness = new FakeHarness(async () => {});
+    const expiredMap = new Map<string, { sessionKey: string; requestId: string; resumeHint: string }>([
+      ['req-exp', { sessionKey: 's:main', requestId: 'req-exp', resumeHint: 'Approval expired after 24h; send a message to resume.' }],
+      ['ask-exp', { sessionKey: 's:main', requestId: 'ask-exp', resumeHint: 'Question expired after 24h; send a message to resume.' }],
+    ]);
+    const ingress = new Ingress({
+      policy,
+      hub,
+      lanes: (k) => {
+        let l = lanes.get(k);
+        if (!l) lanes.set(k, (l = new Lane({ sessionKey: k, harness, hub, policy, thinkingHeadline: null })));
+        return l;
+      },
+      lookupExpiredRequest: ({ sessionKey, requestId }) => {
+        const hit = expiredMap.get(requestId);
+        if (!hit) return undefined;
+        if (sessionKey && hit.sessionKey !== sessionKey) return undefined;
+        return hit;
+      },
+    });
+    const listener = ingress.emitter();
+
+    // Gate 2: req: button click where Hub.locate misses -> returns request_expired + message without creating a lane.
+    const reqClick = await listener(
+      fakeEnvelope({
+        id: 'clk-req-exp',
+        sender: alice,
+        content: [{ type: 'event', name: 'action', data: { actionId: 'req:req-exp:allow_once', messageId: 'm1' } }],
+      }),
+    );
+    expect(reqClick).toEqual({
+      accepted: true,
+      actionResult: {
+        ok: false,
+        reason: 'request_expired',
+        message: 'Approval expired after 24h; send a message to resume.',
+      },
+    });
+    expect(lanes.size).toBe(0);
+
+    // Gate 3: ask: question form click where pendingRequests.find misses -> returns request_expired + message.
+    const { questionActionId } = await import('../src/question.js');
+    const askClick = await listener(
+      fakeEnvelope({
+        id: 'clk-ask-exp',
+        sender: alice,
+        content: [{ type: 'event', name: 'action', data: { actionId: questionActionId('s:main', 'ask-exp'), messageId: 'm2', formValue: { '0': 'yes' } } }],
+      }),
+    );
+    expect(askClick).toEqual({
+      accepted: true,
+      actionResult: {
+        ok: false,
+        reason: 'request_expired',
+        message: 'Question expired after 24h; send a message to resume.',
+      },
+    });
+
+    // Non-expired unknown clicks still return unknown_request / already_resolved_or_unknown_request.
+    const unkReq = await listener(
+      fakeEnvelope({
+        id: 'clk-req-unk',
+        sender: alice,
+        content: [{ type: 'event', name: 'action', data: { actionId: 'req:never-existed:allow_once', messageId: 'm3' } }],
+      }),
+    );
+    expect(unkReq).toEqual({ accepted: true, actionResult: { ok: false, reason: 'unknown_request' } });
+
+    for (const l of lanes.values()) await l.close();
+  });
 });

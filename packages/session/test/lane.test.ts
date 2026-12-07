@@ -381,7 +381,7 @@ describe('Lane: requests', () => {
     expect(events().find((e) => e.body.t === 'request.resolved')!.audience).toBe('approval');
   });
 
-  it('human: times out to deny #RQ-2', async () => {
+  it('human: expires and parks turn without denying #RQ-2', async () => {
     const got: Decision[] = [];
     const { lane, events } = setup({
       harness: asking(got),
@@ -390,8 +390,27 @@ describe('Lane: requests', () => {
     });
     await lane.command({ type: 'input', sessionKey: 's1', input: input('go'), mode: 'queue' });
     await until(() => bodies(events(), 'turn.completed').length === 1);
-    expect(got[0]).toMatchObject({ kind: 'deny' });
-    expect(bodies(events(), 'request.resolved')[0]).toMatchObject({ by: 'timeout' });
+    expect(got).toEqual([]);
+    expect(bodies(events(), 'request.resolved')[0]).toMatchObject({
+      decision: null,
+      by: 'timeout',
+      reason: 'expired_parked',
+    });
+    expect(bodies(events(), 'turn.completed')[0]).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'request_expired_parked', retryable: false },
+    });
+    expect(bodies(events(), 'notice').some((n) => n.code === 'request_expired_parked')).toBe(true);
+    // Late answer is refused with request_expired and a concrete resume hint.
+    const late = await lane.command({
+      type: 'resolve',
+      sessionKey: 's1',
+      requestId: 'r1',
+      decision: { kind: 'allow_once' },
+      origin: origin('fake:alice'),
+    });
+    expect(late).toMatchObject({ ok: false, reason: 'request_expired' });
+    expect(!late.ok && late.message).toBeTruthy();
   });
 
   it('host: only a system origin may resolve #RQ-1', async () => {
@@ -520,7 +539,7 @@ describe('Lane: requests', () => {
     for (const x of [a, b, c, d, e]) await x.lane.close();
   });
 
-  it('a human resolver\'s timeoutMs denies the request unanswered after that long #RQ-2', async () => {
+  it('a human resolver\'s timeoutMs expires and parks the request unanswered after that long #RQ-2', async () => {
     const got: Decision[] = [];
     const { lane, events } = setup({
       harness: asking(got),
@@ -529,10 +548,18 @@ describe('Lane: requests', () => {
     });
     const t0 = Date.now();
     await lane.command({ type: 'input', sessionKey: 's1', input: input('go'), mode: 'queue' });
-    await until(() => got.length === 1, 5000);
+    await until(() => bodies(events(), 'turn.completed').length === 1, 5000);
     expect(Date.now() - t0).toBeLessThan(10_000);
-    expect(got[0]).toMatchObject({ kind: 'deny' });
-    expect(bodies(events(), 'request.resolved')[0]).toMatchObject({ by: 'timeout' });
+    expect(got).toEqual([]);
+    expect(bodies(events(), 'request.resolved')[0]).toMatchObject({
+      decision: null,
+      by: 'timeout',
+      reason: 'expired_parked',
+    });
+    expect(bodies(events(), 'turn.completed')[0]).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'request_expired_parked', retryable: false },
+    });
     await lane.close();
   });
 
@@ -2051,6 +2078,959 @@ describe('Lane: durable open requests & withdrawal across restarts (RS-7, RQ-1, 
       expect(await lane2.command({ type: 'resolve', sessionKey: 's_fc', requestId: 'fc1', decision: { kind: 'allow_once' }, origin: origin('fake:alice') })).toEqual({ ok: true });
       expect(h2.session!.responses).toEqual([{ requestId: 'fc1', decision: { kind: 'allow_once' } }]);
       await lane2.close();
+    }
+  });
+});
+
+describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared defaults (Part A)', () => {
+  it('milestone progression open -> rem 1 -> rem 2 -> expired_parked without denial, late refusal, and reused requestId Turn 2 non-collision #RQ-1 #RQ-2 #RQ-7', async () => {
+    const h = new ManualHarness();
+    const milestones: Array<{ stage: number; totalStages: number; nextAction?: string; nextReminderIndex?: number }> = [];
+    const waitUpdates: Array<{ requestId: string; state: string; reminderStage: number; nextAction?: string; parkedResumeHint?: string; settledReason?: string }> = [];
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const lane = new Lane({
+      sessionKey: 's_wait_prog',
+      harness: h,
+      hub,
+      policy: humanPolicy,
+      requestWaitPolicy: () => ({ remindAfterMs: [35, 80], expireAfterMs: 145 }),
+      onRequestMilestone: (ev) => {
+        milestones.push({
+          stage: ev.stage,
+          totalStages: ev.totalStages,
+          nextAction: ev.nextAction,
+          nextReminderIndex: ev.nextReminderIndex,
+        });
+      },
+      onRequestWaitState: (u) => {
+        waitUpdates.push({
+          requestId: u.requestId,
+          state: u.state,
+          reminderStage: u.reminderStage,
+          nextAction: u.nextAction,
+          parkedResumeHint: u.parkedResumeHint,
+          settledReason: u.settledReason,
+        });
+      },
+    });
+
+    await lane.command({ type: 'input', sessionKey: 's_wait_prog', input: input('turn 1', { id: 'i1' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 1);
+    const t1 = h.session!.starts[0]!.turnId;
+    const origInterrupt = h.session!.interrupt.bind(h.session!);
+    h.session!.interrupt = async (turnId) => {
+      await origInterrupt(turnId);
+      h.session!.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+    };
+    h.session!.push(req('1', { title: 'Run deploy script', risk: { writes: true, elevated: true } }), { turnId: t1 });
+
+    await until(() => bodies(log.read('s_wait_prog', 0), 'turn.completed').length === 1, 5000);
+
+    // Zero denials sent to harness; interrupt was called to park the turn cleanly.
+    expect(h.session!.responses).toEqual([]);
+    expect(h.session!.interrupts).toEqual([t1]);
+
+    // Exactly 2 reminders, once each, advancing nextAction accurately.
+    expect(milestones).toEqual([
+      { stage: 1, totalStages: 2, nextAction: 'remind', nextReminderIndex: 2 },
+      { stage: 2, totalStages: 2, nextAction: 'expire_park', nextReminderIndex: undefined },
+    ]);
+
+    // Wait state progressed open -> reminded(1) -> reminded(2) -> expired_parked.
+    const states = waitUpdates.filter((u) => u.requestId === '1');
+    expect(states.map((s) => `${s.state}:${s.reminderStage}`)).toEqual([
+      'open:0',
+      'reminded:1',
+      'reminded:2',
+      'expired_parked:2',
+    ]);
+    const parked = states.at(-1)!;
+    expect(parked.parkedResumeHint).toBeTruthy();
+    expect(parked.settledReason).toBe('expired_parked');
+
+    // Session log carries request.resolved(expired_parked), notice(request_expired_parked), and turn.completed.error.code.
+    const evs = log.read('s_wait_prog', 0);
+    expect(bodies(evs, 'request.resolved')[0]).toMatchObject({
+      requestId: '1',
+      decision: null,
+      by: 'timeout',
+      reason: 'expired_parked',
+    });
+    expect(bodies(evs, 'notice').some((n) => (n as BodyOf<'notice'>).code === 'request_expired_parked')).toBe(true);
+    expect(bodies(evs, 'turn.completed')[0]).toMatchObject({
+      turnId: t1,
+      status: 'interrupted',
+      error: { code: 'request_expired_parked', retryable: false, message: parked.parkedResumeHint },
+    });
+
+    // Gate 1: late resolveCommand returns request_expired with resumeHint.
+    const late = await lane.command({
+      type: 'resolve',
+      sessionKey: 's_wait_prog',
+      requestId: '1',
+      decision: { kind: 'allow_once' },
+      origin: origin('fake:alice'),
+    });
+    expect(late).toEqual({ ok: false, reason: 'request_expired', message: parked.parkedResumeHint });
+
+    // RQ-1 non-collision: Turn 2 reuses requestId "1", answers it, and a duplicate click returns already_resolved (never Turn 1's request_expired).
+    await lane.command({ type: 'input', sessionKey: 's_wait_prog', input: input('turn 2', { id: 'i2' }), mode: 'queue' });
+    await until(() => h.session!.starts.length === 2);
+    const t2 = h.session!.starts[1]!.turnId;
+    h.session!.push(req('1', { title: 'Run tests' }), { turnId: t2 });
+    await until(() => bodies(log.read('s_wait_prog', 0), 'request.opened').length === 2);
+    expect(
+      await lane.command({
+        type: 'resolve',
+        sessionKey: 's_wait_prog',
+        requestId: '1',
+        decision: { kind: 'allow_once' },
+        origin: origin('fake:alice'),
+      }),
+    ).toEqual({ ok: true });
+    const dup = await lane.command({
+      type: 'resolve',
+      sessionKey: 's_wait_prog',
+      requestId: '1',
+      decision: { kind: 'allow_once' },
+      origin: origin('fake:alice'),
+    });
+    expect(dup).toEqual({ ok: false, reason: 'already_resolved' });
+    h.session!.complete(t2, ['i2']);
+    await lane.close();
+  });
+
+  it('RQ-6: timeout and declared defaults can never allow a high-risk or secret request; observed screen cards never arm expiry timers #RQ-6 #RQ-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // (a) Secret question with declared defaultAnswer is classified high-risk -> default is ignored, parks at expiry without answering.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_rq6_secret',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 90, questionDefaultAfterMs: 30 }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_rq6_secret', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      const origInterrupt = h.session!.interrupt.bind(h.session!);
+      h.session!.interrupt = async (turnId) => {
+        await origInterrupt(turnId);
+        h.session!.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+      };
+      h.session!.push(
+        req('q_sec', {
+          kind: 'question',
+          title: 'API key?',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [{ id: '0', text: 'Token', secret: true, defaultAnswer: 'leaked-default' }],
+        }),
+        { turnId: t1 },
+      );
+      await until(() => bodies(log.read('s_rq6_secret', 0), 'turn.completed').length === 1, 5000);
+      expect(h.session!.responses).toEqual([]);
+      expect(bodies(log.read('s_rq6_secret', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'q_sec',
+        decision: null,
+        by: 'timeout',
+        reason: 'expired_parked',
+      });
+      await lane.close();
+    }
+
+    // (b) Observed screen card (`observe.answers = 'screen'`): never arms expiry timer, may still fire reminders with screen: true and no expiresAt.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const reminders: Array<{ stage: number; screen?: boolean; expiresAt?: number }> = [];
+      const updates: Array<{ state: string; expiresAt?: number; nextAction?: string }> = [];
+      const lane = new Lane({
+        sessionKey: 's_screen',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        observable: true,
+        requestWaitPolicy: () => ({ remindAfterMs: [30], expireAfterMs: 70 }),
+        onRequestMilestone: (ev) => void reminders.push({ stage: ev.stage, screen: ev.screen, expiresAt: ev.expiresAt }),
+        onRequestWaitState: (u) => void updates.push({ state: u.state, expiresAt: u.expiresAt, nextAction: u.nextAction }),
+      });
+
+      await lane.command({ type: 'input', sessionKey: 's_screen', input: input('attach', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push({
+        t: 'session.bound',
+        nativeSessionId: 'term-1',
+        observe: { input: 'owner', answers: 'screen', note: 'or answer it in its terminal' },
+      });
+      h.session!.push(req('scr1', { title: 'Confirm in terminal', risk: { writes: true, elevated: true } }), {
+        turnId: h.session!.starts[0]!.turnId,
+      });
+
+      await until(() => reminders.length === 1, 2000);
+      // Wait well past expireAfterMs (70ms) and confirm it never expires or interrupts.
+      await new Promise((r) => setTimeout(r, 110));
+      expect(reminders).toEqual([{ stage: 1, screen: true, expiresAt: undefined }]);
+      expect(h.session!.interrupts).toEqual([]);
+      expect(bodies(log.read('s_screen', 0), 'request.resolved')).toEqual([]);
+      expect(lane.hasPendingRequest('scr1')).toBe(true);
+      expect(updates.every((u) => u.expiresAt === undefined && u.nextAction !== 'expire_park')).toBe(true);
+      await lane.close();
+    }
+  });
+
+  it('overdue catch-up precedence on restart confirmation: past expiry -> 0 reminders + park; past defaultAt -> 0 reminders + assume default; past both reminders -> single Rem 2 #RQ-7 #RS-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+    const now = Date.now();
+
+    // Case 1: Past expireAfterMs -> 0 reminders, expires & parks immediately upon confirmation.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const openedAt = now - 5000;
+      log.append('s_ov_exp', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        turnId: 't1',
+        body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+      });
+      log.append('s_ov_exp', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        turnId: 't1',
+        body: { ...req('r1'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      const h = new ManualHarness();
+      (h as unknown as { adopts: boolean }).adopts = true;
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        const origInt = s.interrupt.bind(s);
+        s.interrupt = async (turnId) => {
+          await origInt(turnId);
+          s.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+        };
+        s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+        s.push(req('r1'), { turnId: 't1' });
+        return s;
+      };
+      const reminders: number[] = [];
+      const lane = new Lane({
+        sessionKey: 's_ov_exp',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [1000, 2000], expireAfterMs: 3000 }),
+        initialWaitState: () => ({ state: 'open', openedAt, waitingSince: openedAt, reminderStage: 0, expiresAt: openedAt + 3000 }),
+        onRequestMilestone: (ev) => void reminders.push(ev.stage),
+      });
+      await lane.open(undefined, { settleNow: true, confirmGraceMs: 100 });
+      await until(() => bodies(log.read('s_ov_exp', 0), 'turn.completed').length === 1, 2000);
+      expect(reminders).toEqual([]);
+      expect(h.session!.responses).toEqual([]);
+      expect(bodies(log.read('s_ov_exp', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'r1',
+        decision: null,
+        by: 'timeout',
+        reason: 'expired_parked',
+      });
+      await lane.close();
+    }
+
+    // Case 2: Past defaultAt (before expireAfterMs) -> 0 reminders, assumes default immediately upon confirmation.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const openedAt = now - 2000;
+      const qBody = req('q1', {
+        kind: 'question',
+        title: 'Pick env',
+        risk: {},
+        defaultDeny: false,
+        allowedDecisions: ['answer', 'deny'],
+        questions: [{ id: '0', text: 'Env?', options: [{ label: 'dev' }, { label: 'prod' }], defaultAnswer: 'dev' }],
+      });
+      log.append('s_ov_def', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        turnId: 't1',
+        body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+      });
+      log.append('s_ov_def', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        turnId: 't1',
+        body: { ...qBody, resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      const h = new ManualHarness();
+      (h as unknown as { adopts: boolean }).adopts = true;
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+        s.push(qBody, { turnId: 't1' });
+        return s;
+      };
+      const reminders: number[] = [];
+      const lane = new Lane({
+        sessionKey: 's_ov_def',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [500, 1000], expireAfterMs: 60_000, questionDefaultAfterMs: 1200 }),
+        initialWaitState: () => ({
+          state: 'open',
+          openedAt,
+          waitingSince: openedAt,
+          reminderStage: 0,
+          defaultAt: openedAt + 1200,
+          expiresAt: openedAt + 60_000,
+        }),
+        onRequestMilestone: (ev) => void reminders.push(ev.stage),
+      });
+      await lane.open(undefined, { settleNow: true, confirmGraceMs: 100 });
+      await until(() => bodies(log.read('s_ov_def', 0), 'request.resolved').length === 1, 2000);
+      expect(reminders).toEqual([]);
+      expect(h.session!.responses).toEqual([{ requestId: 'q1', decision: { kind: 'answer', answers: { '0': 'dev' } } }]);
+      expect(bodies(log.read('s_ov_def', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'q1',
+        by: { kind: 'default', where: 'timeout' },
+        reason: 'default_assumed',
+      });
+      await lane.close();
+    }
+
+    // Case 3: Past both Reminder 1 and Reminder 2 (before expireAfterMs) -> single Reminder 2 (no Rem 1 burst), then parks.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const openedAt = now - 3000;
+      log.append('s_ov_rem', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        turnId: 't1',
+        body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+      });
+      log.append('s_ov_rem', {
+        ts: openedAt,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        turnId: 't1',
+        body: { ...req('r1'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      const h = new ManualHarness();
+      (h as unknown as { adopts: boolean }).adopts = true;
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+        s.push(req('r1'), { turnId: 't1' });
+        return s;
+      };
+      const reminders: number[] = [];
+      const lane = new Lane({
+        sessionKey: 's_ov_rem',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [500, 1500], expireAfterMs: 60_000 }),
+        initialWaitState: () => ({
+          state: 'open',
+          openedAt,
+          waitingSince: openedAt,
+          reminderStage: 0,
+          expiresAt: openedAt + 60_000,
+        }),
+        onRequestMilestone: (ev) => void reminders.push(ev.stage),
+      });
+      await lane.open(undefined, { settleNow: true, confirmGraceMs: 100 });
+      await until(() => reminders.length === 1, 2000);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(reminders).toEqual([2]);
+      await lane.close();
+    }
+  });
+
+  it('mid-expiry SIGKILL safety: replayableResolved with reason expired_parked interrupts re-offered request instead of replaying deny #RQ-2 #RQ-7 #RS-7', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // Simulate crash AFTER request.resolved(expired_parked) committed and BEFORE turn.completed.
+    log.append('s_mid_exp', {
+      ts: 1,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      turnId: 't1',
+      body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null, run: RUN },
+    });
+    log.append('s_mid_exp', {
+      ts: 2,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't1',
+      body: { ...req('r1'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+    });
+    log.append('s_mid_exp', {
+      ts: 3,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      turnId: 't1',
+      body: { t: 'request.resolved', requestId: 'r1', decision: null, by: 'timeout', reason: 'expired_parked' },
+    });
+
+    const h = new ManualHarness();
+    (h as unknown as { adopts: boolean }).adopts = true;
+    const origOpen = h.open.bind(h);
+    h.open = async (args) => {
+      const s = await origOpen(args);
+      const origInt = s.interrupt.bind(s);
+      s.interrupt = async (turnId) => {
+        await origInt(turnId);
+        s.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+      };
+      s.push({ t: 'turn.adopted', turnId: 't1', inputIds: ['i1'] }, { turnId: 't1' });
+      // Adopting harness re-offers r1 because daemon crashed before interrupt reached it.
+      s.push(req('r1'), { turnId: 't1' });
+      return s;
+    };
+
+    const lane = new Lane({ sessionKey: 's_mid_exp', harness: h, hub, policy: humanPolicy });
+    await lane.open(undefined, { settleNow: true, confirmGraceMs: 100 });
+    await until(() => bodies(log.read('s_mid_exp', 0), 'turn.completed').length === 1, 2000);
+
+    // Must NEVER replay a fake deny; must interrupt & park the turn cleanly.
+    expect(h.session!.responses).toEqual([]);
+    expect(h.session!.interrupts).toEqual(['t1']);
+    expect(bodies(log.read('s_mid_exp', 0), 'turn.completed')[0]).toMatchObject({
+      turnId: 't1',
+      status: 'interrupted',
+      error: { code: 'request_expired_parked', retryable: false },
+    });
+    await lane.close();
+  });
+
+  it('declared defaults on question requests: valid single & multiSelect assume at defaultAt with log notice; invalid, partial, short expiresAt, and elicitation rejected #RQ-6 #RQ-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // (a) Valid single-select + multiSelect question assumes declared defaults at defaultAt.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const updates: Array<{ state: string; declaredDefaults?: Record<string, string | string[]> }> = [];
+      const lane = new Lane({
+        sessionKey: 's_def_ok',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 5000, questionDefaultAfterMs: 40 }),
+        onRequestWaitState: (u) => void updates.push({ state: u.state, declaredDefaults: u.declaredDefaults }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_def_ok', input: input('ask', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(
+        req('q_ok', {
+          kind: 'question',
+          title: 'Choose deploy options',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [
+            { id: 'env', text: 'Env?', options: [{ label: 'staging' }, { label: 'prod' }], defaultAnswer: 'staging' },
+            { id: 'flags', text: 'Flags?', multiSelect: true, options: [{ label: 'lint' }, { label: 'test' }], defaultAnswer: ['lint', 'test'] },
+          ],
+        }),
+        { turnId: t1 },
+      );
+      await until(() => bodies(log.read('s_def_ok', 0), 'request.resolved').length === 1, 2000);
+      expect(h.session!.responses).toEqual([
+        { requestId: 'q_ok', decision: { kind: 'answer', answers: { env: 'staging', flags: ['lint', 'test'] } } },
+      ]);
+      expect(bodies(log.read('s_def_ok', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'q_ok',
+        by: { kind: 'default', where: 'timeout' },
+        reason: 'default_assumed',
+      });
+      const notices = bodies(log.read('s_def_ok', 0), 'notice') as BodyOf<'notice'>[];
+      expect(notices.some((n) => n.code === 'request_default_assumed' && n.message.includes('staging'))).toBe(true);
+      expect(updates.at(-1)?.state).toBe('default_assumed');
+      h.session!.complete(t1, ['i1']);
+      await lane.close();
+    }
+
+    // (b) Invalid defaults (partial, empty multiSelect, bad option, short harness expiresAt, and elicitation) must NOT assume default — they expire & park instead.
+    const invalidCases: Array<{ name: string; body: BodyOf<'request.opened'> }> = [
+      {
+        name: 'partial',
+        body: req('q_partial', {
+          kind: 'question',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [
+            { id: 'a', text: 'A?', defaultAnswer: 'yes' },
+            { id: 'b', text: 'B?' },
+          ],
+        }),
+      },
+      {
+        name: 'empty_multiselect',
+        body: req('q_empty_ms', {
+          kind: 'question',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [{ id: 'a', text: 'A?', multiSelect: true, options: [{ label: 'x' }], defaultAnswer: [] }],
+        }),
+      },
+      {
+        name: 'invalid_option',
+        body: req('q_bad_opt', {
+          kind: 'question',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [{ id: 'a', text: 'A?', options: [{ label: 'x' }], defaultAnswer: 'not-in-options' }],
+        }),
+      },
+      {
+        name: 'short_expires_at',
+        body: req('q_short_exp', {
+          kind: 'question',
+          risk: {},
+          defaultDeny: false,
+          allowedDecisions: ['answer', 'deny'],
+          expiresAt: Date.now() + 55,
+          defaultAfterMs: 1000,
+          questions: [{ id: 'a', text: 'A?', defaultAnswer: 'yes' }],
+        }),
+      },
+      {
+        name: 'elicitation_excluded',
+        body: req('q_elicit', {
+          kind: 'elicitation',
+          risk: {},
+          defaultDeny: true,
+          allowedDecisions: ['answer', 'deny'],
+          questions: [{ id: 'a', text: 'A?', defaultAnswer: 'yes' }],
+        }),
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: `s_inv_${tc.name}`,
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 75, questionDefaultAfterMs: 25 }),
+      });
+      await lane.command({ type: 'input', sessionKey: `s_inv_${tc.name}`, input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      const origInt = h.session!.interrupt.bind(h.session!);
+      h.session!.interrupt = async (turnId) => {
+        await origInt(turnId);
+        h.session!.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+      };
+      h.session!.push(tc.body, { turnId: t1 });
+      await until(() => bodies(log.read(`s_inv_${tc.name}`, 0), 'turn.completed').length === 1, 2000);
+      expect(h.session!.responses, `case ${tc.name} must never auto-answer`).toEqual([]);
+      expect(bodies(log.read(`s_inv_${tc.name}`, 0), 'request.resolved')[0]).toMatchObject({
+        decision: null,
+        by: 'timeout',
+        reason: 'expired_parked',
+      });
+      await lane.close();
+    }
+  });
+
+  it('parking matrix: durable remote skips local close fallback; local harness closes after parkInterruptGraceMs; non-interruptible marks expired_unparkable; run:* gives non-resumable hint #RQ-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // (a) Durable remote binding: interrupt enqueued, NO local session.close() even well past parkInterruptGraceMs.
+    {
+      const h = new ManualHarness();
+      (h as unknown as { dispatch: 'durable' }).dispatch = 'durable';
+      let closed = false;
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        const origClose = s.close.bind(s);
+        s.close = async (why) => {
+          closed = true;
+          return origClose(why);
+        };
+        return s;
+      };
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_remote_dur',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 40 }),
+        parkInterruptGraceMs: 40,
+      });
+      await lane.command({ type: 'input', sessionKey: 's_remote_dur', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(req('rem1'), { turnId: t1 });
+      await until(() => bodies(log.read('s_remote_dur', 0), 'request.resolved').length === 1, 2000);
+      await new Promise((r) => setTimeout(r, 90));
+      expect(h.session!.interrupts).toEqual([t1]);
+      expect(h.session!.responses).toEqual([]);
+      expect(closed).toBe(false);
+      // No synthetic local turn.completed before executor reports back.
+      expect(bodies(log.read('s_remote_dur', 0), 'turn.completed')).toEqual([]);
+      await lane.close();
+    }
+
+    // (b) Local harness that ignores interrupt() closes after parkInterruptGraceMs (never calls respond(deny)).
+    {
+      const h = new ManualHarness();
+      const closeReasons: Array<string | undefined> = [];
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        const origClose = s.close.bind(s);
+        s.close = async (why) => {
+          closeReasons.push(why);
+          return origClose(why);
+        };
+        return s;
+      };
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_local_grace',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 35 }),
+        parkInterruptGraceMs: 40,
+      });
+      await lane.command({ type: 'input', sessionKey: 's_local_grace', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('loc1'), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => closeReasons.includes('request_expired_parked'), 2000);
+      expect(h.session!.responses).toEqual([]);
+      await lane.close();
+    }
+
+    // (c) Non-interruptible harness (`caps.interrupt === false`): marks expired_unparkable and closes harness session.
+    {
+      const h = new ManualHarness({ ...fakeHarnessCaps, interrupt: false });
+      const closeReasons: Array<string | undefined> = [];
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        const origClose = s.close.bind(s);
+        s.close = async (why) => {
+          closeReasons.push(why);
+          return origClose(why);
+        };
+        return s;
+      };
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_non_int',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 35 }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_non_int', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('ni1'), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => bodies(log.read('s_non_int', 0), 'request.resolved').length === 1, 2000);
+      expect(bodies(log.read('s_non_int', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'ni1',
+        decision: null,
+        by: 'timeout',
+        reason: 'expired_unparkable',
+      });
+      await until(() => closeReasons.length > 0, 2000);
+      expect(h.session!.responses).toEqual([]);
+      await lane.close();
+    }
+
+    // (d) `run:*` task run emits non-resumable resumeHint on expiry.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 'run:job-1',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 35 }),
+      });
+      await lane.command({ type: 'input', sessionKey: 'run:job-1', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      const origInt = h.session!.interrupt.bind(h.session!);
+      h.session!.interrupt = async (turnId) => {
+        await origInt(turnId);
+        h.session!.push({ t: 'turn.completed', turnId, status: 'interrupted' }, { turnId });
+      };
+      h.session!.push(req('rr1'), { turnId: t1 });
+      await until(() => bodies(log.read('run:job-1', 0), 'turn.completed').length === 1, 2000);
+      const late = await lane.command({
+        type: 'resolve',
+        sessionKey: 'run:job-1',
+        requestId: 'rr1',
+        decision: { kind: 'allow_once' },
+        origin: origin('fake:alice'),
+      });
+      expect(late.ok).toBe(false);
+      if (!late.ok) {
+        expect(late.reason).toBe('request_expired');
+        expect(late.message).toMatch(/new task run|cannot be resumed/i);
+      }
+      await lane.close();
+    }
+  });
+
+  it('foldSnapshot preserves original pendingMeta.openedAt across escalated request.opened upsert #RQ-7 #RS-7', async () => {
+    const log = new SqliteSessionLog();
+    const hub = new Hub(log);
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + 15_000;
+    log.append('s_meta', {
+      ts: t0,
+      level: 'primary',
+      audience: 'status',
+      durability: 'durable',
+      body: { ...req('idle-1'), resolver: { kind: 'model', model: 'haiku' } },
+    });
+    log.append('s_meta', {
+      ts: t1,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      body: { ...req('idle-1'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+    });
+    const snap = hub.snapshot('s_meta');
+    expect(snap.pendingMeta?.['idle-1']?.openedAt).toBe(t0);
+    expect(snap.pendingMeta?.['idle-1']?.escalatedAt).toBe(t1);
+  });
+
+  it('unhydrated withdrawLeftoverRequests emits withdrawn wait state; failed/deferred milestone does not emit reminded; initial wait state precedes request.opened; post-restart arm emits updated:true; pre-adopt re-offer preserves parkReason #RQ-7 #RS-7', async () => {
+    const humanPolicy = policy({
+      resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }),
+    });
+
+    // 1. Unhydrated withdrawLeftoverRequests (second loop over snap.pendingRequests) emits state:'withdrawn'.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      log.append('s_unhyd', {
+        ts: 10_000,
+        turnId: 't_old',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: { ...req('r_old', { title: 'Old approval' }), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      const updates: Array<{ requestId: string; state: string; settledReason?: string; turnKey: string }> = [];
+      const lane = new Lane({
+        sessionKey: 's_unhyd',
+        harness: new ManualHarness(),
+        hub,
+        policy: humanPolicy,
+        onRequestWaitState: (u) => void updates.push({ requestId: u.requestId, state: u.state, settledReason: u.settledReason, turnKey: u.turnKey }),
+      });
+      const withdrawn = await lane.withdrawLeftoverRequests('host_restarted');
+      expect(withdrawn).toEqual(['r_old']);
+      expect(updates).toEqual([{ requestId: 'r_old', state: 'withdrawn', settledReason: 'host_restarted', turnKey: 't_old' }]);
+      await lane.close();
+    }
+
+    // 2. When onRequestMilestone returns false (buffered) or throws, Lane.arm does NOT emit onRequestWaitState(reminded).
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const updates: Array<{ state: string; reminderStage: number; updated?: boolean }> = [];
+      const seenAtOpen: Array<{ state: string; nextAction?: string; defaultAt?: number }> = [];
+      hub.onEvent((e) => {
+        if (e.body.t === 'request.opened') {
+          const last = updates.at(-1);
+          if (last) seenAtOpen.push({ state: last.state, nextAction: undefined });
+        }
+      });
+      let calls = 0;
+      const lane = new Lane({
+        sessionKey: 's_rem_guard',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [25, 60], expireAfterMs: 250 }),
+        onRequestMilestone: () => {
+          calls++;
+          if (calls === 1) return false; // buffered before start()
+          throw new Error('simulated sqlite rollback');
+        },
+        onRequestWaitState: (u) => {
+          updates.push({ state: u.state, reminderStage: u.reminderStage, updated: u.updated });
+        },
+      });
+      await lane.command({ type: 'input', sessionKey: 's_rem_guard', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('rg1'), { turnId: h.session!.starts[0]!.turnId });
+      // Initial wait state was emitted BEFORE request.opened landed on hub!
+      await until(() => seenAtOpen.length === 1, 2000);
+      expect(seenAtOpen[0]!.state).toBe('open');
+      await until(() => calls === 2, 2000);
+      await new Promise((r) => setTimeout(r, 30));
+      // Neither the buffered (false) nor the throwing milestone advanced durable wait state via onRequestWaitState.
+      expect(updates.filter((u) => u.state === 'reminded')).toEqual([]);
+      expect(updates.filter((u) => u.state === 'open')).toHaveLength(1);
+      expect(updates[0]!.updated).toBe(false);
+      await lane.close();
+    }
+
+    // 3. Post-restart confirmation (arm without initial:true) emits onRequestWaitState with updated:true.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const t0 = Date.now() - 50;
+      log.append('s_rearm', {
+        ts: t0,
+        turnId: 't_adopt',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'turn.started', turnId: 't_adopt', inputIds: ['i1'] },
+      });
+      log.append('s_rearm', {
+        ts: t0,
+        turnId: 't_adopt',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: { ...req('ra1'), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      const h = new ManualHarness();
+      (h as { adopts?: boolean }).adopts = true;
+      const updates: Array<{ state: string; updated?: boolean; nextAction?: string }> = [];
+      const lane = new Lane({
+        sessionKey: 's_rearm',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+        requestWaitPolicy: () => ({ remindAfterMs: [5000], expireAfterMs: 30_000 }),
+        onRequestWaitState: (u) => void updates.push({ state: u.state, updated: u.updated, nextAction: u.nextAction }),
+      });
+      lane.hydratePendingRequests();
+      await lane.open();
+      h.session!.push({ t: 'turn.adopted', turnId: 't_adopt', inputIds: ['i1'] }, { turnId: 't_adopt' });
+      h.session!.push(req('ra1'), { turnId: 't_adopt' });
+      await until(() => updates.length === 1, 2000);
+      expect(updates[0]).toEqual({ state: 'open', updated: true, nextAction: 'remind' });
+      await lane.close();
+    }
+
+    // 4. Mid-expiry recovery: harness re-offers request.opened BEFORE turn.adopted -> parkReason survives onto turn.completed.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const t0 = Date.now() - 1000;
+      log.append('s_pre_adopt', {
+        ts: t0,
+        turnId: 't_exp',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'turn.started', turnId: 't_exp', inputIds: ['i1'] },
+      });
+      log.append('s_pre_adopt', {
+        ts: t0,
+        turnId: 't_exp',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: { ...req('re1', { title: 'Run migration' }), resolver: { kind: 'human', principals: ['fake:alice'], routes: [] } },
+      });
+      log.append('s_pre_adopt', {
+        ts: t0 + 500,
+        turnId: 't_exp',
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: { t: 'request.resolved', requestId: 're1', decision: null, by: 'timeout', reason: 'expired_parked' },
+      });
+      const h = new ManualHarness();
+      (h as { adopts?: boolean }).adopts = true;
+      const origOpen = h.open.bind(h);
+      h.open = async (args) => {
+        const s = await origOpen(args);
+        // Re-offer request.opened BEFORE turn.adopted!
+        s.push(req('re1', { title: 'Run migration' }), { turnId: 't_exp' });
+        s.push({ t: 'turn.adopted', turnId: 't_exp', inputIds: ['i1'] }, { turnId: 't_exp' });
+        return s;
+      };
+      const lane = new Lane({
+        sessionKey: 's_pre_adopt',
+        harness: h,
+        hub,
+        policy: humanPolicy,
+      });
+      await lane.open(undefined, { settleNow: true });
+      await until(() => h.session!.interrupts.includes('t_exp'), 2000);
+      expect(h.session!.responses).toEqual([]);
+      h.session!.push({ t: 'turn.completed', turnId: 't_exp', status: 'interrupted' }, { turnId: 't_exp' });
+      await until(() => bodies(log.read('s_pre_adopt', 0), 'turn.completed').length === 1, 2000);
+      expect(bodies(log.read('s_pre_adopt', 0), 'turn.completed')[0]).toMatchObject({
+        turnId: 't_exp',
+        status: 'interrupted',
+        error: expect.objectContaining({ code: 'request_expired_parked', retryable: false }),
+      });
+      await lane.close();
     }
   });
 });

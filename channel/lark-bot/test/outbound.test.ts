@@ -212,6 +212,33 @@ describe('providerConversationId and req: card toast', () => {
     expect(toastErr).toEqual({ toast: { type: 'error', content: '你没有权限操作此请求' } });
     run2.ctl.abort();
     await run2.done;
+
+    const { lark: lark3, adapter: adapter3 } = make();
+    const run3 = startAdapter(adapter3, {
+      emit: async () => ({
+        accepted: true,
+        actionResult: { ok: false, reason: 'request_expired', message: 'Expired after 24h; send a message to resume.' },
+      }),
+    });
+    await tick();
+    const toastReqExp = await lark3.fire('card.action.trigger', {
+      event_id: 'ev_req_exp',
+      open_id: 'ou_1',
+      operator: { open_id: 'ou_1', union_id: 'on_1' },
+      action: { value: { actionId: 'req:r1:allow_once' } },
+      context: { open_message_id: 'om_card', open_chat_id: 'oc_chat' },
+    });
+    expect(toastReqExp).toEqual({ toast: { type: 'error', content: 'Expired after 24h; send a message to resume.' } });
+    const toastAskExp = await lark3.fire('card.action.trigger', {
+      event_id: 'ev_ask_exp',
+      open_id: 'ou_1',
+      operator: { open_id: 'ou_1', union_id: 'on_1' },
+      action: { value: { actionId: 'ask:eyJzMSI6InIxIn0' } },
+      context: { open_message_id: 'om_card', open_chat_id: 'oc_chat' },
+    });
+    expect(toastAskExp).toEqual({ toast: { type: 'error', content: 'Expired after 24h; send a message to resume.' } });
+    run3.ctl.abort();
+    await run3.done;
   });
 
   it('returns providerConversationId from sendProcess patch fallback and leaves standalone cards untouched in flat() #FD-1 #FD-5', async () => {

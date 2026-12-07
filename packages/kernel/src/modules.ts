@@ -1171,7 +1171,7 @@ export interface KernelBackend {
   /** `KernelContext.sessions.adopt`: the `session.adopt` frame, as `origin`. */
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.list`: open pending requests visible to `origin` (feature `requests.list`). */
-  requestsList(origin: Origin, opts?: { sessionKey?: string }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  requestsList(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
   onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
   /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
@@ -1531,7 +1531,10 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: requests.list refused origin (${refused})`);
         }
         const o = isObject(opts) ? opts : {};
-        return live().requestsList(origin, typeof o.sessionKey === 'string' && o.sessionKey ? { sessionKey: o.sessionKey } : undefined);
+        const reqOpts: { sessionKey?: string; includeParked?: boolean } = {};
+        if (typeof o.sessionKey === 'string' && o.sessionKey) reqOpts.sessionKey = o.sessionKey;
+        if (o.includeParked === true) reqOpts.includeParked = true;
+        return live().requestsList(origin, Object.keys(reqOpts).length > 0 ? reqOpts : undefined);
       },
       onChange: (origin, fn) => {
         if (!isObject(origin)) throw new Error(`module ${id}: requests.onChange takes the caller's origin`);

@@ -1127,6 +1127,7 @@ export const FEATURES = [
   'session.item.diff',
   'session.diff.outside',
   'requests.list',
+  'requests.waiting',
   'session.git',
   'session.fs',
   'feed.turns',

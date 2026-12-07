@@ -370,3 +370,199 @@ describe('host protocol', () => {
     expect(errors(ScheduleResumeResult, { schedule: { ...sched, paused: false } })).toEqual([]);
   });
 });
+
+describe('waiting requests risk classification and additive schemas', () => {
+  it('classifyRequestRisk fails closed across shell, execute, omitted-risk defaultDeny, permissions, writes+network, secret, file_change, and plain question #RQ-6', async () => {
+    const { classifyRequestRisk } = await import('../src/index.js');
+
+    // High-risk cases (fail-closed)
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: { writes: true, elevated: true }, defaultDeny: true })).toBe('high'); // Claude Code Bash / rm -rf ~ / ACP execute
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: { writes: true }, defaultDeny: false })).toBe('high'); // mutating tool_approval even without elevated
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: {}, defaultDeny: true })).toBe('high'); // omitted-risk defaultDeny tool_approval (ACP/bridge)
+    expect(classifyRequestRisk({ kind: 'tool_approval', defaultDeny: true })).toBe('high'); // undefined risk + defaultDeny
+    expect(classifyRequestRisk({ kind: 'file_change', risk: {}, defaultDeny: true })).toBe('high'); // omitted-risk defaultDeny file_change
+    expect(classifyRequestRisk({ kind: 'permissions', risk: {}, defaultDeny: false })).toBe('high'); // permissions always high
+    expect(classifyRequestRisk({ kind: 'file_change', risk: { writes: true, network: true }, defaultDeny: false })).toBe('high'); // writes && network
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: { network: true }, defaultDeny: true })).toBe('high'); // defaultDeny + network (MCP)
+    expect(classifyRequestRisk({ kind: 'file_change', risk: { writes: true, elevated: true }, defaultDeny: false })).toBe('high'); // elevated file_change (blockedPath / grantRoot)
+    expect(
+      classifyRequestRisk({
+        kind: 'question',
+        risk: {},
+        defaultDeny: false,
+        questions: [{ secret: false }, { secret: true }],
+      }),
+    ).toBe('high'); // secret question
+
+    // Medium-risk cases
+    expect(classifyRequestRisk({ kind: 'file_change', risk: { writes: true }, defaultDeny: true })).toBe('medium'); // scoped workspace file_change
+    expect(classifyRequestRisk({ kind: 'file_change', risk: { writes: true }, defaultDeny: false })).toBe('medium');
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: { network: true }, defaultDeny: false })).toBe('medium'); // non-defaultDeny read/network fetch
+    expect(classifyRequestRisk({ kind: 'elicitation', risk: {}, defaultDeny: true })).toBe('medium'); // external MCP elicitation
+
+    // Low-risk cases
+    expect(
+      classifyRequestRisk({
+        kind: 'question',
+        risk: {},
+        defaultDeny: false,
+        questions: [{ secret: false }],
+      }),
+    ).toBe('low'); // plain question
+    expect(classifyRequestRisk({ kind: 'question', risk: {} })).toBe('low');
+    expect(classifyRequestRisk({ kind: 'tool_approval', risk: {}, defaultDeny: false })).toBe('low'); // explicitly low-risk read-only tool
+  });
+
+  it('validates additive Part A waiting-request schemas on OpenRequest, ParkedRequest, FeedDelivery, SessionEvent, and ClientFrame #RQ-7 #FD-2 #PR-1', async () => {
+    const {
+      ClientFrame,
+      FeedDelivery,
+      OpenRequest,
+      ParkedRequest,
+      RequestsListAnswer,
+      SessionEvent,
+      WaitNotice,
+    } = await import('../src/index.js');
+
+    expect(errors(ClientFrame, { v: 1, type: 'requests.list', id: 'r1', includeParked: true })).toEqual([]);
+    expect(check(ClientFrame, { v: 1, type: 'requests.list', id: 'r1', includeParked: 'yes' })).toBe(false);
+
+    const openReq = {
+      sessionKey: 'main',
+      requestId: 'req-1',
+      kind: 'question',
+      title: 'Pick target',
+      turnId: 't1',
+      openedAt: 1000,
+      risk: {},
+      questions: [{ id: '0', text: 'Env?', options: [{ label: 'dev' }, { label: 'prod' }], defaultAnswer: 'dev' }],
+      allowedDecisions: ['answer', 'deny'],
+      allowAlways: false,
+      defaultDeny: false,
+      resolverKind: 'human',
+      answerable: true,
+      riskLevel: 'low',
+      waitState: 'reminded',
+      reminderStage: 1,
+      nextAction: 'default_assume',
+      nextActionAt: 601_000,
+      waitingSince: 1000,
+      defaultAt: 601_000,
+      declaredDefaults: { '0': 'dev' },
+    };
+    expect(errors(OpenRequest, openReq)).toEqual([]);
+
+    const parkedReq = {
+      sessionKey: 'main',
+      turnId: 't1',
+      requestId: 'req-0',
+      kind: 'tool_approval',
+      title: 'Run bash',
+      openedAt: 1000,
+      expiredAt: 86_401_000,
+      resumeHint: 'Request expired; send a message to resume.',
+      agent: 'assistant',
+    };
+    expect(errors(ParkedRequest, parkedReq)).toEqual([]);
+    expect(errors(RequestsListAnswer, { requests: [openReq], parked: [parkedReq] })).toEqual([]);
+
+    const delivery = {
+      id: 'd1',
+      itemKey: 'req:main/t1/req-1:rem:1',
+      kind: 'request',
+      category: 'question',
+      sessionKey: 'main',
+      requestId: 'req-1',
+      ruleId: 'owner-dm',
+      target: 'fake:default:c1',
+      channel: 'fake',
+      account: 'default',
+      conversationId: 'c1',
+      status: 'sent',
+      sentAt: 1000,
+      stage: 'reminder',
+      reminderIndex: 1,
+      waitState: 'reminded',
+      nextAction: 'expire_park',
+      nextActionAt: 86_401_000,
+      answeredBy: { kind: 'default', where: 'timeout' },
+    };
+    expect(errors(FeedDelivery, delivery)).toEqual([]);
+
+    const baseEv = {
+      v: 1,
+      sessionKey: 'main',
+      seq: 10,
+      harness: 'fake',
+      generation: 1,
+      visibility: 'participants',
+      ts: 5000,
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+    };
+    expect(
+      errors(SessionEvent, {
+        ...baseEv,
+        body: {
+          t: 'request.opened',
+          requestId: 'req-1',
+          kind: 'question',
+          title: 'Env?',
+          risk: {},
+          questions: [{ id: '0', text: 'Env?', defaultAnswer: 'dev' }],
+          allowedDecisions: ['answer', 'deny'],
+          allowAlways: false,
+          defaultDeny: false,
+          defaultAfterMs: 60_000,
+        },
+      }),
+    ).toEqual([]);
+    expect(
+      errors(SessionEvent, {
+        ...baseEv,
+        body: {
+          t: 'request.resolved',
+          requestId: 'req-1',
+          decision: { kind: 'answer', answers: { '0': 'dev' } },
+          by: { kind: 'default', where: 'timeout' },
+          reason: 'default_assumed',
+        },
+      }),
+    ).toEqual([]);
+    expect(
+      errors(SessionEvent, {
+        ...baseEv,
+        audience: 'status',
+        body: { t: 'notice', code: 'request_expired_parked', message: 'Parked' },
+      }),
+    ).toEqual([]);
+    expect(
+      errors(SessionEvent, {
+        ...baseEv,
+        audience: 'status',
+        body: { t: 'notice', code: 'request_default_assumed', message: 'Assumed default' },
+      }),
+    ).toEqual([]);
+
+    expect(
+      errors(WaitNotice, {
+        seq: 1,
+        at: 5000,
+        wait: null,
+        source: 'notice',
+        eventId: 'request_parked:main:t1:req-1',
+        event: 'notice',
+        child: 'main',
+        final: false,
+        read: false,
+        block: {
+          event: 'notice',
+          code: 'request.expired_parked',
+          text: 'Parked',
+          requestKind: 'tool_approval',
+        },
+      }),
+    ).toEqual([]);
+  });
+});

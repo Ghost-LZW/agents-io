@@ -1,4 +1,5 @@
 import type { RequestQuestion } from '@agents-io/protocol';
+import { elicitationDefaultAnswer } from './map.js';
 
 /*
  * Agent quirks, as named flavor hooks (core-slimming G9): what one ACP agent does differently from
@@ -91,12 +92,16 @@ export const genericFlavor: AcpFlavor = {
       const title = typeof p.title === 'string' ? p.title : undefined;
       const description = typeof p.description === 'string' ? p.description : undefined;
       const options = choices(p);
+      const secret = p.format === 'password' || p.writeOnly === true || p.secret === true;
+      const defaultAnswer = !secret ? elicitationDefaultAnswer(p, options) : undefined;
       return {
         id,
         text: title ?? description ?? id,
         ...(title && description ? { header: description } : {}),
         ...(options ? { options } : {}),
         ...(p.type === 'array' ? { multiSelect: true } : {}),
+        ...(secret ? { secret: true } : {}),
+        ...(defaultAnswer !== undefined ? { defaultAnswer } : {}),
       };
     }),
 };

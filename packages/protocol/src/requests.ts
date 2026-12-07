@@ -74,6 +74,7 @@ export const ResolvedBy = Type.Union([
       Type.Literal('human'),
       Type.Literal('host'),
       Type.Literal('harness'),
+      Type.Literal('default'),
     ]),
     /** The principal the answer counts as. */
     id: Type.Optional(Type.String()),
@@ -85,7 +86,7 @@ export const ResolvedBy = Type.Union([
   Type.Literal('timeout'),
   Type.Literal('runtime_cancelled'),
 ]);
-// A harness-native reviewer (e.g. Codex auto review) is `{ kind: 'harness', id: 'auto_review' }`.
+// A harness-native reviewer is `{ kind: 'harness', id: 'auto_review' }`.
 
 /** Structured question carried by a `question` / `elicitation` request. */
 export const RequestQuestion = Type.Object({
@@ -96,6 +97,8 @@ export const RequestQuestion = Type.Object({
   multiSelect: Type.Optional(Type.Boolean()),
   /** Answer must not be echoed to other ends. */
   secret: Type.Optional(Type.Boolean()),
+  /** Explicit default answer declared by the asker (non-secret `question` requests only). */
+  defaultAnswer: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())])),
 });
 export type RequestQuestion = Static<typeof RequestQuestion>;
 export type ResolvedBy = Static<typeof ResolvedBy>;
@@ -109,6 +112,89 @@ export const RequestKind = Type.Union([
   Type.Literal('elicitation'),
 ]);
 export type RequestKind = Static<typeof RequestKind>;
+
+/** Fail-closed risk level of a request (`RQ-6`). */
+export const RequestRiskLevel = Type.Union([
+  Type.Literal('low'),
+  Type.Literal('medium'),
+  Type.Literal('high'),
+]);
+export type RequestRiskLevel = Static<typeof RequestRiskLevel>;
+
+/** Persistent observable waiting-lifecycle state of a request (`RQ-7`). */
+export const RequestWaitState = Type.Union([
+  Type.Literal('open'),
+  Type.Literal('pending_agent'),
+  Type.Literal('reminded'),
+  Type.Literal('expired_parked'),
+  Type.Literal('default_assumed'),
+  Type.Literal('answered'),
+  Type.Literal('withdrawn'),
+]);
+export type RequestWaitState = Static<typeof RequestWaitState>;
+
+/** Next scheduled waiting-lifecycle action for an active request. */
+export const RequestNextAction = Type.Union([
+  Type.Literal('agent_timeout'),
+  Type.Literal('default_assume'),
+  Type.Literal('remind'),
+  Type.Literal('expire_park'),
+]);
+export type RequestNextAction = Static<typeof RequestNextAction>;
+
+/** Findings recorded when an appointed reviewer passes a request up to a person. */
+export const RequestPassUp = Type.Object(
+  {
+    by: Type.String({ minLength: 1 }),
+    at: Type.Number(),
+    reason: Type.String({ minLength: 1 }),
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
+  },
+  { additionalProperties: true },
+);
+export type RequestPassUp = Static<typeof RequestPassUp>;
+
+/** Minimal request fields needed by `classifyRequestRisk`. */
+export interface ClassifiableRequest {
+  kind: RequestKind;
+  risk?: { writes?: boolean; network?: boolean; elevated?: boolean };
+  defaultDeny?: boolean;
+  questions?: ReadonlyArray<{ secret?: boolean }>;
+}
+
+/**
+ * Pure, fail-closed risk floor classification for a harness request (`RQ-6`).
+ * Unclassified `defaultDeny` tool/file approvals and arbitrary mutating tool approvals
+ * fail closed to `'high'`. Policy rules may promote risk to `'high'` but never demote it.
+ */
+export function classifyRequestRisk(req: ClassifiableRequest): RequestRiskLevel {
+  const risk = req.risk ?? {};
+  const writes = risk.writes === true;
+  const network = risk.network === true;
+  const elevated = risk.elevated === true;
+  const defaultDeny = req.defaultDeny === true;
+  const hasSecretQuestion = req.questions?.some((q) => q.secret === true) === true;
+
+  if (
+    elevated ||
+    req.kind === 'permissions' ||
+    (req.kind === 'tool_approval' && writes) ||
+    (writes && network) ||
+    hasSecretQuestion ||
+    (defaultDeny && network) ||
+    (defaultDeny && !writes && !network && !elevated && (req.kind === 'tool_approval' || req.kind === 'file_change'))
+  ) {
+    return 'high';
+  }
+  if (
+    (req.kind === 'file_change' && writes) ||
+    network ||
+    (req.kind === 'elicitation' && defaultDeny)
+  ) {
+    return 'medium';
+  }
+  return 'low';
+}
 
 /** One open pending request across any session (`requests.list`, feature `requests.list`). */
 export const OpenRequest = Type.Object(
@@ -153,21 +239,64 @@ export const OpenRequest = Type.Object(
     ),
     machine: Type.Optional(Type.String()),
     cwd: Type.Optional(Type.String()),
+    /** Fail-closed risk level (`RQ-6`). */
+    riskLevel: Type.Optional(RequestRiskLevel),
+    /** Current persistent waiting-lifecycle state (`RQ-7`). */
+    waitState: Type.Optional(RequestWaitState),
+    /** Number of reminder pushes delivered so far (`0` = none yet). */
+    reminderStage: Type.Optional(Type.Integer({ minimum: 0 })),
+    /** Next scheduled waiting-lifecycle action, if any. */
+    nextAction: Type.Optional(RequestNextAction),
+    /** Epoch ms when `nextAction` is scheduled to run. */
+    nextActionAt: Type.Optional(Type.Number()),
+    /** 1-based reminder stage index when `nextAction === 'remind'`. */
+    nextReminderIndex: Type.Optional(Type.Integer({ minimum: 1 })),
+    /** Epoch ms when the request entered human/host waiting (reset on escalation). */
+    waitingSince: Type.Optional(Type.Number()),
+    /** Epoch ms when declared defaults will be assumed automatically, if eligible. */
+    defaultAt: Type.Optional(Type.Number()),
+    /** Validated declared defaults that will be assumed at `defaultAt`, keyed by question id. */
+    declaredDefaults: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Array(Type.String())]))),
+    /** Findings carried when an appointed reviewer passed the request up to a person. */
+    passUp: Type.Optional(RequestPassUp),
   },
   { additionalProperties: true },
 );
 export type OpenRequest = Static<typeof OpenRequest>;
 
+/** A recently expired request whose turn was parked (`requests.list` with `includeParked: true`). */
+export const ParkedRequest = Type.Object(
+  {
+    sessionKey: Type.String({ minLength: 1 }),
+    turnId: Type.Optional(Type.String()),
+    requestId: Type.String({ minLength: 1 }),
+    kind: RequestKind,
+    title: Type.String(),
+    openedAt: Type.Number(),
+    expiredAt: Type.Number(),
+    resumeHint: Type.String(),
+    agent: Type.Optional(Type.String()),
+    machine: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type ParkedRequest = Static<typeof ParkedRequest>;
+
 /** Answer to `requests.list` (feature `requests.list`). */
 export const RequestsListAnswer = Type.Object(
   {
     requests: Type.Array(OpenRequest),
+    parked: Type.Optional(Type.Array(ParkedRequest)),
   },
   { additionalProperties: true },
 );
 export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
 
-/** Live request lifecycle notification for modules (`KernelContext.requests.onChange`). */
+/**
+ * Live request lifecycle notification for modules (`KernelContext.requests.onChange`).
+ * Remains a 2-variant union (`opened` | `resolved`) for backwards compatibility; wait-state
+ * updates emit `{ type: 'opened', updated: true, ... }` preserving the original `opened` `seq`.
+ */
 export type RequestChangeEvent =
-  | { type: 'opened'; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
+  | { type: 'opened'; updated?: boolean; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
   | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string };

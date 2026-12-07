@@ -167,4 +167,280 @@ describe('remote instance: away, restart, revoke (host-executor §9.3, §9.4, §
     // Its old invite links do not bring it back; a new invite does (re-join, §4.6).
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM module_executors_invites WHERE used_at IS NULL AND expires_at > ?').get(Date.now())).toEqual({ n: 0 });
   });
+
+  it('request expiry on online and offline remote executor enqueues durable interrupt without respond(deny) or local session.close() fallback #RQ-2 #RQ-7 #HX-9', async () => {
+    const { Hub, Lane, MemorySessionLog, defaultPolicy } = await import('@agents-io/session');
+    const esid = `e_${'e'.repeat(26)}`;
+    const invHello = () =>
+      hello({
+        inventory: [
+          {
+            name: 'fake',
+            kind: 'bridge',
+            version: '1.0.0',
+            caps: {
+              steer: 'none',
+              interrupt: true,
+              approvals: true,
+              questions: true,
+              tokenDeltas: false,
+              resume: true,
+              switchModelMidSession: false,
+              cancelQueued: false,
+              injectWithoutTurn: false,
+            },
+          },
+        ],
+      });
+
+    // (a) Online executor: request expires -> durable interrupt sent to executor, zero respond(deny), turn settles interrupted (request_expired_parked).
+    {
+      const h = newHost();
+      const { machineId } = await enrolled(h.host);
+      const log = new MemorySessionLog();
+      const hub = new Hub(log);
+      const rh = new RemoteHarness({
+        name: 'claude-a',
+        launch: { machine: 'box-a', target: 'fake' },
+        kernel: { db: h.db, events: (k, from) => log.read(k, from ?? 0) },
+        log: () => {},
+        openDeadlineMs: 50,
+      });
+      const link = new FakeLink(h.host, machineId);
+      link.connect(invHello());
+      link.live = true;
+      h.host.becameLive(link);
+
+      const lane = new Lane({
+        sessionKey: 'chat:remote-online',
+        harness: rh,
+        hub,
+        policy: {
+          ...defaultPolicy({ owners: ['test:alice'], run: RUN }),
+          resolve: async () => ({ kind: 'human', principals: ['test:alice'], routes: [] }),
+        },
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 60 }),
+        parkInterruptGraceMs: 40,
+      });
+
+      await lane.command({ type: 'input', sessionKey: 'chat:remote-online', input: input('in_on'), mode: 'queue' });
+      const waitUntil = async (fn: () => boolean, ms = 2000) => {
+        const end = Date.now() + ms;
+        while (!fn()) {
+          if (Date.now() > end) throw new Error('timed out');
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      await waitUntil(() => link.frames('cmd').some((c) => c.op === 'open'));
+      const openCmd = link.frames('cmd').find((c) => c.op === 'open')!;
+      h.host.answer(link, { t: 'res', cid: openCmd.cid, ok: true, value: { esid, nativeId: 'nat-on' } });
+      await waitUntil(() => link.frames('cmd').some((c) => c.op === 'startTurn'));
+      const startCmd = link.frames('cmd').find((c) => c.op === 'startTurn')!;
+      const turnId = startCmd.turnId as string;
+      const bid = startCmd.bid as string;
+      h.host.answer(link, { t: 'res', cid: startCmd.cid, ok: true, value: { state: 'accepted' } });
+      // Executor opens an approval request during the turn.
+      h.host.event(link, {
+        t: 'ev',
+        bid,
+        esid,
+        gen: 1,
+        x: 1,
+        e: {
+          ts: Date.now(),
+          turnId,
+          level: 'primary',
+          audience: 'approval',
+          durability: 'durable',
+          body: {
+            t: 'request.opened',
+            requestId: 'r-on',
+            kind: 'tool_approval',
+            title: 'Run remote cmd',
+            risk: { writes: true, elevated: true },
+            allowedDecisions: ['allow_once', 'deny'],
+            allowAlways: false,
+            defaultDeny: true,
+          },
+        },
+      });
+
+      // Wait for durable interrupt command to reach the online executor.
+      await waitUntil(() => link.frames('cmd').some((c) => c.op === 'interrupt'));
+      expect(link.frames('cmd').some((c) => c.op === 'respond')).toBe(false);
+      expect(link.frames('cmd').some((c) => c.op === 'close')).toBe(false);
+
+      // Executor completes turn as interrupted.
+      h.host.event(link, {
+        t: 'ev',
+        bid,
+        esid,
+        gen: 1,
+        x: 2,
+        e: {
+          ts: Date.now(),
+          turnId,
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: { t: 'turn.completed', turnId, status: 'interrupted' },
+        },
+      });
+      await waitUntil(() => log.read('chat:remote-online', 0).some((e) => e.body.t === 'turn.completed'));
+      expect(log.read('chat:remote-online', 0).find((e) => e.body.t === 'turn.completed')?.body).toMatchObject({
+        status: 'interrupted',
+        error: { code: 'request_expired_parked', retryable: false },
+      });
+      await lane.close();
+    }
+
+    // (b) Offline executor: request expires while link is down -> durable interrupt queued in outbox,
+    //     NO local session.close() fallback past parkInterruptGraceMs, settles cleanly when executor reconnects.
+    {
+      const h = newHost();
+      const { machineId } = await enrolled(h.host);
+      const log = new MemorySessionLog();
+      const hub = new Hub(log);
+      const rh = new RemoteHarness({
+        name: 'claude-a',
+        launch: { machine: 'box-a', target: 'fake' },
+        kernel: { db: h.db, events: (k, from) => log.read(k, from ?? 0) },
+        log: () => {},
+        openDeadlineMs: 50,
+      });
+      const link1 = new FakeLink(h.host, machineId);
+      link1.connect(invHello());
+      link1.live = true;
+      h.host.becameLive(link1);
+
+      const lane = new Lane({
+        sessionKey: 'chat:remote-offline',
+        harness: rh,
+        hub,
+        policy: {
+          ...defaultPolicy({ owners: ['test:alice'], run: RUN }),
+          resolve: async () => ({ kind: 'human', principals: ['test:alice'], routes: [] }),
+        },
+        requestWaitPolicy: () => ({ remindAfterMs: [], expireAfterMs: 60 }),
+        parkInterruptGraceMs: 40,
+      });
+
+      await lane.command({ type: 'input', sessionKey: 'chat:remote-offline', input: input('in_off'), mode: 'queue' });
+      const waitUntil = async (fn: () => boolean, ms = 2000) => {
+        const end = Date.now() + ms;
+        while (!fn()) {
+          if (Date.now() > end) throw new Error('timed out');
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      await waitUntil(() => link1.frames('cmd').some((c) => c.op === 'open'));
+      const openCmd = link1.frames('cmd').find((c) => c.op === 'open')!;
+      h.host.answer(link1, { t: 'res', cid: openCmd.cid, ok: true, value: { esid, nativeId: 'nat-off' } });
+      await waitUntil(() => link1.frames('cmd').some((c) => c.op === 'startTurn'));
+      const startCmd = link1.frames('cmd').find((c) => c.op === 'startTurn')!;
+      const turnId = startCmd.turnId as string;
+      const bid = startCmd.bid as string;
+      h.host.answer(link1, { t: 'res', cid: startCmd.cid, ok: true, value: { state: 'accepted' } });
+      h.host.event(link1, {
+        t: 'ev',
+        bid,
+        esid,
+        gen: 1,
+        x: 1,
+        e: {
+          ts: Date.now(),
+          turnId,
+          level: 'primary',
+          audience: 'approval',
+          durability: 'durable',
+          body: {
+            t: 'request.opened',
+            requestId: 'r-off',
+            kind: 'tool_approval',
+            title: 'Run offline cmd',
+            risk: { writes: true, elevated: true },
+            allowedDecisions: ['allow_once', 'deny'],
+            allowAlways: false,
+            defaultDeny: true,
+          },
+        },
+      });
+      await waitUntil(() => log.read('chat:remote-offline', 0).some((e) => e.body.t === 'request.opened'));
+
+      // Executor goes offline before expiry!
+      link1.close(1001, 'offline');
+      // Wait past expireAfterMs (60ms) + parkInterruptGraceMs (40ms) + margin.
+      await waitUntil(() => log.read('chat:remote-offline', 0).some((e) => e.body.t === 'request.resolved'));
+      await new Promise((r) => setTimeout(r, 90));
+
+      // Outbox has durable `interrupt` queued, ZERO `respond` and ZERO `close`, and NO synthetic local turn.completed!
+      const ops = outbox(h).map((r) => r.op);
+      expect(ops).toContain('interrupt');
+      expect(ops).not.toContain('respond');
+      expect(ops).not.toContain('close');
+      expect(log.read('chat:remote-offline', 0).some((e) => e.body.t === 'turn.completed')).toBe(false);
+
+      // Reconnect: executor reports the live binding in hello, receives the queued interrupt, and completes the turn cleanly.
+      const link2 = new FakeLink(h.host, machineId);
+      const res2 = link2.connect(
+        hello({
+          ...invHello(),
+          syncN: 1,
+          bindings: [{ bid, esid, gen: 1, lastX: 1, ackX: 1, he: 1, floorN: 0, maxN: 2, turns: [{ turnId, n: 2, state: 'running' }] }],
+        }),
+      );
+      link2.live = true;
+      h.host.becameLive(link2);
+      h.host.pump();
+      await waitUntil(() => link2.frames('cmd').some((c) => c.op === 'interrupt'));
+      const acked = (res2?.t === 'resume' ? res2.acks?.[bid] : undefined) ?? 0;
+      if (acked < 1) {
+        h.host.event(link2, {
+          t: 'ev',
+          bid,
+          esid,
+          gen: 1,
+          x: 1,
+          e: {
+            ts: Date.now(),
+            turnId,
+            level: 'primary',
+            audience: 'approval',
+            durability: 'durable',
+            body: {
+              t: 'request.opened',
+              requestId: 'r-off',
+              kind: 'tool_approval',
+              title: 'Run offline cmd',
+              risk: { writes: true, elevated: true },
+              allowedDecisions: ['allow_once', 'deny'],
+              allowAlways: false,
+              defaultDeny: true,
+            },
+          },
+        });
+      }
+      h.host.event(link2, {
+        t: 'ev',
+        bid,
+        esid,
+        gen: 1,
+        x: 2,
+        e: {
+          ts: Date.now(),
+          turnId,
+          level: 'primary',
+          audience: 'status',
+          durability: 'durable',
+          body: { t: 'turn.completed', turnId, status: 'interrupted' },
+        },
+      });
+      await waitUntil(() => log.read('chat:remote-offline', 0).some((e) => e.body.t === 'turn.completed'));
+      expect(log.read('chat:remote-offline', 0).find((e) => e.body.t === 'turn.completed')?.body).toMatchObject({
+        status: 'interrupted',
+        error: { code: 'request_expired_parked', retryable: false },
+      });
+      await lane.close();
+    }
+  });
 });

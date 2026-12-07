@@ -165,7 +165,9 @@ export async function runCommand(
     const split = args.search(/\s/);
     if (split < 0 || !args.slice(split).trim()) return { ok: false, reply: 'Usage: /answer <question-code> <answer>' };
     const r = await h.answer(args.slice(0, split), args.slice(split).trim(), a.origin);
-    return r.ok ? { ok: true, reply: 'Answer submitted.' } : { ok: false, reply: `Answer not submitted: ${r.reason ?? 'refused'}.` };
+    return r.ok
+      ? { ok: true, reply: 'Answer submitted.' }
+      : { ok: false, reply: r.message ? `Answer not submitted: ${r.message}` : `Answer not submitted: ${r.reason ?? 'refused'}.` };
   }
   // Plain topic commands in a chat that keeps topics: Ingress answers them.
   if ((name === 'new' && !args.startsWith('@')) || name === 'topics' || name === 'switch') {

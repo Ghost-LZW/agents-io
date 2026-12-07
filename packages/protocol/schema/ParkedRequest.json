@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/ParkedRequest",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "sessionKey",
+    "requestId",
+    "kind",
+    "title",
+    "openedAt",
+    "expiredAt",
+    "resumeHint"
+  ],
+  "properties": {
+    "sessionKey": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    },
+    "requestId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "const": "tool_approval",
+          "type": "string"
+        },
+        {
+          "const": "file_change",
+          "type": "string"
+        },
+        {
+          "const": "permissions",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "type": "string"
+        },
+        {
+          "const": "elicitation",
+          "type": "string"
+        }
+      ]
+    },
+    "title": {
+      "type": "string"
+    },
+    "openedAt": {
+      "type": "number"
+    },
+    "expiredAt": {
+      "type": "number"
+    },
+    "resumeHint": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "machine": {
+      "type": "string"
+    }
+  }
+}

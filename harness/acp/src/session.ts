@@ -834,6 +834,13 @@ export class AcpSession implements HarnessSession {
       this.requests.set(requestId, { requestId, turnId: t.turnId, kind: 'elicitation', properties: form.requestedSchema.properties ?? {}, answer: (v) => resolve(v as CreateElicitationResponse) });
       // The agent asks its user: a `question` (as Codex's `requestUserInput`), which the host asks
       // the turn's person and never approves for them; `elicitation` is an MCP server's ask.
+      const questions = this.link.flavor.elicitationQuestions(form).map((q) => {
+        if (q.secret && q.defaultAnswer !== undefined) {
+          const { defaultAnswer: _dropped, ...rest } = q;
+          return rest;
+        }
+        return q;
+      });
       this.emit(
         {
           t: 'request.opened',
@@ -841,7 +848,7 @@ export class AcpSession implements HarnessSession {
           kind: 'question',
           title: form.message || form.requestedSchema.title || 'The agent asks',
           risk: {},
-          questions: this.link.flavor.elicitationQuestions(form),
+          questions,
           allowedDecisions: ['answer', 'deny', 'native'],
           allowAlways: false,
           defaultDeny: false,

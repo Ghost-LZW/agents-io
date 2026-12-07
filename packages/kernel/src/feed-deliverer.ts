@@ -30,19 +30,23 @@ import {
   OWNER_LABEL,
   QUESTION_KEY,
   actionId,
+  buildResumeHint,
   contentText,
   questionActionId,
   questionPrompt,
+  requestTurnKey,
   waitNoticeLine,
   type CommandResult,
   type Hub,
   type IngressResult,
   type Outbox,
   type QuestionData,
+  type RequestMilestoneEvent,
 } from '@agents-io/session';
 import type { FeedRouteRule } from './config.js';
 import type { LogFn, Outcome } from './gateway.js';
 import { isHostOrigin } from './host.js';
+import type { RequestWaitStore } from './request-wait.js';
 import type { KernelWaits } from './waits.js';
 
 const DAY = 86_400_000;
@@ -65,6 +69,7 @@ interface ChoiceEntry {
 interface ReceiptMeta {
   title?: string;
   turnId?: string;
+  turnKey?: string;
   choices?: ChoiceEntry[];
   singleChoiceQuestionId?: string;
   secret?: boolean;
@@ -73,10 +78,15 @@ interface ReceiptMeta {
   readOnly?: boolean;
   isCard?: boolean;
   shortNum?: number;
+  stage?: 'initial' | 'reminder';
+  reminderIndex?: number;
+  settledReason?: string;
+  answeredBy?: ResolvedBy;
 }
 
 type BufferedEvent =
   | { kind: 'opened'; sessionKey: string; req: BodyOf<'request.opened'>; meta?: { openedAt?: number; turnId?: string } }
+  | { kind: 'reminder'; event: RequestMilestoneEvent }
   | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; turnId?: string }
   | { kind: 'notice'; notice: WaitNotice };
 
@@ -111,6 +121,9 @@ interface ResolvedOutcome {
   closedAt: number;
   isSecret: boolean;
   withdrawn?: boolean;
+  header?: string;
+  settledReason?: string;
+  answeredBy?: ResolvedBy;
 }
 
 export interface FeedDelivererDeps {
@@ -131,6 +144,12 @@ export interface FeedDelivererDeps {
   log: LogFn;
   retainMs?: number;
   now?: () => number;
+  /** Durable request waiting store (shares `db` for single-tx reminder persistence, `RQ-7`). */
+  requestWait?: RequestWaitStore;
+  /** Returns true when effective waiting policy for this session/request has at least one reminder configured. */
+  hasReminders?: (sessionKey: string, req?: BodyOf<'request.opened'>, ctx?: TurnContext) => boolean;
+  /** Called immediately after a reminder milestone commits atomically to SQLite. */
+  onReminderCommitted?: (event: RequestMilestoneEvent) => void;
 }
 
 function truncateUtf16(raw: string, maxUnits: number): string {
@@ -162,7 +181,38 @@ function parseMeta(raw: string | null): ReceiptMeta {
   }
 }
 
-function rowToDelivery(r: StoredRow): FeedDelivery {
+function formatShortDuration(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  if (hr < 48) return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`;
+  const days = Math.floor(hr / 24);
+  const remHr = hr % 24;
+  return remHr > 0 ? `${days}d${remHr}h` : `${days}d`;
+}
+
+function parseReminderStageFromItemKey(itemKey: string): number | undefined {
+  const m = /:rem:(\d+)$/.exec(itemKey);
+  return m ? Number(m[1]) : undefined;
+}
+
+function rowToDelivery(r: StoredRow, requestWait?: RequestWaitStore): FeedDelivery {
+  const meta = parseMeta(r.meta_json);
+  const parsedRem = r.kind === 'request' ? parseReminderStageFromItemKey(r.item_key) : undefined;
+  const stage: 'initial' | 'reminder' | undefined =
+    meta.stage ?? (r.kind === 'request' ? (parsedRem !== undefined ? 'reminder' : 'initial') : undefined);
+  const reminderIndex = meta.reminderIndex ?? parsedRem;
+  const waitRec =
+    r.kind === 'request' && r.request_id && requestWait
+      ? (meta.turnKey !== undefined
+          ? requestWait.get(r.session_key, meta.turnKey, r.request_id)
+          : meta.turnId !== undefined
+            ? requestWait.get(r.session_key, meta.turnId, r.request_id)
+            : requestWait.getActive(r.session_key, r.request_id))
+      : undefined;
   return {
     id: r.id,
     itemKey: r.item_key,
@@ -184,6 +234,12 @@ function rowToDelivery(r: StoredRow): FeedDelivery {
     ...(r.closed_at !== null ? { closedAt: r.closed_at } : {}),
     ...(r.closed_where !== null ? { closedWhere: r.closed_where } : {}),
     ...(r.error !== null ? { error: r.error } : {}),
+    ...(stage !== undefined ? { stage } : {}),
+    ...(reminderIndex !== undefined ? { reminderIndex } : {}),
+    ...(waitRec !== undefined ? { waitState: waitRec.state } : {}),
+    ...(waitRec?.nextAction !== undefined ? { nextAction: waitRec.nextAction } : {}),
+    ...(waitRec?.nextActionAt !== undefined ? { nextActionAt: waitRec.nextActionAt } : {}),
+    ...(meta.answeredBy !== undefined ? { answeredBy: meta.answeredBy } : {}),
   };
 }
 
@@ -205,8 +261,23 @@ function ruleMatchesCategory(when: readonly FeedRouteCategory[], category: FeedD
 }
 
 function isCriticalRecoveryNotice(notice: WaitNotice): boolean {
-  if (notice.eventId.startsWith('delivery_uncertain:') || notice.eventId.startsWith('turn_cut:')) return true;
-  return notice.block.event === 'notice' && (notice.block.code === 'delivery_uncertain' || notice.block.code === 'turn_cut');
+  if (
+    notice.eventId.startsWith('delivery_uncertain:') ||
+    notice.eventId.startsWith('turn_cut:') ||
+    notice.eventId.startsWith('request_parked:') ||
+    notice.eventId.startsWith('default_assumed:') ||
+    notice.eventId.startsWith('agent_answered:')
+  ) {
+    return true;
+  }
+  return (
+    notice.block.event === 'notice' &&
+    (notice.block.code === 'delivery_uncertain' ||
+      notice.block.code === 'turn_cut' ||
+      notice.block.code === 'request.expired_parked' ||
+      notice.block.code === 'request.default_assumed' ||
+      notice.block.code === 'request.answered_by_agent')
+  );
 }
 
 function isDeliveryUncertainNotice(notice: WaitNotice): boolean {
@@ -245,13 +316,38 @@ function outcomeSummary(
   by: ResolvedBy,
   isSecret: boolean,
   reason?: string,
-): { summary: string; closedWhere?: string; withdrawn?: boolean } {
+): { summary: string; closedWhere?: string; withdrawn?: boolean; header?: string } {
+  if (reason === 'expired_parked' || reason === 'expired_unparkable' || (by === 'timeout' && decision === null)) {
+    return {
+      summary: 'Expired — turn parked',
+      closedWhere: 'expired_parked',
+      withdrawn: true,
+      header: 'Expired — turn parked',
+    };
+  }
   if (by === 'runtime_cancelled' || (decision === null && typeof by !== 'object' && by !== 'timeout')) {
     const label = formatWithdrawReason(reason);
     const closedWhere = typeof by === 'string' ? by : 'runtime_cancelled';
     return { summary: label ? `Withdrawn (${label})` : 'Withdrawn', closedWhere, withdrawn: true };
   }
-  const closedWhere = typeof by === 'object' ? (by.where ?? by.kind) : by;
+  if (typeof by === 'object' && by.kind === 'default') {
+    let summary = 'Assumed default';
+    if (!isSecret && decision?.kind === 'answer') {
+      const vals = Object.values(decision.answers)
+        .map((v) => (Array.isArray(v) ? v.join(', ') : v))
+        .filter((s) => s.length > 0)
+        .join('; ');
+      const safe = vals ? truncateUtf16(redactLine(vals).trim(), MAX_OUTCOME_DETAIL_CHARS) : '';
+      if (safe) summary = `Assumed default: ${safe}`;
+    }
+    return { summary, closedWhere: 'default_assumed', header: 'Assumed default' };
+  }
+  const byObj = typeof by === 'object' ? (by as { kind: string; id?: string; where?: string; appointedBy?: string }) : undefined;
+  const closedWhere: string | undefined = byObj
+    ? (byObj.where ?? (byObj.kind === 'agent' ? byObj.id ?? 'agent' : byObj.kind))
+    : typeof by === 'string'
+      ? by
+      : undefined;
   let core: string;
   if (by === 'timeout') core = 'Timed out';
   else if (decision?.kind === 'allow_once') core = 'Allowed once';
@@ -271,7 +367,12 @@ function outcomeSummary(
       core = safe ? `Answered: ${safe}` : 'Answered';
     }
   } else {
-    core = typeof by === 'object' && by.kind === 'human' ? 'Answered' : 'Resolved';
+    core = byObj && byObj.kind === 'human' ? 'Answered' : 'Resolved';
+  }
+  if (byObj && byObj.kind === 'agent') {
+    const who = byObj.id ?? 'agent';
+    const byLine = byObj.appointedBy ? ` (appointed by ${byObj.appointedBy})` : '';
+    return { summary: `${core} — answered for you by ${who}${byLine}`, ...(closedWhere ? { closedWhere } : {}) };
   }
   const summary = closedWhere ? `${core} (via ${closedWhere})` : core;
   return { summary, ...(closedWhere ? { closedWhere } : {}) };
@@ -357,7 +458,7 @@ export class FeedDeliverer {
       `),
       markClosed: p(`
         UPDATE feed_deliveries
-        SET status = 'closed', closed_at = ?, closed_where = ?
+        SET status = 'closed', closed_at = ?, closed_where = ?, meta_json = ?
         WHERE id = ? AND status != 'closed'
       `),
       byRequest: p(`SELECT * FROM feed_deliveries WHERE session_key = ? AND request_id = ?`),
@@ -448,7 +549,7 @@ export class FeedDeliverer {
         ctx.inputs.length > 0
           ? ctx.inputs.every((i) => isOwnerOrigin(i.origin, owners))
           : ctx.owner !== undefined && owners.has(ctx.owner);
-      if (ownerTurn && this.hasMatchingRunningRule(ctx.sessionKey, requestCategory(req))) {
+      if (ownerTurn && this.hasMatchingRunningRule(ctx.sessionKey, requestCategory(req), req, ctx)) {
         return { kind: 'human', principals: [...owners], routes: [] };
       }
     }
@@ -464,6 +565,9 @@ export class FeedDeliverer {
       const ch = this.resolveChannel(rule);
       if (!ch) {
         this.d.log('warn', `feed.routes[${rule.id}]: channel ${JSON.stringify(rule.to.channel)}${rule.to.account ? ` (${rule.to.account})` : ''} is not running`);
+      }
+      if (rule.push === 'on_reminder' && this.d.hasReminders && !this.d.hasReminders('')) {
+        this.d.log('warn', `feed.routes[${rule.id}]: push is "on_reminder" while policy.requests.remindAfterMs is empty; requests matching only this rule will not be pushed`);
       }
     }
     this.reconcileSending();
@@ -486,6 +590,7 @@ export class FeedDeliverer {
     for (const ev of queued) {
       if (this.stopped) return;
       if (ev.kind === 'opened') this.onRequestOpened(ev.sessionKey, ev.req, ev.meta);
+      else if (ev.kind === 'reminder') this.deliverReminder(ev.event);
       else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by, ev.reason, ev.turnId);
       else this.onOwnerNotice(ev.notice);
     }
@@ -508,9 +613,10 @@ export class FeedDeliverer {
     const category = requestCategory(req);
     const turnId = meta?.turnId;
     const ts = meta?.openedAt ?? this.now();
+    const turnKey = requestTurnKey(turnId, ts);
     // Scope itemKey by turnId (or openedAt for idle requests) so a reused requestId in a later
     // turn or idle request is never deduped against an earlier closed delivery receipt (RQ-1, FD-5).
-    const itemKey = turnId !== undefined ? `req:${sessionKey}/${turnId}/${req.requestId}` : `req:${sessionKey}/idle:${ts}/${req.requestId}`;
+    const itemKey = `req:${sessionKey}/${turnKey}/${req.requestId}`;
     this.resolvedOutcomes.delete(this.outcomeKey(sessionKey, req.requestId, turnId));
     const snap = this.d.hub.snapshot(sessionKey);
     const turnRoutes: ReplyRoute[] = snap.turn ? [snap.turn.replyRoute, ...snap.turn.deliveries].filter((x): x is ReplyRoute => !!x) : [];
@@ -524,6 +630,7 @@ export class FeedDeliverer {
 
     for (const rule of this.d.rules) {
       if (!this.ruleMatches(rule, sessionKey, category)) continue;
+      if ((rule.push ?? 'immediate') === 'on_reminder') continue;
       const resolved = this.resolveDestination(rule);
       if (!resolved) continue;
       const { adapter, dest, target } = resolved;
@@ -546,6 +653,8 @@ export class FeedDeliverer {
         const receiptMeta: ReceiptMeta = {
           title: req.title,
           ...(turnId !== undefined ? { turnId } : {}),
+          turnKey,
+          stage: 'initial',
           mirrored: true,
           ...(hasSecret ? { secret: true } : {}),
           ...(isReadOnly ? { readOnly: true } : {}),
@@ -582,8 +691,25 @@ export class FeedDeliverer {
       }
 
       const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-      const rendered = this.renderRequest(req, sessionKey, agentLabel, caps.buttons, dest, canonical, hasSecret, isReadOnly, preview, questions);
-      const storedMeta: ReceiptMeta = turnId !== undefined ? { ...rendered.meta, turnId } : rendered.meta;
+      const rendered = this.renderRequest(
+        req,
+        sessionKey,
+        agentLabel,
+        caps.buttons,
+        dest,
+        canonical,
+        hasSecret,
+        isReadOnly,
+        preview,
+        questions,
+        turnId,
+      );
+      const storedMeta: ReceiptMeta = {
+        ...rendered.meta,
+        ...(turnId !== undefined ? { turnId } : {}),
+        turnKey,
+        stage: 'initial',
+      };
       const operationId = `feed:${id}`;
       const insertInfo = this.q.insert.run(
         id,
@@ -618,6 +744,169 @@ export class FeedDeliverer {
     }
   }
 
+  /**
+   * Deliver a waiting reminder milestone (`:rem:<stage>`) to all matching `feed.routes` rules.
+   * Inserts `'sending'` rows in `feed_deliveries` and advances `request_wait_state.reminder_stage`
+   * in a single atomic SQLite transaction (`FD-5`, `RS-7`), then dispatches `outbox.send` after commit.
+   * `isMirrored` does NOT suppress reminders.
+   * Returns `true` if committed durably to SQLite, `false` if deferred (startupBuffer) or skipped.
+   */
+  deliverReminder(event: RequestMilestoneEvent): boolean {
+    if (this.stopped) return false;
+    if (!this.started) {
+      this.startupBuffer.push({ kind: 'reminder', event });
+      return false;
+    }
+    const { sessionKey, request: req, turnId, turnKey, stage, remindedAt } = event;
+    if (!this.isRequestStillOpen(sessionKey, req.requestId, turnId)) return false;
+
+    const owners = this.ownersSet();
+    const canFeed =
+      req.resolver?.kind === 'human' &&
+      owners.size > 0 &&
+      (req.resolver.principals.some((p) => owners.has(p)) ||
+        (req.resolver.principals.length === 0 && this.d.isOwnerObservedSession(sessionKey)));
+
+    const category = requestCategory(req);
+    const itemKey = `req:${sessionKey}/${turnKey}/${req.requestId}:rem:${stage}`;
+    const agent = this.d.agentOf(sessionKey);
+    const agentLabel = agent ?? sessionKey;
+    const isReadOnly = req.allowedDecisions.length === 0;
+    const preview = sanitizePreview(req.inputPreview);
+    const questions = req.questions?.length ? req.questions : [{ id: '0', text: req.title }];
+    const hasSecret = questions.some((q) => q.secret === true);
+    const elapsedMs = Math.max(0, remindedAt - event.waitingSince);
+
+    interface PlannedSend {
+      id: string;
+      operationId: string;
+      ruleId: string;
+      target: string;
+      dest: ReplyRoute;
+      canonical: string | undefined;
+      adapter: ChannelAdapter;
+      msg: RenderedMessage;
+      meta: ReceiptMeta;
+    }
+    const planned: PlannedSend[] = [];
+    const seenDestKeys = new Set<string>();
+
+    if (canFeed) {
+      for (const rule of this.d.rules) {
+        if (!this.ruleMatches(rule, sessionKey, category)) continue;
+        const resolved = this.resolveDestination(rule);
+        if (!resolved) continue;
+        const { adapter, dest, target } = resolved;
+        const canonical = this.knownCanonical(dest.channel, dest.account, dest.conversationId);
+        if (this.hasDestination(itemKey, dest, canonical)) continue;
+        const destKey = `${dest.channel}\0${dest.account}\0${canonical ?? dest.conversationId}\0${dest.threadId ?? ''}`;
+        if (seenDestKeys.has(destKey)) continue;
+        seenDestKeys.add(destKey);
+
+        const caps = adapter.caps(dest.account);
+        const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        const rendered = this.renderRequest(
+          req,
+          sessionKey,
+          agentLabel,
+          caps.buttons,
+          dest,
+          canonical,
+          hasSecret,
+          isReadOnly,
+          preview,
+          questions,
+          turnId,
+          {
+            stage,
+            elapsedMs,
+            now: remindedAt,
+            ...(event.defaultAt !== undefined ? { defaultAt: event.defaultAt } : {}),
+            ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+            ...(event.screen ? { screen: true } : {}),
+          },
+        );
+        const storedMeta: ReceiptMeta = {
+          ...rendered.meta,
+          ...(turnId !== undefined ? { turnId } : {}),
+          turnKey,
+          stage: 'reminder',
+          reminderIndex: stage,
+        };
+        planned.push({
+          id,
+          operationId: `feed:${id}`,
+          ruleId: rule.id,
+          target,
+          dest,
+          canonical,
+          adapter,
+          msg: rendered.msg,
+          meta: storedMeta,
+        });
+      }
+    }
+
+    const inserted: PlannedSend[] = [];
+    this.runInTx(() => {
+      for (const p of planned) {
+        const info = this.q.insert.run(
+          p.id,
+          itemKey,
+          'request',
+          category,
+          sessionKey,
+          req.requestId,
+          null,
+          null,
+          p.ruleId,
+          p.target,
+          p.dest.channel,
+          p.dest.account,
+          p.dest.conversationId,
+          p.canonical ?? null,
+          p.dest.threadId ?? null,
+          null,
+          'sending',
+          remindedAt,
+          null,
+          null,
+          null,
+          JSON.stringify(p.meta),
+        ) as { changes: number };
+        if (info.changes > 0) inserted.push(p);
+      }
+      this.d.requestWait?.markReminderSent({
+        sessionKey,
+        turnKey,
+        requestId: req.requestId,
+        stage,
+        remindedAt,
+        ...(event.nextAction !== undefined ? { nextAction: event.nextAction } : {}),
+        ...(event.nextActionAt !== undefined ? { nextActionAt: event.nextActionAt } : {}),
+        openedAt: event.openedAt,
+        waitingSince: event.waitingSince,
+        riskLevel: event.riskLevel,
+        ...(event.defaultAt !== undefined ? { defaultAt: event.defaultAt } : {}),
+        ...(event.expiresAt !== undefined ? { expiresAt: event.expiresAt } : {}),
+        kind: req.kind,
+        title: req.title,
+      });
+    });
+
+    for (const p of inserted) {
+      const sendingRec = this.getById(p.id);
+      if (sendingRec) this.emitChange(sendingRec);
+      this.trackOp(this.sendRequestReceipt(p.id, p.operationId, sessionKey, req.requestId, turnId, p.adapter, p.dest, p.msg));
+    }
+    try {
+      this.d.onReminderCommitted?.(event);
+    } catch {
+      // observer failure must not break reminder delivery
+    }
+    return true;
+  }
+
   /** Handle `request.resolved` from any surface, closing all open receipts (and marking in-flight ones). */
   onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy, reason?: string, turnId?: string): void {
     if (this.stopped) return;
@@ -638,20 +927,22 @@ export class FeedDeliverer {
     });
     const anySecret = rows.some((r) => parseMeta(r.meta_json).secret === true);
     const isSecret = anySecret || decision === null;
-    const { summary, closedWhere, withdrawn } = outcomeSummary(decision, by, isSecret, reason);
+    const { summary, closedWhere, withdrawn, header } = outcomeSummary(decision, by, isSecret, reason);
     const outcome: ResolvedOutcome = {
       summary,
       ...(closedWhere ? { closedWhere } : {}),
       closedAt: this.now(),
       isSecret,
       ...(withdrawn ? { withdrawn: true } : {}),
+      ...(header ? { header } : {}),
+      ...(reason !== undefined ? { settledReason: reason } : {}),
+      answeredBy: by,
     };
     this.rememberOutcome(sessionKey, requestId, outcome, turnId);
 
-    for (const row of rows) {
-      if (row.status === 'sent') {
-        this.trackOp(this.closeReceipt(row, outcome));
-      }
+    const sentRows = rows.filter((r) => r.status === 'sent');
+    if (sentRows.length > 0) {
+      this.trackOp(this.closeReceipts(sentRows, outcome));
     }
   }
 
@@ -834,6 +1125,29 @@ export class FeedDeliverer {
       const meta = parseMeta(row.meta_json);
       const legacyUnscoped = meta.turnId === undefined && !row.item_key.includes('/idle:');
       if (row.status === 'closed' || !this.isRequestStillOpen(row.session_key, row.request_id, meta.turnId, legacyUnscoped)) {
+        const expired = this.d.requestWait?.lookupExpired({
+          sessionKey: row.session_key,
+          requestId: row.request_id,
+          ...(meta.turnKey !== undefined ? { turnKey: meta.turnKey } : meta.turnId !== undefined ? { turnId: meta.turnId } : {}),
+        });
+        const isExpired =
+          expired !== undefined ||
+          meta.settledReason === 'expired_parked' ||
+          meta.settledReason === 'expired_unparkable' ||
+          row.closed_where === 'expired_parked';
+        if (isExpired) {
+          const resumeHint =
+            expired?.resumeHint ??
+            buildResumeHint(row.session_key, meta.title, meta.settledReason === 'expired_unparkable');
+          await this.replyText(env, row.session_key, resumeHint, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+          return {
+            accepted: true,
+            action: 'resolve',
+            sessionKey: row.session_key,
+            origin,
+            result: { ok: false, reason: 'request_expired', message: resumeHint },
+          };
+        }
         const closedMsg = row.closed_where === 'runtime_cancelled' ? 'Request was withdrawn.' : `Already resolved${row.closed_where ? ` (via ${row.closed_where})` : ''}.`;
         await this.replyText(env, row.session_key, closedMsg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
         return { accepted: true, action: 'resolve', sessionKey: row.session_key, origin, result: { ok: false, reason: 'already_resolved' } };
@@ -848,7 +1162,10 @@ export class FeedDeliverer {
         return { accepted: true, action: 'resolve', sessionKey: row.session_key, origin, result: { ok: false, reason: 'invalid_choice' } };
       }
       const res = await this.d.resolveRequest(row.session_key, row.request_id, choice.decision, origin);
-      if (!res.ok && res.reason === 'already_resolved') {
+      if (!res.ok && res.reason === 'request_expired') {
+        const msg = res.message ?? buildResumeHint(row.session_key, meta.title);
+        await this.replyText(env, row.session_key, msg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(row.id);
         await this.replyText(env, row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
       } else if (!res.ok && res.reason === 'request_reattaching') {
@@ -860,7 +1177,7 @@ export class FeedDeliverer {
     if (env.conversation.kind !== 'dm') return undefined;
     if (!isOwnerOrigin(origin, owners)) return undefined;
 
-    const candidates = (
+    const rawCandidates = (
       this.q.openInConv.all(
         env.channel,
         env.account,
@@ -871,6 +1188,15 @@ export class FeedDeliverer {
     )
       .map((row) => ({ row, meta: parseMeta(row.meta_json) }))
       .filter(({ row, meta }) => !!row.request_id && !meta.readOnly && (meta.choices?.length ?? 0) > 0 && this.isRequestStillOpen(row.session_key, row.request_id!, meta.turnId, meta.turnId === undefined && !row.item_key.includes('/idle:')));
+
+    // Deduplicate multi-stage receipts (`initial`, `:rem:1`, `:rem:2`) by logical request
+    // `(session_key, request_id, turnId)` so bare "1" still resolves cleanly after reminders (`FD-4`).
+    const dedupedByReq = new Map<string, (typeof rawCandidates)[number]>();
+    for (const c of rawCandidates) {
+      const key = `${c.row.session_key}\0${c.meta.turnId ?? ''}\0${c.row.request_id!}`;
+      dedupedByReq.set(key, c);
+    }
+    const candidates = [...dedupedByReq.values()];
 
     if (candidates.length === 0) return undefined;
 
@@ -905,7 +1231,10 @@ export class FeedDeliverer {
         return { accepted: true, action: 'resolve', sessionKey: hit.row.session_key, origin, result: { ok: false, reason: 'invalid_choice' } };
       }
       const res = await this.d.resolveRequest(hit.row.session_key, hit.row.request_id!, choice.decision, origin);
-      if (!res.ok && res.reason === 'already_resolved') {
+      if (!res.ok && res.reason === 'request_expired') {
+        const msg = res.message ?? buildResumeHint(hit.row.session_key, hit.meta.title);
+        await this.replyText(env, hit.row.session_key, msg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(hit.row.id);
         await this.replyText(env, hit.row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
       } else if (!res.ok && res.reason === 'request_reattaching') {
@@ -926,7 +1255,10 @@ export class FeedDeliverer {
         return { accepted: true, action: 'resolve', sessionKey: only.row.session_key, origin, result: { ok: false, reason: 'invalid_choice' } };
       }
       const res = await this.d.resolveRequest(only.row.session_key, only.row.request_id!, choice.decision, origin);
-      if (!res.ok && res.reason === 'already_resolved') {
+      if (!res.ok && res.reason === 'request_expired') {
+        const msg = res.message ?? buildResumeHint(only.row.session_key, only.meta.title);
+        await this.replyText(env, only.row.session_key, msg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
+      } else if (!res.ok && res.reason === 'already_resolved') {
         const latest = this.getRowById(only.row.id);
         await this.replyText(env, only.row.session_key, `Already resolved${latest?.closed_where ? ` (via ${latest.closed_where})` : ''}.`, `feed-reply:${env.channel}:${env.account}:${env.id}`);
       } else if (!res.ok && res.reason === 'request_reattaching') {
@@ -977,7 +1309,7 @@ export class FeedDeliverer {
     const sql = `SELECT * FROM feed_deliveries${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY sent_at DESC, id DESC LIMIT ?`;
     params.push(limit);
     const rows = this.d.db.prepare(sql).all(...params) as unknown as StoredRow[];
-    const value: DeliveriesListAnswer = { deliveries: rows.map(rowToDelivery) };
+    const value: DeliveriesListAnswer = { deliveries: rows.map((r) => rowToDelivery(r, this.d.requestWait)) };
     return { ok: true, value };
   }
 
@@ -1071,7 +1403,7 @@ export class FeedDeliverer {
         if (outcome || !this.isRequestStillOpen(sessionKey, requestId, turnId)) {
           const row = this.getRowById(id);
           if (row && row.status === 'sent') {
-            await this.closeReceipt(row, outcome ?? this.lookupResolvedOutcome(sessionKey, requestId, parseMeta(row.meta_json).secret === true, turnId));
+            await this.closeReceipts([row], outcome ?? this.lookupResolvedOutcome(sessionKey, requestId, parseMeta(row.meta_json).secret === true, turnId));
           }
         }
       } else {
@@ -1124,60 +1456,191 @@ export class FeedDeliverer {
     }
   }
 
-  private async closeReceipt(row: StoredRow, outcome: ResolvedOutcome): Promise<void> {
+  /**
+   * Close one or more open receipts for a settled request (`FD-5`).
+   * - Editable channels (`caps.edit`): edits every open receipt across all stages in place.
+   * - Non-editable channels (`!caps.edit`): groups open receipts by
+   *   `(session_key, request_id, turnId, channel, account, conversationId, threadId)` and sends
+   *   at most ONE concise settlement follow-up per destination, marking all grouped rows closed.
+   */
+  private async closeReceipts(rows: StoredRow[], outcome: ResolvedOutcome): Promise<void> {
+    const editable: StoredRow[] = [];
+    const silent: StoredRow[] = [];
+    const nonEditableGroups = new Map<string, { rows: StoredRow[]; adapter: ChannelAdapter; route: ReplyRoute; title: string }>();
+
+    for (const row of rows) {
+      if (row.status === 'closed' || this.closingIds.has(row.id)) continue;
+      const meta = parseMeta(row.meta_json);
+      if (meta.mirrored) {
+        silent.push(row);
+        continue;
+      }
+      const ch = this.d.channelFor({ channel: row.channel, account: row.account });
+      if (!ch) {
+        silent.push(row);
+        continue;
+      }
+      const caps = ch.adapter.caps(row.account);
+      if (caps.edit && ch.adapter.edit && row.provider_message_id) {
+        editable.push(row);
+      } else {
+        const conv = row.canonical_conversation_id ?? row.conversation_id;
+        const route: ReplyRoute = {
+          channel: row.channel,
+          account: ch.account,
+          conversationId: conv,
+          ...(row.thread_id !== null ? { threadId: row.thread_id } : {}),
+        };
+        const gKey = `${row.session_key}\0${meta.turnId ?? ''}\0${row.request_id ?? ''}\0${row.channel}\0${ch.account}\0${conv}\0${row.thread_id ?? ''}`;
+        const existing = nonEditableGroups.get(gKey);
+        if (existing) {
+          existing.rows.push(row);
+        } else {
+          nonEditableGroups.set(gKey, {
+            rows: [row],
+            adapter: ch.adapter,
+            route,
+            title: meta.title ?? row.request_id ?? 'Request',
+          });
+        }
+      }
+    }
+
+    for (const row of silent) {
+      this.finalizeClosedRow(row, outcome);
+    }
+
+    for (const row of editable) {
+      await this.closeEditableReceipt(row, outcome);
+    }
+
+    for (const group of nonEditableGroups.values()) {
+      const claim = group.rows.filter((r) => r.status !== 'closed' && !this.closingIds.has(r.id));
+      if (claim.length === 0) continue;
+      for (const r of claim) this.closingIds.add(r.id);
+      try {
+        const first = claim[0]!;
+        const firstMeta = parseMeta(first.meta_json);
+        const alreadyClosedDest = this.hasClosedSiblingForDest(first, firstMeta.turnId, firstMeta.turnKey);
+        if (!alreadyClosedDest) {
+          const followUpText = this.formatFollowUpText(group.title, outcome);
+          try {
+            await this.d.outbox.send(group.adapter, {
+              operationId: `feed-close:${first.id}`,
+              sessionKey: first.session_key,
+              route: group.route,
+              msg: { text: followUpText },
+              kind: 'notice',
+              exitChecked: true,
+            });
+          } catch (err) {
+            this.d.log('warn', `feed close follow-up failed for ${first.id}: ${(err as Error).message}`);
+          }
+        }
+        for (const r of claim) {
+          this.finalizeClosedRow(r, outcome);
+        }
+      } finally {
+        for (const r of claim) this.closingIds.delete(r.id);
+      }
+    }
+  }
+
+  private hasClosedSiblingForDest(row: StoredRow, turnId: string | undefined, turnKey?: string): boolean {
+    if (!row.request_id) return false;
+    const conv = row.canonical_conversation_id ?? row.conversation_id;
+    const siblings = this.q.byRequest.all(row.session_key, row.request_id) as unknown as StoredRow[];
+    for (const s of siblings) {
+      if (s.id === row.id || s.status !== 'closed') continue;
+      const sm = parseMeta(s.meta_json);
+      if (sm.mirrored) continue;
+      if (turnKey !== undefined && sm.turnKey !== undefined) {
+        if (sm.turnKey !== turnKey) continue;
+      } else if (sm.turnId !== turnId) {
+        continue;
+      }
+      const sConv = s.canonical_conversation_id ?? s.conversation_id;
+      if (
+        s.channel === row.channel &&
+        s.account === row.account &&
+        sConv === conv &&
+        (s.thread_id ?? '') === (row.thread_id ?? '')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private formatFollowUpText(title: string, outcome: ResolvedOutcome): string {
+    if (outcome.header === 'Expired — turn parked') {
+      return `Expired — turn parked: ${title} — send a message to resume`;
+    }
+    if (outcome.header === 'Assumed default') {
+      return `Assumed default: ${title} — ${outcome.summary}`;
+    }
+    return outcome.withdrawn ? `Withdrawn: ${title} — ${outcome.summary}` : `Resolved: ${title} — ${outcome.summary}`;
+  }
+
+  private finalizeClosedRow(row: StoredRow, outcome: ResolvedOutcome): void {
+    const meta = parseMeta(row.meta_json);
+    const nextMeta: ReceiptMeta = {
+      ...meta,
+      ...(outcome.settledReason !== undefined ? { settledReason: outcome.settledReason } : {}),
+      ...(outcome.answeredBy !== undefined ? { answeredBy: outcome.answeredBy } : {}),
+    };
+    this.q.markClosed.run(outcome.closedAt, outcome.closedWhere ?? null, JSON.stringify(nextMeta), row.id);
+    const updated = this.getById(row.id);
+    if (updated) this.emitChange(updated);
+  }
+
+  private async closeEditableReceipt(row: StoredRow, outcome: ResolvedOutcome): Promise<void> {
     if (row.status === 'closed' || this.closingIds.has(row.id)) return;
     this.closingIds.add(row.id);
     try {
       const meta = parseMeta(row.meta_json);
-      if (!meta.mirrored) {
-        const ch = this.d.channelFor({ channel: row.channel, account: row.account });
-        if (ch) {
-          const caps = ch.adapter.caps(row.account);
-          const title = meta.title ?? row.request_id ?? 'Request';
-          const agentLabel = this.d.agentOf(row.session_key) ?? row.session_key;
-          const route: ReplyRoute = {
-            channel: row.channel,
-            account: ch.account,
-            conversationId: row.canonical_conversation_id ?? row.conversation_id,
-            ...(row.thread_id !== null ? { threadId: row.thread_id } : {}),
-          };
-          if (caps.edit && ch.adapter.edit && row.provider_message_id) {
-            const cardText = outcome.withdrawn ? `[Withdrawn] ${title} — ${outcome.summary}` : `${title} — ${outcome.summary}`;
-            const plainText = outcome.withdrawn ? `[Withdrawn] ${title} — ${outcome.summary}` : `[Resolved] ${title} — ${outcome.summary}`;
-            const msg: RenderedMessage = meta.isCard
-              ? {
-                  text: cardText,
-                  sections: [
-                    { kind: 'body', text: cardText },
-                    { kind: 'footer', text: `${agentLabel} (${row.session_key})` },
-                  ],
-                }
-              : { text: plainText };
-            try {
-              await ch.adapter.edit(route, row.provider_message_id, msg, { operationId: `feed-close:${row.id}`, sequence: outcome.closedAt });
-            } catch (err) {
-              this.d.log('warn', `feed close edit failed for ${row.id}: ${(err as Error).message}`);
+      const ch = this.d.channelFor({ channel: row.channel, account: row.account });
+      if (ch && ch.adapter.edit && row.provider_message_id) {
+        const title = meta.title ?? row.request_id ?? 'Request';
+        const agentLabel = this.d.agentOf(row.session_key) ?? row.session_key;
+        const route: ReplyRoute = {
+          channel: row.channel,
+          account: ch.account,
+          conversationId: row.canonical_conversation_id ?? row.conversation_id,
+          ...(row.thread_id !== null ? { threadId: row.thread_id } : {}),
+        };
+        const cardText =
+          outcome.header === 'Expired — turn parked'
+            ? `[Expired — turn parked] ${title} — send a message to resume`
+            : outcome.header === 'Assumed default'
+              ? `[Assumed default] ${title} — ${outcome.summary}`
+              : outcome.withdrawn
+                ? `[Withdrawn] ${title} — ${outcome.summary}`
+                : `${title} — ${outcome.summary}`;
+        const plainText =
+          outcome.header === 'Expired — turn parked'
+            ? `[Expired — turn parked] ${title} — send a message to resume`
+            : outcome.header === 'Assumed default'
+              ? `[Assumed default] ${title} — ${outcome.summary}`
+              : outcome.withdrawn
+                ? `[Withdrawn] ${title} — ${outcome.summary}`
+                : `[Resolved] ${title} — ${outcome.summary}`;
+        const msg: RenderedMessage = meta.isCard
+          ? {
+              text: cardText,
+              sections: [
+                { kind: 'body', text: cardText },
+                { kind: 'footer', text: `${agentLabel} (${row.session_key})` },
+              ],
             }
-          } else {
-            const followUpText = outcome.withdrawn ? `Withdrawn: ${title} — ${outcome.summary}` : `Resolved: ${title} — ${outcome.summary}`;
-            try {
-              await this.d.outbox.send(ch.adapter, {
-                operationId: `feed-close:${row.id}`,
-                sessionKey: row.session_key,
-                route,
-                msg: { text: followUpText },
-                kind: 'notice',
-                exitChecked: true,
-              });
-            } catch (err) {
-              this.d.log('warn', `feed close follow-up failed for ${row.id}: ${(err as Error).message}`);
-            }
-          }
+          : { text: plainText };
+        try {
+          await ch.adapter.edit(route, row.provider_message_id, msg, { operationId: `feed-close:${row.id}`, sequence: outcome.closedAt });
+        } catch (err) {
+          this.d.log('warn', `feed close edit failed for ${row.id}: ${(err as Error).message}`);
         }
       }
-      this.q.markClosed.run(outcome.closedAt, outcome.closedWhere ?? null, row.id);
-      const updated = this.getById(row.id);
-      if (updated) this.emitChange(updated);
+      this.finalizeClosedRow(row, outcome);
     } finally {
       this.closingIds.delete(row.id);
     }
@@ -1231,7 +1694,13 @@ export class FeedDeliverer {
           `SELECT seq, principal, at, event_id, child, block, read_at
            FROM wait_notices
            WHERE wait_id IS NULL
-             AND (event_id LIKE 'delivery_uncertain:%' OR event_id LIKE 'turn_cut:%')
+             AND (
+               event_id LIKE 'delivery_uncertain:%'
+               OR event_id LIKE 'turn_cut:%'
+               OR event_id LIKE 'request_parked:%'
+               OR event_id LIKE 'default_assumed:%'
+               OR event_id LIKE 'agent_answered:%'
+             )
              AND at >= ?
            ORDER BY seq ASC`,
         )
@@ -1270,15 +1739,37 @@ export class FeedDeliverer {
 
   private async reconcileOpenRequests(): Promise<void> {
     const open = this.q.openRequests.all() as unknown as StoredRow[];
+    const byLogicalReq = new Map<
+      string,
+      { sessionKey: string; requestId: string; turnId: string | undefined; legacyUnscoped: boolean; rows: StoredRow[]; anySecret: boolean }
+    >();
     for (const cur of open) {
       if (this.stopped) return;
       if (!cur.request_id || this.closingIds.has(cur.id)) continue;
       const meta = parseMeta(cur.meta_json);
       const legacyUnscoped = meta.turnId === undefined && !cur.item_key.includes('/idle:');
       if (!this.isRequestStillOpen(cur.session_key, cur.request_id, meta.turnId, legacyUnscoped)) {
-        const outcome = this.lookupResolvedOutcome(cur.session_key, cur.request_id, meta.secret === true, meta.turnId, legacyUnscoped);
-        await this.closeReceipt(cur, outcome);
+        const key = `${cur.session_key}\0${meta.turnId ?? ''}\0${cur.request_id}`;
+        const existing = byLogicalReq.get(key);
+        if (existing) {
+          existing.rows.push(cur);
+          if (meta.secret === true) existing.anySecret = true;
+        } else {
+          byLogicalReq.set(key, {
+            sessionKey: cur.session_key,
+            requestId: cur.request_id,
+            turnId: meta.turnId,
+            legacyUnscoped,
+            rows: [cur],
+            anySecret: meta.secret === true,
+          });
+        }
       }
+    }
+    for (const group of byLogicalReq.values()) {
+      if (this.stopped) return;
+      const outcome = this.lookupResolvedOutcome(group.sessionKey, group.requestId, group.anySecret, group.turnId, group.legacyUnscoped);
+      await this.closeReceipts(group.rows, outcome);
     }
   }
 
@@ -1290,13 +1781,16 @@ export class FeedDeliverer {
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;
         if (e.body.t === 'request.resolved' && e.body.requestId === requestId && (e.turnId === turnId || (legacyUnscoped && turnId === undefined))) {
-          const { summary, closedWhere, withdrawn } = outcomeSummary(e.body.decision, e.body.by, isSecret || e.body.decision === null, e.body.reason);
+          const { summary, closedWhere, withdrawn, header } = outcomeSummary(e.body.decision, e.body.by, isSecret || e.body.decision === null, e.body.reason);
           return {
             summary,
             ...(closedWhere ? { closedWhere } : {}),
             closedAt: e.ts,
             isSecret: isSecret || e.body.decision === null,
             ...(withdrawn ? { withdrawn: true } : {}),
+            ...(header ? { header } : {}),
+            ...(e.body.reason !== undefined ? { settledReason: e.body.reason } : {}),
+            answeredBy: e.body.by,
           };
         }
       }
@@ -1317,18 +1811,37 @@ export class FeedDeliverer {
     isReadOnly: boolean,
     preview: string | undefined,
     questions: BodyOf<'request.opened'>['questions'] & {},
+    turnId?: string,
+    reminder?: { stage: number; elapsedMs: number; now: number; defaultAt?: number; expiresAt?: number; screen?: boolean },
   ): { msg: RenderedMessage; meta: ReceiptMeta } {
     const isQuestionKind = req.kind === 'question' || req.kind === 'elicitation';
-    const prefix = (req.resolver?.kind === 'human' && req.resolver.heading) || (isQuestionKind ? 'Answer needed: ' : 'Approval needed: ');
-    const note = req.resolver?.kind === 'human' ? req.resolver.note : undefined;
+    const basePrefix = (req.resolver?.kind === 'human' && req.resolver.heading) || (isQuestionKind ? 'Answer needed: ' : 'Approval needed: ');
+    const prefix = reminder
+      ? reminder.elapsedMs >= 1_000
+        ? `Reminder (${formatShortDuration(reminder.elapsedMs)} waiting): `
+        : `Reminder #${reminder.stage}: `
+      : basePrefix;
+    const baseNote = req.resolver?.kind === 'human' ? req.resolver.note : undefined;
+    let reminderNote: string | undefined;
+    if (reminder) {
+      if (reminder.screen) {
+        reminderNote = 'Answer here or in its terminal.';
+      } else if (reminder.defaultAt !== undefined && reminder.defaultAt > reminder.now) {
+        reminderNote = `Will assume declared default in ${formatShortDuration(reminder.defaultAt - reminder.now)} unless answered.`;
+      } else if (reminder.expiresAt !== undefined && reminder.expiresAt > reminder.now) {
+        reminderNote = `Turn will park in ${formatShortDuration(reminder.expiresAt - reminder.now)} if unanswered.`;
+      }
+    }
+    const note = [baseNote, reminderNote].filter((s): s is string => !!s).join('\n') || undefined;
+    const reqRef = { sessionKey, requestId: req.requestId, turnId };
 
     if (buttons) {
       if (isReadOnly || req.kind === 'elicitation') {
         return {
           msg: {
-            text: `${prefix}${req.title}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
+            text: `${prefix}${req.title}${note ? `\n${note}` : ''}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
             sections: [
-              { kind: 'body' as const, text: `${prefix}${req.title}\nAnswer in terminal or client.` },
+              { kind: 'body' as const, text: `${prefix}${req.title}${note ? `\n${note}` : ''}\nAnswer in terminal or client.` },
               ...(preview ? [{ kind: 'details' as const, text: preview, collapsed: true }] : []),
               { kind: 'footer' as const, text: `${agentLabel} (${sessionKey})` },
             ],
@@ -1338,10 +1851,11 @@ export class FeedDeliverer {
       }
       if (req.kind === 'question') {
         const actId = questionActionId(sessionKey, req.requestId);
-        const data: QuestionData = { actionId: actId, title: req.title, questions };
+        const data: QuestionData = { actionId: actId, title: reminder ? `${prefix}${req.title}` : req.title, questions };
+        const qText = `${reminder ? prefix : ''}${questionPrompt(req, actId)}${reminderNote ? `\n${reminderNote}` : ''}`;
         return {
           msg: {
-            text: questionPrompt(req, actId),
+            text: qText,
             channelData: { [QUESTION_KEY]: data },
           },
           meta: { title: req.title, isCard: true, ...(hasSecret ? { secret: true } : {}) },
@@ -1360,9 +1874,9 @@ export class FeedDeliverer {
       if (actions.length === 0) {
         return {
           msg: {
-            text: `${prefix}${req.title}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
+            text: `${prefix}${req.title}${note ? `\n${note}` : ''}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
             sections: [
-              { kind: 'body' as const, text: `${prefix}${req.title}\nAnswer in terminal or client.` },
+              { kind: 'body' as const, text: `${prefix}${req.title}${note ? `\n${note}` : ''}\nAnswer in terminal or client.` },
               ...(preview ? [{ kind: 'details' as const, text: preview, collapsed: true }] : []),
               { kind: 'footer' as const, text: `${agentLabel} (${sessionKey})` },
             ],
@@ -1388,7 +1902,7 @@ export class FeedDeliverer {
     if (isReadOnly) {
       return {
         msg: {
-          text: `[${agentLabel}] ${prefix}${req.title}${hasSecret || !preview ? '' : `\n${preview}`}\nAnswer in terminal or client.`,
+          text: `[${agentLabel}] ${prefix}${req.title}${note ? `\n${note}` : ''}${hasSecret || !preview ? '' : `\n${preview}`}\nAnswer in terminal or client.`,
         },
         meta: { title: req.title, readOnly: true, ...(hasSecret ? { secret: true } : {}) },
       };
@@ -1409,7 +1923,7 @@ export class FeedDeliverer {
           label: o.label,
           decision: { kind: 'answer', answers: { [q.id]: o.label } },
         }));
-        const shortNum = this.nextShortNum(dest, canonical);
+        const shortNum = this.nextShortNum(dest, canonical, reqRef);
         const tag = shortNum > 1 ? `#${shortNum} ` : '';
         const optLines = choices.map((c, idx) => {
           const desc = q.options![idx]?.description;
@@ -1417,14 +1931,14 @@ export class FeedDeliverer {
         });
         return {
           msg: {
-            text: `[${agentLabel}] ${tag}${prefix}${q.text}\n${optLines.join('\n')}\nReply with a number (or quote this message with the number):`,
+            text: `[${agentLabel}] ${tag}${prefix}${q.text}${note ? `\n${note}` : ''}\n${optLines.join('\n')}\nReply with a number (or quote this message with the number):`,
           },
           meta: { title: req.title, choices, singleChoiceQuestionId: q.id, shortNum },
         };
       }
       return {
         msg: {
-          text: `[${agentLabel}] ${prefix}${req.title}\nAnswer in terminal or client.`,
+          text: `[${agentLabel}] ${prefix}${req.title}${note ? `\n${note}` : ''}\nAnswer in terminal or client.`,
         },
         meta: { title: req.title, readOnly: true, ...(hasSecret ? { secret: true } : {}) },
       };
@@ -1440,12 +1954,12 @@ export class FeedDeliverer {
     if (choices.length === 0) {
       return {
         msg: {
-          text: `[${agentLabel}] ${prefix}${req.title}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
+          text: `[${agentLabel}] ${prefix}${req.title}${note ? `\n${note}` : ''}${preview ? `\n${preview}` : ''}\nAnswer in terminal or client.`,
         },
         meta: { title: req.title, readOnly: true },
       };
     }
-    const shortNum = this.nextShortNum(dest, canonical);
+    const shortNum = this.nextShortNum(dest, canonical, reqRef);
     const tag = shortNum > 1 ? `#${shortNum} ` : '';
     const choiceLines = choices.map((c) => `${c.index}. ${c.label}`);
     return {
@@ -1456,7 +1970,11 @@ export class FeedDeliverer {
     };
   }
 
-  private nextShortNum(dest: ReplyRoute, canonical: string | undefined): number {
+  private nextShortNum(
+    dest: ReplyRoute,
+    canonical: string | undefined,
+    reuseFor?: { sessionKey: string; requestId: string; turnId?: string },
+  ): number {
     const conv = canonical ?? dest.conversationId;
     const rows = this.q.openOrSendingInConv.all(
       dest.channel,
@@ -1470,6 +1988,15 @@ export class FeedDeliverer {
     let maxNum = 0;
     for (const r of rows) {
       const m = parseMeta(r.meta_json);
+      if (
+        reuseFor &&
+        r.session_key === reuseFor.sessionKey &&
+        r.request_id === reuseFor.requestId &&
+        m.turnId === reuseFor.turnId &&
+        m.shortNum !== undefined
+      ) {
+        return m.shortNum;
+      }
       if (!m.readOnly && (m.choices?.length ?? 0) > 0 && r.request_id && this.d.hasPendingRequest(r.session_key, r.request_id)) {
         maxNum = Math.max(maxNum, m.shortNum ?? 1);
       }
@@ -1482,6 +2009,13 @@ export class FeedDeliverer {
     if (b.event === 'notice') {
       if (b.code === 'tell') return 'letter';
       if (b.code === 'turn.failed' || b.code === 'delivery_uncertain' || b.code === 'turn_cut') return 'failed';
+      if (
+        b.code === 'request.expired_parked' ||
+        b.code === 'request.default_assumed' ||
+        b.code === 'request.answered_by_agent'
+      ) {
+        return b.requestKind === 'question' || b.requestKind === 'elicitation' ? 'question' : 'approval';
+      }
       if (b.code === 'turn.completed') {
         if (this.d.turnNoticeAfterMs() <= 0) return undefined;
         return 'finished';
@@ -1538,7 +2072,13 @@ export class FeedDeliverer {
         const who = sessionKey ? `[${this.d.agentOf(sessionKey) ?? sessionKey}] ` : '';
         return truncateUtf16(`${who}${clean}`, 2000);
       }
-      if (b.code === 'turn.failed' || b.code === 'turn.completed') {
+      if (
+        b.code === 'turn.failed' ||
+        b.code === 'turn.completed' ||
+        b.code === 'request.expired_parked' ||
+        b.code === 'request.default_assumed' ||
+        b.code === 'request.answered_by_agent'
+      ) {
         return truncateUtf16(clean, 2000);
       }
       return truncateUtf16(`[${b.code}] ${clean}`, 2000);
@@ -1546,9 +2086,17 @@ export class FeedDeliverer {
     return truncateUtf16(redactLine(waitNoticeLine({ event: notice.event, block: b as WaitNoticeBlock })), 2000);
   }
 
-  private hasMatchingRunningRule(sessionKey: string, category: FeedDeliveryCategory): boolean {
+  private hasMatchingRunningRule(
+    sessionKey: string,
+    category: FeedDeliveryCategory,
+    req?: BodyOf<'request.opened'>,
+    ctx?: TurnContext,
+  ): boolean {
     for (const rule of this.d.rules) {
       if (!this.ruleMatches(rule, sessionKey, category)) continue;
+      if (rule.push === 'on_reminder' && this.d.hasReminders && !this.d.hasReminders(sessionKey, req, ctx)) {
+        continue;
+      }
       if (this.resolveDestination(rule)) return true;
     }
     return false;
@@ -1604,7 +2152,25 @@ export class FeedDeliverer {
 
   private getById(id: string): FeedDelivery | undefined {
     const row = this.getRowById(id);
-    return row ? rowToDelivery(row) : undefined;
+    return row ? rowToDelivery(row, this.d.requestWait) : undefined;
+  }
+
+  private runInTx<T>(fn: () => T): T {
+    const sp = `fd_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.d.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const out = fn();
+      this.d.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return out;
+    } catch (err) {
+      try {
+        this.d.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.d.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   private outcomeKey(sessionKey: string, requestId: string, turnId?: string): string {

@@ -146,6 +146,14 @@ export const Binding = Type.Object({
    * a `tag` key is not the daemon's and is ignored whatever it holds, as it was before the feature.
    */
   tag: Type.Optional(Type.Unknown()),
+  /** Optional per-binding request waiting policy override (`RQ-7`). */
+  requests: Type.Optional(
+    Type.Object({
+      remindAfterMs: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }))),
+      expireAfterMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: 7 * 86_400_000 })),
+      questionDefaultAfterMs: Type.Optional(Type.Integer({ minimum: 1_000 })),
+    }),
+  ),
   note: Type.Optional(Type.String()),
 });
 export type Binding = Static<typeof Binding>;

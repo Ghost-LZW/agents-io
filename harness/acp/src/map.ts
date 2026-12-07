@@ -165,12 +165,66 @@ export const permissionKind = (toolKind: string | undefined): 'file_change' | 't
 
 /** What a tool call of this kind may do (`request.opened.risk`). */
 export function riskOf(toolKind: string | undefined): BodyOf<'request.opened'>['risk'] {
-  if (toolKind === 'edit' || toolKind === 'delete' || toolKind === 'move' || toolKind === 'execute') return { writes: true };
+  if (toolKind === 'execute') return { writes: true, elevated: true };
+  if (toolKind === 'edit' || toolKind === 'delete' || toolKind === 'move') return { writes: true };
   if (toolKind === 'fetch') return { network: true };
   return {};
 }
 
 // ---- elicitation --------------------------------------------------------------
+
+/**
+ * Extract a validated non-secret `RequestQuestion.defaultAnswer` from a JSON Schema property
+ * in ACP `elicitation/create` (`kind: 'question'`), mapping enum / `oneOf` / `anyOf` defaults
+ * through the same `title ?? const` label resolution used by `choices()`.
+ */
+export function elicitationDefaultAnswer(
+  prop: Record<string, unknown>,
+  options?: ReadonlyArray<{ label: string }>,
+): string | string[] | undefined {
+  if (prop.format === 'password' || prop.writeOnly === true || prop.secret === true) return undefined;
+  const raw = prop.default;
+  if (raw === undefined || raw === null) return undefined;
+
+  const optLabels = options && options.length > 0 ? new Set(options.map((o) => o.label)) : undefined;
+  const mapScalar = (val: unknown, src: Record<string, unknown>): string | undefined => {
+    const str =
+      typeof val === 'string'
+        ? val
+        : typeof val === 'number' && Number.isFinite(val)
+          ? String(val)
+          : typeof val === 'boolean'
+            ? String(val)
+            : undefined;
+    if (str === undefined || str.trim().length === 0) return undefined;
+    const list = Array.isArray(src.oneOf) ? src.oneOf : Array.isArray(src.anyOf) ? src.anyOf : undefined;
+    if (list) {
+      const hit = (list as { const?: unknown; title?: unknown }[]).find((o) => o.const === val || o.const === str || o.title === str);
+      if (!hit || typeof hit.const !== 'string') return undefined;
+      const label = typeof hit.title === 'string' ? hit.title : hit.const;
+      return !optLabels || optLabels.has(label) ? label : undefined;
+    }
+    if (Array.isArray(src.enum)) {
+      if (!src.enum.includes(val) && !src.enum.includes(str)) return undefined;
+      return !optLabels || optLabels.has(str) ? str : undefined;
+    }
+    return !optLabels || optLabels.has(str) ? str : undefined;
+  };
+
+  if (prop.type === 'array') {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const items = typeof prop.items === 'object' && prop.items !== null ? (prop.items as Record<string, unknown>) : {};
+    const mapped: string[] = [];
+    for (const v of raw) {
+      const m = mapScalar(v, items);
+      if (m === undefined) return undefined;
+      mapped.push(m);
+    }
+    return mapped;
+  }
+
+  return mapScalar(raw, prop);
+}
 
 /**
  * An `answer` decision as the content of an accepted form elicitation: each property's answer in

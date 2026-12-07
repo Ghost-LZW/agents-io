@@ -1,6 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { ReplyRoute } from './common.js';
-import { RequestQuestion } from './requests.js';
+import { RequestKind, RequestQuestion } from './requests.js';
 
 /*
  * Waits (docs/design/waited-on): who must hear about a session (the child) when it needs someone,
@@ -108,6 +108,7 @@ export const FeedNoticeBlock = Type.Object({
   code: Type.String({ minLength: 1, maxLength: 64 }),
   text: Type.String({ maxLength: 2000 }),
   target: Type.Optional(Type.String({ maxLength: 512 })),
+  requestKind: Type.Optional(RequestKind),
 });
 export type FeedNoticeBlock = Static<typeof FeedNoticeBlock>;
 

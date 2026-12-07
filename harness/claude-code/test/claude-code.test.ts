@@ -669,6 +669,64 @@ describe('approvals', () => {
     await s.respond('r7', { kind: 'native', payload: { behavior: 'allow', updatedInput: { command: 'ls -1' } } });
     expect(await p).toEqual({ behavior: 'allow', updatedInput: { command: 'ls -1' } });
   });
+
+  it('SHELL_TOOLS sets elevated: true (high risk); AskUserQuestion extracts valid single/multiSelect defaults and drops invalid/secret ones; interrupt cancels canUseTool with interrupt: true #RQ-6 #RQ-7', async () => {
+    const { classifyRequestRisk } = await import('@agents-io/protocol');
+
+    // (a) SHELL_TOOLS always sets risk.elevated: true regardless of command (e.g. rm -rf ~, python3 -c ...).
+    {
+      const { s, q, it } = await inTurn();
+      const { p, ctl } = ask(q, 'Bash', { command: 'rm -rf ~' }, { requestId: 'r-shell' });
+      const opened = (await collectUntil(it, (e) => e.body.t === 'request.opened')).at(-1)!.body as Extract<
+        import('@agents-io/protocol').HarnessEvent['body'],
+        { t: 'request.opened' }
+      >;
+      expect(opened.risk).toEqual({ writes: true, elevated: true });
+      expect(classifyRequestRisk(opened)).toBe('high');
+
+      // (c) Calling s.interrupt() while canUseTool is pending cancels with interrupt: true and non-refusal parking message.
+      await s.interrupt('t1');
+      ctl.abort();
+      expect(await p).toEqual({
+        behavior: 'deny',
+        message: 'Turn parked while waiting for response (not refused).',
+        interrupt: true,
+      });
+    }
+
+    // (b) AskUserQuestion default extraction: valid single & multiSelect preserved; invalid option, empty multiSelect, and secret dropped.
+    {
+      const { s, q, it } = await inTurn();
+      const { p } = ask(
+        q,
+        'AskUserQuestion',
+        {
+          questions: [
+            { question: 'Env?', header: 'Env', options: [{ label: 'staging' }, { label: 'prod' }], default: 'staging' },
+            { question: 'Steps?', multiSelect: true, options: [{ label: 'lint' }, { label: 'test' }], default: ['lint', 'test'] },
+            { question: 'Bad opt?', options: [{ label: 'a' }], default: 'z' },
+            { question: 'Empty ms?', multiSelect: true, options: [{ label: 'a' }], default: [] },
+            { question: 'Secret?', secret: true, default: 'top-secret' },
+          ],
+        },
+        { requestId: 'r-ask-def' },
+      );
+      const opened = (await collectUntil(it, (e) => e.body.t === 'request.opened')).at(-1)!.body as Extract<
+        import('@agents-io/protocol').HarnessEvent['body'],
+        { t: 'request.opened' }
+      >;
+      expect(opened.kind).toBe('question');
+      expect(opened.questions?.map((x) => ({ id: x.id, defaultAnswer: x.defaultAnswer, secret: x.secret }))).toEqual([
+        { id: '0', defaultAnswer: 'staging', secret: undefined },
+        { id: '1', defaultAnswer: ['lint', 'test'], secret: undefined },
+        { id: '2', defaultAnswer: undefined, secret: undefined },
+        { id: '3', defaultAnswer: undefined, secret: undefined },
+        { id: '4', defaultAnswer: undefined, secret: true },
+      ]);
+      await s.respond('r-ask-def', { kind: 'deny' });
+      await p;
+    }
+  });
 });
 
 describe('interrupt', () => {
