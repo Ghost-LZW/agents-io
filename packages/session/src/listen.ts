@@ -17,6 +17,7 @@ import {
   type Listener,
   type ObservePane,
   type TimerPauseReason,
+  type WakeStandingKind,
 } from '@agents-io/protocol';
 
 /*
@@ -250,6 +251,8 @@ type RawTimer = {
   pause_reason: TimerPauseReason | null;
   delivered_at: number | null;
   delivery_error: string | null;
+  wake_standing: WakeStandingKind | null;
+  wake_profile: string | null;
   made_by: string;
   client_id: string | null;
 };
@@ -341,6 +344,8 @@ function toTimer(r: RawTimer): ListenTimer {
     ...(r.pause_reason !== null && r.pause_reason !== undefined ? { pauseReason: r.pause_reason } : {}),
     ...(r.delivered_at !== null && r.delivered_at !== undefined ? { deliveredAt: Number(r.delivered_at) } : {}),
     ...(r.delivery_error !== null && r.delivery_error !== undefined ? { deliveryError: r.delivery_error } : {}),
+    ...(r.wake_standing !== null && r.wake_standing !== undefined ? { wakeStanding: r.wake_standing } : {}),
+    ...(r.wake_profile !== null && r.wake_profile !== undefined ? { wakeProfile: r.wake_profile } : {}),
     madeBy: r.made_by,
     ...(r.client_id !== null ? { clientId: r.client_id } : {}),
   };
@@ -452,6 +457,8 @@ export class ListenManager {
         pause_reason TEXT,
         delivered_at INTEGER,
         delivery_error TEXT,
+        wake_standing TEXT,
+        wake_profile TEXT,
         made_by TEXT NOT NULL,
         client_id TEXT
       );
@@ -483,6 +490,8 @@ export class ListenManager {
     if (!timerCols.includes('pause_reason')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN pause_reason TEXT');
     if (!timerCols.includes('delivered_at')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN delivered_at INTEGER');
     if (!timerCols.includes('delivery_error')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN delivery_error TEXT');
+    if (!timerCols.includes('wake_standing')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN wake_standing TEXT');
+    if (!timerCols.includes('wake_profile')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN wake_profile TEXT');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listen_timers_dedup ON listen_timers (target, made_by, client_id) WHERE client_id IS NOT NULL');
 
     const p = (sql: string) => this.db.prepare(sql);
@@ -511,6 +520,7 @@ export class ListenManager {
       iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' ORDER BY seq ASC LIMIT 1"),
       iDrop: p("UPDATE listen_items SET state = 'dropped' WHERE id = ?"),
       iDropPending: p("UPDATE listen_items SET state = 'dropped' WHERE id = ? AND state = 'pending'"),
+      iDropByTimer: p("UPDATE listen_items SET state = 'dropped', delivered_at = NULL WHERE timer_id = ?"),
       iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
       iPending: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq ASC LIMIT ?"),
       iPendingTimers: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
@@ -525,7 +535,7 @@ export class ListenManager {
       ),
       // Timers
       tPut: p(
-        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, paused_at, pause_reason, delivered_at, delivery_error, made_by, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, paused_at, pause_reason, delivered_at, delivery_error, wake_standing, wake_profile, made_by, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ),
       tByDedup: p('SELECT * FROM listen_timers WHERE target = ? AND made_by = ? AND client_id = ?'),
       tGet: p('SELECT * FROM listen_timers WHERE id = ?'),
@@ -541,8 +551,9 @@ export class ListenManager {
       tPauseForLimit: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ?, fired_at = NULL, delivery_error = NULL WHERE id = ? AND state IN ('armed', 'fired')"),
       tPauseSelfByTarget: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE target = ? AND made_by = ? AND state = 'armed'"),
       tResume: p("UPDATE listen_timers SET state = 'armed', paused_at = NULL, pause_reason = NULL, delivery_error = NULL WHERE id = ? AND state = 'paused'"),
-      tMarkDelivered: p('UPDATE listen_timers SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ?'),
+      tMarkDelivered: p('UPDATE listen_timers SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND delivery_error IS NULL'),
       tSetDeliveryError: p('UPDATE listen_timers SET delivery_error = ? WHERE id = ?'),
+      tRecordStartFailure: p('UPDATE listen_timers SET delivery_error = ?, delivered_at = NULL WHERE id = ? AND delivery_error IS NULL'),
       // Self-wake streaks
       sGet: p('SELECT * FROM listen_wake_streaks WHERE target = ?'),
       sUpsert: p(
@@ -1066,6 +1077,23 @@ export class ListenManager {
   }
 
   /**
+   * Record a post-admission wake start failure (e.g. `start_failed` / `input.rejected`) on the
+   * timer row idempotently: records `delivery_error`, clears `delivered_at`, and marks the
+   * corresponding `listen_items` row `'dropped'`. Returns `true` iff this call recorded the failure.
+   */
+  recordTimerStartFailure(timerId: string, reason: string): boolean {
+    let recorded = false;
+    this.tx(() => {
+      const res = this.q.tRecordStartFailure!.run(reason, timerId);
+      if (Number(res.changes) > 0) {
+        this.q.iDropByTimer!.run(timerId);
+        recorded = true;
+      }
+    });
+    return recorded;
+  }
+
+  /**
    * Claim up to `maxBatch` pending items for `target` atomically in one transaction.
    * Marks them `delivered`.
    */
@@ -1417,6 +1445,10 @@ export class ListenManager {
     note: string;
     madeBy: string;
     clientId?: string;
+    /** Kernel-computed wake standing captured at arm time (`owner`, `self`, or `other`). */
+    wakeStanding?: WakeStandingKind;
+    /** Session open profile captured at arm time (for `self` / `other` standing). */
+    wakeProfile?: string;
     /** Owner and host callers bypass `minTimerDelayMs` (allowing short or immediate 0 ms timers). */
     bypassMinDelay?: boolean;
   }):
@@ -1472,6 +1504,8 @@ export class ListenManager {
       note,
       state: 'armed',
       createdAt: now,
+      ...(o.wakeStanding !== undefined ? { wakeStanding: o.wakeStanding } : {}),
+      ...(o.wakeProfile !== undefined ? { wakeProfile: o.wakeProfile } : {}),
       madeBy: o.madeBy,
       ...(o.clientId !== undefined ? { clientId: o.clientId } : {}),
     };
@@ -1488,6 +1522,8 @@ export class ListenManager {
       null,
       null,
       null,
+      timer.wakeStanding ?? null,
+      timer.wakeProfile ?? null,
       timer.madeBy,
       timer.clientId ?? null,
     );

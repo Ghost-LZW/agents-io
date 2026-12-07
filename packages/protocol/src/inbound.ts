@@ -283,6 +283,31 @@ export const InputCause = Type.Object({
 });
 export type InputCause = Static<typeof InputCause>;
 
+export const WakeStandingKind = Type.Union([
+  Type.Literal('owner'),
+  Type.Literal('self'),
+  Type.Literal('other'),
+]);
+export type WakeStandingKind = Static<typeof WakeStandingKind>;
+
+/**
+ * Kernel-stamped standing carried by a timer or turn-schedule wake input (`WN-3`, `ID-6`, `SC-3`).
+ * - `owner`: set by the owner, a host connection, or deployment config; wakes with owner standing.
+ * - `self`: set by the target session itself; wakes under `profile` (the profile the session was
+ *   open with when armed, never stronger).
+ * - `other`: set by any other caller; wakes under that party's weaker standing (`restricted` under
+ *   defaultPolicy), never escalating to a stronger open session profile.
+ * Never accepted from `ClientInput` or `InboundEnvelope`, never placed in `channelContext`, and
+ * never rendered in `preface.ts`.
+ */
+export const WakeStanding = Type.Object({
+  kind: WakeStandingKind,
+  profile: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  timerId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  scheduleId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+});
+export type WakeStanding = Static<typeof WakeStanding>;
+
 export const InputRecord = Type.Object({
   inputId: Type.String(),
   origin: Origin,
@@ -313,6 +338,11 @@ export const InputRecord = Type.Object({
    * Never accepted from `ClientInput`, never placed in `channelContext`, and never rendered in `preface.ts`.
    */
   delegationChain: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  /**
+   * Kernel-stamped wake standing for timer and turn-schedule wakes (`WN-3`, `ID-6`, `SC-3`).
+   * Never accepted from `ClientInput` or `InboundEnvelope`, and never rendered in `preface.ts`.
+   */
+  wakeStanding: Type.Optional(WakeStanding),
   /** Small scalar facts a harness may surface to the model (chat name, sender name…). */
   channelContext: Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()])),
 });

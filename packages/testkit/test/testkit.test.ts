@@ -138,4 +138,13 @@ describe('runHarnessConformance', () => {
     const s = await runHarnessConformance({ adapter: stuck, open, timeoutMs: 200 });
     expect(s.failed.map((f) => f.check)).toEqual(['turn.completes', 'stream.conforms']);
   });
+
+  it('FakeHarness with fixedProfile fixes its profile at open and refuses turns under another #HC-1 #ID-6', async () => {
+    const h = new FakeHarness(undefined, 'fixed-fake', { fixedProfile: true });
+    expect((await h.probe()).caps.switchProfileMidSession).toBe(false);
+    const s = await h.open({ sessionKey: 's1', generation: 1, cwd: '/tmp', run: { harness: 'fixed-fake', model: 'm', profile: 'bypass' } });
+    await expect(s.startTurn('t1', [input('i1', 'bad')], { harness: 'fixed-fake', model: 'm', profile: 'restricted' })).rejects.toThrow(/fixes them at launch/);
+    await s.startTurn('t2', [input('i2', 'good')], { harness: 'fixed-fake', model: 'm', profile: 'bypass' });
+    await s.close('done');
+  });
 });

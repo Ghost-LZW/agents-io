@@ -14,6 +14,7 @@ import {
   type ControlArgs,
   type Evidence,
   type InputRecord,
+  type WakeStanding,
   type Watch,
   type WatchAgentEventSource,
   type WatchSource,
@@ -106,6 +107,19 @@ export function conversationRouteKey(env: InboundEnvelope): string {
 const isOwner = (o: Origin | undefined) => !!o?.principal?.labels.includes(OWNER);
 
 /**
+ * Read kernel-stamped wake standing ONLY on trusted `system` timer/schedule inputs (`ID-3`, `ID-6`, `WN-3`).
+ * Any `wakeStanding` field on a non-system or non-timer/schedule input is ignored.
+ */
+export function trustedWakeStanding(i: InputRecord | undefined): WakeStanding | undefined {
+  if (!i?.wakeStanding) return undefined;
+  if (i.origin.kind !== 'system') return undefined;
+  if (i.origin.adapter !== 'timer' && i.origin.adapter !== 'schedule') return undefined;
+  return i.wakeStanding;
+}
+
+const hasOwnerStanding = (i: InputRecord) => isOwner(i.origin) || trustedWakeStanding(i)?.kind === 'owner';
+
+/**
  * Defaults for "one owner using it for themselves" (POSITIONING §4). Every hook
  * is meant to be overridden by spreading: `{ ...defaultPolicy(o), resolve }`.
  */
@@ -124,12 +138,22 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
 
     async plan(turn: TurnDraft): Promise<RunSpec> {
       const base = o.run ?? turn.previous ?? { harness: 'default', model: 'default' };
-      const allOwner = turn.inputs.length > 0 && turn.inputs.every((i) => isOwner(i.origin));
+      const allOwner = turn.inputs.length > 0 && turn.inputs.every(hasOwnerStanding);
+      let profile: string;
+      if (allOwner) {
+        profile = 'bypass';
+      } else if (turn.inputs.length > 0 && turn.inputs.every((i) => trustedWakeStanding(i)?.kind === 'self')) {
+        // Fail closed to `'restricted'` when `profile` is absent so a self-wake can never inherit a later owner turn's profile.
+        const profiles = new Set(turn.inputs.map((i) => trustedWakeStanding(i)?.profile ?? 'restricted'));
+        profile = profiles.size === 1 ? [...profiles][0]! : 'restricted';
+      } else {
+        profile = 'restricted';
+      }
       return {
         harness: base.harness,
         model: base.model,
         ...(base.effort !== undefined ? { effort: base.effort } : {}),
-        profile: allOwner ? 'bypass' : 'restricted',
+        profile,
       };
     },
 
@@ -163,7 +187,7 @@ export function defaultPolicy(o: DefaultPolicyOptions): FullPolicy {
       // containing risk (decisions 4, 5). The test is on the inputs, not on `run.profile`: a turn whose
       // profile its inputs do not justify (e.g. a live delegation folded into an owner's bypass turn) is
       // not the owner speaking, and stays limited to its own reply routes and the preregistered ones.
-      if (from.inputs.length > 0 && from.inputs.every((i) => isOwner(i.origin))) return 'allow';
+      if (from.inputs.length > 0 && from.inputs.every(hasOwnerStanding)) return 'allow';
       const own = [from.replyRoute, ...from.inputs.map((i) => i.replyRoute)];
       return own.some((r) => r && routeKey(r) === k) ? 'allow' : 'deny';
     },

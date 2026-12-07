@@ -77,6 +77,7 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'no_waiter' ||
     code === 'bad_request' ||
     code === 'self_wake_limit' ||
+    code === 'profile_mismatch' ||
     code === 'expired' ||
     code === 'ambiguous' ||
     code === 'consent_required' ||

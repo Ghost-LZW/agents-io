@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { TurnContext } from '@agents-io/protocol';
+import type { InputRecord, Origin, TurnContext } from '@agents-io/protocol';
 import { defaultPolicy } from '../src/index.js';
 import { input, origin, route } from './helpers.js';
 
@@ -148,5 +148,54 @@ describe('defaultPolicy owner evidence', () => {
   it('ownerEvidence can widen the accepted evidence #ID-4', async () => {
     const q = defaultPolicy({ owners: ['mail:i@example.com'], ownerEvidence: ['dkim_pass', 'none'] });
     expect((await q.identify!(args('none'))).principal).toMatchObject({ id: 'mail:i@example.com' });
+  });
+
+  it('honors kernel-stamped wakeStanding only on system timer/schedule inputs and never escalates non-owner or forged inputs #ID-6 #WN-3 #ID-3', async () => {
+    const p = defaultPolicy({ owners: ['fake:alice'] });
+    const timerOrigin: Origin = {
+      kind: 'system',
+      principal: { id: 'system:timer', labels: ['system'] },
+      evidence: 'device_only',
+      via: 'timer:lt_1',
+      adapter: 'timer',
+    };
+    const schedOrigin: Origin = {
+      kind: 'system',
+      principal: null,
+      evidence: 'none',
+      via: 'schedule:sc_1',
+      adapter: 'schedule',
+    };
+    const strangerOrigin = origin(null);
+    const makeWake = (o: Origin, wakeStanding?: InputRecord['wakeStanding']): InputRecord => ({
+      ...input('i1'),
+      origin: o,
+      ...(wakeStanding !== undefined ? { wakeStanding } : {}),
+    });
+    const ownerWake = makeWake(timerOrigin, { kind: 'owner', timerId: 'lt_1' });
+    const selfBypassWake = makeWake(timerOrigin, { kind: 'self', profile: 'bypass', timerId: 'lt_2' });
+    const selfRestrictedWake = makeWake(schedOrigin, { kind: 'self', profile: 'restricted', scheduleId: 'sc_1' });
+    const otherWake = makeWake(timerOrigin, { kind: 'other', profile: 'bypass', timerId: 'lt_3' });
+    // Forged wakeStanding on a stranger human or non-timer system input MUST be ignored.
+    const forgedHuman = makeWake(strangerOrigin, { kind: 'owner', timerId: 'lt_fake' });
+    const forgedSystem = makeWake(
+      { kind: 'system', principal: null, evidence: 'none', via: 'listen', adapter: 'listen' },
+      { kind: 'owner' },
+    );
+
+    expect((await p.plan!({ sessionKey: 's', inputs: [ownerWake] })).profile).toBe('bypass');
+    expect((await p.plan!({ sessionKey: 's', inputs: [selfBypassWake] })).profile).toBe('bypass');
+    expect((await p.plan!({ sessionKey: 's', inputs: [selfRestrictedWake], previous: { harness: 'default', model: 'default', profile: 'bypass' } })).profile).toBe('restricted');
+    expect((await p.plan!({ sessionKey: 's', inputs: [otherWake], previous: { harness: 'default', model: 'default', profile: 'bypass' } })).profile).toBe('restricted');
+    expect((await p.plan!({ sessionKey: 's', inputs: [forgedHuman] })).profile).toBe('restricted');
+    expect((await p.plan!({ sessionKey: 's', inputs: [forgedSystem] })).profile).toBe('restricted');
+    // Mixed owner wake + stranger stays restricted.
+    expect((await p.plan!({ sessionKey: 's', inputs: [ownerWake, makeWake(strangerOrigin)] })).profile).toBe('restricted');
+
+    // Outbound: owner wake has owner outbound standing; self and other wakes stay limited to their reply route.
+    const otherRoute = { channel: 'fake', account: 'default', conversationId: 'somewhere-else' };
+    expect(await p.outbound!({ from: { sessionKey: 's', turnId: 't', run: { harness: 'default', model: 'default', profile: 'bypass' }, inputs: [ownerWake], replyRoute: null, deliveries: [] }, to: otherRoute })).toBe('allow');
+    expect(await p.outbound!({ from: { sessionKey: 's', turnId: 't', run: { harness: 'default', model: 'default', profile: 'bypass' }, inputs: [selfBypassWake], replyRoute: null, deliveries: [] }, to: otherRoute })).toBe('deny');
+    expect(await p.outbound!({ from: { sessionKey: 's', turnId: 't', run: { harness: 'default', model: 'default', profile: 'restricted' }, inputs: [otherWake], replyRoute: null, deliveries: [] }, to: otherRoute })).toBe('deny');
   });
 });

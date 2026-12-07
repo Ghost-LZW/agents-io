@@ -88,6 +88,27 @@
           "deliveryError": {
             "type": "string"
           },
+          "wakeStanding": {
+            "anyOf": [
+              {
+                "const": "owner",
+                "type": "string"
+              },
+              {
+                "const": "self",
+                "type": "string"
+              },
+              {
+                "const": "other",
+                "type": "string"
+              }
+            ]
+          },
+          "wakeProfile": {
+            "minLength": 1,
+            "maxLength": 256,
+            "type": "string"
+          },
           "madeBy": {
             "type": "string"
           },
@@ -293,6 +314,45 @@
                 "type": "string"
               }
             ]
+          },
+          "wakeStanding": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "anyOf": [
+                  {
+                    "const": "owner",
+                    "type": "string"
+                  },
+                  {
+                    "const": "self",
+                    "type": "string"
+                  },
+                  {
+                    "const": "other",
+                    "type": "string"
+                  }
+                ]
+              },
+              "profile": {
+                "minLength": 1,
+                "maxLength": 256,
+                "type": "string"
+              },
+              "timerId": {
+                "minLength": 1,
+                "maxLength": 128,
+                "type": "string"
+              },
+              "scheduleId": {
+                "minLength": 1,
+                "maxLength": 128,
+                "type": "string"
+              }
+            }
           }
         }
       }
