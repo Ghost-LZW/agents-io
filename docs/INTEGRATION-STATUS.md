@@ -1,6 +1,6 @@
-# Integration Status (`feat/always-on-io`)
+# Integration Status (Persona runtime and native dispatch, 2026-12-03)
 
-This document records the convergence state of the Persona integration and native cross-session dispatch work on branch `feat/always-on-io` as of 2026-12-03. Persona-side feature expansion is paused here (Inbox AI twin work is shelved); future UI work will be built in a dedicated frontend repository on top of `agents-io` core.
+This document records the convergence state of the Persona integration and native cross-session dispatch work as of 2026-12-03. It was written on the branch `feat/always-on-io`; all of that branch is on `main` since, and nothing below was read again after that date. Persona-side feature expansion is paused here (Inbox AI twin work is shelved); future UI work will be built in a dedicated frontend repository on top of `agents-io` core.
 
 ## 1. Component Status
 

@@ -2,7 +2,12 @@
 
 > Status: design (2026-12-05), reviewed adversarially once; every must-change is applied and the
 > should-changes are applied or answered (§15); parts C and D (§13, §14) were added on the owner's
-> later rulings of the same day and reviewed in their own pass (§15.1). Nothing here is built. Written against `c95a7b0`
+> later rulings of the same day and reviewed in their own pass (§15.1). **Built: parts C and D** (listening,
+> timers, tell and ask, notices without a waiter, consent of a pane), merged 2026-12-07 in #108 as features
+> `reach.tell`, `reach.listen` and `reach.listen.line`; what was built is in `docs/HOSTS.md` §4.35 and
+> INVARIANTS RF-16, RF-17 and WN-9, which win where they differ from §13 and §14 here. **Not built: parts A and
+> B** (the skill and `aio skill`, the caller's identity, kept briefs: §2 to §6, increments from AR-1, RF-11 to
+> RF-15). Written against `c95a7b0`
 > (the references note merged) and the references note as amended to the pointer model on its own
 > branch, not yet merged (its §0.1: a reference is a pointer; the agent reads on demand;
 > `AIO_SESSION_TOKEN` for sessions agents-io launched; `uq` through the executor). Every file or
