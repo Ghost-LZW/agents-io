@@ -182,12 +182,14 @@ export type ObserveDeclaration = Static<typeof ObserveDeclaration>;
 
 /**
  * Where `ContextUsage.limit` came from (feature `session.context.limit`, INVARIANTS SI-8):
- * - `"harness"`: explicitly reported by the harness / SDK / transcript (e.g. Claude SDK `modelUsage.contextWindow`, Codex `model_context_window`, agy `context_window`).
+ * - `"harness"`: explicitly reported by this session's harness / SDK / transcript (e.g. Claude SDK `modelUsage.contextWindow`, Codex `model_context_window`, agy `context_window`).
+ * - `"learned"`: durably learned from an earlier `"harness"` report for the same `(machine, harness kind, exact modelId)` on that machine (never across machines, harness kinds, or model variants, and skipped if `used > limit`).
  * - `"model"`: declared on the model itself (an explicit `[1m]` / `[200k]` window suffix on the model id, or `contextWindow` from the machine's model resolver catalog/resolve contract).
  * - `"config"`: explicitly declared by the operator in agents-io config (`contextWindows` or `harnesses.<name>.contextWindow`).
  */
 export const ContextLimitSource = Type.Union([
   Type.Literal('harness'),
+  Type.Literal('learned'),
   Type.Literal('model'),
   Type.Literal('config'),
 ]);
@@ -214,7 +216,7 @@ export function parseModelContextWindow(model: string | undefined): number | und
  * Latest single-message context window occupancy (feature `session.context`, `session.context.limit`):
  * - `used`: tokens occupying the context window in the latest model call (never a turn or session cumulative sum).
  * - `limit`: context window size in tokens when known from an entitled source; omitted when unknown (never guessed).
- * - `limitSource`: where `limit` came from (`"harness"` | `"model"` | `"config"`); present whenever `limit` is set, omitted when `limit` is absent.
+ * - `limitSource`: where `limit` came from (`"harness"` | `"learned"` | `"model"` | `"config"`); present whenever `limit` is set, omitted when `limit` is absent.
  * - `updatedAt`: epoch ms when this occupancy reading was recorded.
  */
 export const ContextUsage = Type.Object(

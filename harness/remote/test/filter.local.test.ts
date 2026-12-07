@@ -82,9 +82,21 @@ describe('proxy filter (host-executor §6.7)', () => {
     expect(filterExecutorEvent(ev(12, { body: { t: 'usage', usage: { input: 3 }, context: { used: 1200, limit: 200000, limitSource: 'guessed' } as never } }), JID, c).event!.body).toEqual({
       t: 'usage',
       usage: { input: 3, reportedBy: `executor:${MACHINE}` },
+      context: { used: 1200 },
+    });
+    // `"learned"` is host-derived only — a remote executor cannot forge it on the wire (drops `limit` too so it cannot be promoted to `'harness'`).
+    expect(filterExecutorEvent(ev(13, { body: { t: 'usage', usage: { input: 3 }, context: { used: 1200, limit: 200000, limitSource: 'learned' } as never } }), JID, c).event!.body).toEqual({
+      t: 'usage',
+      usage: { input: 3, reportedBy: `executor:${MACHINE}` },
+      context: { used: 1200 },
+    });
+    // Legacy executor emitting `limit` with omitted `limitSource` still preserves `limit`.
+    expect(filterExecutorEvent(ev(14, { body: { t: 'usage', usage: { input: 3 }, context: { used: 1200, limit: 200000 } } }), JID, c).event!.body).toEqual({
+      t: 'usage',
+      usage: { input: 3, reportedBy: `executor:${MACHINE}` },
       context: { used: 1200, limit: 200000 },
     });
-    expect(filterExecutorEvent(ev(13, { body: { t: 'usage', usage: { input: 3 }, context: { used: -5 } as never } }), JID, c).event!.body).toEqual({
+    expect(filterExecutorEvent(ev(15, { body: { t: 'usage', usage: { input: 3 }, context: { used: -5 } as never } }), JID, c).event!.body).toEqual({
       t: 'usage',
       usage: { input: 3, reportedBy: `executor:${MACHINE}` },
     });

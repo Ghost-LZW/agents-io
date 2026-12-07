@@ -3533,6 +3533,10 @@
                               "type": "string"
                             },
                             {
+                              "const": "learned",
+                              "type": "string"
+                            },
+                            {
                               "const": "model",
                               "type": "string"
                             },
