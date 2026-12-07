@@ -393,6 +393,8 @@ export class Lane {
   private closed = false;
   private closeReason = 'lane closed';
   private detached = false;
+  private preserveQueue = false;
+  private adoptionBarrier: { gen: number; promise: Promise<void>; resolve: () => void } | undefined;
   private dangling: Dangling | undefined;
   /** U20: the last checked turn, whose answer must settle before the next turn starts. */
   private checkedPending: string | undefined;
@@ -789,14 +791,15 @@ export class Lane {
   }
 
   /**
-   * Close the harness session (its running turn is interrupted and recorded). Inputs
-   * still queued are rejected right away (`lane_closed: <reason>`, with their reply
-   * route so renderers tell the sender), and so is anything queued after this (a
-   * requeue as the turn ends, an input whose admission was in flight): a closed lane
-   * never runs another turn and its queue is in memory only.
+   * Close the harness session (its running turn is interrupted and recorded). When
+   * `opts.preserveQueue` is true (graceful daemon stop for interactive sessions, RS-6), the
+   * in-memory queue is cleared without emitting `input.rejected` so admitted unstarted inputs
+   * survive in the log for the next host. Otherwise (permanent close: `session.close`, archive,
+   * revoked executor, `run:*`), queued inputs are rejected right away (`lane_closed: <reason>`,
+   * with their reply route so renderers tell the sender).
    */
-  async close(reason = 'lane closed'): Promise<void> {
-    this.stopTimers(reason);
+  async close(reason = 'lane closed', opts?: { preserveQueue?: boolean }): Promise<void> {
+    this.stopTimers(reason, opts?.preserveQueue);
     await this.session?.close(reason);
   }
 
@@ -884,19 +887,26 @@ export class Lane {
   /**
    * Open the harness now instead of on the first input, e.g. so a resumed session
    * can adopt a turn that is still running natively. `run` defaults to the last turn's.
+   * Awaits `adoptionBarrier` so initial events queued on open (`session.bound`,
+   * `turn.adopted`) drain through `consume()` before callers proceed to `restoreQueued()`.
+   * When `opts.settleNow` is true (daemon startup recovery), awaits `settleLeftover()`
+   * before returning if `this.dangling` was not adopted.
    */
-  open(run?: RunSpec): Promise<void> {
-    return this.serial(async () => {
+  async open(run?: RunSpec, opts?: { settleNow?: boolean }): Promise<void> {
+    let barrier: Promise<void> | undefined;
+    await this.serial(async () => {
       if (this.closed) return;
       await this.ensureSession(run ?? this.lastRun ?? (await this.policy.plan({ sessionKey: this.sessionKey, inputs: [] })));
-      // RS-5: a turn left open by an earlier host gets this open as its chance to be adopted
-      // (the events the harness queued on open run first); if it is not, it is settled now,
-      // not when some later input arrives.
-      if (this.dangling && !this.adoptionChecked) {
-        this.adoptionChecked = true;
-        setTimeout(() => void this.settleLeftover().catch(() => undefined), 0);
-      }
+      barrier = this.adoptionBarrier?.promise;
     });
+    if (barrier) await barrier;
+    // RS-5: a turn left open by an earlier host gets this open (including its initial events)
+    // as its chance to be adopted; if it is not, settle it now, not when some later input arrives.
+    if (this.dangling && !this.adoptionChecked && !this.closed && !this.detached) {
+      this.adoptionChecked = true;
+      if (opts?.settleNow) await this.settleLeftover();
+      else setTimeout(() => void this.settleLeftover().catch(() => undefined), 0);
+    }
   }
 
   /**
@@ -984,43 +994,36 @@ export class Lane {
    * Settle a turn an earlier host left open and nobody adopted (`turn.completed ambiguous
    * host_restarted`), without opening the harness: for a host that knows its harness cannot
    * adopt (its process died with the previous host). No-op when there is none or one runs.
+   * If restored queued inputs were waiting behind `dangling`, pumps them now.
    */
   settleLeftover(): Promise<void> {
     return this.serial(async () => {
-      if (!this.turn && !this.closed && !this.detached) this.settleDangling();
+      if (!this.turn && !this.closed && !this.detached) {
+        this.settleDangling();
+        if (this.queue.length && !this.turn && !this.closed) await this.pump();
+      }
     });
   }
 
   /**
    * Stop without touching the harness session (no interrupt, no close) and without
-   * recording anything when its stream ends. For adapters with `HarnessAdapter.detach`
-   * (Codex): call the adapter's own detach afterwards, and the running turn stays open
-   * in the log for the next host to adopt (`adopts`) or settle (`settleLeftover`).
+   * recording anything when its stream ends. For adapters with `HarnessAdapter.detach`:
+   * call the adapter's own detach afterwards, and the running turn stays open in the log
+   * for the next host to adopt (`adopts`) or settle (`settleLeftover`). When
+   * `opts.preserveQueue` is true (or omitted on an adapter with `keepsQueue`), queued
+   * inputs remain open in the log for the next host instead of being rejected.
    */
-  detach(reason = 'detached'): void {
+  detach(reason = 'detached', opts?: { preserveQueue?: boolean }): void {
     this.detached = true;
-    // Detached while its start was in flight: the harness may already run it, and its own
-    // `turn.started` will not reach the log any more. Recorded open, so the next host adopts it
-    // or settles it as ambiguous, never rejects its inputs as if they never ran (IN-1).
-    const t = this.turn;
-    if (t?.starting && !t.logged) {
-      this.emit({
-        turnId: t.turnId,
-        body: { t: 'turn.started', turnId: t.turnId, inputIds: t.inputs.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', ...(t.run ? { run: t.run } : {}), ...(t.owner !== null ? { owner: t.owner } : {}), ...this.checkedField(t, t.replyRoute) },
-      });
-    }
-    this.stopTimers(reason);
+    this.stopTimers(reason, opts?.preserveQueue);
   }
 
-  /**
-   * Inputs queued behind the running turn (or the adopted one) are not: the queue is in
-   * memory only, and no later host could run them. They are rejected like on `close`; on
-   * `detach` of an adapter that keeps its queue (`HarnessAdapter.keepsQueue`) they stay in the
-   * log for the next host (`restoreQueued`).
-   */
-  private stopTimers(reason: string): void {
+  private stopTimers(reason: string, preserveQueue?: boolean): void {
     this.closed = true;
     this.closeReason = reason;
+    this.preserveQueue = preserveQueue ?? (this.detached && this.keepsQueue());
+    this.adoptionBarrier?.resolve();
+    this.adoptionBarrier = undefined;
     for (const p of this.requests.values()) {
       if (p.timer) clearTimeout(p.timer);
       p.abort?.abort();
@@ -1062,14 +1065,18 @@ export class Lane {
   }
 
   /**
-   * A closed lane's queue: `input.rejected lane_closed: <reason>`, one event per reply
-   * route (in queue order) so a renderer can tell each sender. Never the running turn's
-   * inputs: its end (or the next host adopting it) settles them.
+   * A closed lane's queue: when `preserveQueue` is set, clears memory without emitting
+   * `input.rejected` and notifies idle waiters so shutdown stays bounded; otherwise emits
+   * `input.rejected lane_closed: <reason>`, one event per reply route (in queue order) so a
+   * renderer can tell each sender. Never touches the running turn's inputs.
    */
   private rejectQueue(): void {
     if (!this.queue.length) return;
-    // Detached with an adapter that keeps its queue: the admissions stay open in the log for the next host.
-    if (this.detached && this.keepsQueue()) return;
+    if (this.preserveQueue) {
+      this.queue = [];
+      this.notifyIdle();
+      return;
+    }
     const queued = this.queue;
     this.queue = [];
     const reason = `${LANE_CLOSED}: ${this.closeReason}`;
@@ -1321,7 +1328,7 @@ export class Lane {
     // Queued once its admission is written (with `decided`, it may roll back).
     this.admitting(input, () => this.decide({ body: { t: 'input.admitted', inputId: input.inputId, disposition, ...pid(input), input } }, { ok: true, disposition }, decided));
     this.queue.push({ input, attempts: 0, at: Date.now() });
-    if (idle) await this.pump();
+    if (idle || (!this.turn && this.dangling)) await this.pump();
     else if (this.turn && !this.closed) {
       // Behind a turn whose machine went away: told and expired like a queue the gate holds (§9.3).
       const av = this.adapter.availability;
@@ -1719,7 +1726,16 @@ export class Lane {
     } catch {
       // never fail a session open on an info hook
     }
-    void this.consume(s, gen);
+    this.adoptionBarrier?.resolve();
+    let resolveBarrier!: () => void;
+    const barrierPromise = new Promise<void>((r) => {
+      resolveBarrier = r;
+    });
+    this.adoptionBarrier = { gen, promise: barrierPromise, resolve: resolveBarrier };
+    void this.consume(s, gen, () => {
+      if (this.adoptionBarrier?.gen === gen) this.adoptionBarrier = undefined;
+      resolveBarrier();
+    });
     return s;
   }
 
@@ -1753,7 +1769,10 @@ export class Lane {
     } catch {
       return false; // the turn's own start reports the failure
     }
-    setTimeout(() => void this.serial(() => this.pump()).catch(() => undefined), 0);
+    const barrier = this.adoptionBarrier?.promise;
+    const wake = () => setTimeout(() => void this.serial(() => this.pump()).catch(() => undefined), 0);
+    if (barrier) void barrier.then(wake, wake);
+    else wake();
     return true;
   }
 
@@ -1810,24 +1829,52 @@ export class Lane {
         t.harnessProfile = run.profile;
         this.lastRun = run;
         const s = await this.ensureSession(run);
-        if (this.adapter.dispatch === 'durable' && s.prepareTurn) {
-          this.dispatchDurably(s, t, [...ctx.records, ...inputs], run);
-          this.commitContext(ctx, inputs);
+        if (this.closed) {
+          this.turn = undefined;
+          if (!this.preserveQueue) {
+            this.queue.unshift(...batch);
+            this.rejectQueue();
+          }
+          break;
         }
-        await s.startTurn(t.turnId, [...ctx.records, ...inputs], run);
-        if (!t.logged) this.commitContext(ctx, inputs);
+        const handed = [...ctx.records, ...inputs];
+        if (this.adapter.dispatch === 'durable' && s.prepareTurn) {
+          this.dispatchDurably(s, t, handed, run);
+        } else {
+          this.logTurnStarted(t, handed, run);
+        }
+        this.commitContext(ctx, inputs);
+        await s.startTurn(t.turnId, handed, run);
+        if (this.detached) break;
         t.starting = false;
         if (t.interruptRequested) await s.interrupt(t.turnId);
       } catch (err) {
         if (t.logged) {
-          // The turn is open in the log (durable dispatch): it ends, never only its inputs (§6.2).
+          // Detached while `startTurn` was in flight: leave the open turn intact in the log for the next host to adopt or settle.
+          if (this.detached) {
+            t.starting = false;
+            break;
+          }
+          // The turn is already open in the log before `startTurn`: settle `failed, retryable: true`
+          // only on an explicit synchronous pre-send refusal (`preSend: true`); all other transport
+          // or async errors settle `ambiguous, retryable: false` so dispatched inputs are never rerun.
           if (this.turn === t) {
             t.starting = false;
-            this.endTurn(t, { t: 'turn.completed', turnId: t.turnId, status: 'failed', error: { code: 'start_failed', retryable: true, message: errMsg(err) } }, undefined, this.generation);
+            const preSend = err !== null && typeof err === 'object' && (err as { preSend?: unknown }).preSend === true;
+            this.endTurn(
+              t,
+              preSend
+                ? { t: 'turn.completed', turnId: t.turnId, status: 'failed', error: { code: 'start_failed', retryable: true, message: errMsg(err) } }
+                : { t: 'turn.completed', turnId: t.turnId, status: 'ambiguous', error: { code: 'start_failed', retryable: false, message: errMsg(err) } },
+              undefined,
+              this.generation,
+            );
           }
           continue;
         }
         this.turn = undefined;
+        // Closed/detached with preserveQueue before turn.started committed (e.g. policy.plan or ensureSession rejected during stop): keep batch in snapshot.queued.
+        if (this.closed && this.preserveQueue) break;
         // No turn.started, so no card: the reply route lets renderers tell the sender (one batch, one route).
         this.emit({
           body: { t: 'input.rejected', inputIds: inputs.map((i) => i.inputId), reason: `start_failed: ${errMsg(err)}`, ...(t.replyRoute ? { replyRoute: t.replyRoute } : {}) },
@@ -1836,6 +1883,23 @@ export class Lane {
     }
     if (!this.turn) this.refreshState();
     this.notifyIdle();
+  }
+
+  /**
+   * Commit `turn.started` (including handed context IDs so `rebuildContext` knows what was handed)
+   * before invoking `session.startTurn(...)`, closing the pre-`startTurn` crash window.
+   */
+  private logTurnStarted(t: ActiveTurn, handed: InputRecord[], run: RunSpec): void {
+    const checked = this.checkedField(t, t.replyRoute);
+    this.emit({
+      turnId: t.turnId,
+      body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
+    });
+    this.refreshState();
+    t.logged = true;
+    if (this.o.thinkingHeadline !== null) {
+      this.emit({ turnId: t.turnId, durability: 'ephemeral', body: { t: 'headline', text: this.o.thinkingHeadline ?? 'Thinking…' } });
+    }
   }
 
   /**
@@ -1849,7 +1913,7 @@ export class Lane {
     this.o.hub.batch(() => {
       this.emit({
         turnId: t.turnId,
-        body: { t: 'turn.started', turnId: t.turnId, inputIds: t.inputs.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
+        body: { t: 'turn.started', turnId: t.turnId, inputIds: handed.map((i) => i.inputId), replyRoute: t.replyRoute, initiator: 'host', run, ...(t.owner !== null ? { owner: t.owner } : {}), ...checked },
       });
       s.prepareTurn!(t.turnId, handed, run);
       this.refreshState();
@@ -1944,7 +2008,12 @@ export class Lane {
       if (this.restored || this.closed) return [];
       this.restored = true;
       const snap = this.o.hub.snapshot(this.sessionKey);
-      const held = new Set([...this.queue.map((q) => q.input.inputId), ...(this.turn?.inputs.map((i) => i.inputId) ?? []), ...(snap.turn?.inputIds ?? [])]);
+      const held = new Set([
+        ...this.queue.map((q) => q.input.inputId),
+        ...(this.turn?.inputs.map((i) => i.inputId) ?? []),
+        ...(this.turn?.adopted ?? []),
+        ...(snap.turn?.inputIds ?? []),
+      ]);
       const ids = snap.queued.filter((id) => !held.has(id));
       if (!ids.length) return [];
       const want = new Set(ids);
@@ -1976,7 +2045,9 @@ export class Lane {
       // The previous host told the senders already: no second notice for the same outage.
       this.awayToldBefore = told;
       this.queue.unshift(...restored);
-      if (restored.length) await this.pump();
+      // Skip pumping while `dangling` is still pending adoption: `turn.adopted` keeps restored items
+      // queued behind the live turn, while `settleLeftover()` pumps them if the turn is not adopted.
+      if (restored.length && !this.dangling) await this.pump();
       return restored.map((q) => q.input.inputId);
     });
   }
@@ -1988,9 +2059,46 @@ export class Lane {
 
   // ---- harness events -----------------------------------------------------
 
-  private async consume(s: HarnessSession, gen: number): Promise<void> {
+  private async consume(s: HarnessSession, gen: number, onDrained: () => void): Promise<void> {
+    let drained = false;
+    const markDrained = () => {
+      if (drained) return;
+      drained = true;
+      onDrained();
+    };
     try {
-      for await (const e of s.events) {
+      const iter = s.events[Symbol.asyncIterator]();
+      while (true) {
+        let step: IteratorResult<HarnessEvent>;
+        if (!drained) {
+          const nextP = iter.next();
+          let settled = false;
+          void nextP.then(
+            () => {
+              settled = true;
+            },
+            () => {
+              settled = true;
+            },
+          );
+          const timer = setTimeout(() => {
+            if (!settled) markDrained();
+          }, 0);
+          timer.unref?.();
+          try {
+            step = await nextP;
+          } finally {
+            clearTimeout(timer);
+          }
+          if (step.done) {
+            markDrained();
+            break;
+          }
+        } else {
+          step = await iter.next();
+          if (step.done) break;
+        }
+        const e = step.value;
         if (gen !== this.generation || this.detached) continue; // late event from an older binding
         try {
           this.o.onHarnessEvent?.(e);
@@ -2004,12 +2112,15 @@ export class Lane {
         }
       }
     } catch (err) {
+      markDrained();
       if (this.detached) return;
       await this.serial(async () => {
         this.emit({ level: 'detail', body: { t: 'notice', code: 'runtime_restart', message: `harness stream failed: ${errMsg(err)}` } });
       }).catch(() => undefined);
       // The lane gives up on this session: close it rather than leave it running unowned.
       await s.close('harness stream failed').catch(() => undefined);
+    } finally {
+      markDrained();
     }
     if (this.detached) return; // the turn keeps running natively; the next host adopts it
     const closed = await this.serial(() => this.onHarnessClosed(s, gen));
@@ -2063,6 +2174,7 @@ export class Lane {
       case 'turn.started': {
         if (!t && b.initiator === 'harness') return this.onDelegatedStart(e, b, gen);
         const ours = t && t.turnId === b.turnId;
+        if (ours && t.logged) return;
         const owned = ours && b.owner === undefined && t.owner !== null ? { ...b, owner: t.owner } : b;
         // U20: checked is decided here, as the turn starts (a turn not ours: by its own reply route).
         const body = { ...owned, ...this.checkedField(ours ? t : undefined, ours ? t.replyRoute : b.replyRoute) };
@@ -2358,7 +2470,7 @@ export class Lane {
     }
     // The sender hears why, on its route.
     for (const g of byRoute(blockedOut)) this.emit({ body: { t: 'input.rejected', inputIds: g.ids, reason: `${AGENT_BLOCKED}: ${b.error?.message ?? 'the terminal was not ready'}`, ...(g.route ? { replyRoute: g.route } : {}) } });
-    if (blocked && requeue.length) this.holdForIdle(b.error?.message ?? 'the terminal was not ready');
+    if (blocked && requeue.length && !this.closed) this.holdForIdle(b.error?.message ?? 'the terminal was not ready');
     // Adopted from an earlier host: no records to requeue, and an earlier process may already have
     // recorded some consumed, so the log (not this process's `consumed`) says which are still open.
     if (t.adopted?.size) {
@@ -2370,8 +2482,8 @@ export class Lane {
       const reason = status === 'completed' || status === 'failed' ? 'not_consumed' : status;
       this.emit({ body: { t: 'input.rejected', inputIds: rejected, reason } });
     }
-    for (const q of requeue) this.emit({ body: { t: 'input.admitted', inputId: q.input.inputId, disposition: 'queued', ...pid(q.input) } });
-    this.queue.unshift(...requeue);
+    for (const q of requeue) this.emit({ body: { t: 'input.admitted', inputId: q.input.inputId, disposition: 'queued', ...pid(q.input), input: q.input } });
+    if (!this.preserveQueue) this.queue.unshift(...requeue);
 
     this.turn = undefined;
     if (!this.queue.length) this.refreshState();
@@ -2683,12 +2795,23 @@ function sameContent(a: InputRecord, b: InputRecord): boolean {
 /** Live delegations kept waiting for the turn the harness starts for them. */
 const MAX_HANDOFFS = 32;
 
-/** Inputs of `turnId` (started with `inputIds`, plus any steered into it) with no consumed / rejected / cancelled record. */
+/** Inputs of `turnId` (started with `inputIds`, plus any steered into it) with no consumed / rejected / cancelled record. Excludes handed context-only inputs and synthetic omission markers. */
 function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: string[]): string[] {
-  const ids = new Set(inputIds);
+  const ids = new Set(inputIds.filter((id) => !id.startsWith('ctxo_')));
+  const observeOnly = new Set<string>();
+  const dispatched = new Set<string>();
   for (const e of events) {
     const b = e.body;
-    if (b.t === 'input.admitted' && b.disposition === 'steer' && e.turnId === turnId) ids.add(b.inputId);
+    if (b.t === 'input.admitted') {
+      if (b.disposition === 'observe_only') observeOnly.add(b.inputId);
+      else dispatched.add(b.inputId);
+      if (b.disposition === 'steer' && e.turnId === turnId) ids.add(b.inputId);
+    }
+  }
+  for (const id of [...ids]) {
+    if (dispatched.has(id)) continue;
+    const base = id.replace(/@\d+$/, '');
+    if (observeOnly.has(id) || (!dispatched.has(base) && observeOnly.has(base))) ids.delete(id);
   }
   for (const e of events) {
     const b = e.body;
@@ -2699,20 +2822,17 @@ function unsettledInputsOf(events: SessionEvent[], turnId: string, inputIds: str
 
 /**
  * Inputs an earlier host process admitted and never started, consumed, rejected or
- * cancelled (`snapshot.queued`): it stopped without settling them (a crash; a clean stop
- * rejects its queue). Their records are in the log (`input.admitted.input`), but rerunning them
- * on a new host is a choice only an adapter that keeps its queue makes (`HarnessAdapter.keepsQueue`,
- * `Lane.restoreQueued`; the caller skips those sessions): for every other session this records
- * `input.rejected host_restarted` for them (RS-6). Inputs of the turn the log shows open
- * are left to that turn (adopted, or settled by the next lane). Call once per process,
- * before any lane of the session exists (a lane closing in this process settles its own).
+ * cancelled (`snapshot.queued`) for sessions that will not restore their queue (ended sessions,
+ * removed agents, observed sessions whose observe adapter did not restore queued inputs):
+ * records `input.rejected` with `reason` (default `host_restarted`) so no ghost IDs remain
+ * in `snapshot.queued` (RS-6). Inputs of an open turn are left to that turn.
  * Returns the ids rejected.
  */
-export function settleLeftoverInputs(hub: Hub, sessionKey: string): string[] {
+export function settleLeftoverInputs(hub: Hub, sessionKey: string, reason: string = HOST_RESTARTED): string[] {
   const snap = hub.snapshot(sessionKey);
   const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id));
   if (!ids.length) return [];
-  hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'input.rejected', inputIds: ids, reason: HOST_RESTARTED } });
+  hub.append(sessionKey, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'input.rejected', inputIds: ids, reason } });
   return ids;
 }
 

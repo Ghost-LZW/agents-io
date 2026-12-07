@@ -109,7 +109,7 @@ describe('end to end: channel → ingress → lane → harness → compositor �
     await until(() => card.finalized);
     expect(lastRender(card).text).toBe('push allow_once');
     expect(lastRender(card).actions).toBeUndefined();
-    expect(bodies(w.events(), 'request.resolved')).toEqual([{ t: 'request.resolved', requestId: 'r1', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'fake:alice' } }]);
+    expect(bodies(w.events(), 'request.resolved')).toEqual([{ t: 'request.resolved', requestId: 'r1', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'fake:alice', where: 'fake' } }]);
   });
 
   it('a human resolver\'s note shows under the ask on the card #RQ-5', async () => {

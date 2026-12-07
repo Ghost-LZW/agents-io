@@ -17,6 +17,7 @@ class DurableSession extends ManualSession {
   failPrepare = false;
   failPrepareRespond = false;
   failStart = 0;
+  preSend = false;
   constructor(
     args: HarnessOpenArgs,
     private readonly log: SqliteSessionLog,
@@ -37,7 +38,7 @@ class DurableSession extends ManualSession {
     this.starts.push({ turnId, inputs, ...(run ? { run } : {}) });
     if (this.failStart > 0) {
       this.failStart--;
-      throw new Error('sender gone');
+      throw this.preSend ? Object.assign(new Error('sender gone'), { preSend: true }) : new Error('sender gone');
     }
     // Durable: the harness's own `turn.started` never reaches the lane (the proxy drops it).
   }
@@ -124,6 +125,7 @@ describe('Lane: durable dispatch (dispatch: "durable" + prepareTurn)', () => {
     h.open = async (args) => {
       const s = await orig(args);
       s.failStart = 2;
+      s.preSend = true;
       return s;
     };
     const i = input('hello');
@@ -138,13 +140,40 @@ describe('Lane: durable dispatch (dispatch: "durable" + prepareTurn)', () => {
       [started[1]!.turnId, 'failed', 'start_failed', true],
     ]);
     // The first end requeues the input once (IN-2); the second rejects it: one terminal state (IN-1).
-    expect(bodies(evs, 'input.admitted').map((b) => (b as BodyOf<'input.admitted'>).disposition)).toEqual(['new_turn', 'queued']);
+    const admitted = bodies(evs, 'input.admitted') as BodyOf<'input.admitted'>[];
+    expect(admitted.map((b) => b.disposition)).toEqual(['new_turn', 'queued']);
+    // Requeue admission persists full InputRecord for crash-safe restart recovery.
+    expect(admitted[1]!.input).toMatchObject({ inputId: i.inputId });
     const rej = bodies(evs, 'input.rejected') as BodyOf<'input.rejected'>[];
     expect(rej.map((b) => [b.inputIds, b.reason])).toEqual([[[i.inputId], 'not_consumed']]);
     expect(evs.at(-1)!.body).toEqual({ t: 'session.state', state: 'idle' });
   });
 
-  it('a non-durable adapter is unchanged: prepareTurn is never called and a failed start only rejects #IN-1', async () => {
+  it('a start that throws without preSend after turn.started committed settles ambiguous (non-retryable) without requeuing #IN-1 #HX-8', async () => {
+    const r = rig();
+    const h = r.harness as DurableHarness;
+    const orig = h.open.bind(h);
+    h.open = async (args) => {
+      const s = await orig(args);
+      s.failStart = 1;
+      s.preSend = false;
+      return s;
+    };
+    const i = input('hello');
+    await r.send(i);
+    await r.lane.whenIdle();
+    const evs = r.events();
+    const started = bodies(evs, 'turn.started') as BodyOf<'turn.started'>[];
+    const done = bodies(evs, 'turn.completed') as BodyOf<'turn.completed'>[];
+    expect(started).toHaveLength(1);
+    expect(h.session!.starts).toHaveLength(1);
+    expect(done.map((d) => [d.turnId, d.status, d.error?.code, d.error?.retryable])).toEqual([
+      [started[0]!.turnId, 'ambiguous', 'start_failed', false],
+    ]);
+    expect(bodies(evs, 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: [i.inputId], reason: 'ambiguous' }]);
+  });
+
+  it('a non-durable adapter never calls prepareTurn, commits turn.started before startTurn, and drops duplicate harness turn.started #IN-1', async () => {
     // The same session class, under an adapter that does not declare `dispatch: 'durable'`.
     class Plain extends ManualHarness {
       session2: DurableSession | undefined;
@@ -170,20 +199,27 @@ describe('Lane: durable dispatch (dispatch: "durable" + prepareTurn)', () => {
     await r.send(a);
     await r.lane.whenIdle();
     expect(p.session2!.prepared).toEqual([]);
-    expect(bodies(r.events()).map((b) => b.t)).toEqual(['input.admitted', 'input.rejected']);
-    expect((bodies(r.events(), 'input.rejected')[0] as BodyOf<'input.rejected'>).reason).toMatch(/^start_failed: sender gone/);
+    expect(bodies(r.events()).map((b) => b.t)).toEqual(['input.admitted', 'turn.started', 'session.state', 'turn.completed', 'input.rejected', 'session.state']);
+    expect(bodies(r.events(), 'turn.completed')[0]).toMatchObject({ status: 'ambiguous', error: { code: 'start_failed', retryable: false } });
+    expect((bodies(r.events(), 'input.rejected')[0] as BodyOf<'input.rejected'>).reason).toBe('ambiguous');
 
     const b = input('second', { id: 'b' });
     await r.send(b);
-    await until(() => bodies(r.events(), 'turn.started').length === 1);
+    await until(() => bodies(r.events(), 'turn.started').length === 2);
     const turnId = p.session2!.starts[1]!.turnId;
     p.session2!.complete(turnId, ['b']);
     await r.lane.whenIdle();
     expect(p.session2!.prepared).toEqual([]);
     expect(r.outbox()).toEqual([]);
+    // Duplicate harness turn.started for `b` was dropped: only two turn.started events total.
+    expect(bodies(r.events(), 'turn.started')).toHaveLength(2);
     expect(bodies(r.events()).map((x) => x.t)).toEqual([
       'input.admitted',
+      'turn.started',
+      'session.state',
+      'turn.completed',
       'input.rejected',
+      'session.state',
       'input.admitted',
       'turn.started',
       'session.state',

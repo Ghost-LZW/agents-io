@@ -378,4 +378,81 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     expect(mgr.pendingCount('s:multi')).toBe(0);
     mgr.close();
   });
+
+  it('commits markDelivered atomically inside Hub.batch on a shared SQLite DB, rolls back on throw, and post-call mark is a no-op #WN-3', async () => {
+    const file = tempDb();
+    const log = new SqliteSessionLog({ path: file });
+    const hub = new Hub(log);
+    let failFirst = true;
+    const mgr = new ListenManager({
+      db: log.db,
+      onDeliver: (_listener, items, markDelivered) => {
+        try {
+          hub.batch(() => {
+            hub.append('s:atomic', {
+              ts: Date.now(),
+              level: 'primary',
+              audience: 'status',
+              durability: 'durable',
+              body: { t: 'input.admitted', inputId: `wake:${items[0]!.id}`, disposition: 'queued' },
+            });
+            expect(markDelivered(items.map((i) => i.id))).toBe(1);
+            if (failFirst) {
+              failFirst = false;
+              throw new Error('simulated batch abort');
+            }
+          });
+          return 'delivered';
+        } catch {
+          return 'deferred';
+        }
+      },
+    });
+    mgr.start();
+    mgr.addListener({ target: 's:atomic', channel: { via: 'input' }, kinds: ['tell'], madeBy: 'local:me' });
+    const enq = mgr.enqueue({ target: 's:atomic', kind: 'tell', expect: 'none', from: 's:ci', summary: 'atomic wake' });
+    expect(enq.ok).toBe(true);
+    await mgr.idleTarget('s:atomic');
+
+    // First attempt rolled back BOTH input.admitted AND listen_items.state!
+    expect(log.read('s:atomic', 0)).toEqual([]);
+    const afterRollback = log.db.prepare('SELECT state FROM listen_items WHERE id = ?').get(enq.ok ? enq.item.id : '') as { state: string };
+    expect(afterRollback.state).toBe('pending');
+
+    // Second attempt commits BOTH atomically; subsequent markDelivered is a no-op (`WHERE state = 'pending'`).
+    mgr.retryDeferred();
+    await mgr.idleTarget('s:atomic');
+    expect(log.read('s:atomic', 0).map((e) => e.body.t)).toEqual(['input.admitted']);
+    const afterCommit = log.db.prepare('SELECT state, delivered_at FROM listen_items WHERE id = ?').get(enq.ok ? enq.item.id : '') as { state: string; delivered_at: number };
+    expect(afterCommit.state).toBe('delivered');
+    expect(mgr.markDelivered([enq.ok ? enq.item.id : ''])).toBe(0);
+
+    mgr.stop();
+    log.close();
+  });
+
+  it('triggerDelivery and retryDeferred do nothing before start() so startup events cannot fire wakes prematurely #WN-3', async () => {
+    const delivered: string[] = [];
+    const mgr = new ListenManager({
+      onDeliver: (_listener, items) => {
+        delivered.push(...items.map((i) => i.summary));
+        return 'delivered';
+      },
+    });
+    mgr.addListener({ target: 's:boot', channel: { via: 'input' }, kinds: ['tell'], madeBy: 'local:me' });
+    // Enqueue and trigger before start() (e.g. Step 2 waits.start() or Step 6 settleLeftover()).
+    mgr.enqueue({ target: 's:boot', kind: 'tell', expect: 'none', from: 's:ci', summary: 'early wake' });
+    mgr.triggerDelivery('s:boot');
+    mgr.retryDeferred();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delivered).toEqual([]);
+    expect(mgr.pendingCount('s:boot')).toBe(1);
+
+    // Once start() runs (Step 10), pending wakes deliver cleanly.
+    mgr.start();
+    await mgr.idleTarget('s:boot');
+    expect(delivered).toEqual(['early wake']);
+    expect(mgr.pendingCount('s:boot')).toBe(0);
+    mgr.close();
+  });
 });

@@ -68,8 +68,13 @@ export interface ListenManagerOptions {
   db?: DatabaseSync;
   now?: () => number;
   limits?: Partial<ListenLimits>;
-  /** Push delivery hook for `input`, `line`, and `exit` channels (serialized per target). */
-  onDeliver?: (listener: Listener, items: ListenItem[]) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
+  /**
+   * Push delivery hook for `input`, `line`, and `exit` channels (serialized per target).
+   * `markDelivered` may be invoked inside a shared-DB SQLite transaction (e.g. `Hub.batch` via
+   * `CommandHooks.decided`) so `listen_items.state` transitions to `'delivered'` atomically with
+   * `input.admitted` (WN-3).
+   */
+  onDeliver?: (listener: Listener, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
   /** Called whenever a listener transitions to `stopped`, `expired`, or `dead`. */
   onListenerEnded?: (listener: Listener) => void;
   onError?: (err: unknown, context: string) => void;
@@ -455,7 +460,7 @@ export class ListenManager {
 
   /** Retry push delivery for any target with pending items matching an active push listener. */
   retryDeferred(): void {
-    if (this.stopped || !this.o.onDeliver) return;
+    if (!this.started || this.stopped || !this.o.onDeliver) return;
     const counts = this.pendingCounts();
     for (const target of Object.keys(counts)) {
       if (this.selectPushDelivery(target)) this.triggerDelivery(target);
@@ -828,6 +833,23 @@ export class ListenManager {
   }
 
   /**
+   * Mark pending items delivered inside the caller's active SQLite transaction (e.g. `Hub.batch`
+   * via `CommandHooks.decided`), using a nested `SAVEPOINT`. Items already marked delivered are
+   * untouched (`WHERE state = 'pending'`). Returns how many rows transitioned.
+   */
+  markDelivered(itemIds: readonly string[], at = this.now()): number {
+    if (!itemIds.length) return 0;
+    let changed = 0;
+    this.tx(() => {
+      for (const id of itemIds) {
+        const res = this.q.iMarkDelivered!.run(at, id);
+        changed += Number(res.changes);
+      }
+    });
+    return changed;
+  }
+
+  /**
    * Claim up to `maxBatch` pending items for `target` atomically in one transaction.
    * Marks them `delivered`.
    */
@@ -909,7 +931,7 @@ export class ListenManager {
    * active one finishes.
    */
   triggerDelivery(target: string): void {
-    if (this.stopped || !this.o.onDeliver) return;
+    if (!this.started || this.stopped || !this.o.onDeliver) return;
     if (this.inFlight.has(target)) {
       this.pendingRedeliver.add(target);
       return;
@@ -942,8 +964,9 @@ export class ListenManager {
       firstPass = false;
 
       let outcome: PushDeliveryOutcome = 'deferred';
+      const batchIds = batch.map((item) => item.id);
       try {
-        outcome = await this.o.onDeliver!(listener, batch);
+        outcome = await this.o.onDeliver!(listener, batch, (ids) => this.markDelivered(ids ?? batchIds));
       } catch (err) {
         this.o.onError?.(err, `deliver:${target}`);
         outcome = 'deferred';
@@ -951,10 +974,8 @@ export class ListenManager {
 
       try {
         if (outcome === 'delivered') {
-          const now = this.now();
-          this.tx(() => {
-            for (const item of batch) this.q.iMarkDelivered!.run(now, item.id);
-          });
+          // Conditional no-op when `onDeliver` already marked items delivered atomically (`WHERE state = 'pending'`).
+          this.markDelivered(batchIds);
         } else if (outcome === 'dead') {
           const now = this.now();
           this.q.lSetState!.run('dead', now, listener.id);
