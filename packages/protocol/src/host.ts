@@ -6,6 +6,7 @@ import { Decision, Resolver } from './requests.js';
 import { RunSpec } from './run.js';
 import { ConversationKind, InboundEnvelope, InputCause, InputRecord, InputSource, OriginKind, SourceKind } from './inbound.js';
 import { RenderedMessage } from './channel.js';
+import { ListenTimer, TimerPauseReason } from './reach.js';
 import { ScheduleDraft } from './schedule.js';
 import { HostSlotsStatus, SlotsChanged } from './slots.js';
 import { WaitEvent, Waiter } from './wait.js';
@@ -511,6 +512,29 @@ export const SchedulePut = Type.Object({ ...Req('schedule.put'), schedule: Type.
 export type SchedulePut = Static<typeof SchedulePut>;
 export const ScheduleRemove = Type.Object({ ...Req('schedule.remove'), scheduleId: Type.String() });
 export const ScheduleList = Type.Object({ ...Req('schedule.list'), sessionKey: Type.Optional(Type.String()) });
+/** Pause a schedule (feature `timers.wake`). */
+export const SchedulePause = Type.Object({ ...Req('schedule.pause'), scheduleId: Type.String({ minLength: 1 }) });
+export type SchedulePause = Static<typeof SchedulePause>;
+/** Resume a paused schedule (feature `timers.wake`). */
+export const ScheduleResume = Type.Object({ ...Req('schedule.resume'), scheduleId: Type.String({ minLength: 1 }) });
+export type ScheduleResume = Static<typeof ScheduleResume>;
+
+/**
+ * Unified owner/host listing and controls for follow-up timers and schedules (feature `timers.wake`).
+ * Disjoint from client frames; excluded from `BACKEND_FRAMES` and `READ_FRAMES` (PB-1, PB-7).
+ */
+export const TimersList = Type.Object({
+  ...Req('timers.list'),
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  includeEnded: Type.Optional(Type.Boolean()),
+});
+export type TimersList = Static<typeof TimersList>;
+export const TimerPause = Type.Object({ ...Req('timer.pause'), timerId: Type.String({ minLength: 1 }) });
+export type TimerPause = Static<typeof TimerPause>;
+export const TimerResume = Type.Object({ ...Req('timer.resume'), timerId: Type.String({ minLength: 1 }) });
+export type TimerResume = Static<typeof TimerResume>;
+export const TimerCancel = Type.Object({ ...Req('timer.cancel'), timerId: Type.String({ minLength: 1 }) });
+export type TimerCancel = Static<typeof TimerCancel>;
 
 /**
  * Earlier messages of the conversation a channel message is in (feature `history`): the channel's
@@ -800,7 +824,7 @@ export const TenantRemove = Type.Object({ ...Req('tenant.remove'), name: TenantN
 export const HostSlotsStatusRequest = Type.Object({ ...Req('host.slots.status') });
 export type HostSlotsStatusRequest = Static<typeof HostSlotsStatusRequest>;
 
-export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
+export const HostRequestFrame = Type.Union([HostHello, BindingsPut, BindingsGet, RunStart, RunCancel, Deliver, DeliverUpdate, MessageAck, ConversationCreate, SchedulePut, ScheduleRemove, ScheduleList, SchedulePause, ScheduleResume, TimersList, TimerPause, TimerResume, TimerCancel, HistoryRead, InputVerify, InboundRead, InboundAck, Explain, SessionPrepare, InboundRedispatch, SessionCompact, SessionPrewarm, TestReplay, TestFault, HostOutboundScope, BackendsList, BackendsKey, BackendsForget, HostBlobStat, HostBlobGet, HostBlobPut, ScopesList, ScopesChannels, OverviewRead, TenantList, TenantApply, TenantStop, TenantRemove, HostSlotsStatusRequest]);
 export type HostRequestFrame = Static<typeof HostRequestFrame>;
 
 // ---- daemon → host --------------------------------------------------------
@@ -1055,7 +1079,7 @@ export type FrontCalloutAnswer = Static<typeof FrontCalloutAnswer>;
 export const HostEventFrame = Type.Union([InboundFrame, RouteCallout, FrontCallout, ResolveCallout, ReviewCallout, OutboundCallout, ContactCallout, ExternalCallout, RunEnded, AttentionChanged, SlotsChanged, ResultFrame]);
 export type HostEventFrame = Static<typeof HostEventFrame>;
 
-export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
+export const HOST_REQUEST_FRAME_TYPES = ['host.hello', 'bindings.put', 'bindings.get', 'run.start', 'run.cancel', 'deliver', 'deliver.update', 'message.ack', 'conversation.create', 'schedule.put', 'schedule.remove', 'schedule.list', 'schedule.pause', 'schedule.resume', 'timers.list', 'timer.pause', 'timer.resume', 'timer.cancel', 'history.read', 'input.verify', 'inbound.read', 'inbound.ack', 'explain', 'session.prepare', 'inbound.redispatch', 'session.compact', 'session.prewarm', 'test.replay', 'test.fault', 'host.outboundScope', 'backends.list', 'backends.key', 'backends.forget', 'blob.stat', 'blob.get', 'blob.put', 'scopes.list', 'scopes.channels', 'overview.read', 'tenant.list', 'tenant.apply', 'tenant.stop', 'tenant.remove', 'host.slots.status'] as const;
 export const HOST_EVENT_FRAME_TYPES = ['inbound', 'policy', 'run.ended', 'attention.changed', 'slots.changed', 'result'] as const;
 
 // ---- result values --------------------------------------------------------
@@ -1198,6 +1222,10 @@ export const ScheduleView = Type.Object({
   lastFiredAt: Type.Optional(Type.Number()),
   /** Its latest firing failed for good and did not go out (SC-1): when it was due, when it failed (Unix ms), why. Gone once a firing is delivered. */
   lastFailure: Type.Optional(Type.Object({ scheduledAt: Type.Number(), at: Type.Number(), reason: Type.String() })),
+  /** Feature `timers.wake`: schedule is paused and will not fire until resumed. */
+  paused: Type.Optional(Type.Boolean()),
+  pausedAt: Type.Optional(Type.Number()),
+  pauseReason: Type.Optional(TimerPauseReason),
 });
 export type ScheduleView = Static<typeof ScheduleView>;
 /** `schedule.put`. */
@@ -1206,6 +1234,24 @@ export const SchedulePutResult = Type.Object({ schedule: ScheduleView });
 export const ScheduleRemoveResult = Type.Object({ scheduleId: Type.String(), removed: Type.Boolean() });
 /** `schedule.list`. */
 export const ScheduleListResult = Type.Object({ schedules: Type.Array(ScheduleView) });
+/** `schedule.pause`. */
+export const SchedulePauseResult = Type.Object({ schedule: ScheduleView });
+export type SchedulePauseResult = Static<typeof SchedulePauseResult>;
+/** `schedule.resume`. */
+export const ScheduleResumeResult = Type.Object({ schedule: ScheduleView });
+export type ScheduleResumeResult = Static<typeof ScheduleResumeResult>;
+/** `timers.list`. */
+export const TimersListAnswer = Type.Object({ timers: Type.Array(ListenTimer), schedules: Type.Array(ScheduleView) });
+export type TimersListAnswer = Static<typeof TimersListAnswer>;
+/** `timer.pause`. */
+export const TimerPauseResult = Type.Object({ timer: ListenTimer });
+export type TimerPauseResult = Static<typeof TimerPauseResult>;
+/** `timer.resume`. */
+export const TimerResumeResult = Type.Object({ timer: ListenTimer });
+export type TimerResumeResult = Static<typeof TimerResumeResult>;
+/** `timer.cancel`. */
+export const TimerCancelResult = Type.Object({ timer: ListenTimer });
+export type TimerCancelResult = Static<typeof TimerCancelResult>;
 
 /** `history.read`: earlier messages, oldest first. */
 export const HistoryReadResult = Type.Object({ messages: Type.Array(InboundEnvelope) });
@@ -1635,6 +1681,12 @@ export const HOST_RESULT_VALUES = {
   'schedule.put': SchedulePutResult,
   'schedule.remove': ScheduleRemoveResult,
   'schedule.list': ScheduleListResult,
+  'schedule.pause': SchedulePauseResult,
+  'schedule.resume': ScheduleResumeResult,
+  'timers.list': TimersListAnswer,
+  'timer.pause': TimerPauseResult,
+  'timer.resume': TimerResumeResult,
+  'timer.cancel': TimerCancelResult,
   'history.read': HistoryReadResult,
   'conversation.create': ConversationCreateResult,
   'input.verify': InputVerifyResult,

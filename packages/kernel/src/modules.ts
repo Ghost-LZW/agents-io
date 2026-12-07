@@ -61,6 +61,7 @@ import type {
   KernelSessionRun,
   KernelSettledSend,
   KernelSubscription,
+  KernelTimers,
   KernelUnscheduleResult,
   KernelUnwatchResult,
   KernelWatchResult,
@@ -227,7 +228,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
+  'schedules', 'timers', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1217,6 +1218,8 @@ export interface KernelBackend {
   removeScheduleAs(origin: Origin, id: string): Promise<KernelUnscheduleResult>;
   /** The schedules the origin set (`creatorOf`). */
   listSchedulesAs(origin: Origin): ScheduleView[];
+  /** Durable follow-up timers and unified owner-scoped timer/schedule controls (`KernelContext.timers`, feature `timers.wake`). */
+  timers?: KernelTimers;
   /** The kernel's handover of the running turn `turnId` under TP-1 (`KernelContext.topics.rotate` / `switch`). */
   rotateTopic(sessionKey: string, turnId: string, a: { title: string; summary: string; operationId: string }): Promise<ModuleTopicHandover>;
   switchTopic(sessionKey: string, turnId: string, a: { topicId: string; operationId: string }): Promise<ModuleTopicHandover>;

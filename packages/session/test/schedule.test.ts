@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FakeHarness } from '@agents-io/testkit';
-import { FinalFiringError, Hub, Lane, ScheduleDispatcher, ScheduleRegistry, SqliteSessionLog, nextCron, parseCron } from '../src/index.js';
+import { FinalFiringError, Hub, Lane, ScheduleDispatcher, ScheduleError, ScheduleRegistry, SqliteSessionLog, nextCron, parseCron } from '../src/index.js';
 import { until } from './helpers.js';
 
 const T0 = Date.parse('2026-10-27T00:30:00Z'); // 08:30 in Shanghai, a Tuesday
@@ -339,5 +339,106 @@ describe('schedules', () => {
     expect(() => r.put({ when: { at: 'tomorrow' }, target: { sessionKey: 'm' }, text: 'x' }, 'config')).toThrow(/not a time/);
     expect(() => r.put({ when: { cron: '0 9 * * *' }, action: 'message', text: 'x' }, 'config')).toThrow(/needs a route/);
     r.close();
+  });
+
+  it('pause clears schedule_firing/retries/kept and stops firing across restarts; resume computes upcoming and refuses expired one-shots #SC-1 #SC-2', async () => {
+    const now = { t: T0 };
+    const w = world(now);
+    let fail = true;
+    const tried: string[] = [];
+    const make = () =>
+      new ScheduleDispatcher({
+        registry: w.registry,
+        now: () => now.t,
+        retry: { minMs: 1000, maxMs: 4000 },
+        lanes: () => {
+          throw new Error('no turns');
+        },
+        send: async (s, op) => {
+          tried.push(`${s.id}@${op}`);
+          if (fail) throw new Error('transient network error');
+        },
+      });
+
+    const route = { channel: 'fake', account: 'default', conversationId: 'c1' };
+    w.registry.put({ id: 'rec', when: { everyMinutes: 10 }, action: 'message', route, text: 'ping' }, 'config');
+    w.registry.put({ id: 'one', when: { at: T0 + 60_000 }, action: 'message', route, text: 'once' }, 'config');
+
+    const d = make();
+    d.start();
+    await d.idle();
+
+    // Trigger transient failure on `rec` so it enters `schedule_firing` + `retries`.
+    now.t = T0 + 10 * 60_000;
+    await d.tick();
+    expect(w.registry.pending().some((p) => p.id === 'rec')).toBe(true);
+    expect(tried.filter((x) => x.startsWith('rec@'))).toHaveLength(1);
+
+    // Pause `rec` while retrying: clears `schedule_firing` and stops retries immediately.
+    const pausedRec = d.pause('rec', 'owner');
+    expect(pausedRec).toMatchObject({ id: 'rec', paused: true, pauseReason: 'owner', pausedAt: now.t });
+    expect(w.registry.pending().some((p) => p.id === 'rec')).toBe(false);
+    expect(w.registry.due(now.t + 60 * 60_000).map((s) => s.id)).not.toContain('rec');
+
+    // Pause `one` before its time passes, then advance past its `{ at }` time.
+    w.registry.put({ id: 'one2', when: { at: now.t + 30_000 }, action: 'message', route, text: 'once2' }, 'config');
+    d.pause('one2', 'owner');
+
+    fail = false;
+    now.t += 30 * 60_000; // 30 minutes later: `rec` missed 3 windows while paused, `one2` expired.
+    await d.tick();
+    // Paused schedules never fire on tick.
+    expect(tried.filter((x) => x.startsWith('rec@'))).toHaveLength(1);
+    expect(tried.filter((x) => x.startsWith('one2@'))).toHaveLength(0);
+
+    // Restart also never fires paused schedules as missed.
+    d.stop();
+    const d2 = make();
+    d2.start();
+    await d2.idle();
+    expect(tried.filter((x) => x.startsWith('rec@'))).toHaveLength(1);
+    expect(tried.filter((x) => x.startsWith('one2@'))).toHaveLength(0);
+
+    // Resuming expired one-shot refuses with `ScheduleError('expired')` and leaves row paused!
+    let expiredErr: unknown;
+    try {
+      d2.resume('one2');
+    } catch (e) {
+      expiredErr = e;
+    }
+    expect(expiredErr).toBeInstanceOf(ScheduleError);
+    expect((expiredErr as ScheduleError).code).toBe('expired');
+    expect(w.registry.get('one2')).toMatchObject({ paused: true, pauseReason: 'owner' });
+
+    // Resuming recurring `rec` schedules the NEXT upcoming occurrence after `now` (never firing stale missed ones).
+    const resumed = d2.resume('rec');
+    expect(resumed.paused).toBeUndefined();
+    expect(resumed.nextAt).toBeGreaterThan(now.t);
+    await d2.tick();
+    expect(tried.filter((x) => x.startsWith('rec@'))).toHaveLength(1);
+    now.t = resumed.nextAt!;
+    await d2.tick();
+    expect(tried.filter((x) => x.startsWith('rec@'))).toHaveLength(2);
+
+    d2.stop();
+    w.log.close();
+  });
+
+  it('pauseAgentTurnSchedulesForSession pauses only active agent self-turn schedules for that session #SC-3', () => {
+    const now = { t: T0 };
+    const w = world(now);
+    const route = { channel: 'fake', account: 'default', conversationId: 'c1' };
+    w.registry.put({ id: 'a1', when: { everyMinutes: 10 }, action: 'turn', target: { sessionKey: 's:a' }, text: 'check' }, 'session:s:a');
+    w.registry.put({ id: 'owner1', when: { everyMinutes: 10 }, action: 'turn', target: { sessionKey: 's:a' }, text: 'owner check' }, 'local:owner');
+    w.registry.put({ id: 'msg1', when: { everyMinutes: 10 }, action: 'message', route, text: 'hello' }, 'session:s:a');
+    w.registry.put({ id: 'other1', when: { everyMinutes: 10 }, action: 'turn', target: { sessionKey: 's:b' }, text: 'b check' }, 'session:s:b');
+
+    const paused = w.registry.pauseAgentTurnSchedulesForSession('s:a', 'self_wake_limit');
+    expect(paused.map((s) => s.id)).toEqual(['a1']);
+    expect(w.registry.get('a1')).toMatchObject({ paused: true, pauseReason: 'self_wake_limit' });
+    expect(w.registry.get('owner1')?.paused).toBeUndefined();
+    expect(w.registry.get('msg1')?.paused).toBeUndefined();
+    expect(w.registry.get('other1')?.paused).toBeUndefined();
+    w.log.close();
   });
 });

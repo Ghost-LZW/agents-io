@@ -2169,6 +2169,164 @@
         "v",
         "type",
         "id",
+        "scheduleId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "schedule.pause",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "scheduleId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "scheduleId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "schedule.resume",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "scheduleId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "timers.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "includeEnded": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "timer.pause",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "timer.resume",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "timer.cancel",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
         "cursor",
         "scope"
       ],

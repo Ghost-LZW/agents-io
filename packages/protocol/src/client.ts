@@ -23,6 +23,8 @@ import {
   ListenTimerAddFields,
   ListenTimerCancelFields,
   ListenTimerListFields,
+  ListenTimerPauseFields,
+  ListenTimerResumeFields,
   SessionAskFields,
   SessionTellFields,
 } from './reach.js';
@@ -670,8 +672,12 @@ export const ClientFrame = Type.Union([
   Type.Object({ v: V, type: Type.Literal('listen.timer.add'), id: Type.String(), ...ListenTimerAddFields }),
   /** List follow-up timers (feature `reach.listen`). Value: `ListenTimer[]`. */
   Type.Object({ v: V, type: Type.Literal('listen.timer.list'), id: Type.String(), ...ListenTimerListFields }),
-  /** Cancel an armed follow-up timer (feature `reach.listen`). Value: `ListenTimer`. */
+  /** Cancel an armed or paused follow-up timer (feature `reach.listen`). Value: `ListenTimer`. */
   Type.Object({ v: V, type: Type.Literal('listen.timer.cancel'), id: Type.String(), ...ListenTimerCancelFields }),
+  /** Pause an armed follow-up timer (feature `timers.wake`). Value: `ListenTimer`. */
+  Type.Object({ v: V, type: Type.Literal('listen.timer.pause'), id: Type.String(), ...ListenTimerPauseFields }),
+  /** Resume a paused follow-up timer (feature `timers.wake`). Value: `ListenTimer`. */
+  Type.Object({ v: V, type: Type.Literal('listen.timer.resume'), id: Type.String(), ...ListenTimerResumeFields }),
   /** Create (or replace) a watch; checked by `Policy.watch` against the connection's origin. Value: the stored `Watch`. */
   Type.Object({ v: V, type: Type.Literal('watch.add'), id: Type.String(), watch: WatchDraft, opId: Type.Optional(OpId) }),
   /** Value: `{ removed: boolean }`. */
@@ -1652,5 +1658,5 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

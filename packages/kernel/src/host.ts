@@ -67,6 +67,15 @@ export interface HostServiceDeps {
   history(f: Extract<HostRequestFrame, { type: 'history.read' }>, backend?: string): Promise<Outcome>;
   /** `schedule.put` / `remove` / `list` (docs/design/schedules). */
   schedule(hostName: string, f: Extract<HostRequestFrame, { type: 'schedule.put' | 'schedule.remove' | 'schedule.list' }>): Promise<Outcome>;
+  /** `timers.list`, `timer.{pause,resume,cancel}`, `schedule.{pause,resume}` (feature `timers.wake`). */
+  timers?: {
+    list(f: Extract<HostRequestFrame, { type: 'timers.list' }>): Outcome | Promise<Outcome>;
+    pauseTimer(hostName: string, f: Extract<HostRequestFrame, { type: 'timer.pause' }>): Outcome | Promise<Outcome>;
+    resumeTimer(hostName: string, f: Extract<HostRequestFrame, { type: 'timer.resume' }>): Outcome | Promise<Outcome>;
+    cancelTimer(hostName: string, f: Extract<HostRequestFrame, { type: 'timer.cancel' }>): Outcome | Promise<Outcome>;
+    pauseSchedule(hostName: string, f: Extract<HostRequestFrame, { type: 'schedule.pause' }>): Outcome | Promise<Outcome>;
+    resumeSchedule(hostName: string, f: Extract<HostRequestFrame, { type: 'schedule.resume' }>): Outcome | Promise<Outcome>;
+  };
   /** `message.ack`: the channel's mark on a message (a reaction). */
   ackMessage(f: Extract<HostRequestFrame, { type: 'message.ack' }>, backend?: string): Promise<Outcome>;
   /** `conversation.create`: a conversation the channel makes (a Lark group). */
@@ -366,6 +375,18 @@ export class HostService implements HostFrames {
       case 'schedule.remove':
       case 'schedule.list':
         return this.d.schedule(peer.auth!.name, f);
+      case 'timers.list':
+        return this.d.timers ? this.d.timers.list(f) : fail('not_implemented', 'timers.list is not implemented');
+      case 'timer.pause':
+        return this.d.timers ? this.d.timers.pauseTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.pause is not implemented');
+      case 'timer.resume':
+        return this.d.timers ? this.d.timers.resumeTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.resume is not implemented');
+      case 'timer.cancel':
+        return this.d.timers ? this.d.timers.cancelTimer(peer.auth!.name, f) : fail('not_implemented', 'timer.cancel is not implemented');
+      case 'schedule.pause':
+        return this.d.timers ? this.d.timers.pauseSchedule(peer.auth!.name, f) : fail('not_implemented', 'schedule.pause is not implemented');
+      case 'schedule.resume':
+        return this.d.timers ? this.d.timers.resumeSchedule(peer.auth!.name, f) : fail('not_implemented', 'schedule.resume is not implemented');
       case 'conversation.create':
         return this.d.createConversation(f);
       case 'input.verify':

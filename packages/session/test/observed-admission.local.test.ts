@@ -177,4 +177,39 @@ describe('observed session admission (observe-only §5.5)', () => {
     await lane.command({ type: 'input', sessionKey: 's1', input: j, mode: 'queue' });
     await until(() => s.starts.length === 5);
   });
+
+  it('hosted pane (origin: "pane") allows trusted kernel system wakes (listen, timer, schedule, host), while hand-opened observed sessions still refuse them as terminal_owner_only #WN-3 #OV-4', async () => {
+    const sysInput = (adapter: 'listen' | 'timer' | 'schedule' | 'host', text: string) => ({
+      ...input(text),
+      origin: { kind: 'system' as const, principal: { id: `system:${adapter}`, labels: ['system'] }, evidence: 'device_only' as const, via: `${adapter}:1`, adapter },
+    });
+
+    // 1. Hosted pane (`origin: 'pane'`, `input: 'pane'`): accepts listen, timer, schedule, host system inputs, still refuses untrusted guests.
+    const paneHarness = new ManualHarness();
+    const pane = setup({ harness: paneHarness, observable: true });
+    pane.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/p1', observe: { ...readOnly, input: 'pane', origin: 'pane' } }));
+    for (const adapter of ['listen', 'timer', 'schedule', 'host'] as const) {
+      expect(await pane.lane.command({ type: 'input', sessionKey: 's1', input: sysInput(adapter, `wake ${adapter}`), mode: 'queue' })).toMatchObject({ ok: true });
+    }
+    const guest = input('guest hi', { principal: 'fake:guest', labels: [] });
+    expect(await pane.lane.command({ type: 'input', sessionKey: 's1', input: guest, mode: 'queue' })).toMatchObject({ ok: false, reason: 'terminal_owner_only' });
+
+    // 2. Hosted pane with `input: 'none'` still refuses read_only.
+    const roPane = setup({ harness: new ManualHarness(), observable: true });
+    roPane.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/p2', observe: { ...readOnly, input: 'none', origin: 'pane' } }));
+    expect(await roPane.lane.command({ type: 'input', sessionKey: 's1', input: sysInput('timer', 'wake'), mode: 'queue' })).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/^read_only: /),
+    });
+
+    // 3. Hand-opened observed session (`origin` absent / !== 'pane'): strictly refuses system inputs (`terminal_owner_only`).
+    const hand = setup({ harness: new ManualHarness(), observable: true });
+    hand.hub.append('s1', draft({ t: 'session.bound', nativeId: 'm_x/h1', observe: { ...readOnly, input: 'pane' } }));
+    for (const adapter of ['listen', 'timer', 'schedule', 'host'] as const) {
+      expect(await hand.lane.command({ type: 'input', sessionKey: 's1', input: sysInput(adapter, `wake ${adapter}`), mode: 'queue' })).toMatchObject({
+        ok: false,
+        reason: 'terminal_owner_only',
+      });
+    }
+  });
 });

@@ -82,8 +82,12 @@ export const LISTEN_LIMITS = {
   timerNoteMaxChars: 200,
   /** Maximum timer delay (7 days). */
   maxTimerDelayMs: 7 * 86_400_000,
-  /** Maximum active armed timers per target. */
-  maxTimersPerTarget: 32,
+  /** Minimum timer delay for agent-set timers (60 s). */
+  minTimerDelayMs: 60_000,
+  /** Maximum active (armed + paused) timers per target. */
+  maxTimersPerTarget: 16,
+  /** Maximum consecutive self-wakes without human or external-channel input. */
+  maxConsecutiveSelfWakes: 5,
   /** Loop guard: maximum hop count before refusing (`loop_guard`). */
   maxHops: 8,
   /** Loop guard: maximum same-pair tells/asks per 15 min window. */
@@ -141,16 +145,36 @@ export const ListenItem = Type.Object({
 });
 export type ListenItem = Static<typeof ListenItem>;
 
+/** Lifecycle state of a durable follow-up timer. */
+export const ListenTimerState = Type.Union([
+  Type.Literal('armed'),
+  Type.Literal('paused'),
+  Type.Literal('fired'),
+  Type.Literal('cancelled'),
+]);
+export type ListenTimerState = Static<typeof ListenTimerState>;
+
+/** Why a timer or schedule was paused (`owner` manually paused it, or `self_wake_limit` circuit-breaker tripped). */
+export const TimerPauseReason = Type.Union([
+  Type.Literal('owner'),
+  Type.Literal('self_wake_limit'),
+]);
+export type TimerPauseReason = Static<typeof TimerPauseReason>;
+
 /** One durable follow-up timer for a target session. */
 export const ListenTimer = Type.Object({
   id: Type.String({ minLength: 1 }),
   target: Type.String({ minLength: 1, maxLength: 512 }),
   fireAt: Type.Number(),
   note: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.timerNoteMaxChars }),
-  state: Type.Union([Type.Literal('armed'), Type.Literal('fired'), Type.Literal('cancelled')]),
+  state: ListenTimerState,
   createdAt: Type.Number(),
   firedAt: Type.Optional(Type.Number()),
   cancelledAt: Type.Optional(Type.Number()),
+  pausedAt: Type.Optional(Type.Number()),
+  pauseReason: Type.Optional(TimerPauseReason),
+  deliveredAt: Type.Optional(Type.Number()),
+  deliveryError: Type.Optional(Type.String()),
   madeBy: Type.String(),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
 });
@@ -286,8 +310,8 @@ export type ListenConsentRequest = Static<typeof ListenConsentRequest>;
 
 /** `listen.timer.add`: arm a durable follow-up timer for a target session. */
 export const ListenTimerAddFields = {
-  target: Type.String({ minLength: 1, maxLength: 512 }),
-  delayMs: Type.Optional(Type.Integer({ minimum: 100, maximum: LISTEN_LIMITS.maxTimerDelayMs })),
+  target: Type.Optional(Type.String({ minLength: 1, maxLength: 512 })),
+  delayMs: Type.Optional(Type.Integer({ minimum: 0, maximum: LISTEN_LIMITS.maxTimerDelayMs })),
   fireAt: Type.Optional(Type.Number()),
   note: Type.String({ minLength: 1, maxLength: LISTEN_LIMITS.timerNoteMaxChars }),
   clientId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
@@ -303,12 +327,26 @@ export const ListenTimerListFields = {
 export const ListenTimerListRequest = Type.Object(ListenTimerListFields);
 export type ListenTimerListRequest = Static<typeof ListenTimerListRequest>;
 
-/** `listen.timer.cancel`: cancel an armed follow-up timer. */
+/** `listen.timer.cancel`: cancel an armed or paused follow-up timer. */
 export const ListenTimerCancelFields = {
   timerId: Type.String({ minLength: 1 }),
 };
 export const ListenTimerCancelRequest = Type.Object(ListenTimerCancelFields);
 export type ListenTimerCancelRequest = Static<typeof ListenTimerCancelRequest>;
+
+/** `listen.timer.pause`: pause an armed follow-up timer. */
+export const ListenTimerPauseFields = {
+  timerId: Type.String({ minLength: 1 }),
+};
+export const ListenTimerPauseRequest = Type.Object(ListenTimerPauseFields);
+export type ListenTimerPauseRequest = Static<typeof ListenTimerPauseRequest>;
+
+/** `listen.timer.resume`: resume a paused follow-up timer. */
+export const ListenTimerResumeFields = {
+  timerId: Type.String({ minLength: 1 }),
+};
+export const ListenTimerResumeRequest = Type.Object(ListenTimerResumeFields);
+export type ListenTimerResumeRequest = Static<typeof ListenTimerResumeRequest>;
 
 // ---- Formatting helpers (untrusted content framing) -----------------------
 

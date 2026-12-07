@@ -1477,6 +1477,14 @@ export class Lane {
     const o = this.observeDeclaration();
     if (!o) return undefined;
     if (o.input === 'none') return `read_only: ${o.note ?? 'this terminal agent takes no input from here; type in its terminal'}`;
+    // A tab agents-io started (`origin === 'pane'`) accepts trusted kernel system wakes (listen, timer, schedule, host).
+    if (
+      o.origin === 'pane' &&
+      input.origin.kind === 'system' &&
+      (input.origin.adapter === 'listen' || input.origin.adapter === 'timer' || input.origin.adapter === 'schedule' || input.origin.adapter === 'host')
+    ) {
+      return undefined;
+    }
     let owner = false;
     try {
       // Without a turn, `control` allows exactly the owners.

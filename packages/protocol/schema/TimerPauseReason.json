@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/TimerPauseReason",
+  "anyOf": [
+    {
+      "const": "owner",
+      "type": "string"
+    },
+    {
+      "const": "self_wake_limit",
+      "type": "string"
+    }
+  ]
+}

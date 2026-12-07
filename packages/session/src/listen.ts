@@ -13,8 +13,10 @@ import {
   type ListenNextResult,
   type ListenState,
   type ListenTimer,
+  type ListenTimerState,
   type Listener,
   type ObservePane,
+  type TimerPauseReason,
 } from '@agents-io/protocol';
 
 /*
@@ -49,7 +51,9 @@ export type ListenLimits = {
   paneLineMaxChars: number;
   timerNoteMaxChars: number;
   maxTimerDelayMs: number;
+  minTimerDelayMs: number;
   maxTimersPerTarget: number;
+  maxConsecutiveSelfWakes: number;
   maxHops: number;
   pairCount: number;
   pairWindowMs: number;
@@ -61,6 +65,33 @@ export type ListenLimits = {
 
 export type PushDeliveryOutcome = 'delivered' | 'deferred' | 'dead';
 
+export type TimerDeliveryOutcome =
+  | 'delivered'
+  | 'deferred'
+  | { settled: 'dropped'; reason: string }
+  | { paused: 'self_wake_limit' };
+
+export class SelfWakeLimitError extends Error {
+  override name = 'SelfWakeLimitError';
+  readonly code = 'self_wake_limit' as const;
+  constructor(
+    readonly target: string,
+    readonly count: number,
+    readonly max: number,
+    message = `session ${target} reached ${count}/${max} consecutive self-wakes without human or external-channel input`,
+  ) {
+    super(message);
+  }
+}
+
+export interface WakeStreak {
+  target: string;
+  count: number;
+  lastWakeAt: number;
+  trippedAt?: number;
+  pausedByLimit: boolean;
+}
+
 export interface ListenManagerOptions {
   /** SQLite file, or `:memory:` (default). Ignored when `db` is given. */
   path?: string;
@@ -69,12 +100,29 @@ export interface ListenManagerOptions {
   now?: () => number;
   limits?: Partial<ListenLimits>;
   /**
+   * Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`)
+   * eligible for direct self-wake timer delivery without an active push listener. Hand-opened
+   * observed terminals MUST return `false` (Decision 27 / OV-4 / RF-17).
+   */
+  isHostedTarget?: (target: string) => boolean;
+  /**
    * Push delivery hook for `input`, `line`, and `exit` channels (serialized per target).
    * `markDelivered` may be invoked inside a shared-DB SQLite transaction (e.g. `Hub.batch` via
    * `CommandHooks.decided`) so `listen_items.state` transitions to `'delivered'` atomically with
    * `input.admitted` (WN-3).
    */
   onDeliver?: (listener: Listener, items: ListenItem[], markDelivered: (itemIds?: readonly string[]) => number) => Promise<PushDeliveryOutcome> | PushDeliveryOutcome;
+  /**
+   * Dedicated non-listener direct delivery hook for due `kind === 'timer'` items on hosted targets
+   * (serialized per target via `inFlight`). `markDelivered` commits `listen_items.state = 'delivered'`,
+   * `listen_timers.delivered_at`, and the self-wake streak increment atomically inside `Hub.batch`
+   * (throwing `SelfWakeLimitError` if the streak cap was reached so `Hub.batch` rolls back).
+   */
+  onDeliverTimer?: (item: ListenItem, timer: ListenTimer, markDelivered: () => number) => Promise<TimerDeliveryOutcome> | TimerDeliveryOutcome;
+  /** Called right after Phase 1 fires a due timer into `listen_items` (e.g. to settle ended observed targets). */
+  onTimerFired?: (item: ListenItem, timer: ListenTimer) => void;
+  /** Called once when `maxConsecutiveSelfWakes` trips for `target` and remaining self-set timers are auto-paused. */
+  onSelfWakeLimit?: (target: string, count: number, pausedCount: number, trippedAt: number) => void;
   /** Called whenever a listener transitions to `stopped`, `expired`, or `dead`. */
   onListenerEnded?: (listener: Listener) => void;
   onError?: (err: unknown, context: string) => void;
@@ -194,13 +242,29 @@ type RawTimer = {
   target: string;
   fire_at: number;
   note: string;
-  state: 'armed' | 'fired' | 'cancelled';
+  state: ListenTimerState;
   created_at: number;
   fired_at: number | null;
   cancelled_at: number | null;
+  paused_at: number | null;
+  pause_reason: TimerPauseReason | null;
+  delivered_at: number | null;
+  delivery_error: string | null;
   made_by: string;
   client_id: string | null;
 };
+
+type RawStreak = {
+  target: string;
+  count: number;
+  last_wake_at: number;
+  tripped_at: number | null;
+  paused_by_limit: number;
+};
+
+type DeliveryWork =
+  | { kind: 'timer'; item: ListenItem; timer: ListenTimer }
+  | { kind: 'listener'; listener: Listener; batch: ListenItem[] };
 
 function toListener(r: RawListener): Listener {
   return {
@@ -273,8 +337,23 @@ function toTimer(r: RawTimer): ListenTimer {
     createdAt: Number(r.created_at),
     ...(r.fired_at !== null ? { firedAt: Number(r.fired_at) } : {}),
     ...(r.cancelled_at !== null ? { cancelledAt: Number(r.cancelled_at) } : {}),
+    ...(r.paused_at !== null && r.paused_at !== undefined ? { pausedAt: Number(r.paused_at) } : {}),
+    ...(r.pause_reason !== null && r.pause_reason !== undefined ? { pauseReason: r.pause_reason } : {}),
+    ...(r.delivered_at !== null && r.delivered_at !== undefined ? { deliveredAt: Number(r.delivered_at) } : {}),
+    ...(r.delivery_error !== null && r.delivery_error !== undefined ? { deliveryError: r.delivery_error } : {}),
     madeBy: r.made_by,
     ...(r.client_id !== null ? { clientId: r.client_id } : {}),
+  };
+}
+
+function toStreak(target: string, r: RawStreak | undefined): WakeStreak {
+  if (!r) return { target, count: 0, lastWakeAt: 0, pausedByLimit: false };
+  return {
+    target: r.target,
+    count: Number(r.count),
+    lastWakeAt: Number(r.last_wake_at),
+    ...(r.tripped_at !== null ? { trippedAt: Number(r.tripped_at) } : {}),
+    pausedByLimit: Number(r.paused_by_limit) !== 0,
   };
 }
 
@@ -369,10 +448,22 @@ export class ListenManager {
         created_at INTEGER NOT NULL,
         fired_at INTEGER,
         cancelled_at INTEGER,
+        paused_at INTEGER,
+        pause_reason TEXT,
+        delivered_at INTEGER,
+        delivery_error TEXT,
         made_by TEXT NOT NULL,
         client_id TEXT
       );
       CREATE INDEX IF NOT EXISTS listen_timers_armed ON listen_timers (state, fire_at);
+
+      CREATE TABLE IF NOT EXISTS listen_wake_streaks (
+        target TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        last_wake_at INTEGER NOT NULL DEFAULT 0,
+        tripped_at INTEGER,
+        paused_by_limit INTEGER NOT NULL DEFAULT 0
+      );
 
       CREATE TABLE IF NOT EXISTS listen_rates (
         key TEXT PRIMARY KEY,
@@ -381,13 +472,17 @@ export class ListenManager {
       ) WITHOUT ROWID;
     `);
 
-    // P0-8: idempotent SQLite migration for `client_id` on pre-existing DBs before creating unique indexes.
+    // P0-8 + TS-7: purely additive idempotent SQLite migrations on pre-existing DBs.
     const listenerCols = (this.db.prepare('PRAGMA table_info(listeners)').all() as { name: string }[]).map((c) => c.name);
     if (!listenerCols.includes('client_id')) this.db.exec('ALTER TABLE listeners ADD COLUMN client_id TEXT');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listeners_dedup ON listeners (target, made_by, client_id) WHERE client_id IS NOT NULL');
 
     const timerCols = (this.db.prepare('PRAGMA table_info(listen_timers)').all() as { name: string }[]).map((c) => c.name);
     if (!timerCols.includes('client_id')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN client_id TEXT');
+    if (!timerCols.includes('paused_at')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN paused_at INTEGER');
+    if (!timerCols.includes('pause_reason')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN pause_reason TEXT');
+    if (!timerCols.includes('delivered_at')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN delivered_at INTEGER');
+    if (!timerCols.includes('delivery_error')) this.db.exec('ALTER TABLE listen_timers ADD COLUMN delivery_error TEXT');
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS listen_timers_dedup ON listen_timers (target, made_by, client_id) WHERE client_id IS NOT NULL');
 
     const p = (sql: string) => this.db.prepare(sql);
@@ -411,11 +506,17 @@ export class ListenManager {
       ),
       iById: p('SELECT * FROM listen_items WHERE id = ?'),
       iPendingCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending'"),
-      iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none'"),
+      iPendingNoticeCount: p("SELECT COUNT(*) AS n FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer'"),
       iPendingCounts: p("SELECT target, COUNT(*) AS n FROM listen_items WHERE state = 'pending' GROUP BY target"),
-      iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' ORDER BY seq ASC LIMIT 1"),
+      iOldestNotice: p("SELECT id FROM listen_items WHERE target = ? AND state = 'pending' AND expect = 'none' AND kind != 'timer' ORDER BY seq ASC LIMIT 1"),
       iDrop: p("UPDATE listen_items SET state = 'dropped' WHERE id = ?"),
+      iDropPending: p("UPDATE listen_items SET state = 'dropped' WHERE id = ? AND state = 'pending'"),
+      iDropPendingForPause: p("UPDATE listen_items SET state = 'dropped', client_id = NULL WHERE id = ? AND state = 'pending'"),
       iPending: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' ORDER BY seq ASC LIMIT ?"),
+      iPendingTimers: p("SELECT * FROM listen_items WHERE target = ? AND state = 'pending' AND kind = 'timer' ORDER BY seq ASC LIMIT ?"),
+      iPendingSelfTimers: p(
+        "SELECT li.id AS item_id, li.timer_id AS timer_id FROM listen_items li JOIN listen_timers lt ON lt.id = li.timer_id WHERE li.target = ? AND li.state = 'pending' AND li.kind = 'timer' AND lt.made_by = ?",
+      ),
       iMarkDelivered: p("UPDATE listen_items SET state = 'delivered', delivered_at = ? WHERE id = ? AND state = 'pending'"),
       // Consents
       cGet: p('SELECT * FROM listen_consents WHERE target = ?'),
@@ -424,17 +525,32 @@ export class ListenManager {
       ),
       // Timers
       tPut: p(
-        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, made_by, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO listen_timers (id, target, fire_at, note, state, created_at, fired_at, cancelled_at, paused_at, pause_reason, delivered_at, delivery_error, made_by, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ),
       tByDedup: p('SELECT * FROM listen_timers WHERE target = ? AND made_by = ? AND client_id = ?'),
       tGet: p('SELECT * FROM listen_timers WHERE id = ?'),
       tAll: p('SELECT * FROM listen_timers ORDER BY fire_at ASC, created_at ASC'),
       tByTarget: p('SELECT * FROM listen_timers WHERE target = ? ORDER BY fire_at ASC, created_at ASC'),
-      tArmedCount: p("SELECT COUNT(*) AS n FROM listen_timers WHERE target = ? AND state = 'armed'"),
+      tArmedCount: p("SELECT COUNT(*) AS n FROM listen_timers WHERE target = ? AND state IN ('armed', 'paused')"),
+      tArmedCountByMaker: p("SELECT COUNT(*) AS n FROM listen_timers WHERE target = ? AND made_by = ? AND state IN ('armed', 'paused')"),
       tDue: p("SELECT * FROM listen_timers WHERE state = 'armed' AND fire_at <= ? ORDER BY fire_at ASC"),
       tNext: p("SELECT MIN(fire_at) AS next_at FROM listen_timers WHERE state = 'armed'"),
       tFire: p("UPDATE listen_timers SET state = 'fired', fired_at = ? WHERE id = ? AND state = 'armed'"),
-      tCancel: p("UPDATE listen_timers SET state = 'cancelled', cancelled_at = ? WHERE id = ? AND state = 'armed'"),
+      tCancel: p("UPDATE listen_timers SET state = 'cancelled', cancelled_at = ?, paused_at = NULL, pause_reason = NULL WHERE id = ? AND state IN ('armed', 'paused')"),
+      tPause: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE id = ? AND state = 'armed'"),
+      tPauseForLimit: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ?, fired_at = NULL, delivery_error = NULL WHERE id = ? AND state IN ('armed', 'fired')"),
+      tPauseSelfByTarget: p("UPDATE listen_timers SET state = 'paused', paused_at = ?, pause_reason = ? WHERE target = ? AND made_by = ? AND state = 'armed'"),
+      tResume: p("UPDATE listen_timers SET state = 'armed', paused_at = NULL, pause_reason = NULL, delivery_error = NULL WHERE id = ? AND state = 'paused'"),
+      tMarkDelivered: p('UPDATE listen_timers SET delivered_at = COALESCE(delivered_at, ?) WHERE id = ?'),
+      tSetDeliveryError: p('UPDATE listen_timers SET delivery_error = ? WHERE id = ?'),
+      // Self-wake streaks
+      sGet: p('SELECT * FROM listen_wake_streaks WHERE target = ?'),
+      sUpsert: p(
+        'INSERT INTO listen_wake_streaks (target, count, last_wake_at, tripped_at, paused_by_limit) VALUES (?, ?, ?, ?, ?) ON CONFLICT(target) DO UPDATE SET count = excluded.count, last_wake_at = excluded.last_wake_at, tripped_at = excluded.tripped_at, paused_by_limit = excluded.paused_by_limit',
+      ),
+      sReset: p(
+        'INSERT INTO listen_wake_streaks (target, count, last_wake_at, tripped_at, paused_by_limit) VALUES (?, 0, 0, NULL, 0) ON CONFLICT(target) DO UPDATE SET count = 0, tripped_at = NULL, paused_by_limit = 0',
+      ),
       // Rates
       rGet: p('SELECT window_start, count FROM listen_rates WHERE key = ?'),
       rPut: p('INSERT INTO listen_rates (key, window_start, count) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start, count=excluded.count'),
@@ -458,12 +574,12 @@ export class ListenManager {
     this.retryDeferred();
   }
 
-  /** Retry push delivery for any target with pending items matching an active push listener. */
+  /** Retry push delivery (and direct hosted timer delivery) for any target with pending items. */
   retryDeferred(): void {
-    if (!this.started || this.stopped || !this.o.onDeliver) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer)) return;
     const counts = this.pendingCounts();
     for (const target of Object.keys(counts)) {
-      if (this.selectPushDelivery(target)) this.triggerDelivery(target);
+      if (this.selectNextDelivery(target)) this.triggerDelivery(target);
     }
   }
 
@@ -682,18 +798,52 @@ export class ListenManager {
     return (this.q.lByTarget!.all(target) as RawListener[]).map(toListener);
   }
 
+  private isHosted(target: string): boolean {
+    return this.o.isHostedTarget ? this.o.isHostedTarget(target) : false;
+  }
+
+  private selectDirectTimerDelivery(target: string): { kind: 'timer'; item: ListenItem; timer: ListenTimer } | undefined {
+    if (!this.o.onDeliverTimer || !this.isHosted(target)) return undefined;
+    const pendingTimers = (this.q.iPendingTimers!.all(target, 100) as RawItem[])
+      .map(toItem)
+      .filter((i) => !this.inFlightItems.has(i.id));
+    for (const item of pendingTimers) {
+      const timer = item.timerId ? this.getTimer(item.timerId) : undefined;
+      if (timer) return { kind: 'timer', item, timer };
+      // Orphan timer item whose timer row no longer exists: settle cleanly so it never loops.
+      this.q.iDropPending!.run(item.id);
+    }
+    return undefined;
+  }
+
   private selectPushDelivery(target: string): { listener: Listener; batch: ListenItem[] } | undefined {
+    if (!this.o.onDeliver) return undefined;
     const pushListeners = this.activeListeners(target).filter((l) => PUSH_CHANNELS.has(l.channel.via));
     if (!pushListeners.length) return undefined;
+    const hostedWithDirectTimers = this.isHosted(target) && this.o.onDeliverTimer !== undefined;
     const pending = (this.q.iPending!.all(target, 1000) as RawItem[])
       .map(toItem)
       .filter((i) => !this.inFlightItems.has(i.id));
     if (!pending.length) return undefined;
     for (const listener of pushListeners) {
-      const batch = pending.filter((i) => listener.kinds.includes(i.kind)).slice(0, this.limits.maxBatch);
+      const matching = pending.filter((i) => listener.kinds.includes(i.kind) && !(hostedWithDirectTimers && i.kind === 'timer'));
+      if (!matching.length) continue;
+      // On observed targets, deliver `kind === 'timer'` items one-by-one so Phase 2 enforces
+      // `maxConsecutiveSelfWakes` accurately per timer without batching past the streak cap.
+      if (matching[0]!.kind === 'timer') {
+        return { listener, batch: [matching[0]!] };
+      }
+      const batch = matching.filter((i) => i.kind !== 'timer').slice(0, this.limits.maxBatch);
       if (batch.length > 0) return { listener, batch };
     }
     return undefined;
+  }
+
+  private selectNextDelivery(target: string): DeliveryWork | undefined {
+    const direct = this.selectDirectTimerDelivery(target);
+    if (direct) return direct;
+    const push = this.selectPushDelivery(target);
+    return push ? { kind: 'listener', ...push } : undefined;
   }
 
   private notifyEnded(l: Listener): void {
@@ -812,7 +962,7 @@ export class ListenManager {
 
     // Kick push delivery FIRST (claims into `inFlightItems` synchronously before any await)
     // so concurrent pullers never claim the same item twice.
-    if (this.selectPushDelivery(target)) {
+    if (this.selectNextDelivery(target)) {
       this.triggerDelivery(target);
     }
     this.wakePullers(target);
@@ -835,18 +985,84 @@ export class ListenManager {
   /**
    * Mark pending items delivered inside the caller's active SQLite transaction (e.g. `Hub.batch`
    * via `CommandHooks.decided`), using a nested `SAVEPOINT`. Items already marked delivered are
-   * untouched (`WHERE state = 'pending'`). Returns how many rows transitioned.
+   * untouched (`WHERE state = 'pending'`). For any transitioned `kind === 'timer'` item, also
+   * records `listen_timers.delivered_at` and increments the self-wake streak when self-set.
+   * Returns how many rows transitioned.
    */
-  markDelivered(itemIds: readonly string[], at = this.now()): number {
+  markDelivered(itemIds: readonly string[], at = this.now(), enforceLimit = false): number {
     if (!itemIds.length) return 0;
     let changed = 0;
     this.tx(() => {
       for (const id of itemIds) {
+        const rawItem = this.q.iById!.get(id) as RawItem | undefined;
+        let selfTimerTarget: string | undefined;
+        let timerId: string | undefined;
+        if (rawItem?.state === 'pending' && rawItem.kind === 'timer' && rawItem.timer_id) {
+          timerId = rawItem.timer_id;
+          const rawTimer = this.q.tGet!.get(rawItem.timer_id) as RawTimer | undefined;
+          if (rawTimer && rawTimer.made_by === `session:${rawTimer.target}`) {
+            selfTimerTarget = rawTimer.target;
+            if (enforceLimit && this.limits.maxConsecutiveSelfWakes > 0) {
+              const cur = toStreak(rawTimer.target, this.q.sGet!.get(rawTimer.target) as RawStreak | undefined);
+              if (cur.count >= this.limits.maxConsecutiveSelfWakes) {
+                throw new SelfWakeLimitError(rawTimer.target, cur.count, this.limits.maxConsecutiveSelfWakes);
+              }
+            }
+          }
+        }
         const res = this.q.iMarkDelivered!.run(at, id);
-        changed += Number(res.changes);
+        if (Number(res.changes) > 0) {
+          changed += Number(res.changes);
+          if (timerId !== undefined) {
+            this.q.tMarkDelivered!.run(at, timerId);
+          }
+          if (selfTimerTarget !== undefined) {
+            this.bumpStreakInTx(selfTimerTarget, at, false);
+          }
+        }
       }
     });
     return changed;
+  }
+
+  /**
+   * Atomically mark a single direct-timer item delivered, stamp `listen_timers.delivered_at`,
+   * and (when `isSelf`) increment `listen_wake_streaks.count` inside a nested `SAVEPOINT`.
+   * When `enforceLimit` is true and `streak.count >= maxConsecutiveSelfWakes`, throws
+   * `SelfWakeLimitError` so an enclosing `Hub.batch` rolls back `input.admitted`.
+   */
+  private markTimerDelivered(
+    itemId: string,
+    timerId: string,
+    target: string,
+    isSelf: boolean,
+    enforceLimit: boolean,
+    at = this.now(),
+  ): number {
+    let changed = 0;
+    this.tx(() => {
+      if (isSelf && enforceLimit && this.limits.maxConsecutiveSelfWakes > 0) {
+        const cur = toStreak(target, this.q.sGet!.get(target) as RawStreak | undefined);
+        if (cur.count >= this.limits.maxConsecutiveSelfWakes) {
+          throw new SelfWakeLimitError(target, cur.count, this.limits.maxConsecutiveSelfWakes);
+        }
+      }
+      const res = this.q.iMarkDelivered!.run(at, itemId);
+      this.q.tMarkDelivered!.run(at, timerId);
+      changed = Number(res.changes);
+      if (changed > 0 && isSelf) {
+        this.bumpStreakInTx(target, at, false);
+      }
+    });
+    return changed;
+  }
+
+  /** Settle a pending timer item as `'dropped'` and record `delivery_error` on its timer row atomically. */
+  settleTimerDropped(itemId: string, timerId: string, reason: string): void {
+    this.tx(() => {
+      this.q.iDropPending!.run(itemId);
+      this.q.tSetDeliveryError!.run(reason, timerId);
+    });
   }
 
   /**
@@ -926,22 +1142,26 @@ export class ListenManager {
   }
 
   /**
-   * Kick serialized push delivery for `target`. Guarantees at most one active delivery at a time
-   * per target session; items arriving mid-delivery are batched into the next delivery after the
-   * active one finishes.
+   * Kick serialized push delivery (and direct hosted timer delivery) for `target`. Guarantees at
+   * most one active delivery at a time per target session; items arriving mid-delivery are drained
+   * after the active one finishes.
    */
   triggerDelivery(target: string): void {
-    if (!this.started || this.stopped || !this.o.onDeliver) return;
+    if (!this.started || this.stopped || (!this.o.onDeliver && !this.o.onDeliverTimer)) return;
     if (this.inFlight.has(target)) {
       this.pendingRedeliver.add(target);
       return;
     }
-    const first = this.selectPushDelivery(target);
+    const first = this.selectNextDelivery(target);
     if (!first) return;
 
     this.inFlight.add(target);
     // Reserve the first batch's item IDs synchronously before returning so concurrent pullers cannot claim them.
-    for (const item of first.batch) this.inFlightItems.add(item.id);
+    if (first.kind === 'timer') {
+      this.inFlightItems.add(first.item.id);
+    } else {
+      for (const item of first.batch) this.inFlightItems.add(item.id);
+    }
     const run = this.runDeliveryLoop(target, first).finally(() => {
       this.inFlight.delete(target);
       this.activeDeliveries.delete(target);
@@ -949,33 +1169,101 @@ export class ListenManager {
     this.activeDeliveries.set(target, run);
   }
 
-  private async runDeliveryLoop(
-    target: string,
-    initial: { listener: Listener; batch: ListenItem[] },
-  ): Promise<void> {
-    let current: { listener: Listener; batch: ListenItem[] } | undefined = initial;
+  private async runDeliveryLoop(target: string, initial: DeliveryWork): Promise<void> {
+    let current: DeliveryWork | undefined = initial;
     let firstPass = true;
     while (!this.stopped && current) {
       this.pendingRedeliver.delete(target);
+      if (current.kind === 'timer') {
+        const { item, timer } = current;
+        if (!firstPass) this.inFlightItems.add(item.id);
+        firstPass = false;
+
+        const isSelf = timer.madeBy === `session:${target}`;
+        // Phase 2 pre-check: enforce self-wake cap even if multiple pre-armed timers fired in Phase 1.
+        if (isSelf && this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(target).count >= this.limits.maxConsecutiveSelfWakes) {
+          try {
+            this.tripSelfWakeLimit(target, timer.id, item.id);
+          } finally {
+            this.inFlightItems.delete(item.id);
+          }
+          current = this.selectNextDelivery(target);
+          continue;
+        }
+
+        let outcome: TimerDeliveryOutcome = 'deferred';
+        try {
+          outcome = await this.o.onDeliverTimer!(item, timer, () => this.markTimerDelivered(item.id, timer.id, target, isSelf, true));
+        } catch (err) {
+          if (err instanceof SelfWakeLimitError) {
+            outcome = { paused: 'self_wake_limit' };
+          } else {
+            this.o.onError?.(err, `deliverTimer:${target}:${timer.id}`);
+            outcome = 'deferred';
+          }
+        }
+
+        try {
+          if (outcome === 'delivered') {
+            // Conditional no-op when `decided` already committed; also closes Crash Point E duplicates.
+            this.markTimerDelivered(item.id, timer.id, target, isSelf, false);
+          } else if (typeof outcome === 'object' && 'settled' in outcome) {
+            this.settleTimerDropped(item.id, timer.id, outcome.reason);
+          } else if (typeof outcome === 'object' && 'paused' in outcome) {
+            this.tripSelfWakeLimit(target, timer.id, item.id);
+          }
+        } finally {
+          this.inFlightItems.delete(item.id);
+        }
+
+        if (outcome === 'deferred') {
+          this.wakePullers(target);
+          return;
+        }
+
+        current = this.selectNextDelivery(target);
+        continue;
+      }
+
       const { listener, batch } = current;
       if (!firstPass) {
         for (const item of batch) this.inFlightItems.add(item.id);
       }
       firstPass = false;
 
-      let outcome: PushDeliveryOutcome = 'deferred';
+      // Phase 2 pre-check for observed-target timer items delivered through an echo-consented listener.
+      const singleTimerItem = batch.length === 1 && batch[0]!.kind === 'timer' && batch[0]!.timerId ? batch[0]! : undefined;
+      const singleTimer = singleTimerItem?.timerId ? this.getTimer(singleTimerItem.timerId) : undefined;
+      const isSelfObservedTimer = singleTimer !== undefined && singleTimer.madeBy === `session:${target}`;
+      if (isSelfObservedTimer && this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(target).count >= this.limits.maxConsecutiveSelfWakes) {
+        try {
+          this.tripSelfWakeLimit(target, singleTimer.id, singleTimerItem!.id);
+        } finally {
+          for (const item of batch) this.inFlightItems.delete(item.id);
+        }
+        current = this.selectNextDelivery(target);
+        continue;
+      }
+
+      let outcome: PushDeliveryOutcome | 'paused_limit' = 'deferred';
       const batchIds = batch.map((item) => item.id);
       try {
-        outcome = await this.o.onDeliver!(listener, batch, (ids) => this.markDelivered(ids ?? batchIds));
+        outcome = await this.o.onDeliver!(listener, batch, (ids) => this.markDelivered(ids ?? batchIds, this.now(), true));
       } catch (err) {
-        this.o.onError?.(err, `deliver:${target}`);
-        outcome = 'deferred';
+        if (err instanceof SelfWakeLimitError) {
+          outcome = 'paused_limit';
+        } else {
+          this.o.onError?.(err, `deliver:${target}`);
+          outcome = 'deferred';
+        }
       }
 
       try {
         if (outcome === 'delivered') {
           // Conditional no-op when `onDeliver` already marked items delivered atomically (`WHERE state = 'pending'`).
-          this.markDelivered(batchIds);
+          this.markDelivered(batchIds, this.now(), false);
+        } else if (outcome === 'paused_limit') {
+          this.tripSelfWakeLimit(target, singleTimer?.id, singleTimerItem?.id);
         } else if (outcome === 'dead') {
           const now = this.now();
           this.q.lSetState!.run('dead', now, listener.id);
@@ -985,13 +1273,13 @@ export class ListenManager {
         for (const item of batch) this.inFlightItems.delete(item.id);
       }
 
-      if (outcome !== 'delivered') {
+      if (outcome !== 'delivered' && outcome !== 'paused_limit') {
         // 'deferred' or 'dead': items stay pending (if deferred, pullers can claim them or a later idle event retries).
         if (outcome === 'deferred') this.wakePullers(target);
         return;
       }
 
-      current = this.selectPushDelivery(target);
+      current = this.selectNextDelivery(target);
     }
   }
 
@@ -1001,13 +1289,143 @@ export class ListenManager {
     for (const wake of [...set]) wake();
   }
 
-  // ---- Durable follow-up timers -------------------------------------------
+  // ---- Durable follow-up timers & self-wake streak accounting -------------
 
-  addTimer(o: { target: string; delayMs?: number; fireAt?: number; note: string; madeBy: string; clientId?: string }): { ok: true; timer: ListenTimer } | { ok: false; code: 'bad_request' | 'limit'; message: string } {
+  getStreak(target: string): WakeStreak {
+    return toStreak(target, this.q.sGet!.get(target) as RawStreak | undefined);
+  }
+
+  resetStreak(target: string): void {
+    this.q.sReset!.run(target);
+  }
+
+  countActiveTimers(target: string, madeBy?: string): number {
+    if (madeBy !== undefined) {
+      return Number((this.q.tArmedCountByMaker!.get(target, madeBy) as { n: number }).n);
+    }
+    return Number((this.q.tArmedCount!.get(target) as { n: number }).n);
+  }
+
+  private bumpStreakInTx(target: string, at: number, enforceLimit: boolean): number {
+    const cur = toStreak(target, this.q.sGet!.get(target) as RawStreak | undefined);
+    if (enforceLimit && this.limits.maxConsecutiveSelfWakes > 0 && cur.count >= this.limits.maxConsecutiveSelfWakes) {
+      throw new SelfWakeLimitError(target, cur.count, this.limits.maxConsecutiveSelfWakes);
+    }
+    const next = cur.count + 1;
+    this.q.sUpsert!.run(target, next, at, cur.trippedAt ?? null, cur.pausedByLimit ? 1 : 0);
+    return next;
+  }
+
+  /**
+   * Atomically assert `streak.count < maxConsecutiveSelfWakes` and increment `count` inside an
+   * active SQLite transaction (e.g. `ScheduleDispatcher`'s `CommandHooks.decided`). Throws
+   * `SelfWakeLimitError` if the cap is already reached so `Hub.batch` rolls back `input.admitted`.
+   */
+  incrementSelfWakeStreakInTx(target: string, at = this.now()): number {
+    let next = 0;
+    this.tx(() => {
+      next = this.bumpStreakInTx(target, at, true);
+    });
+    return next;
+  }
+
+  /**
+   * Record one consecutive self-wake for `target` (used for agent self-turn schedules).
+   * If already at `maxConsecutiveSelfWakes`, trips the circuit-breaker and pauses remaining
+   * armed self-set timers for `target`.
+   */
+  recordSelfWake(
+    target: string,
+    at = this.now(),
+  ): { ok: true; count: number } | { ok: false; count: number; max: number; pausedCount: number; trippedAt: number } {
+    if (this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(target).count >= this.limits.maxConsecutiveSelfWakes) {
+      const tripped = this.tripSelfWakeLimit(target);
+      return {
+        ok: false,
+        count: tripped.count,
+        max: this.limits.maxConsecutiveSelfWakes,
+        pausedCount: tripped.pausedCount,
+        trippedAt: tripped.trippedAt,
+      };
+    }
+    const count = this.incrementSelfWakeStreakInTx(target, at);
+    return { ok: true, count };
+  }
+
+  /**
+   * Trip the consecutive self-wake circuit-breaker for `target`: optionally drops `pendingItemId`
+   * and pauses `triggerTimerId`, pauses all remaining `'armed'` self-set timers for `target`,
+   * records `paused_by_limit = 1` + `tripped_at` in `listen_wake_streaks`, and invokes
+   * `onSelfWakeLimit` once per trip.
+   */
+  tripSelfWakeLimit(
+    target: string,
+    triggerTimerId?: string,
+    pendingItemId?: string,
+  ): { count: number; pausedCount: number; trippedAt: number; newlyTripped: boolean } {
+    const now = this.now();
+    let count = 0;
+    let pausedCount = 0;
+    let trippedAt = now;
+    let newlyTripped = false;
+    this.tx(() => {
+      const cur = toStreak(target, this.q.sGet!.get(target) as RawStreak | undefined);
+      count = cur.count;
+      const alreadyTripped = cur.pausedByLimit && cur.trippedAt !== undefined;
+      trippedAt = alreadyTripped ? cur.trippedAt! : now;
+      newlyTripped = !alreadyTripped;
+
+      if (pendingItemId !== undefined) {
+        this.q.iDropPendingForPause!.run(pendingItemId);
+      }
+      if (triggerTimerId !== undefined) {
+        pausedCount += Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', triggerTimerId).changes);
+      }
+      // Pause ALL excess pending `'fired'` self-set timer items for `target` in the same transaction
+      // so simultaneous pre-armed batches report an exact `pausedCount` in the single WN-9 notice.
+      const pendingSelf = this.q.iPendingSelfTimers!.all(target, `session:${target}`) as { item_id: string; timer_id: string }[];
+      for (const row of pendingSelf) {
+        this.q.iDropPendingForPause!.run(row.item_id);
+        pausedCount += Number(this.q.tPauseForLimit!.run(now, 'self_wake_limit', row.timer_id).changes);
+      }
+      pausedCount += Number(this.q.tPauseSelfByTarget!.run(now, 'self_wake_limit', target, `session:${target}`).changes);
+      this.q.sUpsert!.run(target, cur.count, cur.lastWakeAt || now, trippedAt, 1);
+    });
+    if (this.started) this.scheduleNextTimer();
+    if (newlyTripped) {
+      try {
+        this.o.onSelfWakeLimit?.(target, count, pausedCount, trippedAt);
+      } catch (err) {
+        this.o.onError?.(err, `selfWakeLimit:${target}`);
+      }
+    }
+    return { count, pausedCount, trippedAt, newlyTripped };
+  }
+
+  pauseSelfTimersForTarget(target: string, reason: TimerPauseReason = 'self_wake_limit'): number {
+    const now = this.now();
+    const res = this.q.tPauseSelfByTarget!.run(now, reason, target, `session:${target}`);
+    const changed = Number(res.changes);
+    if (changed > 0 && this.started) this.scheduleNextTimer();
+    return changed;
+  }
+
+  addTimer(o: {
+    target: string;
+    delayMs?: number;
+    fireAt?: number;
+    note: string;
+    madeBy: string;
+    clientId?: string;
+    /** Owner and host callers bypass `minTimerDelayMs` (allowing short or immediate 0 ms timers). */
+    bypassMinDelay?: boolean;
+  }):
+    | { ok: true; timer: ListenTimer }
+    | { ok: false; code: 'bad_request' | 'limit' | 'self_wake_limit'; message: string; detail?: Record<string, unknown> } {
     const target = o.target.trim();
     const note = cleanOneLine(o.note, this.limits.timerNoteMaxChars);
     if (!target || !note) return { ok: false, code: 'bad_request', message: 'target and note are required' };
-    // P0-8: deduplicate by (target, madeBy, clientId) BEFORE checking `armedCount >= maxTimersPerTarget`.
+    // P0-8: deduplicate by (target, madeBy, clientId) BEFORE checking minDelay, streak, or quota.
     if (o.clientId !== undefined) {
       const prior = this.findTimerByClientId(target, o.madeBy, o.clientId);
       if (prior) return { ok: true, timer: prior };
@@ -1018,9 +1436,34 @@ export class ListenManager {
     if (fireAt - now > this.limits.maxTimerDelayMs) {
       return { ok: false, code: 'bad_request', message: `timer delay exceeds maximum (${Math.round(this.limits.maxTimerDelayMs / 86_400_000)} days)` };
     }
+    const isAgentCaller = o.madeBy.startsWith('session:');
+    if (isAgentCaller && !o.bypassMinDelay && this.limits.minTimerDelayMs > 0) {
+      const delayMs = fireAt - now;
+      if (delayMs < this.limits.minTimerDelayMs) {
+        const minSec = Math.round(this.limits.minTimerDelayMs / 1000);
+        const gotSec = Math.max(0, Math.round(delayMs / 1000));
+        return {
+          ok: false,
+          code: 'bad_request',
+          detail: { minDelayMs: this.limits.minTimerDelayMs },
+          message: `timer delay must be at least ${minSec}s (got ${gotSec}s); wait longer before checking again`,
+        };
+      }
+    }
+    const isSelf = o.madeBy === `session:${target}`;
+    if (isSelf && this.limits.maxConsecutiveSelfWakes > 0) {
+      const streak = this.getStreak(target);
+      if (streak.count >= this.limits.maxConsecutiveSelfWakes) {
+        return {
+          ok: false,
+          code: 'self_wake_limit',
+          message: `${target} reached ${streak.count}/${this.limits.maxConsecutiveSelfWakes} consecutive self-wakes without human or external-channel input; stop re-arming timers and wait for a person or outside event`,
+        };
+      }
+    }
     const armedCount = Number((this.q.tArmedCount!.get(target) as { n: number }).n);
     if (armedCount >= this.limits.maxTimersPerTarget) {
-      return { ok: false, code: 'limit', message: `${target} already has ${armedCount} armed timers (at most ${this.limits.maxTimersPerTarget})` };
+      return { ok: false, code: 'limit', message: `${target} already has ${armedCount} active timers (at most ${this.limits.maxTimersPerTarget})` };
     }
     const timer: ListenTimer = {
       id: mintId('lt'),
@@ -1032,7 +1475,22 @@ export class ListenManager {
       madeBy: o.madeBy,
       ...(o.clientId !== undefined ? { clientId: o.clientId } : {}),
     };
-    this.q.tPut!.run(timer.id, timer.target, timer.fireAt, timer.note, timer.state, timer.createdAt, null, null, timer.madeBy, timer.clientId ?? null);
+    this.q.tPut!.run(
+      timer.id,
+      timer.target,
+      timer.fireAt,
+      timer.note,
+      timer.state,
+      timer.createdAt,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      timer.madeBy,
+      timer.clientId ?? null,
+    );
     if (fireAt <= now) {
       this.fireDueTimers();
     } else if (this.started) {
@@ -1048,22 +1506,51 @@ export class ListenManager {
 
   listTimers(f: { target?: string; includeEnded?: boolean } = {}): ListenTimer[] {
     const rows = (f.target !== undefined ? this.q.tByTarget!.all(f.target) : this.q.tAll!.all()) as RawTimer[];
-    return rows.map(toTimer).filter((t) => f.includeEnded === true || t.state === 'armed');
+    return rows.map(toTimer).filter((t) => f.includeEnded === true || t.state === 'armed' || t.state === 'paused');
   }
 
   cancelTimer(id: string): ListenTimer | undefined {
     const cur = this.getTimer(id);
     if (!cur) return undefined;
-    if (cur.state !== 'armed') return cur;
+    if (cur.state !== 'armed' && cur.state !== 'paused') return cur;
     const now = this.now();
     this.q.tCancel!.run(now, id);
     if (this.started) this.scheduleNextTimer();
     return this.getTimer(id);
   }
 
+  pauseTimer(id: string, reason: TimerPauseReason = 'owner'): ListenTimer | undefined {
+    const cur = this.getTimer(id);
+    if (!cur) return undefined;
+    if (cur.state !== 'armed') return cur;
+    const now = this.now();
+    this.q.tPause!.run(now, reason, id);
+    if (this.started) this.scheduleNextTimer();
+    return this.getTimer(id);
+  }
+
+  resumeTimer(id: string, o: { resetStreak?: boolean } = {}): ListenTimer | undefined {
+    const cur = this.getTimer(id);
+    if (!cur) return undefined;
+    if (cur.state !== 'paused') return cur;
+    this.tx(() => {
+      this.q.tResume!.run(id);
+      if (o.resetStreak) {
+        this.q.sReset!.run(cur.target);
+      }
+    });
+    if (cur.fireAt <= this.now()) {
+      this.fireDueTimers();
+    } else if (this.started) {
+      this.scheduleNextTimer();
+    }
+    return this.getTimer(id);
+  }
+
   /**
    * Fire every armed timer whose `fireAt <= now()` atomically (marking timer fired + enqueuing
-   * the `timer` item in one SQLite transaction), then wake pullers and push listeners.
+   * the `timer` item in one SQLite transaction), enforcing `maxConsecutiveSelfWakes` in Phase 1,
+   * then wake pullers and push/direct-timer deliveries.
    */
   fireDueTimers(): ListenItem[] {
     const now = this.now();
@@ -1072,6 +1559,11 @@ export class ListenManager {
     const targets = new Set<string>();
 
     for (const r of due) {
+      const isSelf = r.made_by === `session:${r.target}`;
+      if (isSelf && this.limits.maxConsecutiveSelfWakes > 0 && this.getStreak(r.target).count >= this.limits.maxConsecutiveSelfWakes) {
+        this.tripSelfWakeLimit(r.target, r.id);
+        continue;
+      }
       const itemId = mintId('li');
       let created = false;
       this.tx(() => {
@@ -1104,13 +1596,22 @@ export class ListenManager {
         created = true;
       });
       if (created) {
-        fired.push(toItem(this.q.iById!.get(itemId) as RawItem));
+        const item = toItem(this.q.iById!.get(itemId) as RawItem);
+        const timer = this.getTimer(r.id);
+        fired.push(item);
+        if (timer) {
+          try {
+            this.o.onTimerFired?.(item, timer);
+          } catch (err) {
+            this.o.onError?.(err, `timerFired:${r.id}`);
+          }
+        }
         targets.add(r.target);
       }
     }
 
     for (const target of targets) {
-      if (this.selectPushDelivery(target)) this.triggerDelivery(target);
+      if (this.selectNextDelivery(target)) this.triggerDelivery(target);
       this.wakePullers(target);
     }
 

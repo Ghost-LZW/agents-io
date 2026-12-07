@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formatListenLine, LISTEN_LIMITS, type ListenItem } from '@agents-io/protocol';
-import { ListenManager, SqliteSessionLog, WaitDispatcher, WaitRegistry, Hub, waitNoticeLine } from '../src/index.js';
+import { ListenManager, SelfWakeLimitError, SqliteSessionLog, WaitDispatcher, WaitRegistry, Hub, waitNoticeLine } from '../src/index.js';
 
 const dirs: string[] = [];
 function tempDb(): string {
@@ -454,5 +454,260 @@ describe('ListenManager core guarantees (RF-16, RF-17)', () => {
     expect(delivered).toEqual(['early wake']);
     expect(mgr.pendingCount('s:boot')).toBe(0);
     mgr.close();
+  });
+
+  it('migrates legacy listen_timers additively (TS-7), protects pending timers from pendingCap eviction, and supports pause/resume/cancel #RF-16 #WN-3', () => {
+    const file = tempDb();
+    // Seed a legacy DB without paused_at / pause_reason / delivered_at / delivery_error or listen_wake_streaks.
+    const raw = new DatabaseSync(file);
+    raw.exec(`
+      CREATE TABLE listen_timers (
+        id TEXT PRIMARY KEY, target TEXT NOT NULL, fire_at INTEGER NOT NULL, note TEXT NOT NULL,
+        state TEXT NOT NULL, created_at INTEGER NOT NULL, fired_at INTEGER, cancelled_at INTEGER, made_by TEXT NOT NULL
+      );
+      INSERT INTO listen_timers VALUES ('lt_legacy', 's:a', 200000, 'legacy timer', 'armed', 100000, NULL, NULL, 'local:owner');
+    `);
+    raw.close();
+
+    let now = 150_000;
+    const mgr = new ListenManager({ path: file, now: () => now, limits: { pendingCap: 3, maxTimersPerTarget: 2, minTimerDelayMs: 60_000 } });
+    // Legacy timer survived additive migration and is armed.
+    expect(mgr.getTimer('lt_legacy')).toMatchObject({ id: 'lt_legacy', state: 'armed', note: 'legacy timer' });
+
+    // Agent minTimerDelayMs enforced; owner bypasses; clientId dedup runs BEFORE quota and minDelay.
+    expect(mgr.addTimer({ target: 's:a', delayMs: 30_000, note: 'too fast', madeBy: 'session:s:a' })).toMatchObject({
+      ok: false,
+      code: 'bad_request',
+      detail: { minDelayMs: 60_000 },
+    });
+    const t2 = mgr.addTimer({ target: 's:a', delayMs: 60_000, note: 'agent ok', madeBy: 'session:s:a', clientId: 'cid-a' });
+    expect(t2.ok).toBe(true);
+    // Pause counts toward maxTimersPerTarget=2 (armed + paused = 2).
+    const paused = mgr.pauseTimer(t2.ok ? t2.timer.id : '', 'owner');
+    expect(paused).toMatchObject({ state: 'paused', pauseReason: 'owner', pausedAt: now });
+    expect(mgr.listTimers({ target: 's:a' }).map((t) => t.state).sort()).toEqual(['armed', 'paused']);
+    expect(mgr.countActiveTimers('s:a')).toBe(2);
+    expect(mgr.addTimer({ target: 's:a', delayMs: 60_000, note: 'over cap', madeBy: 'session:s:a' })).toMatchObject({ ok: false, code: 'limit' });
+    // Dedup on clientId succeeds even at cap!
+    expect(mgr.addTimer({ target: 's:a', delayMs: 60_000, note: 'agent ok', madeBy: 'session:s:a', clientId: 'cid-a' })).toMatchObject({
+      ok: true,
+      timer: { id: t2.ok ? t2.timer.id : '' },
+    });
+    // Cancel accepts paused timers and frees quota.
+    expect(mgr.cancelTimer(t2.ok ? t2.timer.id : '')).toMatchObject({ state: 'cancelled' });
+    expect(mgr.countActiveTimers('s:a')).toBe(1);
+
+    // Resume of past-due timer triggers fireDueTimers immediately.
+    mgr.pauseTimer('lt_legacy', 'owner');
+    now = 250_000;
+    const resumed = mgr.resumeTimer('lt_legacy', { resetStreak: true });
+    expect(resumed?.state).toBe('fired');
+
+    // Flood pending notices past pendingCap=3: pending timer item MUST NEVER be evicted!
+    for (let i = 0; i < 6; i++) {
+      mgr.enqueue({ target: 's:a', kind: 'tell', expect: 'none', from: `s:other${i}`, summary: `notice ${i}`, skipRateCheck: true });
+    }
+    const items = mgr.claimBatch('s:a', 20).items;
+    expect(items.some((i) => i.kind === 'timer' && i.timerId === 'lt_legacy')).toBe(true);
+    mgr.close();
+  });
+
+  it('routes hosted timers via dedicated onDeliverTimer (excluding from generic input batching), leaves observed timers for listeners/pull, and enforces maxConsecutiveSelfWakes in Phase 1 & Phase 2 #WN-3 #RF-16 #RF-17', async () => {
+    const file = tempDb();
+    const log = new SqliteSessionLog({ path: file });
+    const hub = new Hub(log);
+    let now = 100_000;
+    const directDelivered: string[] = [];
+    const listenerDelivered: string[] = [];
+    const limitTrips: { target: string; count: number; pausedCount: number; trippedAt: number }[] = [];
+
+    const mgr = new ListenManager({
+      db: log.db,
+      now: () => now,
+      limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 2 },
+      isHostedTarget: (target) => target === 's:hosted',
+      onDeliver: (_listener, items) => {
+        listenerDelivered.push(...items.map((i) => `${i.target}:${i.kind}:${i.summary}`));
+        return 'delivered';
+      },
+      onDeliverTimer: (item, timer, markDelivered) => {
+        try {
+          hub.batch(() => {
+            hub.append(timer.target, {
+              ts: now,
+              level: 'primary',
+              audience: 'status',
+              durability: 'durable',
+              body: { t: 'input.admitted', inputId: `wake:timer:${timer.id}`, disposition: 'queued' },
+            });
+            markDelivered();
+          });
+          directDelivered.push(`${timer.id}:${timer.note}`);
+          return 'delivered';
+        } catch (err) {
+          if (err instanceof SelfWakeLimitError) return { paused: 'self_wake_limit' };
+          throw err;
+        }
+      },
+      onSelfWakeLimit: (target, count, pausedCount, trippedAt) => {
+        limitTrips.push({ target, count, pausedCount, trippedAt });
+      },
+    });
+    mgr.start();
+
+    // Even with an active `via: "input"` listener on `s:hosted`, timers MUST flow exclusively through `onDeliverTimer`!
+    mgr.addListener({ target: 's:hosted', channel: { via: 'input' }, kinds: ['tell', 'timer'], madeBy: 'local:owner' });
+    // Pre-arm 3 simultaneous self-set timers for the exact same fireAt (exceeds cap of 2!).
+    const t1 = mgr.addTimer({ target: 's:hosted', delayMs: 1000, note: 'w1', madeBy: 'session:s:hosted' });
+    const t2 = mgr.addTimer({ target: 's:hosted', delayMs: 1000, note: 'w2', madeBy: 'session:s:hosted' });
+    const t3 = mgr.addTimer({ target: 's:hosted', delayMs: 1000, note: 'w3', madeBy: 'session:s:hosted' });
+    expect(t1.ok && t2.ok && t3.ok).toBe(true);
+
+    // Also arm a timer on an observed target (`isHostedTarget === false`): must NOT use `onDeliverTimer`, stays pullable!
+    const obsT = mgr.addTimer({ target: 's:observed', delayMs: 1000, note: 'obs note', madeBy: 'local:owner' });
+    expect(obsT.ok).toBe(true);
+
+    now += 2000;
+    mgr.fireDueTimers();
+    await mgr.idle();
+
+    // Exactly 2 self-wakes delivered via `onDeliverTimer`, 0 via `onDeliver`; 3rd auto-paused by Phase 2!
+    expect(directDelivered).toHaveLength(2);
+    expect(listenerDelivered).toEqual([]);
+    expect(mgr.getStreak('s:hosted')).toMatchObject({ count: 2, pausedByLimit: true });
+    expect(mgr.getTimer(t3.ok ? t3.timer.id : '')).toMatchObject({ state: 'paused', pauseReason: 'self_wake_limit' });
+    expect(limitTrips).toHaveLength(1);
+    expect(limitTrips[0]).toMatchObject({ target: 's:hosted', count: 2, pausedCount: 1 });
+
+    // Arming another self-set timer while at cap is refused with `self_wake_limit`.
+    expect(mgr.addTimer({ target: 's:hosted', delayMs: 1000, note: 'blocked', madeBy: 'session:s:hosted' })).toMatchObject({
+      ok: false,
+      code: 'self_wake_limit',
+    });
+
+    // Observed target timer stayed pending in `listen_items` for pull!
+    const obsPulled = await mgr.next('s:observed', { once: true });
+    expect(obsPulled.items).toHaveLength(1);
+    expect(obsPulled.items[0]).toMatchObject({ kind: 'timer', summary: 'obs note' });
+
+    // Owner resume with `resetStreak: true` resets streak and immediately delivers the past-due paused timer t3!
+    mgr.resumeTimer(t3.ok ? t3.timer.id : '', { resetStreak: true });
+    await mgr.idle();
+    expect(directDelivered).toHaveLength(3);
+    expect(mgr.getStreak('s:hosted')).toMatchObject({ count: 1, pausedByLimit: false });
+
+    mgr.stop();
+    log.close();
+  });
+
+  it('Crash Point C & atomic SelfWakeLimitError rollback on onDeliverTimer, exact pausedCount across simultaneous excess timers, and observed-pane listener streak cap #WN-3 #RF-16 #RF-17', async () => {
+    const file = tempDb();
+    const log = new SqliteSessionLog({ path: file });
+    const hub = new Hub(log);
+    let now = 200_000;
+
+    // 1. Crash Point C: abort inside Hub.batch during `onDeliverTimer` rolls back input.admitted, listen_items, listen_timers.delivered_at, and streak!
+    let failOnce = true;
+    const trips: { target: string; count: number; pausedCount: number }[] = [];
+    const mgr = new ListenManager({
+      db: log.db,
+      now: () => now,
+      limits: { minTimerDelayMs: 0, maxConsecutiveSelfWakes: 2 },
+      isHostedTarget: (target) => target === 's:crashc' || target === 's:race',
+      onDeliver: (_listener, items, markDelivered) => {
+        hub.batch(() => {
+          hub.append(items[0]!.target, {
+            ts: now,
+            level: 'primary',
+            audience: 'status',
+            durability: 'durable',
+            body: { t: 'input.admitted', inputId: `wake:obs:${items[0]!.id}`, disposition: 'queued' },
+          });
+          markDelivered();
+        });
+        return 'delivered';
+      },
+      onDeliverTimer: (_item, timer, markDelivered) => {
+        try {
+          // For `s:race`, simulate streak concurrently hitting cap AFTER Phase 2 pre-check and BEFORE `decided` runs!
+          if (timer.target === 's:race') {
+            mgr.incrementSelfWakeStreakInTx('s:race', now);
+            mgr.incrementSelfWakeStreakInTx('s:race', now);
+          }
+          hub.batch(() => {
+            hub.append(timer.target, {
+              ts: now,
+              level: 'primary',
+              audience: 'status',
+              durability: 'durable',
+              body: { t: 'input.admitted', inputId: `wake:timer:${timer.id}`, disposition: 'queued' },
+            });
+            markDelivered();
+            if (timer.target === 's:crashc' && failOnce) {
+              failOnce = false;
+              throw new Error('simulated Crash Point C before COMMIT');
+            }
+          });
+          return 'delivered';
+        } catch (err) {
+          if (err instanceof SelfWakeLimitError) return { paused: 'self_wake_limit' };
+          return 'deferred';
+        }
+      },
+      onSelfWakeLimit: (target, count, pausedCount) => {
+        trips.push({ target, count, pausedCount });
+      },
+    });
+    mgr.start();
+
+    const tc = mgr.addTimer({ target: 's:crashc', delayMs: 1000, note: 'crash c', madeBy: 'session:s:crashc' });
+    expect(tc.ok).toBe(true);
+    const tcId = tc.ok ? tc.timer.id : '';
+    now += 2000;
+    mgr.fireDueTimers();
+    await mgr.idleTarget('s:crashc');
+
+    // First attempt rolled back ALL 4 writes!
+    expect(log.read('s:crashc', 0)).toEqual([]);
+    expect(mgr.pendingCount('s:crashc')).toBe(1);
+    expect(mgr.getTimer(tcId)?.deliveredAt).toBeUndefined();
+    expect(mgr.getStreak('s:crashc').count).toBe(0);
+
+    // Retry commits ALL 4 writes atomically once!
+    mgr.retryDeferred();
+    await mgr.idleTarget('s:crashc');
+    expect(log.read('s:crashc', 0).map((e) => e.body.t)).toEqual(['input.admitted']);
+    expect(mgr.pendingCount('s:crashc')).toBe(0);
+    expect(mgr.getTimer(tcId)?.deliveredAt).toBe(now);
+    expect(mgr.getStreak('s:crashc').count).toBe(1);
+
+    // 2. SelfWakeLimitError thrown INSIDE Hub.batch / decided rolls back `input.admitted` and pauses all excess timers accurately!
+    const tr1 = mgr.addTimer({ target: 's:race', delayMs: 1000, note: 'r1', madeBy: 'session:s:race' });
+    const tr2 = mgr.addTimer({ target: 's:race', delayMs: 1000, note: 'r2', madeBy: 'session:s:race' });
+    expect(tr1.ok && tr2.ok).toBe(true);
+    now += 2000;
+    mgr.fireDueTimers();
+    await mgr.idleTarget('s:race');
+    // `input.admitted` was rolled back cleanly; BOTH pending fired timers were paused in one transaction (`pausedCount === 2`)!
+    expect(log.read('s:race', 0)).toEqual([]);
+    expect(mgr.getTimer(tr1.ok ? tr1.timer.id : '')).toMatchObject({ state: 'paused', pauseReason: 'self_wake_limit' });
+    expect(mgr.getTimer(tr2.ok ? tr2.timer.id : '')).toMatchObject({ state: 'paused', pauseReason: 'self_wake_limit' });
+    expect(trips.find((x) => x.target === 's:race')).toEqual({ target: 's:race', count: 2, pausedCount: 2 });
+
+    // 3. Observed target (`isHostedTarget === false`) with echo-consented `line` listener also enforces maxConsecutiveSelfWakes across simultaneous batch!
+    mgr.addListener({ target: 's:obs-cap', channel: { via: 'line' }, kinds: ['timer'], madeBy: 'local:owner' });
+    for (let i = 0; i < 4; i++) {
+      expect(mgr.addTimer({ target: 's:obs-cap', delayMs: 1000, note: `obs-${i}`, madeBy: 'session:s:obs-cap' }).ok).toBe(true);
+    }
+    now += 2000;
+    mgr.fireDueTimers();
+    await mgr.idleTarget('s:obs-cap');
+    // Only 2 delivered, 2 remaining paused in one transaction (`pausedCount === 2`), streak capped at 2!
+    expect(log.read('s:obs-cap', 0)).toHaveLength(2);
+    expect(mgr.getStreak('s:obs-cap')).toMatchObject({ count: 2, pausedByLimit: true });
+    expect(trips.find((x) => x.target === 's:obs-cap')).toEqual({ target: 's:obs-cap', count: 2, pausedCount: 2 });
+
+    mgr.stop();
+    log.close();
   });
 });

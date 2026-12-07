@@ -19,7 +19,7 @@ const names = [
   // Waits (docs/design/waited-on; HOSTS §4.15)
   'Wait', 'WaitAddRequest', 'WaitNotice', 'NoticesReadResult',
   // Agent wake, listen, timers, tell & ask (docs/design/agent-reach §13–§14; HOSTS §4.35)
-  'Listener', 'ListenItem', 'ListenTimer', 'ListenConsent', 'SessionTellResult', 'SessionAskResult', 'ListenListResult', 'ListenNextResult',
+  'Listener', 'ListenItem', 'ListenTimer', 'ListenTimerState', 'TimerPauseReason', 'ListenConsent', 'SessionTellResult', 'SessionAskResult', 'ListenListResult', 'ListenNextResult',
   // Dispatches (HOSTS §4.37; EX-9)
   'DispatchRecord', 'DispatchedQuery', 'DispatchedAnswer',
   // Feed channel deliveries (HOSTS §4.41; FD-1..FD-5)
@@ -27,7 +27,7 @@ const names = [
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',
-  'ResolveCalloutAnswer', 'ReviewCalloutAnswer', 'OutboundCalloutAnswer', 'TurnContextView', 'InboundRedispatchResult', 'SessionCompactResult', 'DeliverUpdateResult', 'ConversationCreateResult', 'MessageAckResult', 'ScheduleDraft', 'ScheduleView', 'SchedulePutResult', 'ScheduleRemoveResult', 'ScheduleListResult', 'HistoryReadResult',
+  'ResolveCalloutAnswer', 'ReviewCalloutAnswer', 'OutboundCalloutAnswer', 'TurnContextView', 'InboundRedispatchResult', 'SessionCompactResult', 'DeliverUpdateResult', 'ConversationCreateResult', 'MessageAckResult', 'ScheduleDraft', 'ScheduleView', 'SchedulePutResult', 'ScheduleRemoveResult', 'ScheduleListResult', 'SchedulePauseResult', 'ScheduleResumeResult', 'TimersListAnswer', 'TimerPauseResult', 'TimerResumeResult', 'TimerCancelResult', 'HistoryReadResult',
   // Test hooks (AIO_TEST_HOOKS=1 only; HOSTS §4.3)
   'TestReplayResult', 'TestFaultResult',
   // U20: the exit check of an outbound.scoped host

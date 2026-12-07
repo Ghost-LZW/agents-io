@@ -2403,7 +2403,6 @@
         "v",
         "type",
         "id",
-        "target",
         "note"
       ],
       "properties": {
@@ -2424,7 +2423,7 @@
           "type": "string"
         },
         "delayMs": {
-          "minimum": 100,
+          "minimum": 0,
           "maximum": 604800000,
           "type": "integer"
         },
@@ -2487,6 +2486,58 @@
         },
         "type": {
           "const": "listen.timer.cancel",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.timer.pause",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "timerId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "listen.timer.resume",
           "type": "string"
         },
         "id": {

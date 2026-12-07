@@ -17,10 +17,13 @@ import {
   ListenTimerAddRequest,
   ListenTimerCancelRequest,
   ListenTimerListRequest,
+  ListenTimerPauseRequest,
+  ListenTimerResumeRequest,
   ScheduleDraft,
   SessionAskRequest,
   SessionTellRequest,
   WaitAddRequest,
+  watchSourceKind,
   check,
   errors,
   type CallerWhoamiAnswer,
@@ -110,7 +113,9 @@ import {
   type InfoBasis,
   type InputRecord,
   type InputSource,
+  type KernelTimers,
   type ListenItem,
+  type ListenTimer,
   type LiveEndpoint,
   type LiveSpeaker,
   type LiveStartArgs,
@@ -163,6 +168,7 @@ import {
   type KernelSendResult,
   type KernelSessionRun,
   type RunSpec,
+  type ScheduleView,
   type SessionLaunch,
   type SessionPrepare,
   type SessionPrepareResult,
@@ -226,9 +232,12 @@ import {
   ScheduleDispatcher,
   ScheduleError,
   ScheduleRegistry,
+  SelfWakeLimitError,
   creatorOf,
+  isPersonHere,
   shortestMinutes,
   type Schedule,
+  type TimerDeliveryOutcome,
   WatchDispatcher,
   WatchRegistry,
   defaultPolicy,
@@ -302,7 +311,7 @@ import { RUN_RULE, Runs, type RunOverrides } from './runs.js';
 import { DispatchStore, dispatchStateOfRun, toDispatchWaiter } from './dispatches.js';
 import { DEFAULT_WAITS, KernelWaits } from './waits.js';
 import { FeedDeliverer } from './feed-deliverer.js';
-import { KernelListen, type KernelListenDeps, type TargetInfo } from './listen.js';
+import { KernelListen, type KernelListenDeps, type TargetInfo, type TimerResumeCheck } from './listen.js';
 import { SessionTokenStore } from './session-tokens.js';
 import { runCommand, type CommandHost, type CommandReply, type CommandTable } from './commands.js';
 import { capsLine, deriveSessionCaps } from './session-caps.js';
@@ -420,7 +429,7 @@ export interface GatewayOptions {
   /** Serve the local client socket (default true). */
   listen?: boolean;
   /** Optional overrides/hooks for `KernelListen` (limits, clock, pane echo/typing test doubles). */
-  reachListen?: Partial<Pick<KernelListenDeps, 'limits' | 'now' | 'checkPaneEcho' | 'deliverPaneLine' | 'deliverExit' | 'isSharedSession' | 'targetInfo'>>;
+  reachListen?: Partial<Pick<KernelListenDeps, 'limits' | 'now' | 'checkPaneEcho' | 'deliverPaneLine' | 'deliverExit' | 'isSharedSession' | 'targetInfo' | 'isMachineLive' | 'canResumeForTimer'>>;
   /** Every host output-tool call (debugging; e2e checks what harnesses send in `_meta`). */
   onToolCall?: (e: { sessionKey: string; tool: string; meta: Record<string, unknown> | undefined; ok: boolean; error?: string; provenance?: TurnProvenance }) => void;
   /** Tee of raw harness events per session (conformance checks). */
@@ -1250,6 +1259,20 @@ export class Gateway {
       deliverUpdate: (name, f, backend) => this.deliverUpdate(name, f, backend),
       ackMessage: (f, backend) => this.ackMessage(f, backend),
       schedule: (name, f) => this.hostSchedule(name, f),
+      timers: {
+        list: (f) => ({
+          ok: true,
+          value: this.listAllTimersAndSchedules({
+            ...(f.sessionKey !== undefined ? { sessionKey: f.sessionKey } : {}),
+            ...(f.includeEnded !== undefined ? { includeEnded: f.includeEnded } : {}),
+          }),
+        }),
+        pauseTimer: (hostName, f) => this.hostTimerOp(hostName, 'pause', f.timerId),
+        resumeTimer: (hostName, f) => this.hostTimerOp(hostName, 'resume', f.timerId),
+        cancelTimer: (hostName, f) => this.hostTimerOp(hostName, 'cancel', f.timerId),
+        pauseSchedule: (hostName, f) => this.hostSchedulePauseResume(hostName, 'pause', f.scheduleId),
+        resumeSchedule: (hostName, f) => this.hostSchedulePauseResume(hostName, 'resume', f.scheduleId),
+      },
       history: (f, backend) => this.hostHistory(f, backend),
       createConversation: (f) => this.createConversation(f),
       prepareSession: (f) => this.prepareSession(f),
@@ -1399,10 +1422,23 @@ export class Gateway {
       knownTarget: (target) => this.knownListenTarget(target),
       isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
       targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
+      isHostedTarget: (target) => {
+        if (rl?.targetInfo) {
+          const info = rl.targetInfo(target);
+          if (info?.observed) return false;
+        }
+        return this.isHostedTarget(target);
+      },
+      canResumeForTimer: (target) => (rl?.canResumeForTimer ? rl.canResumeForTimer(target) : this.canResumeForTimer(target)),
+      isMachineLive: (machine) => (rl?.isMachineLive ? rl.isMachineLive(machine) : this.isMachineLive(machine)),
       deliverSystemInput: (target, text, items, markDelivered) => this.deliverListenSystemInput(target, text, items, markDelivered),
-      deliverPaneLine: (target, line, items) => (rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items) : this.deliverListenPaneLine(target, line)),
+      deliverTimerInput: (target, text, item, timer, channelContext, markDelivered) =>
+        this.deliverListenTimerInput(target, text, item, timer, channelContext, markDelivered),
+      deliverPaneLine: (target, line, items, markDelivered) =>
+        rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items, markDelivered) : this.deliverListenPaneLine(target, line, items, markDelivered),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
+      onSelfWakeLimit: (target) => this.schedules.pauseAgentTurnSchedulesForSession(target, 'self_wake_limit').length,
       onAskDispatched: (info) => {
         this.dispatches.record({
           kind: 'request',
@@ -1425,7 +1461,12 @@ export class Gateway {
           this.log('warn', `dispatches: markAnswerListenerGone(${sessionKey}) failed: ${(err as Error).message}`);
         }
       },
-      ...(rl?.limits ? { limits: rl.limits } : {}),
+      limits: {
+        maxTimersPerTarget: c.policy.timerLimit,
+        minTimerDelayMs: Math.round(c.policy.timerMinSeconds * 1000),
+        maxConsecutiveSelfWakes: c.policy.maxConsecutiveSelfWakes,
+        ...rl?.limits,
+      },
       ...(rl?.now ? { now: rl.now } : {}),
       log: (level, msg, data) => this.log(level, msg, data),
     });
@@ -1467,6 +1508,9 @@ export class Gateway {
     // Retry deferred wake deliveries when a session finishes a turn or goes idle; mark listeners dead when a session ends.
     this.hub.onEvent((e) => {
       const b = e.body;
+      if (b.t === 'input.admitted' && b.disposition !== 'observe_only' && b.input && this.shouldResetSelfWakeStreak(b.input)) {
+        this.listen.resetStreak(e.sessionKey);
+      }
       if (b.t === 'notice' && b.code === 'session_ended') {
         this.listen.markTargetDead(e.sessionKey);
         this.liveTurns.delete(e.sessionKey);
@@ -1521,6 +1565,43 @@ export class Gateway {
       replyRoute: (key) => this.homeRoute(key),
       send: (s, operationId) => this.sendScheduled(s, operationId),
       toHost: (s, input) => this.scheduledToHost(s, input),
+      beforeTurnFire: (s) => {
+        const key = s.target?.sessionKey;
+        if (!key || s.action !== 'turn' || s.createdBy !== `session:${key}`) return { action: 'allow' };
+        const max = this.listen.manager.limits.maxConsecutiveSelfWakes;
+        if (max <= 0) return { action: 'allow' };
+        const streak = this.listen.manager.getStreak(key);
+        if (streak.count >= max) {
+          const trip = this.listen.manager.tripSelfWakeLimit(key);
+          // Even if the limit was already tripped earlier (`newlyTripped === false`), unconditionally
+          // pause agent self-turn schedules (and delete `schedule_firing`) so `ScheduleDispatcher`
+          // never spins in a 0ms loop or leaks a firing marker.
+          if (!trip.newlyTripped) {
+            this.schedules.pauseAgentTurnSchedulesForSession(key, 'self_wake_limit');
+          }
+          return { action: 'skip' };
+        }
+        const nextCount = streak.count + 1;
+        const footer =
+          nextCount === max
+            ? `[self-wake ${nextCount}/${max}: further self-wakes are blocked until a person or outside event arrives]`
+            : undefined;
+        return {
+          action: 'allow',
+          ...(footer ? { footer } : {}),
+          decided: (res) => {
+            if (res.ok) this.listen.manager.incrementSelfWakeStreakInTx(key);
+          },
+        };
+      },
+      onTurnSelfWakeLimit: (s) => {
+        const key = s.target?.sessionKey;
+        if (!key) return;
+        const trip = this.listen.manager.tripSelfWakeLimit(key);
+        if (!trip.newlyTripped) {
+          this.schedules.pauseAgentTurnSchedulesForSession(key, 'self_wake_limit');
+        }
+      },
       onFired: (s, input) => this.onScheduleFired(s, input),
       onError: (err, id, retryInMs) => this.log('warn', `schedule ${id}: ${(err as Error).message}${retryInMs !== undefined ? `; tried again in ${Math.round(retryInMs / 1000)} s` : ''}`),
       onFailed: (s, scheduledAt, err, kept) => this.scheduleFailed(s, scheduledAt, err, kept),
@@ -1764,6 +1845,74 @@ export class Gateway {
         const who = creatorOf(origin);
         return gw().listSchedules().filter((s) => s.createdBy === who);
       },
+      // Durable follow-up timers and unified owner-scoped timer/schedule controls (`KernelContext.timers`, feature `timers.wake`).
+      timers: {
+        add: async (sessionKey, draft) => {
+          const origin = agentOrigin(sessionKey, gw().agentOfSession(sessionKey));
+          const r = await gw().listen.addTimer(origin, {
+            target: sessionKey,
+            ...(draft.delayMs !== undefined ? { delayMs: draft.delayMs } : {}),
+            ...(draft.fireAt !== undefined ? { fireAt: draft.fireAt } : {}),
+            note: draft.note,
+            ...(draft.clientId !== undefined ? { clientId: draft.clientId } : {}),
+          });
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+          return r.value as ListenTimer;
+        },
+        list: (sessionKey, opts) => {
+          const origin = agentOrigin(sessionKey, gw().agentOfSession(sessionKey));
+          const r = gw().listen.listTimers(origin, {
+            target: sessionKey,
+            ...(opts?.includeEnded !== undefined ? { includeEnded: opts.includeEnded } : {}),
+          });
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+          const streak = gw().listen.manager.getStreak(sessionKey);
+          return {
+            timers: r.value as ListenTimer[],
+            streak: { count: streak.count, max: gw().listen.manager.limits.maxConsecutiveSelfWakes },
+          };
+        },
+        cancel: async (sessionKey, timerId) => {
+          const origin = agentOrigin(sessionKey, gw().agentOfSession(sessionKey));
+          const r = await gw().listen.cancelTimer(origin, { timerId });
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+          return r.value as ListenTimer;
+        },
+        listAll: (_origin, filter) => gw().listAllTimersAndSchedules(filter),
+        pause: async (origin, id, kind) => {
+          const resolved = gw().resolveTimerOrScheduleKind(id, kind);
+          if (resolved === 'timer') {
+            const r = await gw().listen.pauseTimer(origin, { timerId: id });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+            return { kind: 'timer', timer: r.value as ListenTimer };
+          }
+          const r = await gw().pauseSchedule(origin, id);
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+          return { kind: 'schedule', schedule: r.schedule };
+        },
+        resume: async (origin, id, kind) => {
+          const resolved = gw().resolveTimerOrScheduleKind(id, kind);
+          if (resolved === 'timer') {
+            const r = await gw().listen.resumeTimer(origin, { timerId: id });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+            return { kind: 'timer', timer: r.value as ListenTimer };
+          }
+          const r = await gw().resumeSchedule(origin, id);
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+          return { kind: 'schedule', schedule: r.schedule };
+        },
+        cancelAs: async (origin, id, kind) => {
+          const resolved = gw().resolveTimerOrScheduleKind(id, kind);
+          if (resolved === 'timer') {
+            const r = await gw().listen.cancelTimer(origin, { timerId: id });
+            if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code, ...(r.detail ? { detail: r.detail } : {}) });
+            return { kind: 'timer', timer: r.value as ListenTimer };
+          }
+          const r = await gw().removeSchedule(origin, id);
+          if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code });
+          return { kind: 'schedule', scheduleId: id, removed: r.removed };
+        },
+      } satisfies KernelTimers,
       // Decision 6: the agent decides when a conversation moves to another topic (the handover is the kernel's, TP-1).
       rotateTopic: (key, turnId, a) => gw().handOverTurn(key, turnId, a.operationId, (turn) => gw().rotateTopic(key, turn, a)),
       switchTopic: (key, turnId, a) => gw().handOverTurn(key, turnId, a.operationId, (turn) => gw().switchTopicFor(key, turn, a.topicId)),
@@ -4787,10 +4936,14 @@ ${a.summary}` }],
       });
   }
 
-  /** How many watches and schedules a session's agent keeps (created as `agentIdentity`): get_channel_context's `abilities`. */
-  private kept(sessionKey: string): { watches: number; schedules: number } {
+  /** How many watches, schedules, and timers a session's agent keeps (created as `agentIdentity`): get_channel_context's `abilities`. */
+  private kept(sessionKey: string): { watches: number; schedules: number; timers: number } {
     const me = agentIdentity(sessionKey);
-    return { watches: this.listWatches(sessionKey).filter((w) => w.createdBy === me).length, schedules: this.listSchedules(sessionKey).filter((s) => s.createdBy === me).length };
+    return {
+      watches: this.listWatches(sessionKey).filter((w) => w.createdBy === me).length,
+      schedules: this.listSchedules(sessionKey).filter((s) => s.createdBy === me).length,
+      timers: this.listen.manager.countActiveTimers(sessionKey, me),
+    };
   }
 
   /**
@@ -9001,6 +9154,14 @@ ${a.summary}` }],
         if (!check(ListenTimerCancelRequest, raw)) return badSchema(ListenTimerCancelRequest, raw);
         return nonRetryable(await this.listen.cancelTimer(origin, raw));
       }
+      case 'listen.timer.pause': {
+        if (!check(ListenTimerPauseRequest, raw)) return badSchema(ListenTimerPauseRequest, raw);
+        return nonRetryable(await this.listen.pauseTimer(origin, raw));
+      }
+      case 'listen.timer.resume': {
+        if (!check(ListenTimerResumeRequest, raw)) return badSchema(ListenTimerResumeRequest, raw);
+        return nonRetryable(await this.listen.resumeTimer(origin, raw));
+      }
       case 'session.tell': {
         if (!check(SessionTellRequest, raw)) return badSchema(SessionTellRequest, raw);
         return nonRetryable(await this.listen.tell(origin, raw));
@@ -9148,6 +9309,85 @@ ${a.summary}` }],
     return this.listen.manager.getConsent(target).state !== 'none';
   }
 
+  /** Whether `target` is a hosted session (local/remote headless or hosted pane `origin: 'pane'`) eligible for direct self-wake timers. */
+  private isHostedTarget(target: string): boolean {
+    return this.knownListenTarget(target) && !this.isObservedSession(target);
+  }
+
+  /** Whether `machine` currently has a live connection (`local` / `undefined` is always live). */
+  private isMachineLive(machine: string | undefined): boolean {
+    if (!machine || machine === LOCAL_MACHINE) return true;
+    const m = this.machines().find((x) => x.name === machine);
+    return m?.state === 'ready';
+  }
+
+  /**
+   * Classify whether a hosted session can be resumed for a due follow-up timer (aligned with
+   * `adoptRunningTurns` on `endedAt`). Approved offline remote machines are resumable so the
+   * wake enters `Lane`'s away gate; revoked/missing machines settle cleanly as `machine_revoked`.
+   */
+  private canResumeForTimer(target: string): TimerResumeCheck {
+    const row = this.index.get(target);
+    if (row?.endedAt !== undefined) return { resumable: false, reason: 'session_ended' };
+    if (target.startsWith('run:') && !this.lanes.has(target)) return { resumable: false, reason: 'session_ended' };
+    if (this.index.archivedAt(target) !== undefined) return { resumable: false, reason: 'session_archived' };
+    if (this.isSharedListenSession(target)) return { resumable: false, reason: 'shared_session' };
+    try {
+      this.pickAgent(target, undefined);
+    } catch (e) {
+      if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+        return { resumable: false, reason: 'agent_unavailable' };
+      }
+    }
+    const snap = this.hub.snapshot(target);
+    const placement = this.placementOf(target, snap.harness, row);
+    if (placement.machine && placement.machine !== LOCAL_MACHINE) {
+      const m = this.machines().find((x) => x.name === placement.machine);
+      if (!m) return { resumable: false, reason: 'machine_revoked' };
+    }
+    return { resumable: true };
+  }
+
+  /**
+   * Whether an admitted input resets the target session's consecutive self-wake streak (§3.3):
+   * - Identified human input (`isPersonHere`) NOT from `deliverListenPaneLine` and NOT `origin.self`,
+   * - External webhook / channel / provider watch trigger (never agent-to-agent `tell`/`ask`/`a2a`,
+   *   and never internal `agentEvent` / `schedule` watches including `origin.adapter === 'watch'` digests),
+   * - Owner- or host-created timer or schedule (`madeBy`/`createdBy` not starting with `'session:'`).
+   */
+  private shouldResetSelfWakeStreak(input: InputRecord): boolean {
+    if (input.origin.self === true) return false;
+    if (input.channelContext?.listenPaneLine === true) return false;
+    if (input.origin.adapter === 'agent-event') return false;
+    if (isPersonHere(input)) return true;
+    if (input.origin.kind === 'agent' || input.origin.kind === 'peer') return false;
+    const src = input.source?.kind;
+    if (src === 'inbox_wake' || src === 'a2a' || src === 'agent_send' || src === 'conversation_relay' || src === 'task_handoff') return false;
+    if (src === 'webhook' || src === 'pr_event' || src === 'extension_event' || src === 'channel') return true;
+    if (src === 'timer') {
+      const madeBy = typeof input.channelContext?.madeBy === 'string' ? input.channelContext.madeBy : undefined;
+      if (madeBy !== undefined) return !madeBy.startsWith('session:');
+      const createdBy = typeof input.channelContext?.createdBy === 'string' ? input.channelContext.createdBy : undefined;
+      if (createdBy !== undefined) return !createdBy.startsWith('session:');
+      return false;
+    }
+    if (typeof input.channelContext?.watch === 'string') {
+      if (input.origin.adapter === 'agent-event' || input.origin.adapter === 'schedule') return false;
+      const watchId = input.channelContext.watch;
+      const w = this.watches.registry.get(watchId) ?? this.watches.registry.bindingDigest(watchId);
+      if (w) {
+        const kind = watchSourceKind(w.source);
+        return kind === 'channel' || kind === 'provider' || kind === 'webhook';
+      }
+      if (input.origin.adapter === 'watch') {
+        const ws = typeof input.channelContext.watchSource === 'string' ? input.channelContext.watchSource : '';
+        if (!ws || ws.startsWith('agentEvent:') || ws.startsWith('agent-event:') || ws.startsWith('schedule:')) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
   /**
    * RF-16: true when `target` is a shared conversation (group/channel or non-owner human participants).
    * Agent tells, asks, and automatic push delivery are refused for shared conversations.
@@ -9193,6 +9433,7 @@ ${a.summary}` }],
     return {
       observed,
       supportsExit,
+      ended: row?.endedAt !== undefined,
       ...(pane ? { pane } : {}),
       ...(machine ? { machine } : {}),
       ...(harnessKind ? { harnessKind } : {}),
@@ -9215,7 +9456,13 @@ ${a.summary}` }],
     let lane: Lane;
     try {
       lane = this.lanes.get(target) ?? (await this.laneAfterClose(target));
-    } catch {
+    } catch (e) {
+      if (
+        e instanceof LaneUnavailableError &&
+        (e.code === 'agent_unavailable' || e.code === 'launch_conflict' || e.code === 'not_found')
+      ) {
+        return 'dead';
+      }
       return 'deferred';
     }
     const maxHop = items.reduce((m, i) => Math.max(m, i.hop ?? 0), 0);
@@ -9254,25 +9501,136 @@ ${a.summary}` }],
   }
 
   /**
+   * Deliver ONE direct follow-up timer wake as a queued `system` input (`wake:timer:<timerId>`)
+   * with atomic SQLite commit of `input.admitted` + `listen_items.state = 'delivered'` +
+   * `listen_timers.delivered_at` + self-wake streak increment inside `Hub.batch` (WN-3 + RS-6).
+   */
+  private async deliverListenTimerInput(
+    target: string,
+    text: string,
+    item: ListenItem,
+    timer: ListenTimer,
+    channelContext: Record<string, string | number | boolean>,
+    markDelivered?: () => void,
+  ): Promise<TimerDeliveryOutcome> {
+    if (this.index.get(target)?.endedAt !== undefined) return { settled: 'dropped', reason: 'session_ended' };
+    if (target.startsWith('run:') && !this.lanes.has(target)) return { settled: 'dropped', reason: 'session_ended' };
+    let lane: Lane;
+    try {
+      lane = this.lanes.get(target) ?? (await this.laneAfterClose(target));
+    } catch (e) {
+      if (
+        e instanceof LaneUnavailableError &&
+        (e.code === 'agent_unavailable' || e.code === 'launch_conflict' || e.code === 'not_found')
+      ) {
+        return { settled: 'dropped', reason: e.code };
+      }
+      return 'deferred';
+    }
+    const inputId = `wake:timer:${item.timerId ?? timer.id}`;
+    const input: InputRecord = {
+      inputId,
+      origin: {
+        kind: 'system',
+        principal: { id: 'system:timer', labels: ['system'] },
+        evidence: 'device_only',
+        via: `timer:${timer.id}`,
+        adapter: 'timer',
+      },
+      content: [{ type: 'text', text }],
+      replyRoute: this.homeRoute(target) ?? localRoute(target),
+      source: { kind: 'timer' },
+      channelContext,
+    };
+    try {
+      const r = await lane.command(
+        { type: 'input', sessionKey: target, input, mode: 'queue' },
+        markDelivered
+          ? {
+              decided: (res) => {
+                if (res.ok) markDelivered();
+              },
+            }
+          : undefined,
+      );
+      if (r.ok) return 'delivered';
+      if (r.reason === 'not_found' || r.reason === 'session_ended' || r.reason === 'observe_gone') {
+        return { settled: 'dropped', reason: r.reason };
+      }
+      return 'deferred';
+    } catch (e) {
+      if (e instanceof SelfWakeLimitError) return { paused: 'self_wake_limit' };
+      throw e;
+    }
+  }
+
+  /**
    * Deliver ONE framed single line (≤ 200 chars) to an echo-consented observed pane through the
    * checked OV-4 pane input path (never raw keystrokes, never queued behind a running turn:
-   * if busy/blocked, returns `'deferred'` so items stay queued until the pane is idle).
+   * if busy/offline/blocked, returns `'deferred'` so items stay queued until the pane is idle).
+   * Uses a deterministic `inputId`, atomic `CommandHooks.decided`, and `listenPaneLine: true`
+   * so consented pane wakes neither double-type across a crash nor reset the self-wake streak.
    */
-  private async deliverListenPaneLine(target: string, line: string): Promise<'delivered' | 'deferred' | 'dead'> {
+  private async deliverListenPaneLine(
+    target: string,
+    line: string,
+    items: ListenItem[] = [],
+    markDelivered?: () => void,
+  ): Promise<'delivered' | 'deferred' | 'dead'> {
     if (this.index.get(target)?.endedAt !== undefined) return 'dead';
+    const info = this.listenTargetInfo(target);
+    if (!this.isMachineLive(info?.machine)) return 'deferred';
     const snap = this.hub.snapshot(target);
     // OV-4 / RF-17: never queue a pane wake line behind an active turn or queued inputs; retry once idle.
     if (this.lanes.get(target)?.currentTurn() || snap.turn || snap.queued.length > 0) return 'deferred';
-    const r = await this.command(
-      { type: 'input', sessionKey: target, mode: 'queue', input: { content: [{ type: 'text', text: line }] } },
-      this.localOrigin(target),
-    );
-    if (!r.ok) {
-      if (r.code === 'not_found' || r.code === 'session_ended' || r.code === 'observe_gone') return 'dead';
+    let lane: Lane;
+    try {
+      lane = this.lanes.get(target) ?? (await this.laneAfterClose(target));
+    } catch (e) {
+      if (
+        e instanceof LaneUnavailableError &&
+        (e.code === 'agent_unavailable' || e.code === 'launch_conflict' || e.code === 'not_found')
+      ) {
+        return 'dead';
+      }
       return 'deferred';
     }
-    const disp = (r.value as { disposition?: string } | undefined)?.disposition;
-    if (disp === 'queued') return 'deferred';
+    // Re-check idle state synchronously right after awaiting `laneAfterClose` so we never queue behind a concurrent turn.
+    const snapAfter = this.hub.snapshot(target);
+    if (lane.currentTurn() || snapAfter.turn || snapAfter.queued.length > 0) return 'deferred';
+    const sortedIds = items.map((i) => i.id).sort();
+    const singleTimerId = items.length === 1 && items[0]!.kind === 'timer' && items[0]!.timerId ? items[0]!.timerId : undefined;
+    const inputId = singleTimerId
+      ? `wake:timer:${singleTimerId}`
+      : sortedIds.length === 1
+        ? `wake:pane:${sortedIds[0]}`
+        : sortedIds.length > 1
+          ? `wake:pane:${createHash('sha256').update(`${target}:${sortedIds.join(',')}`).digest('hex').slice(0, 24)}`
+          : `wake:pane:${randomUUID()}`;
+    const input: InputRecord = {
+      inputId,
+      origin: this.localOrigin(target),
+      content: [{ type: 'text', text: line }],
+      replyRoute: this.homeRoute(target) ?? localRoute(target),
+      source: singleTimerId ? { kind: 'timer' } : { kind: 'inbox_wake' },
+      channelContext: { channel: 'listen', listenPaneLine: true },
+    };
+    const r = await lane.command(
+      { type: 'input', sessionKey: target, input, mode: 'queue' },
+      markDelivered
+        ? {
+            decided: (res) => {
+              if (res.ok) markDelivered();
+            },
+          }
+        : undefined,
+    );
+    if (!r.ok) {
+      if (r.reason === 'not_found' || r.reason === 'session_ended' || r.reason === 'observe_gone') return 'dead';
+      return 'deferred';
+    }
+    // Whenever `r.ok` is true, `input.admitted` and `decided` (`markDelivered`) committed: always
+    // return `'delivered'` so `handlePushDeliver` records `observe.typed` and consumes `linePerHour`.
     return 'delivered';
   }
 
@@ -9380,6 +9738,34 @@ ${a.summary}` }],
       const mine = reg.list().filter((s) => s.createdBy === who && s.id !== d.id).length;
       const p = this.o.config.policy;
       if (mine >= p.scheduleLimit) return { ok: false, code: 'forbidden', message: `you already keep ${mine} schedules (the owner's limit is ${p.scheduleLimit}); remove one first` };
+      // Anti-bypass (§3.2): enforce `policy.timerMinSeconds` on agent one-shot `{ at }` self-turn schedules.
+      if ((d.action ?? 'turn') === 'turn' && 'at' in d.when) {
+        const atMs = typeof d.when.at === 'number' ? d.when.at : Date.parse(d.when.at);
+        const minDelayMs = this.listen.manager.limits.minTimerDelayMs;
+        if (Number.isFinite(atMs) && minDelayMs > 0) {
+          const delayMs = atMs - Date.now();
+          if (delayMs < minDelayMs) {
+            const minSec = Math.round(minDelayMs / 1000);
+            const gotSec = Math.max(0, Math.round(delayMs / 1000));
+            return {
+              ok: false,
+              code: 'invalid',
+              message: `timer delay must be at least ${minSec}s (got ${gotSec}s); wait longer before checking again`,
+            };
+          }
+        }
+      }
+      // Anti-bypass (§3.3): refuse agent self-turn schedules once `maxConsecutiveSelfWakes` is reached.
+      if ((d.action ?? 'turn') === 'turn' && this.listen.manager.limits.maxConsecutiveSelfWakes > 0) {
+        const streak = this.listen.manager.getStreak(own);
+        if (streak.count >= this.listen.manager.limits.maxConsecutiveSelfWakes) {
+          return {
+            ok: false,
+            code: 'self_wake_limit',
+            message: `${own} reached ${streak.count}/${this.listen.manager.limits.maxConsecutiveSelfWakes} consecutive self-wakes without human or external-channel input; stop re-arming schedules and wait for a person or outside event`,
+          };
+        }
+      }
       try {
         const gap = shortestMinutes(d.when, reg.timeZone, Date.now());
         if (gap < p.scheduleMinMinutes) return { ok: false, code: 'forbidden', message: `it would fire every ${gap} minutes; the owner's minimum is ${p.scheduleMinMinutes}` };
@@ -9450,6 +9836,96 @@ ${a.summary}` }],
   listSchedules(sessionKey?: string): Schedule[] {
     const all = this.schedules.registry.list();
     return sessionKey === undefined ? all : all.filter((s) => s.target?.sessionKey === sessionKey || s.createdBy === `session:${sessionKey}`);
+  }
+
+  /** Pause a schedule (owner/host may pause any; agent/peer only their own). */
+  async pauseSchedule(by: Origin, id: string): Promise<{ ok: true; schedule: Schedule } | { ok: false; code: string; message: string }> {
+    const s = this.schedules.registry.get(id);
+    if (!s) return { ok: false, code: 'not_found', message: `no schedule ${id}` };
+    if ((by.kind === 'agent' || by.kind === 'peer') && s.createdBy !== creatorOf(by)) {
+      return { ok: false, code: 'forbidden', message: `schedule ${id} was set by ${s.createdBy}; you may only pause your own` };
+    }
+    try {
+      return { ok: true, schedule: this.schedules.pause(id, 'owner') };
+    } catch (e) {
+      return { ok: false, code: e instanceof ScheduleError ? e.code : 'invalid', message: (e as Error).message };
+    }
+  }
+
+  /** Resume a paused schedule; owner/host resume also resets the target session's self-wake streak. */
+  async resumeSchedule(by: Origin, id: string): Promise<{ ok: true; schedule: Schedule } | { ok: false; code: string; message: string }> {
+    const s = this.schedules.registry.get(id);
+    if (!s) return { ok: false, code: 'not_found', message: `no schedule ${id}` };
+    const ownerOrHost = isHostOrigin(by) || (by.principal?.labels ?? []).includes(OWNER_LABEL);
+    if (!ownerOrHost && s.pauseReason === 'self_wake_limit') {
+      return { ok: false, code: 'forbidden', message: `schedule ${id} was paused by the self-wake limit; only the owner or host may resume it` };
+    }
+    if (by.kind === 'agent' || by.kind === 'peer') {
+      if (s.createdBy !== creatorOf(by)) {
+        return { ok: false, code: 'forbidden', message: `schedule ${id} was set by ${s.createdBy}; you may only resume your own` };
+      }
+      if (by.kind === 'agent' && s.action === 'turn' && s.target?.sessionKey && s.createdBy === `session:${s.target.sessionKey}`) {
+        const max = this.listen.manager.limits.maxConsecutiveSelfWakes;
+        if (max > 0) {
+          const streak = this.listen.manager.getStreak(s.target.sessionKey);
+          if (streak.count >= max) {
+            return {
+              ok: false,
+              code: 'self_wake_limit',
+              message: `${s.target.sessionKey} reached ${streak.count}/${max} consecutive self-wakes without human or external-channel input; only the owner or host may resume schedules now`,
+            };
+          }
+        }
+      }
+    }
+    try {
+      const updated = this.schedules.resume(id);
+      if (updated.target?.sessionKey && ownerOrHost) {
+        this.listen.resetStreak(updated.target.sessionKey);
+      }
+      return { ok: true, schedule: updated };
+    } catch (e) {
+      return { ok: false, code: e instanceof ScheduleError ? e.code : 'invalid', message: (e as Error).message };
+    }
+  }
+
+  /** Unified owner/host view of follow-up timers and schedules (`timers.list`, `KernelContext.timers.listAll`). */
+  listAllTimersAndSchedules(filter?: { sessionKey?: string; includeEnded?: boolean }): { timers: ListenTimer[]; schedules: ScheduleView[] } {
+    const timers = this.listen.manager.listTimers({
+      ...(filter?.sessionKey !== undefined ? { target: filter.sessionKey } : {}),
+      ...(filter?.includeEnded !== undefined ? { includeEnded: filter.includeEnded } : {}),
+    });
+    const schedules = this.listSchedules(filter?.sessionKey);
+    return { timers, schedules };
+  }
+
+  private resolveTimerOrScheduleKind(id: string, kind?: 'timer' | 'schedule'): 'timer' | 'schedule' {
+    if (kind === 'timer' || kind === 'schedule') return kind;
+    const hasTimer = this.listen.manager.getTimer(id) !== undefined;
+    const hasSchedule = this.schedules.registry.get(id) !== undefined;
+    if (hasTimer && hasSchedule) {
+      throw Object.assign(new Error(`id ${id} matches both a timer and a schedule; specify kind "timer" or "schedule"`), { code: 'ambiguous' });
+    }
+    if (hasTimer) return 'timer';
+    if (hasSchedule) return 'schedule';
+    throw Object.assign(new Error(`no timer or schedule ${id}`), { code: 'not_found' });
+  }
+
+  private async hostTimerOp(hostName: string, op: 'pause' | 'resume' | 'cancel', timerId: string): Promise<Outcome> {
+    const by: Origin = { kind: 'system', principal: { id: `host:${hostName}`, labels: ['host'] }, evidence: 'device_only', via: `host:${hostName}`, adapter: 'host' };
+    const r =
+      op === 'pause'
+        ? await this.listen.pauseTimer(by, { timerId })
+        : op === 'resume'
+          ? await this.listen.resumeTimer(by, { timerId })
+          : await this.listen.cancelTimer(by, { timerId });
+    return r.ok ? { ok: true, value: { timer: r.value as ListenTimer } } : r;
+  }
+
+  private async hostSchedulePauseResume(hostName: string, op: 'pause' | 'resume', scheduleId: string): Promise<Outcome> {
+    const by: Origin = { kind: 'system', principal: { id: `host:${hostName}`, labels: ['host'] }, evidence: 'device_only', via: `host:${hostName}`, adapter: 'host' };
+    const r = op === 'pause' ? await this.pauseSchedule(by, scheduleId) : await this.resumeSchedule(by, scheduleId);
+    return r.ok ? { ok: true, value: { schedule: r.schedule } } : fail(r.code, r.message);
   }
 
   /** Create or replace a watch as `by` (checked by `Policy.watch`). Host MCP tools call this for agents. */

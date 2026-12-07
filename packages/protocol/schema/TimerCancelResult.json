@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/TimerCancelResult",
+  "type": "object",
+  "required": [
+    "timer"
+  ],
+  "properties": {
+    "timer": {
+      "type": "object",
+      "required": [
+        "id",
+        "target",
+        "fireAt",
+        "note",
+        "state",
+        "createdAt",
+        "madeBy"
+      ],
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "maxLength": 512,
+          "type": "string"
+        },
+        "fireAt": {
+          "type": "number"
+        },
+        "note": {
+          "minLength": 1,
+          "maxLength": 200,
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "armed",
+              "type": "string"
+            },
+            {
+              "const": "paused",
+              "type": "string"
+            },
+            {
+              "const": "fired",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "type": "string"
+            }
+          ]
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "firedAt": {
+          "type": "number"
+        },
+        "cancelledAt": {
+          "type": "number"
+        },
+        "pausedAt": {
+          "type": "number"
+        },
+        "pauseReason": {
+          "anyOf": [
+            {
+              "const": "owner",
+              "type": "string"
+            },
+            {
+              "const": "self_wake_limit",
+              "type": "string"
+            }
+          ]
+        },
+        "deliveredAt": {
+          "type": "number"
+        },
+        "deliveryError": {
+          "type": "string"
+        },
+        "madeBy": {
+          "type": "string"
+        },
+        "clientId": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        }
+      }
+    }
+  }
+}
