@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { BodyOf, HarnessAdapter, HarnessEvent, HarnessOpenArgs, InputRecord, RunSpec } from '@agents-io/protocol';
+import type { BodyOf, Decision, HarnessAdapter, HarnessEvent, HarnessOpenArgs, InputRecord, RunSpec } from '@agents-io/protocol';
 import { Hub, Lane, SqliteSessionLog, type LaneOptions } from '../src/index.js';
 import { ManualHarness, ManualSession, bodies, input, policy, until } from './helpers.js';
 
@@ -13,7 +13,9 @@ import { ManualHarness, ManualSession, bodies, input, policy, until } from './he
 /** A durable-dispatch session: `prepareTurn` writes an outbox row in the log's own database. */
 class DurableSession extends ManualSession {
   readonly prepared: { turnId: string; inTx: boolean }[] = [];
+  readonly preparedResponds: { requestId: string; decision: Decision; inTx: boolean }[] = [];
   failPrepare = false;
+  failPrepareRespond = false;
   failStart = 0;
   constructor(
     args: HarnessOpenArgs,
@@ -25,6 +27,11 @@ class DurableSession extends ManualSession {
     this.prepared.push({ turnId, inTx: this.log.db.isTransaction });
     this.log.db.prepare('INSERT INTO outbox (turn_id) VALUES (?)').run(turnId);
     if (this.failPrepare) throw new Error('outbox full');
+  }
+  prepareRespond(requestId: string, decision: Decision): void {
+    this.preparedResponds.push({ requestId, decision, inTx: this.log.db.isTransaction });
+    this.log.db.prepare('INSERT INTO respond_outbox (request_id, decision_json) VALUES (?, ?)').run(requestId, JSON.stringify(decision));
+    if (this.failPrepareRespond) throw new Error('respond outbox full');
   }
   override async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec): Promise<void> {
     this.starts.push({ turnId, inputs, ...(run ? { run } : {}) });
@@ -50,15 +57,20 @@ class DurableHarness extends ManualHarness {
 
 function rig(o: Partial<Omit<LaneOptions, 'harness'>> & { harness?: (log: SqliteSessionLog) => HarnessAdapter } = {}) {
   const log = new SqliteSessionLog();
-  log.db.exec('CREATE TABLE outbox (turn_id TEXT PRIMARY KEY)');
+  log.db.exec('CREATE TABLE outbox (turn_id TEXT PRIMARY KEY); CREATE TABLE respond_outbox (request_id TEXT PRIMARY KEY, decision_json TEXT NOT NULL)');
   const hub = new Hub(log);
   const { harness, ...rest } = o;
   const h = harness ? harness(log) : new DurableHarness(log);
   const lane = new Lane({ sessionKey: 's1', harness: h, hub, policy: policy(), thinkingHeadline: null, ...rest });
   const events = () => log.read('s1', 0);
   const outbox = () => (log.db.prepare('SELECT turn_id FROM outbox').all() as { turn_id: string }[]).map((r) => r.turn_id);
+  const respondOutbox = () =>
+    (log.db.prepare('SELECT request_id, decision_json FROM respond_outbox').all() as { request_id: string; decision_json: string }[]).map((r) => ({
+      requestId: r.request_id,
+      decision: JSON.parse(r.decision_json) as Decision,
+    }));
   const send = (i: InputRecord) => lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' });
-  return { log, hub, lane, harness: h, events, outbox, send };
+  return { log, hub, lane, harness: h, events, outbox, respondOutbox, send };
 }
 
 const ev = (body: HarnessEvent['body'], extra: Partial<HarnessEvent> = {}): HarnessEvent => ({ ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', ...extra, body });
@@ -236,5 +248,114 @@ describe('Lane: one transaction per event that carries src', () => {
     b.s.q.push(ev({ t: 'turn.completed', turnId: b.turnId, status: 'completed' }, { turnId: b.turnId }));
     await until(() => bodies(b.events(), 'notice').length === 1);
     expect(bodies(b.events(), 'turn.completed')).toHaveLength(1);
+  });
+
+  it('writes request.resolved and prepareRespond in one transaction (including secret question answer and allowSessionAs translation) #HX-11 #RQ-1', async () => {
+    const r = rig({
+      policy: policy({
+        resolve: async () => ({ kind: 'human', principals: ['owner'], routes: [], allowSessionAs: 'allow_once' }),
+      }),
+    });
+    const h = r.harness as DurableHarness;
+    const i = input('ask');
+    await r.send(i);
+    await until(() => h.session?.starts.length === 1);
+    const s = h.session!;
+    const turnId = s.starts[0]!.turnId;
+
+    // 1. Approval with allowSessionAs: 'allow_once': log keeps allow_session, prepareRespond receives allow_once atomically in the same transaction.
+    s.q.push(
+      ev(
+        {
+          t: 'request.opened',
+          requestId: 'req_a',
+          kind: 'tool_approval',
+          title: 'Run tool',
+          allowedDecisions: ['allow_once', 'allow_session', 'deny'],
+          allowAlways: true,
+        },
+        { turnId, audience: 'approval' },
+      ),
+    );
+    await until(() => bodies(r.events(), 'request.opened').length === 1);
+    const resA = await r.lane.command({
+      type: 'resolve',
+      sessionKey: 's1',
+      requestId: 'req_a',
+      decision: { kind: 'allow_session' },
+      origin: { kind: 'human', principal: { id: 'owner', labels: ['owner'] }, adapter: 'cli' },
+    });
+    expect(resA).toEqual({ ok: true });
+    expect(s.preparedResponds[0]).toEqual({ requestId: 'req_a', decision: { kind: 'allow_once' }, inTx: true });
+    expect(bodies(r.events(), 'request.resolved')[0]).toMatchObject({ requestId: 'req_a', decision: { kind: 'allow_session' } });
+    expect(r.respondOutbox()[0]).toEqual({ requestId: 'req_a', decision: { kind: 'allow_once' } });
+
+    // 2. Secret question: log redacts decision to null, while prepareRespond atomically receives the full answer for the harness.
+    s.q.push(
+      ev(
+        {
+          t: 'request.opened',
+          requestId: 'req_s',
+          kind: 'question',
+          title: 'Secret token',
+          questions: [{ id: 'tok', text: 'Token?', secret: true }],
+          allowedDecisions: ['answer', 'deny'],
+          allowAlways: false,
+        },
+        { turnId, audience: 'approval' },
+      ),
+    );
+    await until(() => bodies(r.events(), 'request.opened').length === 2);
+    const resS = await r.lane.command({
+      type: 'resolve',
+      sessionKey: 's1',
+      requestId: 'req_s',
+      decision: { kind: 'answer', answers: { tok: 'super-secret' } },
+      origin: { kind: 'human', principal: { id: 'owner', labels: ['owner'] }, adapter: 'cli' },
+    });
+    expect(resS).toEqual({ ok: true });
+    expect(s.preparedResponds[1]).toEqual({ requestId: 'req_s', decision: { kind: 'answer', answers: { tok: 'super-secret' } }, inTx: true });
+    expect(bodies(r.events(), 'request.resolved')[1]).toMatchObject({ requestId: 'req_s', decision: null });
+    expect(r.respondOutbox()[1]).toEqual({ requestId: 'req_s', decision: { kind: 'answer', answers: { tok: 'super-secret' } } });
+
+    // 3. If prepareRespond throws, Hub.batch rolls back both request.resolved and the outbox row.
+    s.q.push(
+      ev(
+        {
+          t: 'request.opened',
+          requestId: 'req_fail',
+          kind: 'tool_approval',
+          title: 'Will fail tx',
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+        },
+        { turnId, audience: 'approval' },
+      ),
+    );
+    await until(() => bodies(r.events(), 'request.opened').length === 3);
+    s.failPrepareRespond = true;
+    await expect(
+      r.lane.command({
+        type: 'resolve',
+        sessionKey: 's1',
+        requestId: 'req_fail',
+        decision: { kind: 'allow_once' },
+        origin: { kind: 'human', principal: { id: 'owner', labels: ['owner'] }, adapter: 'cli' },
+      }),
+    ).rejects.toThrow(/respond outbox full/);
+    expect(bodies(r.events(), 'request.resolved').some((b) => (b as BodyOf<'request.resolved'>).requestId === 'req_fail')).toBe(false);
+    expect(r.respondOutbox().some((x) => x.requestId === 'req_fail')).toBe(false);
+    // In-memory state stayed intact after rollback, so retrying resolve succeeds.
+    s.failPrepareRespond = false;
+    const retried = await r.lane.command({
+      type: 'resolve',
+      sessionKey: 's1',
+      requestId: 'req_fail',
+      decision: { kind: 'allow_once' },
+      origin: { kind: 'human', principal: { id: 'owner', labels: ['owner'] }, adapter: 'cli' },
+    });
+    expect(retried).toEqual({ ok: true });
+    expect(bodies(r.events(), 'request.resolved').some((b) => (b as BodyOf<'request.resolved'>).requestId === 'req_fail')).toBe(true);
+    expect(r.respondOutbox().some((x) => x.requestId === 'req_fail')).toBe(true);
   });
 });

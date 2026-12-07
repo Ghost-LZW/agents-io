@@ -113,7 +113,7 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
   });
 
   it('session-placement additions (docs/design/session-placement §2.3): q and qr, the query feature, a refusal with detail; a q is no executor frame #PR-1 #PL-5', () => {
-    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' });
+    expect(wire.EXEC_FEATURES).toEqual({ query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' });
     expect(wire.EXEC_QUERY_OPS).toEqual({ 'place.check': 'query', 'models.list': 'models', 'past.list': 'past', 'past.info.get': 'past.info', 'pane.tabs': 'pane.close', 'pane.screen.check': 'listen.line', 'session.item.diff': 'item.diff', 'session.diff.file': 'item.diff', 'workspace.git.status': 'workspace', 'workspace.git.diff': 'workspace', 'workspace.fs.list': 'workspace', 'workspace.fs.read': 'workspace', 'workspace.fs.find': 'workspace' });
     // Feature `past` (§4.5 step 2): this machine's own sessions, a page at most 100, titles a line long.
     expect(wire.EXEC_PAST_LIMITS).toEqual({ maxLimit: 100, titleChars: 200, cwdChars: 4096, idChars: 256, messageChars: 1024, answerBytes: 512 * 1024, versionChars: 64, modelChars: 128, clientChars: 64 });
@@ -214,8 +214,21 @@ describe('executor link frames (docs/design/host-executor §3–§5)', () => {
     expect(check(ExecExecutorFrame, { ...ev, e: { ...ev.e, body: { ...ev.e.body, why: 'whim' } } })).toBe(false);
   });
 
+  it('driven headless respond additions (host-executor §5.3, §6.7, §9.3): respond.driven feature on both sides, already_resolved state, unknown_request never retried, openRequests on ExecOpenValue #PR-1 #HX-11', () => {
+    expect(wire.EXEC_FEATURES.respondDriven).toBe('respond.driven');
+    expect(wire.EXEC_HOST_FEATURES.respondDriven).toBe('respond.driven');
+    expect(EXEC_ERRORS.unknown_request.retryable).toBe(false);
+    expect(check(wire.ExecRespondValue, { state: 'applied' })).toBe(true);
+    expect(check(wire.ExecRespondValue, { state: 'already_resolved' })).toBe(true);
+    expect(check(wire.ExecRespondValue, { state: 'unknown' })).toBe(false);
+    expect(check(wire.ExecOpenValue, { esid, mode: 'rebound', openRequests: ['req_1', 'req_2'] })).toBe(true);
+    expect(check(wire.ExecOpenValue, { esid, mode: 'rebound', openRequests: [''] })).toBe(false);
+    const driven = { ...envelope, esid, cid: execCid.respond('req_1'), op: 'respond', requestId: 'req_1', decision: { kind: 'allow_once' } };
+    expect(errors(ExecHostFrame, driven)).toEqual([]);
+  });
+
   it('launch material (docs/design/launch-material): the host feature launch.material, the error code launch_material_failed never retried, the event launch.material and the notice code launch_material an executor may send to a host that lists it #PR-1 #PL-12', () => {
-    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' });
+    expect(wire.EXEC_HOST_FEATURES).toEqual({ respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' });
     expect(EXEC_ERRORS.launch_material_failed.retryable).toBe(false);
     const ev = { t: 'ev', bid, esid, gen: 8, x: 4, e: { ts: 1, level: 'detail', audience: 'status', durability: 'durable', body: { t: 'launch.material', state: 'applied', source: 'file', rev: 'sha256:0123456789abcdef', bytes: 12, ignored: ['plugins'] } } };
     expect(errors(ExecExecutorFrame, ev)).toEqual([]);

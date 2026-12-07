@@ -55,6 +55,44 @@ await serveHarness((init) => {
     } else if (text === 'die') {
       setTimeout(() => process.exit(3), 20);
       await new Promise(() => {});
+    } else if (text.startsWith('approve ')) {
+      const requestId = text.slice('approve '.length).trim();
+      t.emit({ t: 'request.opened', requestId, kind: 'tool_approval', title: `Approve ${requestId}`, risk: {}, allowedDecisions: ['allow_once', 'allow_session', 'deny'], allowAlways: true, defaultDeny: true }, { audience: 'approval' });
+      const d = await t.waitDecision(requestId);
+      record({ call: 'answered', requestId, decision: d });
+      t.emit({ t: 'request.resolved', requestId, decision: d, by: { kind: 'host' } }, { audience: 'approval' });
+      t.emit({ t: 'text.snapshot', text: `approved:${requestId}:${d.kind}`, final: true }, { audience: 'answer' });
+    } else if (text.startsWith('question ')) {
+      const requestId = text.slice('question '.length).trim();
+      t.emit(
+        {
+          t: 'request.opened',
+          requestId,
+          kind: 'question',
+          title: `Question ${requestId}`,
+          risk: {},
+          questions: [{ id: 'q1', text: 'Target environment?', options: [{ label: 'staging' }, { label: 'prod' }] }],
+          allowedDecisions: ['answer', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+        { audience: 'approval' },
+      );
+      const d = await t.waitDecision(requestId);
+      record({ call: 'answered', requestId, decision: d });
+      t.emit({ t: 'request.resolved', requestId, decision: d, by: { kind: 'host' } }, { audience: 'approval' });
+      t.emit({ t: 'text.snapshot', text: `answered:${requestId}:${d.kind === 'answer' ? JSON.stringify(d.answers) : d.kind}`, final: true }, { audience: 'answer' });
+    } else if (text.startsWith('cancel-req ')) {
+      const [, requestId, msRaw] = text.split(' ');
+      t.emit({ t: 'request.opened', requestId, kind: 'tool_approval', title: `Ephemeral ${requestId}`, risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true }, { audience: 'approval' });
+      await new Promise((r) => setTimeout(r, Number(msRaw) || 50));
+      t.emit({ t: 'request.resolved', requestId, decision: null, by: 'runtime_cancelled' }, { audience: 'approval' });
+      t.emit({ t: 'text.snapshot', text: `cancelled:${requestId}`, final: true }, { audience: 'answer' });
+    } else if (text.startsWith('approve-die ')) {
+      const [, requestId, msRaw] = text.split(' ');
+      t.emit({ t: 'request.opened', requestId, kind: 'tool_approval', title: `Dying ${requestId}`, risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true }, { audience: 'approval' });
+      setTimeout(() => process.exit(3), Number(msRaw) || 50);
+      await new Promise(() => {});
     } else t.emit({ t: 'text.snapshot', text: `echo: ${text}`, final: true }, { audience: 'answer' });
     if (key && running.get(key)?.turnId === t.turnId) running.delete(key);
   }, 'fake-program');
@@ -77,6 +115,8 @@ await serveHarness((init) => {
       };
       const interrupt = s.interrupt.bind(s);
       s.interrupt = async (turnId) => (record({ call: 'interrupt', sessionKey: args.sessionKey, turnId }), interrupt(turnId));
+      const respond = s.respond.bind(s);
+      s.respond = async (requestId, decision) => (record({ call: 'respond', sessionKey: args.sessionKey, requestId, decision }), respond(requestId, decision));
       const close = s.close.bind(s);
       s.close = async (reason) => (record({ call: 'close', sessionKey: args.sessionKey, reason }), close(reason));
       if (caps.injectWithoutTurn) s.inject = async (inputs) => void record({ call: 'inject', sessionKey: args.sessionKey, inputs: inputs.map((i) => textOf([i])) });

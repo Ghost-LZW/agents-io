@@ -92,4 +92,87 @@ describe('the executor journal (host-executor §6.5)', () => {
     expect(reopened.bindings.get(B)!.keyed.has('t:u1:fp1')).toBe(true);
     reopened.close();
   });
+
+  it('tracks respond.intent and openRequests across reopen, and clears them on res / resolution / turn end / rebind #HX-11', () => {
+    const dir = join(tmp(), 'journal-respond');
+    const j = Journal.open(dir);
+    j.append(bind);
+    j.append({
+      k: 'ev',
+      bid: B,
+      esid: bind.esid,
+      gen: 1,
+      x: 1,
+      cls: 'A',
+      e: {
+        ts: 1,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        turnId: 'turn_1',
+        body: {
+          t: 'request.opened',
+          requestId: 'req_1',
+          kind: 'tool_approval',
+          title: 'Approve',
+          risk: {},
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+      },
+    });
+    j.append({ k: 'respond.intent', bid: B, cid: 'r:req_1', n: 2, requestId: 'req_1', inst: 'i_one' }, true);
+    j.close();
+
+    const again = Journal.open(dir);
+    const b = again.bindings.get(B)!;
+    expect(b.openRequests.has('req_1')).toBe(true);
+    expect(b.respondIntents.get('r:req_1')).toEqual({ cid: 'r:req_1', n: 2, requestId: 'req_1', inst: 'i_one' });
+
+    again.append({ k: 'res', bid: B, cid: 'r:req_1', n: 2, ok: true, value: { state: 'applied' } });
+    expect(b.respondIntents.has('r:req_1')).toBe(false);
+    expect(b.results.get('r:req_1')).toMatchObject({ ok: true, value: { state: 'applied' } });
+
+    again.append({
+      k: 'ev',
+      bid: B,
+      esid: bind.esid,
+      gen: 1,
+      x: 2,
+      cls: 'A',
+      e: ev({ t: 'request.resolved', requestId: 'req_1', decision: { kind: 'allow_once' }, by: { kind: 'host' } }),
+    });
+    expect(b.openRequests.has('req_1')).toBe(false);
+
+    // An open request on an older esid is cleared when a new esid binds.
+    again.append({
+      k: 'ev',
+      bid: B,
+      esid: bind.esid,
+      gen: 1,
+      x: 3,
+      cls: 'A',
+      e: {
+        ts: 1,
+        level: 'primary',
+        audience: 'approval',
+        durability: 'durable',
+        body: {
+          t: 'request.opened',
+          requestId: 'req_2',
+          kind: 'tool_approval',
+          title: 'Approve 2',
+          risk: {},
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+        },
+      },
+    });
+    expect(b.openRequests.has('req_2')).toBe(true);
+    again.append({ ...bind, esid: `e_${'d'.repeat(26)}`, gen: 2 });
+    expect(b.openRequests.size).toBe(0);
+    again.close();
+  });
 });

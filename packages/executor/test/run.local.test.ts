@@ -173,4 +173,81 @@ describe('aio-exec run (host-executor §4.4, §5, §6, §7.2)', () => {
     expect(bye).toEqual({ t: 'bye', reason: 'stale_host_epoch', seen: 5 });
     expect(host.links[2]!.frames.map((f) => f.t)).toEqual(['bye']);
   });
+
+  it('driven headless respond: applies once, replays duplicate cid, fences by esid, re-offers on open rebind, and withdraws gone requests as runtime_cancelled #HX-11', async () => {
+    const { host, record, stateDir, configPath, exec } = await start();
+    const hello = await host.hello();
+    expect(hello.exec.features).toContain('respond.driven');
+    host.send(resume());
+
+    const opened = await host.cmd(openCmd(1));
+    const esid = (opened.value as { esid: string }).esid;
+
+    // 1. Unknown request refused `unknown_request`, never calls harness.
+    expect(await host.cmd({ cid: execCid.respond('req_missing'), n: 2, op: 'respond', bid: B, gen: 1, esid, he: 1, requestId: 'req_missing', decision: { kind: 'allow_once' } })).toMatchObject({
+      ok: false,
+      error: { code: 'unknown_request', retryable: false },
+    });
+    expect(calls(record).filter((c) => c.call === 'respond')).toHaveLength(0);
+
+    // 2. Open approval request, rebind `open` with same esid -> re-emits request.opened before `open` res and lists openRequests.
+    expect(await host.cmd(turnCmd(3, 'turn_req', 'approve req_1'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await host.waitFor(() => host.evs(B).find((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_1'));
+    const beforeRebindCount = host.evs(B).filter((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_1').length;
+    const rebound = await host.cmd(openCmd(4, 2, { esid }));
+    expect(rebound).toMatchObject({ ok: true, value: { esid, mode: 'rebound', openRequests: ['req_1'] } });
+    const afterRebindCount = host.evs(B).filter((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_1').length;
+    expect(afterRebindCount).toBe(beforeRebindCount + 1);
+
+    // 3. Stale esid refused `unknown_request`, never calls harness.
+    expect(await host.cmd({ cid: 'r:req_1:stale', n: 5, op: 'respond', bid: B, gen: 2, esid: 'e_aaaaaaaaaaaaaaaaaaaaaaaaaa', he: 1, requestId: 'req_1', decision: { kind: 'deny' } })).toMatchObject({
+      ok: false,
+      error: { code: 'unknown_request' },
+    });
+    expect(calls(record).filter((c) => c.call === 'respond')).toHaveLength(0);
+
+    // 4. Valid respond applies once; duplicate cid replays stored result; different cid after answer gets `already_resolved`.
+    const respondCmd = { cid: execCid.respond('req_1'), n: 6, op: 'respond' as const, bid: B, gen: 2, esid, he: 1, requestId: 'req_1', decision: { kind: 'allow_once' as const } };
+    expect(await host.cmd(respondCmd)).toMatchObject({ ok: true, value: { state: 'applied' } });
+    expect(await host.cmd(respondCmd)).toMatchObject({ ok: true, value: { state: 'applied' }, replayed: true });
+    expect(await host.cmd({ ...respondCmd, cid: 'r:req_1:second', n: 7 })).toMatchObject({ ok: true, value: { state: 'already_resolved' } });
+    await host.waitFor(completed(host, 'turn_req'));
+    expect(calls(record).filter((c) => c.call === 'respond' && c.requestId === 'req_1')).toHaveLength(1);
+    expect(host.evs(B).some((f) => f.e.body.t === 'text.snapshot' && f.e.body.text === 'approved:req_1:allow_once')).toBe(true);
+
+    // 5. Executor restarts while another request is open -> settleOrphans withdraws it (`decision: null, by: 'runtime_cancelled'`), never answered.
+    expect(await host.cmd(turnCmd(8, 'turn_orphan', 'approve req_orphan', { gen: 2 }))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await host.waitFor(() => host.evs(B).find((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_orphan'));
+    await exec.stop();
+    const exec2 = await runExecutor({ stateDir, configPath, log: quietLog([]), timers });
+    cleanup.push(() => exec2.stop());
+    const h2 = await host.hello(2);
+    host.send(resume({ acks: { [B]: 0 }, racks: { [B]: 7 }, bindings: { [B]: 'keep' }, syncN: h2.syncN + 1 }));
+    const withdrawn = await host.waitFor(() => host.evs(B).find((f) => f.e.body.t === 'request.resolved' && f.e.body.requestId === 'req_orphan'));
+    expect(withdrawn.e.body).toEqual({ t: 'request.resolved', requestId: 'req_orphan', decision: null, by: 'runtime_cancelled' });
+    // Late respond after restart gets `unknown_request`, never calls harness.
+    expect(await host.cmd({ cid: execCid.respond('req_orphan'), n: 9, op: 'respond', bid: B, gen: 2, esid, he: 1, requestId: 'req_orphan', decision: { kind: 'allow_once' } })).toMatchObject({
+      ok: false,
+      error: { code: 'unknown_request' },
+    });
+    expect(calls(record).filter((c) => c.call === 'respond' && c.requestId === 'req_orphan')).toHaveLength(0);
+  }, 30_000);
+
+  it('a respond whose intent is on disk with no result is answered unknown, never delivered to the harness again #HX-11 #HX-5', async () => {
+    const { host, exec, record } = await start();
+    await host.hello();
+    host.send(resume());
+    const opened = await host.cmd(openCmd(1));
+    const esid = (opened.value as { esid: string }).esid;
+    expect(await host.cmd(turnCmd(2, 'turn_ri', 'approve req_ri'))).toMatchObject({ ok: true, value: { state: 'accepted' } });
+    await host.waitFor(() => host.evs(B).find((f) => f.e.body.t === 'request.opened' && f.e.body.requestId === 'req_ri'));
+    // Simulate a crash/disk failure after respond.intent was fsynced and before `res` was written.
+    const rt = [...exec.runtimes.values()][0]!;
+    rt.journal.append({ k: 'respond.intent', bid: B, cid: execCid.respond('req_ri'), n: 3, requestId: 'req_ri', inst: rt.instanceId }, true);
+    expect(await host.cmd({ cid: execCid.respond('req_ri'), n: 3, op: 'respond', bid: B, gen: 1, esid, he: 1, requestId: 'req_ri', decision: { kind: 'allow_once' } })).toMatchObject({
+      ok: false,
+      error: { code: 'unknown', retryable: false },
+    });
+    expect(calls(record).filter((c) => c.call === 'respond' && c.requestId === 'req_ri')).toHaveLength(0);
+  });
 });

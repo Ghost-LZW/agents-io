@@ -97,7 +97,12 @@ export type JournalRecord =
   /** A step of typed input into a pane (observe-only §5.3): keyed by the host turn. */
   | ({ k: 'input'; bid: string } & (InputStep | InputRes))
   /** A key into a pane (observe-only §6, §5.7), fsynced before it, under the command it answers (`r:<requestId>`, `i:<turnId>`). */
-  | { k: 'key'; bid: string; cid: string; key: string };
+  | { k: 'key'; bid: string; cid: string; key: string }
+  /**
+   * Feature `respond.driven` (host-executor §5.3, HX-11): fsynced before calling `respond` on a
+   * driven headless harness, so a crash before `res` never dispatches the same decision twice.
+   */
+  | { k: 'respond.intent'; bid: string; cid: string; n: number; requestId: string; inst: string };
 
 /** What the journal knows of a binding's pane start (the last open that asked for one). */
 export interface PaneRecord {
@@ -170,6 +175,21 @@ export interface TurnRecord {
   state: 'intent' | 'accepted' | 'running' | 'completed' | 'lost';
 }
 
+/** An open request of a driven headless binding tracked in the journal (withdrawn on executor restart, HX-11). */
+export interface OpenRequestRecord {
+  requestId: string;
+  turnId?: string;
+  audience?: HarnessEvent['audience'];
+}
+
+/** A journaled `respond` intent (before calling a driven headless harness; cleared once `res` is written). */
+export interface RespondIntentRecord {
+  cid: string;
+  n: number;
+  requestId: string;
+  inst: string;
+}
+
 export interface BindingState {
   bid: string;
   esid: string;
@@ -201,6 +221,10 @@ export interface BindingState {
   /** Commands (`cid`) that pressed a key in a pane (observe-only §6, §5.7): never run again. */
   keyed: Set<string>;
   turns: Map<string, TurnRecord>;
+  /** Requests opened and not yet resolved in this binding's journal (for orphan withdrawal at start, HX-11). */
+  openRequests: Map<string, OpenRequestRecord>;
+  /** Driven headless `respond` intents without a `res` yet, keyed by `cid` (at-most-once across restarts, HX-11). */
+  respondIntents: Map<string, RespondIntentRecord>;
 }
 
 const SEGMENT_MAX = 16 * 1024 * 1024;
@@ -368,9 +392,11 @@ export class Journal {
         const pre = this.preBindKeys.get(rec.bid);
         if (pre) this.preBindKeys.delete(rec.bid);
         if (b) {
+          const changedEsid = b.esid !== rec.esid;
           Object.assign(b, { esid: rec.esid, gen: rec.gen, he: rec.he, harness: rec.harness, open: rec.open });
           if (rec.nativeId !== undefined) b.nativeId = rec.nativeId;
           delete b.ended;
+          if (changedEsid) b.openRequests.clear();
           if (pre) for (const c of pre) b.keyed.add(c);
         } else {
           const wm = this.forgotWatermarks.get(rec.bid);
@@ -394,6 +420,8 @@ export class Journal {
             turns: new Map(),
             inputs: new Map(),
             keyed: new Set(pre),
+            openRequests: new Map(),
+            respondIntents: new Map(),
           });
         }
         return;
@@ -482,7 +510,10 @@ export class Journal {
           b.obs = rec.obs;
           this.obsCursors.set(`${b.harness}:${rec.obs.nativeId}`, rec.obs);
         }
-        if (rec.closed) b.ended = true;
+        if (rec.closed) {
+          b.ended = true;
+          b.openRequests.clear();
+        }
         const body = rec.e.body;
         if (body.t === 'turn.started' || body.t === 'turn.adopted') {
           const t = b.turns.get(body.turnId);
@@ -490,6 +521,16 @@ export class Journal {
         } else if (body.t === 'turn.completed') {
           const t = b.turns.get(body.turnId);
           if (t) t.state = body.status === 'ambiguous' && UNKNOWN_CODES.has(body.error?.code ?? '') ? 'lost' : 'completed';
+          for (const [id, r] of [...b.openRequests]) if (r.turnId === body.turnId) b.openRequests.delete(id);
+        } else if (body.t === 'request.opened') {
+          const activeTurn = rec.e.turnId ?? [...b.turns.values()].find((t) => t.state === 'running' || t.state === 'accepted' || t.state === 'intent')?.turnId;
+          b.openRequests.set(body.requestId, {
+            requestId: body.requestId,
+            ...(activeTurn !== undefined ? { turnId: activeTurn } : {}),
+            ...(rec.e.audience !== undefined ? { audience: rec.e.audience } : {}),
+          });
+        } else if (body.t === 'request.resolved') {
+          b.openRequests.delete(body.requestId);
         }
         return;
       }
@@ -497,9 +538,14 @@ export class Journal {
         b.maxN = Math.max(b.maxN, rec.n);
         b.turns.set(rec.turnId, { turnId: rec.turnId, cid: rec.cid, n: rec.n, inst: rec.inst, state: 'intent' });
         return;
+      case 'respond.intent':
+        b.maxN = Math.max(b.maxN, rec.n);
+        b.respondIntents.set(rec.cid, { cid: rec.cid, n: rec.n, requestId: rec.requestId, inst: rec.inst });
+        return;
       case 'res': {
         b.maxN = Math.max(b.maxN, rec.n);
         b.results.set(rec.cid, rec);
+        b.respondIntents.delete(rec.cid);
         const t = [...b.turns.values()].find((x) => x.cid === rec.cid);
         if (t && t.state === 'intent') t.state = rec.ok && (rec.value as { state?: string } | undefined)?.state === 'accepted' ? 'accepted' : rec.ok ? 'lost' : 'completed';
         return;
@@ -520,6 +566,7 @@ export class Journal {
       }
       case 'end':
         b.ended = true;
+        b.openRequests.clear();
         return;
       case 'key':
         b.keyed.add(rec.cid);

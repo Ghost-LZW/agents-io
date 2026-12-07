@@ -1,4 +1,4 @@
-import { checkCompactedBody, checkLaunchRecord, execSrc, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
+import { checkCompactedBody, checkLaunchRecord, execSrc, type Decision, type ExecEv, type HarnessEvent, type SessionEvent } from '@agents-io/protocol';
 
 /*
  * The proxy filter (docs/design/host-executor §6.7): an executor's events are untrusted input. The
@@ -7,11 +7,12 @@ import { checkCompactedBody, checkLaunchRecord, execSrc, type ExecEv, type Harne
  * provenance and fences it against what the log already says about its turn.
  *
  * After a host restart the proxy writes its own `turn.adopted` (`ExecutorHost.adoptOpenTurn`), and
- * the executor's for the same turn is dropped here (the log has the turn open). Not here yet: the
- * re-offer row (a `request.opened` the log already shows resolved), which needs `respond` (§12.3 (2)).
+ * the executor's for the same turn is dropped here (the log has the turn open). A re-offered
+ * `request.opened` whose `requestId` the log already shows resolved is dropped and its logged
+ * decision resent through `respond` (RQ-1, HX-11); a duplicate `request.resolved` is dropped.
  */
 
-/** What the session's log says about turns, read incrementally (`LogTurns.refresh`). */
+/** What the session's log says about turns and requests, read incrementally (`LogTurns.refresh`). */
 export interface TurnView {
   /** The log holds this turn's `turn.started` or `turn.adopted`. */
   opened(turnId: string): boolean;
@@ -19,6 +20,10 @@ export interface TurnView {
   settled(turnId: string): string | undefined;
   /** A host turn of the log carries this `nativeTurnId` (an observed delivery's turn, observe-only §4.6). */
   nativeTurn?(nativeTurnId: string): boolean;
+  /** The first logged resolution of `requestId`, if `request.resolved` already exists in the log (RQ-1). */
+  resolvedRequest?(requestId: string): { decision: Decision | null } | undefined;
+  /** Requests opened in the log with no `request.resolved` yet (and whose turn is not settled). */
+  openRequests?(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }>;
 }
 
 export interface FilterContext {
@@ -35,6 +40,8 @@ export interface FilterContext {
    * not dispatch must be `o:<native turn id>`, started `foreign` or `harness`.
    */
   observe?: boolean;
+  /** The binding runs a terminal UI in a herdr pane (session-placement §5, OV-5): not driven headless. */
+  pane?: boolean;
 }
 
 /** What the proxy does with one executor event besides passing (a rebuilt copy of) it on. */
@@ -44,8 +51,10 @@ export interface FilterEffects {
   nativeId?: string;
   /** A `turn.completed` passed on: its outbox row is done. */
   turnDone?: string;
-  /** A `request.opened` of a fenced turn: answer it `deny` so the harness does not wait (needs the `respond` command). */
+  /** A `request.opened` of a fenced turn: answer it `deny` so the harness does not wait (feature `respond.driven`). */
   deny?: string;
+  /** A re-offered `request.opened` whose `requestId` is already resolved in the log: resend its decision via `respond` (RQ-1, HX-11). */
+  resendRespond?: { requestId: string; decision: Decision | null };
 }
 
 export interface FilterResult {
@@ -186,11 +195,20 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
       delete b.resolver;
       break;
     case 'request.resolved': {
-      const rawBy = b.by as { kind?: unknown; where?: unknown } | null | undefined;
+      if (typeof b.requestId === 'string' && ctx.turns.resolvedRequest?.(b.requestId) !== undefined) {
+        return { effects };
+      }
+      const rawBy = b.by as { kind?: unknown; where?: unknown } | string | null | undefined;
       if (ctx.observe && rawBy && typeof rawBy === 'object' && rawBy.kind === 'human' && rawBy.where === 'terminal') {
         // Observed terminal transcript recorded a person answering a question/approval in the terminal:
         // preserve `{ kind: 'human', where: 'terminal' }`, stripping any `id` or `via` so executors cannot spoof principals.
         b.by = { kind: 'human', where: 'terminal' };
+      } else if (b.decision === null && (rawBy === 'runtime_cancelled' || rawBy === 'timeout')) {
+        // Withdrawn / expired without a decision: preserve the non-principal literal so it resolves as withdrawn, never as answered (HX-11).
+        b.by = rawBy;
+      } else if (!ctx.observe && !ctx.pane && b.decision === null) {
+        // Driven headless binding resolved without a decision: always withdrawn (`runtime_cancelled`), never attributed to a harness answer.
+        b.by = 'runtime_cancelled';
       } else {
         b.by = { kind: 'harness', id: `executor:${ctx.machineId}` };
       }
@@ -304,6 +322,14 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     return { event: e, effects };
   }
   if (!ctx.turns.opened(turnId)) return fence(e, b, turnId, ctx.observe && !ctx.dispatched(turnId) ? 'not_observed' : 'backup', ctx, effects);
+  // Check already-resolved `request.opened` only after the turn fence so a late request on a settled turn always gets `deny`.
+  if (b.t === 'request.opened' && typeof b.requestId === 'string') {
+    const resolved = ctx.turns.resolvedRequest?.(b.requestId);
+    if (resolved !== undefined) {
+      effects.resendRespond = { requestId: b.requestId, decision: resolved.decision };
+      return { effects };
+    }
+  }
   if (b.t === 'turn.completed') effects.turnDone = turnId;
   return { event: e, effects };
 }
@@ -332,12 +358,16 @@ function fence(e: HarnessEvent, b: Record<string, unknown> & { t: string }, turn
   };
 }
 
-/** A session's log read incrementally for the turn fence: which turns it opened and settled. */
+/** A session's log read incrementally for the turn fence and request deduplication: which turns and requests it opened and settled. */
 export class LogTurns implements TurnView {
   private seq = 0;
   private readonly open = new Set<string>();
   private readonly done = new Map<string, string>();
   private readonly natives = new Set<string>();
+  private readonly resolvedReqs = new Map<string, { decision: Decision | null }>();
+  private readonly openReqs = new Map<string, { requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }>();
+  private readonly allowSessionAsOnce = new Set<string>();
+  private activeTurn: string | undefined;
 
   constructor(
     private readonly read: (sessionKey: string, fromSeq: number) => SessionEvent[],
@@ -351,8 +381,35 @@ export class LogTurns implements TurnView {
       const b = e.body;
       if (b.t === 'turn.started' || b.t === 'turn.adopted') {
         this.open.add(b.turnId);
+        this.activeTurn = b.turnId;
         if (b.nativeTurnId !== undefined && !b.turnId.startsWith('o:')) this.natives.add(b.nativeTurnId);
-      } else if (b.t === 'turn.completed') this.done.set(b.turnId, b.status);
+      } else if (b.t === 'turn.completed') {
+        this.done.set(b.turnId, b.status);
+        if (this.activeTurn === b.turnId) this.activeTurn = undefined;
+        for (const [id, r] of [...this.openReqs]) if (r.turnId === b.turnId) this.openReqs.delete(id);
+      } else if (b.t === 'request.opened') {
+        if (b.resolver?.kind === 'human' && b.resolver.allowSessionAs === 'allow_once') {
+          this.allowSessionAsOnce.add(b.requestId);
+        }
+        if (!this.resolvedReqs.has(b.requestId)) {
+          const turnId = e.turnId ?? this.activeTurn;
+          this.openReqs.set(b.requestId, {
+            requestId: b.requestId,
+            ...(turnId !== undefined ? { turnId } : {}),
+            ...(e.audience !== undefined ? { audience: e.audience } : {}),
+          });
+        }
+      } else if (b.t === 'request.resolved') {
+        if (!this.resolvedReqs.has(b.requestId)) {
+          const decision: Decision | null =
+            b.decision?.kind === 'allow_session' && this.allowSessionAsOnce.has(b.requestId)
+              ? { kind: 'allow_once' }
+              : b.decision;
+          this.resolvedReqs.set(b.requestId, { decision });
+        }
+        this.openReqs.delete(b.requestId);
+        this.allowSessionAsOnce.delete(b.requestId);
+      }
     }
     return this;
   }
@@ -367,5 +424,13 @@ export class LogTurns implements TurnView {
 
   nativeTurn(nativeTurnId: string): boolean {
     return this.natives.has(nativeTurnId);
+  }
+
+  resolvedRequest(requestId: string): { decision: Decision | null } | undefined {
+    return this.resolvedReqs.get(requestId);
+  }
+
+  openRequests(): Array<{ requestId: string; turnId?: string; audience?: HarnessEvent['audience'] }> {
+    return [...this.openReqs.values()];
   }
 }

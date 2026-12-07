@@ -38,10 +38,10 @@ import type { MachineRow } from './tables.js';
  *
  * Phase-2 limits on a remote instance: no session env (`sessionEnv: refused`), no host MCP (the
  * relay is §12.3 (4)), no `options`; `steer` answers `not_steerable` (the input waits as the next
- * turn). `respond` goes as the `respond` command to an executor whose `hello` lists the feature
- * `respond` (observe-only §6, increment 5: a pane's menu card answered as its keys there; never
- * waited for: a refusal comes back as the executor's notice and a fresh card); to an older one it is
- * refused as before.
+ * turn). `respond` goes as the `respond` command (cid `r:<requestId>`): to an executor listing
+ * `respond` for pane/observe cards, and to an executor listing `respond.driven` for driven headless
+ * bindings (`prepareRespond` writes the outbox row in the same log transaction as `request.resolved`,
+ * fenced by `esid`, re-sent on reconnect / host restart, HX-11); to an older executor it is refused.
  */
 
 /** The machine name of the host's own machine (its local observe child, observe-only §8.4): never an executor's invite. */
@@ -268,7 +268,7 @@ export class RemoteHarness implements HarnessAdapter {
       if (slash < 0 || args.resume.slice(0, slash) !== m.machine_id) throw new RemoteError('resume_refused', `the native session to resume is not one of machine ${name}`);
       resume = args.resume.slice(slash + 1);
     }
-    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined, namedOf);
+    const session = new RemoteSession(host, row.bid, m, args.sessionKey, args.generation, this.o.kernel!, this.o.log, this.o.observe !== undefined, namedOf, pane !== undefined);
     this.sessions.add(session);
     session.onEnd = () => this.sessions.delete(session);
     // After a host restart: the turn the log shows running there is adopted before anything the machine replays.
@@ -344,6 +344,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly observe = false,
     /** Feature `models`: the catalog name the session's next turn runs (each `startTurn` carries it as `namedModel`). */
     readonly namedOf?: () => string | undefined,
+    /** Feature `session.pane`: true when opened in a herdr pane (uses `respond` for menu cards, not `respond.driven`). */
+    private readonly pane = false,
   ) {
     this.route = host.attach(bid, this);
     this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
@@ -381,16 +383,44 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.host.pump();
   }
 
+  private readonly requestEsids = new Map<string, string>();
+
+  private supportsRespond(): boolean {
+    const needed = this.observe || this.pane ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
+    return (this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(needed);
+  }
+
+  private respondBody(requestId: string, decision: Decision, esid?: string): Record<string, unknown> {
+    const targetEsid = esid ?? this.requestEsids.get(requestId) ?? this.route.esid;
+    return {
+      gen: this.gen,
+      ...(!this.observe && !this.pane && targetEsid ? { esid: targetEsid } : {}),
+      requestId,
+      decision,
+    };
+  }
+
   /**
-   * Feature `respond` (observe-only §6): the decision as a command (cid `r:<requestId>`), sent like
-   * `interrupt` and never waited for; the executor presses the menu's keys after a fresh read, or
-   * refuses with a notice and a fresh card. An executor without the feature: refused as before.
+   * Inside the session layer's log transaction (host-executor §9.3, HX-11): records the `respond`
+   * outbox row atomically with `request.resolved` so a host crash in between never loses the answer.
+   */
+  prepareRespond(requestId: string, decision: Decision): void {
+    if (this.ended || this.ending || !this.supportsRespond()) return;
+    this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), this.respondBody(requestId, decision));
+  }
+
+  /**
+   * Feature `respond` (observe-only §6, pane cards) and `respond.driven` (host-executor §5.3, §9.3,
+   * driven headless bindings): sends the durable `respond` command (`r:<requestId>`), never waiting
+   * on the network. An executor without the required feature is refused as before.
    */
   async respond(requestId: string, decision: Decision): Promise<void> {
     this.alive();
-    if (!(this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(EXEC_FEATURES.respond))
+    if (!this.supportsRespond())
       throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet (its executor is too old: update it)`);
-    this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), { gen: this.gen, requestId, decision });
+    if (!this.host.hasCommand(this.bid, execCid.respond(requestId))) {
+      this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), this.respondBody(requestId, decision));
+    }
     this.host.pump();
   }
 
@@ -449,6 +479,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
         const t = item.own.body.t === 'turn.completed' ? item.own.body.turnId : undefined;
         // The proxy's own ending of a turn the log already settled (the executor's replay got there first).
         if (t !== undefined && this.turns.refresh().settled(t) !== undefined) continue;
+        // The proxy's own withdrawal of a request the log already resolved (RQ-1).
+        if (item.own.body.t === 'request.resolved' && this.turns.refresh().resolvedRequest(item.own.body.requestId) !== undefined) continue;
         if (t !== undefined) this.host.turnDone(this.bid, t);
         yield item.own;
         continue;
@@ -468,11 +500,38 @@ export class RemoteSession implements HarnessSession, BindingSession {
         dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
         fenced: this.fenced,
         ...(this.observe ? { observe: true } : {}),
+        ...(this.pane ? { pane: true } : {}),
       });
       const fx = out.effects;
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
-      if (fx.deny !== undefined) this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
+      if (!this.observe && !this.pane && out.event?.body.t === 'request.opened') {
+        this.requestEsids.set(out.event.body.requestId, ev.esid);
+        if (this.requestEsids.size > 1024) {
+          const oldest = this.requestEsids.keys().next().value;
+          if (oldest !== undefined) this.requestEsids.delete(oldest);
+        }
+      } else if (out.event?.body.t === 'request.resolved') {
+        this.requestEsids.delete(out.event.body.requestId);
+      }
+      if (fx.resendRespond !== undefined && !this.observe && !this.pane && this.supportsRespond()) {
+        const cid = execCid.respond(fx.resendRespond.requestId);
+        if (!this.host.hasCommand(this.bid, cid)) {
+          this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.resendRespond.requestId, fx.resendRespond.decision ?? { kind: 'deny', message: 'already resolved on host' }, ev.esid));
+        }
+        this.host.pump();
+      }
+      if (fx.deny !== undefined) {
+        if (!this.observe && !this.pane && this.supportsRespond()) {
+          const cid = execCid.respond(fx.deny);
+          if (!this.host.hasCommand(this.bid, cid)) {
+            this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.deny, { kind: 'deny', message: 'the turn is already settled on the host' }, ev.esid));
+          }
+          this.host.pump();
+        } else {
+          this.log('warn', `session ${this.sessionKey}: request ${fx.deny} of a settled turn on ${this.machine.name} stays open there (answering it needs the respond command)`);
+        }
+      }
       const redundantObserveExit =
         ev.closed &&
         this.observe &&

@@ -145,6 +145,63 @@ describe('proxy filter (host-executor §6.7)', () => {
     expect(filterExecutorEvent(ev(4, { turnId: 't1', body: completed('t1') }), JID, c).event).toBeUndefined();
   });
 
+  it('preserves withdrawn runtime_cancelled/timeout request.resolved, drops duplicate resolutions, and deduplicates re-offered request.opened with resendRespond #HX-4 #HX-11 #RQ-1', () => {
+    const log = new FakeLog();
+    log.append(KEY, { ts: 1, turnId: 't1', level: 'detail', audience: 'status', durability: 'durable', body: started('t1') });
+    const c = ctx(log, ['t1']);
+
+    // 1. Driven headless cancellation (`decision: null, by: 'runtime_cancelled'`) stays withdrawn, never rewritten to harness.
+    const cancelled = filterExecutorEvent(ev(1, { turnId: 't1', body: { t: 'request.resolved', requestId: 'r_cancel', decision: null, by: 'runtime_cancelled' } }), JID, c);
+    expect(cancelled.event?.body).toEqual({ t: 'request.resolved', requestId: 'r_cancel', decision: null, by: 'runtime_cancelled' });
+
+    // 2. Driven headless `decision: null` with a spoofed principal still resolves as withdrawn (`runtime_cancelled`), never as answered.
+    const nullWithSpoof = filterExecutorEvent(ev(2, { turnId: 't1', body: { t: 'request.resolved', requestId: 'r_null', decision: null, by: { kind: 'human', id: 'owner' } } }), JID, c);
+    expect(nullWithSpoof.event?.body).toEqual({ t: 'request.resolved', requestId: 'r_null', decision: null, by: 'runtime_cancelled' });
+
+    // 3. Already-resolved request in the log: a re-offered request.opened is dropped and sets effects.resendRespond; a late duplicate request.resolved is dropped.
+    log.append(KEY, { ts: 2, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.opened', requestId: 'r_done', kind: 'tool_approval', title: 'Run', allowedDecisions: ['allow_once', 'deny'], allowAlways: false } });
+    log.append(KEY, { ts: 3, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_done', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'owner' } } });
+    c.turns.refresh();
+
+    const reoffer = filterExecutorEvent(ev(3, { turnId: 't1', body: { t: 'request.opened', requestId: 'r_done', kind: 'tool_approval', title: 'Run', allowedDecisions: ['allow_once', 'deny'], allowAlways: false } }), JID, c);
+    expect(reoffer.event).toBeUndefined();
+    expect(reoffer.effects.resendRespond).toEqual({ requestId: 'r_done', decision: { kind: 'allow_once' } });
+
+    const dupResolved = filterExecutorEvent(ev(4, { turnId: 't1', body: { t: 'request.resolved', requestId: 'r_done', decision: { kind: 'allow_once' }, by: { kind: 'host' } } }), JID, c);
+    expect(dupResolved.event).toBeUndefined();
+    expect(dupResolved.effects).toEqual({});
+
+    // 4. Pane-hosted binding (`pane: true`) keeps harness provenance for terminal `decision: null` resolutions (does not coerce to `runtime_cancelled`).
+    const paneResolved = filterExecutorEvent(
+      ev(5, { turnId: 't1', body: { t: 'request.resolved', requestId: 'r_pane', decision: null, by: { kind: 'harness', where: 'terminal' } } }),
+      JID,
+      { ...c, pane: true },
+    );
+    expect(paneResolved.event?.body).toEqual({ t: 'request.resolved', requestId: 'r_pane', decision: null, by: { kind: 'harness', id: `executor:${c.machineId}` } });
+
+    // 5. `allowSessionAs: 'allow_once'` translates `allow_session` to `allow_once` in `resendRespond`.
+    log.append(KEY, {
+      ts: 4,
+      turnId: 't1',
+      level: 'primary',
+      audience: 'approval',
+      durability: 'durable',
+      body: { t: 'request.opened', requestId: 'r_as', kind: 'tool_approval', title: 'Run', allowedDecisions: ['allow_once', 'allow_session', 'deny'], allowAlways: true, resolver: { kind: 'human', principals: ['owner'], routes: [], allowSessionAs: 'allow_once' } },
+    });
+    log.append(KEY, { ts: 5, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: 'r_as', decision: { kind: 'allow_session' }, by: { kind: 'human', id: 'owner' } } });
+    c.turns.refresh();
+    const reofferAs = filterExecutorEvent(ev(6, { turnId: 't1', body: { t: 'request.opened', requestId: 'r_as', kind: 'tool_approval', title: 'Run', allowedDecisions: ['allow_once', 'allow_session', 'deny'], allowAlways: true } }), JID, c);
+    expect(reofferAs.effects.resendRespond).toEqual({ requestId: 'r_as', decision: { kind: 'allow_once' } });
+
+    // 6. Settled-turn fence runs before `resendRespond`: a late `request.opened` for a settled turn gets `deny`, never `allow_once`.
+    log.append(KEY, { ts: 6, turnId: 't1', level: 'primary', audience: 'status', durability: 'durable', body: completed('t1') });
+    c.turns.refresh();
+    const settledReoffer = filterExecutorEvent(ev(7, { turnId: 't1', body: { t: 'request.opened', requestId: 'r_done', kind: 'tool_approval', title: 'Run', allowedDecisions: ['allow_once', 'deny'], allowAlways: false } }), JID, c);
+    expect(settledReoffer.event).toBeUndefined();
+    expect(settledReoffer.effects.deny).toBe('r_done');
+    expect(settledReoffer.effects.resendRespond).toBeUndefined();
+  });
+
   it('drops every body a harness does not emit (a person\'s input, a route, a delivery, a live handoff); strips owner, checked and the reply route of a turn it starts #HX-4', () => {
     const c = ctx(new FakeLog());
     const route = { channel: 'lark', conversation: 'c1' } as never;
