@@ -211,6 +211,8 @@ export async function runModelCommand(
 export class CommandModelSource {
   /** The list's last answer per environment (`''`: the process's own; else an instance's name). */
   private readonly listed = new Map<string, { at: number; result: ModelSourceResult<CatalogEntry[]> }>();
+  /** Last successful process-env catalog list (kept across transient resolver failures for sync context-window lookups). */
+  private lastGoodList: { at: number; entries: CatalogEntry[] } | undefined;
   private readonly listing = new Map<string, Promise<ModelSourceResult<CatalogEntry[]>>>();
   /** Every command run (tests: a cached resolution runs none). */
   runs = 0;
@@ -261,7 +263,9 @@ export class CommandModelSource {
       const raw = await runModelCommand(m.list, { env: this.envFor(inst), timeoutMs });
       const result = raw.ok ? checkCatalog(raw.value) : raw;
       if (!result.ok) this.log('warn', `model resolver: ${result.error.message}`);
-      this.listed.set(key, { at: Date.now(), result });
+      const now = Date.now();
+      this.listed.set(key, { at: now, result });
+      if (key === '' && result.ok) this.lastGoodList = { at: now, entries: result.value };
       return result;
     })().finally(() => this.listing.delete(key));
     this.listing.set(key, p);
@@ -275,8 +279,12 @@ export class CommandModelSource {
 
   /** Last successful process-env catalog list in memory (non-blocking, for sync readers like `sessions`). */
   cachedList(): readonly CatalogEntry[] | undefined {
-    const last = this.listed.get('');
-    return last?.result.ok ? last.result.value : undefined;
+    return this.lastGoodList?.entries;
+  }
+
+  /** Age in ms of the last successful process-env catalog list (`undefined` when never fetched). */
+  cachedListAgeMs(): number | undefined {
+    return this.lastGoodList !== undefined ? Date.now() - this.lastGoodList.at : undefined;
   }
 
   /** The entry of `name` in the list (in `inst`'s environment), or why there is none (`model_unknown`, or the list's failure). */
