@@ -1,0 +1,11 @@
+{
+  "name": "@agents-io/keeper",
+  "version": "0.1.0",
+  "description": "Two-slot supervisor and zero-overlap handover keeper for agents-io hosts",
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist"],
+  "dependencies": {
+    "@agents-io/protocol": "workspace:*"
+  }
+}

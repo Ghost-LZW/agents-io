@@ -5,6 +5,7 @@
     "packages/native-dispatch": { "role": "module", "may": ["packages/protocol"] },
     "packages/persona-runtime": { "role": "module", "may": ["packages/protocol"] },
     "packages/session": { "role": "core", "may": ["packages/protocol"] },
+    "packages/keeper": { "role": "core", "may": ["packages/protocol"] },
     "packages/host-mcp": { "role": "core", "may": ["packages/protocol", "packages/session"] },
     "packages/kernel": { "role": "core", "may": ["packages/protocol", "packages/session", "packages/host-mcp"] },
     "packages/console": { "role": "core", "may": ["packages/protocol", "packages/kernel"] },

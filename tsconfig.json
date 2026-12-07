@@ -6,6 +6,7 @@
     { "path": "packages/persona-runtime" },
     { "path": "packages/testkit" },
     { "path": "packages/session" },
+    { "path": "packages/keeper" },
     { "path": "packages/host-mcp" },
     { "path": "channel/http-webhook" },
     { "path": "channel/jsonl-bridge" },

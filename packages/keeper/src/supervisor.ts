@@ -1,0 +1,2368 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  KEEPER_PROTOCOL_VERSION,
+  type DaemonBackupDoneMsg,
+  type DaemonFatalMsg,
+  type DaemonHealthyMsg,
+  type DaemonPrewarmedMsg,
+  type DaemonReleasedMsg,
+  type DaemonServingChannel,
+  type DaemonServingMsg,
+  type DaemonToKeeperMsg,
+  type HostSlotsStatus,
+  type KeeperDrainReason,
+  type KeeperToDaemonMsg,
+  type ProbationState,
+  type SlotEntry,
+  type SlotId,
+  type SlotState,
+} from '@agents-io/protocol';
+import {
+  KeeperControlError,
+  KeeperControlServer,
+  keeperSocketPath,
+  type KeeperCommandContext,
+  type KeeperControlRequest,
+  type KeeperControlResponse,
+} from './control.js';
+import {
+  checkStepBackCompatibility,
+  clearFailedVersion,
+  DEFAULT_LOCK_STALE_MS,
+  DEFAULT_ORPHAN_SELF_DRAIN_MS,
+  DEFAULT_ORPHAN_SIGKILL_MS,
+  DEFAULT_ORPHAN_SIGTERM_MS,
+  ensureSlotsDir,
+  findFailedVersion,
+  otherSlot,
+  readCurrentSlot,
+  readKeeperState,
+  readSlotMeta,
+  reapRecordedOrphans,
+  recordFailedVersion,
+  setCurrentSlot,
+  settle,
+  slotDir,
+  SlotsLockError,
+  withSlotsLock,
+  writeKeeperState,
+  type KeeperPending,
+  type KeeperState,
+  type SlotMetadata,
+} from './slots.js';
+import {
+  buildEntryInvocation,
+  runPreflightCheck,
+  seedSlot,
+  StageError,
+  stageSlot,
+  type CommandRunner,
+  type FetchFn,
+} from './stage.js';
+
+export type ExecveFn = (file: string, args?: readonly string[], env?: NodeJS.ProcessEnv) => void;
+
+export interface KeeperTimingConfig {
+  prewarmTimeoutMs: number;
+  readyTimeoutMs: number;
+  drainTimeoutMs: number;
+  rollbackDrainTimeoutMs: number;
+  postReleasedExitMs: number;
+  outboxDrainMs: number;
+  backupTimeoutMs: number;
+  probationMs: number;
+  healthIntervalMs: number;
+  healthTimeoutMs: number;
+  healthMisses: number;
+  channelGraceMs: number;
+  steadyHealthIntervalMs: number;
+  rescueQuickCrashCount: number;
+  rescueQuickCrashWindowMs: number;
+  rescueTimeoutMs: number;
+  stepBackBackoffMs: number[];
+  steadyRestartDelayMs: number;
+  orphanSelfDrainWaitMs: number;
+  orphanSigtermWaitMs: number;
+  orphanSigkillWaitMs: number;
+  lockStaleMs: number;
+}
+
+export interface KeeperSupervisorOptions extends Partial<KeeperTimingConfig> {
+  slotsDir: string;
+  dataDir?: string;
+  configPath?: string;
+  tokenFile?: string;
+  daemonArgs?: string[];
+  keeperVersion?: string;
+  seedDir?: string;
+  seedLink?: boolean;
+  originalKeepArgs?: string[];
+  installSignalHandlers?: boolean;
+  /** Override child stdio (defaults to `['ignore', 'inherit', 'inherit', 'ipc']`). */
+  childStdio?: ['ignore', 'inherit' | 'pipe' | 'ignore', 'inherit' | 'pipe' | 'ignore', 'ipc'];
+  /** Extra environment variables passed to spawned daemon children. */
+  env?: NodeJS.ProcessEnv;
+  /** Injectable command runner for version probe and pre-flight check. */
+  runCommand?: CommandRunner;
+  /** Injectable fetch function for staging remote sources. */
+  fetch?: FetchFn;
+  /** Injectable `process.execve` for `keeper-reload` testing. */
+  execve?: ExecveFn;
+  /** Callback invoked on every status transition. */
+  onStatusChange?: (status: HostSlotsStatus) => void;
+}
+
+function readEnvInt(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
+function readEnvIntList(name: string): number[] | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const nums = raw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0)
+    .map((n) => Math.floor(n));
+  return nums.length > 0 ? nums : undefined;
+}
+
+export function resolveKeeperTimingConfig(opts: Partial<KeeperTimingConfig> = {}): KeeperTimingConfig {
+  return {
+    prewarmTimeoutMs: opts.prewarmTimeoutMs ?? readEnvInt('AIO_KEEPER_PREWARM_TIMEOUT_MS') ?? 30_000,
+    readyTimeoutMs: opts.readyTimeoutMs ?? readEnvInt('AIO_KEEPER_READY_TIMEOUT_MS') ?? 30_000,
+    drainTimeoutMs: opts.drainTimeoutMs ?? readEnvInt('AIO_KEEPER_DRAIN_TIMEOUT_MS') ?? 15_000,
+    rollbackDrainTimeoutMs: opts.rollbackDrainTimeoutMs ?? readEnvInt('AIO_KEEPER_ROLLBACK_DRAIN_TIMEOUT_MS') ?? 5_000,
+    postReleasedExitMs: opts.postReleasedExitMs ?? readEnvInt('AIO_KEEPER_POST_RELEASED_EXIT_MS') ?? 1_000,
+    outboxDrainMs: opts.outboxDrainMs ?? readEnvInt('AIO_KEEPER_OUTBOX_DRAIN_MS') ?? 2_000,
+    backupTimeoutMs: opts.backupTimeoutMs ?? readEnvInt('AIO_KEEPER_BACKUP_TIMEOUT_MS') ?? 60_000,
+    probationMs: opts.probationMs ?? readEnvInt('AIO_KEEPER_PROBATION_MS') ?? 600_000,
+    healthIntervalMs: opts.healthIntervalMs ?? readEnvInt('AIO_KEEPER_HEALTH_INTERVAL_MS') ?? 2_000,
+    healthTimeoutMs: opts.healthTimeoutMs ?? readEnvInt('AIO_KEEPER_HEALTH_TIMEOUT_MS') ?? 5_000,
+    healthMisses: opts.healthMisses ?? readEnvInt('AIO_KEEPER_HEALTH_MISSES') ?? 3,
+    channelGraceMs: opts.channelGraceMs ?? readEnvInt('AIO_KEEPER_CHANNEL_GRACE_MS') ?? 30_000,
+    steadyHealthIntervalMs: opts.steadyHealthIntervalMs ?? readEnvInt('AIO_KEEPER_STEADY_HEALTH_INTERVAL_MS') ?? 30_000,
+    rescueQuickCrashCount: opts.rescueQuickCrashCount ?? readEnvInt('AIO_KEEPER_RESCUE_CRASH_COUNT') ?? 5,
+    rescueQuickCrashWindowMs:
+      opts.rescueQuickCrashWindowMs ?? readEnvInt('AIO_KEEPER_RESCUE_CRASH_WINDOW_MS') ?? 60_000,
+    rescueTimeoutMs: opts.rescueTimeoutMs ?? readEnvInt('AIO_KEEPER_RESCUE_TIMEOUT_MS') ?? 1_800_000,
+    stepBackBackoffMs:
+      opts.stepBackBackoffMs ?? readEnvIntList('AIO_KEEPER_STEPBACK_BACKOFF_MS') ?? [1_000, 2_000, 5_000],
+    steadyRestartDelayMs: opts.steadyRestartDelayMs ?? readEnvInt('AIO_KEEPER_STEADY_RESTART_DELAY_MS') ?? 200,
+    orphanSelfDrainWaitMs:
+      opts.orphanSelfDrainWaitMs ?? readEnvInt('AIO_KEEPER_ORPHAN_SELF_DRAIN_MS') ?? DEFAULT_ORPHAN_SELF_DRAIN_MS,
+    orphanSigtermWaitMs:
+      opts.orphanSigtermWaitMs ?? readEnvInt('AIO_KEEPER_ORPHAN_SIGTERM_MS') ?? DEFAULT_ORPHAN_SIGTERM_MS,
+    orphanSigkillWaitMs:
+      opts.orphanSigkillWaitMs ?? readEnvInt('AIO_KEEPER_ORPHAN_SIGKILL_MS') ?? DEFAULT_ORPHAN_SIGKILL_MS,
+    lockStaleMs: opts.lockStaleMs ?? readEnvInt('AIO_KEEPER_LOCK_STALE_MS') ?? DEFAULT_LOCK_STALE_MS,
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function nextId(prefix: string): string {
+  return `${prefix}_${randomBytes(6).toString('hex')}`;
+}
+
+function channelKey(ch: Pick<DaemonServingChannel, 'id' | 'account'>): string {
+  return `${ch.id}:${ch.account}`;
+}
+
+function isDaemonMsg(raw: unknown): raw is DaemonToKeeperMsg {
+  return typeof raw === 'object' && raw !== null && typeof (raw as { t?: unknown }).t === 'string';
+}
+
+/** Force-kill a detached child's process group (`-pid`) even after the leader has exited. */
+function killProcessGroupForce(pid: number): void {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // Ignore ESRCH/EPERM when process group is already empty.
+  }
+}
+
+// ---- Managed daemon child process -----------------------------------------
+
+interface ExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  at: number;
+}
+
+class ManagedChild {
+  readonly slot: SlotId;
+  readonly version: string;
+  readonly gen: number;
+  readonly proc: ChildProcess;
+  readonly pid: number;
+  readonly startedAt: number;
+  readonly exitPromise: Promise<ExitInfo>;
+
+  exited = false;
+  exitInfo: ExitInfo | null = null;
+  prewarmed: DaemonPrewarmedMsg | null = null;
+  serving: DaemonServingMsg | null = null;
+  released: DaemonReleasedMsg | null = null;
+  fatal: DaemonFatalMsg | null = null;
+
+  private readonly waiters = new Set<(msg: DaemonToKeeperMsg) => void>();
+
+  constructor(slot: SlotId, version: string, gen: number, proc: ChildProcess) {
+    this.slot = slot;
+    this.version = version;
+    this.gen = gen;
+    this.proc = proc;
+    this.pid = proc.pid ?? 0;
+    this.startedAt = Date.now();
+
+    proc.on('message', (raw: unknown) => {
+      if (!isDaemonMsg(raw)) return;
+      if (raw.t === 'prewarmed') this.prewarmed = raw;
+      else if (raw.t === 'serving') this.serving = raw;
+      else if (raw.t === 'released') this.released = raw;
+      else if (raw.t === 'fatal') this.fatal = raw;
+      for (const listener of [...this.waiters]) {
+        listener(raw);
+      }
+    });
+
+    this.exitPromise = new Promise<ExitInfo>((resolveExit) => {
+      const done = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (this.exited) return;
+        this.exited = true;
+        this.exitInfo = { code, signal, at: Date.now() };
+        this.waiters.clear();
+        resolveExit(this.exitInfo);
+      };
+      proc.once('exit', (code, signal) => done(code, signal));
+      proc.once('error', () => done(1, null));
+    });
+  }
+
+  send(msg: KeeperToDaemonMsg): boolean {
+    if (this.exited || !this.proc.connected) return false;
+    try {
+      this.proc.send(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  killGroup(signal: NodeJS.Signals = 'SIGKILL'): void {
+    if (this.exited || this.pid <= 0) return;
+    try {
+      process.kill(-this.pid, signal);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+        try {
+          process.kill(this.pid, signal);
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  }
+
+  waitForMessage<T extends DaemonToKeeperMsg>(
+    predicate: (msg: DaemonToKeeperMsg) => msg is T,
+    timeoutMs: number,
+  ): Promise<T> {
+    if (this.exited) {
+      const reason = this.fatal
+        ? `${this.fatal.stage}: ${this.fatal.message}`
+        : `child exited (code=${this.exitInfo?.code ?? 'null'}, signal=${this.exitInfo?.signal ?? 'null'})`;
+      return Promise.reject(new Error(reason));
+    }
+
+    return new Promise<T>((resolveMsg, rejectMsg) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.waiters.delete(onMsg);
+      };
+      const finishOk = (msg: T) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveMsg(msg);
+      };
+      const finishErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectMsg(err);
+      };
+
+      const onMsg = (msg: DaemonToKeeperMsg) => {
+        if (msg.t === 'fatal') {
+          finishErr(new Error(`daemon fatal (${msg.stage}): ${msg.message}`));
+          return;
+        }
+        if (predicate(msg)) {
+          finishOk(msg);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        finishErr(new Error(`timed out after ${timeoutMs}ms waiting for daemon response`));
+      }, timeoutMs);
+
+      this.waiters.add(onMsg);
+      void this.exitPromise.then((info) => {
+        const detail = this.fatal
+          ? `daemon fatal (${this.fatal.stage}): ${this.fatal.message}`
+          : `daemon exited unexpectedly (code=${info.code}, signal=${info.signal})`;
+        finishErr(new Error(detail));
+      });
+    });
+  }
+}
+
+// ---- Active probation context ---------------------------------------------
+
+interface ActiveProbation {
+  slot: SlotId;
+  version: string;
+  fromSlot: SlotId | null;
+  fromVersion: string;
+  irreversible: boolean;
+  backupPath?: string;
+  fromRescue: boolean;
+  rescueReason?: string;
+  startedAt: number;
+  endsAt: number;
+  healthyProbes: number;
+  consecutiveMisses: number;
+  prevConnectedChannels: Set<string>;
+  hadConnectedChannels: boolean;
+  disconnectSince: number | null;
+  cancelled: boolean;
+  cancelReason?: string;
+  donePromise: Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled'>;
+  resolveDone: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled') => void;
+}
+
+// ---- KeeperSupervisor -----------------------------------------------------
+
+const EVENT_LOOP_LAG_LIMIT_MS = 5_000;
+
+export class KeeperSupervisor {
+  readonly slotsDir: string;
+  readonly socketPath: string;
+  readonly config: KeeperTimingConfig;
+
+  private readonly opts: KeeperSupervisorOptions;
+  private readonly keeperVersion: string;
+  private readonly server: KeeperControlServer;
+
+  private state: SlotState = 'degraded';
+  private keeperState: KeeperState;
+  private activeSlot: SlotId | null = null;
+  private activeMeta: SlotMetadata | null = null;
+  private activeChild: ManagedChild | null = null;
+  private prewarmChild: ManagedChild | null = null;
+  private activeDataDir: string | undefined;
+
+  private gen = 0;
+  private probation: ActiveProbation | null = null;
+  private degradedReason: string | undefined;
+  private backupPath: string | undefined;
+
+  private steadyHealthTimer: NodeJS.Timeout | null = null;
+  private steadyUnhealthySince: number | null = null;
+  private consecutiveQuickCrashes = 0;
+  private lastKnownConnectedChannels = new Set<string>();
+  private lastKnownHadConnectedChannels = false;
+  private readonly spentRescues = new Set<string>();
+
+  private expectedExitGens = new Set<number>();
+  private started = false;
+  private stopping = false;
+  private signalCleanup: (() => void) | null = null;
+  private backgroundOp: Promise<void> = Promise.resolve();
+  private mutatingOp: string | null = null;
+
+  constructor(opts: KeeperSupervisorOptions) {
+    this.opts = opts;
+    this.slotsDir = resolve(opts.slotsDir);
+    this.socketPath = keeperSocketPath(this.slotsDir);
+    this.config = resolveKeeperTimingConfig(opts);
+    this.keeperVersion = opts.keeperVersion ?? '0.1.0';
+    this.activeDataDir = opts.dataDir ? resolve(opts.dataDir) : undefined;
+    this.keeperState = readKeeperState(this.slotsDir);
+    this.server = new KeeperControlServer(this.socketPath, (req, ctx) => this.handleControl(req, ctx));
+  }
+
+  /** Start the keeper: bind `keeper.sock`, reap orphans, optional seed, `settle()`, boot target slot. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    this.stopping = false;
+    ensureSlotsDir(this.slotsDir);
+
+    // 1. Bind keeper.sock FIRST so a duplicate keeper fails fast (exit 75) without mutating slots/state.
+    try {
+      await this.server.listen();
+    } catch (err) {
+      this.started = false;
+      throw err;
+    }
+
+    try {
+      if (this.opts.installSignalHandlers !== false) {
+        const onSignal = () => {
+          void this.stop();
+        };
+        process.once('SIGTERM', onSignal);
+        process.once('SIGINT', onSignal);
+        this.signalCleanup = () => {
+          process.removeListener('SIGTERM', onSignal);
+          process.removeListener('SIGINT', onSignal);
+        };
+      }
+
+      // 2. Reap any surviving orphan PIDs BEFORE seedSlot() can overwrite slots or keeper.json.
+      const reapOpts = {
+        selfDrainWaitMs: this.config.orphanSelfDrainWaitMs,
+        sigtermWaitMs: this.config.orphanSigtermWaitMs,
+        sigkillWaitMs: this.config.orphanSigkillWaitMs,
+      };
+      const preReap = await reapRecordedOrphans(this.slotsDir, reapOpts);
+      this.keeperState = preReap.state;
+      if (preReap.failedPid !== undefined) {
+        this.enterDegraded(
+          `orphan daemon pid ${preReap.failedPid} could not be terminated`,
+          preReap.state.pending?.backupPath,
+        );
+        return;
+      }
+
+      // 3. Optional `--seed <dir>` only after single-keeper lock and orphan reaping succeed.
+      if (this.opts.seedDir) {
+        await withSlotsLock(
+          this.slotsDir,
+          async () => {
+            await seedSlot(this.slotsDir, this.opts.seedDir!, {
+              link: this.opts.seedLink,
+              runCommand: this.opts.runCommand,
+              fetch: this.opts.fetch,
+            });
+          },
+          { staleAfterMs: this.config.lockStaleMs },
+        );
+      }
+
+      // 4. Reconcile `pending` and `slots/current`.
+      const decision = await settle(this.slotsDir, reapOpts);
+      this.keeperState = decision.state;
+
+      if (decision.action === 'degraded') {
+        this.enterDegraded(decision.reason, decision.backupPath);
+        return;
+      }
+
+      if (decision.action === 'resume_probation') {
+        await this.bootResumedProbation(decision.slot, decision.meta, decision.pending);
+        return;
+      }
+
+      await this.bootSteadyWithRetries(decision.slot, decision.meta);
+    } catch (err) {
+      if (this.signalCleanup) {
+        this.signalCleanup();
+        this.signalCleanup = null;
+      }
+      await this.server.close();
+      this.started = false;
+      throw err;
+    }
+  }
+
+  /** Gracefully drain active daemon, close & unlink `keeper.sock`. */
+  async stop(): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
+
+    this.stopSteadyHealthLoop();
+    if (this.probation) {
+      this.probation.cancelled = true;
+      this.probation.cancelReason = 'shutdown';
+      this.probation.resolveDone('cancelled');
+      this.probation = null;
+    }
+
+    if (this.signalCleanup) {
+      this.signalCleanup();
+      this.signalCleanup = null;
+    }
+
+    if (this.prewarmChild && !this.prewarmChild.exited) {
+      this.expectedExitGens.add(this.prewarmChild.gen);
+      this.prewarmChild.killGroup('SIGKILL');
+      await this.prewarmChild.exitPromise;
+      this.prewarmChild = null;
+    }
+
+    if (this.activeChild && !this.activeChild.exited) {
+      await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
+      this.activeChild = null;
+    }
+
+    this.keeperState = readKeeperState(this.slotsDir);
+    delete this.keeperState.activePid;
+    writeKeeperState(this.slotsDir, this.keeperState);
+
+    await this.server.close();
+    await this.backgroundOp.catch(() => {});
+  }
+
+  /** Return a fresh `HostSlotsStatus` snapshot matching `@agents-io/protocol`. */
+  getStatus(): HostSlotsStatus {
+    const currentSymlink = readCurrentSlot(this.slotsDir);
+    const metaA = readSlotMeta(this.slotsDir, 'a');
+    const metaB = readSlotMeta(this.slotsDir, 'b');
+    const currentMeta = currentSymlink === 'a' ? metaA : currentSymlink === 'b' ? metaB : null;
+
+    const toEntry = (slot: SlotId, meta: SlotMetadata | null): SlotEntry | undefined => {
+      if (!meta) return undefined;
+      const entry: SlotEntry = {
+        version: meta.version,
+        schemaVersion: meta.schemaVersion,
+        minReaderVersion: meta.minReaderVersion,
+        stagedAt: meta.stagedAt,
+      };
+      const servedAt = this.keeperState.served[meta.version];
+      if (servedAt !== undefined) entry.lastServedAt = servedAt;
+      if (this.activeSlot === slot && this.activeChild && !this.activeChild.exited && this.activeChild.pid > 0) {
+        entry.pid = this.activeChild.pid;
+      }
+      if (meta.source) entry.source = meta.source;
+      if (meta.sha256) entry.sha256 = meta.sha256;
+      if (meta.entry) entry.entry = meta.entry;
+      return entry;
+    };
+
+    let probationView: ProbationState | undefined;
+    if (this.probation) {
+      const p = this.probation;
+      probationView = {
+        version: p.version,
+        fromVersion: p.fromVersion,
+        irreversible: p.irreversible,
+        startedAt: p.startedAt,
+        endsAt: p.endsAt,
+        remainingMs: Math.max(0, p.endsAt - Date.now()),
+        healthyProbes: p.healthyProbes,
+        consecutiveMisses: p.consecutiveMisses,
+      };
+    }
+
+    const status: HostSlotsStatus = {
+      keeperVersion: this.keeperVersion,
+      keeperProtocol: KEEPER_PROTOCOL_VERSION,
+      keeperPid: process.pid,
+      keeperRestartNeeded: currentMeta !== null && currentMeta.version !== this.keeperVersion,
+      state: this.state,
+      activeSlot: this.activeSlot,
+      currentSymlink,
+      dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
+      slots: {
+        ...(metaA ? { a: toEntry('a', metaA) } : {}),
+        ...(metaB ? { b: toEntry('b', metaB) } : {}),
+      },
+      failed: [...this.keeperState.failed],
+    };
+
+    if (probationView) status.probation = probationView;
+    if (this.keeperState.lastHandover) status.lastHandover = this.keeperState.lastHandover;
+    if (this.degradedReason) status.degradedReason = this.degradedReason;
+    if (this.backupPath) status.backupPath = this.backupPath;
+    return status;
+  }
+
+  /** Wait until current probation completes (returns immediately if not in probation). */
+  async waitForProbation(): Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled' | 'none'> {
+    if (!this.probation) return 'none';
+    return this.probation.donePromise;
+  }
+
+  // ---- Internal state helpers ---------------------------------------------
+
+  private setState(next: SlotState): void {
+    this.state = next;
+    this.syncStatusToDaemon();
+  }
+
+  private syncStatusToDaemon(): void {
+    const status = this.getStatus();
+    this.opts.onStatusChange?.(status);
+    if (this.activeChild && !this.activeChild.exited) {
+      this.activeChild.send({ t: 'slots.sync', status });
+    }
+  }
+
+  private persistKeeperState(): void {
+    writeKeeperState(this.slotsDir, this.keeperState);
+  }
+
+  private enterDegraded(reason: string, backupPath?: string): void {
+    this.stopSteadyHealthLoop();
+    this.activeSlot = null;
+    this.activeMeta = null;
+    this.activeChild = null;
+    this.probation = null;
+    this.degradedReason = reason;
+    if (backupPath) this.backupPath = backupPath;
+    this.keeperState.active = null;
+    delete this.keeperState.activePid;
+    this.persistKeeperState();
+    this.setState('degraded');
+  }
+
+  // ---- Spawning & strict 'exit' fence -------------------------------------
+
+  private spawnSlotChild(slot: SlotId, meta: SlotMetadata, prewarm: boolean): ManagedChild {
+    const dir = slotDir(this.slotsDir, slot);
+    const { command, prefixArgs } = buildEntryInvocation(dir, meta.entry);
+    const gen = ++this.gen;
+
+    const args: string[] = [...prefixArgs, 'serve'];
+    if (this.opts.configPath) args.push('--config', this.opts.configPath);
+    if (this.opts.tokenFile) args.push('--token-file', this.opts.tokenFile);
+    if (this.opts.daemonArgs) args.push(...this.opts.daemonArgs);
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...this.opts.env,
+      AIO_KEEPER_CONTROL: '1',
+      AIO_SLOT: slot,
+      AIO_SLOT_VERSION: meta.version,
+      AIO_KEEPER_GEN: String(gen),
+      AIO_PREWARM: prewarm ? '1' : '0',
+    };
+
+    const stdio = this.opts.childStdio ?? ['ignore', 'inherit', 'inherit', 'ipc'];
+    const proc = spawn(command, args, {
+      cwd: dir,
+      env,
+      detached: true,
+      stdio,
+    });
+
+    return new ManagedChild(slot, meta.version, gen, proc);
+  }
+
+  /**
+   * Drain a running child and strictly await its `'exit'` event before returning.
+   * Escalates `process.kill(-pid, 'SIGKILL')` if:
+   * - `released.clean === false`, OR
+   * - child does not exit within `postReleasedExitMs` (`1s`) after `released`, OR
+   * - overall `drainTimeoutMs` elapses.
+   */
+  private async drainAndAwaitExit(
+    child: ManagedChild,
+    reason: KeeperDrainReason,
+    drainTimeoutMs: number,
+  ): Promise<{ released: DaemonReleasedMsg | null; forcedKill: boolean }> {
+    this.expectedExitGens.add(child.gen);
+    if (child.exited) {
+      return { released: child.released, forcedKill: false };
+    }
+
+    let forcedKill = false;
+    let releasedMsg: DaemonReleasedMsg | null = child.released;
+    let postReleaseTimer: NodeJS.Timeout | null = null;
+
+    const killNow = () => {
+      if (child.exited) return;
+      forcedKill = true;
+      child.killGroup('SIGKILL');
+    };
+
+    const overallTimer = setTimeout(killNow, drainTimeoutMs);
+
+    const onReleased = (msg: DaemonReleasedMsg) => {
+      releasedMsg = msg;
+      if (!msg.clean) {
+        killNow();
+        return;
+      }
+      if (!postReleaseTimer && !child.exited) {
+        postReleaseTimer = setTimeout(killNow, this.config.postReleasedExitMs);
+      }
+    };
+
+    // Watch for `released` IPC frame concurrently while awaiting `'exit'`.
+    const releasePromise = child
+      .waitForMessage((m): m is DaemonReleasedMsg => m.t === 'released', drainTimeoutMs)
+      .then((msg) => onReleased(msg))
+      .catch(() => {
+        // Exit or timeout handled by overallTimer + exitPromise.
+      });
+
+    const sent = child.send({ t: 'drain', reason, outboxDrainMs: this.config.outboxDrainMs });
+    if (!sent) {
+      killNow();
+    }
+
+    await child.exitPromise;
+    clearTimeout(overallTimer);
+    if (postReleaseTimer) clearTimeout(postReleaseTimer);
+    await releasePromise;
+
+    // Even when a daemon exits immediately after `released(clean: false)`, non-detached
+    // helpers (`provider`, `jsonl-bridge`, `executors.local`) may still be alive in `-child.pid`.
+    const finalReleased = releasedMsg ?? child.released;
+    if (finalReleased?.clean === false || forcedKill) {
+      killProcessGroupForce(child.pid);
+    }
+
+    return { released: finalReleased, forcedKill };
+  }
+
+  private async probeHealth(child: ManagedChild): Promise<DaemonHealthyMsg> {
+    const id = nextId('h');
+    const sent = child.send({ t: 'health', id });
+    if (!sent) {
+      throw new Error('daemon IPC channel disconnected');
+    }
+    return child.waitForMessage(
+      (m): m is DaemonHealthyMsg => m.t === 'healthy' && m.id === id,
+      this.config.healthTimeoutMs,
+    );
+  }
+
+  private isProbeHealthy(msg: DaemonHealthyMsg): { ok: boolean; immediate?: boolean; reason?: string } {
+    if (msg.channelsFailed > 0) {
+      return { ok: false, immediate: true, reason: `channelsFailed=${msg.channelsFailed}` };
+    }
+    if (msg.tenantsFailed > 0) {
+      return { ok: false, immediate: true, reason: `tenantsFailed=${msg.tenantsFailed}` };
+    }
+    if (!msg.sqliteOk) {
+      return { ok: false, reason: 'sqlite health check failed' };
+    }
+    if (msg.eventLoopLagMs >= EVENT_LOOP_LAG_LIMIT_MS) {
+      return { ok: false, reason: `event loop lag ${msg.eventLoopLagMs}ms >= ${EVENT_LOOP_LAG_LIMIT_MS}ms` };
+    }
+    if (!msg.ok) {
+      return { ok: false, reason: msg.reason ?? 'daemon reported unhealthy' };
+    }
+    return { ok: true };
+  }
+
+  private recordConnectedChannelsFromServing(serving: DaemonServingMsg): void {
+    this.lastKnownConnectedChannels = new Set(
+      serving.channels.filter((c) => c.connected).map((c) => channelKey(c)),
+    );
+    this.lastKnownHadConnectedChannels = this.lastKnownConnectedChannels.size > 0;
+  }
+
+  private recordConnectedChannelsFromHealth(msg: DaemonHealthyMsg): void {
+    if (msg.channelsTotal > msg.channelsDisconnected) {
+      this.lastKnownHadConnectedChannels = true;
+    }
+  }
+
+  private async refreshPreCutoverChannelState(child: ManagedChild | null): Promise<void> {
+    if (this.lastKnownHadConnectedChannels || !child || child.exited) return;
+    try {
+      const quickTimeout = Math.min(1_000, this.config.healthTimeoutMs);
+      const msg = await Promise.race([
+        this.probeHealth(child),
+        sleep(quickTimeout).then(() => null),
+      ]);
+      if (msg) this.recordConnectedChannelsFromHealth(msg);
+    } catch {
+      // Best-effort pre-cutover probe.
+    }
+  }
+
+  private async bootDirectSlot(
+    slot: SlotId,
+    meta: SlotMetadata,
+  ): Promise<{ child: ManagedChild; serving: DaemonServingMsg; health: DaemonHealthyMsg }> {
+    const child = this.spawnSlotChild(slot, meta, false);
+    // Persist child PID immediately so a keeper SIGKILL during startup can reap this child.
+    if (child.pid > 0) {
+      this.keeperState.activePid = child.pid;
+      if (this.keeperState.pending && this.keeperState.pending.slot === slot) {
+        this.keeperState.pending.pid = child.pid;
+      }
+      this.persistKeeperState();
+    }
+    const startAt = Date.now();
+    try {
+      const serving = await child.waitForMessage(
+        (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === child.gen,
+        this.config.readyTimeoutMs,
+      );
+      if (serving.channels.some((c) => c.state === 'failed')) {
+        throw new Error('one or more channels entered failed state at startup');
+      }
+      const remaining = Math.max(500, this.config.readyTimeoutMs - (Date.now() - startAt));
+      const health = await Promise.race([
+        this.probeHealth(child),
+        sleep(remaining).then(() => {
+          throw new Error(`readiness health probe timed out after ${this.config.readyTimeoutMs}ms`);
+        }),
+      ]);
+      const check = this.isProbeHealthy(health);
+      if (!check.ok) {
+        throw new Error(`initial health probe failed: ${check.reason}`);
+      }
+      return { child, serving, health };
+    } catch (err) {
+      this.expectedExitGens.add(child.gen);
+      child.killGroup('SIGKILL');
+      await child.exitPromise;
+      killProcessGroupForce(child.pid);
+      if (this.keeperState.activePid === child.pid) {
+        delete this.keeperState.activePid;
+        this.persistKeeperState();
+      }
+      throw err;
+    }
+  }
+
+  private async bootSteadyWithRetries(slot: SlotId, meta: SlotMetadata): Promise<boolean> {
+    const backoffs = this.config.stepBackBackoffMs;
+    const maxAttempts = Math.max(1, backoffs.length);
+    let lastError = 'unknown error';
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.stopping) return false;
+      if (attempt > 0) {
+        const delay = backoffs[attempt - 1] ?? backoffs[backoffs.length - 1] ?? 1_000;
+        await sleep(delay);
+        if (this.stopping) return false;
+      }
+      try {
+        const { child, serving, health } = await this.bootDirectSlot(slot, meta);
+        this.installSteadyChild(slot, meta, child, serving, health);
+        return true;
+      } catch (err) {
+        lastError = (err as Error).message;
+      }
+    }
+
+    this.enterDegraded(
+      `slot ${slot} (${meta.version}) failed to start after ${maxAttempts} attempts: ${lastError}`,
+      this.backupPath,
+    );
+    return false;
+  }
+
+  private async bootResumedProbation(slot: SlotId, meta: SlotMetadata, pending: KeeperPending): Promise<void> {
+    try {
+      const { child, serving, health } = await this.bootDirectSlot(slot, meta);
+      this.activeSlot = slot;
+      this.activeMeta = meta;
+      this.activeChild = child;
+      this.degradedReason = undefined;
+      this.backupPath = pending.backupPath;
+      this.keeperState.active = slot;
+      this.keeperState.activePid = child.pid;
+      this.keeperState.dbMinReaderVersion = Math.max(
+        this.keeperState.dbMinReaderVersion,
+        serving.dbMinReaderVersion,
+      );
+      if (this.keeperState.pending) {
+        this.keeperState.pending.pid = child.pid;
+      }
+      this.persistKeeperState();
+      this.recordConnectedChannelsFromServing(serving);
+      this.recordConnectedChannelsFromHealth(health);
+
+      const elapsed = Date.now() - pending.at;
+      const remainingProbationMs = Math.max(this.config.healthIntervalMs, this.config.probationMs - elapsed);
+      this.startProbation({
+        slot,
+        meta,
+        fromSlot: otherSlot(slot),
+        fromVersion: pending.from,
+        irreversible: pending.irreversible === true,
+        backupPath: pending.backupPath,
+        fromRescue: false,
+        probationMs: remainingProbationMs,
+        prevConnectedChannels: new Set(),
+        hadConnectedChannels: false,
+      });
+    } catch (err) {
+      recordFailedVersion(this.keeperState, {
+        version: meta.version,
+        at: Date.now(),
+        stage: 'probation',
+        reason: `resumed irreversible slot failed to start: ${(err as Error).message}`,
+      });
+      this.enterDegraded(
+        `irreversible slot ${slot} (${meta.version}) failed to boot during resumed probation: ${(err as Error).message}`,
+        pending.backupPath,
+      );
+    }
+  }
+
+  private installSteadyChild(
+    slot: SlotId,
+    meta: SlotMetadata,
+    child: ManagedChild,
+    serving: DaemonServingMsg,
+    health?: DaemonHealthyMsg,
+  ): void {
+    this.activeSlot = slot;
+    this.activeMeta = meta;
+    this.activeChild = child;
+    this.degradedReason = undefined;
+    this.steadyUnhealthySince = null;
+
+    this.keeperState.active = slot;
+    this.keeperState.activePid = child.pid;
+    this.keeperState.dbMinReaderVersion = Math.max(
+      this.keeperState.dbMinReaderVersion,
+      serving.dbMinReaderVersion,
+    );
+    this.keeperState.served[meta.version] = Date.now();
+    this.persistKeeperState();
+
+    this.recordConnectedChannelsFromServing(serving);
+    if (health) this.recordConnectedChannelsFromHealth(health);
+    this.setState('steady');
+    this.watchSteadyChildExit(child);
+    this.startSteadyHealthLoop();
+  }
+
+  // ---- Steady-state monitoring & TS-9 crash-loop rescue -------------------
+
+  private watchSteadyChildExit(child: ManagedChild): void {
+    void child.exitPromise.then((info) => {
+      if (this.stopping || this.mutatingOp !== null) return;
+      if (this.expectedExitGens.has(child.gen)) {
+        this.expectedExitGens.delete(child.gen);
+        return;
+      }
+      if (this.activeChild !== child || this.state !== 'steady') return;
+
+      this.backgroundOp = this.backgroundOp.then(() => this.handleSteadyUnexpectedExit(child, info));
+    });
+  }
+
+  private async handleSteadyUnexpectedExit(child: ManagedChild, info: ExitInfo): Promise<void> {
+    if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
+      return;
+    }
+    this.stopSteadyHealthLoop();
+    this.activeChild = null;
+    delete this.keeperState.activePid;
+    this.persistKeeperState();
+
+    const uptimeMs = info.at - child.startedAt;
+    if (uptimeMs < this.config.rescueQuickCrashWindowMs) {
+      this.consecutiveQuickCrashes++;
+    } else {
+      // A long-lived process crash resets the consecutive quick-crash streak (§3.2).
+      this.consecutiveQuickCrashes = 0;
+    }
+
+    while (!this.stopping && this.mutatingOp === null && this.state === 'steady' && this.activeSlot && this.activeMeta) {
+      if (this.consecutiveQuickCrashes >= this.config.rescueQuickCrashCount) {
+        await this.tryTriggerRescue(
+          `active slot ${this.activeSlot} (${this.activeMeta.version}) crashed ${this.consecutiveQuickCrashes} times within ${this.config.rescueQuickCrashWindowMs}ms`,
+        );
+        return;
+      }
+
+      // Below crash-loop threshold: restart active slot after brief backoff.
+      await sleep(this.config.steadyRestartDelayMs);
+      if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
+        return;
+      }
+
+      const targetSlot = this.activeSlot;
+      const targetMeta = this.activeMeta;
+      try {
+        const { child: nextChild, serving, health } = await this.bootDirectSlot(targetSlot, targetMeta);
+        // Re-check state & operation lock AFTER async boot to preserve strict zero-overlap!
+        if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || this.activeSlot !== targetSlot) {
+          await this.drainAndAwaitExit(nextChild, 'shutdown', this.config.rollbackDrainTimeoutMs);
+          return;
+        }
+        this.installSteadyChild(targetSlot, targetMeta, nextChild, serving, health);
+        return;
+      } catch {
+        // Failed restart itself counts as a quick crash.
+        this.consecutiveQuickCrashes++;
+      }
+    }
+  }
+
+  private startSteadyHealthLoop(): void {
+    this.stopSteadyHealthLoop();
+    this.steadyHealthTimer = setInterval(() => {
+      if (this.stopping || this.state !== 'steady' || !this.activeChild || this.activeChild.exited) return;
+      const child = this.activeChild;
+      void this.runSteadyHealthTick(child);
+    }, this.config.steadyHealthIntervalMs);
+    this.steadyHealthTimer.unref?.();
+  }
+
+  private stopSteadyHealthLoop(): void {
+    if (this.steadyHealthTimer) {
+      clearInterval(this.steadyHealthTimer);
+      this.steadyHealthTimer = null;
+    }
+  }
+
+  private async runSteadyHealthTick(child: ManagedChild): Promise<void> {
+    if (this.stopping || this.state !== 'steady' || this.activeChild !== child) return;
+    try {
+      const msg = await this.probeHealth(child);
+      if (this.state !== 'steady' || this.activeChild !== child) return;
+      const res = this.isProbeHealthy(msg);
+      if (res.ok) {
+        this.steadyUnhealthySince = null;
+        this.recordConnectedChannelsFromHealth(msg);
+        if (Date.now() - child.startedAt >= this.config.rescueQuickCrashWindowMs) {
+          this.consecutiveQuickCrashes = 0;
+        }
+        return;
+      }
+      this.steadyUnhealthySince ??= Date.now();
+    } catch {
+      if (this.state !== 'steady' || this.activeChild !== child) return;
+      this.steadyUnhealthySince ??= Date.now();
+    }
+
+    if (
+      this.steadyUnhealthySince !== null &&
+      Date.now() - this.steadyUnhealthySince >= this.config.rescueTimeoutMs
+    ) {
+      this.backgroundOp = this.backgroundOp.then(() =>
+        this.tryTriggerRescue(
+          `active slot unhealthy continuously for >= ${this.config.rescueTimeoutMs}ms`,
+        ),
+      );
+    }
+  }
+
+  private findRescueCandidate(): { slot: SlotId; meta: SlotMetadata } | null {
+    if (!this.activeSlot || !this.activeMeta) return null;
+    const targetSlot = otherSlot(this.activeSlot);
+    const targetMeta = readSlotMeta(this.slotsDir, targetSlot);
+    if (!targetMeta) return null;
+    if (targetMeta.version === this.activeMeta.version) return null;
+    if ((this.keeperState.served[targetMeta.version] ?? 0) <= 0) return null;
+    if (findFailedVersion(this.keeperState, targetMeta.version)) return null;
+    if (this.keeperState.dbMinReaderVersion > targetMeta.schemaVersion) return null;
+
+    const edgeKey = `${this.activeMeta.version}>${targetMeta.version}`;
+    if (this.spentRescues.has(edgeKey)) return null;
+
+    return { slot: targetSlot, meta: targetMeta };
+  }
+
+  private async tryTriggerRescue(reason: string): Promise<void> {
+    if (this.stopping || this.mutatingOp !== null || this.state !== 'steady' || !this.activeSlot || !this.activeMeta) {
+      return;
+    }
+    this.stopSteadyHealthLoop();
+
+    const candidate = this.findRescueCandidate();
+    if (!candidate) {
+      if (this.activeChild && !this.activeChild.exited) {
+        await this.drainAndAwaitExit(this.activeChild, 'rollback', this.config.rollbackDrainTimeoutMs);
+        this.activeChild = null;
+      }
+      this.enterDegraded(`${reason}; no schema-compatible proven rescue slot available (or rescue already spent)`);
+      return;
+    }
+
+    const fromSlot = this.activeSlot;
+    const fromVersion = this.activeMeta.version;
+    this.spentRescues.add(`${fromVersion}>${candidate.meta.version}`);
+    this.consecutiveQuickCrashes = 0;
+    this.steadyUnhealthySince = null;
+    this.setState('rescuing');
+
+    if (this.activeChild && !this.activeChild.exited) {
+      await this.drainAndAwaitExit(this.activeChild, 'rollback', this.config.rollbackDrainTimeoutMs);
+      this.activeChild = null;
+    }
+
+    const startedAt = Date.now();
+    this.keeperState.pending = {
+      slot: candidate.slot,
+      version: candidate.meta.version,
+      from: fromVersion,
+      at: startedAt,
+    };
+    this.persistKeeperState();
+
+    const backoffs = this.config.stepBackBackoffMs;
+    const maxAttempts = Math.max(1, backoffs.length);
+    let lastErr = 'unknown error';
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.stopping) return;
+      if (attempt > 0) {
+        await sleep(backoffs[attempt - 1] ?? 1_000);
+        if (this.stopping) return;
+      }
+      try {
+        const { child, serving, health } = await this.bootDirectSlot(candidate.slot, candidate.meta);
+        this.activeSlot = candidate.slot;
+        this.activeMeta = candidate.meta;
+        this.activeChild = child;
+        this.keeperState.active = candidate.slot;
+        this.keeperState.activePid = child.pid;
+        this.keeperState.dbMinReaderVersion = Math.max(
+          this.keeperState.dbMinReaderVersion,
+          serving.dbMinReaderVersion,
+        );
+        if (this.keeperState.pending) this.keeperState.pending.pid = child.pid;
+        this.keeperState.lastHandover = {
+          at: Date.now(),
+          from: fromVersion,
+          to: candidate.meta.version,
+          outcome: 'probation',
+          handoverMs: Date.now() - startedAt,
+          reason,
+        };
+        this.persistKeeperState();
+        this.recordConnectedChannelsFromServing(serving);
+        this.recordConnectedChannelsFromHealth(health);
+
+        this.startProbation({
+          slot: candidate.slot,
+          meta: candidate.meta,
+          fromSlot,
+          fromVersion,
+          irreversible: false,
+          fromRescue: true,
+          rescueReason: reason,
+          probationMs: this.config.probationMs,
+          prevConnectedChannels: new Set(),
+          hadConnectedChannels: false,
+        });
+        return;
+      } catch (err) {
+        lastErr = (err as Error).message;
+      }
+    }
+
+    delete this.keeperState.pending;
+    this.keeperState.lastHandover = {
+      at: Date.now(),
+      from: fromVersion,
+      to: candidate.meta.version,
+      outcome: 'degraded',
+      handoverMs: Date.now() - startedAt,
+      reason: `rescue failed: ${lastErr}`,
+    };
+    this.enterDegraded(`rescue to slot ${candidate.slot} (${candidate.meta.version}) failed: ${lastErr}`);
+  }
+
+  // ---- Probation loop & automatic step-back -------------------------------
+
+  private startProbation(params: {
+    slot: SlotId;
+    meta: SlotMetadata;
+    fromSlot: SlotId | null;
+    fromVersion: string;
+    irreversible: boolean;
+    backupPath?: string;
+    fromRescue: boolean;
+    rescueReason?: string;
+    probationMs: number;
+    prevConnectedChannels: Set<string>;
+    hadConnectedChannels: boolean;
+  }): ActiveProbation {
+    const now = Date.now();
+    let resolveDone!: (outcome: 'confirmed' | 'stepped_back' | 'degraded' | 'cancelled') => void;
+    const donePromise = new Promise<'confirmed' | 'stepped_back' | 'degraded' | 'cancelled'>((r) => {
+      resolveDone = r;
+    });
+
+    // Check if any previously connected channel is already disconnected at `serving`.
+    let initialDisconnectSince: number | null = null;
+    const servingChannels = this.activeChild?.serving?.channels ?? [];
+    if (params.prevConnectedChannels.size > 0) {
+      const currentMap = new Map(servingChannels.map((c) => [channelKey(c), c]));
+      for (const key of params.prevConnectedChannels) {
+        const ch = currentMap.get(key);
+        if (!ch || !ch.connected) {
+          initialDisconnectSince = now;
+          break;
+        }
+      }
+    }
+
+    const prob: ActiveProbation = {
+      slot: params.slot,
+      version: params.meta.version,
+      fromSlot: params.fromSlot,
+      fromVersion: params.fromVersion,
+      irreversible: params.irreversible,
+      backupPath: params.backupPath,
+      fromRescue: params.fromRescue,
+      rescueReason: params.rescueReason,
+      startedAt: now,
+      endsAt: now + Math.max(0, params.probationMs),
+      healthyProbes: 1,
+      consecutiveMisses: 0,
+      prevConnectedChannels: params.prevConnectedChannels,
+      hadConnectedChannels: params.hadConnectedChannels,
+      disconnectSince: initialDisconnectSince,
+      cancelled: false,
+      donePromise,
+      resolveDone,
+    };
+
+    this.probation = prob;
+    this.setState('probation');
+
+    const child = this.activeChild!;
+    void this.runProbationLoop(prob, child);
+    return prob;
+  }
+
+  private async runProbationLoop(prob: ActiveProbation, child: ManagedChild): Promise<void> {
+    let exitTriggered = false;
+    const exitWatcher = child.exitPromise.then((info) => {
+      if (prob.cancelled || this.probation !== prob) return;
+      exitTriggered = true;
+      return info;
+    });
+
+    while (!prob.cancelled && !this.stopping && this.probation === prob) {
+      const remaining = prob.endsAt - Date.now();
+      if (remaining <= 0) {
+        if (prob.disconnectSince !== null) {
+          const elapsedDisc = Date.now() - prob.disconnectSince;
+          if (elapsedDisc > this.config.channelGraceMs) {
+            await this.failProbation(prob, child, `channel disconnected > ${this.config.channelGraceMs}ms`);
+            return;
+          }
+          // Do not confirm probation while a previously-connected channel is actively disconnected;
+          // keep polling until it reconnects or exceeds `channelGraceMs`.
+        } else {
+          await this.confirmProbation(prob, child);
+          return;
+        }
+      }
+
+      const waitMs =
+        remaining > 0
+          ? Math.min(this.config.healthIntervalMs, remaining)
+          : Math.min(
+              this.config.healthIntervalMs,
+              Math.max(10, this.config.channelGraceMs - (Date.now() - (prob.disconnectSince ?? Date.now())) + 5),
+            );
+      const exitedInfo = await Promise.race([
+        exitWatcher.then((info) => info ?? null),
+        sleep(waitMs).then(() => null),
+      ]);
+
+      if (prob.cancelled || this.stopping || this.probation !== prob) return;
+
+      if (exitTriggered || child.exited) {
+        const detail = child.fatal
+          ? `fatal (${child.fatal.stage}): ${child.fatal.message}`
+          : `process exited during probation (code=${exitedInfo?.code ?? child.exitInfo?.code ?? 'null'}, signal=${exitedInfo?.signal ?? child.exitInfo?.signal ?? 'null'})`;
+        await this.failProbation(prob, child, detail);
+        return;
+      }
+
+      // Run a probation health probe.
+      try {
+        const msg = await this.probeHealth(child);
+        if (prob.cancelled || this.stopping || this.probation !== prob) return;
+
+        const health = this.isProbeHealthy(msg);
+        if (!health.ok) {
+          if (health.immediate) {
+            await this.failProbation(prob, child, health.reason ?? 'immediate health failure');
+            return;
+          }
+          prob.consecutiveMisses++;
+          this.syncStatusToDaemon();
+          if (prob.consecutiveMisses >= this.config.healthMisses) {
+            await this.failProbation(
+              prob,
+              child,
+              `health probe failed ${prob.consecutiveMisses}x: ${health.reason ?? 'unhealthy'}`,
+            );
+            return;
+          }
+          continue;
+        }
+
+        // Check channel disconnect regression (`channelGraceMs`).
+        const hasDisconnectRegression =
+          msg.channelsDisconnected > 0 && (prob.hadConnectedChannels || prob.prevConnectedChannels.size > 0);
+        if (hasDisconnectRegression) {
+          prob.disconnectSince ??= Date.now();
+          if (Date.now() - prob.disconnectSince > this.config.channelGraceMs) {
+            await this.failProbation(
+              prob,
+              child,
+              `channel disconnected > ${this.config.channelGraceMs}ms (disconnected=${msg.channelsDisconnected})`,
+            );
+            return;
+          }
+        } else {
+          prob.disconnectSince = null;
+          this.recordConnectedChannelsFromHealth(msg);
+        }
+
+        prob.consecutiveMisses = 0;
+        prob.healthyProbes++;
+      } catch (err) {
+        if (prob.cancelled || this.stopping || this.probation !== prob) return;
+        if (child.exited) {
+          await this.failProbation(prob, child, `process exited during health probe: ${(err as Error).message}`);
+          return;
+        }
+        prob.consecutiveMisses++;
+        this.syncStatusToDaemon();
+        if (prob.consecutiveMisses >= this.config.healthMisses) {
+          await this.failProbation(
+            prob,
+            child,
+            `health probe missed ${prob.consecutiveMisses}x: ${(err as Error).message}`,
+          );
+          return;
+        }
+      }
+    }
+  }
+
+  private async confirmProbation(prob: ActiveProbation, child: ManagedChild): Promise<void> {
+    if (this.probation !== prob) return;
+    const now = Date.now();
+
+    if (readCurrentSlot(this.slotsDir) !== prob.slot) {
+      setCurrentSlot(this.slotsDir, prob.slot);
+    }
+
+    this.keeperState.active = prob.slot;
+    this.keeperState.activePid = child.pid;
+    this.keeperState.served[prob.version] = now;
+    clearFailedVersion(this.keeperState, prob.version);
+
+    if (prob.fromRescue && prob.fromVersion && prob.fromVersion !== 'none') {
+      recordFailedVersion(this.keeperState, {
+        version: prob.fromVersion,
+        at: now,
+        stage: 'rescue',
+        reason: prob.rescueReason ?? 'abandoned after crash-loop rescue',
+      });
+    }
+
+    delete this.keeperState.pending;
+    if (this.keeperState.lastHandover) {
+      this.keeperState.lastHandover = {
+        ...this.keeperState.lastHandover,
+        outcome: prob.fromRescue ? 'rescued' : 'confirmed',
+      };
+    }
+    this.persistKeeperState();
+
+    this.probation = null;
+    this.backupPath = undefined;
+    this.degradedReason = undefined;
+    this.consecutiveQuickCrashes = 0;
+    this.steadyUnhealthySince = null;
+    this.setState('steady');
+    this.watchSteadyChildExit(child);
+    this.startSteadyHealthLoop();
+    prob.resolveDone('confirmed');
+  }
+
+  private async failProbation(prob: ActiveProbation, child: ManagedChild, reason: string): Promise<void> {
+    if (this.probation !== prob) return;
+    this.probation = null;
+    const outcome = await this.performStepBack({
+      failingChild: child,
+      failingSlot: prob.slot,
+      failingVersion: prob.version,
+      targetSlot: prob.fromSlot ?? otherSlot(prob.slot),
+      irreversible: prob.irreversible,
+      backupPath: prob.backupPath,
+      stage: 'probation',
+      reason,
+    });
+    prob.resolveDone(outcome);
+  }
+
+  private async performStepBack(params: {
+    failingChild: ManagedChild | null;
+    failingSlot: SlotId;
+    failingVersion: string;
+    targetSlot: SlotId;
+    irreversible: boolean;
+    backupPath?: string;
+    stage: string;
+    reason: string;
+  }): Promise<'stepped_back' | 'degraded'> {
+    this.stopSteadyHealthLoop();
+    this.setState('stepping_back');
+    const startedAt = Date.now();
+
+    const targetMeta = readSlotMeta(this.slotsDir, params.targetSlot);
+    const gate = checkStepBackCompatibility({
+      dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
+      targetSlot: params.targetSlot,
+      targetMeta,
+      irreversible: params.irreversible,
+    });
+
+    // Always stop failing child cleanly before anything else (zero overlap).
+    if (params.failingChild && !params.failingChild.exited) {
+      await this.drainAndAwaitExit(params.failingChild, 'rollback', this.config.rollbackDrainTimeoutMs);
+    }
+    if (this.activeChild === params.failingChild) {
+      this.activeChild = null;
+    }
+
+    // Quarantine failed version in `keeper.json`.
+    recordFailedVersion(this.keeperState, {
+      version: params.failingVersion,
+      at: Date.now(),
+      stage: params.stage,
+      reason: params.reason,
+    });
+    delete this.keeperState.pending;
+    delete this.keeperState.activePid;
+
+    if (!gate.ok || !targetMeta) {
+      const hint = params.backupPath
+        ? `run: aio host restore-backup ${params.backupPath} --to-slot ${params.targetSlot}`
+        : `push a fixed build via: aio host update <source>`;
+      const degradedMsg = `${params.reason}; step-back refused (${gate.ok ? 'missing metadata' : gate.reason}); ${hint}`;
+      this.keeperState.lastHandover = {
+        at: Date.now(),
+        from: params.failingVersion,
+        to: targetMeta?.version ?? 'none',
+        outcome: 'degraded',
+        handoverMs: Date.now() - startedAt,
+        reason: degradedMsg,
+      };
+      this.enterDegraded(degradedMsg, params.backupPath);
+      return 'degraded';
+    }
+
+    // Keep `slots/current` pointing to the previous proven slot.
+    if (readCurrentSlot(this.slotsDir) !== params.targetSlot) {
+      setCurrentSlot(this.slotsDir, params.targetSlot);
+    }
+    this.keeperState.active = params.targetSlot;
+    this.persistKeeperState();
+
+    // Restore previous slot with bounded retries (`1s -> 2s -> 5s`, max 3 attempts).
+    const backoffs = this.config.stepBackBackoffMs;
+    const maxAttempts = Math.max(1, backoffs.length);
+    let lastErr = 'unknown error';
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.stopping) return 'degraded';
+      if (attempt > 0) {
+        const delay = backoffs[attempt - 1] ?? backoffs[backoffs.length - 1] ?? 1_000;
+        await sleep(delay);
+        if (this.stopping) return 'degraded';
+      }
+      try {
+        const { child, serving, health } = await this.bootDirectSlot(params.targetSlot, targetMeta);
+        this.keeperState.lastHandover = {
+          at: Date.now(),
+          from: params.failingVersion,
+          to: targetMeta.version,
+          outcome: 'stepped_back',
+          handoverMs: Date.now() - startedAt,
+          reason: params.reason,
+        };
+        this.installSteadyChild(params.targetSlot, targetMeta, child, serving, health);
+        return 'stepped_back';
+      } catch (err) {
+        lastErr = (err as Error).message;
+      }
+    }
+
+    const degradedMsg = `step-back to slot ${params.targetSlot} (${targetMeta.version}) failed after ${maxAttempts} attempts: ${lastErr}`;
+    this.keeperState.lastHandover = {
+      at: Date.now(),
+      from: params.failingVersion,
+      to: targetMeta.version,
+      outcome: 'degraded',
+      handoverMs: Date.now() - startedAt,
+      reason: degradedMsg,
+    };
+    this.enterDegraded(degradedMsg, params.backupPath);
+    return 'degraded';
+  }
+
+  // ---- Control command dispatch -------------------------------------------
+
+  private async handleControl(
+    req: KeeperControlRequest,
+    ctx: KeeperCommandContext,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'> | void> {
+    if (req.cmd === 'status') {
+      return { ok: true, exitCode: 0, status: this.getStatus() };
+    }
+
+    // Serialize all state-mutating control commands synchronously before any `await`.
+    if (this.mutatingOp !== null) {
+      return {
+        ok: false,
+        code: req.cmd === 'update' ? 'handover_in_progress' : 'busy',
+        error: `operation "${this.mutatingOp}" is already in progress`,
+        exitCode: 75,
+        hint: `wait for it or inspect with: aio host status --json`,
+        status: this.getStatus(),
+      };
+    }
+
+    let released = false;
+    this.mutatingOp = req.cmd;
+    const releaseOp = () => {
+      if (released) return;
+      released = true;
+      if (this.mutatingOp === req.cmd) this.mutatingOp = null;
+    };
+
+    try {
+      // Wait for any in-flight background crash-recovery/rescue step to settle before mutating state.
+      await this.backgroundOp.catch(() => {});
+
+      switch (req.cmd) {
+        case 'update':
+          return await this.handleUpdate(req, ctx, releaseOp);
+        case 'rollback':
+          return await this.handleRollback(req, ctx, releaseOp);
+        case 'keeper-reload':
+          return await this.handleKeeperReload(ctx);
+        case 'restore-backup':
+          return await this.handleRestoreBackup(req, ctx);
+      }
+    } finally {
+      releaseOp();
+    }
+  }
+
+  private async handleUpdate(
+    req: Extract<KeeperControlRequest, { cmd: 'update' }>,
+    ctx: KeeperCommandContext,
+    releaseOp: () => void,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    if (this.state !== 'steady' && this.state !== 'degraded') {
+      return {
+        ok: false,
+        code: 'handover_in_progress',
+        error: `a handover is already in state ${this.state}`,
+        exitCode: 75,
+        hint: `wait for it or inspect with: aio host status --json`,
+        status: this.getStatus(),
+      };
+    }
+
+    const previousState = this.state;
+    const prevSlot = this.activeSlot;
+    const prevMeta = this.activeMeta;
+    const initialPrevChild = this.activeChild;
+    const targetSlot: SlotId = prevSlot ? otherSlot(prevSlot) : (readCurrentSlot(this.slotsDir) === 'a' ? 'b' : 'a');
+
+    let pendingProbation: ActiveProbation | null = null;
+    let lockResult: Omit<KeeperControlResponse, 't' | 'id'>;
+    try {
+      lockResult = await withSlotsLock(
+        this.slotsDir,
+        async () => {
+        // 1. Stage target source into spare slot (never touching active slot).
+        ctx.emit({ event: 'staging', state: this.state, message: `staging ${req.source} into slot ${targetSlot}` });
+        let targetMeta: SlotMetadata;
+        try {
+          targetMeta = await stageSlot(this.slotsDir, targetSlot, req.source, {
+            sha256: req.sha256,
+            link: req.link,
+            runCommand: this.opts.runCommand,
+            fetch: this.opts.fetch,
+          });
+        } catch (err) {
+          const stageErr = err instanceof StageError ? err : null;
+          return {
+            ok: false,
+            code: stageErr?.code ?? 'stage_failed',
+            error: (err as Error).message,
+            exitCode: stageErr?.exitCode ?? 2,
+            status: this.getStatus(),
+          };
+        }
+
+        // 2. Check quarantine and same-version guards.
+        if (!req.retry) {
+          const quarantined = findFailedVersion(this.keeperState, targetMeta.version);
+          if (quarantined) {
+            return {
+              ok: false,
+              code: 'version_failed',
+              error: `version ${quarantined.version} failed earlier (${quarantined.stage}: ${quarantined.reason} at ${new Date(quarantined.at).toISOString()})`,
+              exitCode: 65,
+              hint: `fix the issue or pass --retry: aio host update ${req.source} --retry`,
+              status: this.getStatus(),
+            };
+          }
+          if (previousState === 'steady' && prevMeta && targetMeta.version === prevMeta.version) {
+            return {
+              ok: false,
+              code: 'same_version',
+              error: `version ${targetMeta.version} is already active in slot ${prevSlot}`,
+              exitCode: 65,
+              hint: `pass --retry to force re-deploying the same version`,
+              status: this.getStatus(),
+            };
+          }
+        }
+
+        const againstSchema = prevMeta?.schemaVersion ?? this.keeperState.dbMinReaderVersion;
+
+        // 3. Enter prewarming and run read-only pre-flight check (`TS-5`).
+        this.setState('prewarming');
+        ctx.emit({ event: 'checking', state: 'prewarming', message: `running pre-flight check on slot ${targetSlot}` });
+
+        const checkRes = await runPreflightCheck(this.slotsDir, targetSlot, {
+          configPath: this.opts.configPath,
+          againstSchema,
+          runCommand: this.opts.runCommand,
+          env: this.opts.env,
+        });
+
+        // Check non-schema check failures FIRST so `--allow-irreversible-migration` never
+        // bypasses a broken config or failing module check.
+        if (!checkRes.ok && checkRes.code !== 'incompatible_rollback_schema') {
+          recordFailedVersion(this.keeperState, {
+            version: targetMeta.version,
+            at: Date.now(),
+            stage: 'check',
+            reason: checkRes.reason ?? 'pre-flight check failed',
+          });
+          this.persistKeeperState();
+          this.setState(previousState);
+          return {
+            ok: false,
+            code: checkRes.code ?? 'check_failed',
+            error: checkRes.reason ?? 'pre-flight check failed',
+            exitCode: checkRes.exitCode || 1,
+            status: this.getStatus(),
+          };
+        }
+
+        const schemaIncompatible =
+          checkRes.code === 'incompatible_rollback_schema' || targetMeta.minReaderVersion > againstSchema;
+
+        if (schemaIncompatible && !req.allowIrreversibleMigration) {
+          this.setState(previousState);
+          return {
+            ok: false,
+            code: 'incompatible_rollback_schema',
+            error:
+              checkRes.reason ??
+              `target ${targetMeta.version} requires schema reader >= ${targetMeta.minReaderVersion}, but rollback slot ${prevSlot ?? 'none'} supports up to ${againstSchema}`,
+            exitCode: 65,
+            hint: `upgrade through an additive intermediate release, or pass --allow-irreversible-migration (disables auto step-back and writes a SQLite backup)`,
+            status: this.getStatus(),
+          };
+        }
+
+        // 4. Prewarm spare slot (`AIO_PREWARM=1`, zero DB/channel/listener side effects).
+        ctx.emit({ event: 'prewarming', state: 'prewarming', message: `prewarming slot ${targetSlot} (${targetMeta.version})` });
+        const spareChild = this.spawnSlotChild(targetSlot, targetMeta, true);
+        this.prewarmChild = spareChild;
+
+        let prewarmed: DaemonPrewarmedMsg;
+        try {
+          prewarmed = await spareChild.waitForMessage(
+            (m): m is DaemonPrewarmedMsg => m.t === 'prewarmed' && m.gen === spareChild.gen,
+            this.config.prewarmTimeoutMs,
+          );
+        } catch (err) {
+          this.expectedExitGens.add(spareChild.gen);
+          spareChild.killGroup('SIGKILL');
+          await spareChild.exitPromise;
+          this.prewarmChild = null;
+          recordFailedVersion(this.keeperState, {
+            version: targetMeta.version,
+            at: Date.now(),
+            stage: 'prewarm',
+            reason: (err as Error).message,
+          });
+          this.persistKeeperState();
+          this.setState(previousState);
+          return {
+            ok: false,
+            code: 'prewarm_failed',
+            error: `prewarm failed for slot ${targetSlot} (${targetMeta.version}): ${(err as Error).message}`,
+            exitCode: 1,
+            status: this.getStatus(),
+          };
+        }
+
+        this.activeDataDir = this.activeDataDir ?? prewarmed.dataDir;
+
+        // Re-check schema gate against prewarmed binary constants.
+        const irreversible =
+          req.allowIrreversibleMigration === true || prewarmed.minReaderVersion > againstSchema;
+        if (prewarmed.minReaderVersion > againstSchema && !req.allowIrreversibleMigration) {
+          this.expectedExitGens.add(spareChild.gen);
+          spareChild.killGroup('SIGKILL');
+          await spareChild.exitPromise;
+          this.prewarmChild = null;
+          this.setState(previousState);
+          return {
+            ok: false,
+            code: 'incompatible_rollback_schema',
+            error: `target ${targetMeta.version} requires schema reader >= ${prewarmed.minReaderVersion}, but rollback slot ${prevSlot ?? 'none'} supports up to ${againstSchema}`,
+            exitCode: 65,
+            hint: `pass --allow-irreversible-migration to proceed with an irreversible migration`,
+            status: this.getStatus(),
+          };
+        }
+
+        // 5. Pre-cutover online backup if schema bumps or `--allow-irreversible-migration`.
+        let backupPath: string | undefined;
+        const needsBackup =
+          (prevMeta !== null && targetMeta.schemaVersion > prevMeta.schemaVersion) ||
+          req.allowIrreversibleMigration === true;
+        const backupTargetChild = this.activeChild ?? initialPrevChild;
+
+        if (needsBackup && backupTargetChild && !backupTargetChild.exited) {
+          const baseDir = this.activeDataDir ?? prewarmed.dataDir;
+          const destDir = join(baseDir, 'backups', `pre-${targetMeta.version}-${Date.now()}`);
+          ctx.emit({ event: 'backup', state: 'prewarming', message: `running pre-cutover backup to ${destDir}` });
+          const backupId = nextId('bk');
+          const sent = backupTargetChild.send({ t: 'backup', id: backupId, destDir });
+          if (!sent) {
+            this.expectedExitGens.add(spareChild.gen);
+            spareChild.killGroup('SIGKILL');
+            await spareChild.exitPromise;
+            this.prewarmChild = null;
+            this.setState(previousState);
+            return {
+              ok: false,
+              code: 'backup_failed',
+              error: 'active daemon IPC disconnected before backup could run',
+              exitCode: 1,
+              status: this.getStatus(),
+            };
+          }
+          try {
+            const done = await backupTargetChild.waitForMessage(
+              (m): m is DaemonBackupDoneMsg => m.t === 'backup.done' && m.id === backupId,
+              this.config.backupTimeoutMs,
+            );
+            if (!done.ok) {
+              throw new Error(done.error ?? 'backup returned ok=false');
+            }
+            backupPath = destDir;
+          } catch (err) {
+            this.expectedExitGens.add(spareChild.gen);
+            spareChild.killGroup('SIGKILL');
+            await spareChild.exitPromise;
+            this.prewarmChild = null;
+            this.setState(previousState);
+            return {
+              ok: false,
+              code: 'backup_failed',
+              error: `pre-cutover backup failed: ${(err as Error).message}`,
+              exitCode: 1,
+              status: this.getStatus(),
+            };
+          }
+        }
+
+        // 6. Cutover (`prewarming -> handing_over`).
+        const livePrevChild = this.activeChild;
+        await this.refreshPreCutoverChannelState(livePrevChild ?? initialPrevChild);
+
+        const handoverStartedAt = Date.now();
+        const prevConnectedChannels = new Set(this.lastKnownConnectedChannels);
+        const hadConnectedChannels = this.lastKnownHadConnectedChannels;
+
+        this.keeperState.pending = {
+          slot: targetSlot,
+          version: targetMeta.version,
+          from: prevMeta?.version ?? 'none',
+          pid: spareChild.pid,
+          at: handoverStartedAt,
+          ...(irreversible ? { irreversible: true } : {}),
+          ...(backupPath ? { backupPath } : {}),
+        };
+        // Persist `pending` (including `irreversible` and `backupPath`) BEFORE flipping `slots/current`!
+        this.persistKeeperState();
+        if (irreversible) {
+          // Irreversible migration flips `slots/current` at cutover after backup (`TS-7`/`TS-8`).
+          setCurrentSlot(this.slotsDir, targetSlot);
+        }
+
+        this.stopSteadyHealthLoop();
+        this.setState('handing_over');
+        ctx.emit({ event: 'handing_over', state: 'handing_over', message: `draining old slot and activating ${targetSlot}` });
+
+        // Strict `'exit'` fence: drain EVERY live previous child (`this.activeChild` and any distinct
+        // `initialPrevChild`) and await `'exit'` BEFORE sending `activate`.
+        let channelsClosedAt: number | undefined;
+        const toDrain: ManagedChild[] = [];
+        if (this.activeChild && !this.activeChild.exited) toDrain.push(this.activeChild);
+        if (initialPrevChild && initialPrevChild !== this.activeChild && !initialPrevChild.exited) {
+          toDrain.push(initialPrevChild);
+        }
+        for (const oldChild of toDrain) {
+          const { released } = await this.drainAndAwaitExit(oldChild, 'handover', this.config.drainTimeoutMs);
+          channelsClosedAt = released?.channelsClosedAt ?? Date.now();
+        }
+        this.activeChild = null;
+
+        // 7. Activate prewarmed spare slot.
+        this.prewarmChild = null;
+        let serving: DaemonServingMsg;
+        let initialHealth: DaemonHealthyMsg;
+        try {
+          if (!spareChild.send({ t: 'activate', gen: spareChild.gen })) {
+            throw new Error('prewarmed daemon IPC disconnected before activate');
+          }
+          const activateStart = Date.now();
+          serving = await spareChild.waitForMessage(
+            (m): m is DaemonServingMsg => m.t === 'serving' && m.gen === spareChild.gen,
+            this.config.readyTimeoutMs,
+          );
+          if (serving.channels.some((c) => c.state === 'failed')) {
+            throw new Error('one or more channels entered failed state on activate');
+          }
+          const remainingReady = Math.max(500, this.config.readyTimeoutMs - (Date.now() - activateStart));
+          initialHealth = await Promise.race([
+            this.probeHealth(spareChild),
+            sleep(remainingReady).then(() => {
+              throw new Error(`readiness gate timed out after ${this.config.readyTimeoutMs}ms`);
+            }),
+          ]);
+          const healthCheck = this.isProbeHealthy(initialHealth);
+          if (!healthCheck.ok) {
+            throw new Error(`initial health probe failed: ${healthCheck.reason}`);
+          }
+        } catch (err) {
+          const reason = `activate failed: ${(err as Error).message}`;
+          const outcome = await this.performStepBack({
+            failingChild: spareChild,
+            failingSlot: targetSlot,
+            failingVersion: targetMeta.version,
+            targetSlot: prevSlot ?? otherSlot(targetSlot),
+            irreversible,
+            backupPath,
+            stage: 'activate',
+            reason,
+          });
+          return {
+            ok: false,
+            code: outcome === 'degraded' ? 'degraded' : 'activate_failed',
+            error: reason,
+            exitCode: 1,
+            status: this.getStatus(),
+          };
+        }
+
+        // 8. Record handover telemetry and enter `probation`.
+        const now = Date.now();
+        const handoverMs = Math.max(0, now - handoverStartedAt);
+        const consumerGapMs =
+          channelsClosedAt !== undefined ? Math.max(0, serving.startedAt - channelsClosedAt) : handoverMs;
+
+        this.activeSlot = targetSlot;
+        this.activeMeta = targetMeta;
+        this.activeChild = spareChild;
+        this.degradedReason = undefined;
+        this.backupPath = backupPath;
+
+        this.keeperState.active = targetSlot;
+        this.keeperState.activePid = spareChild.pid;
+        this.keeperState.dbMinReaderVersion = Math.max(
+          this.keeperState.dbMinReaderVersion,
+          serving.dbMinReaderVersion,
+        );
+        this.keeperState.lastHandover = {
+          at: now,
+          from: prevMeta?.version ?? 'none',
+          to: targetMeta.version,
+          outcome: 'probation',
+          handoverMs,
+          consumerGapMs,
+        };
+        this.persistKeeperState();
+        this.recordConnectedChannelsFromServing(serving);
+        this.recordConnectedChannelsFromHealth(initialHealth);
+
+        const prob = this.startProbation({
+          slot: targetSlot,
+          meta: targetMeta,
+          fromSlot: prevSlot,
+          fromVersion: prevMeta?.version ?? 'none',
+          irreversible,
+          backupPath,
+          fromRescue: false,
+          probationMs: req.probationMs ?? this.config.probationMs,
+          prevConnectedChannels,
+          hadConnectedChannels,
+        });
+
+        ctx.emit({
+          event: 'probation',
+          state: 'probation',
+          message: `slot ${targetSlot} (${targetMeta.version}) serving; probation started`,
+        });
+
+        pendingProbation = prob;
+        return { ok: true, exitCode: 0, status: this.getStatus() };
+      },
+      { staleAfterMs: this.config.lockStaleMs },
+      );
+    } catch (err) {
+      if (err instanceof SlotsLockError) {
+        return {
+          ok: false,
+          code: 'handover_in_progress',
+          error: err.message,
+          exitCode: 75,
+          hint: `wait for the active operation or inspect with: aio host status --json`,
+          status: this.getStatus(),
+        };
+      }
+      throw err;
+    }
+
+    // Release the mutating-op guard before awaiting long probation so `rollback` can abort probation.
+    releaseOp();
+
+    // Await full probation confirmation OUTSIDE `.lock` so the lock never goes stale.
+    if (lockResult.ok && req.waitProbation && pendingProbation) {
+      const prob = pendingProbation as ActiveProbation;
+      const outcome = await prob.donePromise;
+      if (outcome === 'confirmed') {
+        return { ok: true, exitCode: 0, status: this.getStatus() };
+      }
+      return {
+        ok: false,
+        code: outcome,
+        error: `probation ended with outcome "${outcome}"`,
+        exitCode: 1,
+        status: this.getStatus(),
+      };
+    }
+
+    return lockResult;
+  }
+
+  private async handleRollback(
+    req: Extract<KeeperControlRequest, { cmd: 'rollback' }>,
+    ctx: KeeperCommandContext,
+    releaseOp: () => void,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    if (this.state === 'probation' && this.probation && this.activeSlot && this.activeMeta) {
+      const prob = this.probation;
+      const targetSlot = prob.fromSlot ?? otherSlot(prob.slot);
+      const targetMeta = readSlotMeta(this.slotsDir, targetSlot);
+      const gate = checkStepBackCompatibility({
+        dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
+        targetSlot,
+        targetMeta,
+        irreversible: prob.irreversible,
+      });
+      if (!gate.ok) {
+        return {
+          ok: false,
+          code: gate.code,
+          error: gate.reason,
+          exitCode: 65,
+          hint: prob.backupPath
+            ? `restore pre-migration backup: aio host restore-backup ${prob.backupPath} --to-slot ${targetSlot}`
+            : undefined,
+          status: this.getStatus(),
+        };
+      }
+
+      prob.cancelled = true;
+      prob.cancelReason = 'operator_rollback';
+      this.probation = null;
+
+      ctx.emit({ event: 'stepping_back', state: 'stepping_back', message: `rolling back to slot ${targetSlot}` });
+      const outcome = await this.performStepBack({
+        failingChild: this.activeChild,
+        failingSlot: prob.slot,
+        failingVersion: prob.version,
+        targetSlot,
+        irreversible: prob.irreversible,
+        backupPath: prob.backupPath,
+        stage: 'rollback',
+        reason: 'operator requested rollback',
+      });
+      prob.resolveDone(outcome);
+      return outcome === 'stepped_back'
+        ? { ok: true, exitCode: 0, status: this.getStatus() }
+        : { ok: false, code: 'degraded', error: this.degradedReason ?? 'rollback failed', exitCode: 1, status: this.getStatus() };
+    }
+
+    if (this.state === 'steady' && this.activeSlot && this.activeMeta) {
+      const targetSlot = otherSlot(this.activeSlot);
+      const targetMeta = readSlotMeta(this.slotsDir, targetSlot);
+      const gate = checkStepBackCompatibility({
+        dbMinReaderVersion: this.keeperState.dbMinReaderVersion,
+        targetSlot,
+        targetMeta,
+        irreversible: false,
+      });
+      if (!gate.ok || !targetMeta) {
+        return {
+          ok: false,
+          code: gate.ok ? 'no_standby_slot' : gate.code,
+          error: gate.ok ? `standby slot ${targetSlot} is not staged` : gate.reason,
+          exitCode: 65,
+          status: this.getStatus(),
+        };
+      }
+
+      const prevSlot = this.activeSlot;
+      const prevMeta = this.activeMeta;
+      const prevChild = this.activeChild;
+      await this.refreshPreCutoverChannelState(prevChild);
+      const prevConnectedChannels = new Set(this.lastKnownConnectedChannels);
+      const hadConnectedChannels = this.lastKnownHadConnectedChannels;
+
+      const handoverStartedAt = Date.now();
+      this.stopSteadyHealthLoop();
+      this.setState('handing_over');
+      ctx.emit({ event: 'handing_over', state: 'handing_over', message: `rolling back to standby slot ${targetSlot}` });
+
+      this.keeperState.pending = {
+        slot: targetSlot,
+        version: targetMeta.version,
+        from: prevMeta.version,
+        at: handoverStartedAt,
+      };
+      this.persistKeeperState();
+
+      let channelsClosedAt: number | undefined;
+      if (this.activeChild && !this.activeChild.exited) {
+        const { released } = await this.drainAndAwaitExit(this.activeChild, 'rollback', this.config.drainTimeoutMs);
+        channelsClosedAt = released?.channelsClosedAt ?? Date.now();
+      }
+      this.activeChild = null;
+
+      try {
+        const { child, serving, health } = await this.bootDirectSlot(targetSlot, targetMeta);
+        const now = Date.now();
+        const handoverMs = Math.max(0, now - handoverStartedAt);
+        const consumerGapMs =
+          channelsClosedAt !== undefined ? Math.max(0, serving.startedAt - channelsClosedAt) : handoverMs;
+
+        this.activeSlot = targetSlot;
+        this.activeMeta = targetMeta;
+        this.activeChild = child;
+        this.keeperState.active = targetSlot;
+        this.keeperState.activePid = child.pid;
+        this.keeperState.dbMinReaderVersion = Math.max(
+          this.keeperState.dbMinReaderVersion,
+          serving.dbMinReaderVersion,
+        );
+        if (this.keeperState.pending) this.keeperState.pending.pid = child.pid;
+        this.keeperState.lastHandover = {
+          at: now,
+          from: prevMeta.version,
+          to: targetMeta.version,
+          outcome: 'probation',
+          handoverMs,
+          consumerGapMs,
+        };
+        this.persistKeeperState();
+        this.recordConnectedChannelsFromServing(serving);
+        this.recordConnectedChannelsFromHealth(health);
+
+        const prob = this.startProbation({
+          slot: targetSlot,
+          meta: targetMeta,
+          fromSlot: prevSlot,
+          fromVersion: prevMeta.version,
+          irreversible: false,
+          fromRescue: false,
+          probationMs: this.config.probationMs,
+          prevConnectedChannels,
+          hadConnectedChannels,
+        });
+
+        releaseOp();
+        if (req.waitProbation) {
+          const outcome = await prob.donePromise;
+          return outcome === 'confirmed'
+            ? { ok: true, exitCode: 0, status: this.getStatus() }
+            : { ok: false, code: outcome, error: `rollback probation ended with "${outcome}"`, exitCode: 1, status: this.getStatus() };
+        }
+        return { ok: true, exitCode: 0, status: this.getStatus() };
+      } catch (err) {
+        const outcome = await this.performStepBack({
+          failingChild: null,
+          failingSlot: targetSlot,
+          failingVersion: targetMeta.version,
+          targetSlot: prevSlot,
+          irreversible: false,
+          stage: 'rollback',
+          reason: `rollback target failed to start: ${(err as Error).message}`,
+        });
+        return {
+          ok: false,
+          code: outcome === 'degraded' ? 'degraded' : 'rollback_failed',
+          error: (err as Error).message,
+          exitCode: 1,
+          status: this.getStatus(),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      code: 'busy',
+      error: `cannot rollback while in state ${this.state}`,
+      exitCode: 75,
+      status: this.getStatus(),
+    };
+  }
+
+  private async handleKeeperReload(
+    ctx: KeeperCommandContext,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'> | void> {
+    if (this.state !== 'steady') {
+      return {
+        ok: false,
+        code: 'busy',
+        error: `keeper-reload requires state "steady" (currently "${this.state}")`,
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
+
+    const execveFn = this.opts.execve ?? (process as unknown as { execve?: ExecveFn }).execve;
+    if (typeof execveFn !== 'function') {
+      return {
+        ok: false,
+        code: 'unsupported',
+        error: 'process.execve is not available on this platform/runtime',
+        exitCode: 65,
+        hint: 'restart the keeper via your service manager (systemd/launchd/container)',
+        status: this.getStatus(),
+      };
+    }
+
+    const currentSlot = readCurrentSlot(this.slotsDir);
+    const currentMeta = currentSlot ? readSlotMeta(this.slotsDir, currentSlot) : null;
+    if (!currentSlot || !currentMeta) {
+      return {
+        ok: false,
+        code: 'no_active_slot',
+        error: 'slots/current does not point to a valid staged slot',
+        exitCode: 1,
+        status: this.getStatus(),
+      };
+    }
+
+    // Drain active daemon cleanly before execve.
+    this.stopSteadyHealthLoop();
+    if (this.activeChild && !this.activeChild.exited) {
+      await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
+      this.activeChild = null;
+    }
+    delete this.keeperState.activePid;
+    this.persistKeeperState();
+
+    // Flush response to client, close server, and inode-verified unlink keeper.sock BEFORE execve.
+    await ctx.flushAndCloseForReload({
+      ok: true,
+      exitCode: 0,
+      reloading: true,
+      nextSlot: currentSlot,
+      status: this.getStatus(),
+    });
+
+    if (this.signalCleanup) {
+      this.signalCleanup();
+      this.signalCleanup = null;
+    }
+
+    const { command, prefixArgs } = buildEntryInvocation(slotDir(this.slotsDir, currentSlot), currentMeta.entry);
+    const keepArgs = this.opts.originalKeepArgs ?? ['--slots-dir', this.slotsDir];
+    // POSIX `execve(file, argv, env)` maps `argv[0]` to the program name (`command`).
+    execveFn(command, [command, ...prefixArgs, 'host', 'keep', ...keepArgs], process.env);
+  }
+
+  private async handleRestoreBackup(
+    req: Extract<KeeperControlRequest, { cmd: 'restore-backup' }>,
+    ctx: KeeperCommandContext,
+  ): Promise<Omit<KeeperControlResponse, 't' | 'id'>> {
+    if (this.state !== 'steady' && this.state !== 'degraded') {
+      return {
+        ok: false,
+        code: 'busy',
+        error: `cannot restore-backup while in state ${this.state}`,
+        exitCode: 75,
+        status: this.getStatus(),
+      };
+    }
+
+    const backupDir = resolve(req.backupDir);
+    if (!existsSync(backupDir) || !statSync(backupDir).isDirectory()) {
+      return {
+        ok: false,
+        code: 'invalid_backup',
+        error: `backup directory not found: ${backupDir}`,
+        exitCode: 2,
+        status: this.getStatus(),
+      };
+    }
+
+    const targetMeta = readSlotMeta(this.slotsDir, req.toSlot);
+    if (!targetMeta) {
+      return {
+        ok: false,
+        code: 'no_standby_slot',
+        error: `target slot ${req.toSlot} is not staged`,
+        exitCode: 65,
+        status: this.getStatus(),
+      };
+    }
+
+    const dataDir = this.activeDataDir;
+    if (!dataDir) {
+      return {
+        ok: false,
+        code: 'missing_data_dir',
+        error: 'cannot determine dataDir for backup restoration; configure dataDir on keeper',
+        exitCode: 2,
+        status: this.getStatus(),
+      };
+    }
+
+    const dbFiles = collectBackupDbFiles(backupDir);
+    if (dbFiles.length === 0) {
+      return {
+        ok: false,
+        code: 'invalid_backup',
+        error: `no SQLite backup files (*.sqlite / *.db) found in ${backupDir}`,
+        exitCode: 2,
+        status: this.getStatus(),
+      };
+    }
+
+    // 1. Drain and stop active daemon before overwriting SQLite files.
+    this.stopSteadyHealthLoop();
+    if (this.activeChild && !this.activeChild.exited) {
+      ctx.emit({ event: 'draining', state: this.state, message: 'draining active daemon before restoring backup' });
+      await this.drainAndAwaitExit(this.activeChild, 'shutdown', this.config.drainTimeoutMs);
+      this.activeChild = null;
+    }
+
+    // 2. Atomically restore each backed-up DB file (0600) and remove stale WAL/SHM sidecars.
+    ctx.emit({ event: 'restoring', state: this.state, message: `restoring ${dbFiles.length} database file(s)` });
+    const restored: string[] = [];
+    for (const srcFile of dbFiles) {
+      const relPath = relative(backupDir, srcFile);
+      const destFile = resolve(dataDir, relPath);
+      const relCheck = relative(dataDir, destFile);
+      if (relCheck === '' || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+        throw new KeeperControlError('invalid_backup', `backup file escapes dataDir: ${relPath}`, 2);
+      }
+      mkdirSync(dirname(destFile), { recursive: true, mode: 0o700 });
+      const tmpDest = `${destFile}.restore.${process.pid}.${randomBytes(4).toString('hex')}`;
+      copyFileSync(srcFile, tmpDest);
+      try {
+        chmodSync(tmpDest, 0o600);
+      } catch {
+        // Ignore on unsupported filesystems.
+      }
+      // Remove stale WAL/SHM sidecars before swapping in the clean backup DB.
+      for (const suffix of ['-wal', '-shm']) {
+        try {
+          unlinkSync(`${destFile}${suffix}`);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      }
+      renameSync(tmpDest, destFile);
+      restored.push(destFile);
+    }
+
+    // 3. Flip `slots/current` to `--to-slot`, clear `pending`, reset `dbMinReaderVersion`.
+    setCurrentSlot(this.slotsDir, req.toSlot);
+    this.keeperState.active = req.toSlot;
+    delete this.keeperState.activePid;
+    delete this.keeperState.pending;
+    this.keeperState.dbMinReaderVersion = targetMeta.minReaderVersion;
+    clearFailedVersion(this.keeperState, targetMeta.version);
+    this.persistKeeperState();
+
+    // 4. Boot restored slot.
+    ctx.emit({ event: 'starting', state: this.state, message: `starting restored slot ${req.toSlot} (${targetMeta.version})` });
+    try {
+      const { child, serving, health } = await this.bootDirectSlot(req.toSlot, targetMeta);
+      this.backupPath = undefined;
+      this.degradedReason = undefined;
+      this.installSteadyChild(req.toSlot, targetMeta, child, serving, health);
+      return {
+        ok: true,
+        exitCode: 0,
+        status: this.getStatus(),
+        data: { restoredFiles: restored },
+      };
+    } catch (err) {
+      this.enterDegraded(
+        `restored slot ${req.toSlot} (${targetMeta.version}) failed to start: ${(err as Error).message}`,
+        backupDir,
+      );
+      return {
+        ok: false,
+        code: 'restore_boot_failed',
+        error: (err as Error).message,
+        exitCode: 1,
+        status: this.getStatus(),
+      };
+    }
+  }
+}
+
+function collectBackupDbFiles(rootDir: string, curDir: string = rootDir, out: string[] = []): string[] {
+  for (const name of readdirSync(curDir)) {
+    const full = join(curDir, name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      collectBackupDbFiles(rootDir, full, out);
+    } else if (st.isFile() && /\.(?:sqlite|db)$/i.test(name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}

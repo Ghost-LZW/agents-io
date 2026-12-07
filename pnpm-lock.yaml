@@ -415,6 +415,12 @@ importers:
         specifier: workspace:*
         version: link:../testkit
 
+  packages/keeper:
+    dependencies:
+      '@agents-io/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
   packages/kernel:
     dependencies:
       '@agents-io/host-mcp':

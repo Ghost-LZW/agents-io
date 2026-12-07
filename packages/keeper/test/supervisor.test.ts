@@ -1,0 +1,963 @@
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { errors, HostSlotsStatus as HostSlotsStatusSchema } from '@agents-io/protocol';
+import {
+  acquireSlotsLock,
+  assertSocketPathFits,
+  isPidAlive,
+  KeeperControlClient,
+  KeeperControlError,
+  KeeperSupervisor,
+  readCurrentSlot,
+  readKeeperState,
+  readSlotMeta,
+  resolveKeeperTimingConfig,
+  seedSlot,
+  slotDir,
+  type HostSlotsStatus,
+} from '../src/index.js';
+
+interface FakeDaemonBehavior {
+  version: string;
+  schemaVersion?: number;
+  minReaderVersion?: number;
+  dbMinReaderVersion?: number;
+  dataDir?: string;
+  eventLogFile?: string;
+  channels?: Array<{ id: string; account: string; state: 'starting' | 'running' | 'failed' | 'stopped'; connected: boolean }>;
+  health?: {
+    ok?: boolean;
+    sqliteOk?: boolean;
+    channelsFailed?: number;
+    channelsDisconnected?: number;
+    channelsTotal?: number;
+    tenantsFailed?: number;
+    eventLoopLagMs?: number;
+    delayMs?: number;
+  };
+  /** Fail health probes starting from the Nth probe (1-indexed; 1 is readiness gate, 2+ are probation). */
+  failHealthFromProbe?: number;
+  /** Report channelsFailed=1 starting from Nth probe. */
+  channelFailFromProbe?: number;
+  /** Report tenantsFailed=1 starting from Nth probe. */
+  tenantFailFromProbe?: number;
+  /** Report channelsDisconnected=1 starting from Nth probe (while ok=true). */
+  channelDisconnectFromProbe?: number;
+  /** Drop health reply (timeout) starting from Nth probe. */
+  timeoutHealthFromProbe?: number;
+  /** Exit with code 1 after N ms of serving. */
+  crashAfterServingMs?: number;
+  /** Ignore drain message (never exit until SIGKILL) and spawn a non-detached helper child. */
+  hangDrain?: boolean;
+  /** Reply released(clean=false) and refuse to exit until SIGKILL. */
+  uncleanDrain?: boolean;
+  /** Reply released(clean=false), spawn a non-detached helper child, and exit IMMEDIATELY (tests P1-1). */
+  fastUncleanExitWithHelper?: boolean;
+  /** Delay host check by N ms (for concurrent operation serialization tests). */
+  checkDelayMs?: number;
+  /** Fail host check. */
+  checkOk?: boolean;
+  checkReason?: string;
+  /** Write backup file content when receiving backup IPC. */
+  backupContent?: string;
+}
+
+const temps: string[] = [];
+const activeKeepers: KeeperSupervisor[] = [];
+
+function makeShortTempDir(prefix = 'ak-'): string {
+  const base = process.platform === 'win32' ? tmpdir() : '/tmp';
+  const dir = mkdtempSync(join(base, prefix));
+  temps.push(dir);
+  return dir;
+}
+
+function makeFakeDaemonRelease(dir: string, behavior: FakeDaemonBehavior): string {
+  const cliDir = join(dir, 'packages', 'daemon', 'dist');
+  mkdirSync(cliDir, { recursive: true });
+  writeFileSync(join(dir, 'behavior.json'), JSON.stringify(behavior, null, 2));
+
+  const cliCode = `#!/usr/bin/env node
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const rootDir = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
+function loadBehavior() {
+  return JSON.parse(readFileSync(join(rootDir, 'behavior.json'), 'utf8'));
+}
+
+const args = process.argv.slice(2);
+const b0 = loadBehavior();
+const schemaVersion = b0.schemaVersion ?? 1;
+const minReaderVersion = b0.minReaderVersion ?? 1;
+
+if (args[0] === 'host' && args[1] === 'version') {
+  console.log(JSON.stringify({
+    version: b0.version,
+    protocol: 1,
+    keeperProtocol: 1,
+    schemaVersion,
+    minReaderVersion,
+  }));
+  process.exit(0);
+}
+
+if (args[0] === 'host' && args[1] === 'check') {
+  const runCheck = () => {
+    const idx = args.indexOf('--against-schema');
+    const against = idx >= 0 ? Number(args[idx + 1]) : 1;
+    const ok = b0.checkOk !== false;
+    if (!ok) {
+      console.log(JSON.stringify({
+        ok: false,
+        code: 'check_failed',
+        reason: b0.checkReason ?? 'check failed',
+        version: b0.version,
+        schemaVersion,
+        minReaderVersion,
+      }));
+      process.exit(1);
+    }
+    if (minReaderVersion > against) {
+      console.log(JSON.stringify({
+        ok: false,
+        code: 'incompatible_rollback_schema',
+        reason: 'minReaderVersion ' + minReaderVersion + ' > active schema ' + against,
+        version: b0.version,
+        schemaVersion,
+        minReaderVersion,
+      }));
+      process.exit(65);
+    }
+    console.log(JSON.stringify({
+      ok: true,
+      version: b0.version,
+      schemaVersion,
+      minReaderVersion,
+    }));
+    process.exit(0);
+  };
+  if (typeof b0.checkDelayMs === 'number' && b0.checkDelayMs > 0) {
+    setTimeout(runCheck, b0.checkDelayMs);
+  } else {
+    runCheck();
+  }
+} else if (args[0] === 'serve') {
+  const gen = Number(process.env.AIO_KEEPER_GEN || '1');
+  const slot = process.env.AIO_SLOT || 'a';
+  const prewarm = process.env.AIO_PREWARM === '1';
+  let probeCount = 0;
+  let helperChild = null;
+
+  function log(event, extra = {}) {
+    const cur = loadBehavior();
+    if (!cur.eventLogFile) return;
+    appendFileSync(cur.eventLogFile, JSON.stringify({
+      event,
+      slot,
+      version: cur.version,
+      pid: process.pid,
+      gen,
+      at: Date.now(),
+      ...extra,
+    }) + '\\n');
+  }
+
+  function startServing() {
+    const cur = loadBehavior();
+    log('serving');
+    const channels = cur.channels ?? [{ id: 'demo', account: 'default', state: 'running', connected: true }];
+    process.send?.({
+      t: 'serving',
+      gen,
+      pid: process.pid,
+      startedAt: Date.now(),
+      dbMinReaderVersion: cur.dbMinReaderVersion ?? minReaderVersion,
+      channels,
+      listeners: ['local'],
+      handoverReadyMs: 5,
+    });
+    if (cur.hangDrain || cur.fastUncleanExitWithHelper) {
+      helperChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+      log('subchild_started', { helperPid: helperChild.pid });
+    }
+    if (typeof cur.crashAfterServingMs === 'number' && cur.crashAfterServingMs >= 0) {
+      setTimeout(() => {
+        log('crashing');
+        process.exit(1);
+      }, cur.crashAfterServingMs);
+    }
+  }
+
+  process.on('message', (msg) => {
+    const cur = loadBehavior();
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'activate') {
+      log('activate_received');
+      startServing();
+    } else if (msg.t === 'slots.sync') {
+      log('slots_sync', { state: msg.status?.state });
+    } else if (msg.t === 'backup') {
+      log('backup', { destDir: msg.destDir });
+      mkdirSync(msg.destDir, { recursive: true, mode: 0o700 });
+      const file = join(msg.destDir, 'log.sqlite');
+      writeFileSync(file, cur.backupContent ?? 'BACKUP_DATA', { mode: 0o600 });
+      chmodSync(file, 0o600);
+      process.send?.({ t: 'backup.done', id: msg.id, ok: true, files: [file] });
+    } else if (msg.t === 'health') {
+      probeCount++;
+      if (cur.timeoutHealthFromProbe && probeCount >= cur.timeoutHealthFromProbe) {
+        return; // Drop reply to trigger timeout.
+      }
+      const h = cur.health ?? {};
+      const ok = cur.failHealthFromProbe && probeCount >= cur.failHealthFromProbe ? false : (h.ok ?? true);
+      const channelsFailed = cur.channelFailFromProbe && probeCount >= cur.channelFailFromProbe ? 1 : (h.channelsFailed ?? 0);
+      const tenantsFailed = cur.tenantFailFromProbe && probeCount >= cur.tenantFailFromProbe ? 1 : (h.tenantsFailed ?? 0);
+      const channelsDisconnected = cur.channelDisconnectFromProbe && probeCount >= cur.channelDisconnectFromProbe ? 1 : (h.channelsDisconnected ?? 0);
+      const sendReply = () => {
+        process.send?.({
+          t: 'healthy',
+          id: msg.id,
+          ok,
+          reason: ok ? undefined : 'injected unhealthy',
+          eventLoopLagMs: h.eventLoopLagMs ?? 1,
+          sqliteOk: h.sqliteOk ?? true,
+          channelsFailed,
+          channelsDisconnected,
+          channelsTotal: h.channelsTotal ?? (cur.channels?.length ?? 1),
+          tenantsFailed,
+        });
+      };
+      if (h.delayMs && h.delayMs > 0) setTimeout(sendReply, h.delayMs);
+      else sendReply();
+    } else if (msg.t === 'drain') {
+      log('drain_received', { reason: msg.reason });
+      if (cur.hangDrain) {
+        return; // Intentionally wedged until SIGKILL.
+      }
+      if (cur.fastUncleanExitWithHelper) {
+        process.send?.({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 }, undefined, undefined, () => {
+          process.exit(0);
+        });
+        return;
+      }
+      if (cur.uncleanDrain) {
+        process.send?.({ t: 'released', gen, clean: false, timedOut: ['channel:demo'], drainedMs: 5 });
+        return; // Intentionally stay alive so keeper escalates -pid SIGKILL.
+      }
+      const closedAt = Date.now();
+      log('released');
+      process.send?.({ t: 'released', gen, clean: true, drainedMs: 5, channelsClosedAt: closedAt }, undefined, undefined, () => {
+        log('exiting');
+        process.exit(0);
+      });
+    }
+  });
+
+  if (prewarm) {
+    log('prewarmed');
+    process.send?.({
+      t: 'prewarmed',
+      gen,
+      version: b0.version,
+      protocol: 1,
+      schemaVersion,
+      minReaderVersion,
+      dataDir: b0.dataDir ?? rootDir,
+      logPath: join(b0.dataDir ?? rootDir, 'log.sqlite'),
+      tenants: [],
+    });
+  } else {
+    startServing();
+  }
+
+  setInterval(() => {}, 10_000);
+}
+`;
+
+  writeFileSync(join(cliDir, 'cli.js'), cliCode, { mode: 0o755 });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fake-daemon', version: behavior.version, type: 'module' }));
+  return dir;
+}
+
+function readEventLog(file: string): Array<Record<string, unknown>> {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 8_000, pollMs = 20): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+function fastTimings(overrides: Record<string, unknown> = {}) {
+  return {
+    prewarmTimeoutMs: 5_000,
+    readyTimeoutMs: 5_000,
+    drainTimeoutMs: 400,
+    rollbackDrainTimeoutMs: 400,
+    postReleasedExitMs: 150,
+    outboxDrainMs: 100,
+    backupTimeoutMs: 5_000,
+    probationMs: 250,
+    healthIntervalMs: 30,
+    healthTimeoutMs: 120,
+    healthMisses: 3,
+    channelGraceMs: 90,
+    steadyHealthIntervalMs: 40,
+    rescueQuickCrashCount: 5,
+    rescueQuickCrashWindowMs: 5_000,
+    rescueTimeoutMs: 200,
+    stepBackBackoffMs: [20, 20, 20],
+    steadyRestartDelayMs: 20,
+    orphanSelfDrainWaitMs: 60,
+    orphanSigtermWaitMs: 100,
+    orphanSigkillWaitMs: 500,
+    installSignalHandlers: false,
+    childStdio: ['ignore', 'ignore', 'ignore', 'ipc'] as ['ignore', 'ignore', 'ignore', 'ipc'],
+    ...overrides,
+  };
+}
+
+afterEach(async () => {
+  for (const k of activeKeepers.splice(0)) {
+    await k.stop();
+  }
+  for (const dir of temps.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('KeeperSupervisor state machine and control socket', () => {
+  it('executes steady -> prewarming -> handing_over -> probation -> steady with zero PID overlap and single-keeper socket lock #TS-6 #TS-8', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir, eventLogFile });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.2.0', dataDir, eventLogFile });
+
+    const statesSeen: string[] = [];
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      keeperVersion: '0.1.0',
+      onStatusChange: (s: HostSlotsStatus) => statesSeen.push(s.state),
+      ...fastTimings({ probationMs: 220 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(errors(HostSlotsStatusSchema, keeper.getStatus())).toEqual([]);
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(statSync(keeper.socketPath).mode & 0o777).toBe(0o600);
+
+    // Second keeper on same slotsDir fails fast with exit 75 (`keeper_already_running`).
+    const duplicate = new KeeperSupervisor({ slotsDir, ...fastTimings() });
+    await expect(duplicate.start()).rejects.toMatchObject({ code: 'keeper_already_running', exitCode: 75 });
+
+    // Oversized sun_path (>103 bytes on macOS) fails with clear actionable error.
+    expect(() => assertSocketPathFits('/' + 'a'.repeat(120) + '/keeper.sock')).toThrow(KeeperControlError);
+
+    // Run update via KeeperControlClient and collect streaming progress events.
+    const client = new KeeperControlClient(keeper.socketPath);
+    const progressEvents: string[] = [];
+    const resp = await client.update(
+      { source: srcB, wait: true },
+      { onProgress: (e) => progressEvents.push(e.event) },
+    );
+    expect(resp.ok).toBe(true);
+    expect(resp.exitCode).toBe(0);
+    expect(resp.status?.state).toBe('probation');
+    expect(errors(HostSlotsStatusSchema, resp.status)).toEqual([]);
+    expect(resp.status?.activeSlot).toBe('b');
+    // Reversible update must NOT flip slots/current during probation!
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(progressEvents).toEqual(expect.arrayContaining(['staging', 'checking', 'prewarming', 'handing_over', 'probation']));
+
+    // Wait for probation to confirm.
+    const outcome = await keeper.waitForProbation();
+    expect(outcome).toBe('confirmed');
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(readCurrentSlot(slotsDir)).toBe('b');
+    expect(keeper.getStatus().keeperRestartNeeded).toBe(true);
+    expect(statesSeen).toEqual(expect.arrayContaining(['steady', 'prewarming', 'handing_over', 'probation']));
+
+    // Verify strict zero PID overlap: old slot A logged `exiting` BEFORE slot B received `activate`.
+    const events = readEventLog(eventLogFile);
+    const oldExitIdx = events.findIndex((e) => e.slot === 'a' && e.event === 'exiting');
+    const newActivateIdx = events.findIndex((e) => e.slot === 'b' && e.event === 'activate_received');
+    expect(oldExitIdx).toBeGreaterThanOrEqual(0);
+    expect(newActivateIdx).toBeGreaterThan(oldExitIdx);
+    // Verify `slots.sync` was delivered to daemon.
+    expect(events.some((e) => e.event === 'slots_sync')).toBe(true);
+  });
+
+  it('enforces -pid SIGKILL fence on hung drain and unclean release before activating spare #TS-6 #TS-8', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+
+    // Slot A ignores drain and keeps a non-detached helper child alive.
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.1.0',
+      dataDir,
+      eventLogFile,
+      hangDrain: true,
+    });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), {
+      version: '0.2.0',
+      dataDir,
+      eventLogFile,
+      uncleanDrain: true,
+    });
+    const srcC = makeFakeDaemonRelease(join(base, 'src-c'), {
+      version: '0.3.0',
+      dataDir,
+      eventLogFile,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({ drainTimeoutMs: 180, probationMs: 120 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    const oldPid = keeper.getStatus().slots.a?.pid!;
+    expect(oldPid).toBeGreaterThan(0);
+
+    await waitFor(() => readEventLog(eventLogFile).some((e) => e.event === 'subchild_started'));
+    const helperPid = Number(readEventLog(eventLogFile).find((e) => e.event === 'subchild_started')?.helperPid);
+    expect(isPidAlive(helperPid)).toBe(true);
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const res1 = await client.update({ source: srcB, waitProbation: true });
+    expect(res1.ok).toBe(true);
+    expect(isPidAlive(oldPid)).toBe(false);
+    // Non-detached helper child in old process group must also be dead!
+    expect(isPidAlive(helperPid)).toBe(false);
+
+    // Now test `released(clean: false)` immediate -pid SIGKILL escalation on handover to 0.3.0.
+    const slotBPid = keeper.getStatus().slots.b?.pid!;
+    const res2 = await client.update({ source: srcC, waitProbation: true });
+    expect(res2.ok).toBe(true);
+    expect(isPidAlive(slotBPid)).toBe(false);
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(keeper.getStatus().slots.a?.version).toBe('0.3.0');
+  });
+
+  it('steps back and quarantines on probation crash, 3x missed health, channel disconnect > grace, and refuses re-update without --retry #TS-6', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+
+    const srcGood = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.1.0',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }],
+    });
+    const srcCrash = makeFakeDaemonRelease(join(base, 'src-crash'), {
+      version: '0.2.0',
+      dataDir,
+      crashAfterServingMs: 70,
+    });
+    const srcMissedHealth = makeFakeDaemonRelease(join(base, 'src-miss'), {
+      version: '0.2.1',
+      dataDir,
+      failHealthFromProbe: 2,
+    });
+    const srcDisconnected = makeFakeDaemonRelease(join(base, 'src-disc'), {
+      version: '0.2.2',
+      dataDir,
+      channels: [{ id: 'demo', account: 'main', state: 'running', connected: false }],
+      channelDisconnectFromProbe: 1,
+    });
+    const srcChanFail = makeFakeDaemonRelease(join(base, 'src-chanfail'), {
+      version: '0.2.3',
+      dataDir,
+      channelFailFromProbe: 2,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcGood,
+      ...fastTimings({ probationMs: 400, healthIntervalMs: 25, healthMisses: 3, channelGraceMs: 80 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    // 1. Crash during probation -> automatic step-back + quarantine.
+    const rCrash = await client.update({ source: srcCrash, waitProbation: true });
+    expect(rCrash.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(errors(HostSlotsStatusSchema, keeper.getStatus())).toEqual([]);
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.0')).toBe(true);
+
+    // Re-updating to quarantined 0.2.0 without `--retry` exits 65 (`version_failed`).
+    const rBlocked = await client.update({ source: srcCrash });
+    expect(rBlocked.ok).toBe(false);
+    expect(rBlocked.exitCode).toBe(65);
+    expect(rBlocked.code).toBe('version_failed');
+
+    // Fix srcCrash and re-update with `retry: true` -> succeeds!
+    writeFileSync(
+      join(srcCrash, 'behavior.json'),
+      JSON.stringify({ version: '0.2.0', dataDir, channels: [{ id: 'demo', account: 'main', state: 'running', connected: true }] }),
+    );
+    const rRetry = await client.update({ source: srcCrash, retry: true, waitProbation: true, probationMs: 120 });
+    expect(rRetry.ok).toBe(true);
+    expect(readCurrentSlot(slotsDir)).toBe('b');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.0')).toBe(false);
+
+    // 2. 3x missed/failed health probes -> automatic step-back + quarantine.
+    const rMiss = await client.update({ source: srcMissedHealth, waitProbation: true });
+    expect(rMiss.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.1')).toBe(true);
+
+    // 3. Channel disconnect regression > channelGraceMs -> automatic step-back + quarantine.
+    const rDisc = await client.update({ source: srcDisconnected, waitProbation: true });
+    expect(rDisc.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    const discFail = keeper.getStatus().failed.find((f) => f.version === '0.2.2');
+    expect(discFail?.reason).toContain('channel disconnected');
+
+    // 4. Immediate failure on channelsFailed > 0 -> automatic step-back.
+    const rChan = await client.update({ source: srcChanFail, waitProbation: true });
+    expect(rChan.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.3')).toBe(true);
+
+    // 5. Immediate failure on tenantsFailed > 0 -> automatic step-back.
+    const srcTenantFail = makeFakeDaemonRelease(join(base, 'src-tenfail'), {
+      version: '0.2.4',
+      dataDir,
+      tenantFailFromProbe: 2,
+    });
+    const rTenant = await client.update({ source: srcTenantFail, waitProbation: true });
+    expect(rTenant.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.4')).toBe(true);
+
+    // 6. Operator rollback during probation steps back immediately and quarantines candidate.
+    const srcSlowProb = makeFakeDaemonRelease(join(base, 'src-slow'), { version: '0.2.5', dataDir });
+    const rSlow = await client.update({ source: srcSlowProb, wait: true, probationMs: 5_000 });
+    expect(rSlow.ok).toBe(true);
+    expect(keeper.getStatus().state).toBe('probation');
+    const rRollback = await client.rollback();
+    expect(rRollback.ok).toBe(true);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.5')).toBe(true);
+  });
+
+  it('handles irreversible migration backup, flip-at-cutover, degraded fallback, and restore-backup #TS-6 #TS-8', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'log.sqlite'), 'LIVE_V1');
+    writeFileSync(join(dataDir, 'log.sqlite-wal'), 'STALE_WAL');
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.1.0',
+      schemaVersion: 1,
+      minReaderVersion: 1,
+      dataDir,
+      backupContent: 'CLEAN_BACKUP_V1',
+    });
+    const srcIrrevBad = makeFakeDaemonRelease(join(base, 'src-b'), {
+      version: '0.2.0',
+      schemaVersion: 2,
+      minReaderVersion: 2,
+      dbMinReaderVersion: 2,
+      dataDir,
+      crashAfterServingMs: 80,
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({ probationMs: 400 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    // Without `--allow-irreversible-migration`: refused with exit 65.
+    const refused = await client.update({ source: srcIrrevBad });
+    expect(refused.ok).toBe(false);
+    expect(refused.exitCode).toBe(65);
+    expect(refused.code).toBe('incompatible_rollback_schema');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+
+    // With `--allow-irreversible-migration`: runs backup, flips slots/current at cutover,
+    // and on probation crash enters `degraded` (keeping keeper.sock alive!) instead of boot-looping slot A.
+    const irrevRes = await client.update({
+      source: srcIrrevBad,
+      allowIrreversibleMigration: true,
+      wait: true,
+    });
+    expect(irrevRes.ok).toBe(true);
+    expect(readCurrentSlot(slotsDir)).toBe('b');
+
+    const probOutcome = await keeper.waitForProbation();
+    expect(probOutcome).toBe('degraded');
+    const degStatus = (await client.status()).status!;
+    expect(degStatus.state).toBe('degraded');
+    expect(errors(HostSlotsStatusSchema, degStatus)).toEqual([]);
+    expect(degStatus.activeSlot).toBeNull();
+    expect(degStatus.backupPath).toBeTruthy();
+    expect(existsSync(join(degStatus.backupPath!, 'log.sqlite'))).toBe(true);
+
+    // Restore backup back to slot A -> restores DB (0600), removes stale -wal, boots slot A to steady.
+    const restored = await client.restoreBackup({ backupDir: degStatus.backupPath!, toSlot: 'a' });
+    expect(restored.ok).toBe(true);
+    expect(restored.status?.state).toBe('steady');
+    expect(restored.status?.activeSlot).toBe('a');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(readFileSync(join(dataDir, 'log.sqlite'), 'utf8')).toBe('CLEAN_BACKUP_V1');
+    expect(statSync(join(dataDir, 'log.sqlite')).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(dataDir, 'log.sqlite-wal'))).toBe(false);
+  });
+
+  it('triggers TS-9 post-probation crash-loop rescue once and prevents oscillation via anti-ping-pong #TS-9', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.2.0', dataDir });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({
+        probationMs: 120,
+        rescueQuickCrashCount: 5,
+        rescueQuickCrashWindowMs: 5_000,
+        steadyRestartDelayMs: 15,
+      }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    // Confirm upgrade to 0.2.0 (slot b).
+    const up = await client.update({ source: srcB, waitProbation: true });
+    expect(up.ok).toBe(true);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('b');
+
+    // Now inject a post-probation crash loop into staged slot b!
+    const slotBBehaviorPath = join(slotDir(slotsDir, 'b'), 'behavior.json');
+    writeFileSync(
+      slotBBehaviorPath,
+      JSON.stringify({ version: '0.2.0', dataDir, crashAfterServingMs: 15 }),
+    );
+    // Kill current slot B process to trigger the 5-crash loop.
+    const currentBPid = keeper.getStatus().slots.b?.pid!;
+    process.kill(currentBPid, 'SIGKILL');
+
+    // Keeper should automatically rescue back to proven slot A (`0.1.0`) and confirm steady!
+    await waitFor(
+      () => keeper.getStatus().state === 'steady' && keeper.getStatus().activeSlot === 'a',
+      8_000,
+    );
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+    expect(keeper.getStatus().lastHandover?.outcome).toBe('rescued');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.0')).toBe(true);
+
+    // Anti-ping-pong: if slot A now also crash-loops, slot B is quarantined (and edge spent),
+    // so keeper MUST NOT oscillate back to slot B — it transitions to `degraded`.
+    writeFileSync(
+      join(slotDir(slotsDir, 'a'), 'behavior.json'),
+      JSON.stringify({ version: '0.1.0', dataDir, crashAfterServingMs: 15 }),
+    );
+    const currentAPid = keeper.getStatus().slots.a?.pid!;
+    process.kill(currentAPid, 'SIGKILL');
+
+    await waitFor(() => keeper.getStatus().state === 'degraded', 8_000);
+    expect(keeper.getStatus().activeSlot).toBeNull();
+  });
+
+  it('triggers TS-9 rescue on sustained unhealthiness and honors AIO_KEEPER_* env knobs #TS-9', async () => {
+    const prevEnv = process.env.AIO_KEEPER_PROBATION_MS;
+    process.env.AIO_KEEPER_PROBATION_MS = '1234';
+    try {
+      expect(resolveKeeperTimingConfig().probationMs).toBe(1234);
+      expect(resolveKeeperTimingConfig({ probationMs: 555 }).probationMs).toBe(555);
+    } finally {
+      if (prevEnv === undefined) delete process.env.AIO_KEEPER_PROBATION_MS;
+      else process.env.AIO_KEEPER_PROBATION_MS = prevEnv;
+    }
+
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.2.0', dataDir });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({
+        probationMs: 100,
+        steadyHealthIntervalMs: 25,
+        rescueTimeoutMs: 90,
+      }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    const up = await client.update({ source: srcB, waitProbation: true });
+    expect(up.ok).toBe(true);
+    expect(keeper.getStatus().activeSlot).toBe('b');
+
+    // Make confirmed slot B fail health probes continuously -> triggers sustained-unhealthy rescue.
+    writeFileSync(
+      join(slotDir(slotsDir, 'b'), 'behavior.json'),
+      JSON.stringify({ version: '0.2.0', dataDir, failHealthFromProbe: 1 }),
+    );
+
+    await waitFor(
+      () => keeper.getStatus().state === 'steady' && keeper.getStatus().activeSlot === 'a',
+      8_000,
+    );
+    expect(keeper.getStatus().lastHandover?.outcome).toBe('rescued');
+    expect(keeper.getStatus().failed.some((f) => f.version === '0.2.0')).toBe(true);
+  });
+
+  it('flushes keeper-reload ack, closes and unlinks keeper.sock before execve, and propagates stop() drain #TS-8', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), { version: '0.1.0', dataDir, eventLogFile });
+    await seedSlot(slotsDir, srcA);
+
+    let socketExistsAtExecve = true;
+    const execveSpy = vi.fn((_file: string, _args?: readonly string[]) => {
+      socketExistsAtExecve = existsSync(keeper.socketPath);
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      keeperVersion: '0.0.9',
+      originalKeepArgs: ['--slots-dir', slotsDir],
+      execve: execveSpy,
+      ...fastTimings(),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    expect(keeper.getStatus().keeperRestartNeeded).toBe(true);
+    const client = new KeeperControlClient(keeper.socketPath);
+    const reloadResp = await client.keeperReload();
+    expect(reloadResp.ok).toBe(true);
+    expect(reloadResp.reloading).toBe(true);
+    expect(reloadResp.nextSlot).toBe('a');
+    expect(execveSpy).toHaveBeenCalledTimes(1);
+    const [execFile, execArgs] = execveSpy.mock.calls[0]!;
+    expect(execFile).toBe(process.execPath);
+    // POSIX argv[0] MUST be the executable path (Node 24 process.execve maps args directly to argv[]).
+    expect(execArgs?.[0]).toBe(process.execPath);
+    expect(execArgs?.[1]).toBe(join(slotDir(slotsDir, 'a'), 'packages/daemon/dist/cli.js'));
+    expect(execArgs?.slice(2, 4)).toEqual(['host', 'keep']);
+    expect(socketExistsAtExecve).toBe(false);
+    expect(readEventLog(eventLogFile).some((e) => e.event === 'drain_received' && e.reason === 'shutdown')).toBe(true);
+    expect(readKeeperState(slotsDir).activePid).toBeUndefined();
+
+    // Verify real Node 24 process.execve with `[process.execPath, script, 'host', 'keep']` executes cleanly.
+    if (typeof (process as unknown as { execve?: unknown }).execve === 'function') {
+      const targetScript = join(base, 'execve-target.mjs');
+      writeFileSync(targetScript, `console.log(JSON.stringify(process.argv.slice(1)));\n`);
+      const launcherScript = join(base, 'execve-launcher.mjs');
+      writeFileSync(
+        launcherScript,
+        `process.execve(process.execPath, [process.execPath, ${JSON.stringify(targetScript)}, 'host', 'keep', '--slots-dir', '/tmp/x'], process.env);\n`,
+      );
+      const res = spawnSync(process.execPath, [launcherScript], { encoding: 'utf8', timeout: 5_000 });
+      expect(res.status).toBe(0);
+      expect(JSON.parse(res.stdout.trim())).toEqual([targetScript, 'host', 'keep', '--slots-dir', '/tmp/x']);
+    }
+  });
+
+  it('reaps hung helper children on fast exit after released(clean=false) and protects live keeper from duplicate --seed #TS-6 #TS-8', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+    const eventLogFile = join(base, 'events.jsonl');
+
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.1.0',
+      dataDir,
+      eventLogFile,
+      fastUncleanExitWithHelper: true,
+    });
+    const srcB = makeFakeDaemonRelease(join(base, 'src-b'), { version: '0.2.0', dataDir, eventLogFile });
+    const srcNewerSeed = makeFakeDaemonRelease(join(base, 'src-seed-9'), { version: '9.0.0', dataDir, eventLogFile });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({ probationMs: 120 }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+
+    // P1-2: Duplicate keeper with `--seed <newer>` fails with exit 75 WITHOUT overwriting slot A or keeper.json!
+    const dupWithSeed = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcNewerSeed,
+      ...fastTimings(),
+    });
+    await expect(dupWithSeed.start()).rejects.toMatchObject({ code: 'keeper_already_running', exitCode: 75 });
+    expect(readSlotMeta(slotsDir, 'a')?.version).toBe('0.1.0');
+    expect(readCurrentSlot(slotsDir)).toBe('a');
+
+    // P1-1: Fast-exiting daemon after `released(clean: false)` still has its process group (-pid) SIGKILLed!
+    await waitFor(() => readEventLog(eventLogFile).some((e) => e.event === 'subchild_started'));
+    const helperPid = Number(readEventLog(eventLogFile).find((e) => e.event === 'subchild_started')?.helperPid);
+    expect(isPidAlive(helperPid)).toBe(true);
+
+    const client = new KeeperControlClient(keeper.socketPath);
+    const up = await client.update({ source: srcB, waitProbation: true });
+    expect(up.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(isPidAlive(helperPid)).toBe(false);
+  });
+
+  it('serializes concurrent mutating commands, maps SlotsLockError to exit 75, catches post-serving channel disconnects, and blocks broken configs under --allow-irreversible-migration #TS-5 #TS-6', async () => {
+    const base = makeShortTempDir();
+    const slotsDir = join(base, 's');
+    const dataDir = join(base, 'd');
+
+    // Slot A starts with channel disconnected at `serving`, then reports 1 of 2 channels connected on `health` (P1-4).
+    const srcA = makeFakeDaemonRelease(join(base, 'src-a'), {
+      version: '0.1.0',
+      schemaVersion: 1,
+      minReaderVersion: 1,
+      dataDir,
+      channels: [
+        { id: 'demo', account: 'a1', state: 'starting', connected: false },
+        { id: 'demo', account: 'a2', state: 'starting', connected: false },
+      ],
+      health: { channelsTotal: 2, channelsDisconnected: 1 },
+    });
+    // Slot B takes 150ms in check so we can fire concurrent rollback & update while it is in progress (P0-1).
+    const srcSlowCheck = makeFakeDaemonRelease(join(base, 'src-b'), {
+      version: '0.2.0',
+      dataDir,
+      checkDelayMs: 150,
+      // On Slot B, ALL channels remain disconnected past channelGraceMs even though probationMs < channelGraceMs (P1-4 + P2-5).
+      channels: [
+        { id: 'demo', account: 'a1', state: 'running', connected: false },
+        { id: 'demo', account: 'a2', state: 'running', connected: false },
+      ],
+      health: { channelsTotal: 2, channelsDisconnected: 2 },
+    });
+    // Broken config with higher minReaderVersion: MUST still fail at `check` even with `--allow-irreversible-migration` (P2-1).
+    const srcBrokenIrrev = makeFakeDaemonRelease(join(base, 'src-broken-irrev'), {
+      version: '0.3.0',
+      schemaVersion: 2,
+      minReaderVersion: 2,
+      dataDir,
+      checkOk: false,
+      checkReason: 'syntax error in config',
+    });
+
+    const keeper = new KeeperSupervisor({
+      slotsDir,
+      dataDir,
+      seedDir: srcA,
+      ...fastTimings({
+        probationMs: 60, // shorter than channelGraceMs=110 to verify P2-5 holds confirmation!
+        channelGraceMs: 110,
+        healthIntervalMs: 25,
+        steadyHealthIntervalMs: 30_000, // never fires before update (verifies P1-4 pre-cutover/initial probe!)
+      }),
+    });
+    activeKeepers.push(keeper);
+    await keeper.start();
+    const client = new KeeperControlClient(keeper.socketPath);
+
+    // P2-1: Broken config under --allow-irreversible-migration fails at check (NOT bypassed to prewarm!).
+    const brokenRes = await client.update({
+      source: srcBrokenIrrev,
+      allowIrreversibleMigration: true,
+    });
+    expect(brokenRes.ok).toBe(false);
+    expect(brokenRes.code).toBe('check_failed');
+    expect(brokenRes.exitCode).toBe(1);
+
+    // P0-1: External `.lock` held -> update returns exit 75 (`handover_in_progress`), not exit 1 `internal_error`.
+    const heldLock = await acquireSlotsLock(slotsDir, { waitTimeoutMs: 50 });
+    try {
+      const lockBusy = await client.update({ source: srcSlowCheck });
+      expect(lockBusy.ok).toBe(false);
+      expect(lockBusy.exitCode).toBe(75);
+      expect(lockBusy.code).toBe('handover_in_progress');
+    } finally {
+      heldLock.release();
+    }
+
+    // P0-1: Concurrent rollback during in-flight update is rejected immediately with exit 75!
+    const updatePromise = client.update({ source: srcSlowCheck, waitProbation: true });
+    await new Promise((r) => setTimeout(r, 40));
+    const concurrentRollback = await client.rollback();
+    expect(concurrentRollback.ok).toBe(false);
+    expect(concurrentRollback.exitCode).toBe(75);
+
+    // P1-4 + P2-5: Because Slot A had 1 connected channel on health (total 2, disconnected 1) and
+    // Slot B kept channels disconnected past channelGraceMs (110ms > probationMs 60ms),
+    // probation MUST NOT falsely confirm at 60ms and MUST step back once 110ms expires!
+    const updateRes = await updatePromise;
+    expect(updateRes.ok).toBe(false);
+    expect(keeper.getStatus().state).toBe('steady');
+    expect(keeper.getStatus().activeSlot).toBe('a');
+    expect(keeper.getStatus().failed.find((f) => f.version === '0.2.0')?.reason).toContain('channel disconnected');
+  });
+});
