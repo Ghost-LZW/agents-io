@@ -192,7 +192,11 @@ export async function adoptObservedSession(
       detail: { machine: e.machine, ref: e.ref, reason: avail.reason ?? 'unbound' },
     };
   }
-  const sessionKey = e.session ?? host.observeSessionForNative(e.machineId, e.nativeId) ?? observeSessionKey(e.machineId, e.nativeId);
+  // Prefer the durable adoption row that already owns this native id. `e.session` is derived from
+  // the same native-id map and can be ambiguous if stale rows cross-contain ids; the ownership
+  // lookup is the authoritative key (and is unique once the write guard keeps ids exclusive).
+  const ownedKey = host.observeSessionForNative(e.machineId, e.nativeId);
+  const sessionKey = ownedKey ?? e.session ?? observeSessionKey(e.machineId, e.nativeId);
   const alreadyLive = e.session !== undefined && kernel.lanes?.has?.(sessionKey) === true;
   if (alreadyLive) {
     const placement = kernel.placement?.of?.(sessionKey);
