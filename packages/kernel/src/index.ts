@@ -21,6 +21,7 @@ export * from './host.js';
 export * from './runs.js';
 export * from './dispatches.js';
 export * from './request-wait.js';
+export * from './appointed.js';
 export * from './feed-deliverer.js';
 export * from './records.js';
 export * from './token.js';

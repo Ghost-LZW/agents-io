@@ -9,7 +9,7 @@ import { attentionFromSnapshot } from './attention.js';
 import { BaseSessionLog, emptySnapshot, foldSnapshot, type LogOptions, type SessionSnapshot } from './log.js';
 
 /** Current `log.sqlite` schema version written by this binary (TS-7). */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 /** Oldest `SCHEMA_VERSION` binary guaranteed to safely read and write this DB (TS-7). */
 export const MIN_READER_VERSION = 1;
 

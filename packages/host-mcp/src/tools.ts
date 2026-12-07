@@ -6,10 +6,13 @@ import {
   WATCH_AGENT_EVENT_TYPES,
   agentRouteKey,
   routeKey,
+  type AppointedReplyArgs,
+  type AppointedReplyResult,
   type BlobStore,
   type ChannelAdapter,
   type ChannelCaps,
   type ContentBlock,
+  type Decision,
   mediaBlocks,
   type InboundEnvelope,
   type ListenTimer,
@@ -193,6 +196,12 @@ export interface HostToolsOptions {
   /** Live (realtime voice) control (decision 11); absent = no live_* tools of the kernel's (a module may offer them: `TOOL_GROUP_DEFS.live`). */
   live?: LiveControl;
   /**
+   * Opt-in appointed-agent reply handler (`reply_appointed_request`, `RQ-8`): forwards to the
+   * kernel's `request.appointed.reply` validator. Never exposed in default `tools/list` (`CF-6`);
+   * only listed for agents that explicitly opt into `reply_appointed_request` in `agents.<name>.tools`.
+   */
+  replyAppointedRequest?: AppointedReplyHandler;
+  /**
    * Tools of the host's active modules (core-slimming G6), offered after the kernel's own, in
    * this order; a module that is off is not here. Names are unique and none is a kernel tool's
    * (the kernel's six, `KERNEL_TOOL_NAMES`, and a group's whose control the host passed). A tool
@@ -244,6 +253,9 @@ export function moduleToolInput(def: Pick<ModuleToolDef, 'name' | 'input'>): z.Z
     throw new Error(`tool ${JSON.stringify(def.name)}: input is not a JSON Schema the endpoint can read: ${(e as Error).message}`);
   }
 }
+
+/** Handler for the opt-in `reply_appointed_request` tool (`RQ-8`). */
+export type AppointedReplyHandler = (sessionKey: string, args: AppointedReplyArgs) => Promise<AppointedReplyResult>;
 
 /** What the live_* tools need from the host (decision 11). */
 export interface LiveControl {
@@ -469,8 +481,16 @@ export class HostTools {
     return !!this.o.topics;
   }
 
+  /** Whether the opt-in `reply_appointed_request` tool has a wired host handler (`RQ-8`). */
+  get hasAppointedReply(): boolean {
+    return typeof this.o.replyAppointedRequest === 'function';
+  }
+
   /** Run one tool. Returns the JSON text result; throws ToolError for anything the model should fix. */
   async call(b: ToolBinding, name: string, args: Record<string, unknown>, meta: CallMeta = {}): Promise<string> {
+    if (name === 'reply_appointed_request') {
+      return json(await this.replyAppointedRequest(b, args));
+    }
     // A group tool runs over the host's control when it passed one; else a module's tool of that name, if any.
     const g = this.groupTools.get(name);
     const mod = g?.offered ? undefined : this.moduleTools.get(name);
@@ -683,6 +703,82 @@ export class HostTools {
   }
 
   // ---- tools ------------------------------------------------------------------------------
+
+  private async replyAppointedRequest(b: ToolBinding, args: Record<string, unknown>): Promise<AppointedReplyResult> {
+    const handler = this.o.replyAppointedRequest;
+    if (!handler) throw new ToolError('appointed request replies are not available on this host');
+    const reviewToken = str(args.review_token ?? args.reviewToken, 'review_token')!.trim();
+    if (!reviewToken || reviewToken.length > 256) {
+      throw new ToolError('review_token must be a non-empty string (<= 256 characters)');
+    }
+    const action = str(args.action, 'action')!;
+    if (action !== 'answer' && action !== 'pass_up') {
+      throw new ToolError('action must be "answer" or "pass_up"');
+    }
+    const note = str(args.note, 'note', true);
+    if (note !== undefined && note.length > 1000) {
+      throw new ToolError('note must be at most 1000 characters');
+    }
+    let decision: Decision | undefined;
+    if (action === 'pass_up') {
+      if (args.decision !== undefined) {
+        throw new ToolError('decision must not be provided when action is "pass_up"');
+      }
+    } else {
+      const raw = args.decision;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ToolError('decision is required when action is "answer"');
+      }
+      const d = raw as Record<string, unknown>;
+      const kind = str(d.kind, 'decision.kind')!;
+      if (kind === 'allow_session' || kind === 'native') {
+        throw new ToolError(`decision_not_allowed: appointed agents may only issue allow_once, deny, or answer (got ${kind})`);
+      }
+      if (kind === 'allow_once') {
+        decision = { kind: 'allow_once' };
+      } else if (kind === 'deny') {
+        const message = str(d.message, 'decision.message', true);
+        if (d.interruptTurn !== undefined && typeof d.interruptTurn !== 'boolean') {
+          throw new ToolError('decision.interruptTurn must be a boolean');
+        }
+        decision = {
+          kind: 'deny',
+          ...(message !== undefined ? { message } : {}),
+          ...(d.interruptTurn !== undefined ? { interruptTurn: d.interruptTurn } : {}),
+        };
+      } else if (kind === 'answer') {
+        const rawAnswers = d.answers;
+        if (!rawAnswers || typeof rawAnswers !== 'object' || Array.isArray(rawAnswers)) {
+          throw new ToolError('decision.answers must be an object mapping question ids to string or string[]');
+        }
+        const answers: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(rawAnswers as Record<string, unknown>)) {
+          if (typeof v === 'string') {
+            answers[k] = v;
+          } else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) {
+            answers[k] = [...v];
+          } else {
+            throw new ToolError(`decision.answers.${k} must be a string or string[]`);
+          }
+        }
+        decision = { kind: 'answer', answers };
+      } else {
+        throw new ToolError(`decision.kind must be allow_once, deny, or answer (got ${kind})`);
+      }
+    }
+    try {
+      return await handler(b.sessionKey, {
+        reviewToken,
+        action,
+        ...(decision !== undefined ? { decision } : {}),
+        ...(note !== undefined ? { note } : {}),
+      });
+    } catch (e) {
+      if (e instanceof ToolError) throw e;
+      const msg = (e as { message?: unknown })?.message;
+      throw new ToolError(typeof msg === 'string' && msg ? msg : String(e));
+    }
+  }
 
   private async sendFile(b: ToolBinding, turn: TurnContext, args: Record<string, unknown>, operationId: string) {
     const path = str(args.path, 'path', true);

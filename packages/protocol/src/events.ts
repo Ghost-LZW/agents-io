@@ -662,6 +662,10 @@ export const Body = Type.Union([
       Type.Literal('request_expired_parked'),
       /** An eligible non-high-risk question with declared defaults settled automatically (`RQ-7`). */
       Type.Literal('request_default_assumed'),
+      /** An appointed-agent delegation was refused or escalated to a person (`RQ-8`). */
+      Type.Literal('request_appointed_escalated'),
+      /** An owner overturned or recorded a post-hoc correction for an appointed-agent decision (`RQ-8`). */
+      Type.Literal('request_overturned'),
       Type.Literal('other'),
     ]),
     message: Type.String(),

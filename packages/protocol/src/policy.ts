@@ -73,6 +73,10 @@ export interface TurnContext {
    * The default `resolve` asks the starter there instead of denying a restricted turn's requests.
    */
   live?: LiveTurnContext;
+  /**
+   * Causal delegation chain propagated from triggering inputs for appointed-agent cycle/depth checks (`RQ-8`).
+   */
+  delegationChain?: string[];
 }
 
 export interface LiveTurnContext {

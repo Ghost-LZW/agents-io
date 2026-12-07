@@ -308,6 +308,11 @@ export const InputRecord = Type.Object({
   correlation: Type.Optional(Type.String()),
   /** Typed input source and metadata, stamped by the gateway/ingress. */
   source: Type.Optional(InputSource),
+  /**
+   * Kernel-stamped causal delegation chain of session keys for appointed-agent review turns (`RQ-8`).
+   * Never accepted from `ClientInput`, never placed in `channelContext`, and never rendered in `preface.ts`.
+   */
+  delegationChain: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
   /** Small scalar facts a harness may surface to the model (chat name, sender name…). */
   channelContext: Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean()])),
 });

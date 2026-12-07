@@ -3033,4 +3033,502 @@ describe('Lane: waiting lifecycle, reminders, parking, risk floor, and declared 
       await lane.close();
     }
   });
+
+  it('appointed agent resolver: scoped answer, pass_up preserving openedAt, timeout escalation, owner preemption, hard guards, screen cards, restart & handover pass-up #RQ-6 #RQ-8 #TS-7', async () => {
+    const aliceOrigin = origin('fake:alice');
+    const makeAgentResolver = (overrides: Partial<Extract<Resolver, { kind: 'agent' }>> = {}): Extract<Resolver, { kind: 'agent' }> => ({
+      kind: 'agent',
+      sessionKey: 's:delegate',
+      appointedBy: 'fake:alice',
+      appointmentId: 'app-1',
+      timeoutMs: 5_000,
+      kinds: ['question', 'file_change', 'tool_approval'],
+      maxRisk: 'medium',
+      escalate: { kind: 'human', principals: ['fake:alice'], routes: [] },
+      ...overrides,
+    });
+
+    // 1. Scoped answer settles with by.kind = 'agent', appointedBy, appointmentId, reason = 'appointed_agent'.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const seenChains: string[][] = [];
+      const lane = new Lane({
+        sessionKey: 's_app_ans',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver() }),
+        agentReviewer: async (args) => {
+          seenChains.push(args.chain);
+          return {
+            action: 'answer',
+            decision: { kind: 'answer', answers: { q0: 'staging' } },
+            by: { id: 'agent:reviewer', where: 'appointed:s:delegate', appointedBy: 'fake:alice', appointmentId: 'app-1' },
+            note: 'Safe staging target',
+          };
+        },
+      });
+      const inp = { ...input('deploy?', { id: 'i1' }), delegationChain: ['s:root'] };
+      await lane.command({ type: 'input', sessionKey: 's_app_ans', input: inp, mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(
+        req('qa1', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'], questions: [{ id: 'q0', text: 'Env?' }] }),
+        { turnId: t1 },
+      );
+      await until(() => bodies(log.read('s_app_ans', 0), 'request.resolved').length === 1, 2000);
+      expect(seenChains).toEqual([['s:root', 's_app_ans']]);
+      expect(bodies(log.read('s_app_ans', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'qa1',
+        decision: { kind: 'answer', answers: { q0: 'staging' } },
+        by: { kind: 'agent', id: 'agent:reviewer', where: 'appointed:s:delegate', appointedBy: 'fake:alice', appointmentId: 'app-1' },
+        reason: 'appointed_agent',
+      });
+      await lane.close();
+    }
+
+    // 2. Hard guards (all high-risk shapes, self-session, out-of-scope risk & kind, 2-hop & 3-hop cycles, depth overflow) refuse delegation and escalate immediately to human without calling agentReviewer.
+    {
+      const guardCases: Array<{
+        name: string;
+        sessionKey: string;
+        delegationChain?: string[];
+        resolver: Extract<Resolver, { kind: 'agent' }>;
+        body: BodyOf<'request.opened'>;
+        code: string;
+      }> = [
+        {
+          name: 'high_risk_tool_writes',
+          sessionKey: 's_g_high_writes',
+          resolver: makeAgentResolver(),
+          body: req('rh1', { kind: 'tool_approval', risk: { writes: true }, defaultDeny: true }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'high_risk_elevated',
+          sessionKey: 's_g_high_elev',
+          resolver: makeAgentResolver(),
+          body: req('rh2', { kind: 'file_change', risk: { writes: true, elevated: true }, defaultDeny: false }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'high_risk_permissions',
+          sessionKey: 's_g_high_perm',
+          resolver: makeAgentResolver(),
+          body: req('rh3', { kind: 'permissions', risk: { elevated: true }, defaultDeny: true }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'high_risk_omitted_default_deny',
+          sessionKey: 's_g_high_omit',
+          resolver: makeAgentResolver(),
+          body: req('rh4', { kind: 'tool_approval', risk: {}, defaultDeny: true }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'high_risk_writes_network',
+          sessionKey: 's_g_high_wn',
+          resolver: makeAgentResolver(),
+          body: req('rh5', { kind: 'file_change', risk: { writes: true, network: true }, defaultDeny: false }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'high_risk_secret_question',
+          sessionKey: 's_g_high_secret',
+          resolver: makeAgentResolver(),
+          body: req('rh6', {
+            kind: 'question',
+            risk: {},
+            defaultDeny: false,
+            allowedDecisions: ['answer', 'deny'],
+            questions: [{ id: 'q0', text: 'API token?', secret: true }],
+          }),
+          code: 'high_risk_human_only',
+        },
+        {
+          name: 'self_session',
+          sessionKey: 's:delegate',
+          resolver: makeAgentResolver({ sessionKey: 's:delegate' }),
+          body: req('rs', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'] }),
+          code: 'self_resolution_forbidden',
+        },
+        {
+          name: 'out_of_scope_risk',
+          sessionKey: 's_g_scope',
+          resolver: makeAgentResolver({ maxRisk: 'low' }),
+          body: req('rscope', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }),
+          code: 'out_of_appointment_scope',
+        },
+        {
+          name: 'out_of_scope_kind',
+          sessionKey: 's_g_kind',
+          resolver: makeAgentResolver({ kinds: ['question'] }),
+          body: req('rkind', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }),
+          code: 'out_of_appointment_scope',
+        },
+        {
+          name: 'cycle_2hop',
+          sessionKey: 's_g_cyc',
+          delegationChain: ['s:delegate'],
+          resolver: makeAgentResolver({ sessionKey: 's:delegate' }),
+          body: req('rcyc', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'] }),
+          code: 'delegation_cycle',
+        },
+        {
+          name: 'cycle_3hop',
+          sessionKey: 's_g_cyc3',
+          delegationChain: ['s:root', 's:delegate'],
+          resolver: makeAgentResolver({ sessionKey: 's:delegate' }),
+          body: req('rcyc3', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'] }),
+          code: 'delegation_cycle',
+        },
+        {
+          name: 'depth',
+          sessionKey: 's_g_depth',
+          delegationChain: ['s:a', 's:b'],
+          resolver: makeAgentResolver({ sessionKey: 's:delegate' }),
+          body: req('rdep', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'] }),
+          code: 'delegation_depth_exceeded',
+        },
+      ];
+      for (const tc of guardCases) {
+        let reviewerCalled = false;
+        const h = new ManualHarness();
+        const log = new SqliteSessionLog();
+        const hub = new Hub(log);
+        const lane = new Lane({
+          sessionKey: tc.sessionKey,
+          harness: h,
+          hub,
+          policy: policy({ resolve: async () => tc.resolver }),
+          maxDelegationDepth: 3,
+          agentReviewer: async () => {
+            reviewerCalled = true;
+            return { action: 'pass_up', reason: 'unexpected' };
+          },
+        });
+        const inp = tc.delegationChain ? { ...input('go', { id: 'i1' }), delegationChain: tc.delegationChain } : input('go', { id: 'i1' });
+        await lane.command({ type: 'input', sessionKey: tc.sessionKey, input: inp, mode: 'queue' });
+        await until(() => h.session?.starts.length === 1);
+        h.session!.push(tc.body, { turnId: h.session!.starts[0]!.turnId });
+        await until(() => bodies(log.read(tc.sessionKey, 0), 'request.opened').length === 1, 2000);
+        expect(reviewerCalled, `guard ${tc.name} must not call agentReviewer`).toBe(false);
+        const opened = bodies(log.read(tc.sessionKey, 0), 'request.opened')[0] as BodyOf<'request.opened'>;
+        expect(opened.resolver?.kind, `guard ${tc.name} must escalate to human`).toBe('human');
+        const notices = bodies(log.read(tc.sessionKey, 0), 'notice') as BodyOf<'notice'>[];
+        expect(notices.some((n) => n.code === 'request_appointed_escalated' && n.message.includes(tc.code))).toBe(true);
+        await lane.close();
+      }
+    }
+
+    // 3. pass_up escalates to human, preserves original openedAt, resets waitingSince, carries passUp & HumanResolver.note, and rejects allow_session.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const waitUpdates: Array<{ state: string; openedAt: number; waitingSince: number; passUp?: { reason: string; note?: string } }> = [];
+      const lane = new Lane({
+        sessionKey: 's_app_passup',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver() }),
+        onRequestWaitState: (u) => {
+          waitUpdates.push({ state: u.state, openedAt: u.openedAt, waitingSince: u.waitingSince, ...(u.passUp ? { passUp: u.passUp } : {}) });
+        },
+        agentReviewer: async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return { action: 'pass_up', reason: 'agent_pass_up', note: 'Needs human judgment on naming.' };
+        },
+      });
+      await lane.command({ type: 'input', sessionKey: 's_app_passup', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(
+        req('pu1', { kind: 'question', risk: {}, defaultDeny: false, allowedDecisions: ['answer', 'deny'], questions: [{ id: 'q0', text: 'Name?' }] }),
+        { turnId: t1 },
+      );
+      await until(() => bodies(log.read('s_app_passup', 0), 'request.opened').length === 2, 2000);
+      const opened = bodies(log.read('s_app_passup', 0), 'request.opened') as BodyOf<'request.opened'>[];
+      expect(opened[0]!.resolver?.kind).toBe('agent');
+      expect(opened[1]!.resolver?.kind).toBe('human');
+      if (opened[1]!.resolver?.kind === 'human') {
+        expect(opened[1]!.resolver.note).toContain('Needs human judgment on naming.');
+      }
+      expect(waitUpdates[0]!.state).toBe('pending_agent');
+      const escUpdate = waitUpdates.find((u) => u.state === 'open' && u.passUp);
+      expect(escUpdate).toBeDefined();
+      expect(escUpdate!.openedAt).toBe(waitUpdates[0]!.openedAt);
+      expect(escUpdate!.waitingSince).toBeGreaterThanOrEqual(waitUpdates[0]!.waitingSince);
+      expect(escUpdate!.passUp?.note).toBe('Needs human judgment on naming.');
+      // log.ts preserved original openedAt in pendingMeta.
+      const snap = hub.snapshot('s_app_passup');
+      expect(snap.pendingMeta?.pu1?.openedAt).toBe(waitUpdates[0]!.openedAt);
+      expect(snap.pendingMeta?.pu1?.escalatedAt).toBeGreaterThanOrEqual(waitUpdates[0]!.openedAt);
+      await lane.close();
+    }
+
+    // 4. Appointed agent attempting allow_session OR native is rejected and escalated to human; Lane.settle also enforces defense-in-depth for by.kind === 'agent' on high-risk and allow_session/native.
+    for (const badDecision of [
+      { name: 'allow_session', decision: { kind: 'allow_session' } as Decision },
+      { name: 'native', decision: { kind: 'native', payload: { ok: true } } as Decision },
+    ]) {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const sk = `s_app_no_${badDecision.name}`;
+      const lane = new Lane({
+        sessionKey: sk,
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver() }),
+        agentReviewer: async () => ({
+          action: 'answer',
+          decision: badDecision.decision,
+          by: { id: 'agent:reviewer', appointedBy: 'fake:alice', appointmentId: 'app-1' },
+        }),
+      });
+      await lane.command({ type: 'input', sessionKey: sk, input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(
+        req('ns1', {
+          kind: 'file_change',
+          risk: { writes: true },
+          allowAlways: true,
+          defaultDeny: false,
+          allowedDecisions: ['allow_once', 'allow_session', 'deny', 'native'],
+        }),
+        { turnId: h.session!.starts[0]!.turnId },
+      );
+      await until(() => bodies(log.read(sk, 0), 'request.opened').length === 2, 2000);
+      expect(h.session!.responses).toEqual([]);
+      const second = bodies(log.read(sk, 0), 'request.opened')[1] as BodyOf<'request.opened'>;
+      expect(second.resolver?.kind).toBe('human');
+      if (second.resolver?.kind === 'human') {
+        expect(second.resolver.note).toContain('decision_not_allowed');
+      }
+      await lane.close();
+    }
+
+    // 4b. Lane.settle defense-in-depth refuses allow_session, native, and non-deny high-risk decisions for by.kind === 'agent'.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_app_settle_guard',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => ({ kind: 'human', principals: ['fake:alice'], routes: [] }) }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_app_settle_guard', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      const t1 = h.session!.starts[0]!.turnId;
+      h.session!.push(
+        req('sg_high', { kind: 'tool_approval', risk: { writes: true, elevated: true }, defaultDeny: true, allowedDecisions: ['allow_once', 'allow_session', 'deny', 'native'] }),
+        { turnId: t1 },
+      );
+      h.session!.push(
+        req('sg_med', { kind: 'file_change', risk: { writes: true }, allowAlways: true, defaultDeny: false, allowedDecisions: ['allow_once', 'allow_session', 'deny', 'native'] }),
+        { turnId: t1 },
+      );
+      await until(() => bodies(log.read('s_app_settle_guard', 0), 'request.opened').length === 2, 2000);
+
+      const settleFn = (lane as unknown as { settle(id: string, decision: Decision, by: ResolvedBy, reason?: string): Promise<boolean> }).settle.bind(lane);
+      const agentBy: ResolvedBy = { kind: 'agent', id: 'agent:reviewer', where: 'appointed:s:delegate', appointedBy: 'fake:alice', appointmentId: 'app-1' };
+
+      expect(await settleFn('sg_high', { kind: 'allow_once' }, agentBy, 'appointed_agent')).toBe(false);
+      expect(await settleFn('sg_med', { kind: 'allow_session' }, agentBy, 'appointed_agent')).toBe(false);
+      expect(await settleFn('sg_med', { kind: 'native', payload: {} }, agentBy, 'appointed_agent')).toBe(false);
+      expect(h.session!.responses).toEqual([]);
+      const notices = bodies(log.read('s_app_settle_guard', 0), 'notice') as BodyOf<'notice'>[];
+      expect(notices.some((n) => n.message.includes('high_risk_human_only'))).toBe(true);
+      expect(notices.filter((n) => n.message.includes('decision_not_allowed')).length).toBeGreaterThanOrEqual(2);
+      await lane.close();
+    }
+
+    // 4c. Agent timeout always escalates to human (never answers) and aborts agentReviewer signal.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      let aborted = false;
+      const lane = new Lane({
+        sessionKey: 's_app_timeout',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver({ timeoutMs: 80 }) }),
+        agentReviewer: (args) =>
+          new Promise((resolve) => {
+            args.signal.addEventListener('abort', () => {
+              aborted = true;
+              resolve({ action: 'pass_up', reason: 'agent_aborted' });
+            });
+          }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_app_timeout', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('to1', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => bodies(log.read('s_app_timeout', 0), 'request.opened').length === 2, 2000);
+      expect(aborted).toBe(true);
+      expect(h.session!.responses).toEqual([]);
+      const second = bodies(log.read('s_app_timeout', 0), 'request.opened')[1] as BodyOf<'request.opened'>;
+      expect(second.resolver?.kind).toBe('human');
+      if (second.resolver?.kind === 'human') {
+        expect(second.resolver.note).toContain('agent_timeout');
+      }
+      await lane.close();
+    }
+
+    // 5. Owner preemption settles pending_agent immediately as human and aborts agentReviewer signal.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      let aborted = false;
+      const lane = new Lane({
+        sessionKey: 's_app_preempt',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver({ timeoutMs: 60_000 }) }),
+        ownerPrincipals: () => ['fake:alice'],
+        agentReviewer: (args) =>
+          new Promise((resolve) => {
+            args.signal.addEventListener('abort', () => {
+              aborted = true;
+              resolve({ action: 'pass_up', reason: 'agent_aborted' });
+            });
+          }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_app_preempt', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('pr1', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => bodies(log.read('s_app_preempt', 0), 'request.opened').length === 1, 2000);
+      // Non-owner cannot preempt.
+      const denied = await lane.command({ type: 'resolve', sessionKey: 's_app_preempt', requestId: 'pr1', decision: { kind: 'allow_once' }, origin: origin('fake:bob') });
+      expect(denied).toEqual({ ok: false, reason: 'not_eligible' });
+      // Owner preempts cleanly.
+      const ok = await lane.command({ type: 'resolve', sessionKey: 's_app_preempt', requestId: 'pr1', decision: { kind: 'allow_once' }, origin: aliceOrigin });
+      expect(ok).toEqual({ ok: true });
+      expect(aborted).toBe(true);
+      expect(bodies(log.read('s_app_preempt', 0), 'request.resolved')[0]).toMatchObject({
+        requestId: 'pr1',
+        decision: { kind: 'allow_once' },
+        by: { kind: 'human', id: 'fake:alice' },
+      });
+      await lane.close();
+    }
+
+    // 6. Observed screen card rejects resolver.kind === 'agent' and stays human-only.
+    {
+      let reviewerCalled = false;
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const lane = new Lane({
+        sessionKey: 's_app_screen',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver() }),
+        agentReviewer: async () => {
+          reviewerCalled = true;
+          return { action: 'pass_up', reason: 'never' };
+        },
+      });
+      await lane.open();
+      h.session!.push({
+        t: 'session.bound',
+        nativeId: 'nat-1',
+        observe: { input: 'pane', answers: 'screen', interrupt: 'keys', fidelity: 'transcript' },
+      });
+      h.session!.push(req('sc1', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }));
+      await until(() => bodies(log.read('s_app_screen', 0), 'request.opened').length === 1, 2000);
+      expect(reviewerCalled).toBe(false);
+      expect((bodies(log.read('s_app_screen', 0), 'request.opened')[0] as BodyOf<'request.opened'>).resolver?.kind).toBe('human');
+      await lane.close();
+    }
+
+    // 7. passUpPendingAgentRequests('host_handover') and restart confirmation ('host_restarted') both deterministically escalate pending_agent to human.
+    {
+      const h = new ManualHarness();
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      let aborted = false;
+      const lane = new Lane({
+        sessionKey: 's_app_handover',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver({ timeoutMs: 60_000 }) }),
+        agentReviewer: (args) =>
+          new Promise((resolve) => {
+            args.signal.addEventListener('abort', () => {
+              aborted = true;
+              resolve({ action: 'pass_up', reason: 'agent_aborted' });
+            });
+          }),
+      });
+      await lane.command({ type: 'input', sessionKey: 's_app_handover', input: input('go', { id: 'i1' }), mode: 'queue' });
+      await until(() => h.session?.starts.length === 1);
+      h.session!.push(req('ho1', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }), { turnId: h.session!.starts[0]!.turnId });
+      await until(() => bodies(log.read('s_app_handover', 0), 'request.opened').length === 1, 2000);
+      const escalated = await lane.passUpPendingAgentRequests('host_handover');
+      expect(escalated).toEqual(['ho1']);
+      expect(aborted).toBe(true);
+      const opened = bodies(log.read('s_app_handover', 0), 'request.opened') as BodyOf<'request.opened'>[];
+      expect(opened).toHaveLength(2);
+      expect(opened[1]!.resolver?.kind).toBe('human');
+      if (opened[1]!.resolver?.kind === 'human') {
+        expect(opened[1]!.resolver.note).toContain('host_handover');
+      }
+      await lane.close();
+    }
+
+    // 8. Restart confirmation of hydrated pending_agent passes up with reason = 'host_restarted'.
+    {
+      const log = new SqliteSessionLog();
+      const hub = new Hub(log);
+      const t0 = Date.now() - 100;
+      log.append('s_app_restart', {
+        ts: t0,
+        turnId: 't_r1',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'turn.started', turnId: 't_r1', inputIds: ['i1'], replyRoute: null },
+      });
+      log.append('s_app_restart', {
+        ts: t0,
+        turnId: 't_r1',
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { ...req('ra_agent', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }), resolver: makeAgentResolver() },
+      });
+      const h = new ManualHarness();
+      (h as { adopts?: boolean }).adopts = true;
+      let reviewerCalled = false;
+      const lane = new Lane({
+        sessionKey: 's_app_restart',
+        harness: h,
+        hub,
+        policy: policy({ resolve: async () => makeAgentResolver() }),
+        agentReviewer: async () => {
+          reviewerCalled = true;
+          return { action: 'pass_up', reason: 'never' };
+        },
+      });
+      lane.hydratePendingRequests();
+      await lane.open();
+      h.session!.push({ t: 'turn.adopted', turnId: 't_r1', inputIds: ['i1'] }, { turnId: 't_r1' });
+      h.session!.push(req('ra_agent', { kind: 'file_change', risk: { writes: true }, defaultDeny: false }), { turnId: 't_r1' });
+      await until(() => bodies(log.read('s_app_restart', 0), 'request.opened').length === 2, 2000);
+      expect(reviewerCalled).toBe(false);
+      const second = bodies(log.read('s_app_restart', 0), 'request.opened')[1] as BodyOf<'request.opened'>;
+      expect(second.resolver?.kind).toBe('human');
+      if (second.resolver?.kind === 'human') {
+        expect(second.resolver.note).toContain('host_restarted');
+      }
+      await lane.close();
+    }
+  });
 });

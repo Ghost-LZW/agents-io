@@ -3,7 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { TurnProvenance } from '@agents-io/protocol';
 import type { z } from 'zod';
-import { TOOL_DEFS, TOOL_NAMES } from './defs.js';
+import { OPT_IN_TOOL_DEFS, OPT_IN_TOOL_NAMES, TOOL_DEFS, TOOL_NAMES } from './defs.js';
 import { McpHttpEndpoint } from './http.js';
 import { ToolError, type CallMeta, type HostTools, type ToolBinding } from './tools.js';
 
@@ -50,6 +50,21 @@ export function toolCatalog(tools: HostTools): ToolEntry[] {
   return [...kernel, ...modules];
 }
 
+/**
+ * Opt-in static tools (`OPT_IN_TOOL_DEFS`, `CF-6`) whose host handler is wired.
+ * Never included in default `toolCatalog(tools)` or `tools: true` listings; only registered
+ * when an agent's explicit `tools` allowlist names the tool.
+ */
+export function optInToolCatalog(tools: HostTools): ToolEntry[] {
+  const out: ToolEntry[] = [];
+  for (const name of OPT_IN_TOOL_NAMES) {
+    if (name === 'reply_appointed_request' && !tools.hasAppointedReply) continue;
+    const def = OPT_IN_TOOL_DEFS[name];
+    out.push({ name, description: def.description, input: def.input, readOnly: 'readOnly' in def && Boolean(def.readOnly) });
+  }
+  return out;
+}
+
 export interface HostMcpServerOptions {
   tools: HostTools;
   /** Listen address (default 127.0.0.1); anything but a loopback address is refused. */
@@ -85,9 +100,12 @@ export class HostMcpServer {
   private readonly endpoint: McpHttpEndpoint<{ b: ToolBinding; allow?: ReadonlySet<string> }>;
   /** What every token may be offered (`toolCatalog`); each request leaves out what the modules withhold then. */
   private readonly catalog: readonly ToolEntry[];
+  /** Opt-in tools offered only to tokens with an explicit `allow` set naming them (`CF-6`). */
+  private readonly optInCatalog: readonly ToolEntry[];
 
   constructor(private readonly o: HostMcpServerOptions) {
     this.catalog = toolCatalog(o.tools);
+    this.optInCatalog = optInToolCatalog(o.tools);
     // The tokens are bearer credentials sent in clear text: never reachable off this machine.
     this.endpoint = new McpHttpEndpoint({
       ...(o.host !== undefined ? { host: o.host } : {}),
@@ -169,7 +187,8 @@ export class HostMcpServer {
     // while no running channel can open a live and no live runs) is neither listed nor callable in it (CF-6).
     const withheld = this.o.tools.withheld();
     let registered = 0;
-    for (const def of this.catalog) {
+    const entries = allow ? [...this.catalog, ...this.optInCatalog] : this.catalog;
+    for (const def of entries) {
       const name = def.name;
       // Per-agent tool list (CF-6): a tool not listed is neither offered nor callable.
       if (allow && !allow.has(name)) continue;

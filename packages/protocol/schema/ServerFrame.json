@@ -796,6 +796,13 @@
                             }
                           }
                         },
+                        "delegationChain": {
+                          "type": "array",
+                          "items": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
                         "channelContext": {
                           "type": "object",
                           "patternProperties": {
@@ -3289,6 +3296,130 @@
                           "type": "object",
                           "required": [
                             "kind",
+                            "sessionKey",
+                            "appointedBy",
+                            "appointmentId",
+                            "timeoutMs",
+                            "kinds",
+                            "maxRisk"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "sessionKey": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointedBy": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointmentId": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "timeoutMs": {
+                              "minimum": 5000,
+                              "maximum": 900000,
+                              "type": "integer"
+                            },
+                            "kinds": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "const": "tool_approval",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "file_change",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "permissions",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "question",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "elicitation",
+                                    "type": "string"
+                                  }
+                                ]
+                              }
+                            },
+                            "maxRisk": {
+                              "anyOf": [
+                                {
+                                  "const": "low",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "medium",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chain": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "escalate": {
+                              "type": "object",
+                              "required": [
+                                "kind",
+                                "principals",
+                                "routes"
+                              ],
+                              "properties": {
+                                "kind": {
+                                  "const": "human",
+                                  "type": "string"
+                                },
+                                "principals": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "timeoutMs": {
+                                  "minimum": 1000,
+                                  "type": "integer"
+                                },
+                                "note": {
+                                  "maxLength": 500,
+                                  "type": "string"
+                                },
+                                "heading": {
+                                  "minLength": 1,
+                                  "maxLength": 40,
+                                  "type": "string"
+                                },
+                                "allowSessionAs": {
+                                  "const": "allow_once",
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
                             "principals",
                             "routes"
                           ],
@@ -3492,6 +3623,10 @@
                                 {
                                   "const": "default",
                                   "type": "string"
+                                },
+                                {
+                                  "const": "agent",
+                                  "type": "string"
                                 }
                               ]
                             },
@@ -3504,6 +3639,14 @@
                             "where": {
                               "minLength": 1,
                               "maxLength": 64,
+                              "type": "string"
+                            },
+                            "appointedBy": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "appointmentId": {
+                              "minLength": 1,
                               "type": "string"
                             }
                           }
@@ -3653,6 +3796,14 @@
                         },
                         {
                           "const": "request_default_assumed",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_appointed_escalated",
+                          "type": "string"
+                        },
+                        {
+                          "const": "request_overturned",
                           "type": "string"
                         },
                         {

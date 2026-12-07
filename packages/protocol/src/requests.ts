@@ -19,7 +19,17 @@ export const Decision = Type.Union([
 export type Decision = Static<typeof Decision>;
 export type DecisionKind = Decision['kind'];
 
-const HumanResolver = Type.Object({
+/** Kind of a harness request (`request.opened.kind`). */
+export const RequestKind = Type.Union([
+  Type.Literal('tool_approval'),
+  Type.Literal('file_change'),
+  Type.Literal('permissions'),
+  Type.Literal('question'),
+  Type.Literal('elicitation'),
+]);
+export type RequestKind = Static<typeof RequestKind>;
+
+export const HumanResolver = Type.Object({
   kind: Type.Literal('human'),
   principals: Type.Array(Type.String()),
   routes: Type.Array(Type.String()),
@@ -43,6 +53,21 @@ const HumanResolver = Type.Object({
    */
   allowSessionAs: Type.Optional(Type.Literal('allow_once')),
 });
+export type HumanResolver = Static<typeof HumanResolver>;
+
+/** Bounded delegation to an owner-appointed interactive agent session (`RQ-8`, feature `requests.appointed`). */
+export const AgentResolver = Type.Object({
+  kind: Type.Literal('agent'),
+  sessionKey: Type.String({ minLength: 1 }),
+  appointedBy: Type.String({ minLength: 1 }),
+  appointmentId: Type.String({ minLength: 1 }),
+  timeoutMs: Type.Integer({ minimum: 5_000, maximum: 900_000 }),
+  kinds: Type.Array(RequestKind, { minItems: 1 }),
+  maxRisk: Type.Union([Type.Literal('low'), Type.Literal('medium')]),
+  chain: Type.Optional(Type.Array(Type.String())),
+  escalate: Type.Optional(HumanResolver),
+});
+export type AgentResolver = Static<typeof AgentResolver>;
 
 /**
  * Who answers a request. Chosen by the host's `Policy.resolve`. Only `human`
@@ -60,6 +85,7 @@ export const Resolver = Type.Union([
      */
     escalate: Type.Optional(Type.Union([Type.Object({ kind: Type.Literal('auto'), decision: Decision }), HumanResolver])),
   }),
+  AgentResolver,
   HumanResolver,
   /** The host answers asynchronously via a `resolve` command. */
   Type.Object({ kind: Type.Literal('host') }),
@@ -75,6 +101,7 @@ export const ResolvedBy = Type.Union([
       Type.Literal('host'),
       Type.Literal('harness'),
       Type.Literal('default'),
+      Type.Literal('agent'),
     ]),
     /** The principal the answer counts as. */
     id: Type.Optional(Type.String()),
@@ -82,6 +109,10 @@ export const ResolvedBy = Type.Union([
     via: Type.Optional(Type.String()),
     /** Surface/adapter where the request was answered (e.g. `terminal`, `local`, `console`, `host`, channel/module adapter name). */
     where: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    /** Owner principal who appointed the delegate agent (`kind: 'agent'` only, `RQ-8`). */
+    appointedBy: Type.Optional(Type.String({ minLength: 1 })),
+    /** Appointment id authorizing the delegate agent (`kind: 'agent'` only, `RQ-8`). */
+    appointmentId: Type.Optional(Type.String({ minLength: 1 })),
   }),
   Type.Literal('timeout'),
   Type.Literal('runtime_cancelled'),
@@ -103,16 +134,6 @@ export const RequestQuestion = Type.Object({
 export type RequestQuestion = Static<typeof RequestQuestion>;
 export type ResolvedBy = Static<typeof ResolvedBy>;
 
-/** Kind of a harness request (`request.opened.kind`). */
-export const RequestKind = Type.Union([
-  Type.Literal('tool_approval'),
-  Type.Literal('file_change'),
-  Type.Literal('permissions'),
-  Type.Literal('question'),
-  Type.Literal('elicitation'),
-]);
-export type RequestKind = Static<typeof RequestKind>;
-
 /** Fail-closed risk level of a request (`RQ-6`). */
 export const RequestRiskLevel = Type.Union([
   Type.Literal('low'),
@@ -120,6 +141,11 @@ export const RequestRiskLevel = Type.Union([
   Type.Literal('high'),
 ]);
 export type RequestRiskLevel = Static<typeof RequestRiskLevel>;
+
+/** Numeric rank for comparing risk levels (`low < medium < high`). */
+export function riskRank(level: RequestRiskLevel): number {
+  return level === 'low' ? 0 : level === 'medium' ? 1 : 2;
+}
 
 /** Persistent observable waiting-lifecycle state of a request (`RQ-7`). */
 export const RequestWaitState = Type.Union([
@@ -226,7 +252,9 @@ export const OpenRequest = Type.Object(
     allowedDecisions: Type.Array(Type.String()),
     allowAlways: Type.Boolean(),
     defaultDeny: Type.Boolean(),
-    resolverKind: Type.Optional(Type.Union([Type.Literal('human'), Type.Literal('host'), Type.Literal('auto'), Type.Literal('model')])),
+    resolverKind: Type.Optional(
+      Type.Union([Type.Literal('human'), Type.Literal('host'), Type.Literal('auto'), Type.Literal('model'), Type.Literal('agent')]),
+    ),
     /** True when the asking caller may resolve this request (`command { type: "resolve" }`). */
     answerable: Type.Boolean(),
     agent: Type.Optional(Type.String()),
@@ -259,6 +287,19 @@ export const OpenRequest = Type.Object(
     declaredDefaults: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Array(Type.String())]))),
     /** Findings carried when an appointed reviewer passed the request up to a person. */
     passUp: Type.Optional(RequestPassUp),
+    /** Active appointed-agent review metadata when `waitState === 'pending_agent'` (`RQ-8`). */
+    appointed: Type.Optional(
+      Type.Object(
+        {
+          sessionKey: Type.String({ minLength: 1 }),
+          agent: Type.Optional(Type.String()),
+          appointmentId: Type.String({ minLength: 1 }),
+          appointedBy: Type.String({ minLength: 1 }),
+          deadlineAt: Type.Number(),
+        },
+        { additionalProperties: true },
+      ),
+    ),
   },
   { additionalProperties: true },
 );
@@ -300,3 +341,191 @@ export type RequestsListAnswer = Static<typeof RequestsListAnswer>;
 export type RequestChangeEvent =
   | { type: 'opened'; updated?: boolean; sessionKey: string; seq: number; ts: number; turnId?: string; request: OpenRequest }
   | { type: 'resolved'; sessionKey: string; seq: number; ts: number; turnId?: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string };
+
+/** Regex pattern for valid appointment identifiers (`RQ-8`). */
+export const APPOINTMENT_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
+
+/** Maximum risk an appointed agent may ever handle (`high` is strictly human-only, `RQ-6`). */
+export const AppointmentMaxRisk = Type.Union([Type.Literal('low'), Type.Literal('medium')]);
+export type AppointmentMaxRisk = Static<typeof AppointmentMaxRisk>;
+
+/** Request kinds eligible for appointed-agent delegation (`permissions` is always `high`-risk and forbidden). */
+export const AppointmentRequestKind = Type.Union([
+  Type.Literal('tool_approval'),
+  Type.Literal('file_change'),
+  Type.Literal('question'),
+  Type.Literal('elicitation'),
+]);
+export type AppointmentRequestKind = Static<typeof AppointmentRequestKind>;
+
+/** Scope of requests an appointment covers (`RQ-8`). At least one of `sessions` or `agents` must be non-empty. */
+export const AppointmentScope = Type.Object(
+  {
+    sessions: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+    kinds: Type.Array(AppointmentRequestKind, { minItems: 1 }),
+    maxRisk: AppointmentMaxRisk,
+  },
+  { additionalProperties: true },
+);
+export type AppointmentScope = Static<typeof AppointmentScope>;
+
+/** A configured or runtime owner appointment delegating bounded requests to an agent session (`RQ-8`). */
+export const Appointment = Type.Object(
+  {
+    id: Type.String({ minLength: 1, maxLength: 64, pattern: APPOINTMENT_ID_PATTERN }),
+    source: Type.Union([Type.Literal('config'), Type.Literal('runtime')]),
+    appointedBy: Type.String({ minLength: 1 }),
+    delegate: Type.Object({ sessionKey: Type.String({ minLength: 1 }) }),
+    scope: AppointmentScope,
+    timeoutMs: Type.Integer({ minimum: 5_000, maximum: 900_000 }),
+    enabled: Type.Boolean(),
+    createdAt: Type.Number(),
+    expiresAt: Type.Optional(Type.Number()),
+    revokedAt: Type.Optional(Type.Number()),
+    revokedBy: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: true },
+);
+export type Appointment = Static<typeof Appointment>;
+
+/** Draft payload for creating a runtime appointment (`appointments.add`, owner/host only). */
+export const AppointmentDraft = Type.Object(
+  {
+    id: Type.Optional(Type.String({ minLength: 1, maxLength: 64, pattern: APPOINTMENT_ID_PATTERN })),
+    delegate: Type.Object({ sessionKey: Type.String({ minLength: 1 }) }),
+    scope: Type.Object({
+      sessions: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+      agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
+      kinds: Type.Array(AppointmentRequestKind, { minItems: 1 }),
+      maxRisk: Type.Optional(AppointmentMaxRisk),
+    }),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 5_000, maximum: 900_000 })),
+    ttlMs: Type.Optional(Type.Integer({ minimum: 1_000 })),
+    expiresAt: Type.Optional(Type.Number()),
+    enabled: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+export type AppointmentDraft = Static<typeof AppointmentDraft>;
+
+/** Answer to `appointments.list` (feature `requests.appointed`). */
+export const AppointmentsListAnswer = Type.Object(
+  {
+    appointments: Type.Array(Appointment),
+  },
+  { additionalProperties: true },
+);
+export type AppointmentsListAnswer = Static<typeof AppointmentsListAnswer>;
+
+/** Honest per-kind outcome when an owner overturns an appointed-agent decision (`RQ-8`). */
+export const OverturnStatus = Type.Union([
+  Type.Literal('overturned'),
+  Type.Literal('overturned_interrupted'),
+  Type.Literal('post_hoc_correction_only'),
+]);
+export type OverturnStatus = Static<typeof OverturnStatus>;
+
+/** Durable audit row for a request answered by an appointed agent (`requests.appointed.list`). */
+export const AppointedDecision = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    sessionKey: Type.String({ minLength: 1 }),
+    turnKey: Type.String({ minLength: 1 }),
+    turnId: Type.Optional(Type.String()),
+    requestId: Type.String({ minLength: 1 }),
+    requestKind: RequestKind,
+    requestTitle: Type.String(),
+    riskLevel: RequestRiskLevel,
+    appointmentId: Type.String({ minLength: 1 }),
+    appointedBy: Type.String({ minLength: 1 }),
+    delegateSessionKey: Type.String({ minLength: 1 }),
+    delegateAgent: Type.Optional(Type.String()),
+    decision: Decision,
+    note: Type.Optional(Type.String({ maxLength: 1000 })),
+    decidedAt: Type.Number(),
+    overturnStatus: Type.Optional(OverturnStatus),
+    overturnedAt: Type.Optional(Type.Number()),
+    overturnedBy: Type.Optional(Type.String()),
+    overturnNote: Type.Optional(Type.String({ maxLength: 2000 })),
+    overturnInputId: Type.Optional(Type.String()),
+  },
+  { additionalProperties: true },
+);
+export type AppointedDecision = Static<typeof AppointedDecision>;
+
+/** Query fields for `requests.appointed.list`. */
+export const AppointedDecisionsListQueryFields = {
+  sessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  appointmentId: Type.Optional(Type.String({ minLength: 1 })),
+  delegateSessionKey: Type.Optional(Type.String({ minLength: 1 })),
+  since: Type.Optional(Type.Number()),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
+};
+export const AppointedDecisionsListQuery = Type.Object(AppointedDecisionsListQueryFields, { additionalProperties: false });
+export type AppointedDecisionsListQuery = Static<typeof AppointedDecisionsListQuery>;
+
+/** Answer to `requests.appointed.list`. */
+export const AppointedDecisionsListAnswer = Type.Object(
+  {
+    decisions: Type.Array(AppointedDecision),
+  },
+  { additionalProperties: true },
+);
+export type AppointedDecisionsListAnswer = Static<typeof AppointedDecisionsListAnswer>;
+
+/** Arguments for `requests.overturn` (owner/host only). */
+export const RequestOverturnArgsFields = {
+  sessionKey: Type.String({ minLength: 1 }),
+  requestId: Type.String({ minLength: 1 }),
+  turnKey: Type.Optional(Type.String({ minLength: 1 })),
+  decision: Type.Optional(Decision),
+  note: Type.Optional(Type.String({ maxLength: 2000 })),
+  interrupt: Type.Optional(Type.Boolean()),
+  revokeAppointment: Type.Optional(Type.Boolean()),
+};
+export const RequestOverturnArgs = Type.Object(RequestOverturnArgsFields, { additionalProperties: false });
+export type RequestOverturnArgs = Static<typeof RequestOverturnArgs>;
+
+/** Result of `requests.overturn`. */
+export const RequestOverturnResult = Type.Object(
+  {
+    sessionKey: Type.String({ minLength: 1 }),
+    requestId: Type.String({ minLength: 1 }),
+    turnKey: Type.String({ minLength: 1 }),
+    overturnStatus: OverturnStatus,
+    interrupted: Type.Optional(Type.Boolean()),
+    inputId: Type.Optional(Type.String()),
+    appointmentRevoked: Type.Optional(Type.Boolean()),
+    warning: Type.Optional(Type.String()),
+    diffSessionKey: Type.Optional(Type.String()),
+    diffTurnId: Type.Optional(Type.String()),
+    decision: AppointedDecision,
+  },
+  { additionalProperties: true },
+);
+export type RequestOverturnResult = Static<typeof RequestOverturnResult>;
+
+/** Arguments for session-scoped RPC `request.appointed.reply` (and opt-in MCP tool `reply_appointed_request`). */
+export const AppointedReplyArgsFields = {
+  reviewToken: Type.String({ minLength: 1, maxLength: 256 }),
+  action: Type.Union([Type.Literal('answer'), Type.Literal('pass_up')]),
+  decision: Type.Optional(Decision),
+  note: Type.Optional(Type.String({ maxLength: 1000 })),
+};
+export const AppointedReplyArgs = Type.Object(AppointedReplyArgsFields, { additionalProperties: false });
+export type AppointedReplyArgs = Static<typeof AppointedReplyArgs>;
+
+/** Result of `request.appointed.reply`. */
+export const AppointedReplyResult = Type.Object(
+  {
+    ok: Type.Literal(true),
+    action: Type.Union([Type.Literal('answer'), Type.Literal('pass_up')]),
+    sessionKey: Type.String({ minLength: 1 }),
+    requestId: Type.String({ minLength: 1 }),
+    settled: Type.Optional(Type.Boolean()),
+    escalated: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: true },
+);
+export type AppointedReplyResult = Static<typeof AppointedReplyResult>;

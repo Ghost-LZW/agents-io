@@ -2,6 +2,11 @@ import { WaitAddRequest, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@ag
 import type {
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
+  AppointedDecisionsListAnswer,
+  AppointedDecisionsListQuery,
+  Appointment,
+  AppointmentDraft,
+  AppointmentsListAnswer,
   Attention,
   NoticesReadResult,
   RequestChangeEvent,
@@ -78,6 +83,8 @@ import type {
   Origin,
   OwnerByRule,
   RequestBy,
+  RequestOverturnArgs,
+  RequestOverturnResult,
   ModelsAnswer,
   ModelsQuery,
   ModulePlacement,
@@ -1172,6 +1179,11 @@ export interface KernelBackend {
   adoptSession(args: SessionAdoptArgs, origin: Origin): Promise<{ ok: true; value: SessionAdoptAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.list`: open pending requests visible to `origin` (feature `requests.list`). */
   requestsList(origin: Origin, opts?: { sessionKey?: string; includeParked?: boolean }): Promise<{ ok: true; value: RequestsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  requestsAppointedList?(origin: Origin, query?: AppointedDecisionsListQuery): Promise<{ ok: true; value: AppointedDecisionsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  requestsOverturn?(origin: Origin, args: RequestOverturnArgs): Promise<{ ok: true; value: RequestOverturnResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  appointmentsList?(origin: Origin, opts?: { includeAll?: boolean }): Promise<{ ok: true; value: AppointmentsListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  appointmentsAdd?(origin: Origin, draft: AppointmentDraft): Promise<{ ok: true; value: Appointment } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  appointmentsRemove?(origin: Origin, appointmentId: string): Promise<{ ok: true; value: { removed: boolean; appointment?: Appointment } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.requests.onChange`: live committed `request.opened` / `request.resolved` events visible to `origin`. */
   onRequestChange(origin: Origin, fn: (ev: RequestChangeEvent) => void): () => void;
   /** `KernelContext.attention.onChange`: live committed `Attention` updates visible to `origin` (LN-11). */
@@ -1544,6 +1556,66 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (refused) throw new Error(`module ${id}: requests.onChange refused origin (${refused})`);
         }
         return live().onRequestChange(origin, fn);
+      },
+      appointedList: async (origin, query) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: requests.appointedList takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: requests.appointedList refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: requests.appointedList requires an owner origin`);
+        }
+        const fn = live().requestsAppointedList;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'requests.appointedList is not supported' };
+        return fn(origin, isObject(query) ? (query as AppointedDecisionsListQuery) : undefined);
+      },
+      overturn: async (origin, args) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: requests.overturn takes the caller's origin`);
+        if (!isObject(args)) throw new Error(`module ${id}: requests.overturn takes arguments`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: requests.overturn refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: requests.overturn requires an owner origin`);
+        }
+        const fn = live().requestsOverturn;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'requests.overturn is not supported' };
+        return fn(origin, args as RequestOverturnArgs);
+      },
+    },
+    appointments: {
+      list: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: appointments.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: appointments.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: appointments.list requires an owner origin`);
+        }
+        const fn = live().appointmentsList;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'appointments.list is not supported' };
+        return fn(origin, isObject(opts) && opts.includeAll === true ? { includeAll: true } : undefined);
+      },
+      add: async (origin, draft) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: appointments.add takes the caller's origin`);
+        if (!isObject(draft)) throw new Error(`module ${id}: appointments.add takes an appointment draft`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: appointments.add refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: appointments.add requires an owner origin`);
+        }
+        const fn = live().appointmentsAdd;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'appointments.add is not supported' };
+        return fn(origin, draft as AppointmentDraft);
+      },
+      remove: async (origin, appointmentId) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: appointments.remove takes the caller's origin`);
+        const aid = text(appointmentId, 'appointments.remove: appointmentId');
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: appointments.remove refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: appointments.remove requires an owner origin`);
+        }
+        const fn = live().appointmentsRemove;
+        if (!fn) return { ok: false, code: 'unsupported', message: 'appointments.remove is not supported' };
+        return fn(origin, aid);
       },
     },
     attention: {

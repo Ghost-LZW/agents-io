@@ -1390,6 +1390,502 @@
       "required": [
         "v",
         "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "appointments.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "includeAll": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "appointment"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "appointments.add",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "appointment": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "delegate",
+            "scope"
+          ],
+          "properties": {
+            "id": {
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+              "type": "string"
+            },
+            "delegate": {
+              "type": "object",
+              "required": [
+                "sessionKey"
+              ],
+              "properties": {
+                "sessionKey": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            "scope": {
+              "type": "object",
+              "required": [
+                "kinds"
+              ],
+              "properties": {
+                "sessions": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "agents": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "kinds": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "const": "tool_approval",
+                        "type": "string"
+                      },
+                      {
+                        "const": "file_change",
+                        "type": "string"
+                      },
+                      {
+                        "const": "question",
+                        "type": "string"
+                      },
+                      {
+                        "const": "elicitation",
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "maxRisk": {
+                  "anyOf": [
+                    {
+                      "const": "low",
+                      "type": "string"
+                    },
+                    {
+                      "const": "medium",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            },
+            "timeoutMs": {
+              "minimum": 5000,
+              "maximum": 900000,
+              "type": "integer"
+            },
+            "ttlMs": {
+              "minimum": 1000,
+              "type": "integer"
+            },
+            "expiresAt": {
+              "type": "number"
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "appointmentId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "appointments.remove",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "appointmentId": {
+          "minLength": 1,
+          "maxLength": 64,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "requests.appointed.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "appointmentId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "delegateSessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "since": {
+          "type": "number"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "sessionKey",
+        "requestId"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "requests.overturn",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "turnKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allow_once",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allow_session",
+                  "type": "string"
+                },
+                "updatedPermissions": {}
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "deny",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "interruptTurn": {
+                  "type": "boolean"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "answers"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "answer",
+                  "type": "string"
+                },
+                "answers": {
+                  "type": "object",
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "payload"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "native",
+                  "type": "string"
+                },
+                "payload": {}
+              }
+            }
+          ]
+        },
+        "note": {
+          "maxLength": 2000,
+          "type": "string"
+        },
+        "interrupt": {
+          "type": "boolean"
+        },
+        "revokeAppointment": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id",
+        "reviewToken",
+        "action"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "request.appointed.reply",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "reviewToken": {
+          "minLength": 1,
+          "maxLength": 256,
+          "type": "string"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "const": "answer",
+              "type": "string"
+            },
+            {
+              "const": "pass_up",
+              "type": "string"
+            }
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allow_once",
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "allow_session",
+                  "type": "string"
+                },
+                "updatedPermissions": {}
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "deny",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "interruptTurn": {
+                  "type": "boolean"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "answers"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "answer",
+                  "type": "string"
+                },
+                "answers": {
+                  "type": "object",
+                  "patternProperties": {
+                    "^(.*)$": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "payload"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "native",
+                  "type": "string"
+                },
+                "payload": {}
+              }
+            }
+          ]
+        },
+        "note": {
+          "maxLength": 1000,
+          "type": "string"
+        }
+      }
+    },
+    {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
         "id",
         "sessionKey"
       ],

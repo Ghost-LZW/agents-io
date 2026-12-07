@@ -565,4 +565,215 @@ describe('waiting requests risk classification and additive schemas', () => {
       }),
     ).toEqual([]);
   });
+
+  it('Part B appointed-agent protocol schemas validate cleanly and keep delegationChain off ClientInput and prefaceContext #RQ-8 #RQ-6 #PR-1', async () => {
+    const {
+      AgentResolver,
+      AppointedDecision,
+      AppointedDecisionsListAnswer,
+      AppointedDecisionsListQuery,
+      AppointedReplyArgs,
+      AppointedReplyResult,
+      Appointment,
+      AppointmentDraft,
+      AppointmentsListAnswer,
+      CLIENT_FRAME_TYPES,
+      ClientFrame,
+      ClientInput,
+      InputRecord,
+      OpenRequest,
+      OverturnStatus,
+      PROTOCOL_VERSION,
+      RequestOverturnArgs,
+      RequestOverturnResult,
+      ResolvedBy,
+      Resolver,
+      SessionEvent,
+      prefaceContext,
+      riskRank,
+    } = await import('../src/index.js');
+
+    expect(riskRank('low')).toBeLessThan(riskRank('medium'));
+    expect(riskRank('medium')).toBeLessThan(riskRank('high'));
+
+    const agentResolver = {
+      kind: 'agent' as const,
+      sessionKey: 's:reviewer:abc',
+      appointedBy: 'owner:alice',
+      appointmentId: 'app-1',
+      timeoutMs: 120_000,
+      kinds: ['question', 'file_change'] as const,
+      maxRisk: 'medium' as const,
+      chain: ['s:worker:1'],
+      escalate: { kind: 'human' as const, principals: ['owner:alice'], routes: [] },
+    };
+    expect(errors(AgentResolver, agentResolver)).toEqual([]);
+    expect(errors(Resolver, agentResolver)).toEqual([]);
+    // High maxRisk and out-of-range timeoutMs rejected.
+    expect(errors(AgentResolver, { ...agentResolver, maxRisk: 'high' }).length).toBeGreaterThan(0);
+    expect(errors(AgentResolver, { ...agentResolver, timeoutMs: 1_000 }).length).toBeGreaterThan(0);
+    expect(errors(AgentResolver, { ...agentResolver, timeoutMs: 1_000_000 }).length).toBeGreaterThan(0);
+
+    expect(
+      errors(ResolvedBy, {
+        kind: 'agent',
+        id: 'agent:reviewer',
+        where: 'appointed:s:reviewer:abc',
+        appointedBy: 'owner:alice',
+        appointmentId: 'app-1',
+      }),
+    ).toEqual([]);
+
+    expect(
+      errors(OpenRequest, {
+        sessionKey: 's:worker:1',
+        requestId: 'r1',
+        kind: 'question',
+        title: 'Pick target',
+        openedAt: 1000,
+        risk: {},
+        allowedDecisions: ['answer', 'deny'],
+        allowAlways: false,
+        defaultDeny: false,
+        resolverKind: 'agent',
+        answerable: true,
+        riskLevel: 'low',
+        waitState: 'pending_agent',
+        nextAction: 'agent_timeout',
+        nextActionAt: 121_000,
+        appointed: {
+          sessionKey: 's:reviewer:abc',
+          agent: 'reviewer',
+          appointmentId: 'app-1',
+          appointedBy: 'owner:alice',
+          deadlineAt: 121_000,
+        },
+      }),
+    ).toEqual([]);
+
+    const appDraft = {
+      id: 'app-1',
+      delegate: { sessionKey: 's:reviewer:abc' },
+      scope: { agents: ['worker'], kinds: ['question', 'file_change'] as const, maxRisk: 'medium' as const },
+      timeoutMs: 120_000,
+      ttlMs: 3_600_000,
+    };
+    expect(errors(AppointmentDraft, appDraft)).toEqual([]);
+    // permissions forbidden in appointment kinds; high forbidden in maxRisk.
+    expect(errors(AppointmentDraft, { ...appDraft, scope: { ...appDraft.scope, kinds: ['permissions'] } }).length).toBeGreaterThan(0);
+    expect(errors(AppointmentDraft, { ...appDraft, scope: { ...appDraft.scope, maxRisk: 'high' } }).length).toBeGreaterThan(0);
+
+    const appointment = {
+      id: 'app-1',
+      source: 'runtime' as const,
+      appointedBy: 'owner:alice',
+      delegate: { sessionKey: 's:reviewer:abc' },
+      scope: { agents: ['worker'], kinds: ['question', 'file_change'] as const, maxRisk: 'medium' as const },
+      timeoutMs: 120_000,
+      enabled: true,
+      createdAt: 1000,
+    };
+    expect(errors(Appointment, appointment)).toEqual([]);
+    expect(errors(AppointmentsListAnswer, { appointments: [appointment] })).toEqual([]);
+
+    const decisionRow = {
+      id: 'dec-1',
+      sessionKey: 's:worker:1',
+      turnKey: 't1',
+      turnId: 't1',
+      requestId: 'r1',
+      requestKind: 'question' as const,
+      requestTitle: 'Pick target',
+      riskLevel: 'low' as const,
+      appointmentId: 'app-1',
+      appointedBy: 'owner:alice',
+      delegateSessionKey: 's:reviewer:abc',
+      delegateAgent: 'reviewer',
+      decision: { kind: 'answer' as const, answers: { q0: 'staging' } },
+      note: 'Safe default for staging',
+      decidedAt: 2000,
+      overturnStatus: 'overturned' as const,
+    };
+    expect(errors(OverturnStatus, 'post_hoc_correction_only')).toEqual([]);
+    expect(errors(AppointedDecision, decisionRow)).toEqual([]);
+    expect(errors(AppointedDecisionsListQuery, { sessionKey: 's:worker:1', limit: 20 })).toEqual([]);
+    expect(errors(AppointedDecisionsListAnswer, { decisions: [decisionRow] })).toEqual([]);
+    expect(errors(RequestOverturnArgs, { sessionKey: 's:worker:1', requestId: 'r1', note: 'Use prod', interrupt: true, revokeAppointment: true })).toEqual([]);
+    expect(
+      errors(RequestOverturnResult, {
+        sessionKey: 's:worker:1',
+        requestId: 'r1',
+        turnKey: 't1',
+        overturnStatus: 'overturned_interrupted',
+        interrupted: true,
+        appointmentRevoked: true,
+        decision: decisionRow,
+      }),
+    ).toEqual([]);
+    expect(
+      errors(AppointedReplyArgs, {
+        reviewToken: 'rv_0123456789abcdef',
+        action: 'answer',
+        decision: { kind: 'allow_once' },
+        note: 'Looks safe',
+      }),
+    ).toEqual([]);
+    expect(
+      errors(AppointedReplyResult, {
+        ok: true,
+        action: 'answer',
+        sessionKey: 's:worker:1',
+        requestId: 'r1',
+        settled: true,
+      }),
+    ).toEqual([]);
+
+    // InputRecord.delegationChain is supported, never on ClientInput, and never rendered in prefaceContext.
+    expect('delegationChain' in ClientInput.properties).toBe(false);
+    const rec = {
+      inputId: 'appoint:abc',
+      origin: { kind: 'system' as const, principal: null, evidence: 'daemon' as const, via: 'local:default:s', adapter: 'local' },
+      content: [{ type: 'text' as const, text: 'review' }],
+      replyRoute: null,
+      delegationChain: ['s:worker:1'],
+      channelContext: { channel: 'local' },
+    };
+    expect(errors(InputRecord, rec)).toEqual([]);
+    expect(prefaceContext(rec)).toEqual([]);
+
+    // New notice codes and ClientFrame types.
+    const baseEv = {
+      v: PROTOCOL_VERSION,
+      sessionKey: 's:worker:1',
+      seq: 1,
+      harness: 'fake',
+      generation: 1,
+      visibility: 'participants' as const,
+      ts: 1000,
+      level: 'primary' as const,
+      audience: 'status' as const,
+      durability: 'durable' as const,
+    };
+    expect(errors(SessionEvent, { ...baseEv, body: { t: 'notice', code: 'request_appointed_escalated', message: 'escalated' } })).toEqual([]);
+    expect(errors(SessionEvent, { ...baseEv, body: { t: 'notice', code: 'request_overturned', message: 'overturned' } })).toEqual([]);
+
+    for (const t of ['appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply']) {
+      expect(CLIENT_FRAME_TYPES).toContain(t);
+    }
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.list', id: 'f1', includeAll: true })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.add', id: 'f2', appointment: appDraft })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'appointments.remove', id: 'f3', appointmentId: 'app-1' })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'requests.appointed.list', id: 'f4', sessionKey: 's:worker:1' })).toEqual([]);
+    expect(errors(ClientFrame, { v: PROTOCOL_VERSION, type: 'requests.overturn', id: 'f5', sessionKey: 's:worker:1', requestId: 'r1' })).toEqual([]);
+    expect(
+      errors(ClientFrame, {
+        v: PROTOCOL_VERSION,
+        type: 'request.appointed.reply',
+        id: 'f6',
+        reviewToken: 'rv_abc',
+        action: 'pass_up',
+        note: 'Unclear impact',
+      }),
+    ).toEqual([]);
+  });
 });

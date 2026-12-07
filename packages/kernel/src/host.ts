@@ -1128,6 +1128,7 @@ export const FEATURES = [
   'session.diff.outside',
   'requests.list',
   'requests.waiting',
+  'requests.appointed',
   'session.git',
   'session.fs',
   'feed.turns',
@@ -1233,6 +1234,7 @@ function ctxView(c: TurnContext): TurnContext {
     deliveries: c.deliveries,
     ...(c.provenance ? { provenance: c.provenance } : {}),
     ...(c.live ? { live: c.live } : {}),
+    ...(c.delegationChain ? { delegationChain: [...c.delegationChain] } : {}),
   };
 }
 

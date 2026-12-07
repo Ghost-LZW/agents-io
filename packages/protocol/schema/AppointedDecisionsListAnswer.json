@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents-io/v1/AppointedDecisionsListAnswer",
+  "additionalProperties": true,
+  "type": "object",
+  "required": [
+    "decisions"
+  ],
+  "properties": {
+    "decisions": {
+      "type": "array",
+      "items": {
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "id",
+          "sessionKey",
+          "turnKey",
+          "requestId",
+          "requestKind",
+          "requestTitle",
+          "riskLevel",
+          "appointmentId",
+          "appointedBy",
+          "delegateSessionKey",
+          "decision",
+          "decidedAt"
+        ],
+        "properties": {
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sessionKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "turnKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "requestId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "requestKind": {
+            "anyOf": [
+              {
+                "const": "tool_approval",
+                "type": "string"
+              },
+              {
+                "const": "file_change",
+                "type": "string"
+              },
+              {
+                "const": "permissions",
+                "type": "string"
+              },
+              {
+                "const": "question",
+                "type": "string"
+              },
+              {
+                "const": "elicitation",
+                "type": "string"
+              }
+            ]
+          },
+          "requestTitle": {
+            "type": "string"
+          },
+          "riskLevel": {
+            "anyOf": [
+              {
+                "const": "low",
+                "type": "string"
+              },
+              {
+                "const": "medium",
+                "type": "string"
+              },
+              {
+                "const": "high",
+                "type": "string"
+              }
+            ]
+          },
+          "appointmentId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "appointedBy": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "delegateSessionKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "delegateAgent": {
+            "type": "string"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "allow_once",
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "allow_session",
+                    "type": "string"
+                  },
+                  "updatedPermissions": {}
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "deny",
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "interruptTurn": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "answers"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "answer",
+                    "type": "string"
+                  },
+                  "answers": {
+                    "type": "object",
+                    "patternProperties": {
+                      "^(.*)$": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "payload"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "native",
+                    "type": "string"
+                  },
+                  "payload": {}
+                }
+              }
+            ]
+          },
+          "note": {
+            "maxLength": 1000,
+            "type": "string"
+          },
+          "decidedAt": {
+            "type": "number"
+          },
+          "overturnStatus": {
+            "anyOf": [
+              {
+                "const": "overturned",
+                "type": "string"
+              },
+              {
+                "const": "overturned_interrupted",
+                "type": "string"
+              },
+              {
+                "const": "post_hoc_correction_only",
+                "type": "string"
+              }
+            ]
+          },
+          "overturnedAt": {
+            "type": "number"
+          },
+          "overturnedBy": {
+            "type": "string"
+          },
+          "overturnNote": {
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "overturnInputId": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

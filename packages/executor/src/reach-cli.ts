@@ -9,7 +9,10 @@ import {
   LISTEN_KINDS,
   PROTOCOL_VERSION,
   encodeFrame,
+  type AppointedReplyArgs,
+  type AppointedReplyResult,
   type CallerWhoamiAnswer,
+  type Decision,
   type ListenConsent,
   type ListenKind,
   type ListenListResult,
@@ -36,6 +39,7 @@ export const REACH_CLI_COMMANDS = new Set([
   'schedule',
   'notify',
   'requests',
+  'request',
   'answer',
 ]);
 
@@ -53,7 +57,7 @@ class ReachCliError extends Error {
 
 function mapCodeToExit(code: string, retryable?: boolean): number {
   if (retryable === true) return 75;
-  if (code === 'unauthorized' || code === 'forbidden' || code === 'shared_session') return 77;
+  if (code === 'unauthorized' || code === 'forbidden' || code === 'shared_session' || code === 'self_resolution_forbidden') return 77;
   if (
     code === 'host_unreachable' ||
     code === 'link_dropped' ||
@@ -81,7 +85,11 @@ function mapCodeToExit(code: string, retryable?: boolean): number {
     code === 'consent_not_echoed' ||
     code === 'not_yet' ||
     code === 'wait_cycle' ||
-    code === 'unknown_recipient'
+    code === 'unknown_recipient' ||
+    code === 'review_expired' ||
+    code === 'out_of_appointment_scope' ||
+    code === 'decision_not_allowed' ||
+    code === 'high_risk_human_only'
   ) {
     return 65;
   }
@@ -414,6 +422,8 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
         always: { type: 'boolean' },
         deny: { type: 'boolean' },
         choose: { type: 'string' },
+        token: { type: 'string' },
+        'pass-up': { type: 'boolean' },
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -427,7 +437,7 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
   const [cmd, ...rest] = parsed.positionals;
   const jsonOut = values.json === true;
   if (!cmd || values.help) {
-    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule) [options]\n`);
+    process.stdout.write(`usage: aio (whoami | tell | ask | listen | timer | wait | schedule | request) [options]\n`);
     return cmd ? 0 : 2;
   }
 
@@ -889,6 +899,58 @@ export async function runReachCli(argv: readonly string[], env: NodeJS.ProcessEn
 
       case 'requests': {
         await client.call('requests.list', {});
+        return 0;
+      }
+
+      case 'request': {
+        const usage =
+          'usage: aio request reply --token <rv_...> (--allow | --deny [msg] | --choose <n> | --text <ans> | --pass-up) [--note <text>] [--json]';
+        const [sub, ...extra] = rest;
+        if (sub !== 'reply') throw new ReachCliError('usage', usage, 2);
+        const reviewToken = values.token?.trim();
+        if (!reviewToken) throw new ReachCliError('usage', `${usage}: --token is required`, 2);
+        const allow = values.allow === true;
+        const deny = values.deny === true;
+        const choose = values.choose;
+        const text = values.text;
+        const passUp = values['pass-up'] === true;
+        const note = values.note;
+        const modes = [allow, deny, choose !== undefined, text !== undefined, passUp].filter(Boolean).length;
+        if (modes !== 1) {
+          throw new ReachCliError('usage', `${usage}: give exactly one of --allow, --deny, --choose, --text, --pass-up`, 2);
+        }
+        if (extra.length > 0 && !deny) throw new ReachCliError('usage', usage, 2);
+
+        let payload: AppointedReplyArgs;
+        if (passUp) {
+          payload = { reviewToken, action: 'pass_up', ...(note !== undefined ? { note } : {}) };
+        } else {
+          let decision: Decision;
+          if (allow) decision = { kind: 'allow_once' };
+          else if (deny) decision = { kind: 'deny', ...(extra.length > 0 ? { message: extra.join(' ') } : {}) };
+          else if (choose !== undefined) decision = { kind: 'answer', answers: { '*choose': choose } };
+          else {
+            const rawText = text!;
+            if (rawText.trim().startsWith('{')) {
+              try {
+                const parsedObj = JSON.parse(rawText) as unknown;
+                if (!parsedObj || typeof parsedObj !== 'object' || Array.isArray(parsedObj)) {
+                  throw new ReachCliError('usage', '--text JSON must be an object keyed by question id', 2);
+                }
+                decision = { kind: 'answer', answers: parsedObj as Record<string, string | string[]> };
+              } catch (e) {
+                if (e instanceof ReachCliError) throw e;
+                throw new ReachCliError('usage', '--text must be plain text or a JSON object', 2);
+              }
+            } else {
+              decision = { kind: 'answer', answers: { '*': rawText } };
+            }
+          }
+          payload = { reviewToken, action: 'answer', decision, ...(note !== undefined ? { note } : {}) };
+        }
+        const r = await client.call<AppointedReplyResult>('request.appointed.reply', payload as unknown as Record<string, unknown>);
+        if (jsonOut) print(r);
+        else process.stdout.write(`${r.action}\t${r.sessionKey}\t${r.requestId}\n`);
         return 0;
       }
 

@@ -12,7 +12,13 @@ import {
 import { ContentBlock, V } from './common.js';
 import { InputMode } from './commands.js';
 import { ContextUsage, Level, ObservePane, SessionEvent, Tier } from './events.js';
-import { Decision } from './requests.js';
+import {
+  AppointedDecisionsListQueryFields,
+  AppointedReplyArgsFields,
+  AppointmentDraft,
+  Decision,
+  RequestOverturnArgsFields,
+} from './requests.js';
 import { SessionReadFields } from './refs.js';
 import {
   ListenAddFields,
@@ -521,6 +527,66 @@ export const ClientFrame = Type.Union([
       id: Type.String(),
       sessionKey: Type.Optional(Type.String({ minLength: 1 })),
       includeParked: Type.Optional(Type.Boolean()),
+    },
+    { additionalProperties: false },
+  ),
+  /** List configured and runtime request appointments (feature `requests.appointed`, owner/host only). Value: `AppointmentsListAnswer`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('appointments.list'),
+      id: Type.String(),
+      includeAll: Type.Optional(Type.Boolean()),
+    },
+    { additionalProperties: false },
+  ),
+  /** Create a runtime appointment delegating bounded requests to an agent session (feature `requests.appointed`, owner/host only). Value: `Appointment`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('appointments.add'),
+      id: Type.String(),
+      appointment: AppointmentDraft,
+    },
+    { additionalProperties: false },
+  ),
+  /** Revoke/remove a runtime appointment (feature `requests.appointed`, owner/host only). Value: `{ removed: boolean; appointment?: Appointment }`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('appointments.remove'),
+      id: Type.String(),
+      appointmentId: Type.String({ minLength: 1, maxLength: 64 }),
+    },
+    { additionalProperties: false },
+  ),
+  /** List requests answered by appointed agents (feature `requests.appointed`, owner/host only). Value: `AppointedDecisionsListAnswer`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('requests.appointed.list'),
+      id: Type.String(),
+      ...AppointedDecisionsListQueryFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Overturn or record a post-hoc correction for an appointed-agent decision (feature `requests.appointed`, owner/host only). Value: `RequestOverturnResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('requests.overturn'),
+      id: Type.String(),
+      ...RequestOverturnArgsFields,
+    },
+    { additionalProperties: false },
+  ),
+  /** Session-scoped RPC for an appointed delegate session to answer or pass up a delegated request (`RQ-8`). Value: `AppointedReplyResult`. */
+  Type.Object(
+    {
+      v: V,
+      type: Type.Literal('request.appointed.reply'),
+      id: Type.String(),
+      ...AppointedReplyArgsFields,
     },
     { additionalProperties: false },
   ),
@@ -1667,5 +1733,5 @@ export const SessionHelloAnswer = Type.Object({
 export type SessionHelloAnswer = Static<typeof SessionHelloAnswer>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'appointments.list', 'appointments.add', 'appointments.remove', 'requests.appointed.list', 'requests.overturn', 'request.appointed.reply', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'listen.timer.pause', 'listen.timer.resume', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'session.hello', 'caller.whoami', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;
