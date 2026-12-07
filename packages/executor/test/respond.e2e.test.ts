@@ -254,8 +254,10 @@ describe('headless remote respond (host-executor §5.3, §6.7, §9.3; HX-11)', (
       await resolveReq(key, 'req_drop', { kind: 'allow_once' });
       // Durable in log and outbox immediately while away.
       expect(bodiesOf(key, 'request.resolved').find((b) => b.requestId === 'req_drop')).toMatchObject({ decision: { kind: 'allow_once' } });
-      const outboxRow = db.prepare("SELECT cid, state FROM module_executors_outbox WHERE cid = 'r:req_drop'").get() as { cid: string; state: string } | undefined;
-      expect(outboxRow).toEqual({ cid: 'r:req_drop', state: 'queued' });
+      const turnId = bodiesOf(key, 'turn.started')[0]!.turnId;
+      const expectedCid = `r:${turnId}:req_drop`;
+      const outboxRow = db.prepare('SELECT cid, state FROM module_executors_outbox WHERE cid = ?').get(expectedCid) as { cid: string; state: string } | undefined;
+      expect(outboxRow).toEqual({ cid: expectedCid, state: 'queued' });
 
       // Reconnect with every data frame duplicated both ways: the decision reaches the harness once and finishes the turn.
       proxy.duplicate = true;
@@ -264,7 +266,7 @@ describe('headless remote respond (host-executor §5.3, §6.7, §9.3; HX-11)', (
       expect(bodiesOf(key, 'text.snapshot').some((b) => b.text === 'approved:req_drop:allow_once')).toBe(true);
       expect(respondCalls('req_drop')).toHaveLength(1);
       // Settled `respond` outbox row has its `decision` scrubbed from `body_json`.
-      const settledRow = db.prepare("SELECT state, body_json FROM module_executors_outbox WHERE cid = 'r:req_drop'").get() as { state: string; body_json: string } | undefined;
+      const settledRow = db.prepare('SELECT state, body_json FROM module_executors_outbox WHERE cid = ?').get(expectedCid) as { state: string; body_json: string } | undefined;
       expect(settledRow?.state).toBe('done');
       expect(JSON.parse(settledRow!.body_json)).not.toHaveProperty('decision');
       checkLog(key);

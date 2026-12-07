@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { EXEC_CLOSE, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
+import { EXEC_CLOSE, EXEC_FEATURES, execCid, execSrc, type ExecEv } from '@agents-io/protocol';
 import { ExecutorHost } from '../src/host.js';
 import { RemoteHarness } from '../src/session.js';
 import { enrolled, FakeLink, FakeLog, hello, JID, JID2, newHost, tmp } from './helpers.js';
@@ -472,5 +472,56 @@ describe('executor host (host-executor §4.4, §5.1, §6.3, §7.1)', () => {
 
     await harness.detach();
     await waiting;
+  });
+
+  it('sends a distinct respond command when turn 2 reuses the same requestId as turn 1 #HX-11 #RQ-1 #RS-7', async () => {
+    const a = await machine();
+    a.host.publicUrl = 'http://127.0.0.1:1';
+    a.link.connect(hello({ exec: { impl: 'aio-exec', version: '0.1', features: [EXEC_FEATURES.respond, EXEC_FEATURES.respondDriven] } }));
+
+    const harness = new RemoteHarness({
+      name: 'claude-a',
+      launch: { machine: 'box-a', target: 'claude' },
+      kernel: { db: a.db, events: (k: string, from: number) => a.log.events(k, from), moduleOn: () => true } as never,
+      log: () => {},
+    });
+    const openP = harness.open({ sessionKey: KEY, generation: 1, run: { harness: 'claude-a', model: 'm', profile: 'default' } });
+    await Promise.resolve();
+    const openCmd = a.link.frames('cmd').find((c) => c.op === 'open')!;
+    a.host.answer(a.link, { t: 'res', cid: openCmd.cid, ok: true, value: { mode: 'opened', esid: `e_${'e'.repeat(26)}` } });
+    const session = await openP;
+    const iter = session.events[Symbol.asyncIterator]();
+
+    // Turn 1 opens requestId "1", host responds allow_once, turn 1 completes.
+    a.log.append(KEY, { ts: 1, turnId: 't1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 't1', inputIds: ['i1'], replyRoute: null } });
+    a.host.event(a.link, ev(a.bid, 1, { t: 'request.opened', requestId: '1', kind: 'tool_approval', title: 'Run ls', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true }, 't1'));
+    const ev1 = await iter.next();
+    expect(ev1.value?.body).toMatchObject({ t: 'request.opened', requestId: '1', title: 'Run ls' });
+    a.log.append(KEY, { ts: 2, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.opened', requestId: '1', kind: 'tool_approval', title: 'Run ls', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } });
+    session.prepareRespond!('1', { kind: 'allow_once' });
+    a.log.append(KEY, { ts: 3, turnId: 't1', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: '1', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'alice' } } });
+    await session.respond('1', { kind: 'allow_once' });
+    a.log.append(KEY, { ts: 4, turnId: 't1', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: 't1', status: 'completed' } });
+
+    const r1Cmds = a.link.frames('cmd').filter((c) => c.op === 'respond');
+    expect(r1Cmds).toHaveLength(1);
+    expect(r1Cmds[0]).toMatchObject({ requestId: '1', decision: { kind: 'allow_once' } });
+
+    // Turn 2 opens a different request with requestId "1", host responds deny -> MUST enqueue and send a second respond command with a distinct cid.
+    a.log.append(KEY, { ts: 5, turnId: 't2', level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.started', turnId: 't2', inputIds: ['i2'], replyRoute: null } });
+    a.host.event(a.link, ev(a.bid, 2, { t: 'request.opened', requestId: '1', kind: 'tool_approval', title: 'Run rm', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true }, 't2'));
+    const ev2 = await iter.next();
+    expect(ev2.value?.body).toMatchObject({ t: 'request.opened', requestId: '1', title: 'Run rm' });
+    a.log.append(KEY, { ts: 6, turnId: 't2', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.opened', requestId: '1', kind: 'tool_approval', title: 'Run rm', risk: {}, allowedDecisions: ['allow_once', 'deny'], allowAlways: false, defaultDeny: true } });
+    session.prepareRespond!('1', { kind: 'deny', message: 'nope' });
+    a.log.append(KEY, { ts: 7, turnId: 't2', level: 'primary', audience: 'approval', durability: 'durable', body: { t: 'request.resolved', requestId: '1', decision: { kind: 'deny', message: 'nope' }, by: { kind: 'human', id: 'alice' } } });
+    await session.respond('1', { kind: 'deny', message: 'nope' });
+
+    const allRespondCmds = a.link.frames('cmd').filter((c) => c.op === 'respond');
+    expect(allRespondCmds).toHaveLength(2);
+    expect(allRespondCmds[1]).toMatchObject({ requestId: '1', decision: { kind: 'deny', message: 'nope' } });
+    expect(allRespondCmds[1]!.cid).not.toBe(allRespondCmds[0]!.cid);
+
+    await harness.detach();
   });
 });

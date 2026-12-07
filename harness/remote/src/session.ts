@@ -17,7 +17,7 @@ import {
   type SteerResult,
   type Decision,
 } from '@agents-io/protocol';
-import { filterExecutorEvent, LogTurns } from './filter.js';
+import { filterExecutorEvent, LogTurns, turnReqKey } from './filter.js';
 import { EXECUTORS_MODULE_ID, ExecutorHost, RemoteError, type BindingSession, type HostLog, type Route } from './host.js';
 import type { MachineRow } from './tables.js';
 
@@ -335,6 +335,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
   readonly events: AsyncIterable<HarnessEvent>;
   started: HarnessSession['started'];
   private readonly route: Route;
+  private readonly initialEsid: string | undefined;
   private readonly turns: LogTurns;
   private readonly fenced = new Set<string>();
   private waiter: (() => void) | undefined;
@@ -360,6 +361,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
     private readonly pane = false,
   ) {
     this.route = host.attach(bid, this);
+    this.initialEsid = this.route.esid;
     this.turns = new LogTurns((k, from) => kernel.events(k, from), sessionKey);
     this.events = { [Symbol.asyncIterator]: () => this.stream() };
   }
@@ -395,15 +397,31 @@ export class RemoteSession implements HarnessSession, BindingSession {
     this.host.pump();
   }
 
-  private readonly requestEsids = new Map<string, string>();
+  private readonly requestMeta = new Map<string, { esid: string; turnId?: string; evX: number }>();
+  private readonly resolvedEsids = new Map<string, string>();
 
   private supportsRespond(): boolean {
     const needed = this.observe || this.pane ? EXEC_FEATURES.respond : EXEC_FEATURES.respondDriven;
     return (this.host.execInfo(this.machine.machine_id)?.features ?? []).includes(needed);
   }
 
+  private respondCid(requestId: string, turnId?: string, esid?: string): string {
+    if (this.observe || this.pane) return execCid.respond(requestId);
+    const meta = this.requestMeta.get(requestId);
+    const openReq = this.turns.refresh().openRequests().find((r) => r.requestId === requestId);
+    const openTurnId = turnId ?? meta?.turnId ?? openReq?.turnId;
+    const scope =
+      openTurnId ??
+      (openReq?.seq !== undefined ? `s${openReq.seq}` : undefined) ??
+      (meta?.evX !== undefined ? `x${meta.evX}` : undefined) ??
+      esid ??
+      meta?.esid ??
+      this.route.esid;
+    return execCid.respond(requestId, scope);
+  }
+
   private respondBody(requestId: string, decision: Decision, esid?: string): Record<string, unknown> {
-    const targetEsid = esid ?? this.requestEsids.get(requestId) ?? this.route.esid;
+    const targetEsid = esid ?? this.requestMeta.get(requestId)?.esid ?? this.route.esid;
     return {
       gen: this.gen,
       ...(!this.observe && !this.pane && targetEsid ? { esid: targetEsid } : {}),
@@ -418,20 +436,23 @@ export class RemoteSession implements HarnessSession, BindingSession {
    */
   prepareRespond(requestId: string, decision: Decision): void {
     if (this.ended || this.ending || !this.supportsRespond()) return;
-    this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), this.respondBody(requestId, decision));
+    const cid = this.respondCid(requestId);
+    this.host.enqueue(this.bid, 'respond', cid, this.respondBody(requestId, decision));
   }
 
   /**
    * Feature `respond` (observe-only §6, pane cards) and `respond.driven` (host-executor §5.3, §9.3,
-   * driven headless bindings): sends the durable `respond` command (`r:<requestId>`), never waiting
+   * driven headless bindings): sends the durable `respond` command (turn/esid-scoped for driven
+   * bindings so a reused `requestId` in a later turn never collides in the outbox), never waiting
    * on the network. An executor without the required feature is refused as before.
    */
   async respond(requestId: string, decision: Decision): Promise<void> {
     this.alive();
     if (!this.supportsRespond())
       throw new RemoteError('unsupported', `answering requests of a harness on ${this.machine.name} is not carried yet (its executor is too old: update it)`);
-    if (!this.host.hasCommand(this.bid, execCid.respond(requestId))) {
-      this.host.enqueue(this.bid, 'respond', execCid.respond(requestId), this.respondBody(requestId, decision));
+    const cid = this.respondCid(requestId);
+    if (!this.host.hasCommand(this.bid, cid)) {
+      this.host.enqueue(this.bid, 'respond', cid, this.respondBody(requestId, decision));
     }
     this.host.pump();
   }
@@ -492,8 +513,8 @@ export class RemoteSession implements HarnessSession, BindingSession {
         const t = item.own.body.t === 'turn.completed' ? item.own.body.turnId : undefined;
         // The proxy's own ending of a turn the log already settled (the executor's replay got there first).
         if (t !== undefined && this.turns.refresh().settled(t) !== undefined) continue;
-        // The proxy's own withdrawal of a request the log already resolved (RQ-1).
-        if (item.own.body.t === 'request.resolved' && this.turns.refresh().resolvedRequest(item.own.body.requestId) !== undefined) continue;
+        // The proxy's own withdrawal of a request the log already resolved in that turn (RQ-1).
+        if (item.own.body.t === 'request.resolved' && this.turns.refresh().resolvedRequest(item.own.body.requestId, item.own.turnId) !== undefined) continue;
         if (t !== undefined) this.host.turnDone(this.bid, t);
         yield item.own;
         continue;
@@ -512,6 +533,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
         turns: this.turns.refresh(),
         dispatched: (turnId) => this.host.hasCommand(this.bid, execCid.startTurn(turnId)),
         fenced: this.fenced,
+        resolvedEsid: (turnId, requestId) => this.resolvedEsids.get(turnReqKey(turnId, requestId)) ?? this.initialEsid,
         ...(this.observe ? { observe: true } : {}),
         ...(this.pane ? { pane: true } : {}),
       });
@@ -519,16 +541,23 @@ export class RemoteSession implements HarnessSession, BindingSession {
       if (fx.esid !== undefined || fx.nativeId !== undefined) this.host.setBinding(this.bid, { ...(fx.esid !== undefined ? { esid: fx.esid } : {}), ...(fx.nativeId !== undefined ? { nativeId: fx.nativeId } : {}) });
       if (fx.turnDone !== undefined) this.host.turnDone(this.bid, fx.turnDone);
       if (!this.observe && !this.pane && out.event?.body.t === 'request.opened') {
-        this.requestEsids.set(out.event.body.requestId, ev.esid);
-        if (this.requestEsids.size > 1024) {
-          const oldest = this.requestEsids.keys().next().value;
-          if (oldest !== undefined) this.requestEsids.delete(oldest);
+        const reqTurnId = out.event.turnId ?? this.turns.activeTurn();
+        this.requestMeta.set(out.event.body.requestId, { esid: ev.esid, ...(reqTurnId !== undefined ? { turnId: reqTurnId } : {}), evX: ev.x });
+        this.resolvedEsids.set(turnReqKey(reqTurnId, out.event.body.requestId), ev.esid);
+        if (this.requestMeta.size > 1024) {
+          const oldest = this.requestMeta.keys().next().value;
+          if (oldest !== undefined) this.requestMeta.delete(oldest);
+        }
+        if (this.resolvedEsids.size > 1024) {
+          const oldest = this.resolvedEsids.keys().next().value;
+          if (oldest !== undefined) this.resolvedEsids.delete(oldest);
         }
       } else if (out.event?.body.t === 'request.resolved') {
-        this.requestEsids.delete(out.event.body.requestId);
+        this.requestMeta.delete(out.event.body.requestId);
       }
+      const evTurnId = ev.e.turnId ?? this.turns.activeTurn();
       if (fx.resendRespond !== undefined && !this.observe && !this.pane && this.supportsRespond()) {
-        const cid = execCid.respond(fx.resendRespond.requestId);
+        const cid = this.respondCid(fx.resendRespond.requestId, evTurnId, ev.esid);
         if (!this.host.hasCommand(this.bid, cid)) {
           this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.resendRespond.requestId, fx.resendRespond.decision ?? { kind: 'deny', message: 'already resolved on host' }, ev.esid));
         }
@@ -536,7 +565,7 @@ export class RemoteSession implements HarnessSession, BindingSession {
       }
       if (fx.deny !== undefined) {
         if (!this.observe && !this.pane && this.supportsRespond()) {
-          const cid = execCid.respond(fx.deny);
+          const cid = this.respondCid(fx.deny, evTurnId, ev.esid);
           if (!this.host.hasCommand(this.bid, cid)) {
             this.host.enqueue(this.bid, 'respond', cid, this.respondBody(fx.deny, { kind: 'deny', message: 'the turn is already settled on the host' }, ev.esid));
           }
@@ -557,9 +586,13 @@ export class RemoteSession implements HarnessSession, BindingSession {
         // Re-offered `request.opened` for a request already open in the log: Lane confirms
         // the hydrated entry without appending a duplicate log row carrying `ev.x`, so mark
         // `ev.x` via `droppedX` after yield to advance `appliedX` and `ack` cleanly.
+        const refreshedTurns = out.event.body.t === 'request.opened' ? this.turns.refresh() : undefined;
+        const openedTurnId = out.event.turnId ?? refreshedTurns?.activeTurn();
         const reofferedOpen =
-          out.event.body.t === 'request.opened' &&
-          this.turns.refresh().openRequests().some((req) => req.requestId === (out.event!.body as { requestId: string }).requestId);
+          refreshedTurns !== undefined &&
+          refreshedTurns
+            .openRequests()
+            .some((req) => req.requestId === (out.event!.body as { requestId: string }).requestId && req.turnId === openedTurnId);
         yield out.event;
         if (reofferedOpen) this.host.droppedX(this.bid, ev.x);
         else this.host.handled(this.bid);

@@ -368,4 +368,37 @@ describe('Hub', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('locate({ requestId }) refuses ambiguous bare requestId open in two sessions and resolves once unambiguous #RS-7 #RQ-1', () => {
+    const log = new MemorySessionLog();
+    const hub = new Hub(log);
+    const openReq = (requestId: string, turnId: string) =>
+      draft(
+        {
+          t: 'request.opened',
+          requestId,
+          kind: 'tool_approval',
+          title: 'Run',
+          risk: {},
+          allowedDecisions: ['allow_once', 'deny'],
+          allowAlways: false,
+          defaultDeny: true,
+          resolver: { kind: 'human', principals: ['p'], routes: [] },
+        },
+        { turnId, audience: 'approval' },
+      );
+
+    hub.append('s:a', draft({ t: 'turn.started', turnId: 'ta', inputIds: ['i1'], replyRoute: null, initiator: 'host' }));
+    hub.append('s:a', openReq('1', 'ta'));
+    expect(hub.locate({ requestId: '1' })).toBe('s:a');
+
+    // Second session simultaneously opens the same bare requestId "1": locate must return undefined rather than guess s:b for s:a's button.
+    hub.append('s:b', draft({ t: 'turn.started', turnId: 'tb', inputIds: ['i2'], replyRoute: null, initiator: 'host' }));
+    hub.append('s:b', openReq('1', 'tb'));
+    expect(hub.locate({ requestId: '1' })).toBeUndefined();
+
+    // Once s:b resolves its "1", only s:a still holds "1" open -> locate unambiguously returns s:a.
+    hub.append('s:b', draft({ t: 'request.resolved', requestId: '1', decision: { kind: 'allow_once' }, by: { kind: 'human', id: 'p' } }, { turnId: 'tb' }));
+    expect(hub.locate({ requestId: '1' })).toBe('s:a');
+  });
 });

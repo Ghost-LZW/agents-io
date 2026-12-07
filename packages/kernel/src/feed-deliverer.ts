@@ -64,6 +64,7 @@ interface ChoiceEntry {
 
 interface ReceiptMeta {
   title?: string;
+  turnId?: string;
   choices?: ChoiceEntry[];
   singleChoiceQuestionId?: string;
   secret?: boolean;
@@ -76,7 +77,7 @@ interface ReceiptMeta {
 
 type BufferedEvent =
   | { kind: 'opened'; sessionKey: string; req: BodyOf<'request.opened'>; meta?: { openedAt?: number; turnId?: string } }
-  | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string }
+  | { kind: 'resolved'; sessionKey: string; requestId: string; decision: Decision | null; by: ResolvedBy; reason?: string; turnId?: string }
   | { kind: 'notice'; notice: WaitNotice };
 
 interface StoredRow {
@@ -485,7 +486,7 @@ export class FeedDeliverer {
     for (const ev of queued) {
       if (this.stopped) return;
       if (ev.kind === 'opened') this.onRequestOpened(ev.sessionKey, ev.req, ev.meta);
-      else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by, ev.reason);
+      else if (ev.kind === 'resolved') this.onRequestResolved(ev.sessionKey, ev.requestId, ev.decision, ev.by, ev.reason, ev.turnId);
       else this.onOwnerNotice(ev.notice);
     }
   }
@@ -505,7 +506,12 @@ export class FeedDeliverer {
     if (!hasOwnerPrincipal && !observedOwner) return;
 
     const category = requestCategory(req);
-    const itemKey = `req:${sessionKey}/${req.requestId}`;
+    const turnId = meta?.turnId;
+    const ts = meta?.openedAt ?? this.now();
+    // Scope itemKey by turnId (or openedAt for idle requests) so a reused requestId in a later
+    // turn or idle request is never deduped against an earlier closed delivery receipt (RQ-1, FD-5).
+    const itemKey = turnId !== undefined ? `req:${sessionKey}/${turnId}/${req.requestId}` : `req:${sessionKey}/idle:${ts}/${req.requestId}`;
+    this.resolvedOutcomes.delete(this.outcomeKey(sessionKey, req.requestId, turnId));
     const snap = this.d.hub.snapshot(sessionKey);
     const turnRoutes: ReplyRoute[] = snap.turn ? [snap.turn.replyRoute, ...snap.turn.deliveries].filter((x): x is ReplyRoute => !!x) : [];
     const resolverRoutes = req.resolver.routes;
@@ -515,7 +521,6 @@ export class FeedDeliverer {
     const preview = sanitizePreview(req.inputPreview);
     const questions = req.questions?.length ? req.questions : [{ id: '0', text: req.title }];
     const hasSecret = questions.some((q) => q.secret === true);
-    const ts = meta?.openedAt ?? this.now();
 
     for (const rule of this.d.rules) {
       if (!this.ruleMatches(rule, sessionKey, category)) continue;
@@ -540,6 +545,7 @@ export class FeedDeliverer {
         const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
         const receiptMeta: ReceiptMeta = {
           title: req.title,
+          ...(turnId !== undefined ? { turnId } : {}),
           mirrored: true,
           ...(hasSecret ? { secret: true } : {}),
           ...(isReadOnly ? { readOnly: true } : {}),
@@ -577,6 +583,7 @@ export class FeedDeliverer {
 
       const id = `fd_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const rendered = this.renderRequest(req, sessionKey, agentLabel, caps.buttons, dest, canonical, hasSecret, isReadOnly, preview, questions);
+      const storedMeta: ReceiptMeta = turnId !== undefined ? { ...rendered.meta, turnId } : rendered.meta;
       const operationId = `feed:${id}`;
       const insertInfo = this.q.insert.run(
         id,
@@ -600,25 +607,35 @@ export class FeedDeliverer {
         null,
         null,
         null,
-        JSON.stringify(rendered.meta),
+        JSON.stringify(storedMeta),
       ) as { changes: number };
       if (insertInfo.changes === 0) continue;
 
       const sendingRec = this.getById(id);
       if (sendingRec) this.emitChange(sendingRec);
 
-      this.trackOp(this.sendRequestReceipt(id, operationId, sessionKey, req.requestId, adapter, dest, rendered.msg));
+      this.trackOp(this.sendRequestReceipt(id, operationId, sessionKey, req.requestId, turnId, adapter, dest, rendered.msg));
     }
   }
 
   /** Handle `request.resolved` from any surface, closing all open receipts (and marking in-flight ones). */
-  onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy, reason?: string): void {
+  onRequestResolved(sessionKey: string, requestId: string, decision: Decision | null, by: ResolvedBy, reason?: string, turnId?: string): void {
     if (this.stopped) return;
     if (!this.started) {
-      this.startupBuffer.push({ kind: 'resolved', sessionKey, requestId, decision, by, ...(reason !== undefined ? { reason } : {}) });
+      this.startupBuffer.push({ kind: 'resolved', sessionKey, requestId, decision, by, ...(reason !== undefined ? { reason } : {}), ...(turnId !== undefined ? { turnId } : {}) });
       return;
     }
-    const rows = this.q.byRequest.all(sessionKey, requestId) as unknown as StoredRow[];
+    const allRows = this.q.byRequest.all(sessionKey, requestId) as unknown as StoredRow[];
+    const rows = allRows.filter((r) => {
+      if (r.status === 'closed') return false;
+      const rTurnId = parseMeta(r.meta_json).turnId;
+      // Match turnId symmetrically (`undefined` matches only `undefined`, except legacy pre-upgrade rows without `turnId` in item_key).
+      if (rTurnId !== turnId) {
+        const legacyUnscoped = rTurnId === undefined && !r.item_key.includes('/idle:');
+        if (!legacyUnscoped) return false;
+      }
+      return true;
+    });
     const anySecret = rows.some((r) => parseMeta(r.meta_json).secret === true);
     const isSecret = anySecret || decision === null;
     const { summary, closedWhere, withdrawn } = outcomeSummary(decision, by, isSecret, reason);
@@ -629,7 +646,7 @@ export class FeedDeliverer {
       isSecret,
       ...(withdrawn ? { withdrawn: true } : {}),
     };
-    this.rememberOutcome(sessionKey, requestId, outcome);
+    this.rememberOutcome(sessionKey, requestId, outcome, turnId);
 
     for (const row of rows) {
       if (row.status === 'sent') {
@@ -815,7 +832,8 @@ export class FeedDeliverer {
       if (choiceNum === undefined) return undefined;
 
       const meta = parseMeta(row.meta_json);
-      if (row.status === 'closed' || !this.d.hasPendingRequest(row.session_key, row.request_id)) {
+      const legacyUnscoped = meta.turnId === undefined && !row.item_key.includes('/idle:');
+      if (row.status === 'closed' || !this.isRequestStillOpen(row.session_key, row.request_id, meta.turnId, legacyUnscoped)) {
         const closedMsg = row.closed_where === 'runtime_cancelled' ? 'Request was withdrawn.' : `Already resolved${row.closed_where ? ` (via ${row.closed_where})` : ''}.`;
         await this.replyText(env, row.session_key, closedMsg, `feed-reply:${env.channel}:${env.account}:${env.id}`);
         return { accepted: true, action: 'resolve', sessionKey: row.session_key, origin, result: { ok: false, reason: 'already_resolved' } };
@@ -852,7 +870,7 @@ export class FeedDeliverer {
       ) as unknown as StoredRow[]
     )
       .map((row) => ({ row, meta: parseMeta(row.meta_json) }))
-      .filter(({ row, meta }) => !!row.request_id && !meta.readOnly && (meta.choices?.length ?? 0) > 0 && this.d.hasPendingRequest(row.session_key, row.request_id!));
+      .filter(({ row, meta }) => !!row.request_id && !meta.readOnly && (meta.choices?.length ?? 0) > 0 && this.isRequestStillOpen(row.session_key, row.request_id!, meta.turnId, meta.turnId === undefined && !row.item_key.includes('/idle:')));
 
     if (candidates.length === 0) return undefined;
 
@@ -1013,11 +1031,21 @@ export class FeedDeliverer {
     }
   }
 
+  private isRequestStillOpen(sessionKey: string, requestId: string, turnId?: string, legacyUnscoped = false): boolean {
+    if (!this.d.hasPendingRequest(sessionKey, requestId)) return false;
+    const pendingMeta = this.d.hub.snapshot(sessionKey).pendingMeta?.[requestId];
+    if (pendingMeta !== undefined) {
+      if (pendingMeta.turnId !== turnId && !(legacyUnscoped && turnId === undefined)) return false;
+    }
+    return true;
+  }
+
   private async sendRequestReceipt(
     id: string,
     operationId: string,
     sessionKey: string,
     requestId: string,
+    turnId: string | undefined,
     adapter: ChannelAdapter,
     dest: ReplyRoute,
     msg: RenderedMessage,
@@ -1039,11 +1067,11 @@ export class FeedDeliverer {
         if (updated) this.emitChange(updated);
 
         // Race guard: if settled while outbox.send was in flight, close immediately.
-        const outcome = this.resolvedOutcomes.get(`${sessionKey}\0${requestId}`);
-        if (outcome || !this.d.hasPendingRequest(sessionKey, requestId)) {
+        const outcome = this.resolvedOutcomes.get(this.outcomeKey(sessionKey, requestId, turnId));
+        if (outcome || !this.isRequestStillOpen(sessionKey, requestId, turnId)) {
           const row = this.getRowById(id);
           if (row && row.status === 'sent') {
-            await this.closeReceipt(row, outcome ?? this.lookupResolvedOutcome(sessionKey, requestId, parseMeta(row.meta_json).secret === true));
+            await this.closeReceipt(row, outcome ?? this.lookupResolvedOutcome(sessionKey, requestId, parseMeta(row.meta_json).secret === true, turnId));
           }
         }
       } else {
@@ -1245,21 +1273,23 @@ export class FeedDeliverer {
     for (const cur of open) {
       if (this.stopped) return;
       if (!cur.request_id || this.closingIds.has(cur.id)) continue;
-      if (!this.d.hasPendingRequest(cur.session_key, cur.request_id)) {
-        const outcome = this.lookupResolvedOutcome(cur.session_key, cur.request_id, parseMeta(cur.meta_json).secret === true);
+      const meta = parseMeta(cur.meta_json);
+      const legacyUnscoped = meta.turnId === undefined && !cur.item_key.includes('/idle:');
+      if (!this.isRequestStillOpen(cur.session_key, cur.request_id, meta.turnId, legacyUnscoped)) {
+        const outcome = this.lookupResolvedOutcome(cur.session_key, cur.request_id, meta.secret === true, meta.turnId, legacyUnscoped);
         await this.closeReceipt(cur, outcome);
       }
     }
   }
 
-  private lookupResolvedOutcome(sessionKey: string, requestId: string, isSecret: boolean): ResolvedOutcome {
-    const cached = this.resolvedOutcomes.get(`${sessionKey}\0${requestId}`);
+  private lookupResolvedOutcome(sessionKey: string, requestId: string, isSecret: boolean, turnId?: string, legacyUnscoped = false): ResolvedOutcome {
+    const cached = this.resolvedOutcomes.get(this.outcomeKey(sessionKey, requestId, turnId));
     if (cached) return cached;
     try {
       const events = this.d.hub.log.read(sessionKey, 0);
       for (let i = events.length - 1; i >= 0; i--) {
         const e = events[i]!;
-        if (e.body.t === 'request.resolved' && e.body.requestId === requestId) {
+        if (e.body.t === 'request.resolved' && e.body.requestId === requestId && (e.turnId === turnId || (legacyUnscoped && turnId === undefined))) {
           const { summary, closedWhere, withdrawn } = outcomeSummary(e.body.decision, e.body.by, isSecret || e.body.decision === null, e.body.reason);
           return {
             summary,
@@ -1577,8 +1607,12 @@ export class FeedDeliverer {
     return row ? rowToDelivery(row) : undefined;
   }
 
-  private rememberOutcome(sessionKey: string, requestId: string, outcome: ResolvedOutcome): void {
-    const k = `${sessionKey}\0${requestId}`;
+  private outcomeKey(sessionKey: string, requestId: string, turnId?: string): string {
+    return `${sessionKey}\0${turnId ?? ''}\0${requestId}`;
+  }
+
+  private rememberOutcome(sessionKey: string, requestId: string, outcome: ResolvedOutcome, turnId?: string): void {
+    const k = this.outcomeKey(sessionKey, requestId, turnId);
     this.resolvedOutcomes.delete(k);
     this.resolvedOutcomes.set(k, outcome);
     if (this.resolvedOutcomes.size > MAX_RESOLVED_OUTCOMES) {
