@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { displayPath, fileChangeCounts, inputSummary, itemDetail, itemTitle, itemType, mcpTool, oneLine, planSteps, preview, resultPreviewText } from '@agents-io/harness-claude-code';
-import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary } from '@agents-io/protocol';
+import { clipCompactionSummary, parseModelContextWindow, type Body, type ContextUsage, type HarnessEvent, type ItemMedia, type ItemSummary, type RequestQuestion } from '@agents-io/protocol';
 
 /*
  * Claude Code transcript lines → session events, passively (docs/design/observe-only §4.3, §4.5,
@@ -177,6 +177,7 @@ function levelOf(b: Body): HarnessEvent['level'] {
     case 'item.completed':
     case 'plan.updated':
     case 'diff.updated':
+    case 'request.resolved':
     case 'usage':
       return 'detail';
     default:
@@ -598,6 +599,9 @@ export class ClaudeTranscriptParser {
       ...(detail ? { detail } : {}),
     };
     this.emit({ t: 'item.completed', item }, id);
+    if (!isError && known?.name === 'AskUserQuestion') {
+      this.emitClaudeQuestionAnswer(id, known.input, b.content, v.toolUseResult);
+    }
     if (!isError && known && item.type === 'file_change') {
       const change = fileChangeCounts(known.name, known.input, v.toolUseResult);
       if (change && (change.added !== undefined || change.removed !== undefined)) {
@@ -612,6 +616,91 @@ export class ClaudeTranscriptParser {
         }
       }
     }
+  }
+
+  private emitClaudeQuestionAnswer(toolId: string, input: unknown, rawContent: unknown, toolUseResult: unknown): void {
+    const resObj = toolUseResult && typeof toolUseResult === 'object' && !Array.isArray(toolUseResult) ? (toolUseResult as Record<string, unknown>) : undefined;
+    const inObj = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
+    const rawQs =
+      Array.isArray(resObj?.questions) && (resObj!.questions as Line[]).length > 0
+        ? (resObj!.questions as Line[])
+        : Array.isArray(inObj?.questions)
+          ? (inObj!.questions as Line[])
+          : [];
+    const ansMap = new Map<string, string | string[]>();
+    if (resObj?.answers && typeof resObj.answers === 'object' && !Array.isArray(resObj.answers)) {
+      for (const [k, val] of Object.entries(resObj.answers as Record<string, unknown>)) {
+        if (typeof val === 'string' && val.trim()) ansMap.set(k.trim(), val.trim());
+        else if (Array.isArray(val)) {
+          const arr = val.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
+          if (arr.length) ansMap.set(k.trim(), arr);
+        }
+      }
+    }
+    if (ansMap.size === 0) {
+      const contentText = textOf(rawContent, 'tool').text ?? '';
+      const pairRe = /"((?:[^"\\]|\\.)+)"\s*=\s*"((?:[^"\\]|\\.)+)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = pairRe.exec(contentText)) !== null) {
+        const unesc = (s: string) => s.replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+        const q = unesc(m[1]!);
+        const a = unesc(m[2]!);
+        if (q && a) ansMap.set(q, a);
+      }
+    }
+    if (ansMap.size === 0) return;
+    const questions: RequestQuestion[] = [];
+    const answers: Record<string, string | string[]> = {};
+    if (rawQs.length > 0) {
+      rawQs.forEach((q, i) => {
+        const qText = typeof q?.question === 'string' ? q.question.trim() : '';
+        if (!qText) return;
+        const ans = ansMap.get(qText) ?? ansMap.get(String(i));
+        if (ans === undefined) return;
+        const qid = `q${i}`;
+        const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim().slice(0, 200) : undefined;
+        const options = Array.isArray(q.options)
+          ? (q.options as Line[])
+              .filter((o) => o && typeof o.label === 'string' && o.label.trim())
+              .map((o) => ({ label: String(o.label).trim(), ...(typeof o.description === 'string' && o.description.trim() ? { description: o.description.trim() } : {}) }))
+          : undefined;
+        questions.push({
+          id: qid,
+          text: qText,
+          ...(header ? { header } : {}),
+          ...(options?.length ? { options } : {}),
+          ...(q.multiSelect === true ? { multiSelect: true } : {}),
+        });
+        answers[qid] = ans;
+      });
+    }
+    if (questions.length === 0) {
+      let i = 0;
+      for (const [qText, ans] of ansMap) {
+        const qid = `q${i++}`;
+        questions.push({ id: qid, text: qText });
+        answers[qid] = ans;
+      }
+    }
+    if (!questions.length) return;
+    const requestId = `q:${this.o.fileKey}:${toolId}`;
+    this.emit({
+      t: 'request.opened',
+      requestId,
+      kind: 'question',
+      title: oneLine(questions[0]!.text, TITLE_MAX) || 'Question',
+      risk: {},
+      questions,
+      allowedDecisions: [],
+      allowAlways: false,
+      defaultDeny: false,
+    });
+    this.emit({
+      t: 'request.resolved',
+      requestId,
+      decision: { kind: 'answer', answers },
+      by: { kind: 'human', where: 'terminal' },
+    });
   }
 
   private emitDetailNotice(message: string, itemId?: string): void {
@@ -795,6 +884,9 @@ export function onceKey(e: HarnessEvent): string | undefined {
     }
     case 'diff.updated':
       return `${b.t}:${turn}:${JSON.stringify(b.files)}`;
+    case 'request.opened':
+    case 'request.resolved':
+      return `${b.t}:${b.requestId}`;
     case 'notice':
       return `${b.t}:${turn}:${b.code}:${e.itemId ?? e.ts}:${b.message}`;
     default:

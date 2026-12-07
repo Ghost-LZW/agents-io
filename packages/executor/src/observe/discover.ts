@@ -573,6 +573,13 @@ export class Discovery {
   }
 
   private scanning: Promise<ObservedLocal[]> | undefined;
+  /** Exact `pid:<pid>:<startSec>` owners seen in the last successful `ps` snapshot (immune to PID reuse). */
+  private liveOwners = new Set<string>();
+
+  /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
+  hasLiveOwner(owner: string): boolean {
+    return this.liveOwners.has(owner);
+  }
 
   /**
    * List the terminal agents now. Asynchronous only for herdr (its calls never hold the event loop);
@@ -592,6 +599,7 @@ export class Discovery {
     const uid = this.o.uid ?? process.getuid?.();
     if (uid === undefined) throw new Error('this platform has no user id to list processes by');
     const rows = parsePs(this.o.ps ? this.o.ps() : runPs(uid));
+    this.liveOwners = new Set(rows.map((r) => `pid:${r.pid}:${r.startSec}`));
     let outside = 0;
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const procs: BindProc[] = [];
@@ -624,10 +632,21 @@ export class Discovery {
       const pane = anc.where.mux === 'herdr' ? herdr?.byPid.get(row.pid) : undefined;
       // herdr's integration saw the session in that pane: explicit, below a live registry file (§3.3 rules 1, 5).
       const herdrId = pane?.session ? this.herdrSessionId(pane.session, kind) : undefined;
+      const prevBound = this.binder.bound.get(owner);
       let openPath: string | undefined;
       if (kind === 'claude-code') {
-        const subInfo = this.detectClaudeSubagent(reg?.sessionId, pane?.session, hint, found?.dir);
-        if (subInfo) {
+        const regSub = reg?.sessionId ? this.detectClaudeSubagent(reg.sessionId, undefined, undefined, found?.dir) : undefined;
+        const paneSub = !regSub && pane?.session ? this.detectClaudeSubagent(undefined, pane.session, undefined, found?.dir) : undefined;
+        const hintSub = !regSub && !paneSub && hint ? this.detectClaudeSubagent(undefined, undefined, hint, found?.dir) : undefined;
+        const subInfo = regSub ?? paneSub ?? hintSub;
+        // If a live registry file already names a non-subagent session, a transient subagent id from herdr
+        // on the same pane belongs to a child — never hide the parent process.
+        const keepParentClaude =
+          !regSub &&
+          subInfo !== undefined &&
+          ((reg?.sessionId !== undefined && SESSION_ID.test(reg.sessionId)) ||
+            (!reg && paneSub !== undefined && prevBound?.kind === 'claude-code' && existsSync(prevBound.path)));
+        if (subInfo && !keepParentClaude) {
           p.notOurs = 'subagent';
           if (subInfo.parentId) {
             detectedChildren.push({
@@ -642,30 +661,49 @@ export class Discovery {
               },
             });
           }
-        } else if (reg) {
-          if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
-          else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
-          if (reg.cwd) {
-            p.cwd = reg.cwd;
-            try {
-              p.cwdReal = realpathSync(reg.cwd);
-            } catch {}
-          }
-          if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
-            p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
-          }
-        } else if (herdrId) {
-          p.explicitId = herdrId;
         } else {
-          p.note = found
-            ? "its registry file is from another process (stale): can't tell which conversation is its"
-            : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
+          if (subInfo?.parentId) {
+            detectedChildren.push({
+              kind: 'claude-code',
+              child: {
+                id: subInfo.id,
+                kind: 'subagent',
+                parent: subInfo.parentId,
+                state: 'running',
+                ...(subInfo.role ? { role: subInfo.role } : {}),
+                startedAt: subInfo.startedAt ?? row.startSec * 1000,
+              },
+            });
+          }
+          if (reg) {
+            if (reg.sessionId && SESSION_ID.test(reg.sessionId)) p.explicitId = reg.sessionId;
+            else p.blocked = `its registry file names ${reg.sessionId ? 'a session id this observer does not accept' : 'no session id'}: can't tell which conversation is its`;
+            if (reg.cwd) {
+              p.cwd = reg.cwd;
+              try {
+                p.cwdReal = realpathSync(reg.cwd);
+              } catch {}
+            }
+            if ((reg.entrypoint !== undefined && reg.entrypoint !== 'cli') || (reg.kind !== undefined && reg.kind !== 'interactive')) {
+              p.notOurs = `started by ${reg.entrypoint !== 'cli' ? `entrypoint ${reg.entrypoint}` : `kind ${reg.kind}`}`;
+            }
+          } else if (herdrId) {
+            p.explicitId = herdrId;
+          } else if (keepParentClaude && prevBound) {
+            p.explicitId = prevBound.nativeId;
+          } else {
+            p.note = found
+              ? "its registry file is from another process (stale): can't tell which conversation is its"
+              : `no registry file in ${this.dirs.map((d) => this.short(d)).join(', ') || 'any Claude config dir'} (started with another CLAUDE_CONFIG_DIR? give aio exec the same one; or Claude Code before 2.1): can't tell which conversation is its`;
+          }
         }
       } else if (kind === 'agy') {
         // agy: bound strictly by herdr `agent_session` id (never guessed, OV-2); subagents are never listed or bound.
+        // Because agy runs subagents in-process inside the parent CLI's pane, herdr can momentarily report
+        // the subagent's id on the parent's pane while the subagent writes. When this process is already bound
+        // to its parent conversation, keep that binding instead of hiding the live parent as `notOurs`.
         const agySub = pane?.session ? this.detectAgySubagent(pane.session, now) : undefined;
         if (agySub) {
-          p.notOurs = 'subagent';
           if (agySub.parentId) {
             detectedChildren.push({
               kind: 'agy',
@@ -678,6 +716,17 @@ export class Discovery {
                 startedAt: agySub.startedAt ?? row.startSec * 1000,
               },
             });
+          }
+          if (prevBound?.kind === 'agy' && existsSync(prevBound.path)) {
+            if (pane?.cwd) {
+              p.cwd = pane.cwd;
+              try {
+                p.cwdReal = realpathSync(pane.cwd);
+              } catch {}
+            }
+            p.explicitId = prevBound.nativeId;
+          } else {
+            p.notOurs = 'subagent';
           }
         } else {
           if (pane?.cwd) {
@@ -702,8 +751,11 @@ export class Discovery {
         // Codex: explicit id from herdr `agent_session`, argv `resume <id>`, or a sole open rollout held
         // by this process (never reading env or credentials, OV-1); cwd from herdr pane, process cwd, or
         // the open rollout's `session_meta`. Subagent/forked rollouts are never bound as standalone agents.
-        const codexSub = this.detectCodexSubagent(pane?.session, hint, now);
-        if (codexSub) {
+        const codexPaneSub = pane?.session ? this.detectCodexSubagent(pane.session, undefined, now) : undefined;
+        const codexHintSub = !codexPaneSub && hint ? this.detectCodexSubagent(undefined, hint, now) : undefined;
+        const codexSub = codexPaneSub ?? codexHintSub;
+        const keepParentCodex = !codexHintSub && codexPaneSub !== undefined && prevBound?.kind === 'codex' && existsSync(prevBound.path);
+        if (codexSub && !keepParentCodex) {
           p.notOurs = 'subagent';
           if (codexSub.parentId) {
             detectedChildren.push({
@@ -719,7 +771,21 @@ export class Discovery {
             });
           }
         } else {
+          if (codexSub?.parentId) {
+            detectedChildren.push({
+              kind: 'codex',
+              child: {
+                id: codexSub.id,
+                kind: 'subagent',
+                parent: codexSub.parentId,
+                state: codexSub.state ?? 'running',
+                ...(codexSub.role ? { role: codexSub.role } : {}),
+                startedAt: codexSub.startedAt ?? row.startSec * 1000,
+              },
+            });
+          }
           if (herdrId) p.explicitId = herdrId;
+          else if (keepParentCodex && prevBound) p.explicitId = prevBound.nativeId;
           else if (hint) p.explicitId = hint;
           if (pane?.cwd) {
             p.cwd = pane.cwd;

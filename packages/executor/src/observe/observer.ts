@@ -63,6 +63,11 @@ export class Observer {
    */
   failed = false;
 
+  /** True when the exact process (`pid:<pid>:<startSec>`) was present in the last successful `ps` scan. */
+  ownerAlive(owner: string): boolean {
+    return this.discovery.hasLiveOwner(owner);
+  }
+
   /** Scan now (one at a time: the discovery's); a changed list raises `rev` and tells the listeners. A failing scan keeps the last list. */
   async scan(): Promise<ObservedLocal[]> {
     try {

@@ -185,9 +185,17 @@ export function filterExecutorEvent(ev: ExecEv, jid: string, ctx: FilterContext)
     case 'request.opened':
       delete b.resolver;
       break;
-    case 'request.resolved':
-      b.by = { kind: 'harness', id: `executor:${ctx.machineId}` };
+    case 'request.resolved': {
+      const rawBy = b.by as { kind?: unknown; where?: unknown } | null | undefined;
+      if (ctx.observe && rawBy && typeof rawBy === 'object' && rawBy.kind === 'human' && rawBy.where === 'terminal') {
+        // Observed terminal transcript recorded a person answering a question/approval in the terminal:
+        // preserve `{ kind: 'human', where: 'terminal' }`, stripping any `id` or `via` so executors cannot spoof principals.
+        b.by = { kind: 'human', where: 'terminal' };
+      } else {
+        b.by = { kind: 'harness', id: `executor:${ctx.machineId}` };
+      }
       break;
+    }
     case 'notice':
       // Whom a notice is sent to is the host's to say, never the executor's.
       delete b.replyRoute;
