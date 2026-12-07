@@ -45,11 +45,19 @@ import { Decision } from './requests.js';
  * Cards and stop in a pane (observe-only §6, §5.7 increment 5, session-placement §5.6 step 3; herdr
  * and Claude Code), additive: the executor feature `respond` and the command `respond` (a decision for
  * a request the binding's session opened: a menu card in its pane; cid `r:<requestId>`, answered
- * `{state: "applied"}`; only for a pane's cards in this step: a driven harness's requests come later,
- * host-executor §4.9), the error codes `stale_request` (the menu changed or went away: nothing was
+ * `{state: "applied"}`), the error codes `stale_request` (the menu changed or went away: nothing was
  * pressed; a fresh card shows what is there now) and `decision_unavailable` (the menu does not offer
  * that decision). A host sends `respond` only to an executor whose `hello` lists `respond`; an
  * executor declares cards only to a host whose `welcome.features` lists `respond` (`EXEC_HOST_FEATURES`).
+ *
+ * Driven headless `respond` (host-executor §5.3, §6.7, §9.3; INVARIANTS HX-11), additive: the
+ * executor feature `respond.driven` and host feature `respond.driven`, `EXEC_ERRORS.unknown_request`,
+ * `ExecRespondValue.state: "applied" | "already_resolved"`, and `ExecOpenValue.openRequests` on a
+ * `rebound` answer. A host sends `respond` for a driven headless binding only to an executor whose
+ * `hello` lists `respond.driven`, recording the command atomically with `request.resolved`
+ * (`prepareRespond`) and fencing it with the binding's `esid`; the executor journals a
+ * `respond.intent` before dispatching to the harness (at most once across drops and restarts),
+ * re-emits open requests on `open` rebind, and withdraws requests the harness no longer holds.
  *
  * Exit and restarts of a pane-hosted agent (session-placement §5.6 step 1c), additive: an `open` with
  * `pane` of a binding whose terminal UI an earlier executor process launched answers `rebound` once
@@ -654,10 +662,15 @@ export const EXEC_ERRORS = {
   stale_request: { retryable: false },
   /**
    * Respond: the menu does not offer that decision (its card's `allowedDecisions` say which it does),
-   * an answer names no option of it, or the binding takes no answers this way (a driven harness's own
-   * requests: a later step, host-executor §4.9). Nothing was pressed or sent.
+   * an answer names no option of it, or an older executor without `respond.driven` refuses a driven
+   * headless request. Nothing was pressed or sent.
    */
   decision_unavailable: { retryable: false },
+  /**
+   * Respond (feature `respond.driven`, host-executor §5.3): the driven harness no longer holds that
+   * request (it was cancelled, exited, or the binding moved to a newer `esid`). Nothing was sent.
+   */
+  unknown_request: { retryable: false },
   /**
    * Pane close (docs/design/session-placement §5.7, feature `pane.close`): a turn is running in the
    * tab (its transcript has one open, a card or the choiceless request is open, or its registry says
@@ -788,11 +801,12 @@ export const ExecCloseCmd = cmd('close', { reason: Type.String() });
 export type ExecCloseCmd = Static<typeof ExecCloseCmd>;
 
 /**
- * Feature `respond` (observe-only §6, increment 5): the decision for a request the binding's session
- * opened (a menu card of a pane: its keys stay on the executor, chosen from the decision after a
- * fresh read of the screen). Answered `ExecRespondValue`, or refused `stale_request`,
- * `decision_unavailable`, `unknown` (keys of this cid were journaled before a restart: never pressed
- * again). Only to an executor whose `hello` lists `respond`.
+ * Feature `respond` (observe-only §6, increment 5) and `respond.driven` (host-executor §5.3, §9.3):
+ * the decision for a request the binding's session opened. For a pane card, its keys stay on the
+ * executor (`stale_request`, `decision_unavailable`, `unknown`). For a driven headless binding
+ * (feature `respond.driven`, fenced by `esid`), the executor journals a `respond.intent` (fsync)
+ * before calling the harness and answers `{ state: "applied" | "already_resolved" }`, or refuses
+ * `unknown_request` / `unknown`.
  */
 export const ExecRespondCmd = cmd('respond', { requestId: Type.String({ minLength: 1, maxLength: 512 }), decision: Decision });
 export type ExecRespondCmd = Static<typeof ExecRespondCmd>;
@@ -896,6 +910,8 @@ export const ExecOpenValue = Type.Object({
   /** The directory it runs in, this machine's home shortened to `~` (PL-1). */
   cwd: Type.Optional(Type.String()),
   paneStart: Type.Optional(ExecPaneStart),
+  /** Feature `respond.driven` (host-executor §5.3): request ids still held by the live compute binding on a `rebound` answer. */
+  openRequests: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
 });
 export type ExecOpenValue = Static<typeof ExecOpenValue>;
 
@@ -906,8 +922,8 @@ export type ExecStartTurnValue = Static<typeof ExecStartTurnValue>;
 export const ExecInterruptValue = Type.Object({ state: Type.Union([Type.Literal('interrupting'), Type.Literal('not_running')]) });
 export type ExecInterruptValue = Static<typeof ExecInterruptValue>;
 
-/** `respond` answers this (feature `respond`): the menu's keys were pressed, each after a fresh read that matched its card. */
-export const ExecRespondValue = Type.Object({ state: Type.Literal('applied') });
+/** `respond` answers this (feature `respond` / `respond.driven`): the decision was applied, or the driven binding already resolved the request. */
+export const ExecRespondValue = Type.Object({ state: Type.Union([Type.Literal('applied'), Type.Literal('already_resolved')]) });
 export type ExecRespondValue = Static<typeof ExecRespondValue>;
 
 /**
@@ -977,7 +993,7 @@ export type ExecRes = Static<typeof ExecRes>;
  * host never sends what a feature carries to an executor that does not list it; an older host
  * never sends it at all.
  */
-export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' } as const;
+export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', respond: 'respond', respondDriven: 'respond.driven', past: 'past', paneClose: 'pane.close', origin: 'origin', paneTab: 'pane.tab', pastInfo: 'past.info', listenLine: 'listen.line', itemDiff: 'item.diff', itemDiffOutside: 'item.diff.outside', workspace: 'workspace' } as const;
 
 /**
  * Host features (`welcome.features`) an executor checks before it declares what needs them.
@@ -994,7 +1010,7 @@ export const EXEC_FEATURES = { query: 'query', pane: 'pane', models: 'models', r
  * `hello.observed` and `observed.list`; executors cap at 64 (`EXEC_OBSERVED_LEGACY_MAX_ENTRIES`)
  * when talking to an older host that does not list it.
  */
-export const EXEC_HOST_FEATURES = { respond: 'respond', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' } as const;
+export const EXEC_HOST_FEATURES = { respond: 'respond', respondDriven: 'respond.driven', launchMaterial: 'launch.material', observed512: 'observed.512', compacted: 'session.compacted' } as const;
 
 /**
  * The query ops and the executor feature each needs. `models` (docs/design/session-placement

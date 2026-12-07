@@ -386,6 +386,7 @@ export class ExecutorHost {
           if (row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: 'machine_revoked', retryable: false, message: `machine ${name} was revoked before this turn reached it; it did not run` } } });
         } else this.lose(r, row, 'executor_revoked', `machine ${name} was revoked while this ran; it may have done part of the work; it is not rerun`);
       }
+      this.withdrawOpenRequests(r, new Set());
       r.session?.lost(`machine ${name} was revoked`);
     }
     // Queues waiting for the machine go on: their next open is refused `machine_revoked`.
@@ -528,6 +529,21 @@ export class ExecutorHost {
 
   private setState(bid: string, n: number, state: OutboxState, result?: unknown): void {
     this.db.prepare('UPDATE module_executors_outbox SET state = ?, result_json = COALESCE(?, result_json), at = ? WHERE bid = ? AND n = ?').run(state, result === undefined ? null : JSON.stringify(result), Date.now(), bid, n);
+    // Scrub decision payloads (which may contain secret question answers) from settled `respond` rows.
+    if (state === 'done' || state === 'failed' || state === 'lost' || state === 'abandoned') {
+      const row = this.db.prepare("SELECT body_json FROM module_executors_outbox WHERE bid = ? AND n = ? AND op = 'respond'").get(bid, n) as { body_json: string } | undefined;
+      if (row) {
+        try {
+          const parsed = JSON.parse(row.body_json) as Record<string, unknown>;
+          if ('decision' in parsed) {
+            const { decision: _decision, ...rest } = parsed;
+            this.db.prepare('UPDATE module_executors_outbox SET body_json = ? WHERE bid = ? AND n = ?').run(JSON.stringify(rest), bid, n);
+          }
+        } catch {
+          // Leave malformed JSON untouched.
+        }
+      }
+    }
   }
 
   /** A host-dispatched turn's `turn.completed` reached the lane: its row is done. */
@@ -631,7 +647,7 @@ export class ExecutorHost {
     this.links.set(link.machineId, link);
     this.db.prepare('UPDATE module_executors_machines SET link_epoch = link_epoch + 1, last_seen = ? WHERE tenant = ? AND machine_id = ?').run(Date.now(), TENANT, link.machineId);
     const linkEpoch = (this.db.prepare('SELECT link_epoch FROM module_executors_machines WHERE tenant = ? AND machine_id = ?').get(TENANT, link.machineId) as { link_epoch: number }).link_epoch;
-    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted] };
+    return { t: 'welcome', v: EXEC_VERSION, hostId: this.hostId, hostEpoch: this.hostEpoch, linkEpoch, limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } }, features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted] };
   }
 
   /** The link is gone: the machine is away; its sessions stay open (§7.1). */
@@ -733,6 +749,7 @@ export class ExecutorHost {
       this.log('warn', `machine ${m.name}: its executor's journal is not the one this host last synced with (wiped, reinstalled or restored); turns in flight there end with an unknown outcome`);
       for (const r of routes) {
         for (const row of this.rows(r.bid, ['sent', 'accepted'])) this.lose(r, row, 'executor_reset', `the executor on ${m.name} lost its journal while this ran; it may have done part of the work; it is not rerun`);
+        this.withdrawOpenRequests(r, new Set());
         // The journal can replay no lower than its own trim point: the cursor starts there, so the replay has no hole.
         this.setCursor(r, hello.jid, listed.get(r.bid)?.ackX ?? 0);
         r.recvX = r.appliedX;
@@ -794,6 +811,28 @@ export class ExecutorHost {
   private lose(r: Route, row: OutboxRow, code: string, message: string): void {
     this.setState(row.bid, row.n, 'lost');
     if (row.op === 'startTurn' && row.turn_id) this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'ambiguous', error: { code, retryable: false, message } } });
+  }
+
+  /**
+   * Any request the session's log still shows open that the executor's compute binding no longer
+   * holds (after an executor reset, a fresh/rebuilt open, a rebind without it, or revocation)
+   * resolves as withdrawn (`decision: null, by: 'runtime_cancelled'`), never as answered (HX-11).
+   */
+  private withdrawOpenRequests(r: Route, held: ReadonlySet<string>): void {
+    if (!this.events || this.observeRow(r.sessionKey)) return;
+    let turns = this.logTurns.get(r.sessionKey);
+    if (!turns) this.logTurns.set(r.sessionKey, (turns = new LogTurns(this.events, r.sessionKey)));
+    for (const req of turns.refresh().openRequests()) {
+      if (held.has(req.requestId)) continue;
+      this.own(r, {
+        ts: Date.now(),
+        ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+        level: 'detail',
+        audience: req.audience ?? 'approval',
+        durability: 'durable',
+        body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+      });
+    }
   }
 
   /**
@@ -894,11 +933,31 @@ export class ExecutorHost {
           const err = res.error ?? { code: 'start_failed', message: 'refused', retryable: false };
           this.own(r, { ts: Date.now(), turnId: row.turn_id, level: 'primary', audience: 'status', durability: 'durable', body: { t: 'turn.completed', turnId: row.turn_id, status: 'failed', error: { code: err.code, retryable: err.retryable, message: err.message } } });
         }
+        if (row.op === 'respond' && !this.observeRow(r.sessionKey)) {
+          const code = res.error?.code;
+          const body = JSON.parse(row.body_json) as { esid?: unknown };
+          if (code === 'unknown_request' || (code === 'unknown' && body.esid !== undefined)) {
+            const mName = this.enroll.machineById(link.machineId)?.name ?? link.machineId;
+            this.own(r, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `${mName}: ${res.error?.message ?? code}` } });
+          }
+        }
       } else if (row.op === 'startTurn' && value?.state === 'unknown') {
         this.lose(r, row, 'executor_restarted', 'the executor restarted while this turn was starting; it may have done part of the work; it is not rerun');
       } else {
         this.setState(row.bid, row.n, row.op === 'startTurn' ? 'accepted' : 'done', res.value === undefined ? undefined : { value: res.value });
-        if (row.op === 'open' && value) this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+        if (row.op === 'open' && value) {
+          this.setBinding(row.bid, { ...(typeof value.esid === 'string' ? { esid: value.esid } : {}), ...(typeof value.nativeId === 'string' ? { nativeId: value.nativeId } : {}) });
+          if (value.mode === 'opened' || value.mode === 'rebuilt') {
+            this.withdrawOpenRequests(r, new Set());
+          } else if (value.mode === 'rebound' && Array.isArray(value.openRequests)) {
+            this.withdrawOpenRequests(r, new Set(value.openRequests.filter((x): x is string => typeof x === 'string')));
+          }
+        }
+        if (row.op === 'respond' && value?.state === 'already_resolved' && !this.observeRow(r.sessionKey)) {
+          const body = JSON.parse(row.body_json) as { requestId?: unknown };
+          const mName = this.enroll.machineById(link.machineId)?.name ?? link.machineId;
+          this.own(r, { ts: Date.now(), level: 'detail', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `${mName}: request ${typeof body.requestId === 'string' ? body.requestId : row.cid} was already resolved` } });
+        }
         const reopen = row.op === 'open' ? this.reopening.get(row.cid) : undefined;
         if (reopen) {
           // Reopened on the same native session: the turn's start again, once (a second `reopen_needed` ends it).

@@ -2554,19 +2554,29 @@ export class Lane {
   private async settle(id: string, decision: Decision, by: ResolvedBy): Promise<boolean> {
     const p = this.requests.get(id);
     if (!p) return false;
-    this.dropPending(id, p);
-    this.resolved.add(id);
     // The native answer still goes to the harness, but a secret field never enters
     // the durable session event log or another channel's event stream.
     const recorded = p.body.questions?.some((q) => q.secret) && decision.kind === 'answer' ? null : decision;
-    this.emit({ turnId: p.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: recorded, by } });
     // The host keeps "always" itself (human resolver `allowSessionAs`): the harness gets a plain allow.
     const toHarness: Decision =
       decision.kind === 'allow_session' && p.resolver.kind === 'human' && p.resolver.allowSessionAs === 'allow_once' ? { kind: 'allow_once' } : decision;
     // A pane's card gets keys only from a person (or the host on a named one's behalf): a cancelled or timed-out one presses nothing.
     const pressed = !p.screen || (typeof by === 'object' && (by.kind === 'human' || (by.kind === 'host' && by.id !== undefined)));
+    const s = this.session;
+    if (pressed && s?.prepareRespond) {
+      // Durable respond (host-executor §9.3, HX-11): `request.resolved` and the outbox row commit in one log transaction.
+      // Mutate in-memory request state only after the batch commits so a rollback leaves the request open for retry.
+      this.o.hub.batch(() => {
+        this.emit({ turnId: p.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: recorded, by } });
+        s.prepareRespond!(id, toHarness);
+      });
+    } else {
+      this.emit({ turnId: p.turnId, audience: p.audience, body: { t: 'request.resolved', requestId: id, decision: recorded, by } });
+    }
+    this.dropPending(id, p);
+    this.resolved.add(id);
     try {
-      if (pressed) await this.session?.respond(id, toHarness);
+      if (pressed) await s?.respond(id, toHarness);
     } catch (err) {
       this.emit({ turnId: p.turnId, level: 'detail', body: { t: 'notice', code: 'other', message: `respond failed: ${errMsg(err)}` } });
     }

@@ -5207,11 +5207,19 @@ ${a.summary}` }],
       // Inputs a previous process left queued on an adapter that keeps its queue (§9.4): the lane takes them
       // back (after the open below adopts or settles the turn the log shows running, when there is one).
       const restore = this.keepsQueue(snap.harness) && snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
+      const reopen = this.adopts(snap.harness);
       if (!snap.turn) {
+        if (reopen && snap.pendingRequests.length > 0) {
+          try {
+            await this.lane(key).open();
+            this.log('info', `${key}: reopened to reconcile ${snap.pendingRequests.length} pending request(s)`);
+          } catch (e) {
+            this.log('warn', `${key}: could not reopen for pending requests: ${(e as Error).message}`);
+          }
+        }
         if (restore) await this.restoreQueued(key);
         continue;
       }
-      const reopen = this.adopts(snap.harness);
       try {
         if (reopen) {
           await this.lane(key).open();

@@ -615,6 +615,13 @@ export interface HarnessSession {
    * resolver (auto, model, human) and drops the adapter's echo.
    */
   respond(requestId: string, decision: Decision): Promise<void>;
+  /**
+   * Record the answer to a request, synchronously, inside the session layer's log transaction that
+   * also appends `request.resolved` (docs/design/host-executor §9.3, §12.2): must write to the
+   * log's own database and nothing else, so a host crash between logging the resolution and sending
+   * it never leaves a logged decision unsent. `respond` follows once the transaction commits.
+   */
+  prepareRespond?(requestId: string, decision: Decision): void;
   /** Realtime voice on this session's thread, when the harness has it. */
   readonly live?: HarnessLive;
   /** Events in emission order. Ends when the session closes. */

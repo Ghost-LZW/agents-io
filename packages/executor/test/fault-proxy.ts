@@ -40,6 +40,8 @@ export class FaultProxy {
   duplicate = false;
   /** Add these fields to every host `open` command (a host sending what the executor refuses). */
   openExtra: Record<string, unknown> | undefined;
+  /** Refuse/close every incoming connection while true (simulates a down network across redials). */
+  blackhole = false;
   /** From the first host frame matching this on, drop everything the host sends on that connection. */
   blackholeFrom: ((json: Record<string, any>) => boolean) | undefined;
   private server: Server | undefined;
@@ -74,6 +76,10 @@ export class FaultProxy {
   }
 
   private accept(c: Socket): void {
+    if (this.blackhole) {
+      c.destroy();
+      return;
+    }
     const s = connect(this.target.port, this.target.host);
     const pair = { c, s };
     this.conns.add(pair);

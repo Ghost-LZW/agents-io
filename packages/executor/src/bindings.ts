@@ -183,6 +183,10 @@ interface Live {
   instance: string;
   /** Turns asked to stop whose `turn.completed` has not come yet. */
   interrupting: Set<string>;
+  /** Driven headless requests currently held by this live compute binding (for `open` rebind re-offer and `respond` validation, HX-11). */
+  openRequests: Map<string, HarnessEvent>;
+  /** Driven headless requests already answered (non-null decision) on this live compute binding, so duplicate `respond` answers `already_resolved`. */
+  answeredRequests: Set<string>;
 }
 
 export interface HostRuntimeOptions {
@@ -1272,6 +1276,18 @@ export class HostRuntime {
       // So is a pane binding followed again (step 1c), whose first message is such a delivery too.
       const pane = this.paneDeps !== undefined && b.open.pane !== undefined && this.journal.panes.get(b.bid)?.step === 'launch';
       const reopened = (this.isObserve(b.harness) || pane) && !b.ended && (b.nativeId !== undefined || pane) ? new Set(this.openInputs(b).map((x) => x.turnId)) : new Set<string>();
+      if (!b.ended && !this.isObserve(b.harness) && !pane && b.open.pane === undefined) {
+        for (const req of [...b.openRequests.values()]) {
+          this.emit(b, {
+            ts: Date.now(),
+            ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+            level: 'detail',
+            audience: req.audience ?? 'approval',
+            durability: 'durable',
+            body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+          });
+        }
+      }
       for (const t of b.turns.values()) {
         if (t.state !== 'intent' && t.state !== 'accepted' && t.state !== 'running') continue;
         if (t.inst === this.instanceId) continue;
@@ -1469,6 +1485,8 @@ export class HostRuntime {
     this.pruneEndedBindings(true);
     const bindings: ExecHelloBinding[] = [...this.journal.bindings.values()].map((b) => {
       this.replayTo.set(b.bid, b.lastX);
+      const live = this.live.get(b.bid);
+      const drivenLive = live !== undefined && !this.isObserve(b.harness) && !this.paneInstances.has(live.instance);
       return {
         bid: b.bid,
         esid: b.esid,
@@ -1481,6 +1499,7 @@ export class HostRuntime {
         maxN: b.maxN,
         // Open turns, and those whose result the host has not recorded yet (`rack`): the rest it knows, so `hello` stays small.
         turns: [...b.turns.values()].filter((t) => t.n > b.floorN && (isOpen(t) || t.n > b.rackN)).map((t) => ({ turnId: t.turnId, n: t.n, state: Journal.helloState(t, this.instanceId) })),
+        ...(drivenLive ? { openRequests: [...live.openRequests.keys()] } : {}),
       };
     });
     return {
@@ -1492,6 +1511,7 @@ export class HostRuntime {
       // `pane`: it opens agents in herdr tabs (`open.pane`, `place.check` with `pane`, §5.3).
       // `models`: it answers `models.list`, resolves `namedModel` (with or without a resolver configured here, §2.3).
       // `respond`: it takes a card's answer (observe-only §6, increment 5).
+      // `respond.driven`: it answers requests of driven headless harnesses (host-executor §5.3, §9.3; HX-11).
       // `past`: it answers `past.list`, its own earlier harness sessions (session-placement §4.5 step 2).
       // `pane.close`: it closes the tabs it opened itself (`paneClose`, `pane.tabs`, §5.7).
       exec: {
@@ -1502,6 +1522,7 @@ export class HostRuntime {
           ...(this.paneDeps ? [EXEC_FEATURES.pane] : []),
           EXEC_FEATURES.models,
           EXEC_FEATURES.respond,
+          EXEC_FEATURES.respondDriven,
           EXEC_FEATURES.past,
           ...(this.paneDeps ? [EXEC_FEATURES.paneClose] : []),
           EXEC_FEATURES.origin,
@@ -1565,6 +1586,7 @@ export class HostRuntime {
       // It may have run; never again.
       const orphan = [...b.turns.values()].find((t) => t.cid === c.cid);
       if (orphan) return this.result(b, c, c.op === 'startTurn' ? { ok: true, value: { state: 'unknown' } } : { ok: false, error: execError('unknown', 'this command was started before and its result is not known; it is not run again') });
+      if (b.respondIntents.has(c.cid)) return this.result(b, c, { ok: false, error: execError('unknown', 'this respond was started before and its result is not known; it is not sent again') });
       if (c.n <= b.floorN) return this.result(b, c, { ok: false, error: execError('unknown', `command ${c.n} is below this journal's floor ${b.floorN}`) });
     }
     switch (c.op) {
@@ -1607,31 +1629,89 @@ export class HostRuntime {
   }
 
   /**
-   * `respond` (feature `respond`; observe-only §6): the decision goes to the binding's session, which
-   * presses the menu's keys (each journaled first under this cid). Never run again once a key of it
-   * is journaled (a crash while it pressed): `unknown`, nothing pressed.
+   * `respond` (feature `respond` for pane cards, observe-only §6; feature `respond.driven` for
+   * driven headless harnesses, host-executor §5.3, §9.3, HX-11).
+   * - Pane / observe: presses the menu's keys (each journaled first under this cid). Never run again
+   *   once a key of it is journaled: `unknown`, nothing pressed.
+   * - Driven headless: validates `esid` and that the live harness still holds `requestId` (refusing
+   *   `unknown_request` or answering `already_resolved` without calling the harness), fsyncs a
+   *   `respond.intent` before dispatching to the adapter (at most once across drops and restarts),
+   *   and answers `{ state: 'applied' }`.
    */
   private async respond(c: ExecRespondCmd, b: BindingState | undefined): Promise<ExecRes> {
-    if (!b) return { t: 'res', cid: c.cid, ok: false, error: execError('stale_request', `no binding ${c.bid} on this machine; nothing was pressed`) };
-    // The host does not wait for this answer: a refusal is also said in the session (a stale card's own notice comes with its fresh card).
-    const refuse = (error: ExecError, say = error.code !== 'stale_request'): ExecRes => {
-      if (say) this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `the answer was not pressed: ${error.message}` } });
-      return this.result(b, c, { ok: false, error });
-    };
-    if (b.keyed.has(c.cid)) return refuse(execError('unknown', 'it was being pressed when the executor restarted; it is not pressed again: look at the terminal'));
+    if (!b) {
+      return c.esid !== undefined
+        ? { t: 'res', cid: c.cid, ok: false, error: execError('unknown_request', `no binding ${c.bid} on this machine; nothing was sent`) }
+        : { t: 'res', cid: c.cid, ok: false, error: execError('stale_request', `no binding ${c.bid} on this machine; nothing was pressed`) };
+    }
     const live = this.live.get(b.bid);
-    if (!live) return refuse(execError('stale_request', 'this session is not followed here now; nothing was pressed'), true);
-    // Cards of a pane only (increment 5): a driven harness's own requests are answered through `respond` with a later step
-    // (host-executor §4.9: the decision written with the lane's `request.resolved`, re-sent after a host crash).
-    if (!this.isObserve(b.harness) && !this.paneInstances.has(live.instance)) return refuse(execError('decision_unavailable', `answering a request of ${b.harness} on this machine from the host comes with a later step; nothing was sent`));
+    const isPaneOrObserve = this.isObserve(b.harness) || b.open.pane !== undefined || (live !== undefined && this.paneInstances.has(live.instance));
+    if (isPaneOrObserve) {
+      // The host does not wait for this answer: a refusal is also said in the session (a stale card's own notice comes with its fresh card).
+      const refuse = (error: ExecError, say = error.code !== 'stale_request'): ExecRes => {
+        if (say) this.emit(b, { ts: Date.now(), level: 'primary', audience: 'status', durability: 'durable', body: { t: 'notice', code: 'other', message: `the answer was not pressed: ${error.message}` } });
+        return this.result(b, c, { ok: false, error });
+      };
+      if (b.keyed.has(c.cid)) return refuse(execError('unknown', 'it was being pressed when the executor restarted; it is not pressed again: look at the terminal'));
+      if (!live) return refuse(execError('stale_request', 'this session is not followed here now; nothing was pressed'), true);
+      try {
+        await bounded(this.dispatch(live.instance, { type: 'respond', sessionKey: b.bid, requestId: c.requestId, decision: c.decision }), this.deadlines.other);
+      } catch (err) {
+        if (err instanceof Timeout) {
+          this.log('warn', `respond ${c.requestId}: no answer within ${this.deadlines.other} ms`);
+          return refuse(execError('unknown', 'it did not finish in time; some of its keys may have been pressed: look at the terminal'));
+        }
+        return refuse(adapterError(err, 'stale_request'));
+      }
+      return this.result(b, c, { ok: true, value: { state: 'applied' } });
+    }
+    // Driven headless binding (feature `respond.driven`, HX-11).
+    if (c.esid !== undefined && c.esid !== b.esid) {
+      return this.result(b, c, { ok: false, error: execError('unknown_request', `binding ${b.bid} moved on from ${c.esid}; request ${c.requestId} is no longer held`) });
+    }
+    if (!live) {
+      return this.result(b, c, { ok: false, error: execError('unknown_request', `session ${b.bid} is not running on this machine; request ${c.requestId} is no longer held`) });
+    }
+    if (!live.openRequests.has(c.requestId)) {
+      if (live.answeredRequests.has(c.requestId)) {
+        return this.result(b, c, { ok: true, value: { state: 'already_resolved' } });
+      }
+      return this.result(b, c, { ok: false, error: execError('unknown_request', `request ${c.requestId} is no longer held by ${b.harness}; nothing was sent`) });
+    }
+    // Fsync intent before calling the harness: a crash before `res` never dispatches the same decision twice.
+    this.journal.append({ k: 'respond.intent', bid: b.bid, cid: c.cid, n: c.n, requestId: c.requestId, inst: this.instanceId }, true);
+    const openEv = live.openRequests.get(c.requestId);
     try {
       await bounded(this.dispatch(live.instance, { type: 'respond', sessionKey: b.bid, requestId: c.requestId, decision: c.decision }), this.deadlines.other);
     } catch (err) {
       if (err instanceof Timeout) {
         this.log('warn', `respond ${c.requestId}: no answer within ${this.deadlines.other} ms`);
-        return refuse(execError('unknown', 'it did not finish in time; some of its keys may have been pressed: look at the terminal'));
+        live.openRequests.delete(c.requestId);
+        const res = this.result(b, c, { ok: false, error: execError('unknown', `respond for ${c.requestId} did not finish in time; it is not sent again`) });
+        void this.closeLive(b.bid, 'respond_timeout');
+        return res;
       }
-      return refuse(adapterError(err, 'stale_request'));
+      if (!live.openRequests.has(c.requestId) && live.answeredRequests.has(c.requestId)) {
+        return this.result(b, c, { ok: true, value: { state: 'already_resolved' } });
+      }
+      live.openRequests.delete(c.requestId);
+      if (b.openRequests.has(c.requestId)) {
+        this.emit(b, {
+          ts: Date.now(),
+          ...(openEv?.turnId !== undefined ? { turnId: openEv.turnId } : {}),
+          level: 'detail',
+          audience: openEv?.audience ?? 'approval',
+          durability: 'durable',
+          body: { t: 'request.resolved', requestId: c.requestId, decision: null, by: 'runtime_cancelled' },
+        });
+      }
+      return this.result(b, c, { ok: false, error: adapterError(err, 'unknown_request') });
+    }
+    live.openRequests.delete(c.requestId);
+    live.answeredRequests.add(c.requestId);
+    if (live.answeredRequests.size > 1024) {
+      const oldest = live.answeredRequests.values().next().value;
+      if (oldest !== undefined) live.answeredRequests.delete(oldest);
     }
     return this.result(b, c, { ok: true, value: { state: 'applied' } });
   }
@@ -1671,7 +1751,24 @@ export class HostRuntime {
             }
           : undefined;
       const pane = paneLive ? { hosting: 'pane' as const, ...(at ? { pane: { mux: 'herdr', ...at } } : {}), ...(tabVal ? { tab: tabVal } : {}), paneStart: { state: 'started' as const } } : {};
-      return this.result(b, c, { ok: true, value: { esid: b.esid, mode: 'rebound', ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}), ...pane } });
+      // Feature `respond.driven` (host-executor §5.3, §7.2): on a driven headless rebind, re-emit every
+      // still-pending request before the `open` answer (the single re-offer path after a host restart).
+      const drivenRebind = !paneLive && !this.isObserve(b.harness);
+      if (drivenRebind) {
+        for (const reqEv of live.openRequests.values()) {
+          this.emit(b, reqEv);
+        }
+      }
+      return this.result(b, c, {
+        ok: true,
+        value: {
+          esid: b.esid,
+          mode: 'rebound',
+          ...(b.nativeId !== undefined ? { nativeId: b.nativeId } : {}),
+          ...pane,
+          ...(drivenRebind ? { openRequests: [...live.openRequests.keys()] } : {}),
+        },
+      });
     }
     const isObs = plan.value.instance.mode === 'observe';
     const needsSlot = !isObs && (!b || b.ended === true);
@@ -1877,7 +1974,7 @@ export class HostRuntime {
     this.opening.set(bid, []);
     try {
       const value = (await bounded(this.dispatch(instance.name, request, instance), deadlineMs)) as { nativeId?: string; started?: Record<string, unknown> };
-      this.live.set(bid, { instance: instance.name, interrupting: new Set() });
+      this.live.set(bid, { instance: instance.name, interrupting: new Set(), openRequests: new Map(), answeredRequests: new Set() });
       return { ok: true, ...(value?.nativeId !== undefined ? { nativeId: value.nativeId } : {}), ...(value?.started ? { started: value.started } : {}) };
     } catch (err) {
       this.opening.delete(bid);
@@ -2156,6 +2253,25 @@ export class HostRuntime {
     // Ephemeral events (deltas) are not journaled and not sent in this increment: final text arrives in `item.completed`.
     if (ev.durability === 'ephemeral' || ev.body.t === 'text.delta') return;
     if (ev.body.t === 'turn.completed') live?.interrupting.delete(ev.body.turnId);
+    if (live && !this.isObserve(instance) && !this.paneInstances.has(instance)) {
+      if (ev.body.t === 'request.opened') {
+        const activeTurn = ev.turnId ?? [...b.turns.values()].find((t) => t.state === 'running' || t.state === 'accepted' || t.state === 'intent')?.turnId;
+        live.openRequests.set(ev.body.requestId, activeTurn !== undefined && ev.turnId === undefined ? { ...ev, turnId: activeTurn } : ev);
+      } else if (ev.body.t === 'request.resolved') {
+        live.openRequests.delete(ev.body.requestId);
+        if (ev.body.decision !== null) {
+          live.answeredRequests.add(ev.body.requestId);
+          if (live.answeredRequests.size > 1024) {
+            const oldest = live.answeredRequests.values().next().value;
+            if (oldest !== undefined) live.answeredRequests.delete(oldest);
+          }
+        }
+      } else if (ev.body.t === 'turn.completed') {
+        for (const [id, r] of [...live.openRequests]) {
+          if (r.turnId === ev.body.turnId) live.openRequests.delete(id);
+        }
+      }
+    }
     // A pane binding's pane as declared now (step 1c: what a `rebound` answer says).
     if (ev.body.t === 'session.bound' && this.paneInstances.has(instance)) {
       const at = (ev.body as { observe?: { pane?: { server?: string; id?: string } } }).observe?.pane;
@@ -2202,6 +2318,18 @@ export class HostRuntime {
           : undefined;
     // It exited by itself after it was up (§5.7): its tab closes after the grace, when it ended cleanly.
     if (pane && !closed && ended === 'exited') this.exitClose(b);
+    if (!this.isObserve(instance) && !pane) {
+      for (const req of [...b.openRequests.values()]) {
+        this.emit(b, {
+          ts: Date.now(),
+          ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+          level: 'detail',
+          audience: req.audience ?? 'approval',
+          durability: 'durable',
+          body: { t: 'request.resolved', requestId: req.requestId, decision: null, by: 'runtime_cancelled' },
+        });
+      }
+    }
     for (const t of [...b.turns.values()].filter(isOpen)) {
       this.emit(b, {
         ts: Date.now(),
