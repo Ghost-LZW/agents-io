@@ -2,12 +2,30 @@ import { Type, type Static } from '@sinclair/typebox';
 import type { HarnessModule, HarnessResolveContext, LaunchMaterialSupport } from '@agents-io/protocol';
 import { CLAUDE_CODE_DECLARATIONS, ClaudeCodeHarness, findOnPath, type ClaudeCodeHarnessConfig } from './adapter.js';
 import { TUI_BRIDGE_COMMAND, tuiBridge } from './bridge.js';
+import type { HoldOptions } from './hold-protocol.js';
 
 /*
  * The Claude Code harness kind (`use: "claude-code"`, and the `claude-code` section of the older
  * `harness` block): its config keys, defaults and construction. The daemon registers it in its
  * bundle, first: it is the kind of a config that names none.
  */
+
+const HoldSchema = Type.Object({
+  /** Enable detached `aio-hold` supervision so running turns survive local daemon restarts (RS-3). */
+  enabled: Type.Optional(Type.Boolean()),
+  /** How to reach `aio-hold`: `'own'` (auto-spawn detached), `'daemon'` (external), or `'none'` (disabled). */
+  spawn: Type.Optional(Type.Union([Type.Literal('own'), Type.Literal('daemon'), Type.Literal('none')])),
+  /** Unix socket path for `aio-hold` (default: `<stateDir>/hold.sock`). */
+  socketPath: Type.Optional(Type.String()),
+  /** Private (0700) state directory for socket, daemon record, and running-turn snapshots. */
+  stateDir: Type.Optional(Type.String()),
+  /** Per-worker stdout ring buffer byte cap (default 4 MiB). */
+  ringMaxBytes: Type.Optional(Type.Integer({ minimum: 1024 })),
+  /** Per-worker stdout ring buffer line cap (default 4096). */
+  ringMaxLines: Type.Optional(Type.Integer({ minimum: 1 })),
+  /** Grace TTL to keep exited workers' buffered output for reattach drain (ms; default 5 min). */
+  exitGraceMs: Type.Optional(Type.Integer({ minimum: 100 })),
+});
 
 /** A `use: "claude-code"` instance's own keys (beside `use`, `env`, `cwd`, `run`, `profiles`, `options`). */
 const Instance = Type.Object({
@@ -27,6 +45,8 @@ const Instance = Type.Object({
   /** Extra CLI flags: name without `--` → value, null for a bare flag. */
   extraArgs: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Null()]))),
   additionalDirectories: Type.Optional(Type.Array(Type.String())),
+  /** Detached `aio-hold` supervisor configuration (RS-3). */
+  hold: Type.Optional(HoldSchema),
 });
 
 /** The older block's `harness.claude-code` section (beside `run`, `profiles`, `options`). */
@@ -43,6 +63,7 @@ export interface ClaudeLaunch {
   skills?: 'all' | string[];
   extraArgs?: Record<string, string | null>;
   additionalDirectories?: string[];
+  hold?: HoldOptions;
 }
 
 const pathish = (p: string) => p.startsWith('~') || p.startsWith('.') || p.includes('/');
@@ -102,6 +123,19 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
       ...(x.skills !== undefined ? { skills: x.skills } : {}),
       ...(x.extraArgs ? { extraArgs: x.extraArgs } : {}),
       ...(x.additionalDirectories ? { additionalDirectories: x.additionalDirectories.map((p) => ctx.path(p)) } : {}),
+      ...(x.hold
+        ? {
+            hold: {
+              ...(x.hold.enabled !== undefined ? { enabled: x.hold.enabled } : {}),
+              ...(x.hold.spawn !== undefined ? { spawn: x.hold.spawn } : {}),
+              ...(x.hold.socketPath ? { socketPath: ctx.path(x.hold.socketPath) } : {}),
+              ...(x.hold.stateDir ? { stateDir: ctx.path(x.hold.stateDir) } : {}),
+              ...(x.hold.ringMaxBytes !== undefined ? { ringMaxBytes: x.hold.ringMaxBytes } : {}),
+              ...(x.hold.ringMaxLines !== undefined ? { ringMaxLines: x.hold.ringMaxLines } : {}),
+              ...(x.hold.exitGraceMs !== undefined ? { exitGraceMs: x.hold.exitGraceMs } : {}),
+            },
+          }
+        : {}),
     };
     return { launch };
   },
@@ -123,6 +157,7 @@ export const claudeCodeHarnessModule: HarnessModule<ClaudeLaunch> = {
       ...(x.skills !== undefined ? { skills: x.skills } : {}),
       ...(x.extraArgs ? { extraArgs: x.extraArgs } : {}),
       ...(x.additionalDirectories ? { additionalDirectories: x.additionalDirectories } : {}),
+      ...(x.hold ? { hold: x.hold } : {}),
       ...(init.blobs ? { blobs: init.blobs } : {}),
       ...(init.sessionFiles !== undefined ? { sessionFiles: init.sessionFiles } : {}),
     };

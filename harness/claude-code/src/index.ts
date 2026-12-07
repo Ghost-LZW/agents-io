@@ -1,4 +1,21 @@
 export * from './adapter.js';
+export * from './hold-protocol.js';
+export { HoldDaemon, type HoldDaemonOptions } from './hold-daemon.js';
+export {
+  HoldConnection,
+  HoldProcessClient,
+  assertPrivateHoldSocket,
+  defaultHoldSocketPath,
+  defaultHoldStateDir,
+  ensureOwnHoldDaemon,
+  ensurePrivateHoldDir,
+  loadHoldTurnSnapshot,
+  removeHoldTurnSnapshot,
+  saveHoldTurnSnapshot,
+  stopOwnHoldDaemon,
+  type HoldDaemonRecord,
+  type HoldProcessClientCallbacks,
+} from './hold-client.js';
 export { CREDENTIAL_HELPERS, settingsOverlay, settingsOverlayRefused, type SettingsOverlay } from './overlay.js';
 export { PAST_HEAD_BYTES, PAST_SCAN_MAX, PAST_TAIL_BYTES, claudeConfigDirOf, claudePastInfo, claudePastSessions, claudeProjectSlug, fileIo, type PastIo } from './past.js';
 export { findTranscript, promptsOf, readClaudeTurns, readClaudeTurnsFile } from './read-turns.js';

@@ -1469,6 +1469,19 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
 - **Module API (`KernelContext.deliveries`)**: `list(origin, opts?)` and `onChange(origin, fn)`, enforcing ID-10 `moduleOriginRefusal` and owner standing (`origin.kind === "human"`).
 - **CLI**: `aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]` (exits 0, 2 usage, 69 older daemon, 77 not allowed).
 
+### 4.42 Claude Code detached hold supervision & honest cut recovery (INVARIANTS RS-3)
+
+- **Configuration (`harnesses.<name>.hold`, additive, instance-level)**: Optional `hold` block on `use: "claude-code"` harness instances (`ClaudeCodeHarnessConfig.hold`; configured at the instance level so `adopts`, `detach`, and `open()` stay consistent):
+  - `enabled?: boolean` — when `true` (and `spawn !== "none"`), `ClaudeCodeHarness` declares `adopts: true` and `detach()` so running turns survive local `aio` daemon restarts (`Gateway.stop()` or `SIGKILL`). Omitted or `false` preserves plain stdio behavior (`adopts: false`, no `detach`).
+  - `spawn?: "own" | "daemon" | "none"` — `"own"` (default when `enabled: true`) auto-spawns a detached `aio-hold` Unix-socket supervisor on demand; `"daemon"` connects to an externally supervised `aio-hold` at `socketPath`; `"none"` disables hold supervision.
+  - `socketPath?: string` — Unix socket path (default `<stateDir>/hold.sock`; directory `0700`, socket `0600`, same UID).
+  - `stateDir?: string` — private `0700` directory holding the socket, own-daemon record, and atomic `HoldTurnSnapshot` files (`turns/<id>.json`). Default: `~/.agents-io/claude-hold`.
+  - `ringMaxBytes?: number` (default `4194304`, 4 MiB), `ringMaxLines?: number` (default `4096`), `exitGraceMs?: number` (default `300000`, 5 min) — bounded per-worker in-memory stdout ring buffer and exited-worker retention window so a turn that finished while the daemon was down can still drain its final `result`. Stdout payloads are never written to disk, child `env` travels only over the `0600` Unix socket, and `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` is always scrubbed.
+- **Take-back matrix**:
+  - **Taken back (`turn.adopted`, completes once)**: local `aio` restart (`stop()` or `SIGKILL`) with `hold` enabled while `aio-hold` stays alive (including live pending `can_use_tool` / `AskUserQuestion` requests re-offered via `initialize` and post-reattach host MCP endpoint/token refresh via `Query.setMcpServers`), turn finishing while the daemon is down with its `result` still buffered in the ring within `exitGraceMs`, and remote executor (`aio-exec`) sessions during host restarts (`HX-9`, `HX-11`).
+  - **Honest cut recovery (never auto-replayed)**: `hold` disabled / plain stdio, `aio-hold` killed (`SIGKILL`), whole pod/container/node reboot, or ring overflow (`gap: true`) after CLI exit.
+- **Owner feed `turn_cut` notice (harness-agnostic)**: Whenever an unadopted running turn from a prior daemon settles `ambiguous` with `host_restarted` during startup recovery, the gateway clears busy state (`snapshot.turn === null`), withdraws open requests (`request.resolved { decision: null, by: "runtime_cancelled" }`), and writes one idempotent owner feed notice (`eventId: "turn_cut:<turnId>"`, `code: "turn_cut"`, naming the session, agent, and cut turn). `FeedDeliverer` classifies `turn_cut` as `failed`, exempts it from `mirrored` suppression (even on the owner's DM for that session), and backfills it on startup. The next input resumes the same native session (`--resume <nativeSessionId>`).
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |

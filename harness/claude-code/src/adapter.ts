@@ -1,8 +1,19 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { removeSessionFile, type BlobAccess, type HarnessAdapter, type HarnessCaps, type HarnessDeclarations, type HarnessOpenArgs, type HarnessSession, type HarnessTakeover, type HarnessTakeoverArgs, type NativeItemDiffResult, type NativePast, type PastCursor, type PastQuery, type TranscriptRead } from '@agents-io/protocol';
+import {
+  HoldConnection,
+  HoldProcessClient,
+  defaultHoldSocketPath,
+  defaultHoldStateDir,
+  ensureOwnHoldDaemon,
+  loadHoldTurnSnapshot,
+  removeHoldTurnSnapshot,
+  stopOwnHoldDaemon,
+} from './hold-client.js';
+import type { HoldOptions, HoldReattachOkFrame, HoldTurnSnapshot } from './hold-protocol.js';
 import { readClaudeItemDiff } from './item-diff.js';
 import { claudeConfigDirOf, claudePastInfo, claudePastSessions } from './past.js';
 import { readClaudeTurns } from './read-turns.js';
@@ -95,11 +106,17 @@ export interface ClaudeCodeHarnessConfig {
    * lay it over or hide (no instance settings and no user, project or local settings loaded).
    */
   sessionFiles?: string;
+  /** Detached `aio-hold` supervisor configuration (`RS-3`). */
+  hold?: HoldOptions;
   /** Injected `query` (tests). Default: the Agent SDK's. */
   query?: QueryFn;
   /** Override detected versions (tests). */
   sdkVersion?: string;
   cliVersion?: () => Promise<string>;
+}
+
+function isHoldEnabled(hold?: HoldOptions): boolean {
+  return hold?.enabled === true && hold.spawn !== 'none';
 }
 
 export function findOnPath(bin: string, path = process.env.PATH ?? ''): string | undefined {
@@ -187,6 +204,10 @@ export const CLAUDE_CODE_DECLARATIONS = Object.freeze({
  */
 export class ClaudeCodeHarness implements HarnessAdapter {
   readonly id = 'claude-code';
+  /** True when detached `aio-hold` supervision is enabled (`RS-3`); false in plain stdio mode. */
+  readonly adopts: boolean;
+  /** Present only when `hold` is enabled so `Gateway.stop()` detaches lanes instead of interrupting turns. */
+  readonly detach?: () => Promise<void>;
   readonly displayName = CLAUDE_CODE_DECLARATIONS.displayName;
   readonly compact = CLAUDE_CODE_DECLARATIONS.compact;
   readonly sessionEnv = CLAUDE_CODE_DECLARATIONS.sessionEnv;
@@ -194,8 +215,29 @@ export class ClaudeCodeHarness implements HarnessAdapter {
   readonly modelLaunch = CLAUDE_CODE_DECLARATIONS.modelLaunch;
   readonly modelArgs = CLAUDE_CODE_DECLARATIONS.modelArgs;
   private probed: Promise<{ version: string; caps: HarnessCaps }> | undefined;
+  private readonly activeSessions = new Set<ClaudeCodeSession>();
 
-  constructor(private readonly config: ClaudeCodeHarnessConfig = {}) {}
+  constructor(private readonly config: ClaudeCodeHarnessConfig = {}) {
+    const holdOn = isHoldEnabled(config.hold);
+    this.adopts = holdOn;
+    if (holdOn) {
+      this.detach = () => this.detachAll();
+    }
+  }
+
+  /** Detach every active session from `aio-hold` before closing SDK `Query` instances (`RS-3`). */
+  private async detachAll(): Promise<void> {
+    const sessions = [...this.activeSessions];
+    this.activeSessions.clear();
+    for (const s of sessions) s.detach();
+  }
+
+  /** Stops the `spawn: 'own'` `aio-hold` daemon recorded for this harness (tests / ops cleanup). */
+  shutdownOwnHoldDaemon(): boolean {
+    const h = this.config.hold;
+    if (!isHoldEnabled(h) || (h?.spawn ?? 'own') !== 'own') return false;
+    return stopOwnHoldDaemon(h?.stateDir ?? defaultHoldStateDir());
+  }
 
   /**
    * Claude Code's interactive TUI takes the session (decision 15, S2): it starts on the same
@@ -299,6 +341,11 @@ export class ClaudeCodeHarness implements HarnessAdapter {
     const sessionId = args.resume ?? randomUUID();
     const prompt = new AsyncQueue<SDKUserMessage>();
     const stderr: string[] = [];
+    const pushStderr = (chunk: string) => {
+      stderr.push(chunk);
+      if (stderr.length > 200) stderr.splice(0, stderr.length - 200);
+      options.sdk?.stderr?.(chunk);
+    };
     // Filled in below from the options the CLI is given; read when the watchdog fires.
     let fallbackSources: FallbackSources | undefined;
     const firstByteMs = options.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
@@ -309,20 +356,6 @@ export class ClaudeCodeHarness implements HarnessAdapter {
         : fallbackSources
           ? fallbackChain(fallbackSources)
           : [];
-
-    const session: ClaudeCodeSession = new ClaudeCodeSession({
-      args,
-      options,
-      profile,
-      permissionMode,
-      sessionId,
-      prompt,
-      stderrTail: () => stderr.slice(-20).join('').trim(),
-      ...(firstByteMs > 0 ? { watchdog: { timeoutMs: firstByteMs, fallbackModels } } : {}),
-      ...(idleMs > 0
-        ? { stall: { timeoutMs: idleMs, notice: options.idleStallNotice ?? DEFAULT_STALL_NOTICE, fallbackModels } }
-        : {}),
-    });
 
     const env = this.childEnv({ ...options.env, ...args.env });
     // A resolved model's unset list goes last, over every layer (feature `models`; the executor let only model variables through, PL-8).
@@ -344,6 +377,138 @@ export class ClaudeCodeHarness implements HarnessAdapter {
         // deployment trades that for a shorter fixed prefix (`mcpAlwaysLoad: false`).
         ...(transport === 'http' && options.mcpAlwaysLoad !== false ? { alwaysLoad: true } : {}),
       } as NonNullable<Options['mcpServers']>[string];
+    }
+
+    // Hold supervision is strictly instance-level (`ClaudeCodeHarnessConfig.hold` / `harnesses.<name>.hold`)
+    // so `adopts`, `detach`, and `open()` never disagree.
+    const hold = c.hold;
+    const holdActive = isHoldEnabled(hold) && !options.sdk?.spawnClaudeCodeProcess && !this.config.query;
+    const holdStateDir = hold?.stateDir ?? defaultHoldStateDir();
+    const holdSocketPath = hold?.socketPath ?? defaultHoldSocketPath(holdStateDir);
+    const holdSpawn = hold?.spawn ?? 'own';
+
+    let reattachState: { conn: HoldConnection; ok: HoldReattachOkFrame; snap: HoldTurnSnapshot } | undefined;
+    let freshHold: { conn: HoldConnection; holdId: string; stateDir: string } | undefined;
+
+    if (holdActive) {
+      if (args.resume) {
+        const existingSnap = loadHoldTurnSnapshot(holdStateDir, args.resume);
+        if (existingSnap) {
+          let conn: HoldConnection | undefined;
+          try {
+            if (!existsSync(holdSocketPath)) {
+              throw new Error('aio-hold socket not present');
+            }
+            conn = await HoldConnection.connect(holdSocketPath);
+            await conn.hello();
+            const ok = await conn.request<HoldReattachOkFrame>({
+              t: 'reattach',
+              holdId: existingSnap.holdId,
+              afterSeq: existingSnap.lastSeq,
+            });
+            if (ok.gap && !ok.alive) {
+              conn.destroy();
+              removeHoldTurnSnapshot(holdStateDir, args.resume);
+            } else {
+              reattachState = { conn, ok, snap: existingSnap };
+            }
+          } catch {
+            conn?.destroy();
+            removeHoldTurnSnapshot(holdStateDir, args.resume);
+          }
+        }
+      }
+
+      if (!reattachState) {
+        if (holdSpawn === 'own') {
+          const ensured = await ensureOwnHoldDaemon({
+            ...hold,
+            stateDir: holdStateDir,
+            socketPath: holdSocketPath,
+          });
+          const conn = await HoldConnection.connect(ensured.socketPath);
+          try {
+            await conn.hello();
+          } catch (err) {
+            conn.destroy();
+            throw err;
+          }
+          freshHold = { conn, holdId: randomUUID(), stateDir: ensured.stateDir };
+        } else if (holdSpawn === 'daemon') {
+          try {
+            if (existsSync(holdSocketPath)) {
+              const conn = await HoldConnection.connect(holdSocketPath);
+              try {
+                await conn.hello();
+                freshHold = { conn, holdId: randomUUID(), stateDir: holdStateDir };
+              } catch {
+                conn.destroy();
+              }
+            }
+          } catch {
+            // External aio-hold unreachable: fall back to local spawn so honest cut recovery
+            // settles the dangling turn and future turns resume cleanly via --resume.
+          }
+        }
+      }
+    }
+
+    // On reattach, build an MCP server map carrying the new daemon's URL & freshly minted bearer
+    // token (sent over the 0600 Unix socket via `Query.setMcpServers`, never in argv), preserving
+    // any user-configured MCP servers.
+    const refreshMcpServers: Options['mcpServers'] | undefined =
+      reattachState && args.mcp
+        ? {
+            ...(isolated ? {} : { ...c.mcpServers, ...options.sdk?.mcpServers }),
+            [hostServer]: {
+              type: options.mcpTransport ?? args.mcp.transport ?? 'http',
+              url: args.mcp.url,
+              headers: { Authorization: `Bearer ${args.mcp.token}` },
+              ...((options.mcpTransport ?? args.mcp.transport ?? 'http') === 'http' && options.mcpAlwaysLoad !== false
+                ? { alwaysLoad: true }
+                : {}),
+            } as NonNullable<Options['mcpServers']>[string],
+          }
+        : undefined;
+
+    const session: ClaudeCodeSession = new ClaudeCodeSession({
+      args,
+      options,
+      profile,
+      permissionMode,
+      sessionId,
+      prompt,
+      stderrTail: () => stderr.slice(-20).join('').trim(),
+      ...(firstByteMs > 0 ? { watchdog: { timeoutMs: firstByteMs, fallbackModels } } : {}),
+      ...(idleMs > 0
+        ? { stall: { timeoutMs: idleMs, notice: options.idleStallNotice ?? DEFAULT_STALL_NOTICE, fallbackModels } }
+        : {}),
+      ...(reattachState
+        ? {
+            adopt: reattachState.snap,
+            hold: {
+              holdId: reattachState.snap.holdId,
+              stateDir: holdStateDir,
+              ...(refreshMcpServers ? { refreshMcpServers } : {}),
+            },
+          }
+        : freshHold
+          ? { hold: { holdId: freshHold.holdId, stateDir: freshHold.stateDir } }
+          : {}),
+    });
+
+    let reattachedClient: HoldProcessClient | undefined;
+    if (reattachState) {
+      reattachedClient = HoldProcessClient.createForReattach(
+        reattachState.conn,
+        reattachState.ok,
+        reattachState.snap.lastSeq,
+        {
+          onPid: (pid) => session.setWorkerPid(pid),
+          onStderr: pushStderr,
+        },
+      );
+      session.setHoldClient(reattachedClient);
     }
     // Host tools check their own destinations (Policy.outbound): never ask a person to approve them.
     const allowedTools = isolated
@@ -485,34 +650,50 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       // executor's single-file build, where no bun is installed: such a `claude` runs under Node.
       ...(isScriptPath(claudePath) && !sdkSpread.executable ? { executable: 'node' as const } : {}),
       env,
-      ...(usePidSpawn
+      ...(reattachedClient
         ? {
             spawnClaudeCodeProcess: (spawnOpts) => {
-              const child = spawn(spawnOpts.command, spawnOpts.args, {
-                cwd: spawnOpts.cwd,
-                env: spawnOpts.env,
-                stdio: ['pipe', 'pipe', 'pipe'],
-                signal: spawnOpts.signal,
-                windowsHide: true,
-              });
-              session.setWorkerPid(child.pid);
-              child.once('exit', () => session.setWorkerPid(undefined));
-              child.stderr.setEncoding('utf8');
-              child.stderr.on('data', (chunk: string) => {
-                stderr.push(chunk);
-                if (stderr.length > 200) stderr.splice(0, stderr.length - 200);
-                options.sdk?.stderr?.(chunk);
-              });
-              child.stderr.on('error', () => undefined);
-              return child;
+              reattachedClient.bindAbortSignal(spawnOpts.signal);
+              return reattachedClient;
             },
           }
-        : {}),
-      stderr: (d: string) => {
-        stderr.push(d);
-        if (stderr.length > 200) stderr.splice(0, stderr.length - 200);
-        options.sdk?.stderr?.(d);
-      },
+        : freshHold
+          ? {
+              spawnClaudeCodeProcess: (spawnOpts) => {
+                const client = HoldProcessClient.createForSpawn(
+                  freshHold.conn,
+                  freshHold.holdId,
+                  sessionId,
+                  spawnOpts,
+                  {
+                    onPid: (pid) => session.setWorkerPid(pid),
+                    onStderr: pushStderr,
+                  },
+                );
+                session.setHoldClient(client);
+                return client;
+              },
+            }
+          : usePidSpawn
+            ? {
+                spawnClaudeCodeProcess: (spawnOpts) => {
+                  const child = spawn(spawnOpts.command, spawnOpts.args, {
+                    cwd: spawnOpts.cwd,
+                    env: spawnOpts.env,
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                    signal: spawnOpts.signal,
+                    windowsHide: true,
+                  });
+                  session.setWorkerPid(child.pid);
+                  child.once('exit', () => session.setWorkerPid(undefined));
+                  child.stderr.setEncoding('utf8');
+                  child.stderr.on('data', (chunk: string) => pushStderr(chunk));
+                  child.stderr.on('error', () => undefined);
+                  return child;
+                },
+              }
+            : {}),
+      stderr: (d: string) => pushStderr(d),
     };
 
     fallbackSources = {
@@ -529,11 +710,17 @@ export class ClaudeCodeHarness implements HarnessAdapter {
       const query = this.config.query ?? (await loadQuery());
       session.attach(query({ prompt, options: sdkOptions }));
     } catch (e) {
+      reattachState?.conn.destroy();
+      freshHold?.conn.destroy();
       removeSessionFile(layered.file);
       throw e;
     }
+    this.activeSessions.add(session);
     // The overlay lives as long as the session's CLI (it reads its settings at start and again later); gone with it.
-    if (layered.file) session.onEnded(() => removeSessionFile(layered.file));
+    session.onEnded(() => {
+      this.activeSessions.delete(session);
+      if (layered.file) removeSessionFile(layered.file);
+    });
     return session;
   }
 }

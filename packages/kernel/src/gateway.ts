@@ -5389,19 +5389,28 @@ ${a.summary}` }],
         if (hasQueued) await this.restoreQueued(key);
         continue;
       }
+      const prevTurn = snap.turn;
       try {
         if (reopen) {
           const lane = this.lane(key);
           if (hasPending) lane.hydratePendingRequests();
           await lane.open(undefined, { settleNow: true });
-          this.log('info', `${key}: reopened to adopt turn ${snap.turn.turnId}`);
+          if (!this.hub.snapshot(key).turn && this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
+            this.emitTurnCutNotice(key, prevTurn.turnId);
+            this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and could not be adopted; settled ambiguous (host_restarted)`);
+          } else {
+            this.log('info', `${key}: reopened to adopt turn ${prevTurn.turnId}`);
+          }
         } else {
           const lane = this.lane(key);
           await lane.settleLeftover();
           if (this.hub.snapshot(key).pendingRequests.length > 0) {
             await lane.withdrawLeftoverRequests(HOST_RESTARTED);
           }
-          this.log('warn', `${key}: turn ${snap.turn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
+          if (this.wasTurnCutOnRestart(key, prevTurn.turnId)) {
+            this.emitTurnCutNotice(key, prevTurn.turnId);
+          }
+          this.log('warn', `${key}: turn ${prevTurn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
         }
       } catch (e) {
         if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
@@ -5448,6 +5457,37 @@ ${a.summary}` }],
           (e: unknown) => this.log('warn', `${key}: could not reopen its pane session: ${(e as Error).message}`),
         );
     }
+  }
+
+  private wasTurnCutOnRestart(sessionKey: string, turnId: string): boolean {
+    const evs = this.hub.log.read(sessionKey, 0);
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const b = evs[i]!.body;
+      if (b.t === 'turn.completed' && b.turnId === turnId) {
+        return b.status === 'ambiguous' && b.error?.code === 'host_restarted';
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Harness-agnostic owner feed notice emitted once per cut turn (`eventId = 'turn_cut:' + turnId`)
+   * when a running turn from a prior daemon settles `ambiguous (host_restarted)` without adoption.
+   */
+  private emitTurnCutNotice(sessionKey: string, turnId: string): void {
+    const agentName = this.laneInfo.get(sessionKey)?.agent.name ?? this.records.agentOf(sessionKey) ?? this.o.config.defaultAgent;
+    const raw = `Turn ${turnId} on session ${sessionKey} (agent ${agentName}) was interrupted by a daemon restart and could not be resumed. Send a follow-up message to continue the session.`;
+    const text = Gateway.truncateHeadUtf16(raw, 2000);
+    const target = Gateway.truncateHeadUtf16(sessionKey, 512);
+    this.waits.addOwnerNotice(
+      `turn_cut:${turnId}`,
+      {
+        code: 'turn_cut',
+        text,
+        target,
+      },
+      sessionKey,
+    );
   }
 
   private async restoreQueued(key: string): Promise<void> {
