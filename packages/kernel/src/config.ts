@@ -5,6 +5,7 @@ import { Type, type Static, type TObject, type TSchema } from '@sinclair/typebox
 import {
   Binding,
   Evidence,
+  FeedRouteCategory,
   IdentityEntry,
   ScheduleDraft,
   Tier,
@@ -30,7 +31,7 @@ import {
 import { DEFAULT_BLOB_MAX_BYTES, DEFAULT_WATCH_LIMIT, Router, RouterError, checkIdentities, ownerIdentities, ownersTable, type AgentContactRule, type AgentSpec, type LoopGuardOptions, type WatchAllowlistEntry } from '@agents-io/session';
 import { NO_REGISTRIES, type Registries } from './core.js';
 import { adminContributions, ownerName } from './admin-contributions.js';
-import type { ChannelRegistry } from './channel-registry.js';
+import { CORE_CHANNEL_IDS, type ChannelRegistry } from './channel-registry.js';
 import { BACKEND_ID } from './backends.js';
 import { ConfigError } from './config-error.js';
 import { loadEnvFile } from './env-file.js';
@@ -517,6 +518,39 @@ const KernelFile = Type.Object(
       ),
     ),
     /**
+     * Feed channel delivery routing rules (feature `feed.deliveries`, INVARIANTS FD-1).
+     */
+    feed: Type.Optional(
+      Type.Object(
+        {
+          routes: Type.Optional(
+            Type.Array(
+              Type.Object(
+                {
+                  id: Type.Optional(Type.String({ pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' })),
+                  when: Type.Optional(Type.Array(FeedRouteCategory, { minItems: 1 })),
+                  agents: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+                  to: Type.Object(
+                    {
+                      channel: Type.String({ minLength: 1 }),
+                      account: Type.Optional(Type.String({ minLength: 1 })),
+                      conversationId: Type.Optional(Type.String({ minLength: 1 })),
+                      threadId: Type.Optional(Type.String({ minLength: 1 })),
+                    },
+                    Closed,
+                  ),
+                  label: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+                  enabled: Type.Optional(Type.Boolean()),
+                },
+                Closed,
+              ),
+            ),
+          ),
+        },
+        Closed,
+      ),
+    ),
+    /**
      * Timeouts of the host's `resolve` / `review` / `outbound` / `external` / `front` callouts (a host opts in with
      * `host.hello { callouts: [...] }`; `route` callouts use the rule's own timeout).
      * Defaults 3000 / 15000 / 2000 / 2000 / 1500 ms.
@@ -923,6 +957,8 @@ export interface Config {
   topics: { parkedIdleMs: number };
   /** The `waits` section with its defaults (docs/design/waited-on §11.2). */
   waits?: { personRoute: 'owner' | 'none'; rate: { perChild: { count: number; windowMs: number } }; maxChildren?: number; turnNoticeAfterMs?: number };
+  /** Feed channel delivery routing rules (feature `feed.deliveries`, INVARIANTS FD-1). */
+  feed?: FeedConfig;
   /** Host `resolve` / `review` / `outbound` / `external` / `front` callout timeouts (ms). */
   hostCallouts: { resolveTimeoutMs: number; reviewTimeoutMs: number; outboundTimeoutMs: number; externalTimeoutMs: number; frontTimeoutMs: number };
   local: { principal: Principal; session: string };
@@ -988,6 +1024,26 @@ export interface TenantsSettings {
   dir: string;
   /** Tenants trusted like the operator (TN-3 lifted). */
   local: string[];
+}
+
+/** One configured feed channel delivery rule (`feed.routes[]`). */
+export interface FeedRouteRule {
+  id: string;
+  when: FeedRouteCategory[];
+  agents?: string[];
+  to: {
+    channel: string;
+    account?: string;
+    conversationId?: string;
+    threadId?: string;
+  };
+  label?: string;
+  enabled: boolean;
+}
+
+/** Resolved `feed` config section. */
+export interface FeedConfig {
+  routes: FeedRouteRule[];
 }
 
 /** One configured backend (`backends.<id>`). */
@@ -1461,6 +1517,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
     ...(c.models ? { models: modelsSection(c.models) } : {}),
     ...(c.contextWindows && Object.keys(c.contextWindows).length ? { contextWindows: { ...c.contextWindows } } : {}),
     ...(c.launchMaterial ? { launchMaterial: launchSection(c.launchMaterial) } : {}),
+    ...(c.feed !== undefined ? { feed: resolveFeed(c.feed, env) } : {}),
     ...(tenant ? { tenant: { name: tenant.name, local: tenant.local } } : {}),
     ...(c.tenants && !tenant ? { tenants: tenantsSettings(raw, ctx.baseDir)! } : {}),
   };
@@ -1885,6 +1942,55 @@ export function configTable(c: Pick<Config, 'defaultAgent' | 'identities' | 'tab
 }
 
 /** `backends`: ids are checked (they become consumer names and operation id prefixes), registered routes must name all three fields. */
+const DEFAULT_FEED_WHEN: readonly FeedRouteCategory[] = ['request', 'failed', 'letter', 'finished'];
+const FEED_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+function resolveFeed(raw: NonNullable<ConfigFile['feed']>, env: Record<string, string | undefined>): FeedConfig {
+  const routes: FeedRouteRule[] = [];
+  const seenIds = new Set<string>();
+  for (const [i, r] of (raw.routes ?? []).entries()) {
+    const where = `feed.routes[${i}]`;
+    const ch = r.to.channel;
+    if (!ch || !ch.trim() || /[\s\x00-\x1f\x7f]/.test(ch)) {
+      fail(`${where}.to.channel must be a valid non-empty channel id`);
+    }
+    if (CORE_CHANNEL_IDS.includes(ch)) {
+      fail(`${where}.to.channel ${JSON.stringify(ch)} is a reserved core channel id`);
+    }
+    const id = r.id ?? `r${i}`;
+    if (seenIds.has(id)) {
+      fail(`${where}.id ${JSON.stringify(id)} is duplicated`);
+    }
+    seenIds.add(id);
+    if (r.label !== undefined && (r.label.length < 1 || r.label.length > 64 || FEED_CONTROL_RE.test(r.label))) {
+      fail(`${where}.label must be 1..64 characters without control characters`);
+    }
+    const resolveToField = (val: string | undefined, key: 'account' | 'conversationId' | 'threadId'): string | undefined => {
+      if (val === undefined) return undefined;
+      const resolved = substituteEnv(val, env, `${where}.to.${key}`) as string;
+      if (!resolved) fail(`${where}.to.${key} must be a non-empty string`);
+      return resolved;
+    };
+    const account = resolveToField(r.to.account, 'account');
+    const conversationId = resolveToField(r.to.conversationId, 'conversationId');
+    const threadId = resolveToField(r.to.threadId, 'threadId');
+    routes.push({
+      id,
+      when: r.when ? [...new Set(r.when)] : [...DEFAULT_FEED_WHEN],
+      ...(r.agents !== undefined ? { agents: [...r.agents] } : {}),
+      to: {
+        channel: ch,
+        ...(account !== undefined ? { account } : {}),
+        ...(conversationId !== undefined ? { conversationId } : {}),
+        ...(threadId !== undefined ? { threadId } : {}),
+      },
+      ...(r.label !== undefined ? { label: r.label } : {}),
+      enabled: r.enabled ?? true,
+    });
+  }
+  return { routes };
+}
+
 function resolveBackends(file: ConfigFile['backends']): Record<string, BackendConfig> {
   const out: Record<string, BackendConfig> = {};
   for (const [id, b] of Object.entries(file ?? {})) {

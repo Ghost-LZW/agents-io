@@ -3034,6 +3034,49 @@
       }
     },
     {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "id"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "number"
+        },
+        "type": {
+          "const": "deliveries.list",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "itemKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sessionKey": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "noticeSeq": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "minimum": 1,
+          "maximum": 500,
+          "type": "integer"
+        }
+      }
+    },
+    {
       "type": "object",
       "required": [
         "v",

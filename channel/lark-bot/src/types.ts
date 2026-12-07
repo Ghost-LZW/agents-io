@@ -45,6 +45,7 @@ export interface LarkMessageApi {
 export interface SentMessage {
   message_id?: string;
   thread_id?: string;
+  chat_id?: string;
 }
 
 /** One item of `im.v1.message.get` (fields the adapter reads). */

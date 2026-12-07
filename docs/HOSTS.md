@@ -1439,6 +1439,14 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
 - **Exclusions**: Interrupted or ambiguous turns, non-participant completions, `run:` sessions, durable or observed subagent children, and historical/replayed or recovery-adopted turns do not emit wait-free turn notices. Focus/seen tracking remains client-side; authorized feed readers and `aio notify` read the same durable feed notices.
 - **Module API (`KernelContext.waits`)**: exposes `turnNoticeAfterMs` plus `add(origin, req)`, `remove(origin, id)`, and `list(origin, filter?)` to in-process feature modules with ID-10 `moduleOriginRefusal` enforcement (owner standing required for external modules; unknown session refused `not_found`).
 
+### 4.41 Feed channel delivery & durable delivery receipts (feature `feed.deliveries`; INVARIANTS FD-1–FD-5)
+
+- **Config (`feed.routes`)**: Optional top-level `feed: { routes?: FeedRouteRule[] }`. Each closed rule specifies `id?` (default `r0`, `r1`, …; duplicate IDs rejected), `when?` (non-empty subset of `"request" | "approval" | "question" | "failed" | "letter" | "finished" | "stalled" | "notice"`, default `["request", "failed", "letter", "finished"]`), `agents?`, `to: { channel, account?, conversationId?, threadId? }` (`channel` rejects empty/reserved core IDs `local`/`agent`; `account`, `conversationId`, and `threadId` support `"env:VAR_NAME"` substitution; omitted `conversationId` falls back to learned `ownerRoute()`), `label?` (1–64 chars without control chars), and `enabled?` (default `true`).
+- **Client frame `deliveries.list`**: `{ v: 1, type: "deliveries.list", id, itemKey?, sessionKey?, requestId?, noticeSeq?, limit? }` (`limit` 1–500, default 100) → `DeliveriesListAnswer` (`{ deliveries: FeedDelivery[] }`), newest first.
+- **Authorization**: Strictly **owner or host only**. Non-owners and backend keys receive `forbidden` (`reason: "backend_key"` / `"not_owner"`).
+- **Module API (`KernelContext.deliveries`)**: `list(origin, opts?)` and `onChange(origin, fn)`, enforcing ID-10 `moduleOriginRefusal` and owner standing (`origin.kind === "human"`).
+- **CLI**: `aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]` (exits 0, 2 usage, 69 older daemon, 77 not allowed).
+
 ## 5. 命令行（给不想写 socket 客户端的宿主）
 
 | 命令 | 等价于 |
@@ -1447,6 +1455,7 @@ Any authorized client, CLI user, agent, or module can inspect all currently open
 | `aio run … --detach -- <指令>` | `run.start` 带 `upstream: { person: <本地的人> }`，马上返回；`aio wait <runId>`、`aio notify` 告诉你结果。运行已经在跑、你还不是它的等待者时，另发 `wait.add` 给你登记一个。没有 feature `waits` 的守护进程上拒绝（退出码 69），等待已满退出码 75 |
 | `aio wait <会话键 \| runId> [--for …] [--timeout …] [--route owner] [--detach [--until turn\|end] [--waiter <会话键>]]` / `aio wait list \| remove\|stop <id \| 会话键> [--waiter <会话键>] \| resume <id>` / `aio notify [--all] [--follow] [--json] [--no-ack]` / `aio input --notify` | 本地客户端帧 `wait.*`、`notices.*`（§4.15、§4.38、§4.40）；`--detach` 登记持久化 watch 并立即返回（会话默认 `--until turn` 一次或 `--until end` 每次直到 `aio wait stop`，`run:` 默认 `--until end` 等运行结束；人等待者写入 `aio notify`，`--waiter <会话键>` 投递到该会话投递队列）；`aio wait` 阻塞模式遇到 `needs_you` 退出 10 |
 | `aio requests [--session <key>] [--json]` | `requests.list` (§4.38); lists open pending requests across sessions (exits 65 `not_found`, 69 older daemon, 77 not allowed) |
+| `aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]` | `deliveries.list` (§4.41, FD-2); lists durable feed channel delivery receipts (exits 69 older daemon, 77 not allowed) |
 | `aio tell <target> <line…> [--body …] [--from …] [--id …] [--json]` / `aio ask <target> <line…> [--waiter …] [--json]` | `session.tell`（notice, `expect: "none"`, never needs a waiter; exits 0 delivered/queued, 65 unknown_recipient/self, 75 rate/loop, 77 shared_session） / `session.ask`（request, `expect: "reply"`, requires waiter else 65 `no_waiter`）（§4.35） |
 | `aio listen [--once] [--wait] [--timeout <dur>] [--target <key>] [--json]` / `aio listen add\|status\|stop\|next\|consent\|timer …` | `listen.*`（§4.35）：attach/inspect/stop listeners, claim/long-poll batches (exit 124 on timeout), manage echo-proved pane consent, and arm/list/cancel durable follow-up timers |
 | `aio dispatched [--by <session>] [--of <session>] [--orphaned] [--active] [--limit <n>] [--json]` | `dispatched.list` (§4.37, EX-9); lists durable dispatch records (`--by` forward, `--of` reverse, `--orphaned` waited on by nobody); `aio run --by` and `aio new --by` default to `$AIO_SESSION_KEY` |

@@ -30,8 +30,11 @@ import type {
   BodyOf,
   ChannelAdapter,
   ClientCommand,
+  DeliveriesListAnswer,
+  DeliveriesListQuery,
   DispatchedAnswer,
   DispatchedQuery,
+  FeedDelivery,
   ExternalCalloutAnswer,
   ExternalCalloutArgs,
   ExternalSender,
@@ -223,7 +226,7 @@ export interface ModuleRegistryOptions {
 export const KERNEL_CAPABILITIES: readonly string[] = [
   'log', 'events', 'head', 'appendNative', 'sessions', 'status', 'stopping', 'policy', 'records', 'db', 'topics', 'watches', 'live', 'agents',
   'router', 'lanes', 'runConfig', 'channelFor', 'resolveRoute', 'send', 'settled', 'outbound', 'hold', 'owner', 'ownerRoute', 'redispatch', 'causeOf', 'explain', 'host',
-  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches',
+  'schedules', 'subscribe', 'subscribeExternal', 'historyExternal', 'blobs', 'placement', 'models', 'dispatches', 'deliveries',
 ];
 
 const MODULE_ID = /^[a-z0-9][a-z0-9._-]*$/;
@@ -1131,6 +1134,10 @@ export interface KernelBackend {
   noticesAck(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.notices.onChange`: subscribe to new rows in the owner's durable feed. */
   onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  /** `KernelContext.deliveries.list`: list durable feed channel delivery receipts (owner-only). */
+  deliveriesList(origin: Origin, opts?: DeliveriesListQuery): Promise<{ ok: true; value: DeliveriesListAnswer } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.deliveries.onChange`: subscribe to live feed channel delivery receipt updates (owner-only). */
+  onDeliveryChange(origin: Origin, fn: (receipt: FeedDelivery) => void): () => void;
   /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
   turnNoticeAfterMs(): number;
   /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
@@ -1539,6 +1546,34 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onChange requires an owner origin`);
         }
         return live().onNoticeChange(origin, fn);
+      },
+    },
+    deliveries: {
+      list: async (origin, opts) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: deliveries.list takes the caller's origin`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: deliveries.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: deliveries.list requires an owner origin`);
+        }
+        const o = isObject(opts) ? opts : {};
+        if (o.noticeSeq !== undefined && (typeof o.noticeSeq !== 'number' || !Number.isInteger(o.noticeSeq) || o.noticeSeq < 0)) {
+          throw new Error(`module ${id}: deliveries.list: noticeSeq must be a non-negative integer`);
+        }
+        if (o.limit !== undefined && (typeof o.limit !== 'number' || !Number.isInteger(o.limit) || o.limit < 1)) {
+          throw new Error(`module ${id}: deliveries.list: limit must be a positive integer`);
+        }
+        return live().deliveriesList(origin, o as DeliveriesListQuery);
+      },
+      onChange: (origin, fn) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: deliveries.onChange takes the caller's origin`);
+        if (typeof fn !== 'function') throw new Error(`module ${id}: deliveries.onChange takes a listener function`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: deliveries.onChange refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: deliveries.onChange requires an owner origin`);
+        }
+        return live().onDeliveryChange(origin, fn);
       },
     },
     waits: {

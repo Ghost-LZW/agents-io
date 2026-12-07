@@ -28,6 +28,7 @@ import {
 } from './reach.js';
 import { ResultFrame } from './wire.js';
 import { DispatchedQueryFields } from './dispatch.js';
+import { DeliveriesListQueryFields } from './deliveries.js';
 import { ExecObservedChild } from './exec-wire.js';
 import { WaitAddFields } from './wait.js';
 import { WatchFilter, WatchMode, WatchSource, WatchSourceKind } from './watch.js';
@@ -704,6 +705,11 @@ export const ClientFrame = Type.Union([
    * a backend key gets `forbidden`.
    */
   Type.Object({ v: V, type: Type.Literal('dispatched.list'), id: Type.String(), ...DispatchedQueryFields }),
+  /**
+   * Durable feed channel delivery receipts (feature `feed.deliveries`, docs/HOSTS.md §4.41, INVARIANTS FD-2).
+   * Owner or host connections only; non-owners and backend keys receive `forbidden`. Value: `DeliveriesListAnswer`.
+   */
+  Type.Object({ v: V, type: Type.Literal('deliveries.list'), id: Type.String(), ...DeliveriesListQueryFields }, { additionalProperties: false }),
   /**
    * The connection's person's feed of notices. Value: `NoticesReadResult`: unread rows (every row
    * with `all`) with `seq > after`, oldest first, at most `limit` (default 100); only those of
@@ -1614,7 +1620,7 @@ export const ServerFrame = Type.Union([
    * `placement`: its `Placement`, feature `session.placement`); sessions → `SessionInfo[]`; client.features →
    * `ClientFeatures`; machines → `MachinesAnswer`; session.create → `SessionCreateAnswer`; models → `ModelsAnswer`; session.config, session.config.set → `SessionConfig`; sessions.past → `SessionsPastAnswer`; session.archive → `SessionArchiveAnswer`; session.rename → `SessionRenameAnswer`; session.close → `SessionCloseAnswer`; session.read → `SessionReadAnswer`; topic.list → `Topic[]`; topic.switch →
    * `TopicSwitchResult`; tui.attach → `TuiAttach`; module.connect → the module's value; wait.add, wait.remove, wait.resume →
-   * `Wait`; wait.list → `Wait[]`; dispatched.list → `DispatchedAnswer`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
+   * `Wait`; wait.list → `Wait[]`; dispatched.list → `DispatchedAnswer`; deliveries.list → `DeliveriesListAnswer`; notices.read → `NoticesReadResult`; notices.ack → `{ acked }`; others → `{}`. Errors carry the lane's
    * reason as `code` (`forbidden`, `not_eligible`, `no_active_turn`, …; `op_id_conflict`).
    */
   ClientResultFrame,
@@ -1626,5 +1632,5 @@ export const ServerFrame = Type.Union([
 export type ServerFrame = Static<typeof ServerFrame>;
 
 export { SessionDiffFileAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionItemDiffAnswer };
-export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
+export const CLIENT_FRAME_TYPES = ['command', 'sessions', 'client.features', 'machines', 'session.create', 'models', 'session.config', 'session.config.set', 'sessions.past', 'session.archive', 'session.rename', 'session.info', 'session.files', 'session.item.diff', 'session.diff.file', 'requests.list', 'session.git.status', 'session.git.diff', 'session.fs.list', 'session.fs.read', 'session.fs.find', 'session.close', 'session.adopt', 'session.history', 'session.read', 'session.tell', 'session.ask', 'listen.add', 'listen.list', 'listen.stop', 'listen.next', 'listen.consent', 'listen.timer.add', 'listen.timer.list', 'listen.timer.cancel', 'watch.add', 'watch.remove', 'watch.list', 'wait.add', 'wait.remove', 'wait.resume', 'wait.list', 'dispatched.list', 'deliveries.list', 'notices.read', 'notices.ack', 'topic.list', 'topic.switch', 'tui.attach', 'module.connect'] as const;
 export const SERVER_FRAME_TYPES = ['result', 'event', 'closed'] as const;

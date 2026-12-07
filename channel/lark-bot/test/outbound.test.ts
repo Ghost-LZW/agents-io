@@ -167,3 +167,107 @@ describe('routes of another account (several bots in one daemon)', () => {
     await run.done;
   });
 });
+
+describe('providerConversationId and req: card toast', () => {
+  it('returns providerConversationId when Lark create returns chat_id #FD-1', async () => {
+    const { lark, adapter } = make();
+    const orig = lark.client.im.v1.message.create;
+    lark.client.im.v1.message.create = async (p) => {
+      const res = await orig(p);
+      return { ...res, data: { ...res.data, chat_id: 'oc_canonical_dm' } };
+    };
+    const r = await adapter.send({ channel: 'lark-bot', account: 'acct', conversationId: 'ou_user_1' }, { text: 'hello' }, { operationId: 'op-conv' });
+    expect(r.providerConversationId).toBe('oc_canonical_dm');
+  });
+
+  it('returns toast feedback for req: approval card clicks #FD-4', async () => {
+    const { lark, adapter } = make();
+    const run = startAdapter(adapter, {
+      emit: async () => ({ accepted: true, actionResult: { ok: true } }),
+    });
+    await tick();
+    const toastOk = await lark.fire('card.action.trigger', {
+      event_id: 'ev_req_1',
+      open_id: 'ou_1',
+      operator: { open_id: 'ou_1', union_id: 'on_1' },
+      action: { value: { actionId: 'req:r1:allow_once' } },
+      context: { open_message_id: 'om_card', open_chat_id: 'oc_chat' },
+    });
+    expect(toastOk).toEqual({ toast: { type: 'success', content: '已处理' } });
+    run.ctl.abort();
+    await run.done;
+
+    const { lark: lark2, adapter: adapter2 } = make();
+    const run2 = startAdapter(adapter2, {
+      emit: async () => ({ accepted: true, actionResult: { ok: false, reason: 'not_eligible' } }),
+    });
+    await tick();
+    const toastErr = await lark2.fire('card.action.trigger', {
+      event_id: 'ev_req_2',
+      open_id: 'ou_2',
+      operator: { open_id: 'ou_2', union_id: 'on_2' },
+      action: { value: { actionId: 'req:r1:deny' } },
+      context: { open_message_id: 'om_card', open_chat_id: 'oc_chat' },
+    });
+    expect(toastErr).toEqual({ toast: { type: 'error', content: '你没有权限操作此请求' } });
+    run2.ctl.abort();
+    await run2.done;
+  });
+
+  it('returns providerConversationId from sendProcess patch fallback and leaves standalone cards untouched in flat() #FD-1 #FD-5', async () => {
+    const lark = new FakeLark();
+    delete (lark.client as { cardkit?: unknown }).cardkit;
+    const origCreate = lark.client.im.v1.message.create;
+    lark.client.im.v1.message.create = async (p) => {
+      const res = await origCreate(p);
+      return { ...res, data: { ...res.data, chat_id: 'oc_proc_dm' } };
+    };
+    const adapter = new LarkBotAdapter({ ...cfg, process: 'panels' }, { deps: lark.deps });
+    const procRes = await adapter.send(
+      { channel: 'lark-bot', account: 'acct', conversationId: 'ou_user_1' },
+      {
+        text: 'working',
+        progress: { turnId: 't1', status: 'running', steps: [], answer: '', answerFinal: false },
+      },
+      { operationId: 'op-proc-patch' },
+    );
+    expect(procRes.providerConversationId).toBe('oc_proc_dm');
+
+    // Under process: 'off' (and processDmUsers), standalone cards without progress must keep status & details intact.
+    const { lark: flatLark, adapter: flatAdapter } = make({ process: 'off', processDmUsers: ['on_other'], locale: 'en' });
+    const sent = await flatAdapter.send(
+      { channel: 'lark-bot', account: 'acct', conversationId: 'ou_alice' },
+      {
+        text: 'Approval needed: Run command\nAnswer in terminal or client.',
+        sections: [
+          { kind: 'body', text: 'Approval needed: Run command\nAnswer in terminal or client.' },
+          { kind: 'details', text: 'echo hi', collapsed: true },
+          { kind: 'status', text: 'Answer in terminal or client.' },
+          { kind: 'footer', text: 'main (s:1)' },
+        ],
+      },
+      { operationId: 'op-ro-card' },
+    );
+    const createdCard = JSON.parse(flatLark.messages[0]!.content);
+    expect(JSON.stringify(createdCard)).not.toContain('Working…');
+    expect(JSON.stringify(createdCard)).toContain('Answer in terminal or client.');
+    expect(JSON.stringify(createdCard)).toContain('echo hi');
+
+    await flatAdapter.edit(
+      { channel: 'lark-bot', account: 'acct', conversationId: 'oc_proc_dm' },
+      sent.providerMessageId!,
+      {
+        text: 'Run command — Allowed once',
+        sections: [
+          { kind: 'body', text: 'Run command — Allowed once' },
+          { kind: 'status', text: 'Allowed once' },
+          { kind: 'footer', text: 'main (s:1)' },
+        ],
+      },
+      { operationId: 'op-ro-close', sequence: 1 },
+    );
+    const patched = flatLark.messages[0]!.patches[0]!;
+    expect(patched).not.toContain('Working…');
+    expect(patched).toContain('Allowed once');
+  });
+});

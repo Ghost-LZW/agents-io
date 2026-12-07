@@ -81,5 +81,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     out({ v: 1, type: 'result', id: f.id, ok: true });
   } else if (mode === 'noisy' && f.type === 'send') {
     out({ v: 1, type: 'result', id: f.id, ok: true, value: { providerMessageId: 'raw-1' } });
+  } else if (mode === 'richsend' && f.type === 'send') {
+    out({
+      v: 1,
+      type: 'result',
+      id: f.id,
+      ok: true,
+      value: {
+        providerMessageId: 'raw-1',
+        providerMessageIds: ['raw-1', 'raw-2'],
+        providerThreadId: 'th-1',
+        providerConversationId: 'conv-canon',
+      },
+    });
   }
 }

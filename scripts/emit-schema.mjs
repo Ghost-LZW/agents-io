@@ -22,6 +22,8 @@ const names = [
   'Listener', 'ListenItem', 'ListenTimer', 'ListenConsent', 'SessionTellResult', 'SessionAskResult', 'ListenListResult', 'ListenNextResult',
   // Dispatches (HOSTS §4.37; EX-9)
   'DispatchRecord', 'DispatchedQuery', 'DispatchedAnswer',
+  // Feed channel deliveries (HOSTS §4.41; FD-1..FD-5)
+  'FeedDeliveryStatus', 'FeedDeliveryCategory', 'FeedRouteCategory', 'FeedDelivery', 'DeliveriesListQuery', 'DeliveriesListAnswer',
   // Host request result values
   'HostHelloResult', 'BindingsPutResult', 'BindingsGetResult', 'RunStartResult', 'RunCancelResult', 'RunEnded', 'DeliverResult',
   'InputVerifyResult', 'InboundReadResult', 'InboundAckResult', 'InboundAnswer', 'RouteCalloutAnswer', 'FrontCalloutAnswer', 'SessionPrepareResult',

@@ -6,8 +6,8 @@ import { constants as osConstants } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Attention, BodyOf, Decision, DiffFilePatch, DispatchRecord, DispatchedQuery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
-import { DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import type { Attention, BodyOf, Decision, DeliveriesListAnswer, DeliveriesListQuery, DiffFilePatch, DispatchRecord, DispatchedQuery, FeedDelivery, ExplainResult, GitDiffScope, InputSource, ListenChannelVia, ListenKind, LoopGuardTrip, ModelsAnswer, ModuleCliCommand, OpenRequest, PlacementMachine, RenderedMessage, ReplyRoute, RequestsListAnswer, RouteExplanation, RunEnded, RunStart, RefTarget, SessionArchiveAnswer, SessionCreateAnswer, SessionDiffFileAnswer, SessionFilesAnswer, SessionFsFindAnswer, SessionFsListAnswer, SessionFsReadAnswer, SessionGitDiffAnswer, SessionGitStatusAnswer, SessionHistoryAnswer, SessionInfoAnswer, SessionItemDiffAnswer, SessionReadAnswer, SessionReadQuery, SessionsPastAnswer, SessionsPastQuery, SessionEvent, SessionInfo, SessionLaunch, SessionScope, Tier, Topic, TopicSwitchResult, TuiAttach, Wait, WaitEvent, WaitNotice, Waiter, TenantView } from '@agents-io/protocol';
+import { DELIVERIES_LIMIT_MAX, DISPATCH_LIMIT_MAX, LISTEN_CHANNELS, LISTEN_KINDS, READ_PAGE_LIMIT_DEFAULT, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import { runAttach } from './attach.js';
 import { handOver } from './exec.js';
 import {
@@ -105,6 +105,9 @@ local ends (as the local principal)
                                                                        --no-ack; --json: one notice per line)
   aio requests  [--session <key>] [--json]                            (open pending requests across sessions, oldest first;
                                                                        --json: { requests }; 65 not_found, 69 older daemon, 77 not allowed)
+  aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]
+                                                                      (durable feed channel delivery receipts, newest first;
+                                                                       --json: { deliveries }; 69 older daemon, 77 not allowed)
   aio tell      <target> <line…> [--body <text>] [--from <session>] [--id <id>] [--json]
                                                                       (send a fire-and-forget NOTICE (expect: none) to another session;
                                                                        never requires a waiter; reports delivered, queued, or unknown_recipient;
@@ -308,6 +311,7 @@ const EXAMPLES: Record<string, string[]> = {
   features: ['aio features | grep -x session.close'],
   wait: ['aio wait main --for turn --timeout 30m --json', 'aio wait list --waiter me --json'],
   dispatched: ['aio dispatched --by s:coder:abc123 --json', 'aio dispatched --of run:fix-1 --json', 'aio dispatched --orphaned'],
+  deliveries: ['aio deliveries --session local:main --json', 'aio deliveries --request req_1 --limit 20'],
   notify: ['aio notify --json', 'aio notify --follow --json'],
   watch: ['aio watch add --session main channel=lark-bot conversation=group mode=digest every=30m', 'aio watch list --json'],
   archive: ['aio archive s:coder:abc123 s:coder:def456 --dry-run', 'aio archive s:coder:abc123 --json'],
@@ -523,6 +527,7 @@ export function parseCli(argv: string[]): CliArgs {
         max: { type: 'string' },
         hop: { type: 'string' },
         item: { type: 'string' },
+        request: { type: 'string' },
         path: { type: 'string' },
         cursor: { type: 'string' },
         'max-lines': { type: 'string' },
@@ -1656,6 +1661,74 @@ export function formatRequestLines(r: RequestsListAnswer): string[] {
  * `aio requests [--session <key>] [--json]` (feature `requests.list`).
  * Exit codes: 0; 2 usage; 65 refused (`not_found`, `invalid_frame`); 69 no daemon or older daemon; 77 not allowed.
  */
+async function deliveriesSupported(client: LocalClient): Promise<boolean> {
+  try {
+    const f = await client.features();
+    if (f.includes('feed.deliveries')) return true;
+    console.error('aio deliveries: this daemon is older: it has no feed.deliveries (upgrade it)');
+    return false;
+  } catch (e) {
+    if (e instanceof CommandError && (e.code === 'invalid_frame' || e.code === 'unsupported')) {
+      console.error('aio deliveries: this daemon is older: it has no feed.deliveries (upgrade it)');
+      return false;
+    }
+    throw e;
+  }
+}
+
+/** Human-readable lines for `aio deliveries` (feature `feed.deliveries`). */
+export function formatDeliveryLines(r: DeliveriesListAnswer): string[] {
+  if (r.deliveries.length === 0) return ['(no deliveries)'];
+  return r.deliveries.map((d: FeedDelivery) => {
+    const where = d.closedWhere ? ` (${escapeTerminalPath(d.closedWhere)})` : '';
+    const item = escapeTerminalPath(d.requestId ?? (d.noticeSeq !== undefined ? `notice:${d.noticeSeq}` : d.itemKey));
+    return `${escapeTerminalPath(d.id)}	${d.status}${where}	${d.category}	${escapeTerminalPath(d.target)}	${escapeTerminalPath(d.sessionKey)}	${item}`;
+  });
+}
+
+/**
+ * `aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]` (feature `feed.deliveries`).
+ * Exit codes: 0; 2 usage; 65 refused; 69 no daemon or older daemon; 77 not allowed.
+ */
+async function deliveriesCmd(a: CliArgs): Promise<number> {
+  if (a.rest.length > 0) throw new ConfigError('usage: aio deliveries [--session <key>] [--request <id>] [--item <key>] [--limit <n>] [--json]');
+  const rawLimit = str(a, 'limit');
+  const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > DELIVERIES_LIMIT_MAX)) {
+    throw new ConfigError(`aio deliveries: --limit must be 1 to ${DELIVERIES_LIMIT_MAX}`);
+  }
+  const q: DeliveriesListQuery = {
+    ...(str(a, 'session') !== undefined ? { sessionKey: str(a, 'session')! } : {}),
+    ...(str(a, 'request') !== undefined ? { requestId: str(a, 'request')! } : {}),
+    ...(str(a, 'item') !== undefined ? { itemKey: str(a, 'item')! } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+  const client = await LocalClient.connect(socketOf(a));
+  try {
+    try {
+      const r = await client.deliveriesList(q);
+      if (a.values.json) {
+        console.log(JSON.stringify(r, null, 2));
+      } else {
+        for (const line of formatDeliveryLines(r)) console.log(line);
+      }
+      return 0;
+    } catch (e) {
+      if (!(e instanceof CommandError)) throw e;
+      if (e.code === 'invalid_frame' || e.code === 'unsupported') {
+        if (!(await deliveriesSupported(client))) return 69;
+        console.error(e.message);
+        return 65;
+      }
+      console.error(e.message);
+      if (e.code === 'forbidden' || e.code === 'unauthorized' || e.code === 'not_allowed') return 77;
+      return exitCodeFor(e);
+    }
+  } finally {
+    client.close();
+  }
+}
+
 async function requestsCmd(a: CliArgs): Promise<number> {
   if (a.rest.length > 0) throw new ConfigError('usage: aio requests [--session <key>] [--json]');
   const sessionKey = str(a, 'session');
@@ -4328,7 +4401,7 @@ async function conversationCmd(a: CliArgs): Promise<number> {
   }
 }
 
-const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
+const COMMANDS: Record<string, (a: CliArgs) => Promise<number>> = { serve, tenant: tenantCmd, attach, tui, input, new: newSession, models, model: (a) => runConfigCmd(a, 'model'), effort: (a) => runConfigCmd(a, 'effort'), sessions, archive: (a) => archiveCmd(a, true), unarchive: (a) => archiveCmd(a, false), rename: renameCmd, info: infoCmd, files: filesCmd, diff: diffCmd, git: gitCmd, fs: fsCmd, requests: requestsCmd, deliveries: deliveriesCmd, close: closeCmd, session: sessionCmd, watch, wait: waitCmd, dispatched: dispatchedCmd, notify: notifyCmd, tell: tellCmd, ask: askCmd, listen: listenCmd, answer: answerCmd, run: runCmd, send, tail, ack, redispatch, schedule, bindings, explain, verify, backend, replay, fault, 'console-link': consoleLink, console: consoleLink, stop: stopCmd, choose: chooseCmd, plan: planCmd, topic: topicCmd, topics: topicCmd, events: eventsCmd, machines: machinesCmd, features: featuresCmd, compact: compactCmd, prewarm: prewarmCmd, history: historyCmd, blob: blobCmd, overview: overviewCmd, scopes: scopesCmd, 'message-ack': messageAckCmd, conversation: conversationCmd };
 
 /**
  * A command a built-in harness kind adds (`HarnessModule.cli`; Claude Code's `tui-bridge`, which its
