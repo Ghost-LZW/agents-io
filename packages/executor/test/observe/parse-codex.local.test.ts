@@ -337,4 +337,109 @@ describe('Codex passive rollout parser (observe-only §15)', () => {
     const diff = evs.find((e) => e.body.t === 'diff.updated')!.body as { t: 'diff.updated'; files: unknown[] };
     expect(diff.files).toHaveLength(105);
   });
+
+  it('parses path-keyed object-map FileChange.changes (update/add/delete/move) without leaking paths in title #SI-4', () => {
+    const p = new CodexTranscriptParser({ fileKey: 'cxmap1', cwd: '/home/dev/repo', now: () => 3000 });
+    const evs = [
+      { timestamp: '2026-12-06T10:00:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
+      {
+        timestamp: '2026-12-06T10:00:01.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't1',
+          item: {
+            type: 'FileChange',
+            id: 'exec-1',
+            status: 'completed',
+            changes: {
+              '/home/dev/repo/src/app.ts': {
+                type: 'update',
+                move_path: null,
+                unified_diff: '@@ -5,2 +5,3 @@\n ctx\n-old\n+new1\n+new2\n',
+              },
+              '/home/dev/outside/notes.md': {
+                type: 'add',
+                content: 'line 1\nline 2\nline 3\n',
+              },
+              '/tmp/obsolete.txt': {
+                type: 'delete',
+                content: 'bye\n',
+              },
+              '/home/dev/repo/src/old-name.ts': {
+                type: 'update',
+                move_path: '/home/dev/repo/src/new-name.ts',
+                unified_diff: '@@ -1,1 +1,1 @@\n-a\n+b\n',
+              },
+            },
+          },
+        },
+      },
+      { timestamp: '2026-12-06T10:00:02.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: 'Done.' } },
+    ].flatMap((l) => p.line(l));
+
+    const fc = evs.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'exec-1')!.body as { item: ItemSummary };
+    expect(fc.item.title).toBe('Edit: 4 files');
+    // Card-surviving fields must not embed raw file paths.
+    expect(JSON.stringify({ ...fc.item, inputSummary: undefined, result: undefined, detail: undefined })).not.toMatch(/notes\.md|obsolete\.txt|app\.ts/);
+    expect(fc.item.detail).toEqual({
+      kind: 'file',
+      files: [
+        { path: 'src/app.ts', op: 'edit', added: 2, removed: 1 },
+        { path: '/home/dev/outside/notes.md', op: 'create', added: 3, removed: 0 },
+        { path: '/tmp/obsolete.txt', op: 'delete', added: 0, removed: 1 },
+        { path: 'src/old-name.ts', op: 'move', to: 'src/new-name.ts', added: 1, removed: 1 },
+      ],
+    });
+    const diff = evs.find((e) => e.body.t === 'diff.updated')!.body as { t: 'diff.updated'; files: unknown[] };
+    expect(diff.files).toEqual([
+      { path: 'src/app.ts', added: 2, removed: 1 },
+      { path: '/home/dev/outside/notes.md', added: 3, removed: 0 },
+      { path: '/tmp/obsolete.txt', added: 0, removed: 1 },
+      { path: 'src/new-name.ts', added: 1, removed: 1 },
+    ]);
+
+    // Declined and failed map-keyed items preserve status semantics and never emit counts or diff.updated.
+    const p2 = new CodexTranscriptParser({ fileKey: 'cxmap2', cwd: '/home/dev/repo', now: () => 4000 });
+    const evs2 = [
+      { timestamp: '2026-12-06T10:01:00.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 't2' } },
+      {
+        timestamp: '2026-12-06T10:01:01.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't2',
+          item: {
+            type: 'FileChange',
+            id: 'exec-declined',
+            status: 'declined',
+            changes: { '/home/dev/outside/skip.md': { type: 'add', content: 'nope\n' } },
+          },
+        },
+      },
+      {
+        timestamp: '2026-12-06T10:01:02.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          turn_id: 't2',
+          item: {
+            type: 'FileChange',
+            id: 'exec-failed',
+            status: 'failed',
+            changes: { '/home/dev/outside/fail.md': { type: 'update', unified_diff: '@@ -1,1 +1,1 @@\n-a\n+b\n' } },
+          },
+        },
+      },
+      { timestamp: '2026-12-06T10:01:03.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 't2' } },
+    ].flatMap((l) => p2.line(l));
+    const dec = evs2.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'exec-declined')!.body as { item: ItemSummary };
+    expect(dec.item.status).toBe('declined');
+    expect(dec.item.result?.isError).toBe(false);
+    expect(dec.item.detail).toEqual({ kind: 'file', files: [{ path: '/home/dev/outside/skip.md', op: 'create' }] });
+    const fail = evs2.find((e) => e.body.t === 'item.completed' && e.body.item.itemId === 'exec-failed')!.body as { item: ItemSummary };
+    expect(fail.item.status).toBe('failed');
+    expect(fail.item.result?.isError).toBe(true);
+    expect(evs2.filter((e) => e.body.t === 'diff.updated')).toHaveLength(0);
+  });
 });

@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import {
+  contentToCreateHunks,
   normalizeScopedRecordPath,
   parseApplyPatch,
   type DiffFilePatch,
@@ -11,47 +12,80 @@ import { codexPastInfo } from './past.js';
 
 const MAX_ROLLOUT_SCAN_BYTES = 64 * 1024 * 1024;
 
+function pushRolloutChange(
+  rawPath: string | undefined,
+  c: Record<string, unknown>,
+  out: DiffFilePatch[],
+): void {
+  const kind = c.kind;
+  let kindType: string | undefined;
+  let movePath: string | undefined;
+  if (typeof kind === 'string') kindType = kind;
+  else if (kind && typeof kind === 'object' && !Array.isArray(kind)) {
+    const k = kind as Record<string, unknown>;
+    if (typeof k.type === 'string') kindType = k.type;
+    if (typeof k.move_path === 'string' && k.move_path) movePath = k.move_path;
+    else if (typeof k.movePath === 'string' && k.movePath) movePath = k.movePath;
+  } else if (typeof c.type === 'string') {
+    kindType = c.type;
+  }
+  if (!movePath) {
+    if (typeof c.move_path === 'string' && c.move_path) movePath = c.move_path;
+    else if (typeof c.movePath === 'string' && c.movePath) movePath = c.movePath;
+  }
+  const normKind = kindType?.toLowerCase();
+  const isAdd = normKind === 'add' || normKind === 'create';
+  const isDelete = normKind === 'delete' || normKind === 'remove';
+  const isMove = Boolean(movePath) && !isAdd && !isDelete;
+  const op: DiffPatchOp = isAdd ? 'create' : isDelete ? 'delete' : isMove ? 'move' : 'edit';
+  const target = (isMove ? movePath : undefined) || rawPath || '';
+  const rawDiff =
+    typeof c.unified_diff === 'string' && c.unified_diff.trim()
+      ? c.unified_diff
+      : typeof c.diff === 'string' && c.diff.trim()
+        ? c.diff
+        : typeof c.patch === 'string' && c.patch.trim()
+          ? c.patch
+          : '';
+  const parsed = rawDiff ? parseApplyPatch(rawDiff, target, op) : [];
+  if (parsed.length > 0) {
+    for (const p of parsed) {
+      const keepParsedMove = !isMove && p.op === 'move' && Boolean(p.fromPath && p.path);
+      const resolvedPath = isMove
+        ? target
+        : parsed.length === 1 && target && !keepParsedMove
+          ? target
+          : p.path || target;
+      out.push({
+        ...p,
+        path: resolvedPath,
+        op: isMove ? 'move' : p.op || op,
+        ...(isMove && rawPath ? { fromPath: rawPath } : {}),
+      });
+    }
+  } else if (target && typeof c.content === 'string' && (op === 'create' || op === 'delete')) {
+    const built = contentToCreateHunks(c.content, op);
+    out.push({ path: target, op, hunks: built.hunks, added: built.added, removed: built.removed });
+  } else if (target && isMove && rawPath) {
+    out.push({ path: target, op: 'move', fromPath: rawPath, hunks: [] });
+  }
+}
+
 function extractRolloutFileChangePatches(item: Record<string, unknown>): DiffFilePatch[] {
   const out: DiffFilePatch[] = [];
   if (Array.isArray(item.changes)) {
     for (const raw of item.changes) {
-      if (!raw || typeof raw !== 'object') continue;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const c = raw as Record<string, unknown>;
-      const rawPath = typeof c.path === 'string' ? c.path : undefined;
-      const kind = c.kind;
-      let kindType: string | undefined;
-      let movePath: string | undefined;
-      if (typeof kind === 'string') kindType = kind;
-      else if (kind && typeof kind === 'object') {
-        const k = kind as Record<string, unknown>;
-        if (typeof k.type === 'string') kindType = k.type;
-        if (typeof k.move_path === 'string' && k.move_path) movePath = k.move_path;
-        else if (typeof k.movePath === 'string' && k.movePath) movePath = k.movePath;
-      }
-      const isMove = Boolean(movePath);
-      const op: DiffPatchOp =
-        kindType === 'add' || kindType === 'create'
-          ? 'create'
-          : kindType === 'delete' || kindType === 'remove'
-            ? 'delete'
-            : isMove
-              ? 'move'
-              : 'edit';
-      const target = movePath || rawPath || '';
-      const rawDiff = typeof c.diff === 'string' ? c.diff : typeof c.patch === 'string' ? c.patch : '';
-      const parsed = rawDiff ? parseApplyPatch(rawDiff, target, op) : [];
-      if (parsed.length > 0) {
-        for (const p of parsed) {
-          out.push({
-            ...p,
-            path: p.path || target,
-            op: isMove ? 'move' : p.op || op,
-            ...(isMove && rawPath ? { fromPath: p.fromPath || rawPath } : {}),
-          });
-        }
-      } else if (target && isMove && rawPath) {
-        out.push({ path: target, op: 'move', fromPath: rawPath, hunks: [] });
-      }
+      const rawPath = typeof c.path === 'string' && c.path ? c.path : undefined;
+      pushRolloutChange(rawPath, c, out);
+    }
+  } else if (item.changes && typeof item.changes === 'object') {
+    for (const [keyPath, raw] of Object.entries(item.changes as Record<string, unknown>)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const c = raw as Record<string, unknown>;
+      const rawPath = typeof c.path === 'string' && c.path ? c.path : keyPath || undefined;
+      pushRolloutChange(rawPath, c, out);
     }
   }
   if (out.length === 0) {
@@ -149,12 +183,13 @@ export async function readCodexItemDiffFile(
           const fNorm = patch.fromPath ? normalizeScopedRecordPath(patch.fromPath, rolloutCwd) : undefined;
           const fRel = fNorm ? (fNorm.inside ? fNorm.path : fNorm.displayPath ?? patch.fromPath) : undefined;
           if (pRel === wantRel || fRel === wantRel || patch.path === q.path) {
+            const hasContent = patch.hunks.length > 0 || patch.op === 'move';
             entries.push({
               ...(rawId ? { itemId: rawId } : {}),
               ...(currentTurn ? { turnId: currentTurn } : {}),
               ...(ts !== undefined && Number.isFinite(ts) ? { ts } : {}),
-              available: patch.hunks.length > 0,
-              ...(patch.hunks.length === 0 ? { reason: 'no_content' } : {}),
+              available: hasContent,
+              ...(!hasContent ? { reason: 'no_content' } : {}),
               patch,
             });
           }

@@ -317,4 +317,139 @@ describe('executor observe item diff readers (#SI-9)', () => {
     expect(agByTilde.entries).toHaveLength(1);
     expect(agByTilde.entries![0]!.patch!.hunks[0]!.lines.some((l) => l.kind === 'add' && l.text === 'new')).toBe(true);
   });
+
+  it('extracts Codex rollout FileChange items when changes is a path-keyed object map (update/add/delete/move) #SI-9', async () => {
+    const dir = tmp();
+    const home = homedir();
+    const outUpdate = join(home, 'demo-outside-notes', 'guide.md');
+    const outUpdateTilde = '~/demo-outside-notes/guide.md';
+    const outAdd = join(home, 'demo-outside-notes', 'new-file.txt');
+    const outDel = '/tmp/demo-removed-file.txt';
+    const outMoveFrom = '/tmp/demo-old-name.txt';
+    const outMoveTo = '/tmp/demo-new-name.txt';
+
+    const codexFile = join(dir, 'codex-map.jsonl');
+    writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'thr_map', cwd: '/work/proj' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: {
+              type: 'FileChange',
+              id: 'exec-map-1',
+              status: 'completed',
+              changes: {
+                [outUpdate]: {
+                  type: 'update',
+                  move_path: null,
+                  unified_diff: '@@ -10,2 +10,3 @@\n line10\n-old11\n+new11\n+new12\n',
+                },
+                [outAdd]: {
+                  type: 'add',
+                  content: 'first\nsecond\n',
+                },
+                [outDel]: {
+                  type: 'delete',
+                  content: 'gone\n',
+                },
+                [outMoveFrom]: {
+                  type: 'update',
+                  move_path: outMoveTo,
+                  unified_diff: '@@ -1,1 +1,1 @@\n-from\n+to\n',
+                },
+              },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const byItem = await readObservedItemDiff('codex', codexFile, { itemId: 'exec-map-1', cwd: '/work/proj' });
+    expect(byItem.found).toBe(true);
+    expect(byItem.files).toHaveLength(4);
+    expect(byItem.files[0]).toMatchObject({ path: outUpdate, op: 'edit', added: 2, removed: 1 });
+    expect(byItem.files[0]!.hunks[0]!.oldStart).toBe(10);
+    expect(byItem.files[1]).toMatchObject({ path: outAdd, op: 'create', added: 2, removed: 0 });
+    expect(byItem.files[1]!.hunks[0]!.lines.map((l) => l.text)).toEqual(['first', 'second']);
+    expect(byItem.files[2]).toMatchObject({ path: outDel, op: 'delete', added: 0, removed: 1 });
+    expect(byItem.files[3]).toMatchObject({ path: outMoveTo, fromPath: outMoveFrom, op: 'move', added: 1, removed: 1 });
+
+    const byPath = await readObservedItemDiff('codex', codexFile, { path: outUpdateTilde, cwd: '/work/proj' });
+    expect(byPath.found).toBe(true);
+    expect(byPath.entries).toHaveLength(1);
+    expect(byPath.entries![0]!.itemId).toBe('exec-map-1');
+    expect(byPath.entries![0]!.available).toBe(true);
+    expect(byPath.entries![0]!.patch!.added).toBe(2);
+
+    // Edge cases: relative ---/+++ headers must not override canonical outside map key or move_path;
+    // pure moves without unified_diff remain available on q.path; empty add/delete content and declined items handled cleanly.
+    const edgeFile = join(dir, 'codex-map-edge.jsonl');
+    const outHeadered = join(home, 'demo-outside-notes', 'headered.md');
+    const pureMoveFrom = '/tmp/demo-pure-from.txt';
+    const pureMoveTo = '/tmp/demo-pure-to.txt';
+    const emptyAdd = '/tmp/demo-empty-add.txt';
+    writeFileSync(
+      edgeFile,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'thr_edge', cwd: '/work/proj' } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: {
+              type: 'FileChange',
+              id: 'exec-declined',
+              status: 'declined',
+              changes: { [outHeadered]: { type: 'update', unified_diff: '@@ -1,1 +1,1 @@\n-x\n+y\n' } },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: {
+              type: 'FileChange',
+              id: 'exec-edge-1',
+              status: 'completed',
+              changes: {
+                [outHeadered]: {
+                  type: 'update',
+                  move_path: null,
+                  unified_diff: '--- a/headered.md\n+++ b/headered.md\n@@ -1,1 +1,1 @@\n-a\n+b\n',
+                },
+                [pureMoveFrom]: {
+                  type: 'update',
+                  move_path: pureMoveTo,
+                  unified_diff: '',
+                },
+                [emptyAdd]: {
+                  type: 'add',
+                  content: '',
+                },
+              },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    expect((await readObservedItemDiff('codex', edgeFile, { itemId: 'exec-declined', cwd: '/work/proj' })).found).toBe(false);
+    const edgeByItem = await readObservedItemDiff('codex', edgeFile, { itemId: 'exec-edge-1', cwd: '/work/proj' });
+    expect(edgeByItem.found).toBe(true);
+    expect(edgeByItem.files[0]!.path).toBe(outHeadered);
+    expect(edgeByItem.files[1]).toMatchObject({ path: pureMoveTo, fromPath: pureMoveFrom, op: 'move', hunks: [] });
+    expect(edgeByItem.files[2]).toMatchObject({ path: emptyAdd, op: 'create', added: 0, removed: 0, hunks: [] });
+
+    const headeredByTilde = await readObservedItemDiff('codex', edgeFile, { path: '~/demo-outside-notes/headered.md', cwd: '/work/proj' });
+    expect(headeredByTilde.found).toBe(true);
+    expect(headeredByTilde.entries).toHaveLength(1);
+    const pureMoveByPath = await readObservedItemDiff('codex', edgeFile, { path: pureMoveTo, cwd: '/work/proj' });
+    expect(pureMoveByPath.found).toBe(true);
+    expect(pureMoveByPath.entries![0]!.available).toBe(true);
+  });
 });
