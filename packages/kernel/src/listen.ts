@@ -58,8 +58,12 @@ export interface KernelListenDeps {
   knownTarget(target: string): boolean;
   isSharedSession(target: string): boolean;
   targetInfo(target: string): TargetInfo | undefined;
-  /** Deliver a batch of items as ONE queued `system` input to a hosted session (WN-3). */
-  deliverSystemInput(target: string, text: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
+  /**
+   * Deliver a batch of items as ONE queued `system` input to a hosted session (WN-3).
+   * Call `markDelivered` inside `CommandHooks.decided` (`Hub.batch`) so `input.admitted` and
+   * `listen_items.state = 'delivered'` commit atomically on the shared SQLite DB.
+   */
+  deliverSystemInput(target: string, text: string, items: ListenItem[], markDelivered?: () => void): Promise<PushDeliveryOutcome>;
   /** Type ONE framed line (≤ 200 chars) into an echo-consented observed pane via the checked OV-4 path. */
   deliverPaneLine(target: string, line: string, items: ListenItem[]): Promise<PushDeliveryOutcome>;
   /** Optional hook for `exit` channel wake on harnesses that support exit-and-relaunch. */
@@ -106,7 +110,7 @@ export class KernelListen {
       ...(d.db ? { db: d.db } : {}),
       ...(d.now ? { now: d.now } : {}),
       ...(d.limits ? { limits: d.limits } : {}),
-      onDeliver: (listener, items) => this.handlePushDeliver(listener, items),
+      onDeliver: (listener, items, markDelivered) => this.handlePushDeliver(listener, items, markDelivered),
       onListenerEnded: (listener) => this.handleListenerEnded(listener),
       onError: (err, ctx) => d.log('warn', `listen ${ctx}: ${(err as Error).message}`),
     });
@@ -588,7 +592,11 @@ export class KernelListen {
 
   // ---- Internal delivery & wait integration -------------------------------
 
-  private async handlePushDeliver(listener: Listener, items: ListenItem[]): Promise<PushDeliveryOutcome> {
+  private async handlePushDeliver(
+    listener: Listener,
+    items: ListenItem[],
+    markDelivered?: (itemIds?: readonly string[]) => number,
+  ): Promise<PushDeliveryOutcome> {
     const target = listener.target;
     // Re-check shared_session at delivery time (RF-16).
     if (this.d.isSharedSession(target)) return 'deferred';
@@ -611,7 +619,11 @@ export class KernelListen {
 
     if (via === 'input') {
       const text = formatListenSystemInput(items);
-      return this.d.deliverSystemInput(target, text, items);
+      const ids = items.map((i) => i.id);
+      return this.d.deliverSystemInput(target, text, items, () => {
+        if (markDelivered) markDelivered(ids);
+        else this.manager.markDelivered(ids);
+      });
     }
 
     return 'deferred';

@@ -255,6 +255,7 @@ import {
   topicContext,
   topicView,
   handoverRefusal,
+  HOST_RESTARTED,
   settleLeftoverInputs,
   withholding,
   isSnapshotEvent,
@@ -628,6 +629,8 @@ const DAEMON_VERSION: string = (() => {
 
 /** Local ends post to this route; no adapter renders it, they read the stream instead. */
 /** `Gateway.accept`'s refusal while stopping: "not now", never `permanent` (IN-7). */
+/** Error returned by `Gateway.accept` while starting up; channels treat it as retryable (IN-7). */
+const GATEWAY_STARTING = 'gateway starting';
 const GATEWAY_STOPPING = 'gateway stopping';
 
 /**
@@ -1311,7 +1314,7 @@ export class Gateway {
       knownTarget: (target) => this.knownListenTarget(target),
       isSharedSession: (target) => (rl?.isSharedSession ? rl.isSharedSession(target) : this.isSharedListenSession(target)),
       targetInfo: (target) => (rl?.targetInfo ? rl.targetInfo(target) : this.listenTargetInfo(target)),
-      deliverSystemInput: (target, text, items) => this.deliverListenSystemInput(target, text, items),
+      deliverSystemInput: (target, text, items, markDelivered) => this.deliverListenSystemInput(target, text, items, markDelivered),
       deliverPaneLine: (target, line, items) => (rl?.deliverPaneLine ? rl.deliverPaneLine(target, line, items) : this.deliverListenPaneLine(target, line)),
       checkPaneEcho: (target, code) => (rl?.checkPaneEcho ? rl.checkPaneEcho(target, code) : this.checkListenPaneEcho(target, code)),
       mayOperate: async (target, origin) => (await this.policy.control({ sessionKey: target, op: 'interrupt', origin })) === 'allow',
@@ -1881,26 +1884,33 @@ export class Gateway {
         const url = await gw.mcp.listen();
         gw.log('info', `host MCP output tools on ${url}`);
       }
+      // Step 1: gate inbound traffic until recovery completes (retryable per IN-7).
+      gw.refusingInboundReason = GATEWAY_STARTING;
+      gw.refusingInbound = true;
+      // Step 2: settle dangling runs/dispatches, bring waits/watches/config schedules online.
       gw.watches.start();
       gw.runs.settleAllDangling();
       // Settle any pre-turn.started dangling run dispatches left active by a crashed daemon.
       gw.dispatches.settleDanglingRuns();
       // After the dangling runs are settled: every active wait is told what its child did meanwhile (WN-2).
       gw.waits.start();
-      // Start durable timers and kick any pending wake deliveries after waits are online.
-      gw.listen.start();
-      // Sends an earlier process left in flight: unknown, never resent (decision 13).
-      for (const r of gw.outbox.recover()) gw.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown, not resent`);
-      // PB-8: queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
-      const left = gw.ingress.resolveDeferred();
-      if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
-      gw.settleLeftoverInputs();
       gw.healObservedAgents();
       await gw.loadConfigWatches();
       gw.loadConfigSchedules();
+      // Step 3: channels initialize for outbound use while inbound remains gated (IN-7).
       await gw.startChannels();
+      // Step 4: sends an earlier process left in flight: unknown, never resent (decision 13).
+      for (const r of gw.outbox.recover()) gw.log('warn', `delivery ${r.operationId} was in flight when the previous daemon stopped; settled unknown, not resent`);
+      // Step 5 (PB-8): queue entries a previous process held back for a backend deliver in flight: that deliver is settled now, one way or the other.
+      const left = gw.ingress.resolveDeferred();
+      if (left.dropped + left.queued) gw.log('info', `${left.dropped + left.queued} queue entr${left.dropped + left.queued === 1 ? 'y' : 'ies'} held back for a backend deliver when the previous daemon stopped: ${left.queued} queued, ${left.dropped} dropped as the backend's own echo`);
+      // Step 6: adopt or settle running turns (gated by adoptionBarrier), then restore queued inputs (RS-6).
       await gw.adoptRunningTurns();
+      // Step 7: reconcile feed deliveries.
       gw.feedDeliverer.start();
+      // Step 8: recovery complete; release inbound traffic.
+      gw.refusingInbound = false;
+      // Step 9: local socket, console, modules, observed leftover cleanup, catalog & panes.
       if (o.listen !== false) {
         gw.server = new LocalServer(gw, o.config.socketPath);
         await gw.server.listen();
@@ -1913,10 +1923,13 @@ export class Gateway {
       if (o.console) await gw.startConsole(o.consoleFactory!);
       // Step 3: after the channels, the local socket and the console (the external MCP endpoint last).
       await gw.modules.start();
+      gw.settleObservedLeftoverInputs();
       // Feature `session.context.limit` (SI-8): warm the local model catalog non-blocking on startup so `sessions` carries catalog windows before any `session.info` call.
       void gw.warmCatalog(LOCAL_MACHINE);
       // Feature `session.pane` (session-placement §5.6 step 1c): pane sessions follow their terminal UIs again (after the modules: their executors').
       gw.reopenPaneSessions();
+      // Step 10: timers, wakes, and schedules fire only once queues, channels, and modules are ready.
+      gw.listen.start();
       // Schedules fire once what they send through runs: the channels, and the modules that send a
       // client's schedule as that client (SC-1: a firing that found none would be over, failed).
       gw.schedules.start();
@@ -2357,14 +2370,14 @@ export class Gateway {
    * gateway pass their `source` (channel-stamping); without one the caller is trusted.
    */
   async accept(env: InboundEnvelope, source?: EmitSource): Promise<IngressResult> {
-    if (this.refusingInbound) return { accepted: false, action: 'invalid', error: GATEWAY_STOPPING };
+    if (this.refusingInbound) return { accepted: false, action: 'invalid', error: this.refusingInboundReason };
     // PB-8: it may be the echo of a backend deliver whose send has not returned yet. Nothing in flight
     // and nothing of its conversation waiting: no wait, no tick.
     const settling = this.delivering.size || this.inboundTail.size ? this.settling(env, source) : undefined;
     if (settling) {
       await settling;
       // Not taken now: the channel does not confirm it, and the next process gets it (IN-7).
-      if (this.refusingInbound) return { accepted: false, action: 'invalid', error: GATEWAY_STOPPING };
+      if (this.refusingInbound) return { accepted: false, action: 'invalid', error: this.refusingInboundReason };
     }
     const r = await this.ingress.accept(env, source);
     // The owner's own chat with the deployment (where strangers and approvals are asked), when no fixed session names it.
@@ -2588,13 +2601,6 @@ export class Gateway {
   private adopts(harnessId: string | undefined): boolean {
     const a = this.declared(harnessId) ?? (harnessId === undefined ? undefined : this.declaredUnavailable(harnessId));
     return a?.adopts === true;
-  }
-
-  /** Whether inputs queued on this instance survive a restart (`HarnessAdapter.keepsQueue`; docs/design/host-executor §9.4). */
-  private keepsQueue(harnessId: string | undefined): boolean {
-    if (!harnessId) return false;
-    const a = this.declared(harnessId) ?? this.declaredUnavailable(harnessId);
-    return a?.keepsQueue === true;
   }
 
   /**
@@ -5164,8 +5170,9 @@ ${a.summary}` }],
             ...(r.inputId !== undefined ? { inputId: r.inputId } : {}),
             ...(r.action === 'resolve' && r.result ? { actionResult: { ok: r.result.ok, ...(!r.result.ok && r.result.reason ? { reason: r.result.reason } : {}) } } : {}),
           };
-          // Stopping is "not now" (the next process takes the redelivery); an invalid envelope is never taken.
-          return { accepted: false, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.error !== GATEWAY_STOPPING ? { permanent: true } : {}) };
+          // Starting or stopping is "not now" (retryable per IN-7); an invalid envelope is never taken.
+          const retryableRefusal = r.error === GATEWAY_STOPPING || r.error === GATEWAY_STARTING;
+          return { accepted: false, ...(r.error !== undefined ? { error: r.error } : {}), ...(!retryableRefusal ? { permanent: true } : {}) };
         },
         log: (level, msg) => this.log(level, `${ch.adapter.id}: ${msg}`),
       })
@@ -5224,30 +5231,29 @@ ${a.summary}` }],
   }
 
   /**
-   * Inputs a previous process admitted but never settled (it crashed): rejected
-   * (`host_restarted`), so no id stays queued in a snapshot (`aio sessions`). Before
-   * any lane opens. Runs are settled by `Runs.settleAllDangling`.
+   * Observed (hand-opened) sessions are skipped during pre-module recovery so their module's
+   * observe adapter can rebind them in `modules.start()`. Any leftover `snapshot.queued` entries
+   * not restored into a live lane's queue are settled explicitly so no ghost IDs remain (RS-6).
    */
-  private settleLeftoverInputs(): void {
+  private settleObservedLeftoverInputs(): void {
     for (const key of this.hub.log.sessions()) {
-      if (key.startsWith('run:')) continue;
-      // An adapter that keeps its queue (a harness on another machine, §9.4): its lane rebuilds it (`adoptRunningTurns`).
-      if (this.keepsQueue(this.hub.snapshot(key).harness)) continue;
-      const ids = settleLeftoverInputs(this.hub, key);
-      if (ids.length) this.log('warn', `${key}: ${ids.length} input(s) a previous process left unsettled rejected (host_restarted)`);
+      if (key.startsWith('run:') || !this.isObservedSession(key)) continue;
+      const snap = this.hub.snapshot(key);
+      const inLane = new Set(this.lanes.get(key)?.queued() ?? []);
+      const ids = snap.queued.filter((id) => !snap.turn?.inputIds.includes(id) && !inLane.has(id));
+      if (!ids.length) continue;
+      const reason = this.index.get(key)?.endedAt !== undefined ? 'session_ended' : HOST_RESTARTED;
+      this.hub.append(key, {
+        ts: Date.now(),
+        level: 'primary',
+        audience: 'status',
+        durability: 'durable',
+        body: { t: 'input.rejected', inputIds: ids, reason },
+      });
+      this.log('warn', `${key}: ${ids.length} observed session leftover input(s) settled (${reason})`);
     }
   }
 
-  /**
-   * Sessions the log shows mid-turn were left by a previous process. A harness that
-   * outlives the daemon (`HarnessAdapter.adopts`: Codex on a Unix socket) may still be
-   * running that turn: open the session now so the harness adopts it (turn.adopted; if
-   * it does not, the lane settles it). Any other harness died with the previous process
-   * (Codex over stdio, Claude Code killed mid-turn): the turn is settled now (ambiguous,
-   * host_restarted; RS-4, RS-5) through its lane, so the compositor takes over the old
-   * card and finalizes it, without opening a harness session and without waiting for a
-   * new input.
-   */
   /**
    * Clear any stale configured-agent pin left on an observed (hand-opened) session by an earlier
    * daemon before `adoptRunningTurns` and `modules.start()` run, so the session heals and rebinds
@@ -5266,16 +5272,25 @@ ${a.summary}` }],
     }
   }
 
+  /**
+   * Recover sessions left by a previous process: adopt or settle dangling turns (strictly gated
+   * by `adoptionBarrier`), then restore leftover queued inputs for every interactive non-ended
+   * session (RS-6). Explicitly settle leftovers on ended sessions (`session_ended`) and sessions
+   * whose configured agent was removed (`agent_unavailable`, FC-1).
+   */
   private async adoptRunningTurns(): Promise<void> {
     for (const key of this.hub.log.sessions()) {
       if (key.startsWith('run:')) continue; // runs are settled at start (Runs.settleAllDangling)
       // Observed (hand-opened) sessions are owned by their terminal and reopened by their module's
-      // observe adapter once modules start; the kernel never opens a local harness or settles their turns.
+      // observe adapter once modules start; leftover queued inputs are settled after `modules.start()`.
       if (this.isObservedSession(key)) continue;
       const snap = this.hub.snapshot(key);
-      // Inputs a previous process left queued on an adapter that keeps its queue (§9.4): the lane takes them
-      // back (after the open below adopts or settles the turn the log shows running, when there is one).
-      const restore = this.keepsQueue(snap.harness) && snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
+      if (this.index.get(key)?.endedAt !== undefined) {
+        const settled = settleLeftoverInputs(this.hub, key, 'session_ended');
+        if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) on ended session settled (session_ended)`);
+        continue;
+      }
+      const hasQueued = snap.queued.some((id) => !snap.turn?.inputIds.includes(id));
       const reopen = this.adopts(snap.harness);
       if (!snap.turn) {
         if (reopen && snap.pendingRequests.length > 0) {
@@ -5286,21 +5301,32 @@ ${a.summary}` }],
             this.log('warn', `${key}: could not reopen for pending requests: ${(e as Error).message}`);
           }
         }
-        if (restore) await this.restoreQueued(key);
+        if (hasQueued) await this.restoreQueued(key);
         continue;
       }
       try {
         if (reopen) {
-          await this.lane(key).open();
+          await this.lane(key).open(undefined, { settleNow: true });
           this.log('info', `${key}: reopened to adopt turn ${snap.turn.turnId}`);
         } else {
           await this.lane(key).settleLeftover();
           this.log('warn', `${key}: turn ${snap.turn.turnId} was running when the previous daemon stopped and its harness cannot resume it; settled ambiguous (host_restarted)`);
         }
       } catch (e) {
+        if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+          this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
+          if (hasQueued) {
+            const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
+            if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+          }
+          continue;
+        }
         this.log('warn', `${key}: could not ${reopen ? 'reopen' : 'settle the turn it left'}: ${(e as Error).message}`);
       }
-      if (restore) await this.restoreQueued(key);
+      // Always restore queued inputs onto an existing lane (even if `open()` failed transiently):
+      // `restoreQueued()` skips `pump()` while `this.dangling` is still set, preserving RS-2 while
+      // guaranteeing no permanent ghost IDs once the harness recovers (IN-1, RS-6).
+      if (hasQueued && this.lanes.has(key)) await this.restoreQueued(key);
     }
   }
 
@@ -5330,9 +5356,14 @@ ${a.summary}` }],
   private async restoreQueued(key: string): Promise<void> {
     try {
       const ids = await this.lane(key).restoreQueued();
-      if (ids.length) this.log('info', `${key}: ${ids.length} input(s) a previous process left queued wait again (their harness keeps its queue)`);
+      if (ids.length) this.log('info', `${key}: ${ids.length} queued input(s) restored from log`);
     } catch (e) {
-      this.log('warn', `${key}: could not take back the inputs it had queued: ${(e as Error).message}`);
+      if (e instanceof LaneUnavailableError && e.code === 'agent_unavailable') {
+        const settled = settleLeftoverInputs(this.hub, key, 'agent_unavailable');
+        if (settled.length) this.log('warn', `${key}: ${settled.length} queued input(s) settled (agent_unavailable)`);
+        return;
+      }
+      this.log('warn', `${key}: could not restore queued inputs: ${(e as Error).message}`);
     }
   }
 
@@ -8674,8 +8705,17 @@ ${a.summary}` }],
     };
   }
 
-  /** Deliver a batched wake as ONE queued `system` input to a hosted session (WN-3) with `inbox_wake` source and hop propagation. */
-  private async deliverListenSystemInput(target: string, text: string, items: ListenItem[]): Promise<'delivered' | 'deferred' | 'dead'> {
+  /**
+   * Deliver a batched wake as ONE queued `system` input to a hosted session (WN-3) with
+   * `inbox_wake` source, hop propagation, deterministic `inputId`, and atomic SQLite commit
+   * of `input.admitted` + `listen_items.state = 'delivered'` inside `Hub.batch`.
+   */
+  private async deliverListenSystemInput(
+    target: string,
+    text: string,
+    items: ListenItem[],
+    markDelivered?: () => void,
+  ): Promise<'delivered' | 'deferred' | 'dead'> {
     if (this.index.get(target)?.endedAt !== undefined) return 'dead';
     if (target.startsWith('run:') && !this.lanes.has(target)) return 'dead';
     let lane: Lane;
@@ -8685,8 +8725,13 @@ ${a.summary}` }],
       return 'deferred';
     }
     const maxHop = items.reduce((m, i) => Math.max(m, i.hop ?? 0), 0);
+    const sortedIds = items.map((i) => i.id).sort();
+    const inputId =
+      sortedIds.length === 1
+        ? `wake:${sortedIds[0]}`
+        : `wake:${createHash('sha256').update(`${target}:${sortedIds.join(',')}`).digest('hex').slice(0, 24)}`;
     const input: InputRecord = {
-      inputId: `in_${randomUUID()}`,
+      inputId,
       origin: {
         kind: 'system',
         principal: { id: 'system:listen', labels: ['system'] },
@@ -8699,7 +8744,16 @@ ${a.summary}` }],
       source: { kind: 'inbox_wake', hop: maxHop + 1 },
       channelContext: { channel: 'listen' },
     };
-    const r = await lane.command({ type: 'input', sessionKey: target, input, mode: 'queue' });
+    const r = await lane.command(
+      { type: 'input', sessionKey: target, input, mode: 'queue' },
+      markDelivered
+        ? {
+            decided: (res) => {
+              if (res.ok) markDelivered();
+            },
+          }
+        : undefined,
+    );
     if (r.ok) return 'delivered';
     if (r.reason === 'not_found' || r.reason === 'session_ended' || r.reason === 'observe_gone') return 'dead';
     return 'deferred';
@@ -11354,8 +11408,9 @@ ${a.summary}` }],
    * closed (their running turn is interrupted and recorded), then their adapter is
    * disposed.
    */
-  /** Set by stop(): no new inbound while the last sends go out. */
+  /** Set while starting (recovery) or stopping: no new inbound while state is in transition (IN-7). */
   private refusingInbound = false;
+  private refusingInboundReason: string = GATEWAY_STOPPING;
 
   async stop(): Promise<void> {
     if (this.stopped) return;
@@ -11390,6 +11445,7 @@ ${a.summary}` }],
     await within(this.applying, 5000);
     // Inbound is refused from here; channels stay connected until the last sends (rejection
     // notices, finals) are out: a bridge's start() closes its peer as soon as it is aborted.
+    this.refusingInboundReason = GATEWAY_STOPPING;
     this.refusingInbound = true;
     // An inbound waiting for a backend deliver (`settling`) stops waiting, and is not taken.
     for (const d of this.delivering) d.release?.();
@@ -11399,7 +11455,7 @@ ${a.summary}` }],
     const detaching = (l: Lane) => !own.has(l.sessionKey) && detaches(this.moduleAgents.get(l.harnessId)?.adapter ?? this.o.harness ?? this.instances.get(l.harnessId));
     const detached = [...this.lanes.values()].filter(detaching);
     const closed = [...this.lanes.values()].filter((l) => !detaching(l));
-    for (const l of detached) l.detach('gateway stopping');
+    for (const l of detached) l.detach('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:') });
     // Every built instance (every module instance from start), each adapter once: two module instances may share one (under two descriptors' declarations too).
     const adapters = [
       ...new Map(
@@ -11410,7 +11466,7 @@ ${a.summary}` }],
     await within(
       Promise.all([
         ...adapters.map((a) => this.harnessCall(a, 'detach')),
-        ...closed.map((l) => l.close('gateway stopping').catch(() => undefined)),
+        ...closed.map((l) => l.close('gateway stopping', { preserveQueue: !l.sessionKey.startsWith('run:') }).catch(() => undefined)),
       ]),
       8000,
     );

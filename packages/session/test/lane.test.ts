@@ -377,7 +377,7 @@ describe('Lane: requests', () => {
     expect(b).toEqual({ ok: false, reason: 'already_resolved' });
     await until(() => bodies(events(), 'turn.completed').length === 1);
     expect(got).toEqual([{ kind: 'deny', message: 'no' }]);
-    expect(bodies(events(), 'request.resolved')).toEqual([{ t: 'request.resolved', requestId: 'r1', decision: { kind: 'deny', message: 'no' }, by: { kind: 'human', id: 'fake:alice' } }]);
+    expect(bodies(events(), 'request.resolved')).toEqual([{ t: 'request.resolved', requestId: 'r1', decision: { kind: 'deny', message: 'no' }, by: { kind: 'human', id: 'fake:alice', where: 'fake' } }]);
     expect(events().find((e) => e.body.t === 'request.resolved')!.audience).toBe('approval');
   });
 
@@ -788,6 +788,263 @@ describe('Lane: close', () => {
     expect(await pending).toEqual({ ok: true, disposition: 'queued' });
     expect(bodies(events(), 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: ['i'], reason: 'lane_closed: gateway stopping', replyRoute: route() }]);
     expect(hub.snapshot('s1').queued).toEqual([]);
+  });
+
+  it('close with preserveQueue clears memory without input.rejected, resolves whenIdle, and requeues persist full InputRecord #IN-1 #RS-6', async () => {
+    const h = new ManualHarness();
+    const { lane, events, hub } = setup({ harness: h });
+    const send = (i: ReturnType<typeof input>) => lane.command({ type: 'input', sessionKey: 's1', input: i, mode: 'queue' });
+    await send(input('first', { id: 'x', principal: 'fake:alice', route: route('c1') }));
+    await until(() => bodies(events(), 'turn.started').length === 1);
+    const turnId = h.session!.starts[0]!.turnId;
+    await send(input('second', { id: 'q1', principal: 'fake:bob', route: route('c2') }));
+    await send(input('third', { id: 'q2', principal: 'fake:bob', route: route('c2') }));
+
+    // Turn 1 completes without consuming x (normally requeued once) during a queue-preserving close.
+    h.session!.complete(turnId, []);
+    await lane.close('gateway stopping', { preserveQueue: true });
+    await lane.whenIdle();
+
+    expect(lane.queued()).toEqual([]);
+    expect(bodies(events(), 'input.rejected')).toEqual([]);
+    const requeuedAdmit = (bodies(events(), 'input.admitted') as BodyOf<'input.admitted'>[]).filter((b) => b.inputId === 'x');
+    expect(requeuedAdmit).toHaveLength(2);
+    expect(requeuedAdmit[1]!.input).toMatchObject({ inputId: 'x' });
+    expect(hub.snapshot('s1').queued).toEqual(['q1', 'q2', 'x']);
+
+    // Next host restores in first-admission seq order with preserved retry count (attempts = 1 for x).
+    const h2 = new ManualHarness();
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub, policy: policy(), thinkingHeadline: null });
+    expect(await lane2.restoreQueued()).toEqual(['x', 'q1', 'q2']);
+    await until(() => h2.session?.starts.length === 1);
+    expect(h2.session!.starts[0]!.inputs.map((i) => i.inputId)).toEqual(['x']);
+    // Failing to consume x a second time rejects it (IN-2 preserved across restart), then runs [q1, q2].
+    h2.session!.complete(h2.session!.starts[0]!.turnId, []);
+    await until(() => h2.session!.starts.length === 2);
+    expect(h2.session!.starts[1]!.inputs.map((i) => i.inputId)).toEqual(['q1', 'q2']);
+    h2.session!.complete(h2.session!.starts[1]!.turnId, ['q1', 'q2']);
+    await lane2.whenIdle();
+    expect(bodies(events(), 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: ['x'], reason: 'not_consumed' }]);
+    expect(hub.snapshot('s1').queued).toEqual([]);
+  });
+
+  it('detach with preserveQueue + open adoptionBarrier lets turn.adopted drain before restoreQueued runs #RS-6 #RS-2', async () => {
+    const h1 = new ManualHarness();
+    const a = setup({ harness: h1 });
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('long job', { id: 'x' }), mode: 'queue' });
+    await until(() => bodies(a.events(), 'turn.started').length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('queued behind', { id: 'y' }), mode: 'queue' });
+
+    a.lane.detach('gateway stopping', { preserveQueue: true });
+    await h1.session!.close();
+    expect(bodies(a.events(), 'input.rejected')).toEqual([]);
+    expect(a.hub.snapshot('s1')).toMatchObject({ queued: ['y'], turn: { turnId, inputIds: ['x'] } });
+
+    class AdoptingOnOpen extends ManualHarness {
+      override async open(args: HarnessOpenArgs) {
+        const s = await super.open(args);
+        s.push({ t: 'session.bound', nativeId: 'n1' });
+        s.push({ t: 'turn.adopted', turnId, nativeTurnId: 'nt1', inputIds: ['x'] }, { turnId });
+        return s;
+      }
+    }
+    const h2 = new AdoptingOnOpen();
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub: a.hub, policy: policy(), thinkingHeadline: null });
+    await lane2.open();
+    // Immediately after open(), adoptionBarrier has drained session.bound + turn.adopted.
+    expect(lane2.activeTurn()?.turnId).toBe(turnId);
+    expect(await lane2.restoreQueued()).toEqual(['y']);
+    expect(bodies(a.events(), 'turn.completed')).toEqual([]);
+    expect(h2.session!.starts).toHaveLength(0);
+    expect(lane2.queued()).toEqual(['y']);
+
+    // Once adopted turn completes, restored input y runs once.
+    h2.session!.complete(turnId, ['x']);
+    await until(() => h2.session!.starts.length === 1);
+    expect(h2.session!.starts[0]!.inputs.map((i) => i.inputId)).toEqual(['y']);
+    h2.session!.complete(h2.session!.starts[0]!.turnId, ['y']);
+    await lane2.whenIdle();
+    expect(bodies(a.events(), 'turn.completed')).toHaveLength(2);
+    expect(bodies(a.events(), 'input.rejected')).toEqual([]);
+  });
+
+  it('restoreQueued skips pump while dangling is pending adoption, then settleLeftover settles dangling and pumps restored queue #RS-6 #RS-5', async () => {
+    const h1 = new ManualHarness();
+    const a = setup({ harness: h1 });
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('long job', { id: 'x' }), mode: 'queue' });
+    await until(() => bodies(a.events(), 'turn.started').length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('queued behind', { id: 'y' }), mode: 'queue' });
+    a.lane.detach('gateway stopping', { preserveQueue: true });
+    await h1.session!.close();
+
+    // Non-adopting open: harness emits no turn.adopted; restoreQueued must not prematurely destroy dangling before settleLeftover.
+    const h2 = new ManualHarness();
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub: a.hub, policy: policy(), thinkingHeadline: null });
+    await lane2.open();
+    expect(await lane2.restoreQueued()).toEqual(['y']);
+    await until(() => h2.session!.starts.length === 1);
+    expect(bodies(a.events(), 'turn.completed')[0]).toMatchObject({ turnId, status: 'ambiguous', error: { code: 'host_restarted' } });
+    expect(h2.session!.starts[0]!.inputs.map((i) => i.inputId)).toEqual(['y']);
+    h2.session!.complete(h2.session!.starts[0]!.turnId, ['y']);
+    await lane2.whenIdle();
+    expect(bodies(a.events(), 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: ['x'], reason: 'host_restarted' }]);
+  });
+
+  it('commits turn.started with handed context IDs before calling startTurn and drops duplicate harness turn.started #IN-1 #IN-6', async () => {
+    let loggedBeforeStartTurn: BodyOf<'turn.started'>[] = [];
+    class InspectStartHarness extends ManualHarness {
+      override async open(args: HarnessOpenArgs) {
+        const s = await super.open(args);
+        const origStart = s.startTurn.bind(s);
+        s.startTurn = async (turnId, inputs, run) => {
+          loggedBeforeStartTurn = bodies(events(), 'turn.started') as BodyOf<'turn.started'>[];
+          await origStart(turnId, inputs, run);
+          // Emit duplicate turn.started as harnesses do; lane must drop it.
+          s.push({ t: 'turn.started', turnId, inputIds: inputs.map((x) => x.inputId), replyRoute: inputs[0]?.replyRoute ?? null, run: run ?? args.run }, { turnId });
+        };
+        return s;
+      }
+    }
+    const h = new InspectStartHarness();
+    const { lane, events } = setup({ harness: h });
+    await lane.observe(input('ctx line', { id: 'c1' }));
+    await lane.command({ type: 'input', sessionKey: 's1', input: input('prompt', { id: 'q1' }), mode: 'queue' });
+    await until(() => h.session?.starts.length === 1);
+    expect(loggedBeforeStartTurn).toHaveLength(1);
+    expect(loggedBeforeStartTurn[0]).toMatchObject({ initiator: 'host', inputIds: ['c1', 'q1'] });
+    h.session!.complete(h.session!.starts[0]!.turnId, ['q1']);
+    await lane.whenIdle();
+    expect(bodies(events(), 'turn.started')).toHaveLength(1);
+    expect(bodies(events(), 'input.rejected')).toEqual([]);
+  });
+
+  it('detach while startTurn is in flight and rejects keeps the turn open without calling endTurn or interrupt #IN-1 #RS-2', async () => {
+    // Subcase A: startTurn rejects after detach (transport disconnected by adapter.detach()).
+    const g1 = gate();
+    let interrupts1 = 0;
+    class RejectingStartSession extends ManualSession {
+      override async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec) {
+        this.starts.push({ turnId, inputs, ...(run ? { run } : {}) });
+        await g1.promise;
+        throw new Error('socket closed on detach');
+      }
+      override async interrupt() {
+        interrupts1++;
+      }
+    }
+    class RejectingStartHarness extends ManualHarness {
+      override async open(args: HarnessOpenArgs) {
+        this.session = new RejectingStartSession(args);
+        return this.session;
+      }
+    }
+    const h1 = new RejectingStartHarness();
+    const a = setup({ harness: h1 });
+    const cmd1 = a.lane.command({ type: 'input', sessionKey: 's1', input: input('in flight', { id: 'x1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    const turn1 = h1.session!.starts[0]!.turnId;
+    a.lane.detach('gateway stopping', { preserveQueue: true });
+    g1.open();
+    await cmd1;
+    expect(bodies(a.events(), 'turn.completed')).toEqual([]);
+    expect(bodies(a.events(), 'input.rejected')).toEqual([]);
+    expect(a.hub.snapshot('s1').turn).toMatchObject({ turnId: turn1, inputIds: ['x1'] });
+    expect(interrupts1).toBe(0);
+
+    // Subcase B: startTurn resolves after detach with interruptRequested already set — must NOT call s.interrupt().
+    const g2 = gate();
+    let interrupts2 = 0;
+    class SlowResolveSession extends ManualSession {
+      override async startTurn(turnId: string, inputs: InputRecord[], run?: RunSpec) {
+        this.starts.push({ turnId, inputs, ...(run ? { run } : {}) });
+        await g2.promise;
+      }
+      override async interrupt() {
+        interrupts2++;
+      }
+    }
+    class SlowResolveHarness extends ManualHarness {
+      override async open(args: HarnessOpenArgs) {
+        this.session = new SlowResolveSession(args);
+        return this.session;
+      }
+    }
+    const h2 = new SlowResolveHarness();
+    const b = setup({ harness: h2 });
+    const cmd2 = b.lane.command({ type: 'input', sessionKey: 's1', input: input('in flight 2', { id: 'x2' }), mode: 'queue' });
+    await until(() => h2.session?.starts.length === 1);
+    // Mark interruptRequested before detach.
+    const activeTurnObj = (b.lane as unknown as { turn?: { interruptRequested: boolean } }).turn!;
+    activeTurnObj.interruptRequested = true;
+    b.lane.detach('gateway stopping', { preserveQueue: true });
+    g2.open();
+    await cmd2;
+    expect(interrupts2).toBe(0);
+    expect(bodies(b.events(), 'turn.completed')).toEqual([]);
+  });
+
+  it('close with preserveQueue while ensureSession rejects preserves the unstarted input in snapshot.queued #IN-1 #RS-6', async () => {
+    const g = gate();
+    class SlowFailOpenHarness extends ManualHarness {
+      override async open(_args: HarnessOpenArgs): Promise<ManualSession> {
+        await g.promise;
+        throw new Error('adapter disposed during stop');
+      }
+    }
+    const h = new SlowFailOpenHarness();
+    const { lane, events, hub } = setup({ harness: h });
+    const cmd = lane.command({ type: 'input', sessionKey: 's1', input: input('wait open', { id: 'p1' }), mode: 'queue' });
+    await new Promise((r) => setTimeout(r, 10));
+    const closing = lane.close('gateway stopping', { preserveQueue: true });
+    g.open();
+    await cmd;
+    await closing;
+    await lane.whenIdle();
+    expect(bodies(events(), 'turn.started')).toEqual([]);
+    expect(bodies(events(), 'input.rejected')).toEqual([]);
+    expect(hub.snapshot('s1').queued).toEqual(['p1']);
+  });
+
+  it('open({ settleNow: true }) awaits settleLeftover before returning when the harness does not adopt #RS-5 #RS-6', async () => {
+    const h1 = new ManualHarness();
+    const a = setup({ harness: h1 });
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('long job', { id: 'x' }), mode: 'queue' });
+    await until(() => bodies(a.events(), 'turn.started').length === 1);
+    const turnId = h1.session!.starts[0]!.turnId;
+    a.lane.detach('gateway stopping', { preserveQueue: true });
+    await h1.session!.close();
+
+    const h2 = new ManualHarness();
+    const lane2 = new Lane({ sessionKey: 's1', harness: h2, hub: a.hub, policy: policy(), thinkingHeadline: null });
+    await lane2.open(undefined, { settleNow: true });
+    // Immediately upon open() resolving (no setTimeout needed), unadopted turn is settled.
+    expect(bodies(a.events(), 'turn.completed')).toEqual([expect.objectContaining({ turnId, status: 'ambiguous', error: expect.objectContaining({ code: 'host_restarted', retryable: false }) })]);
+    expect(a.hub.snapshot('s1').turn).toBeNull();
+  });
+
+  it('settleDangling does not emit spurious input.rejected for revised context hand-IDs (${id}@${seq}) #IN-1 #IN-6', async () => {
+    const h1 = new ManualHarness();
+    const a = setup({ harness: h1 });
+    // Observe c1, hand it in Turn 1, then revise c1 so Turn 2 receives hand-ID `c1@<seq>`.
+    await a.lane.observe(input('v1', { id: 'c1' }));
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('q1', { id: 'q1' }), mode: 'queue' });
+    await until(() => h1.session?.starts.length === 1);
+    h1.session!.complete(h1.session!.starts[0]!.turnId, ['q1']);
+    await a.lane.whenIdle();
+
+    await a.lane.observe(input('v2', { id: 'c1' }));
+    await a.lane.command({ type: 'input', sessionKey: 's1', input: input('q2', { id: 'q2' }), mode: 'queue' });
+    await until(() => h1.session!.starts.length === 2);
+    const turn2Start = bodies(a.events(), 'turn.started')[1] as BodyOf<'turn.started'>;
+    expect(turn2Start.inputIds.some((id) => /^c1@\d+$/.test(id))).toBe(true);
+    a.lane.detach('crash', { preserveQueue: true });
+    await h1.session!.close();
+
+    const lane2 = new Lane({ sessionKey: 's1', harness: new ManualHarness(), hub: a.hub, policy: policy(), thinkingHeadline: null });
+    await lane2.settleLeftover();
+    expect(bodies(a.events(), 'input.rejected')).toEqual([{ t: 'input.rejected', inputIds: ['q2'], reason: 'host_restarted' }]);
   });
 });
 
