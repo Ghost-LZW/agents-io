@@ -16,7 +16,7 @@ import type { RunSpec } from './run.js';
 import type { ScheduleDraft } from './schedule.js';
 import type { Topic } from './topic.js';
 import type { SessionDiffFileAnswer, SessionDiffFileQuery, SessionItemDiffAnswer, SessionItemDiffQuery } from './workspace-files.js';
-import type { NoticesReadResult, WaitNotice } from './wait.js';
+import type { NoticesReadResult, Wait, WaitAddRequest, WaitNotice } from './wait.js';
 import type {
   SessionFsFindAnswer,
   SessionFsFindQuery,
@@ -1041,6 +1041,17 @@ export interface KernelContext {
     read(origin: Origin, opts?: { all?: boolean; after?: number; limit?: number }): Promise<{ ok: true; value: NoticesReadResult } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     ack(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
     onChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  };
+  /**
+   * Durable waits (feature `waits`): register, stop, or list waits for a session.
+   * Enforces ID-10 origin checks for external modules (requires owner standing via `ownerBy`).
+   */
+  readonly waits?: {
+    /** Configured `waits.turnNoticeAfterMs` threshold (`0` by default: automatic completed-turn notices off). */
+    readonly turnNoticeAfterMs?: number;
+    add(origin: Origin, req: WaitAddRequest): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    remove(origin: Origin, id: string): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+    list(origin: Origin, filter?: { child?: string; waiter?: string }): Promise<{ ok: true; value: Wait[] } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   };
   /**
    * The features this daemon speaks now, as `host.hello` and `client.features` list them (the

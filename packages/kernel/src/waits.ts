@@ -37,17 +37,19 @@ export interface WaitsSettings {
   rate: { perChild: WaitRate };
   /** Optional cap on active waits per waiter (default: unlimited). */
   maxChildren?: number;
-  /** Feature `feed.turns`: minimum live turn duration (ms) for an automatic owner feed notice (default 30000; 0 disables). */
+  /** Feature `feed.turns`: opt-in minimum live turn duration (ms) for automatic completed-turn owner notices (default 0: off; failed turns still notify immediately). */
   turnNoticeAfterMs?: number;
 }
 
-export const DEFAULT_WAITS: WaitsSettings = { personRoute: 'owner', rate: { perChild: { count: 10, windowMs: 900_000 } }, turnNoticeAfterMs: 30_000 };
+export const DEFAULT_WAITS: WaitsSettings = { personRoute: 'owner', rate: { perChild: { count: 10, windowMs: 900_000 } }, turnNoticeAfterMs: 0 };
 
 export interface KernelWaitsDeps {
   hub: Hub;
   /** The log's database (waits live next to the session log); absent: in memory. */
   db?: DatabaseSync;
   agentOf(sessionKey: string): string | undefined;
+  /** True when `sessionKey` names an existing session of this daemon (used to validate session waiters). */
+  sessionExists?(sessionKey: string): boolean;
   /** How a run that is not running now ended (`Runs.settled`). */
   runSettled(runId: string): { status: string; exitCode: number; error?: { code: string; message?: string } } | undefined;
   /** The owner's own chat with the deployment (their DM), if known yet. */
@@ -332,6 +334,14 @@ export class KernelWaits {
     }
     const refused = this.refuseWaiter(origin, waiter);
     if (refused) return refused;
+    if ('session' in waiter) {
+      if (waiter.session === child) {
+        return fail('bad_request', `a session cannot wait on itself (${child})`);
+      }
+      if (this.d.sessionExists && !this.d.sessionExists(waiter.session)) {
+        return fail('not_found', `no waiter session ${waiter.session}`);
+      }
+    }
     if (!isHost(origin) && !isOwner(origin) && this.d.mayOperate && !(await this.d.mayOperate(child, origin))) {
       return fail('forbidden', `${personOf(origin) ?? 'this connection'} may not operate ${child}, so may not wait on it`);
     }

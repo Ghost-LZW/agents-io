@@ -506,9 +506,10 @@ const KernelFile = Type.Object(
           /** Optional cap on active waits per waiter (absent = unlimited). */
           maxChildren: Type.Optional(Type.Integer({ minimum: 1 })),
           /**
-           * Feature `feed.turns`: write a wait-free owner feed notice (`code: "turn.completed"` / `"turn.failed"`)
-           * for live non-subagent turns that fail or run at least this long (ms) when no active owner wait covers
-           * the session. Default `30000` (30 s); `0` disables automatic turn feed notices.
+           * Feature `feed.turns`: optional opt-in minimum live turn duration (ms) for an automatic
+           * wait-free owner feed notice (`code: "turn.completed"`) on completed turns when no active
+           * wait covers the session. Default `0` (completed turns are silent unless watched/waited);
+           * failed live turns always write `code: "turn.failed"` immediately.
            */
           turnNoticeAfterMs: Type.Optional(Type.Integer({ minimum: 0 })),
         },
@@ -1422,7 +1423,7 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
       personRoute: c.waits?.person?.route ?? 'owner',
       rate: { perChild: c.waits?.rate?.perChild ?? { count: 10, windowMs: 900_000 } },
       ...(c.waits?.maxChildren !== undefined ? { maxChildren: c.waits.maxChildren } : {}),
-      turnNoticeAfterMs: c.waits?.turnNoticeAfterMs ?? 30_000,
+      turnNoticeAfterMs: c.waits?.turnNoticeAfterMs ?? 0,
     },
     hostCallouts: {
       resolveTimeoutMs: c.hostCallouts?.resolve?.timeoutMs ?? 3000,

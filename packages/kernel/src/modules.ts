@@ -1,4 +1,4 @@
-import { parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
+import { WaitAddRequest, parseInputSource, SESSION_HISTORY_LIMIT_MAX } from '@agents-io/protocol';
 import type {
   SessionDiffFileAnswer,
   SessionDiffFileQuery,
@@ -22,6 +22,7 @@ import type {
   SessionInfoQuery,
   SessionItemDiffAnswer,
   SessionItemDiffQuery,
+  Wait,
   WaitNotice,
   AdminModule,
   AdminSession,
@@ -1130,6 +1131,14 @@ export interface KernelBackend {
   noticesAck(origin: Origin, opts: { upTo?: number; seq?: number }): Promise<{ ok: true; value: { acked: number; unread: number } } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   /** `KernelContext.notices.onChange`: subscribe to new rows in the owner's durable feed. */
   onNoticeChange(origin: Origin, fn: (notice: WaitNotice) => void): () => void;
+  /** `KernelContext.waits.turnNoticeAfterMs`: configured automatic completed-turn notice threshold (0 by default). */
+  turnNoticeAfterMs(): number;
+  /** `KernelContext.waits.add`: register a durable wait (feature `waits`). */
+  waitsAdd(origin: Origin, req: WaitAddRequest): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.waits.remove`: stop a durable wait (feature `waits`). */
+  waitsRemove(origin: Origin, id: string): Promise<{ ok: true; value: Wait } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
+  /** `KernelContext.waits.list`: list durable waits visible to `origin` (feature `waits`). */
+  waitsList(origin: Origin, filter?: { child?: string; waiter?: string }): Promise<{ ok: true; value: Wait[] } | { ok: false; code: string; message: string; detail?: Record<string, unknown> }>;
   status(): AdminStatus;
   stopping(): boolean;
   policy(): Policy;
@@ -1530,6 +1539,54 @@ export function kernelContext(id: string, k: KernelBackend, ownerBy?: readonly O
           if (origin.kind !== 'human') throw new Error(`module ${id}: notices.onChange requires an owner origin`);
         }
         return live().onNoticeChange(origin, fn);
+      },
+    },
+    waits: {
+      get turnNoticeAfterMs() {
+        return live().turnNoticeAfterMs();
+      },
+      add: async (origin, req) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.add takes the caller's origin`);
+        if (!Value.Check(WaitAddRequest, req)) {
+          throw new Error(`module ${id}: waits.add takes a valid WaitAddRequest`);
+        }
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.add refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.add requires an owner origin`);
+        }
+        return live().waitsAdd(origin, req);
+      },
+      remove: async (origin, waitId) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.remove takes the caller's origin`);
+        if (typeof waitId !== 'string' || !waitId) throw new Error(`module ${id}: waits.remove takes a wait id`);
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.remove refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.remove requires an owner origin`);
+        }
+        return live().waitsRemove(origin, waitId);
+      },
+      list: async (origin, filter) => {
+        if (!isObject(origin)) throw new Error(`module ${id}: waits.list takes the caller's origin`);
+        if (filter !== undefined) {
+          if (!isObject(filter)) throw new Error(`module ${id}: waits.list filter must be an object`);
+          if (filter.child !== undefined && (typeof filter.child !== 'string' || !filter.child)) {
+            throw new Error(`module ${id}: waits.list filter.child must be a non-empty string`);
+          }
+          if (filter.waiter !== undefined && (typeof filter.waiter !== 'string' || !filter.waiter)) {
+            throw new Error(`module ${id}: waits.list filter.waiter must be a non-empty string`);
+          }
+        }
+        if (!builtin) {
+          const refused = moduleOriginRefusal(origin, live().owner().principals, ownerBy, live().allOwners?.());
+          if (refused) throw new Error(`module ${id}: waits.list refused origin (${refused})`);
+          if (origin.kind !== 'human') throw new Error(`module ${id}: waits.list requires an owner origin`);
+        }
+        return live().waitsList(origin, {
+          ...(filter?.child ? { child: filter.child } : {}),
+          ...(filter?.waiter ? { waiter: filter.waiter } : {}),
+        });
       },
     },
     features: () => live().features(),
