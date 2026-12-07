@@ -133,6 +133,7 @@ export interface ConfigName {
   kind: string;
   model?: string;
   effort?: string;
+  profile?: string;
   description?: string;
   /** Feature `session.context.limit` (SI-8): operator-configured context window on this harness instance. */
   contextWindow?: number;
@@ -221,7 +222,7 @@ export function resolveName(raw: string, machine: string, names: readonly Config
   if (!hit) return /^(preset|instance):/.test(raw) ? unknown(raw, ['config']) : fromCatalog(raw);
   return {
     ok: true,
-    named: hit.source === 'preset' ? { name: hit.bare, source: 'preset', profile: hit.bare } : { name: hit.name, source: 'instance' },
+    named: hit.source === 'preset' ? { name: hit.bare, source: 'preset', profile: hit.profile ?? hit.bare } : { name: hit.name, source: 'instance' },
     kind: hit.kind,
     ...(hit.source === 'preset' ? { preset: hit.bare } : { instance: hit.bare }),
     ready: hit.ready,
@@ -262,7 +263,7 @@ export function modelEntries(names: readonly ConfigName[], q: { kind?: string; s
       harness: n.kind,
       ...(n.model !== undefined ? { model: n.model } : {}),
       ...(n.effort !== undefined ? { effort: n.effort } : {}),
-      ...(n.source === 'preset' ? { profile: n.bare } : {}),
+      ...(n.source === 'preset' ? { profile: n.profile ?? n.bare } : {}),
       ...(n.description !== undefined ? { description: n.description } : {}),
       ...(n.contextWindow !== undefined ? { contextWindow: n.contextWindow } : {}),
       ready: n.ready,

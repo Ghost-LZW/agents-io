@@ -26,6 +26,8 @@ const PresetEntry = Type.Object(
     model: Type.Optional(Type.String()),
     /** Over the instance's `run.effort`. */
     effort: Type.Optional(Type.String()),
+    /** Named profile on the harness instance (`harnesses.<name>.profiles` or built-in). */
+    profile: Type.Optional(Type.String()),
     /** One line `/preset` shows next to it. */
     description: Type.Optional(Type.String()),
   },
@@ -46,6 +48,7 @@ export interface PresetConfig {
   harness: string;
   model?: string;
   effort?: string;
+  profile?: string;
   description?: string;
 }
 
@@ -57,6 +60,7 @@ export const DEFAULT_PRESET = 'default';
 
 /** As an instance name. */
 const PRESET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PROFILE_TOKEN = /^[^\s\u0000-\u001f]{1,256}$/;
 
 export const presetsModule: ModuleManifest<PresetsConfig> = {
   id: 'presets',
@@ -76,11 +80,13 @@ export const presetsModule: ModuleManifest<PresetsConfig> = {
         if (!PRESET_NAME.test(name)) ctx.fail(`${where}: preset names are letters, digits, '.', '_' and '-' (at most 64)`);
         if (name === DEFAULT_PRESET) ctx.fail(`${where}: "${DEFAULT_PRESET}" is reserved (\`/preset ${DEFAULT_PRESET}\` goes back to the agent's own)`);
         if (!ctx.harnesses.includes(p.harness)) ctx.fail(`${where}.harness: unknown harness instance ${JSON.stringify(p.harness)} (configured: ${ctx.harnesses.join(', ')})`);
+        if (p.profile !== undefined && !PROFILE_TOKEN.test(p.profile)) ctx.fail(`${where}.profile: must be 1-256 characters without whitespace`);
         presets[name] = {
           name,
           harness: p.harness,
           ...(p.model !== undefined ? { model: p.model } : {}),
           ...(p.effort !== undefined ? { effort: p.effort } : {}),
+          ...(p.profile !== undefined ? { profile: p.profile } : {}),
           ...(p.description !== undefined ? { description: p.description } : {}),
         };
       }

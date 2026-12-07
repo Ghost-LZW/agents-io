@@ -101,6 +101,9 @@
           "effort": {
             "type": "string"
           },
+          "profile": {
+            "type": "string"
+          },
           "description": {
             "type": "string"
           }

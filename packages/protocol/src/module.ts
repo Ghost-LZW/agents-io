@@ -167,6 +167,8 @@ export interface NamedRunDefaults {
   model?: string;
   /** Over the instance's effort (`RunSpec.effort`). */
   effort?: string;
+  /** Named profile on the harness instance (`harnesses.<name>.profiles` or built-in). */
+  profile?: string;
   /** One line a listing shows next to the name (`/preset`). */
   description?: string;
 }
@@ -738,7 +740,7 @@ export interface KernelSessionRun {
   effort?: string;
   mode?: 'default' | 'plan';
   /** The profile of the owner's turns set for the session (other turns keep the policy's). */
-  profile?: 'bypass' | 'restricted';
+  profile?: string;
   /** Something is set for the session (a preset, a model, an effort, a mode or a profile). */
   overridden: boolean;
 }
@@ -803,6 +805,7 @@ export interface KernelPreset {
   kind: string;
   model?: string;
   effort?: string;
+  profile?: string;
   description?: string;
 }
 

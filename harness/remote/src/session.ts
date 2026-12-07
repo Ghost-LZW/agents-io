@@ -50,6 +50,16 @@ export const LOCAL_MACHINE_NAME = 'local';
 /** How long an input waits in the host's queue for an away machine (§9.3, Q3: 7 days). */
 export const AWAY_EXPIRE_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Closed wire-safe profile defaults declared on a `remote` harness instance (`EXEC_RUN_FIELDS` + `description`). */
+export interface RemoteProfile {
+  /** Executor-side profile name (must match the executor's configured profile on the target instance). */
+  profile?: string;
+  model?: string;
+  effort?: string;
+  mode?: 'default' | 'plan';
+  description?: string;
+}
+
 /** A `remote` instance's own settings. */
 export interface RemoteLaunch {
   /** The approved machine's name. */
@@ -58,6 +68,8 @@ export interface RemoteLaunch {
   target: string;
   /** The working directory on that machine, sent as written (absent: the executor's `defaultCwd`). */
   remoteCwd?: string;
+  /** Validated closed remote profiles declared on this instance (`harnesses.<name>.profiles`). */
+  profiles?: Record<string, RemoteProfile>;
 }
 
 export const REMOTE_SESSION_ENV: SessionEnvSupport = { refused: 'on another machine: set env in its executor config' };

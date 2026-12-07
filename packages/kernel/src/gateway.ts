@@ -260,7 +260,7 @@ import { HostMcpServer, HostTools, ToolError, agentIdentity, agentOrigin, schedu
 import { NO_REGISTRIES } from './core.js';
 import { badChannelAdapter, declaredInner, loadHarnessModule } from './module-loader.js';
 import { descriptorAdmin } from './module-channel.js';
-import { ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
+import { BUILTIN_PROFILES, ConfigError, EMBEDDED_HARNESS, UNGRANTED_EVIDENCE, agentSpec, isImplicitChannel, configTable, consoleSettings, resolveModules, tenantEnv, type AgentConfig, type Config, type HarnessInstance, type ModuleLaunch, type ResolvedChannel } from './config.js';
 import { canonical, type ConsoleConfigStore, type ConsoleFactory, type ConsoleListener, type ContributedRoute } from './console-host.js';
 import { AdminClaims, adminContributions } from './admin-contributions.js';
 import { BACKEND_ID, BackendKeyError, BackendKeys } from './backends.js';
@@ -482,7 +482,7 @@ interface RunOverride {
   model?: string;
   effort?: string;
   mode?: 'default' | 'plan';
-  profile?: 'bypass' | 'restricted';
+  profile?: string;
   /** The model name as chosen (feature `session.create.place`, `KernelRunOverrides.named`); `instance` names the instance (or another machine's target) the session runs on. */
   named?: KernelNamedModel;
 }
@@ -530,13 +530,13 @@ const namedInstance = (o: RunOverride): string | undefined => (o.named?.source =
  * (`id`: a model id as given; `preset`: a preset's name, also its `profile`), effort and mode. A
  * preset no longer given (`stalePreset`: the agent's own model runs) is not said.
  */
-function runPlacement(o: RunOverride, presetGiven: boolean): { modelName?: string; modelSource?: string; profile?: string; effort?: string; mode?: string } {
+function runPlacement(o: RunOverride, presetGiven: boolean, presetProfile?: string): { modelName?: string; modelSource?: string; profile?: string; effort?: string; mode?: string } {
   const preset = presetGiven ? o.preset : undefined;
   // The name as chosen (`named`, feature `session.create.place`), unless it is a preset no longer given.
   const named = o.named && !(o.named.source === 'preset' && preset === undefined) ? o.named : undefined;
   return {
     ...(named ? { modelName: named.name, modelSource: named.source } : o.model !== undefined ? { modelName: o.model, modelSource: 'id' } : preset !== undefined ? { modelName: preset, modelSource: 'preset' } : {}),
-    ...(named?.profile !== undefined ? { profile: named.profile } : preset !== undefined ? { profile: preset } : {}),
+    ...(named?.profile !== undefined ? { profile: named.profile } : preset !== undefined ? { profile: presetProfile ?? preset } : {}),
     ...(o.effort !== undefined ? { effort: o.effort } : {}),
     ...(o.mode !== undefined ? { mode: o.mode } : {}),
   };
@@ -3251,20 +3251,33 @@ export class Gateway {
     }
     let inst = c.harnesses[agent.harness];
     if (!inst) return { ok: false, code: 'harness_unavailable', message: `agent ${agent.name}: unknown harness instance ${agent.harness}` };
-    let base = agentRun(agent, inst);
+    let preset: NamedRun | undefined;
     if (o?.preset !== undefined) {
       // What the module providing the presets gives for the name (none: `unknown preset …`, saying why).
-      const preset = this.namedRuns.get(o.preset);
+      preset = this.namedRuns.get(o.preset);
       if (!preset) return bad(this.namedRuns.unknown(o.preset));
       inst = c.harnesses[preset.harness]!;
-      base = agentRun(preset, inst);
     }
-    const profile = o?.profile ?? agent.profile ?? 'restricted';
-    if ((o?.profile !== undefined || inst.name !== agent.harness) && !Object.hasOwn(inst.profiles, profile) && !BUILTIN_PROFILES.includes(profile)) {
+    const profileName = o?.profile ?? preset?.profile ?? agent.profile ?? (preset ? undefined : agent.presetProfile) ?? 'restricted';
+    if ((o?.profile !== undefined || preset?.profile !== undefined || agent.presetProfile !== undefined || inst.name !== agent.harness) && !Object.hasOwn(inst.profiles, profileName) && !(BUILTIN_PROFILES as readonly string[]).includes(profileName)) {
       const own = Object.keys(inst.profiles);
-      return bad(`profile ${JSON.stringify(profile)} is not defined on harness instance ${inst.name} (${own.length ? `its profiles: ${own.join(', ')}; ` : ''}built in: ${BUILTIN_PROFILES.join(', ')})`);
+      return bad(`profile ${JSON.stringify(profileName)} is not defined on harness instance ${inst.name} (${own.length ? `its profiles: ${own.join(', ')}; ` : ''}built in: ${BUILTIN_PROFILES.join(', ')})`);
     }
-    return { ok: true, spec: { ...base, ...(o?.model !== undefined ? { model: o.model } : {}), ...(o?.effort !== undefined ? { effort: o.effort } : {}), profile } };
+    const rp = remoteLaunchOf(inst)?.profiles?.[profileName];
+    const model = o?.model ?? preset?.model ?? (preset ? undefined : agent.model) ?? rp?.model ?? inst.run.model;
+    const effort = o?.effort ?? preset?.effort ?? (preset ? undefined : agent.effort) ?? rp?.effort ?? inst.run.effort;
+    const mode = rp?.mode;
+    const profile = rp?.profile ?? profileName;
+    return {
+      ok: true,
+      spec: {
+        harness: inst.name,
+        model,
+        ...(effort !== undefined ? { effort } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        profile,
+      },
+    };
   }
 
   /** A task run's input gets a routing record like a channel input's (EX-7): `explain` names its run and the host's correlation id. */
@@ -5539,6 +5552,34 @@ ${a.summary}` }],
     return preset && { preset, inst: this.o.config.harnesses[preset.harness]! };
   }
 
+  private sessionAgent(sessionKey: string): AgentConfig | undefined {
+    try {
+      return this.laneInfo.get(sessionKey)?.agent ?? this.pickAgent(sessionKey, undefined);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Configured `remote` harness instance whose `profiles` apply to this session's current run, if any. */
+  private remoteInstanceForSession(
+    sessionKey: string,
+    o: RunOverride,
+    set: ReturnType<Gateway['overridePreset']>,
+    chosenHarness?: string,
+    agent = this.sessionAgent(sessionKey),
+  ): HarnessInstance | undefined {
+    if (set) return remoteLaunchOf(set.inst) ? set.inst : undefined;
+    if (namedInstance(o) !== undefined || o.named?.source === 'catalog') return undefined;
+    if (!agent) return undefined;
+    const inst = this.o.config.harnesses[agent.harness];
+    const launch = remoteLaunchOf(inst);
+    if (!launch) return undefined;
+    if (chosenHarness !== undefined && chosenHarness !== inst!.name && chosenHarness !== placedInstance(launch.machine, launch.target)) {
+      return undefined;
+    }
+    return inst;
+  }
+
   /**
    * Apply owner chat overrides after the agent's policy: a preset replaces the harness, model and
    * effort (what its provider gives for it at this turn, `namedRuns`), `/model` and `/effort` go
@@ -5584,12 +5625,26 @@ ${a.summary}` }],
         }
         const allOwner = d.inputs.length > 0 && d.inputs.every((i) => i.origin.principal?.labels.includes(OWNER_LABEL));
         const forcedIsolated = this.moduleSessionIsolated.get(sessionKey) === true;
+        const agent = this.sessionAgent(sessionKey);
+        const useAgentDefaults = !set && namedInstance(o) === undefined && o.named?.source !== 'catalog';
+        const remoteInst = this.remoteInstanceForSession(sessionKey, o, set, run.harness, agent);
+        const sameAsAgent = useAgentDefaults && (!chosen || (agent !== undefined && remoteInst?.name === agent.harness) || (agent !== undefined && chosen.kind === this.agentKind(agent)));
+        const agentDefaultProfile = agent?.profile ?? agent?.presetProfile;
+        const hostProfile = forcedIsolated
+          ? 'restricted'
+          : ((allOwner ? (o.profile ?? (set ? set.preset.profile : useAgentDefaults ? agentDefaultProfile : undefined)) : undefined) ?? run.profile);
+        const remoteProfiles = remoteInst ? remoteLaunchOf(remoteInst)?.profiles : undefined;
+        const rp = remoteProfiles && Object.hasOwn(remoteProfiles, hostProfile) ? remoteProfiles[hostProfile] : undefined;
+        const model = (o.model || undefined) ?? set?.preset.model ?? (sameAsAgent ? agent?.model : undefined) ?? rp?.model ?? run.model;
+        const effort = o.effort ?? set?.preset.effort ?? (sameAsAgent ? agent?.effort : undefined) ?? rp?.effort ?? run.effort;
+        const mode = o.mode ?? rp?.mode ?? run.mode;
+        const profile = rp?.profile ?? hostProfile;
         return {
           ...run,
-          ...(o.model ? { model: o.model } : {}),
-          ...(o.effort ? { effort: o.effort } : {}),
-          ...(o.mode ? { mode: o.mode } : {}),
-          ...(o.profile && allOwner ? { profile: o.profile } : {}),
+          model,
+          ...(effort !== undefined ? { effort } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          profile,
           ...(forcedIsolated ? { mode: 'default', profile: 'restricted' } : {}),
         };
       },
@@ -5659,10 +5714,14 @@ ${a.summary}` }],
         }
       }
     } else if (set) {
+      const launch = remoteLaunchOf(set.inst);
       const r = agentRun(set.preset, set.inst);
       model = r.model || undefined;
       effort = r.effort;
-      if (set.inst.kind !== place.kind) {
+      if (launch) {
+        target = launch.target;
+        kind = this.targetsOf(place.machine).find((t) => t.target === launch.target)?.kind ?? place.kind;
+      } else if (set.inst.kind !== place.kind) {
         const mapped = this.targetsOf(place.machine).find((t) => t.kind === set.inst.kind);
         if (mapped) {
           target = mapped.target;
@@ -5676,7 +5735,11 @@ ${a.summary}` }],
   /** The harness kind an agent runs on: its instance's (a `remote` instance's, the kind that machine runs it on). */
   private agentKind(agent: AgentConfig): string | undefined {
     const place = this.placeFor(`s:${agent.name}:`, agent.harness);
-    return place ? place.kind : this.o.config.harnesses[agent.harness]?.kind;
+    if (place) return place.kind;
+    const inst = this.o.config.harnesses[agent.harness];
+    const launch = remoteLaunchOf(inst);
+    if (launch) return this.targetsOf(launch.machine).find((t) => t.target === launch.target)?.kind ?? inst?.kind;
+    return inst?.kind;
   }
 
   /** An instance whose sessions run on another machine (a `remote` one, or an adapter that places its sessions). */
@@ -5847,21 +5910,32 @@ ${a.summary}` }],
     const chosen = this.chosenRun(key, o, set);
     const base = chosen?.run ?? agentRun(set?.preset ?? agent, inst);
     const harness = chosen?.run.harness ?? inst.name;
-    const model = o.model ?? (base.model || undefined);
-    const effort = o.effort ?? base.effort;
+    const useAgentDefaults = !set && namedInstance(o) === undefined && o.named?.source !== 'catalog';
+    const remoteInst = this.remoteInstanceForSession(key, o, set, harness, agent);
+    const sameAsAgent = useAgentDefaults && (!chosen || remoteInst?.name === agent.harness || chosen.kind === this.agentKind(agent));
+    const profileKey = o.profile ?? (set ? set.preset.profile : useAgentDefaults ? (agent.profile ?? agent.presetProfile) : undefined);
+    const remoteProfiles = remoteInst ? remoteLaunchOf(remoteInst)?.profiles : undefined;
+    const rp = remoteProfiles && profileKey !== undefined && Object.hasOwn(remoteProfiles, profileKey) ? remoteProfiles[profileKey] : undefined;
+    const model = (o.model || undefined) ?? set?.preset.model ?? (sameAsAgent ? agent.model : undefined) ?? rp?.model ?? (base.model || undefined);
+    const effort = o.effort ?? set?.preset.effort ?? (sameAsAgent ? agent.effort : undefined) ?? rp?.effort ?? base.effort;
+    const mode = o.mode ?? rp?.mode;
+    const defaultProfile = o.profile ?? (set ? set.preset.profile : useAgentDefaults ? (agent.profile !== undefined ? (remoteInst ? agent.profile : undefined) : agent.presetProfile) : undefined);
+    const profile = rp?.profile ?? defaultProfile;
     const preset = set?.preset.name ?? agent.preset;
+    const launch = chosen?.kind === undefined ? remoteLaunchOf(inst) : undefined;
+    const kind = chosen?.kind ?? (launch ? (this.machines().find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind) : inst.kind);
     const a = this.runDeclarations(harness);
     return {
       harness,
-      kind: chosen?.kind ?? inst.kind,
+      kind,
       ...(a?.compact ? { compact: a.compact.command } : {}),
       plan: a?.modes?.includes('plan') === true,
       ownerProfileSwitch: a?.ownerProfileSwitch === true,
       ...(preset ? { preset } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
-      ...(o.mode ? { mode: o.mode } : {}),
-      ...(o.profile ? { profile: o.profile } : {}),
+      ...(mode ? { mode } : {}),
+      ...(profile ? { profile } : {}),
       ...(o.preset !== undefined && !set ? { stalePreset: o.preset } : {}),
       overridden: !!(set || o.model || o.effort || o.mode || o.profile || o.named),
     };
@@ -6049,7 +6123,8 @@ ${a.summary}` }],
       try {
         v = this.sessionConfig(key);
       } catch {
-        const c = runPlacement(next, this.overridePreset(next) !== undefined);
+        const set = this.overridePreset(next);
+        const c = runPlacement(next, set !== undefined, set?.preset.profile);
         v = { model: c.modelName ?? null, ...(c.modelSource ? { modelSource: c.modelSource } : {}), ...(c.profile ? { profile: c.profile } : {}), modelId: next.model ?? null, effort: next.effort ?? null, mode: next.mode ?? 'default', preset: next.preset ?? null };
       }
       const e = this.hub.append(key, {
@@ -6089,7 +6164,8 @@ ${a.summary}` }],
   sessionConfig(key: string): SessionConfig {
     const run = this.sessionRun(key);
     const o = this.runOverride(key);
-    const chosen = runPlacement(o, this.overridePreset(o) !== undefined);
+    const set = this.overridePreset(o);
+    const chosen = runPlacement(o, set !== undefined, set?.preset.profile);
     const caps = this.sessionCaps(key) ?? this.runCapsOf(key, run.harness);
     return {
       model: chosen.modelName ?? run.model ?? null,
@@ -8129,8 +8205,12 @@ ${a.summary}` }],
     if (typeof o.preset === 'string' && place) {
       const p = this.namedRuns.get(o.preset)!;
       const inst = this.o.config.harnesses[p.harness];
+      const launch = remoteLaunchOf(inst);
       if (inProcess(place)) {
-        if (elsewhere(p.harness) !== undefined) no('machine_mismatch', `preset ${o.preset} runs on ${elsewhere(p.harness)}; session ${key} runs here and stays here`);
+        if (launch !== undefined || elsewhere(p.harness) !== undefined) no('machine_mismatch', `preset ${o.preset} runs on ${launch?.machine ?? elsewhere(p.harness)}; session ${key} runs here and stays here`);
+      } else if (launch) {
+        if (launch.machine !== place.machine) no('machine_mismatch', `preset ${o.preset} runs on ${launch.machine}; session ${key} runs on ${place.machine} and stays there`);
+        if (!this.targetsOf(place.machine).some((t) => t.target === launch.target)) no('harness_unavailable', `preset ${o.preset} names target ${launch.target}, which ${place.machine} does not drive; session ${key} runs there and stays there`);
       } else if (this.runsElsewhere(p.harness)) no('machine_mismatch', `preset ${o.preset} names a harness on another machine; session ${key} runs on ${place.machine} and stays there`);
       else if (inst && inst.kind !== place.kind && !this.targetsOf(place.machine).some((t) => t.kind === inst.kind))
         no('harness_unavailable', `preset ${o.preset} runs on ${inst.kind}, which ${place.machine} does not drive; session ${key} runs there and stays there`);
@@ -8140,12 +8220,18 @@ ${a.summary}` }],
   /** The presets their provider gives, in its order, with the model and effort their instance gives when they set none (`KernelContext.runConfig.presets`). */
   private presetViews(): KernelPreset[] {
     const c = this.o.config;
+    const machines = this.machines();
     return this.namedRuns.names().flatMap((name) => {
       const p = this.namedRuns.get(name);
       if (!p) return [];
       const inst = c.harnesses[p.harness]!;
-      const run = agentRun(p, inst);
-      return [{ name: p.name, harness: inst.name, kind: inst.kind, ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}), ...(p.description ? { description: p.description } : {}) }];
+      const launch = remoteLaunchOf(inst);
+      const rp = p.profile && launch?.profiles ? launch.profiles[p.profile] : undefined;
+      const run = agentRun({ model: p.model ?? rp?.model, effort: p.effort ?? rp?.effort }, inst);
+      const kind = launch
+        ? (machines.find((m) => m.name === launch.machine)?.instances?.find((t) => t.target === launch.target)?.kind ?? inst.kind)
+        : inst.kind;
+      return [{ name: p.name, harness: inst.name, kind, ...(run.model ? { model: run.model } : {}), ...(run.effort ? { effort: run.effort } : {}), ...(p.profile ? { profile: p.profile } : {}), ...(p.description ? { description: p.description } : {}) }];
     });
   }
 
@@ -9282,7 +9368,8 @@ ${a.summary}` }],
     const kind = place ? place.kind : provided ? undefined : (run?.kind ?? (instance !== undefined ? this.o.config.harnesses[instance]?.kind : undefined));
     const state = fallback ? undefined : this.availableOf(sessionKey, run, !!provided);
     const o = observed || taskRun ? undefined : this.runOverride(sessionKey);
-    const chosen = o ? runPlacement(o, this.overridePreset(o) !== undefined) : {};
+    const set = o ? this.overridePreset(o) : undefined;
+    const chosen = o ? runPlacement(o, set !== undefined, set?.preset.profile) : {};
     let nativeId = (observed ? row?.observeNative : undefined) ?? (instance !== undefined ? row?.natives[instance] : undefined);
     if (nativeId !== undefined && place?.machineId !== undefined && nativeId.startsWith(`${place.machineId}/`)) nativeId = nativeId.slice(place.machineId.length + 1);
     const effort = observed ? undefined : (run?.effort ?? chosen.effort);
@@ -9629,10 +9716,22 @@ ${a.summary}` }],
     const c = this.o.config;
     const owner = (origin.principal?.labels ?? []).includes(OWNER_LABEL);
     const agentInst = c.harnesses[agent.harness];
+    const agentLaunch = remoteLaunchOf(agentInst);
     // Where the agent is configured to run: its instance's machine (a `remote` instance's), else here.
     const agentPlace = this.placeFor(`s:${agent.name}:`, agent.harness);
-    const agentKind = agentPlace ? agentPlace.kind : agentInst?.kind;
-    const machine = args.machine ?? agentPlace?.machine ?? LOCAL_MACHINE;
+    const agentKind = agentPlace ? agentPlace.kind : agentLaunch ? (this.targetsOf(agentLaunch.machine).find((t) => t.target === agentLaunch.target)?.kind ?? agentInst?.kind) : agentInst?.kind;
+    const presetName =
+      args.model === undefined
+        ? undefined
+        : args.model.startsWith('preset:')
+          ? args.model.slice(7)
+          : /^(instance|id|catalog):/.test(args.model)
+            ? undefined
+            : args.model;
+    const modelPreset = presetName !== undefined ? this.namedRuns.get(presetName) : undefined;
+    const modelPresetInst = modelPreset ? c.harnesses[modelPreset.harness] : undefined;
+    const modelPresetLaunch = remoteLaunchOf(modelPresetInst);
+    const machine = args.machine ?? modelPresetLaunch?.machine ?? agentPlace?.machine ?? agentLaunch?.machine ?? LOCAL_MACHINE;
     // What a caller that is not the owner may choose: the agent's `sessionParams` grant (session-launch §5.2), fail closed.
     const grant = agent.configured ? agent.sessionParams : undefined;
     const granted = (list: string[] | '*' | undefined, x: string) => list === '*' || (list?.includes(x) ?? false);
@@ -9647,6 +9746,8 @@ ${a.summary}` }],
     const machines = this.machines();
     const m = machines.find((x) => x.name === machine);
     if (!m) return refusal('machine_unknown', `no machine ${machine} here (machines: ${machines.map((x) => x.name).join(', ')}; aio executor list)`, { machine, machines: machines.map((x) => x.name) });
+    if (args.machine !== undefined && modelPresetLaunch !== undefined && args.machine !== modelPresetLaunch.machine)
+      return refusal('machine_mismatch', `preset ${modelPreset!.name} runs on ${modelPresetLaunch.machine}, not ${args.machine}`, { machine: args.machine, expectedMachine: modelPresetLaunch.machine, model: args.model });
     if (m.state === 'away') return refusal('machine_away', `${machine} is offline${m.lastSeen !== undefined ? ` since ${new Date(m.lastSeen).toISOString()}` : ''}; start the session when it is back`, { machine, ...(m.lastSeen !== undefined ? { lastSeen: m.lastSeen } : {}) });
     const local = machine === LOCAL_MACHINE;
     // Agents-io's own names first; a name none of them has is asked of that machine's resolver (feature `models`).
@@ -9661,12 +9762,19 @@ ${a.summary}` }],
     // Without a named harness: the model's instance, the preset's, else the agent's own (of the wanted kind).
     const usual = (): { target: string; kind: string } | CreateRefusal => {
       if (model?.ok && model.instance !== undefined) return targets.find((x) => x.target === model.instance) ?? noHarness(`no instance ${model.instance}`, { harness: model.instance });
-      if (local && model?.ok && model.preset !== undefined) {
+      if (model?.ok && model.preset !== undefined) {
         const inst = c.harnesses[this.namedRuns.get(model.preset)?.harness ?? ''];
-        return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
+        const launch = remoteLaunchOf(inst);
+        if (launch) {
+          if (local || launch.machine !== machine) return noHarness(`preset ${model.preset} runs on ${launch.machine}`, { harness: launch.target });
+          return targets.find((x) => x.target === launch.target) ?? noHarness(`no instance ${launch.target}`, { harness: launch.target });
+        }
+        if (local) {
+          return inst && targets.some((x) => x.target === inst.name) ? { target: inst.name, kind: inst.kind } : (targets.find((x) => x.kind === modelKind) ?? noHarness(`no ${modelKind} instance`));
+        }
       }
       const want = modelKind ?? agentKind;
-      const own = local ? (agentPlace ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : undefined;
+      const own = local ? (agentPlace || agentLaunch ? undefined : agentInst?.name) : agentPlace?.machine === machine ? agentPlace.target : agentLaunch?.machine === machine ? agentLaunch.target : undefined;
       const mine = own !== undefined ? targets.find((x) => x.target === own) : undefined;
       // The agent's own instance, never silently another one when it is not there now (PL-3); another of the wanted kind only for a kind it does not run.
       if (own !== undefined && !mine) return noHarness(`agent ${agent.name}'s instance ${own} is not available`, { harness: own });
@@ -9676,7 +9784,13 @@ ${a.summary}` }],
     let harness: { target: string; kind: string } | CreateRefusal;
     if (args.harness !== undefined) {
       const t = targets.find((x) => x.target === args.harness);
-      harness = !t ? noHarness(`no instance ${args.harness}`, { harness: args.harness }) : modelKind !== undefined && t.kind !== modelKind ? noHarness(`${args.harness} is ${t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness }) : t;
+      harness = !t
+        ? noHarness(`no instance ${args.harness}`, { harness: args.harness })
+        : modelPresetLaunch !== undefined && args.harness !== modelPresetLaunch.target
+          ? noHarness(`preset ${modelPreset!.name} runs on ${modelPresetLaunch.target}, not ${args.harness}`, { harness: args.harness })
+          : modelKind !== undefined && t.kind !== modelKind
+            ? noHarness(`${args.harness} is ${t.kind}, the model ${args.model} runs on ${modelKind}`, { harness: args.harness })
+            : t;
     } else harness = usual();
     // A granted list of names: a named harness only when it is the one this create runs without it (the agent's own, the granted
     // model's), or a granted `instance:<harness>`; never another instance's options, env and credentials. `"*"` lists every instance.
@@ -9739,8 +9853,8 @@ ${a.summary}` }],
         }
       }
     } else {
-      // No directory given on the agent's own machine: the one its instance names there (its `remoteCwd`, else the machine's default).
-      remoteCwd = args.cwd ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined);
+      // No directory given on the agent's own machine: the preset's remoteCwd (if remote), else the agent instance's remoteCwd, else the machine's default.
+      remoteCwd = args.cwd ?? (modelPresetLaunch?.machine === machine ? modelPresetLaunch.remoteCwd : undefined) ?? (agentPlace?.machine === machine ? agentPlace.cwd : undefined) ?? (agentLaunch?.machine === machine ? agentLaunch.remoteCwd : undefined);
       // Feature `session.pane`: the same question asks that machine's executor whether its herdr can open a tab for that kind there.
       const askPane = wantPane !== undefined && wantPane !== false && mayPane && (m.features ?? []).includes('pane') && 'target' in harness;
       if ((m.features ?? []).includes('query') && provider?.query) {
@@ -10179,13 +10293,26 @@ ${a.summary}` }],
     } else for (const t of m?.instances ?? []) out.push({ name: `instance:${t.target}`, source: 'instance', bare: t.target, kind: t.kind, ready: true });
     for (const p of this.presetViews()) {
       const inst = c.harnesses[p.harness];
-      const elsewhere = this.runsElsewhere(p.harness);
+      const launch = remoteLaunchOf(inst);
+      let kind = p.kind;
       let why: string | undefined;
       if (inst?.unavailable) why = inst.unavailable;
-      else if (local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
-      else if (!local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
-      else if (!local && !(m?.kinds ?? []).includes(p.kind)) why = `no ${p.kind} on ${machine}`;
-      out.push({ name: `preset:${p.name}`, source: 'preset', bare: p.name, kind: p.kind, ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.description ? { description: p.description } : {}), ready: why === undefined, ...(why !== undefined ? { why } : {}) });
+      else if (launch) {
+        if (local || machine !== launch.machine) why = `its harness "${p.harness}" runs on ${launch.machine}`;
+        else if (!m) why = `machine "${launch.machine}" is not enrolled`;
+        else if (m.state !== 'ready') why = `machine "${launch.machine}" is ${m.state}`;
+        else {
+          const targetInst = (m.instances ?? []).find((t) => t.target === launch.target);
+          if (!targetInst) why = `target harness "${launch.target}" is not available on ${launch.machine}`;
+          else kind = targetInst.kind;
+        }
+      } else {
+        const elsewhere = this.runsElsewhere(p.harness);
+        if (local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
+        else if (!local && elsewhere) why = `its harness ${p.harness} runs on another machine`;
+        else if (!local && !(m?.kinds ?? []).includes(p.kind)) why = `no ${p.kind} on ${machine}`;
+      }
+      out.push({ name: `preset:${p.name}`, source: 'preset', bare: p.name, kind, ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.profile ? { profile: p.profile } : {}), ...(p.description ? { description: p.description } : {}), ready: why === undefined, ...(why !== undefined ? { why } : {}) });
     }
     return out;
   }
@@ -11092,8 +11219,36 @@ function sendResult(rec: DeliveryRecord): KernelSendResult {
   };
 }
 
-/** Profiles every harness maps without configuration (Claude Code and Codex alike): `run.overrides` may name them on any instance. */
-const BUILTIN_PROFILES = ['bypass', 'restricted'];
+/** Remote profile defaults declared on a `remote` harness instance (`harnesses.<name>.profiles`). */
+interface RemoteProfileSpec {
+  profile?: string;
+  model?: string;
+  effort?: string;
+  mode?: 'default' | 'plan';
+  description?: string;
+}
+
+/** Remote target and profile metadata read from a `remote` harness instance (`HarnessInstance`). */
+interface RemoteLaunchInfo {
+  machine: string;
+  target: string;
+  remoteCwd?: string;
+  profiles?: Record<string, RemoteProfileSpec>;
+}
+
+function remoteLaunchOf(inst: HarnessInstance | undefined): RemoteLaunchInfo | undefined {
+  if (!inst || inst.kind !== 'remote') return undefined;
+  const l = inst.launch as { machine?: unknown; target?: unknown; remoteCwd?: unknown; profiles?: unknown } | undefined;
+  if (!l || typeof l.machine !== 'string' || typeof l.target !== 'string') return undefined;
+  const rawProfiles = (l.profiles && typeof l.profiles === 'object' ? l.profiles : inst.profiles) as Record<string, RemoteProfileSpec> | undefined;
+  const profiles = rawProfiles && Object.keys(rawProfiles).length > 0 ? rawProfiles : undefined;
+  return {
+    machine: l.machine,
+    target: l.target,
+    ...(typeof l.remoteCwd === 'string' ? { remoteCwd: l.remoteCwd } : {}),
+    ...(profiles ? { profiles } : {}),
+  };
+}
 
 /** A `run.start.overrides` value: one plain token (models and efforts are passed through, never interpreted). */
 const OVERRIDE_VALUE = /^[^\s\u0000-\u001f]{1,256}$/;

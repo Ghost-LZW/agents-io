@@ -867,6 +867,8 @@ export interface AgentConfig {
   model?: string;
   effort?: string;
   profile?: string;
+  /** Profile given by `preset` when resolved (never elevates non-owner turns over policy). */
+  presetProfile?: string;
   cwd?: string;
   mode: 'interactive' | 'task';
   /** Host MCP output tools mounted. */
@@ -1452,6 +1454,15 @@ export function resolveConfig(raw: unknown, ctx: ResolveContext): Config {
   const provided = moduleSettings(switches.filter((x) => x.m.runDefaults), settings);
   const runDefaults = new NamedRuns(runDefaultsProvider(listed, switches, provided), (n) => Object.hasOwn(harnesses, n));
   runDefaults.check();
+  for (const presetName of runDefaults.names()) {
+    const preset = runDefaults.get(presetName);
+    if (!preset || preset.profile === undefined) continue;
+    const inst = harnesses[preset.harness]!;
+    if (!Object.hasOwn(inst.profiles, preset.profile) && !(BUILTIN_PROFILES as readonly string[]).includes(preset.profile)) {
+      const own = Object.keys(inst.profiles);
+      fail(`presets.${presetName}.profile: profile ${JSON.stringify(preset.profile)} is not defined on harness instance ${inst.name} (${own.length ? `its profiles: ${own.join(', ')}; ` : ''}built in: ${BUILTIN_PROFILES.join(', ')})`);
+    }
+  }
   const catalog = toolCatalog(listed, switches, entries.some((e) => !moduleRegistry.fromEntry(e)));
   const { agents, defaultAgent } = resolveAgents(c, harnesses, runDefaults, defaultHarness, outputTools, tenantPath(tenant, 'agents', path), registry.configDirKeys(), catalog);
   const identities = c.identities ?? [];
@@ -1827,6 +1838,9 @@ function unsetTools(outputTools: boolean, catalog: ToolCatalog): Pick<AgentConfi
   return { tools: true, toolNames: [...catalog.defaultOn] };
 }
 
+/** Profiles every harness maps without configuration: a preset or `run.overrides` may name them on any instance. */
+export const BUILTIN_PROFILES = ['bypass', 'restricted'] as const;
+
 /** The synthesized agent of a config without `agents`: the default instance, bare route-key sessions. */
 export const DEFAULT_AGENT = 'default';
 
@@ -1886,6 +1900,7 @@ function resolveAgents(
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(a.profile !== undefined ? { profile: a.profile } : {}),
+      ...(preset?.profile !== undefined ? { presetProfile: preset.profile } : {}),
       ...(a.cwd !== undefined ? { cwd: path(a.cwd) } : {}),
       mode: a.mode ?? 'interactive',
       ...(toolNames ? { tools: toolNames.length > 0, ...(toolNames.length ? { toolNames } : {}) } : a.tools !== undefined ? { tools: a.tools as boolean } : unsetTools(outputTools, catalog)),
