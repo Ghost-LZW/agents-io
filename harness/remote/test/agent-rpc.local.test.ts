@@ -71,9 +71,10 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
     host.becameLive(link);
     expect(becameLiveCalls).toBe(1);
 
-    // Welcome advertises agent.rpc.
+    // Welcome advertises agent.rpc and agent.rpc.as.
     const welcome = link.frames('welcome')[0]!;
     expect(welcome.features).toContain(EXEC_HOST_FEATURES.agentRpc);
+    expect(welcome.features).toContain(EXEC_HOST_FEATURES.agentRpcAs);
 
     // Fresh open -> attaches reachToken ONLY on wire, never in outbox DB or audits!
     const cid1 = execCid.open(row.bid, host.hostEpoch, 1);
@@ -265,7 +266,7 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
     expect(pendingHandlers[2]!.signal.aborted).toBe(true);
   });
 
-  it('HostLink rejects ExecRpc with neither or both token/as, and ExecutorHost.handleRpc fails closed on { as } without token #RF-18', async () => {
+  it('HostLink rejects ExecRpc with neither or both token/as, and ExecutorHost.handleRpc rejects unverified { as } with unauthorized #RF-18 #RF-19', async () => {
     const { host } = newHost();
     const { machineId } = await enrolled(host, 'box-auth');
     const ws = new MockWs();
@@ -317,7 +318,7 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
       error: { code: 'bad_request', retryable: false },
     });
 
-    // 3. { as } without token -> ExecutorHost.handleRpc fails closed with unsupported (via HostLink and directly)
+    // 3. { as } without a matching live bound observed entry -> ExecutorHost.handleRpc fails closed with unauthorized (via HostLink and directly)
     ws.emit(
       'message',
       JSON.stringify({
@@ -334,7 +335,7 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
       t: 'rpc.res',
       id: 'rpc-as-only',
       ok: false,
-      error: { code: 'unsupported', retryable: false },
+      error: { code: 'unauthorized', retryable: false },
     });
 
     const directRes = await host.handleRpc(
@@ -344,7 +345,7 @@ describe('Remote Host agent.rpc & session tokens (P0-6, P1-6)', () => {
     );
     expect(directRes).toMatchObject({
       ok: false,
-      code: 'unsupported',
+      code: 'unauthorized',
       retryable: false,
     });
     expect(agentRpcCalled).toBe(0);

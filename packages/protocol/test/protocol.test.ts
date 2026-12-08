@@ -1081,6 +1081,39 @@ describe('waiting requests risk classification and additive schemas', () => {
     expect(check(SessionProveRequest, { nonce: 'bad', pid: 42 })).toBe(false);
     expect(check(SessionProveRequest, { nonce: `aioc_${'b'.repeat(32)}`, pid: 0 })).toBe(false);
 
+    const { CallerWhoamiAnswer } = await import('../src/index.js');
+    expect(
+      errors(CallerWhoamiAnswer, {
+        session: 'observe:m_1/nat1',
+        agent: 'observe',
+        machine: 'box-a',
+        scope: 'session',
+        isolated: false,
+        via: 'process',
+        harness: 'codex',
+      }),
+    ).toEqual([]);
+    expect(
+      errors(CallerWhoamiAnswer, {
+        session: null,
+        agent: null,
+        machine: 'local',
+        scope: 'owner',
+        isolated: false,
+        via: 'local',
+      }),
+    ).toEqual([]);
+    expect(
+      check(CallerWhoamiAnswer, {
+        session: null,
+        agent: null,
+        machine: 'local',
+        scope: 'owner',
+        isolated: false,
+        via: 'bogus',
+      }),
+    ).toBe(false);
+
     const shortPath = reachSocketPathFor('/tmp/aio-short');
     expect(shortPath.endsWith('/reach.sock')).toBe(true);
     expect(Buffer.byteLength(shortPath, 'utf8')).toBeLessThanOrEqual(99);

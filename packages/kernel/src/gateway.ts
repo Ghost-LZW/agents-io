@@ -1579,6 +1579,8 @@ export class Gateway {
       ...(log instanceof SqliteSessionLog ? { db: log.db } : {}),
       agentOf: (key) => this.agentOfSession(key),
       sessionExists: (key) => this.isOurSession(key) && this.sessionExists(key),
+      knownSessionWaiter: (sessionKey, self) =>
+        this.knownListenTarget(sessionKey) || (self === sessionKey && this.providedOf(sessionKey) !== undefined),
       isSharedSession: (key) => this.isSharedListenSession(key),
       runSettled: (runId) => this.runs.settled(runId),
       // Told on a channel (docs/design/waited-on §6.1): the owner's DM by default, the child's turn
@@ -2587,10 +2589,18 @@ export class Gateway {
       // SE-5: a backend's key is a credential of the daemon too, never an external client's token.
       isHostToken: (token) => token === gw().token || gw().backends.has(token),
       agentRpc: (req) =>
-        gw().handleSessionRpc(req.token, req.op, req.body, {
-          machineId: req.machineId,
-          ...(req.signal ? { signal: req.signal } : {}),
-        }),
+        gw().handleSessionRpc(
+          {
+            ...(req.token !== undefined ? { token: req.token } : {}),
+            ...(req.as !== undefined ? { as: req.as } : {}),
+          },
+          req.op,
+          req.body,
+          {
+            machineId: req.machineId,
+            ...(req.signal ? { signal: req.signal } : {}),
+          },
+        ),
       mintSessionToken: (args) =>
         gw().sessionTokens.mint({
           hostId: args.hostId,
@@ -9105,7 +9115,12 @@ ${a.summary}` }],
       const willDeliver = w.until !== 'end' || w.events.includes('turn');
       if (!willDeliver) continue;
       if ('session' in w.waiter) {
-        if (w.waiter.session !== e.sessionKey && this.isOurSession(w.waiter.session) && this.sessionExists(w.waiter.session)) {
+        if (
+          w.waiter.session !== e.sessionKey &&
+          ((this.isOurSession(w.waiter.session) && this.sessionExists(w.waiter.session)) ||
+            this.knownListenTarget(w.waiter.session) ||
+            this.providedOf(w.waiter.session) !== undefined)
+        ) {
           return;
         }
       } else if (owners.has(w.waiter.person)) {
@@ -10420,42 +10435,180 @@ ${a.summary}` }],
   }
 
   /**
+   * Closed operation set for witnessed hand-opened terminal sessions (`RF-19`).
+   * Anything outside this set (e.g., `wait.*`, `schedule.*`, `request.appointed.reply`, `command`)
+   * is refused with `forbidden` and `detail: { reason: 'terminal_session' }`.
+   */
+  private static readonly OBSERVED_OPS = new Set([
+    'caller.whoami',
+    'listen.add',
+    'listen.next',
+    'listen.list',
+    'listen.stop',
+    'listen.consent',
+    'listen.timer.add',
+    'listen.timer.list',
+    'listen.timer.cancel',
+    'listen.timer.pause',
+    'listen.timer.resume',
+    'session.tell',
+    'session.ask',
+  ]);
+
+  /**
    * Single shared auth & scope enforcer for both local `session.hello` connections (`machineId: null`)
-   * and remote executor `ExecRpc` calls (`machineId: 'm_...'`).
-   * Enforces `HX-3`, `HX-12`, `SC-3`, and `RF-16`.
+   * and remote executor `ExecRpc` calls (`machineId: 'm_...'`, bearer token or witnessed `as`).
+   * Enforces `HX-3`, `HX-12`, `SC-3`, `RF-16`, and `RF-19`.
    */
   async handleSessionRpc(
-    token: string,
+    auth: string | { token?: string; as?: { session: string; harness?: string } },
     op: string,
     body: unknown,
     ctx: { machineId: string | null; signal?: AbortSignal },
   ): Promise<Outcome> {
     if (this.stopped) return { ok: false, code: 'host_unreachable', message: 'daemon is stopping', retryable: true };
-    const row = this.sessionTokens.verify(token, ctx.machineId);
-    if (!row) {
-      return { ok: false, code: 'unauthorized', message: 'invalid, revoked, or wrong-machine session token', retryable: false };
+    const who = this.callerOf(auth, ctx);
+    if (!who.ok) return who;
+    const caller = who.caller;
+    if (caller.observed && !Gateway.OBSERVED_OPS.has(op)) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `operation ${op} is not allowed for terminal sessions`,
+        retryable: false,
+        detail: { reason: 'terminal_session' },
+      };
     }
-    const S = row.session_key;
-    if (!this.isOurSession(S) || !this.sessionExists(S) || this.isSessionEnded(S)) {
+    return this.serveSessionRpc(caller, op, body, ctx);
+  }
+
+  private callerOf(
+    auth: string | { token?: string; as?: { session: string; harness?: string } },
+    ctx: { machineId: string | null },
+  ):
+    | {
+        ok: true;
+        caller: {
+          session: string;
+          agent: string | undefined;
+          observed: boolean;
+          isolated: boolean;
+          machineId: string | null;
+          via: 'token' | 'process';
+          harness?: string;
+        };
+      }
+    | { ok: false; code: string; message: string; retryable: boolean; detail?: Record<string, unknown> } {
+    const req = typeof auth === 'string' ? { token: auth } : auth;
+    const hasToken = req.token !== undefined;
+    const hasAs = req.as !== undefined;
+    if (hasToken === hasAs) {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: 'session RPC requires exactly one of token or as',
+        retryable: false,
+      };
+    }
+
+    if (req.token !== undefined) {
+      const row = this.sessionTokens.verify(req.token, ctx.machineId);
+      if (!row) {
+        return { ok: false, code: 'unauthorized', message: 'invalid, revoked, or wrong-machine session token', retryable: false };
+      }
+      const S = row.session_key;
+      if (!this.isOurSession(S) || !this.sessionExists(S) || this.isSessionEnded(S)) {
+        return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
+      }
+      const isolated = this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S);
+      const agent = this.agentOfSession(S) ?? (row.agent || undefined);
+      return {
+        ok: true,
+        caller: { session: S, agent, observed: false, isolated, machineId: ctx.machineId, via: 'token' },
+      };
+    }
+
+    const as = req.as!;
+    const S = as.session;
+    if (!S) {
+      return { ok: false, code: 'bad_request', message: 'witnessed session RPC requires a non-empty session', retryable: false };
+    }
+    const provided = this.providedOf(S);
+    if (!provided) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `session ${S} is not a module-provided observed session`,
+        retryable: false,
+      };
+    }
+    if (!ctx.machineId) {
+      return { ok: false, code: 'unauthorized', message: 'witnessed session RPC requires an approved machineId', retryable: false };
+    }
+    if (!this.isExecutorMachineApproved(ctx.machineId)) {
+      return { ok: false, code: 'unauthorized', message: `machine ${ctx.machineId} is not approved`, retryable: false };
+    }
+    const place = this.placeFor(S, provided.adapter.id, provided);
+    if (place?.machineId !== undefined) {
+      if (place.machineId !== ctx.machineId) {
+        return { ok: false, code: 'unauthorized', message: `session ${S} does not belong to machine ${ctx.machineId}`, retryable: false };
+      }
+    } else {
+      const prefix = `${provided.agent.name}:${ctx.machineId}/`;
+      if (!S.startsWith(prefix) || S.length === prefix.length) {
+        return { ok: false, code: 'unauthorized', message: `session ${S} does not belong to machine ${ctx.machineId}`, retryable: false };
+      }
+    }
+    if (this.isSessionEnded(S)) {
       return { ok: false, code: 'unauthorized', message: `session ${S} does not exist or is closed`, retryable: false };
     }
     const isolated = this.moduleSessionIsolated.get(S) === true || this.isSharedListenSession(S);
-    const agent = this.agentOfSession(S) ?? (row.agent || undefined);
+    return {
+      ok: true,
+      caller: {
+        session: S,
+        agent: provided.agent.name,
+        observed: true,
+        isolated,
+        machineId: ctx.machineId,
+        via: 'process',
+        ...(as.harness !== undefined && as.harness !== '' ? { harness: as.harness } : {}),
+      },
+    };
+  }
+
+  private async serveSessionRpc(
+    caller: {
+      session: string;
+      agent: string | undefined;
+      observed: boolean;
+      isolated: boolean;
+      machineId: string | null;
+      via: 'token' | 'process';
+      harness?: string;
+    },
+    op: string,
+    body: unknown,
+    ctx: { machineId: string | null; signal?: AbortSignal },
+  ): Promise<Outcome> {
+    const S = caller.session;
     if (op === 'caller.whoami') {
       const machine =
-        ctx.machineId !== null
-          ? (this.executorMachineName(ctx.machineId) ?? this.placement(S)?.machine ?? ctx.machineId)
+        caller.machineId !== null
+          ? (this.executorMachineName(caller.machineId) ?? this.placement(S)?.machine ?? caller.machineId)
           : LOCAL_MACHINE;
       const value: CallerWhoamiAnswer = {
         session: S,
-        agent: agent ?? null,
+        agent: caller.agent ?? null,
         machine,
         scope: 'session',
-        isolated,
+        isolated: caller.isolated,
+        via: caller.via,
+        ...(caller.harness !== undefined ? { harness: caller.harness } : {}),
       };
       return { ok: true, value };
     }
-    if (isolated) {
+    if (caller.isolated) {
       return {
         ok: false,
         code: 'forbidden',
@@ -10464,7 +10617,7 @@ ${a.summary}` }],
       };
     }
 
-    const origin = agentOrigin(S, agent);
+    const origin = agentOrigin(S, caller.agent);
     const raw = isPlainObject(body) ? body : undefined;
     if (!raw) {
       return { ok: false, code: 'bad_request', message: `${op} requires an object payload`, retryable: false };
@@ -10833,9 +10986,11 @@ ${a.summary}` }],
     if (!observed && !pane && !harnessKind && !this.listedSession(target)) return undefined;
     // Derive exit-wake capability from the registered HarnessModule declaration (no vendor names in kernel).
     const mod = harnessKind ? this.harnessRegistry.get(harnessKind) : undefined;
-    const supportsExit = mod?.listenExit !== false;
+    const supportsExit = observed && !harnessKind ? false : mod?.listenExit !== false;
+    const projected = !observed || this.lanes.has(target);
     return {
       observed,
+      projected,
       supportsExit,
       ended: row?.endedAt !== undefined,
       ...(pane ? { pane } : {}),

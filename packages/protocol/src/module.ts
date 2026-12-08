@@ -347,6 +347,22 @@ export type KernelAgentRpcResult =
   | { ok: true; value: unknown }
   | { ok: false; code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> };
 
+/** Witnessed observed session identity forwarded alongside `op`/`body` when `token` is absent (`agent.rpc.as`). */
+export type KernelAgentRpcAs = {
+  session: string;
+  harness?: string;
+};
+
+/** Request passed to `KernelContext.agentRpc` (exactly one of `token` or `as` required). */
+export type KernelAgentRpcRequest = {
+  token?: string;
+  as?: KernelAgentRpcAs;
+  op: string;
+  body: unknown;
+  machineId: string;
+  signal?: AbortSignal;
+};
+
 /** How a schedule the kernel was asked to set ended (`KernelContext.schedules.add` / `addAs`). */
 export type KernelScheduleResult = { ok: true; schedule: ScheduleView } | { ok: false; code: string; message: string };
 
@@ -1612,8 +1628,8 @@ export interface KernelContext {
     /** Whether `token` is the host token (a module never gets the token itself). */
     isToken(token: string): boolean;
   };
-  /** Execute an agent-scoped RPC on behalf of a bearer session token (`Gateway.handleSessionRpc`). */
-  agentRpc?(req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }): Promise<KernelAgentRpcResult>;
+  /** Execute an agent-scoped RPC on behalf of a bearer session token or an observed witness (`Gateway.handleSessionRpc`). */
+  agentRpc?(req: KernelAgentRpcRequest): Promise<KernelAgentRpcResult>;
   /** Mint a host-bound, machine-bound bearer session token (returns plaintext token + SHA-256 hash). */
   mintSessionToken?(args: { hostId: string; sessionKey: string; agent?: string; machineId: string; bid: string; esid?: string }): { token: string; tokenHash: string };
   /** Associate a minted session token hash with the compute binding `esid` once opened. */

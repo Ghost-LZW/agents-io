@@ -50,6 +50,8 @@ export interface KernelWaitsDeps {
   agentOf(sessionKey: string): string | undefined;
   /** True when `sessionKey` names an existing session of this daemon (used to validate session waiters). */
   sessionExists?(sessionKey: string): boolean;
+  /** True when `sessionKey` is a known listen target or self-scoped module-provided observed session allowed as `{ session }` waiter (`RF-19`, `RF-20`). */
+  knownSessionWaiter?(sessionKey: string, self?: string): boolean;
   /** True when `sessionKey` is a shared conversation (group/channel or non-owner human participants; RF-16). */
   isSharedSession?(sessionKey: string): boolean;
   /** How a run that is not running now ended (`Runs.settled`). */
@@ -360,7 +362,8 @@ export class KernelWaits {
       if (waiter.session === child) {
         return fail('bad_request', `a session cannot wait on itself (${child})`);
       }
-      if (this.d.sessionExists && !this.d.sessionExists(waiter.session)) {
+      const exists = !this.d.sessionExists || this.d.sessionExists(waiter.session);
+      if (!exists && !this.d.knownSessionWaiter?.(waiter.session, self)) {
         return fail('not_found', `no waiter session ${waiter.session}`);
       }
     }

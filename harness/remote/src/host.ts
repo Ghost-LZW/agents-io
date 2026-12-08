@@ -7,6 +7,7 @@ import {
   EXEC_QUERY_DEADLINE_MS,
   EXEC_VERSION,
   execCid,
+  hasValidExecRpcAuth,
   parseExecSrc,
   parseSemver,
   type ExecEv,
@@ -30,6 +31,7 @@ import {
   type ExecutorVersionRelation,
   type HarnessEvent,
   type HarnessTurnView,
+  type KernelAgentRpcRequest,
   type KernelAgentRpcResult,
   type KernelDatabase,
   type PlacementMachineUpdate,
@@ -280,7 +282,7 @@ export class ExecutorHost {
   /** Token hashes minted in memory for pending `open` commands so `res` can bind their `esid`. */
   private readonly pendingOpenTokens = new Map<string, string>();
   private agentRpcHandler:
-    | ((req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }) => Promise<KernelAgentRpcResult>)
+    | ((req: KernelAgentRpcRequest) => Promise<KernelAgentRpcResult>)
     | undefined;
   private sessionTokens: SessionTokenCallbacks | undefined;
   private onBecameLive: ((machineId: string) => void) | undefined;
@@ -410,7 +412,7 @@ export class ExecutorHost {
 
   /** Wire narrow kernel callbacks for `agent.rpc`, session tokens, and deferred wake retries. */
   setReachCallbacks(cbs: {
-    agentRpc?: (req: { token: string; op: string; body: unknown; machineId: string; signal?: AbortSignal }) => Promise<KernelAgentRpcResult>;
+    agentRpc?: (req: KernelAgentRpcRequest) => Promise<KernelAgentRpcResult>;
     sessionTokens?: SessionTokenCallbacks;
     onBecameLive?: (machineId: string) => void;
   }): void {
@@ -429,12 +431,42 @@ export class ExecutorHost {
     if (this.stopping || !this.agentRpcHandler) {
       return { ok: false, code: 'host_unreachable', message: 'host is not serving agent RPCs', retryable: true };
     }
-    if (!rpc.token) {
-      return { ok: false, code: 'unsupported', message: 'host does not support witnessed agent RPC', retryable: false };
+    if (this.links.get(link.machineId) !== link || !link.live) {
+      return { ok: false, code: 'unauthorized', message: 'executor link is not live', retryable: false };
+    }
+    if (!hasValidExecRpcAuth(rpc)) {
+      return { ok: false, code: 'bad_request', message: 'rpc frame requires exactly one of token or as', retryable: false };
+    }
+    if (rpc.as !== undefined) {
+      const entry = this.findLiveObservedByMachineId(link.machineId, rpc.as.ref, rpc.as.nativeId);
+      if (!entry) {
+        return {
+          ok: false,
+          code: 'unauthorized',
+          message: 'observed session witness is not live, bound, or permitted on this machine',
+          retryable: false,
+        };
+      }
+      const prefix = `observe:${link.machineId}/`;
+      const session =
+        entry.session && entry.session.startsWith(prefix) && entry.session.length > prefix.length
+          ? entry.session
+          : observeSessionKey(link.machineId, rpc.as.nativeId);
+      try {
+        return await this.agentRpcHandler({
+          as: { session, harness: entry.kind },
+          op: rpc.op,
+          body: rpc.body,
+          machineId: link.machineId,
+          signal,
+        });
+      } catch (e) {
+        return { ok: false, code: 'internal', message: (e as Error).message, retryable: false };
+      }
     }
     try {
       return await this.agentRpcHandler({
-        token: rpc.token,
+        token: rpc.token!,
         op: rpc.op,
         body: rpc.body,
         machineId: link.machineId,
@@ -993,7 +1025,7 @@ export class ExecutorHost {
       hostEpoch: this.hostEpoch,
       linkEpoch,
       limits: { maxFrame: this.limits.maxFrame, window: { ...this.limits.window } },
-      features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc, EXEC_HOST_FEATURES.update],
+      features: [EXEC_HOST_FEATURES.respond, EXEC_HOST_FEATURES.respondDriven, EXEC_HOST_FEATURES.launchMaterial, EXEC_HOST_FEATURES.observed512, EXEC_HOST_FEATURES.compacted, EXEC_HOST_FEATURES.agentRpc, EXEC_HOST_FEATURES.agentRpcAs, EXEC_HOST_FEATURES.update],
       ...(release ? { release } : {}),
     };
   }
@@ -1443,6 +1475,26 @@ export class ExecutorHost {
     // Copy per read: callers may keep/mutate the view, and the live flag must not be cached.
     const all = snapshot.map((e) => ({ ...e, machineLive: this.isLive(e.machineId) }));
     return machineName === undefined ? all : all.filter((e) => e.machine === machineName);
+  }
+
+  /**
+   * Look up a live, bound, non-forgotten observed entry by `machineId` (never by machine name),
+   * verifying the machine link itself is live (`machineLive: true`). Used to validate `ExecRpc.as`
+   * witnesses (`RF-19`) on the host side.
+   */
+  findLiveObservedByMachineId(machineId: string, ref: string, nativeId: string): ObservedView | undefined {
+    if (this.enroll.machineById(machineId)?.state !== 'approved') return undefined;
+    if (!this.isLive(machineId)) return undefined;
+    if (this.isForgottenNative(machineId, nativeId)) return undefined;
+    return this.observedLists().find(
+      (e) =>
+        e.machineId === machineId &&
+        e.ref === ref &&
+        e.nativeId === nativeId &&
+        e.bound === true &&
+        e.live === true &&
+        e.machineLive === true,
+    );
   }
 
   private buildObservedLists(): ObservedView[] {
